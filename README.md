@@ -218,7 +218,7 @@ export const wrapped = createPgClient({ pool });
 
 ## Authorization model
 
-Every extension in this package is an **authorization-free primitive**. None of them know who the caller is, what roles the caller has, or whether the requested action is allowed - they execute whatever the caller passes against the shared Redis or Postgres backend. Calling `replay.replay(ws, topic, since)`, `idempotency.handle(key, fn)`, `lock.withLock(key, fn)`, or `queue.enqueue(task)` is no more an authorization check than `redis.GET key` or `pg.query('SELECT ...')` is one.
+Direct extension methods are **authorization-free primitives**. They do not know who the caller is, what roles the caller has, or whether the requested action is allowed - they execute whatever trusted server code passes against the shared Redis or Postgres backend. Calling `replay.replay(ws, topic, since)`, `idempotency.handle(key, fn)`, `lock.withLock(key, fn)`, or `queue.enqueue(task)` is no more an authorization check than `redis.GET key` or `pg.query('SELECT ...')` is one. Client-facing cursor and presence message hooks add the membership or subscribe checks documented in their sections; those checks do not make direct server-side calls authorized.
 
 Your message handler is the gate. Identity is established at connect time by the adapter's [`upgrade()` hook](https://github.com/lanteanio/svelte-adapter-uws#authentication) and stashed on the socket via `ws.getUserData()`. Your `message()` handler reads that identity, decides whether the action is allowed, and **only then** invokes the extension:
 
@@ -244,7 +244,7 @@ export async function message(ws, { data }) {
 }
 ```
 
-Higher-level frameworks built on this adapter (e.g. [`svelte-realtime`](https://github.com/lanteanio/svelte-realtime)) wrap this pattern: `ctx.user` is the same identity object the adapter's `upgrade()` hook returned, and the framework's `_guard` / `live.public()` / `// realtime-allow-public` machinery is the authorization layer at the RPC seam. The extensions below still do not gate anything themselves; the framework's auth lives outside them.
+Higher-level frameworks built on this adapter (e.g. [`svelte-realtime`](https://github.com/lanteanio/svelte-realtime)) wrap this pattern: `ctx.user` is the same identity object the adapter's `upgrade()` hook returned, and the framework's `_guard` / `live.public()` / `// realtime-allow-public` machinery is the authorization layer at the RPC seam. Direct extension calls still rely on that outer authorization.
 
 Two failure modes deserve specific call-out for distributed extensions:
 
@@ -639,7 +639,7 @@ Same API as the core `createPresence` plugin, but backed by Redis hashes. Presen
 
 **Requires Redis 7.4+.** Uses the per-field hash TTL primitive (`HEXPIRE` family) so staleness is enforced atomically by Redis rather than by an application-side cleanup script. `createPresence` runs `INFO server` on first use and throws on older servers; fall back to the in-memory `createPresence` from `svelte-adapter-uws/plugins/presence` for single-instance deployments on older Redis.
 
-> **Authorization:** same as the in-memory presence plugin - the plugin shows whoever subscribes to the topic. Gate topic-subscribe in your handler. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
+> **Authorization:** gate topic-subscribe in your handler. Client `presence-snapshot` frames routed through `presence.hooks.message` run `platform.checkSubscribe(ws, topic)` before subscribing the observer or sending the roster; a denial or authorization error fails closed. During this check, a reentrant `presence.hooks.subscribe(ws, topic)` call is treated as observer authorization rather than a join, so the existing zero-config and wrapped hooks below keep snapshot observers read-only. Direct `sync` and other server-side methods remain trusted primitives. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorization model](#authorization-model).
 
 #### Wire shape
 
@@ -716,7 +716,7 @@ export async function close(ws, { platform }) {
 | `flushDiffs()` | Drain the pending `diff` buffer synchronously. Use in graceful-shutdown paths or tests that need the diff to land before the await chain continues. |
 | `clear()` | Reset all presence state |
 | `destroy()` | Stop heartbeat and subscriber |
-| `hooks` | `{ subscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
+| `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Route parsed `presence-snapshot` messages through `message` to apply the observer authorization check. |
 
 #### Metrics snapshot
 
@@ -1106,7 +1106,7 @@ Out of the box the broadcast path is a 60Hz world-state tick: each topic emits a
 
 Hash entries have a TTL so stale cursors from crashed instances get cleaned up automatically.
 
-> **Authorization:** cursors broadcast whatever the caller publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. See [Authorization model](#authorization-model).
+> **Authorization:** cursors broadcast whatever trusted server code publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. Client `cursor` and `cursor-snapshot` frames routed through `cursors.hooks.message` additionally require the membership granted by `cursors.attach`; unattached sockets are ignored. See [Authorization model](#authorization-model).
 
 #### Setup
 
@@ -1123,7 +1123,7 @@ export const cursors = createCursor(redis, {
 
 #### Usage
 
-Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (mirroring `presence.join`); without it, every `update` fans out to an empty subscriber set.
+Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your authorized "join room" RPC (mirroring `presence.join`). Attach each replacement socket after a reconnect before routing its cursor frames; update and snapshot messages from unattached sockets are ignored.
 
 ```js
 // src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
@@ -1138,14 +1138,16 @@ export function leaveBoard(ws, { topic, platform }) {
 }
 ```
 
+Route parsed client frames through the message hook rather than calling `cursors.update` directly; the direct method is a trusted server-side primitive and does not check membership.
+
 ```js
 // src/hooks.ws.js
 import { cursors } from '$lib/server/cursors';
 
 export function message(ws, { data, platform }) {
   const msg = JSON.parse(Buffer.from(data).toString());
-  if (msg.type === 'cursor') {
-    cursors.update(ws, msg.topic, msg.position, platform);
+  if (msg.type === 'cursor' || msg.type === 'cursor-snapshot') {
+    cursors.hooks.message(ws, { data: msg, platform });
   }
 }
 

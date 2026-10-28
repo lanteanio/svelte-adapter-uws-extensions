@@ -302,6 +302,9 @@ export function createPresence(client, options = {}) {
 	 */
 	const syncObservers = new Map();
 
+	/** @type {WeakMap<object, Map<string, number>>} */
+	const observerAuthorization = new WeakMap();
+
 	/**
 	 * Per-topic refcount for sync-only observers.
 	 * Used alongside localCounts to decide when to unsubscribe from Redis.
@@ -681,6 +684,28 @@ export function createPresence(client, options = {}) {
 		const ch = eventChannel(topic);
 		const msg = JSON.stringify({ instanceId, topic, event, payload });
 		await redis.publish(ch, msg).catch(() => {});
+	}
+
+	async function authorizeObserver(ws, topic, platform) {
+		if (!platform || typeof platform.checkSubscribe !== 'function') return false;
+		let topics = observerAuthorization.get(ws);
+		if (!topics) {
+			topics = new Map();
+			observerAuthorization.set(ws, topics);
+		}
+		topics.set(topic, (topics.get(topic) || 0) + 1);
+		let denial;
+		try {
+			denial = await platform.checkSubscribe(ws, topic);
+		} catch {
+			return false;
+		} finally {
+			const remaining = (topics.get(topic) || 1) - 1;
+			if (remaining === 0) topics.delete(topic);
+			else topics.set(topic, remaining);
+			if (topics.size === 0) observerAuthorization.delete(ws);
+		}
+		return denial !== false && !denial;
 	}
 
 	/**
@@ -1417,6 +1442,10 @@ export function createPresence(client, options = {}) {
 					await tracker.sync(ws, realTopic, platform);
 					return;
 				}
+				// A presence-snapshot authorization check may re-enter through the
+				// application's subscribe hook. It authorizes an observer; it must
+				// not turn that observer into a present user.
+				if (observerAuthorization.get(ws)?.has(topic)) return;
 				await tracker.join(ws, topic, platform);
 			},
 			message(ws, { data, platform }) {
@@ -1436,7 +1465,10 @@ export function createPresence(client, options = {}) {
 				// which fires on every reconnect; per-board presence does
 				// not have an equivalent auto-rejoin.
 				if (data && data.type === 'presence-snapshot' && typeof data.topic === 'string') {
-					tracker.sync(ws, data.topic, platform).catch(() => { /* surfaced via breaker */ });
+					(async () => {
+						if (!await authorizeObserver(ws, data.topic, platform)) return;
+						await tracker.sync(ws, data.topic, platform);
+					})().catch(() => { /* surfaced via breaker */ });
 				}
 			},
 			async unsubscribe(ws, topic, { platform }) {

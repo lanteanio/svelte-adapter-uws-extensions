@@ -427,9 +427,10 @@ describe('redis cursor', () => {
 			expect(typeof cursors.hooks.close).toBe('function');
 		});
 
-		it('hooks.message dispatches cursor updates', () => {
+		it('hooks.message dispatches cursor updates after the attach handshake', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1' });
+			await c.attach(ws, 'canvas', platform);
 
 			c.hooks.message(ws, {
 				data: { type: 'cursor', topic: 'canvas', data: { x: 42 } },
@@ -442,6 +443,20 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
+		it('hooks.message ignores cursor updates for rooms the socket never attached to', () => {
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const ws = mockWs({ id: 'outsider' });
+
+			c.hooks.message(ws, {
+				data: { type: 'cursor', topic: 'private-canvas', data: { x: 42 } },
+				platform
+			});
+
+			expect(c.stats().activeTopicsTotal).toBe(0);
+			expect(platform.published).toHaveLength(0);
+			c.destroy();
+		});
+
 		it('hooks.message ignores non-cursor messages', () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1' });
@@ -451,13 +466,13 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('hooks.message dispatches cursor-snapshot frames through tracker.snapshot', async () => {
+		it('hooks.message dispatches cursor-snapshot frames through tracker.snapshot after attach', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1' });
 
 			// Plant a cursor on the topic so the snapshot has something to send.
 			c.update(ws, 'canvas', { x: 5 }, platform);
-			await new Promise((r) => setTimeout(r, 5));
+			await c.attach(ws, 'canvas', platform);
 			platform.reset();
 
 			// Wire shape sent by the cursor plugin client on every status==='open'.
@@ -470,6 +485,23 @@ describe('redis cursor', () => {
 			// Snapshot path emits `catalog` + `bulk` to the requesting ws via platform.send.
 			const sent = platform.sent.filter((s) => s.topic === '__cursor:canvas');
 			expect(sent.length).toBeGreaterThan(0);
+			c.destroy();
+		});
+
+		it('hooks.message ignores cursor-snapshot frames for rooms the socket never attached to', async () => {
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const mover = mockWs({ id: 'member' });
+			const outsider = mockWs({ id: 'outsider' });
+			c.update(mover, 'private-canvas', { x: 5 }, platform);
+			platform.reset();
+
+			c.hooks.message(outsider, {
+				data: { type: 'cursor-snapshot', topic: 'private-canvas' },
+				platform
+			});
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(platform.sent).toHaveLength(0);
 			c.destroy();
 		});
 

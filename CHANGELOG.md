@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Cursor client message hooks now require the server-granted `__cursor:{topic}` membership before accepting position updates or returning snapshots. Presence snapshot messages now pass the real topic through `platform.checkSubscribe` before subscribing the observer or returning its roster; denials and authorization errors fail closed. If the application's subscribe hook delegates to `presence.hooks.subscribe`, the authorization pass no longer turns a read-only observer into a present user. Direct server-side tracker calls remain authorization-free primitives.
+
 ## [0.5.11] - 2026-10-20
 
 ### Changed

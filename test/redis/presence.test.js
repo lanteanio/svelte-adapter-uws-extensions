@@ -555,6 +555,77 @@ describe('redis presence', () => {
 			expect(statesOf(platform)).toHaveLength(1);
 		});
 
+		it('message keeps observer authorization read-only when the app subscribe hook joins presence', async () => {
+			const member = mockWs({ id: '1' });
+			await presence.join(member, 'room', platform);
+			platform.reset();
+			const checkSubscribe = platform.checkSubscribe;
+			platform.checkSubscribe = async (ws, topic) => {
+				checkSubscribe(ws, topic);
+				await presence.hooks.subscribe(ws, topic, { platform });
+				return null;
+			};
+
+			const observer = mockWs({ id: 'obs' });
+			presence.hooks.message(observer, {
+				data: { type: 'presence-snapshot', topic: 'room' },
+				platform
+			});
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(statesOf(platform)).toHaveLength(1);
+			expect(statesOf(platform)[0].ws).toBe(observer);
+			expect(await presence.count('room')).toBe(1);
+		});
+
+		it('message keeps the observer guard until overlapping authorization checks finish', async () => {
+			const member = mockWs({ id: '1' });
+			await presence.join(member, 'room', platform);
+			platform.reset();
+			const releases = [];
+			platform.checkSubscribe = async (ws, topic) => {
+				await new Promise((resolve) => releases.push(resolve));
+				await presence.hooks.subscribe(ws, topic, { platform });
+				return null;
+			};
+			const observer = mockWs({ id: 'obs' });
+			const frame = { data: { type: 'presence-snapshot', topic: 'room' }, platform };
+
+			presence.hooks.message(observer, frame);
+			presence.hooks.message(observer, frame);
+			await new Promise((r) => setTimeout(r, 5));
+			expect(releases).toHaveLength(2);
+			releases[0]();
+			await new Promise((r) => setTimeout(r, 5));
+			releases[1]();
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(statesOf(platform)).toHaveLength(2);
+			expect(await presence.count('room')).toBe(1);
+		});
+
+		it('message denies presence-snapshot when the topic subscribe check denies the observer', async () => {
+			const member = mockWs({ id: '1' });
+			await presence.join(member, 'room', platform);
+			platform.reset();
+			const checkSubscribe = platform.checkSubscribe;
+			platform.checkSubscribe = async (ws, topic) => {
+				checkSubscribe(ws, topic);
+				return 'FORBIDDEN';
+			};
+
+			const outsider = mockWs({ id: 'outsider' });
+			presence.hooks.message(outsider, {
+				data: { type: 'presence-snapshot', topic: 'room' },
+				platform
+			});
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(platform.checkedSubscribe).toEqual([{ ws: outsider, topic: 'room' }]);
+			expect(statesOf(platform)).toHaveLength(0);
+			expect(outsider.isSubscribed('__presence:room')).toBe(false);
+		});
+
 		it('message ignores frames that are not presence-snapshot', () => {
 			const observer = mockWs({ id: 'obs' });
 			presence.hooks.message(observer, {
