@@ -383,4 +383,42 @@ describe('purgeUser on Redis 6 (perField === false)', () => {
 		expect(await c.redis.get(c.key('sess:tok-raced'))).toBeNull();
 		expect(pexpireFlags).toEqual([]);
 	});
+
+	it('clears a field expiry left on the erasure counter and keeps its full value', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false
+		});
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+		// A writer that saw per-field expiry left a short TTL on the counter.
+		const idxKey = idxKeyFor(c, 'ta', 'u1');
+		await c.redis.hset(idxKey, 'identity:erasure', '9007199254740992');
+		await c.redis.hpexpire(idxKey, 10_000, 'FIELDS', 1, 'identity:erasure');
+		await c.redis.pexpire(idxKey, 3_600_000);
+
+		expect(await s.purgeUser('ta', 'u1')).toBe(0);
+		expect(await c.redis.hget(idxKey, 'identity:erasure')).toBe('9007199254740993');
+		expect(await c.redis.hpttl(idxKey, 'FIELDS', 1, 'identity:erasure')).toEqual([-1]);
+		expect(await c.redis.pttl(idxKey)).toBeGreaterThan(3_500_000);
+		expect(pexpireFlags).toEqual([]);
+	});
+});
+
+it('purges a qualified identity without conditional expiration on older Redis', async () => {
+	client.redis.info = async () => 'redis_version:6.2.24\r\n';
+	const expire = client.redis.pexpire.bind(client.redis);
+	client.redis.pexpire = (key, ttl, flag) => {
+		if (flag !== undefined) throw new Error('ERR unsupported conditional expiration');
+		return expire(key, ttl);
+	};
+	const store = createDistributedSession(client, {
+		forgetIdentity: (value) => ({ tenantId: value.tenant, userId: value.user })
+	});
+	await store.set('one', { tenant: 'acme', user: 'u1' });
+	await store.set('two', { tenant: 'globex', user: 'u1' });
+	expect(await store.purgeUser('acme', 'u1')).toBe(1);
+	expect(await store.get('one')).toBeNull();
+	expect(await store.get('two')).toEqual({ tenant: 'globex', user: 'u1' });
+	expect(await store.purgeUser('acme', 'u1')).toBe(0);
 });

@@ -145,6 +145,10 @@ if not ttl or ttl <= 0 then
   return redis.error_reply('SESSION_FENCE_AND_LIST: ttl must be numeric')
 end
 redis.call('HINCRBY', KEYS[1], ARGV[1], 1)
+-- A per-field writer may have left an expiry on this counter, which would
+-- end the fence before the key does. HSET clears it; HGET keeps the full
+-- integer without Lua number rounding.
+redis.call('HSET', KEYS[1], ARGV[1], redis.call('HGET', KEYS[1], ARGV[1]))
 local pttl = redis.call('PTTL', KEYS[1])
 if pttl < ttl then
   redis.call('PEXPIRE', KEYS[1], ttl)

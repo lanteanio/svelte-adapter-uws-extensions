@@ -129,6 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replicated Redis replay writes now check acknowledgments on the master that executed the write when a slot is moving. Both sorted-set and stream stores keep the write and its replica check together.
 
 - Redis 6 session writers preserve longer erasure coverage deadlines during concurrent renewals, including for writers without scripting permission.
+- Qualified session erasure keeps its fence for the full window when it falls back to a whole-key index TTL. The fallback runs on servers without hash-field expiry, and on newer ones while the server version is still unknown after a reconnect; there it now clears a field expiry an earlier purge left on the erasure counter, which ended the fence before the index key.
 - Session logout removes the token from its owner index on Redis versions with whole-hash expiry.
 - Redis group membership and cursor snapshots use the clock of their Redis primary to decide peer expiry across workers.
 
