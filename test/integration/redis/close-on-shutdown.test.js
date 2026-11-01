@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * A graceful shutdown does not wait for asynchronous close hooks: the process
  * exits once the hooks have started. Only what a hook wrote to Redis before
@@ -29,7 +30,7 @@ function runChild() {
 	});
 }
 
-describe('close hooks during a graceful shutdown (integration)', () => {
+describe.skipIf(!hashFieldTtl)('close hooks during a graceful shutdown (integration)', () => {
 	let client;
 	let probe;
 	const events = [];

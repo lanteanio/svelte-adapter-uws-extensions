@@ -1,3 +1,4 @@
+import { shardedPubsub, hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for subscriber re-subscription after a reconnect, against
  * a real Redis server and, under the cluster-mirror tier, a real Redis
@@ -192,7 +193,7 @@ describe('subscriber re-subscription after a reconnect (integration)', () => {
 		expect(unhandled).not.toHaveBeenCalled();
 	});
 
-	it('sharded bus: a refused shard re-subscribe is reported, and the shard channel comes back', async () => {
+	it.skipIf(!shardedPubsub)('sharded bus: a refused shard re-subscribe is reported, and the shard channel comes back', async () => {
 		const prefix = 'inttest-resub:sharded:' + Date.now() + ':';
 		const client = userClient('inttest-resub:');
 		const platform = mockPlatform();
@@ -253,7 +254,7 @@ describe('subscriber re-subscription after a reconnect (integration)', () => {
 		expect(unhandled).not.toHaveBeenCalled();
 	});
 
-	it('presence: the keyspace pattern subscription comes back with the topic channel', async () => {
+	it.skipIf(!hashFieldTtl)('presence: the keyspace pattern subscription comes back with the topic channel', async () => {
 		const client = userClient('inttest-resub-presence' + Date.now() + ':');
 		const presence = createPresence(client, { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, keyspaceNotifications: true });
 		cleanups.push(async () => presence.destroy?.());

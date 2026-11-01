@@ -1,3 +1,4 @@
+import { hashFieldTtl, shardedPubsub } from '../helpers/capabilities.js';
 /**
  * Cluster subscriber connections whose node stops answering or leaves the
  * cluster, against a real Redis Cluster.
@@ -221,7 +222,7 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 		expect(unhandled).not.toHaveBeenCalled();
 	}, 90000);
 
-	it('presence: a master that stops answering holds up no keyspace sweep, and its subscription is replaced once it answers', async () => {
+	it.skipIf(!hashFieldTtl)('presence: a master that stops answering holds up no keyspace sweep, and its subscription is replaced once it answers', async () => {
 		const client = wrapper('inttest-live-presence' + Date.now() + ':');
 		const presence = createPresence(client, { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, keyspaceNotifications: true });
 		cleanups.push(async () => presence.destroy?.());
@@ -252,7 +253,7 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 		expect(unhandled).not.toHaveBeenCalled();
 	}, 90000);
 
-	it('sharded bus: a master that stops answering holds back only its own shard channels, which come back once it answers', async () => {
+	it.skipIf(!shardedPubsub)('sharded bus: a master that stops answering holds back only its own shard channels, which come back once it answers', async () => {
 		const prefix = 'inttest-live:sharded:' + Date.now() + ':';
 		const client = wrapper('');
 		const platform = mockPlatform();

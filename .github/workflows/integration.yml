@@ -1,65 +1,93 @@
 name: Integration
-
-# Every backend tier against real servers, on the supported Node floor and on
-# the current release line. Each tier runs in its own job, so one backend's
-# failure cannot hide another's. Storage tiers start their own Compose stacks;
-# the NTP tier uses loopback UDP. Images are pinned in test/integration/.
-
 on:
   push:
   pull_request:
   workflow_dispatch:
-
+  schedule:
+    - cron: '21 3 * * *'
 permissions:
   contents: read
-
 concurrency:
-  group: integration-${{ github.ref }}
+  group: integration-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
-
 jobs:
-  backend:
-    name: ${{ matrix.tier }} on Node ${{ matrix.node }}
+  support:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
+    outputs:
+      unit: ${{ steps.matrix.outputs.unit }}
+      integration: ${{ steps.matrix.outputs.integration }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.13.1'
+          cache: npm
+      - run: npm ci
+      - id: matrix
+        run: node scripts/check-ci-support.js --outputs
+  backend:
+    name: ${{ matrix.service }} ${{ matrix.line }} PG${{ matrix.postgresLine }} / Node ${{ matrix.node }} / ${{ matrix.client }}
+    needs: support
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        node: ['22', '24']
-        tier: [ntp, redis, postgres, pgbouncer, valkey, cluster, valkey-cluster]
+      max-parallel: 12
+      matrix: ${{ fromJSON(needs.support.outputs.integration) }}
+    env:
+      INTEGRATION_SERVICE: ${{ matrix.service }}
+      INTEGRATION_SERVER_LINE: ${{ matrix.line }}
+      INTEGRATION_REDIS_IMAGE: ${{ matrix.image }}
+      INTEGRATION_VALKEY_IMAGE: ${{ matrix.image }}
+      INTEGRATION_POSTGRES_LINE: ${{ matrix.postgresLine || matrix.line }}
+      INTEGRATION_POSTGRES_IMAGE: ${{ matrix.postgresImage || matrix.image }}
+      INTEGRATION_PGBOUNCER_IMAGE: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - if: matrix.tier == 'ntp'
-        run: npm run verify:ntp
-      - if: matrix.tier == 'redis'
-        run: npm run verify:redis
-      - if: matrix.tier == 'postgres'
-        run: npm run verify:postgres
-      - if: matrix.tier == 'pgbouncer'
-        run: npm run verify:pgbouncer
-      - if: matrix.tier == 'valkey'
-        run: npm run verify:valkey
-      - if: matrix.tier == 'cluster'
-        run: npm run verify:cluster
-      - if: matrix.tier == 'valkey-cluster'
-        run: npm run verify:valkey-cluster
-      - name: Record the runtime and server images
-        if: always()
+      - if: matrix.client != 'locked'
         env:
-          TIER: ${{ matrix.tier }}
+          CLIENT_PROFILE: ${{ matrix.client }}
+        run: node scripts/ci-clients.js "$CLIENT_PROFILE" --install
+      - if: matrix.service == 'redis' && matrix.mode == 'full'
+        run: npm run verify:redis && npm run verify:cluster
+      - if: matrix.service == 'valkey' && matrix.mode == 'full'
+        run: npm run verify:valkey && npm run verify:valkey-cluster
+      - if: matrix.service == 'postgres' && matrix.mode == 'full'
+        run: npm run verify:postgres
+      - if: matrix.service == 'pgbouncer' && matrix.mode == 'full'
+        run: npm run verify:pgbouncer
+      - if: matrix.mode == 'reject'
+        run: node scripts/check-postgres-floor.js
+      - name: Record installed clients, runtime and server images
+        if: always()
         run: |
           {
-            echo "### $TIER on Node $(node --version)"
+            echo "### $INTEGRATION_SERVICE $INTEGRATION_SERVER_LINE on Node $(node --version)"
             echo
             echo '```'
-            # The content digest of every image the tier ran, read from the
-            # local image store rather than from the Compose files.
+            npm ls ioredis pg svelte-adapter-uws || true
             docker image ls --quiet | sort -u \
               | xargs --no-run-if-empty docker image inspect --format '{{join .RepoDigests " "}}' | sort
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+  ntp:
+    needs: support
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.support.outputs.unit) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run verify:ntp

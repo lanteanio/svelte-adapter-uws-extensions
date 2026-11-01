@@ -1,3 +1,4 @@
+import { shardedPubsub } from '../helpers/capabilities.js';
 /**
  * The sharded bus recovers delivery after a live slot migration.
  *
@@ -36,7 +37,7 @@ function ownerIdOf(slots, slot) {
 	return null;
 }
 
-describe('sharded bus survives a live slot migration (cluster)', () => {
+describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (cluster)', () => {
 	/** @type {import('ioredis').Cluster} */
 	let ctrl;
 	/** @type {Map<string, import('ioredis').Redis>} nodeId -> master node connection */

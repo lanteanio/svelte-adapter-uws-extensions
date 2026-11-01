@@ -1,3 +1,4 @@
+import { supportedBus } from '../helpers/capabilities.js';
 import { describe, expect, it } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
@@ -5,7 +6,7 @@ import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]]) {
+for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]].filter(supportedBus)) {
 	describe(`${name} atomic batch preflight (integration)`, () => {
 		it('rejects the whole batch before a Redis command and then relays a valid batch', async () => {
 			const client = createBackendClient({ keyPrefix: 'inttest-batch-preflight:' });

@@ -46,7 +46,7 @@ it('verifies actual Redis dump restoration and rejects an incomplete authority g
 	await createDeadLetter(source).add({ webhookId: 'delivery', topic: 'private-room', event: 'message', data: { value: 4 }, attempts: 1, error: 'failure' });
 	const records = [];
 	for (const key of await scanKeys(source.redis, source.key('*'))) {
-		records.push({ key: key.slice(source.key('').length), expiresAt: await source.redis.pexpiretime(key), dump: (await source.redis.dumpBuffer(key)).toString('base64') });
+		records.push({ key: key.slice(source.key('').length), expiresAt: await source.redis.eval("local ttl = redis.call('PTTL', KEYS[1]); if ttl < 0 then return ttl end; local clock = redis.call('TIME'); return clock[1] * 1000 + math.floor(clock[2] / 1000) + ttl", 1, key), dump: (await source.redis.dumpBuffer(key)).toString('base64') });
 	}
 	for (const record of records) {
 		await restored.redis.restore(restored.key(record.key), record.expiresAt < 0 ? 0 : record.expiresAt, Buffer.from(record.dump, 'base64'), ...(record.expiresAt < 0 ? [] : ['ABSTTL']));

@@ -47,7 +47,11 @@ export default async function setup() {
 	try {
 		compose(['up', '-d', '--wait', 'postgres']);
 		const client = createPgClient({ connectionString: POSTGRES_URL, autoShutdown: false, options: { max: 1, connectionTimeoutMillis: 5000, query_timeout: 5000, statement_timeout: 5000 } });
-		try { await verifyPostgresVersion(client); } finally { await client.end(); }
+		try {
+			const version = await verifyPostgresVersion(client);
+			const expected = process.env.INTEGRATION_POSTGRES_LINE;
+			if (expected && version.major !== Number(expected)) throw new Error('PostgreSQL matrix expected ' + expected + ', received ' + version.major);
+		} finally { await client.end(); }
 	} catch (error) {
 		removeFailedStack(() => compose(['down', '-v']), PROJECT_NAME, composePath);
 		throw error;

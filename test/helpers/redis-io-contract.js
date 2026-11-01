@@ -14,7 +14,7 @@ const DELIVERY = { timeout: 10_000 };
 
 // Lower budgets whenever possible. Raising one requires a recorded design reason.
 // Measurements exclude connection setup, script-cache warmup, and teardown.
-export function redisIOContract(makeClient) {
+export function redisIOContract(makeClient, { presence = true } = {}) {
 	describe('Redis I/O budgets', () => {
 		it('rejects genuinely scaling work', async () => {
 			const raw = makeClient();
@@ -140,7 +140,7 @@ export function redisIOContract(makeClient) {
 		// on k distinct owners submits k pipelines; these budgets use one topic.
 		// The event PUBLISH is keyless and propagates cluster-wide from one node.
 		// SUBSCRIBE / UNSUBSCRIBE go out on the presence subscriber connection.
-		it('pins presence writes, unchanged updates and roster reads', async () => {
+		it.skipIf(!presence)('pins presence writes, unchanged updates and roster reads', async () => {
 			for (const size of [2, 12]) {
 				const raw = makeClient();
 				const meter = countRedisIO(raw);
@@ -178,7 +178,7 @@ export function redisIOContract(makeClient) {
 		// UNSUBSCRIBE when it loses its last, however many members come between.
 		// The warm-up join on another topic opens the subscriber connection and
 		// runs the version probe, which these budgets exclude.
-		it('subscribes on the first join and unsubscribes on the last leave only', async () => {
+		it.skipIf(!presence)('subscribes on the first join and unsubscribes on the last leave only', async () => {
 			const subscribes = [];
 			const unsubscribes = [];
 			for (const size of [2, 12]) {

@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { resetBackendKeys } from '../helpers/backend.js';
@@ -86,7 +87,7 @@ it('keeps registry TTLs fresh on a healthy master while another master is paused
 	}
 });
 
-it('keeps presence field TTLs fresh on a healthy master while another master is paused', async () => {
+it.skipIf(!hashFieldTtl)('keeps presence field TTLs fresh on a healthy master while another master is paused', async () => {
 	const interval = captureIntervals();
 	const client = clusterRedisClient('presence-progress:');
 	const redis = client.redis;

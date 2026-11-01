@@ -4694,7 +4694,7 @@ The integration layer is additive: the mock-based test for a module stays in pla
 
 ### Cluster mirror (`test:integration:cluster-mirror`)
 
-The Redis integration suites run a second time against a real 3-master + 3-replica Redis Cluster, through a DRY env-switched backend ([`test/integration/helpers/backend.js`](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/integration/helpers/backend.js)): the same test bodies, with `createBackendClient` resolving to an `ioredis.Cluster` when `INTEGRATION_BACKEND=cluster`. This keeps an honest, continuously-verified map of cluster behaviour, and **every Redis-backed plugin now runs green on the mirror** - the whole `redis/**` suite passes with zero skips on both the Redis Cluster and the Valkey Cluster.
+The Redis integration suites run a second time against a real 3-master + 3-replica Redis Cluster, through a DRY env-switched backend ([`test/integration/helpers/backend.js`](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/integration/helpers/backend.js)): the same test bodies, with `createBackendClient` resolving to an `ioredis.Cluster` when `INTEGRATION_BACKEND=cluster`. This keeps an honest, continuously-verified map of cluster behaviour, and **every Redis-backed plugin is exercised on the mirror**. The [CI support matrix](./docs/ci-support.md) records server lines, feature floors, client profiles and scheduled cross-products.
 
 Getting there took a key-layout pass so a cluster routes each operation correctly:
 

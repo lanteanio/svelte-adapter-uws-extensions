@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/presence against a real Redis 7.4+ (or
  * Valkey 9.0+) server, selected by INTEGRATION_REDIS_URL.
@@ -48,7 +49,7 @@ function leaveDiffsFor(platform, key) {
 // Runs on both backends: the per-topic keys (presence:topic:{topic} and
 // presence:user:{topic}:{userKey}) share a {topic}
 // hash tag, so the JOIN / LEAVE / UPDATE Lua scripts co-locate on a single slot in a cluster.
-const describeIntegration = describe;
+const describeIntegration = describe.skipIf(!hashFieldTtl);
 
 describeIntegration('redis presence (integration)', () => {
 	let client;

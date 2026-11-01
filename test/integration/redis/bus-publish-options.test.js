@@ -1,3 +1,4 @@
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
@@ -13,7 +14,7 @@ async function until(check) {
 	}
 }
 
-const cases = ['pubsub', 'sharded'].flatMap(kind => [false, true].flatMap(traced => [false, true].map(fallback => [kind, traced, fallback])));
+const cases = ['pubsub', 'sharded'].filter(kind => kind !== 'sharded' || shardedPubsub).flatMap(kind => [false, true].flatMap(traced => [false, true].map(fallback => [kind, traced, fallback])));
 it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=%s)', async (kind, traced, fallback) => {
 	const client = createBackendClient({ keyPrefix: 'inttest-bus-options:' });
 	const create = kind === 'pubsub'

@@ -2,9 +2,10 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { expandLanes, workflowLanes } from '../scripts/check-contributor-map.js';
+import { validateWorkflows, integrationMatrix, support, pkg } from '../scripts/check-ci-support.js';
 
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-const { scripts, engines } = JSON.parse(read('package.json'));
+const { scripts } = JSON.parse(read('package.json'));
 
 // Every backend tier is a vitest.config.integration.<tier>.js file; the
 // directory listing, not a list kept beside it, is what the umbrella and the
@@ -38,20 +39,12 @@ describe('integration tier coverage', () => {
 		const source = read('.github/workflows/integration.yml');
 		const reached = covered(workflowLanes(source));
 		expect(tierScripts.filter((name) => !reached.has(name)), 'hosted workflow misses tiers').toEqual([]);
-		const job = parse(source).jobs.backend;
-		expect(job.strategy['fail-fast']).toBe(false);
-		const nodes = job.strategy.matrix.node.map(Number);
-		expect(nodes[0]).toBe(Number(/^>=(\d+)\./.exec(engines.node)[1]));
-		expect(Math.max(...nodes)).toBeGreaterThan(nodes[0]);
-		// Each matrix tier selects exactly one lane step, and each lane step
-		// belongs to a matrix tier, so no tier can sit in the matrix running
-		// nothing and no step can be unreachable.
-		const lanes = job.steps.filter((step) => /^npm run /.test(step.run ?? ''));
-		for (const tier of job.strategy.matrix.tier) {
-			expect(lanes.filter((step) => step.if === "matrix.tier == '" + tier + "'"), tier).toHaveLength(1);
+		expect(validateWorkflows(parse(read('.github/workflows/verify.yml')), parse(source))).toEqual([]);
+		const matrix = integrationMatrix(support, pkg, true).include;
+		for (const service of ['redis', 'valkey', 'postgres', 'pgbouncer']) {
+			expect(matrix.some(row => row.service === service && row.node === '22.x')).toBe(true);
+			expect(matrix.some(row => row.service === service && row.node === '26.x')).toBe(true);
 		}
-		const selectors = job.strategy.matrix.tier.map((tier) => "matrix.tier == '" + tier + "'");
-		for (const step of lanes) expect(selectors, step.run).toContain(step.if);
 	});
 });
 
@@ -73,8 +66,9 @@ describe('backend images', () => {
 	});
 
 	it('pins the smoke Redis image to the integration Redis image', () => {
-		const redis = parse(read('test/integration/docker-compose.yml')).services.redis.image;
+		const override = parse(read('test/integration/docker-compose.yml')).services.redis.image;
+		const redis = /^\$\{[A-Z_]+:-(.+)\}$/.exec(override)?.[1] ?? override;
 		expect(read('scripts/smoke.js')).toContain("'" + redis + "'");
-		expect(parse(read('test/integration/docker-compose.cluster.yml')).services['redis-node-0'].image).toBe(redis);
+		expect(parse(read('test/integration/docker-compose.cluster.yml')).services['redis-node-0'].image).toBe(override);
 	});
 });

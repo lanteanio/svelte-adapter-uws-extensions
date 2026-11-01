@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
@@ -61,7 +62,7 @@ describe('session erasure index on a real server', () => {
 		expect(await client.redis.pttl(index)).toBeGreaterThan(await client.redis.pttl(client.key('sess:tok')));
 	});
 
-	it('adds no whole-key TTL to a per-field index', async () => {
+	it.skipIf(!hashFieldTtl)('adds no whole-key TTL to a per-field index', async () => {
 		const sessions = createDistributedSession(client, options);
 		await sessions.set('tok', { userId: 'target' });
 		expect(await client.redis.pttl(client.key('sess:byuser:target'))).toBe(-1);

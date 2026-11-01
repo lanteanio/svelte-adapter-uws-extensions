@@ -1,3 +1,4 @@
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -24,7 +25,7 @@ function busClient(keyPrefix) {
 	};
 }
 
-it.each([false, true])('delivers after a multi-channel admission changes followers (restore=%s)', async restore => {
+it.skipIf(!shardedPubsub).each([false, true])('delivers after a multi-channel admission changes followers (restore=%s)', async restore => {
 	const client = busClient('inttest-multichannel:');
 	const subscriptions = new Map(), unsubscriptions = new Map();
 	const channel = topic => client.key('uws:sharded:' + topic);

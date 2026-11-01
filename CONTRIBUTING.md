@@ -72,7 +72,7 @@ The table below is generated from `package.json` and `.github/workflows/`.
 the workflow, run `node scripts/check-contributor-map.js --write` and inspect the diff.
 
 <!-- verification-inventory:start -->
-Hosted jobs: `dependencies`, `external-links`, `backend`, `pack`, `verify`, `publish`, `suite`, `onboarding`.
+Hosted jobs: `dependencies`, `external-links`, `support`, `backend`, `ntp`, `pack`, `verify`, `publish`, `support`, `suite`, `onboarding`.
 
 | Command | Script expansion | Coverage |
 |---|---|---|
@@ -196,6 +196,13 @@ For a client update, run the dependency checks above, the unit suite and affecte
 real-backend lanes. Redis client changes also exercise Cluster reconnects,
 subscription recovery, bounded queues and command deadlines. Recheck any private
 client integration seam and retain hot-path benchmark evidence before release.
+
+## Supported CI combinations
+
+The [CI support matrix](./docs/ci-support.md) lists the Node, client and server
+lines exercised on pull requests and in scheduled runs. The dated support table
+in `test/support-matrix.json` generates the workflow matrices; `npm run check`
+refuses a stale table, EOL line, unpinned image or missing workflow lane.
 
 ## Backend setup and isolation
 

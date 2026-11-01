@@ -1,3 +1,4 @@
+import { shardedPubsub } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/sharded-pubsub against a real Redis 7 server.
  *
@@ -44,7 +45,7 @@ async function waitFor(fn, timeoutMs = 2000) {
 // `node.ssubscribe()` works and delivers `smessage`. flushRelay routes each
 // SPUBLISH to that same owning node. On standalone there is no shard topology
 // and it degenerates to global pub/sub.
-const describeIntegration = describe;
+const describeIntegration = describe.skipIf(!shardedPubsub);
 
 describeIntegration('redis sharded pubsub bus (integration)', () => {
 	let client;

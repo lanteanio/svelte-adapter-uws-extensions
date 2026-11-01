@@ -1,3 +1,4 @@
+import { supportedBus } from '../helpers/capabilities.js';
 /**
  * An asymmetric partition between two bus instances, against a real Redis
  * server and, with INTEGRATION_BACKEND=cluster, a real Redis Cluster, for the
@@ -22,7 +23,7 @@ const recovered = (platform) => platform.published.filter((f) => f.topic === '__
 const refetches = (platform) => recovered(platform).filter((f) => f.data.recovery?.refetch === true);
 const data = (platform, topic) => platform.published.filter((f) => f.topic === topic).map((f) => f.data);
 
-for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createShardedBus]]) {
+for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createShardedBus]].filter(supportedBus)) {
 	it(`${name} bus asks the clients on both sides of an asymmetric partition to refetch once it heals`, async () => {
 		const admin = createBackendClient();
 		await admin.redis.ping();

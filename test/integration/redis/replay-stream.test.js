@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/replay-stream against a real Redis 7 server.
  *
@@ -366,7 +367,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			expect(b.isDuplicate).toBe(false);
 		});
 
-		it('sets a per-field TTL on the dedup entry when idempotencyTtl is non-zero', async () => {
+		it.skipIf(!hashFieldTtl)('sets a per-field TTL on the dedup entry when idempotencyTtl is non-zero', async () => {
 			const r = createReplay(client, { storage: 'stream', size: 50, idempotencyTtl: 60 });
 			await r.publishIdempotent(platform, 'chat', 'created', { id: 1 }, {
 				producerId: 'p1', requestId: 'r1'

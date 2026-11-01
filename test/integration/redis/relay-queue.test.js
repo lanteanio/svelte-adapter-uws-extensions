@@ -1,3 +1,4 @@
+import { supportedBus } from '../helpers/capabilities.js';
 import { expect, it, vi } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
@@ -5,7 +6,7 @@ import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
-for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]]) {
+for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]].filter(supportedBus)) {
 	it.each(['publish', 'publishBatched'])(`${name} delivers one large configured envelope remotely via %s`, async (method) => {
 		const sender = createBackendClient(), receiver = createBackendClient();
 		const channel = 'inttest-large-relay:' + name + ':' + method;
@@ -30,7 +31,7 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 
 for (const [name, factory, prefix] of [
 	['standard', createPubSubBus, 'pubsub'], ['sharded', createShardedBus, 'sharded_pubsub']
-]) it(`${name} bounds a real relay burst and preserves accepted per-channel order across chunks`, async () => {
+].filter(supportedBus)) it(`${name} bounds a real relay burst and preserves accepted per-channel order across chunks`, async () => {
 	const sender = createBackendClient(), receiver = createBackendClient();
 	const channel = 'inttest-bounded-relay:' + name;
 	const options = { channel, channelPrefix: channel + ':', shardKey: topic => topic };

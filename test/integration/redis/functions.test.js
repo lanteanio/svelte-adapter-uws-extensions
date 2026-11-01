@@ -1,3 +1,4 @@
+import { shardedPubsub } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/functions against a real Redis 7 server.
  *
@@ -51,7 +52,7 @@ async function deleteLib(client, name) {
 // Runs on both backends: load() / delete() fan FUNCTION LOAD / FUNCTION DELETE
 // across every cluster master, so an FCALL routed to any master resolves the
 // function. The one multi-key FCALL below hash-tags its keys to co-locate them.
-const describeIntegration = describe;
+const describeIntegration = describe.skipIf(!shardedPubsub);
 
 describeIntegration('redis function library (integration)', () => {
 	let client;

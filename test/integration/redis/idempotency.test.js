@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/idempotency against a real Redis 7 server.
  *
@@ -237,7 +238,7 @@ describe('redis idempotency (integration)', () => {
 		});
 	});
 
-	describe('byuser index field TTL', () => {
+	describe.skipIf(!hashFieldTtl)('byuser index field TTL', () => {
 		// Proves the HPEXPIRE call shape against the real server (the mock
 		// cannot catch an argument-order mistake the server would reject).
 		// The Valkey tiers re-run this on a real Valkey 9.0+.

@@ -1,3 +1,4 @@
+import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/registry against a real Redis 7 server.
  *
@@ -457,7 +458,7 @@ describe('redis connection registry (integration)', () => {
 	// hash tag, so they co-locate on one slot and the 2-key eval stays on a single
 	// node (no CROSSSLOT). The registry's own state is single-key and its routing is
 	// cluster-wide pub/sub, so this composition runs on both backends.
-	describe('composition with presence (no key / channel collision)', () => {
+	describe.skipIf(!hashFieldTtl)('composition with presence (no key / channel collision)', () => {
 		it('registry attrs route a sendTo to a user who is also in a presence room on the owning instance', async () => {
 			// Both modules share one RedisClient (same keyPrefix). Registry
 			// owns conns:* and __push:* / __registry-events; presence owns

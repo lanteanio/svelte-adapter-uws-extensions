@@ -1,3 +1,4 @@
+import { supportedBus } from '../helpers/capabilities.js';
 import { expect, it, vi } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
@@ -8,7 +9,7 @@ import { mockPlatform } from '../../helpers/mock-platform.js';
 for (const [name, factory, prefix, command] of [
 	['standard', createPubSubBus, 'pubsub', 'publish'],
 	['sharded', createShardedBus, 'sharded_pubsub', 'spublish']
-]) it(`${name} counts real Redis refusals and subsequent successful relays`, async () => {
+].filter(supportedBus)) it(`${name} counts real Redis refusals and subsequent successful relays`, async () => {
 	const admin = createBackendClient();
 	await admin.redis.ping();
 	const nodes = isClusterBackend() ? admin.redis.nodes('all') : [admin.redis];
