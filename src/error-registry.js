@@ -79,6 +79,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	RATELIMIT_PROXY_COLLAPSE: 'EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE',
 	REGISTRY_SUBSCRIBER: 'EXTENSIONS-ERR-REGISTRY-SUBSCRIBER',
 	SHARDED_SUBSCRIBER: 'EXTENSIONS-ERR-SHARDED-SUBSCRIBER',
+	SHARDED_SUBSCRIBER_ENDED: 'EXTENSIONS-ERR-SHARDED-SUBSCRIBER-ENDED',
 	SHARDED_CHANNEL_RECONCILE: 'EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE',
 	SHARDED_RECONCILE: 'EXTENSIONS-ERR-SHARDED-RECONCILE',
 	SHARDED_HEALTH_CHANNEL: 'EXTENSIONS-ERR-SHARDED-HEALTH-CHANNEL',
@@ -122,6 +123,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	REDIS_SUBSCRIBER_UNREACHABLE: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE',
 	PUBSUB_SUBSCRIBER: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER',
 	PUBSUB_SUBSCRIBE: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBE',
+	PUBSUB_SUBSCRIBER_ENDED: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED',
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
 	AGGREGATE_GENERATION_CONNECTION: 'EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION',
 	CRDT_SUBSCRIBE: 'EXTENSIONS-ERR-CRDT-SUBSCRIBE',
@@ -675,6 +677,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-subscriber'
 	}),
 	direct({
+		id: EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER_ENDED,
+		event: 'redis.sharded-pubsub.subscriber.ended', component: 'runtime.redis.sharded-pubsub', severity: 'error',
+		problemPrefix: 'A sharded pub/sub subscriber connection ended for good.',
+		cause: 'A connection that holds shard channels ended and will not reconnect. On a standalone server it is the bus\'s subscriber, whose retryStrategy gave up after a disconnect (CLIENT KILL, a server restart, a network failure) or which was closed. On a Redis Cluster it is the connection to one master, which never reconnects: the master dropped it, restarted, failed over or was removed, or the connection stopped answering PINGs and was closed; the master attribute is that master\'s node id. On a cluster it is reported only for a connection that held channels.',
+		consequence: 'Messages on the channels it held do not reach this instance until they are subscribed again; local publishes are unaffected. Reported once per failure streak.',
+		automaticRecovery: 'On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel\'s owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes re-arms this report.',
+		nextAction: 'Check Redis connectivity and, on a cluster, the health of the master the master attribute names. On a standalone server, give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.',
+		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-subscriber-ended'
+	}),
+	direct({
 		id: EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE,
 		event: 'redis.sharded-pubsub.channel-reconcile.failed', component: 'runtime.redis.sharded-pubsub', severity: 'error',
 		problemPrefix: 'A sharded pub/sub channel could not be re-subscribed on its new owner.',
@@ -1103,6 +1115,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds re-arms this report.',
 		nextAction: 'Check Redis connectivity and that the Redis user may SUBSCRIBE to the bus channel.',
 		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscribe'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER_ENDED,
+		event: 'redis.pubsub.subscriber.ended', component: 'runtime.redis.pubsub', severity: 'error',
+		problemPrefix: 'The pub/sub bus subscriber connection ended for good.',
+		cause: 'The dedicated connection that receives relayed publishes from other instances ended and will not reconnect: the retryStrategy of the Redis client gave up after a disconnect (CLIENT KILL, a server restart, a network failure), or the connection was closed. On a Redis Cluster, the Cluster subscriber ended because clusterRetryStrategy gave up.',
+		consequence: 'Publishes from other instances do not reach this instance until a new subscriber holds the channel; local publishes are unaffected, and the bus reports itself inactive meanwhile. Reported once per failure streak; a failed activation in the same streak is not reported again as EXTENSIONS-ERR-PUBSUB-SUBSCRIBE.',
+		automaticRecovery: 'The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds re-arms this report.',
+		nextAction: 'Check Redis connectivity, and give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.',
+		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscriber-ended'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.CRDT_SUBSCRIBER,

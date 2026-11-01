@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 93 diagnostic events. Each is one canonical line
+- 95 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -78,6 +78,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE](#extensions-err-ratelimit-proxy-collapse) | `redis.ratelimit.proxy-collapse-risk` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.ratelimit event=redis.ratelimit.proxy-collapse-risk severity=warn] A private or loopback rate-limit key was denied while no trusted address header is configured.` |
 | [EXTENSIONS-ERR-REGISTRY-SUBSCRIBER](#extensions-err-registry-subscriber) | `redis.registry.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.subscriber.failed severity=error] The connection-registry subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-SHARDED-SUBSCRIBER](#extensions-err-sharded-subscriber) | `redis.sharded-pubsub.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.subscriber.failed severity=error] A sharded pub/sub subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-SHARDED-SUBSCRIBER-ENDED](#extensions-err-sharded-subscriber-ended) | `redis.sharded-pubsub.subscriber.ended` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.subscriber.ended severity=error] A sharded pub/sub subscriber connection ended for good.` |
 | [EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE](#extensions-err-sharded-channel-reconcile) | `redis.sharded-pubsub.channel-reconcile.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.channel-reconcile.failed severity=error] A sharded pub/sub channel could not be re-subscribed on its new owner.` |
 | [EXTENSIONS-ERR-SHARDED-HEALTH-CHANNEL](#extensions-err-sharded-health-channel) | `redis.sharded-pubsub.health-channel.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.health-channel.failed severity=error] A sharded pub/sub bus with a breaker could not subscribe the shard channel of its health topic.` |
 | [EXTENSIONS-ERR-SHARDED-RECONCILE](#extensions-err-sharded-reconcile) | `redis.sharded-pubsub.reconcile.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.reconcile.failed severity=error] Sharded pub/sub reconciliation could not refresh slot ownership.` |
@@ -121,6 +122,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE](#extensions-err-redis-subscriber-unreachable) | `redis.subscriber.unreachable` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.unreachable severity=error] No node of the Redis Cluster accepted a subscriber connection.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber) | `redis.pubsub.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.failed severity=error] The pub/sub bus subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe) | `redis.pubsub.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.` |
+| [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended) | `redis.pubsub.subscriber.ended` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection) | `redis.aggregate-generations.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber) | `redis.smooth.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.` |
@@ -141,7 +143,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 93 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 95 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -185,6 +187,7 @@ Indexed events:
 - `redis.ratelimit.proxy-collapse-risk` - [EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE](#extensions-err-ratelimit-proxy-collapse)
 - `redis.registry.subscriber.failed` - [EXTENSIONS-ERR-REGISTRY-SUBSCRIBER](#extensions-err-registry-subscriber)
 - `redis.sharded-pubsub.subscriber.failed` - [EXTENSIONS-ERR-SHARDED-SUBSCRIBER](#extensions-err-sharded-subscriber)
+- `redis.sharded-pubsub.subscriber.ended` - [EXTENSIONS-ERR-SHARDED-SUBSCRIBER-ENDED](#extensions-err-sharded-subscriber-ended)
 - `redis.sharded-pubsub.channel-reconcile.failed` - [EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE](#extensions-err-sharded-channel-reconcile)
 - `redis.sharded-pubsub.health-channel.failed` - [EXTENSIONS-ERR-SHARDED-HEALTH-CHANNEL](#extensions-err-sharded-health-channel)
 - `redis.sharded-pubsub.reconcile.failed` - [EXTENSIONS-ERR-SHARDED-RECONCILE](#extensions-err-sharded-reconcile)
@@ -228,6 +231,7 @@ Indexed events:
 - `redis.subscriber.unreachable` - [EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE](#extensions-err-redis-subscriber-unreachable)
 - `redis.pubsub.subscriber.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber)
 - `redis.pubsub.subscribe.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe)
+- `redis.pubsub.subscriber.ended` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended)
 - `redis.crdt.subscriber.failed` - [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber)
 - `redis.aggregate-generations.connection.failed` - [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection)
 - `redis.smooth.subscriber.failed` - [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber)
@@ -853,6 +857,18 @@ the stable ID tag on the line):
 - **Runtime help:** `docs/errors.md#extensions-err-sharded-subscriber`
 - **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
 
+<a id="extensions-err-sharded-subscriber-ended"></a>
+## `EXTENSIONS-ERR-SHARDED-SUBSCRIBER-ENDED`
+
+- **Code/event:** `redis.sharded-pubsub.subscriber.ended`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.subscriber.ended severity=error] A sharded pub/sub subscriber connection ended for good.`
+- **Cause:** A connection that holds shard channels ended and will not reconnect. On a standalone server it is the bus's subscriber, whose retryStrategy gave up after a disconnect (CLIENT KILL, a server restart, a network failure) or which was closed. On a Redis Cluster it is the connection to one master, which never reconnects: the master dropped it, restarted, failed over or was removed, or the connection stopped answering PINGs and was closed; the master attribute is that master's node id. On a cluster it is reported only for a connection that held channels.
+- **Consequence:** Messages on the channels it held do not reach this instance until they are subscribed again; local publishes are unaffected. Reported once per failure streak.
+- **Automatic recovery:** On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel's owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes re-arms this report.
+- **Next action:** Check Redis connectivity and, on a cluster, the health of the master the master attribute names. On a standalone server, give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.
+- **Runtime help:** `docs/errors.md#extensions-err-sharded-subscriber-ended`
+- **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
+
 <a id="extensions-err-sharded-channel-reconcile"></a>
 ## `EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE`
 
@@ -1373,6 +1389,18 @@ the stable ID tag on the line):
 - **Automatic recovery:** The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds re-arms this report.
 - **Next action:** Check Redis connectivity and that the Redis user may SUBSCRIBE to the bus channel.
 - **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscribe`
+- **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
+
+<a id="extensions-err-pubsub-subscriber-ended"></a>
+## `EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED`
+
+- **Code/event:** `redis.pubsub.subscriber.ended`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.`
+- **Cause:** The dedicated connection that receives relayed publishes from other instances ended and will not reconnect: the retryStrategy of the Redis client gave up after a disconnect (CLIENT KILL, a server restart, a network failure), or the connection was closed. On a Redis Cluster, the Cluster subscriber ended because clusterRetryStrategy gave up.
+- **Consequence:** Publishes from other instances do not reach this instance until a new subscriber holds the channel; local publishes are unaffected, and the bus reports itself inactive meanwhile. Reported once per failure streak; a failed activation in the same streak is not reported again as EXTENSIONS-ERR-PUBSUB-SUBSCRIBE.
+- **Automatic recovery:** The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds re-arms this report.
+- **Next action:** Check Redis connectivity, and give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.
+- **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscriber-ended`
 - **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
 
 <a id="extensions-err-crdt-subscriber"></a>

@@ -861,6 +861,7 @@ export function createPubSubBus(client, options = {}) {
 		subscriber = sub;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER, { error: err }));
 		sub.on('message', (ch, message) => receive(sub, ch, message));
+		sub.on('end', () => subscriberEnded(sub));
 		// A reconnect drops the subscription without an 'end': whatever peers
 		// published until the channel is restored never arrives.
 		sub.on(SUBSCRIBER_RESTORING, () => {
@@ -877,6 +878,9 @@ export function createPubSubBus(client, options = {}) {
 		let outcome;
 		try {
 			outcome = await Promise.race([sub.subscribe(channel).then(() => SUBSCRIBED), cancelled]);
+			if (!self.cancelled && typeof sub.status === 'string' && sub.status !== 'ready') {
+				throw operationError('REDIS_CONNECTION_CLOSED', 'pubsub bus: subscriber disconnected during activation');
+			}
 		} catch (err) {
 			b?.failure(err);
 			if (self.cancelled) throw deactivatedError();
@@ -897,11 +901,14 @@ export function createPubSubBus(client, options = {}) {
 		attempt = null;
 		active = true;
 		activation = null;
-		// Connections served while activation kept failing missed what peers
+		// Connections served while activation kept failing, or while no
+		// subscriber held the channel after one ended, missed what peers
 		// published meanwhile.
 		if (activateFailing) {
 			hints?.lostInbound();
+			hints?.restoreEnded();
 			gapNotices.lostInbound();
+			gapNotices.restoreEnded();
 		}
 		activateFailing = false;
 		stopRetry();
@@ -913,6 +920,26 @@ export function createPubSubBus(client, options = {}) {
 
 	function deactivatedError() {
 		return operationError('BUS_DEACTIVATED', 'pubsub bus: deactivated during activation');
+	}
+
+	// The active subscriber ended for good: its retry strategy gave up, or
+	// something closed it. ioredis does not reconnect it, so the bus is no
+	// longer active and activates again on the retry timer, with a fresh
+	// connection. Until one holds the channel, nothing peers publish arrives,
+	// and no refetch is announced; the activation that succeeds asks for one.
+	// An end during an activation is that activation's failure.
+	function subscriberEnded(sub) {
+		if (subscriber !== sub || !active) return;
+		subscriber = null;
+		active = false;
+		hints?.restoreStarted();
+		gapNotices.restoreStarted();
+		if (!activateFailing) {
+			activateFailing = true;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER_ENDED);
+		}
+		retryMs = retryMs === 0 ? ACTIVATE_RETRY_MIN_MS : Math.min(retryMs * 2, ACTIVATE_RETRY_MAX_MS);
+		scheduleRetry(retryMs);
 	}
 
 	// Start an activation that overlapping activate() calls share.

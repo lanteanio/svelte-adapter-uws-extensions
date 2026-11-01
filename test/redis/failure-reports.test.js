@@ -1746,7 +1746,7 @@ describe('cluster-only failure paths', () => {
 			expect(clock.pending().map((t) => t.ms)).toEqual([1000, 10000]);
 			await clock.fire();
 			expect(owner.status).toBe('end');
-			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT]);
+			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT, EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER_ENDED]);
 			expect(sink.records[0].attributes).toEqual({ owner: 'sharded-pubsub', master: 'node-a', timeoutMs: 10000 });
 			expect(cluster.redis.refreshSlotsCache).toHaveBeenCalledTimes(1);
 			// The reconciliation its end scheduled opens a new connection to the

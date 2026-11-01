@@ -277,6 +277,13 @@ export function createShardedBus(client, options = {}) {
 	let slotRanges = null;
 	let subReady = false;
 	let shardStateTimer = null;
+	// The replacement of a standalone subscriber that ended, and its backoff.
+	/** @type {any} */
+	let reopenTimer = null;
+	let reopenRetryMs = 0;
+	let reopenAttempt = null;
+	// A subscriber connection ended since the last restore that completed.
+	let subscriberEndReported = false;
 	let active = false;
 	let stopDashboard = null;
 	function startDashboard() {
@@ -938,7 +945,12 @@ export function createShardedBus(client, options = {}) {
 			channelNode.delete(channel);
 			lost = true;
 		}
-		if (lost) scheduleReconcile();
+		if (!lost) return;
+		// Nothing peers publish on those channels arrives until they are
+		// subscribed again, and no refetch is announced before.
+		hints?.restoreStarted();
+		reportSubscriberEnded({ master: id });
+		scheduleReconcile();
 	}
 
 	// The node id owning a slot, from the cached slot map (null if unknown). The
@@ -1164,6 +1176,7 @@ export function createShardedBus(client, options = {}) {
 				if (generation !== subGeneration) return;
 				if (complete) {
 					reconcileRetryMs = 0;
+					subscriberEndReported = false;
 					hints?.restoreEnded();
 					return;
 				}
@@ -1292,25 +1305,183 @@ export function createShardedBus(client, options = {}) {
 			if (generation !== subGeneration) return;
 			watchShardState(generation);
 		} else {
-			const sub = openSubscriber(client, 'sharded-pubsub');
-			subStandalone = sub;
-			sub.on('error', subOnError);
-			sub.on('smessage', (ch, message) => {
-				if (subStandalone === sub) handleSMessage(ch, message);
-			});
-			sub.on(SUBSCRIBER_RESTORING, () => {
-				if (subStandalone !== sub) return;
-				hints?.restoreStarted();
-				gapEverywhere = true;
-				gapNotices.restoreStarted();
-			});
-			sub.on(SUBSCRIBER_RESTORED, () => {
-				if (subStandalone !== sub) return;
-				hints?.restoreEnded();
-				gapNotices.restoreEnded();
-			});
+			openStandalone();
 		}
 		subReady = true;
+	}
+
+	function openStandalone() {
+		const sub = openSubscriber(client, 'sharded-pubsub');
+		subStandalone = sub;
+		sub.on('error', subOnError);
+		sub.on('smessage', (ch, message) => {
+			if (subStandalone === sub) handleSMessage(ch, message);
+		});
+		sub.on('end', () => standaloneEnded(sub));
+		sub.on(SUBSCRIBER_RESTORING, () => {
+			if (subStandalone !== sub) return;
+			hints?.restoreStarted();
+			gapEverywhere = true;
+			gapNotices.restoreStarted();
+		});
+		// A replacement's own restore does not end the restore of the channels
+		// the ended connection held; restoredStandalone() does.
+		sub.on(SUBSCRIBER_RESTORED, () => {
+			if (subStandalone !== sub || subscriberEndReported) return;
+			hints?.restoreEnded();
+			gapNotices.restoreEnded();
+		});
+		return sub;
+	}
+
+	// A subscriber connection ended with channels on it: reported once per
+	// streak, which a restore that completes ends.
+	function reportSubscriberEnded(attributes) {
+		if (subscriberEndReported) return;
+		subscriberEndReported = true;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER_ENDED, attributes ? { attributes } : undefined);
+	}
+
+	// The standalone subscriber ended for good: its retry strategy gave up, or
+	// something closed it, and ioredis does not reconnect it. It stays in place
+	// until a fresh connection replaces it, so a follow meanwhile fails at once
+	// instead of waiting, and the replacement subscribes every channel the bus
+	// holds. Until it has, nothing peers publish on them arrives, and no
+	// refetch is announced; the restore that completes asks for one.
+	function standaloneEnded(sub) {
+		if (subStandalone !== sub || !subReady) return;
+		cancelReopen();
+		hints?.restoreStarted();
+		gapEverywhere = true;
+		gapNotices.restoreStarted();
+		reportSubscriberEnded(null);
+		scheduleReopen();
+	}
+
+	function scheduleReopen() {
+		if (reopenTimer !== null) return;
+		reopenRetryMs = reopenRetryMs === 0 ? RECONCILE_RETRY_FIRST_MS : Math.min(reopenRetryMs * 2, RECONCILE_RETRY_MAX_MS);
+		const generation = subGeneration;
+		reopenTimer = setTimer(() => {
+			reopenTimer = null;
+			if (generation === subGeneration && subReady) reopenStandalone();
+		}, reopenRetryMs);
+		reopenTimer.unref?.();
+	}
+
+	function cancelReopen() {
+		const pending = reopenAttempt;
+		reopenAttempt = null;
+		pending?.release();
+	}
+
+	function reopenStandalone() {
+		let release;
+		try {
+			release = guardBreaker(b);
+		} catch {
+			scheduleReopen();
+			return;
+		}
+		const generation = subGeneration;
+		const self = { release };
+		reopenAttempt = self;
+		let sub;
+		try {
+			sub = subStandalone?.status === 'end' || !subStandalone ? openStandalone() : subStandalone;
+		} catch {
+			// No command reached Redis, so return the admission without a verdict.
+			cancelReopen();
+			scheduleReopen();
+			return;
+		}
+		const channels = [...subscribedChannels];
+		if (channels.length === 0) {
+			cancelReopen();
+			restoredStandalone();
+			return;
+		}
+		// A refused channel must not keep the others silent. Keep this connection
+		// and retry the current desired channels, so an unfollow is never undone.
+		resubscribeStandalone(sub, channels, generation).then(({ sent, accepted, refused }) => {
+			if (reopenAttempt !== self) return;
+			reopenAttempt = null;
+			if (generation !== subGeneration || subStandalone !== sub || sub.status === 'end') {
+				release();
+				return;
+			}
+			if (typeof sub.status === 'string' && sub.status !== 'ready') {
+				release();
+				scheduleReopen();
+				return;
+			}
+			const failed = refused.find((entry) => subscribedChannels.has(entry.channel));
+			if (failed) {
+				if (sent) b?.failure(failed.reason);
+				else release();
+				if (generation === subGeneration && subStandalone === sub) scheduleReopen();
+				return;
+			}
+			if (accepted) b?.success();
+			else release();
+			if (generation !== subGeneration || subStandalone !== sub) return;
+			if (typeof sub.status === 'string' && sub.status !== 'ready') {
+				if (sub.status !== 'end') scheduleReopen();
+				return;
+			}
+			mResubscribes?.inc(accepted);
+			restoredStandalone();
+		});
+	}
+
+	// Subscribe `channels` on a replacement subscriber in batches of at most
+	// MAX_SHARD_SUB_CHUNK, one after another. Redis refuses a whole SSUBSCRIBE
+	// for one channel it refuses, so a refused batch is split until the
+	// channels it accepts are held and each refused one is named. A channel
+	// released meanwhile is skipped. `sent` says whether any command reached
+	// the connection; a connection that closed or went down stops the rest.
+	async function resubscribeStandalone(sub, channels, generation) {
+		const outcome = { sent: false, accepted: 0, refused: /** @type {Array<{ channel: string, reason: unknown }>} */ ([]) };
+		const current = () => generation === subGeneration && subStandalone === sub;
+		const up = () => typeof sub.status !== 'string' || sub.status === 'ready';
+		async function restoreSlice(slice) {
+			const wanted = slice.filter((channel) => subscribedChannels.has(channel));
+			if (wanted.length === 0) return;
+			try {
+				const reply = sub.ssubscribe(...wanted);
+				outcome.sent = true;
+				await reply;
+				outcome.accepted += wanted.length;
+				return;
+			} catch (reason) {
+				if (wanted.length === 1) {
+					outcome.refused.push({ channel: wanted[0], reason });
+					return;
+				}
+			}
+			if (!current() || !up()) return;
+			const mid = wanted.length >> 1;
+			await restoreSlice(wanted.slice(0, mid));
+			if (!current() || !up()) return;
+			await restoreSlice(wanted.slice(mid));
+		}
+		for (let i = 0; i < channels.length; i += MAX_SHARD_SUB_CHUNK) {
+			if (!current() || (i > 0 && !up())) break;
+			await restoreSlice(channels.slice(i, i + MAX_SHARD_SUB_CHUNK));
+		}
+		return outcome;
+	}
+
+	function restoredStandalone() {
+		reopenRetryMs = 0;
+		subscriberEndReported = false;
+		hints?.lostInbound();
+		hints?.restoreEnded();
+		// Every followed topic missed what peers published while no connection
+		// held its channel.
+		gapEverywhere = true;
+		gapNotices.lostInbound();
+		gapNotices.restoreEnded();
 	}
 
 	async function subSubscribe(channels) {
@@ -1357,12 +1528,16 @@ export function createShardedBus(client, options = {}) {
 	function subClose() {
 		subOpen = false;
 		subGeneration++;
+		cancelReopen();
 		if (shardStateTimer !== null) { clearTimer(shardStateTimer); shardStateTimer = null; }
 		shardStateCursor = null;
 		if (detachClusterEvents !== null) {
 			detachClusterEvents();
 			detachClusterEvents = null;
 		}
+		if (reopenTimer !== null) { clearTimer(reopenTimer); reopenTimer = null; }
+		reopenRetryMs = 0;
+		subscriberEndReported = false;
 		topologyRefresh = null;
 		if (reconcileTimer !== null) {
 			clearTimer(reconcileTimer);
