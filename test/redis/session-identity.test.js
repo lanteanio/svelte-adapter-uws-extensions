@@ -102,9 +102,10 @@ it('counts a failed coverage renewal on the breaker', async () => {
 	expect(breaker.state).toBe('broken');
 });
 
-it('renews with a plain SET on a server without PEXPIRE GT', async () => {
+it('creates coverage without repeating SET on a server without PEXPIRE GT', async () => {
 	const legacy = createDistributedSession(client, { ttlMs: 400 });
 	const pexpire = client.redis.pexpire;
+	const renewals = watchRenewals();
 	let calls = 0;
 	client.redis.pexpire = async function (key, ...args) {
 		if (key !== coverageKey()) return pexpire.call(this, key, ...args);
@@ -114,15 +115,79 @@ it('renews with a plain SET on a server without PEXPIRE GT', async () => {
 	try {
 		await legacy.set('a', { v: 1 });
 		expect(await client.redis.pttl(coverageKey())).toBeGreaterThan(500);
+		expect(renewals.renewals).toBe(1);
 		await client.redis.del(coverageKey());
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		await legacy.set('b', { v: 1 });
 		await legacy.set('c', { v: 1 });
 	} finally {
 		client.redis.pexpire = pexpire;
+		renewals.restore();
 	}
 	expect(calls).toBe(1);
 	expect(await client.redis.exists(coverageKey())).toBe(1);
+});
+
+it('extends existing coverage on a bounded watched connection when a pre-7 server refuses the script', async () => {
+	await client.redis.set(coverageKey(), '{"legacyActive":true}', 'PX', 100);
+	const pexpire = client.redis.pexpire;
+	client.redis.pexpire = async function (key, ...args) {
+		if (key === coverageKey() && args.includes('GT')) throw new Error("ERR wrong number of arguments for 'pexpire' command");
+		return pexpire.call(this, key, ...args);
+	};
+	const evaluate = client.redis.eval;
+	let scripts = 0;
+	client.redis.eval = async function (lua, ...args) {
+		if (String(lua).includes('SESSION_EXTEND_COVERAGE')) {
+			scripts++;
+			throw new Error("NOPERM User has no permissions to run the 'evalsha' command");
+		}
+		return evaluate.call(this, lua, ...args);
+	};
+	const connections = [];
+	client.duplicate = (options) => {
+		const connection = {
+			options,
+			on() { return connection; },
+			connect: async () => {},
+			disconnect() { connection.closed = true; },
+			watch: async () => 'OK',
+			pttl: (key) => client.redis.pttl(key),
+			multi: () => {
+				const queued = [];
+				return {
+					pexpire(key, ttl) { queued.push(() => client.redis.pexpire(key, ttl)); },
+					set(...args) { queued.push(() => client.redis.set(...args)); },
+					exec: async () => Promise.all(queued.map(async (run) => [null, await run()]))
+				};
+			}
+		};
+		connections.push(connection);
+		return connection;
+	};
+	const legacy = createDistributedSession(client, { ttlMs: 400 });
+	try {
+		await legacy.set('a', { v: 1 });
+		expect(await client.redis.pttl(coverageKey())).toBeGreaterThan(500);
+		expect(scripts).toBe(1);
+		expect(connections).toHaveLength(1);
+		expect(connections[0].options).toMatchObject({
+			enableOfflineQueue: false, retryStrategy: null, autoResendUnfulfilledCommands: false,
+			connectTimeout: 1_000, commandTimeout: 1_000
+		});
+		expect(connections[0].closed).toBe(true);
+		// The next renewal goes to the watched connection without the script,
+		// and leaves a longer lifetime another store set in place.
+		await client.redis.pexpire(coverageKey(), 1_000);
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		await legacy.set('b', { v: 1 });
+		expect(connections).toHaveLength(2);
+		expect(scripts).toBe(1);
+		expect(await client.redis.pttl(coverageKey())).toBeGreaterThan(700);
+	} finally {
+		client.redis.pexpire = pexpire;
+		client.redis.eval = evaluate;
+	}
 });
 
 describe('purgeUser on Redis 6 (perField === false)', () => {

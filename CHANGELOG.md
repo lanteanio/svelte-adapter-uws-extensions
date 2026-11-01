@@ -130,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redis 6 session writers preserve longer erasure coverage deadlines during concurrent renewals, including for writers without scripting permission.
 - Qualified session erasure keeps its fence for the full window when it falls back to a whole-key index TTL. The fallback runs on servers without hash-field expiry, and on newer ones while the server version is still unknown after a reconnect; there it now clears a field expiry an earlier purge left on the erasure counter, which ended the fence before the index key.
+- Session coverage renewal without scripting permission, on servers before Redis 7, uses a dedicated connection with one-second connect and command timeouts, no offline queue or command replay, and Sentinel discovery bounded the same way, and closes it when the client ends. Before, that connection inherited the client's own timeouts and Sentinel retries, so writes waiting on the renewal could wait longer.
 - Session logout removes the token from its owner index on Redis versions with whole-hash expiry.
 - Redis group membership and cursor snapshots use the clock of their Redis primary to decide peer expiry across workers.
 

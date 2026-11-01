@@ -1138,10 +1138,17 @@ without `forgetIdentity`. Such a store keeps the key alive with
 `SET <key> <value> NX PX <1.5 * ttlMs>` and `PEXPIRE <key> <1.5 * ttlMs> GT`,
 sent together in one round trip and needing no scripting permission, so a
 renewal only ever moves the expiry forward, whatever the renewing store's
-`ttlMs`. A server older than Redis 7 rejects `GT`; the store then renews with
-a plain `SET ... PX`, where a store with a shorter `ttlMs` on the same prefix
-can shorten what a longer one set, so on such a server stores sharing a prefix
-use one `ttlMs`. Before a write or TTL slide (`set`, `create`, the close-time persist, `touch`,
+`ttlMs`. A server older than Redis 7 rejects `GT`; after SET NX finds
+existing coverage, the store extends it with a keyed script that reads the
+remaining TTL first, so it preserves longer lifetimes too. A runtime role
+without scripting permission, whose script Redis refuses with `NOPERM`, renews
+with WATCH, PTTL and MULTI/EXEC on a short-lived dedicated connection pinned to
+the key's master instead, and then needs WATCH, PTTL, MULTI and EXEC as well as
+the ordinary session commands. Each such attempt adds up to three command
+round trips after connecting; contention retries at most eight times, and each
+connect or command has a one-second timeout. A slot move or connection loss
+fails the renewal without replaying a transaction on an unwatched connection.
+Before a write or TTL slide (`set`, `create`, the close-time persist, `touch`,
 a refreshing `get` or load) it waits for that SET when less than
 `1.25 * ttlMs` of the coverage it knows of is left, so a write delayed by up to
 `ttlMs / 4` still lands inside the coverage, and it sends the SET in the

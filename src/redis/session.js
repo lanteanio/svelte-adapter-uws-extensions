@@ -32,9 +32,10 @@
 
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { execMultiSlot, firstCommandError, isCluster, clusterTopology, keySlot } from '../shared/cluster.js';
+import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
 import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
+import { renewCoverageWithoutGT } from '../shared/redis-coverage.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
 import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
@@ -714,8 +715,10 @@ export function createDistributedSession(client, options = {}) {
 	//
 	// A renewal is `SET key value NX PX 1.5 * ttlMs` plus `PEXPIRE key
 	// 1.5 * ttlMs GT` when the server supports GT. Older servers use an
-	// atomic compare-and-extend, including for a client without scripting
-	// permission. A shorter-lived store cannot move another deadline back.
+	// atomic compare-and-extend script. A client without scripting permission
+	// uses WATCH and a bounded transaction on a short-lived dedicated
+	// connection instead (see renewCoverageWithoutGT). A shorter-lived store
+	// cannot move another deadline back.
 	//
 	// Before a write or slide the store awaits a renewal when its estimate of
 	// what is left falls under AWAIT_BELOW = 1.25 * ttlMs: the command is sent
@@ -761,38 +764,6 @@ export function createDistributedSession(client, options = {}) {
 		coverage = renewal;
 		return renewal;
 	}
-	// A no-EVAL ACL on a pre-7 server uses WATCH on a private connection.
-	// Pin the transaction to one primary without reconnect/replay: moving to
-	// another connection between WATCH and EXEC would lose the comparison.
-	async function extendWatched(key) {
-		let primary = redis;
-		if (isCluster(redis)) {
-			const address = redis.slots?.[keySlot((redis.options?.keyPrefix || '') + key)]?.[0];
-			primary = redis.nodes('master').find(node => node.options.host + ':' + node.options.port === address);
-			if (!primary) throw new Error('session: the coverage primary is unavailable');
-		}
-		const connection = primary.duplicate({
-			keyPrefix: redis.options?.keyPrefix || primary.options?.keyPrefix || '',
-			enableOfflineQueue: true, retryStrategy: null, reconnectOnError: null,
-			autoResendUnfulfilledCommands: false, maxRetriesPerRequest: 0
-		});
-		try {
-			for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
-				await connection.watch(key);
-				const remaining = Number(await connection.pttl(key));
-				if (remaining === -1 || remaining >= COVERAGE_TTL) return;
-				const tx = connection.multi();
-				if (remaining === -2) tx.set(key, COVERAGE_VALUE, 'PX', COVERAGE_TTL);
-				else tx.pexpire(key, COVERAGE_TTL);
-				const result = await tx.exec();
-				if (result === null) continue;
-				const error = firstCommandError(result);
-				if (error) throw error;
-				return;
-			}
-			throw new Error('session: the coverage changed during every renewal attempt');
-		} finally { connection.disconnect(); }
-	}
 	let gtUnsupported = false;
 	let scriptDenied = false;
 	async function extendLegacy(key) {
@@ -803,7 +774,7 @@ export function createDistributedSession(client, options = {}) {
 				scriptDenied = true;
 			}
 		}
-		await extendWatched(key);
+		await renewCoverageWithoutGT(client, key, COVERAGE_VALUE, COVERAGE_TTL);
 	}
 	async function sendRenewal() {
 		const started = monotonicNow();

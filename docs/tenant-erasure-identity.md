@@ -73,9 +73,16 @@ unknown:
   `sess:identity:v1:legacy-active` alive for `1.5 * ttlMs` on the server's
   clock, renewing it before its writes and slides with a `ttlMs / 4` margin,
   and purges report residue while the key exists, so for up to `1.5 * ttlMs`
-  after the last renewal. Redis 6 extends this key atomically with a keyed script.
-  A writer without scripting permission uses `WATCH`, `PTTL` and a private
-  transaction on the primary. The migration guide covers its memory policy, its
+  after the last renewal. Renewal never shortens another store's longer TTL.
+  Redis 7+ uses SET NX and PEXPIRE GT; an older server extends an existing
+  key atomically with a keyed script. A writer without scripting permission
+  uses a dedicated connection to the primary with `WATCH`, `PTTL` and
+  `MULTI`/`EXEC` instead, which needs those four commands, adds a connection
+  handshake and up to three command round trips per attempt only during
+  renewal, and makes at most eight attempts on contention with one-second
+  connect and command timeouts. A moved slot, closed connection or failed
+  renewal rejects the uncovered write. Covered writes and slides add no
+  transaction or round trip. The migration guide covers its memory policy, its
   Cluster dependency and how to end the window early. A legacy session still
   listed in the `forgetUserId` index of this user id is residue as well.
 - Redis registry: a `conns:<userId>` row written by `identify`.
