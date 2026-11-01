@@ -409,6 +409,25 @@ describe.each(cases)('%s', (factory, build, [typo, suggestion], invalid, valid) 
 	});
 });
 
+describe('qualified session identity options', () => {
+	it('recognizes the declared extractor while preserving its validation', () => {
+		const forgetIdentity = () => ({ tenantId: 'acme', userId: 'one' });
+		keep(createDistributedSession(redis, { forgetIdentity }));
+		expect(unknownWarnings()).toEqual([]);
+		expect(() => createDistributedSession(redis, { forgetIdentity: 'owner' })).toThrow('forgetIdentity must be a function');
+		expect(() => createDistributedSession(redis, { forgetIdentity, forgetUserId: () => 'one' })).toThrow('forgetUserId and forgetIdentity are mutually exclusive');
+		expect(unknownWarnings()).toEqual([]);
+	});
+
+	it('still warns once and suggests the declared key for a misspelling', () => {
+		for (let i = 0; i < 2; i++) keep(createDistributedSession(redis, { forgetIdentit: () => null }));
+		expect(unknownWarnings()).toEqual([
+			"[extensions] unknown createDistributedSession option(s): forgetIdentit (did you mean 'forgetIdentity'?) - " +
+			'not recognized by createDistributedSession and ignored. Check the spelling against the documented options (DistributedSessionOptions in redis/session.d.ts).'
+		]);
+	});
+});
+
 /**
  * Optional options whose own check is written `options.x !== undefined` (or
  * a destructuring default), which a null used to reach and fail. Each must
