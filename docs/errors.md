@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 81 diagnostic events. Each is one canonical line
+- 84 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -103,6 +103,9 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst) | `redis.sharded-pubsub.relay-batch.channel-burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.relay-batch.channel-burst severity=warn] The sharded Redis relay queue refused a new envelope at its retained entry or byte bound.` |
 | [EXTENSIONS-ERR-REDIS-DUPLICATES](#extensions-err-redis-duplicates) | `redis.client.duplicates.excessive` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.duplicates.excessive severity=warn] One Redis client has spawned more duplicate connections than a process should need.` |
 | [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback) | `redis.smooth.relay-owner.unresolved` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay-owner.unresolved severity=warn] The smooth relay channel owner could not be resolved; publishes are pinned to a fallback master.` |
+| [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing) | `redis.smooth.epoch.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.epoch.missing severity=error] A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.` |
+| [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed) | `redis.smooth.lease.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.lease.failed severity=error] A smooth ownership lease call failed at Redis.` |
+| [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap) | `prometheus.series.cap-reached` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.series.cap-reached severity=warn] A metric reached its maxSeries cap; new label sets for it are dropped.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
@@ -129,7 +132,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 81 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 84 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -198,6 +201,9 @@ Indexed events:
 - `redis.sharded-pubsub.relay-batch.channel-burst` - [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst)
 - `redis.client.duplicates.excessive` - [EXTENSIONS-ERR-REDIS-DUPLICATES](#extensions-err-redis-duplicates)
 - `redis.smooth.relay-owner.unresolved` - [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback)
+- `redis.smooth.epoch.missing` - [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing)
+- `redis.smooth.lease.failed` - [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed)
+- `redis.smooth.relay.backlog` - [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog)
 - `replay.resume.topics-truncated` - [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated)
 - `prometheus.series.cap-reached` - [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap)
 - `postgres.tasks.sweep.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep)
@@ -1133,6 +1139,42 @@ the stable ID tag on the line):
 - **Automatic recovery:** Delivery continues through the fallback master without intervention.
 - **Next action:** None if the cluster was resharding. On a stable cluster, check that every master is reachable from this instance.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-owner-fallback`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-epoch-missing"></a>
+## `EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`
+
+- **Code/event:** `redis.smooth.epoch.missing`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.epoch.missing severity=error] A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.`
+- **Cause:** svelte-realtime older than 0.6.0-next.92 drives the coordinator with boolean leases and epoch-less relays. The method attribute names the first such call.
+- **Consequence:** Each such call is refused: renewals answer null, releases answer false, and broadcasts, acks, sync replies and snapshot writes are not sent, so clustered live.smooth topics do not work. Reported once per coordinator.
+- **Automatic recovery:** None.
+- **Next action:** Upgrade svelte-realtime to 0.6.0-next.92 or later on every instance.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-epoch-missing`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-lease-failed"></a>
+## `EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`
+
+- **Code/event:** `redis.smooth.lease.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.lease.failed severity=error] A smooth ownership lease call failed at Redis.`
+- **Cause:** Redis rejected the acquire or renew script: the server is unreachable or out of memory, or the Redis user lacks EVALSHA/EVAL, TIME (called inside the acquire script) or the smooth:* key pattern. The method attribute names the call.
+- **Consequence:** svelte-realtime treats the failure as not owning: no instance starts ticking the topic, and an owner whose renewal failed stops. Reported once per failure streak.
+- **Automatic recovery:** The next acquire or renew that succeeds re-arms this report.
+- **Next action:** Check Redis connectivity, and that the Redis user may run scripts that call TIME and use keys matching smooth:*.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-lease-failed`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-relay-backlog"></a>
+## `EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG`
+
+- **Code/event:** `redis.smooth.relay.backlog`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.`
+- **Cause:** The topic's script call in flight did not settle (Redis slow, or reconnecting with the offline queue on) while its owner kept relaying. The frames and waiting attributes give the bound: waiting calls of up to frames frames each.
+- **Consequence:** Receivers miss the dropped updates and events: entity state catches up with the next update, one-shot events in the dropped frames are lost. Reported once until the topic's queue drains.
+- **Automatic recovery:** Relaying continues with the newest frames once the call in flight settles.
+- **Next action:** Check Redis latency and connectivity from this instance.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-relay-backlog`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 
 <a id="extensions-err-resume-topics-truncated"></a>

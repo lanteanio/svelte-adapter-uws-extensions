@@ -127,23 +127,59 @@ describe('smooth circuit-breaker settlement', () => {
 	for (const method of ['readSnapshot', 'writeSnapshot']) {
 		it(`closes a successful ${method} probe`, async () => {
 			const { breaker, coordinator } = await setup();
-			await coordinator[method]('__smooth:room', [{ state: 1 }]);
+			await coordinator[method]('__smooth:room', [{ state: 1 }], '7');
 			expect(breaker.state).toBe('healthy');
 			expect(breaker.success).toHaveBeenCalledOnce();
 			expect(breaker.failure).not.toHaveBeenCalled();
 		});
 		it(`reopens a failed ${method} probe`, async () => {
 			const { breaker, client, coordinator } = await setup();
-			vi.spyOn(client.redis, method === 'readSnapshot' ? 'get' : 'set').mockRejectedValueOnce(new Error('offline'));
-			await coordinator[method]('__smooth:room', []);
+			vi.spyOn(client.redis, method === 'readSnapshot' ? 'get' : 'eval').mockRejectedValueOnce(new Error('offline'));
+			await coordinator[method]('__smooth:room', [], '7');
 			expect(breaker.state).toBe('broken');
 			expect(breaker.failure).toHaveBeenCalledOnce();
 			expect(breaker.success).not.toHaveBeenCalled();
 		});
 	}
+	for (const fails of [false, true]) {
+		it(`settles a fenced relay probe once per script call with failure=${fails}`, async () => {
+			const { breaker, client, coordinator } = await setup();
+			const script = vi.spyOn(client.redis, 'eval');
+			if (fails) script.mockRejectedValueOnce(new Error('offline'));
+			for (let seq = 0; seq < 3; seq++) coordinator.relayBroadcast('__smooth:room', 'update', { seq }, undefined, seq, '7');
+			await drain();
+			expect(script).toHaveBeenCalledOnce();
+			expect(breaker.state).toBe(fails ? 'broken' : 'healthy');
+			expect(breaker.success).toHaveBeenCalledTimes(fails ? 0 : 1);
+			expect(breaker.failure).toHaveBeenCalledTimes(fails ? 1 : 0);
+		});
+	}
+	it('skips a fenced relay while the breaker refuses admission', async () => {
+		const { breaker, client, coordinator } = await setup();
+		breaker.failure(new Error('offline'));
+		const script = vi.spyOn(client.redis, 'eval');
+		coordinator.relayBroadcast('__smooth:room', 'update', {}, undefined, 0, '7');
+		await drain();
+		expect(script).not.toHaveBeenCalled();
+	});
+	it('returns a fenced relay probe waiting on its subscription when destroyed', async () => {
+		const { breaker, client, coordinator } = await setup();
+		const pending = delaySubscribe(client);
+		const script = vi.spyOn(client.redis, 'eval');
+		coordinator.onMessage({});
+		coordinator.relayBroadcast('__smooth:room', 'update', {}, undefined, 0, '7');
+		await drain();
+		coordinator.destroy();
+		expect(() => breaker.guard()).not.toThrow();
+		pending.resolve(1);
+		await drain();
+		expect(script).not.toHaveBeenCalled();
+		expect(breaker.success).not.toHaveBeenCalled();
+		expect(breaker.failure).not.toHaveBeenCalled();
+	});
 	it('treats invalid stored JSON as a successful backend read', async () => {
 		const { breaker, client, coordinator } = await setup();
-		await client.redis.set(client.key('smooth:snap:__smooth:room'), '{');
+		await client.redis.set(client.key('smooth:snap:{__smooth:room}'), '{');
 		expect(await coordinator.readSnapshot('__smooth:room')).toBeNull();
 		expect(breaker.state).toBe('healthy');
 		expect(breaker.success).toHaveBeenCalledOnce();
@@ -154,7 +190,7 @@ describe('smooth circuit-breaker settlement', () => {
 			const { breaker, coordinator } = await setup();
 			const circular = [];
 			circular.push(circular);
-			if (snapshot) await coordinator.writeSnapshot('__smooth:room', circular);
+			if (snapshot) await coordinator.writeSnapshot('__smooth:room', circular, '7');
 			else expect(() => relay(coordinator, circular)).toThrow(TypeError);
 			expect(breaker.state).toBe('probing');
 			expect(breaker.failure).not.toHaveBeenCalled();
@@ -269,9 +305,9 @@ describe('smooth circuit-breaker settlement', () => {
 		it(`returns a probe if encoding destroys the coordinator with snapshot=${snapshot}`, async () => {
 			const { breaker, client, coordinator } = await setup();
 			const publish = vi.spyOn(client.redis, 'publish');
-			const write = vi.spyOn(client.redis, 'set');
+			const write = vi.spyOn(client.redis, 'eval');
 			const payload = { toJSON() { coordinator.destroy(); return []; } };
-			if (snapshot) await coordinator.writeSnapshot('__smooth:room', payload);
+			if (snapshot) await coordinator.writeSnapshot('__smooth:room', payload, '7');
 			else relay(coordinator, payload);
 			expect(publish).not.toHaveBeenCalled();
 			expect(write).not.toHaveBeenCalled();

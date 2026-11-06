@@ -290,6 +290,34 @@ rollback is no longer needed and delete them through an explicit retention plan.
 No data conversion is needed on a fresh Redis namespace. The PostgreSQL rehearsal
 below does not exercise this Redis transition.
 
+### Smooth cluster ownership is epoch-numbered and uses new keys
+
+**Symptom.** Clustered `live.smooth` entities stop moving on instances that are
+not the topic owner, and the log shows `EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`; or,
+while old and new instances run side by side, a topic is ticked twice and its
+events repeat.
+
+**Why.** `createSmoothCluster` implements the `svelte-realtime` `SmoothCluster`
+contract with `ownershipVersion: 1`: leases carry an epoch, and every broadcast,
+ack, sync reply and snapshot write is published only while the epoch it names
+holds the lease. `svelte-realtime` before `0.6.0-next.92` calls the coordinator
+without epochs, and those calls are refused. The lease moved from
+`smooth:owner:<topic>` to `smooth:lease:{<topic>}` (with the epoch counter at
+`smooth:epoch:{<topic>}`), and the snapshot from `smooth:snap:<topic>` to
+`smooth:snap:{<topic>}`, so an old coordinator and a new one do not see each
+other's leases.
+
+**Action.** If the app uses `live.smooth` with `createSmoothCluster`, upgrade
+`svelte-realtime` to `0.6.0-next.92` or later in the same deployment as this
+package, and stop every old instance before a new one takes traffic. With
+`live.smooth({ snapshot: true })`, the first owner after the upgrade starts
+entities from their declared initial state, because a snapshot under the old key
+is not read. No data conversion is needed; the old `smooth:owner:*` and
+`smooth:snap:*` keys expire on their own. With Redis ACLs, the user also needs
+`+time`: the acquire script reads the server clock to number epochs, and a
+refused acquire leaves every instance a non-owner, reported as
+`EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`.
+
 ### Redis ACLs must cover the 0.6 key families and channels
 
 **Symptom.** `NOPERM` from joins, publishes, replay, idempotency, sessions or

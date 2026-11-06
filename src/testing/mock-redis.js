@@ -1043,6 +1043,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// command can observe a half-applied script. Keep every evaluator
 			// synchronous; introducing an `await` inside one would break this.
 			async eval(script, numKeys, ...args) {
+				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				// Registry event routed by the user's row key; the key only
 				// picks the node, the script publishes.
 				if (script.includes('REGISTRY_ANNOUNCE')) {
@@ -2687,6 +2688,81 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return 1;
 			}
 			return 0;
+		}
+
+		// Smooth ownership scripts (redis/smooth-cluster.js), modelled from their
+		// text. Leases expire on the server clock like real PX keys, and epochs
+		// are minted from the TIME reply exactly as the Lua does.
+		function smoothString(key) {
+			pruneExpiredString(key);
+			return store.has(key) ? store.get(key) : null;
+		}
+		function smoothSetPx(key, value, ms) {
+			store.set(key, String(value));
+			stringExpiry.set(key, serverNowMs() + Number(ms));
+		}
+		function smoothPexpire(key, ms) {
+			if (smoothString(key) !== null) stringExpiry.set(key, serverNowMs() + Number(ms));
+		}
+		function evalSmooth(script, args) {
+			const a = args.map(String);
+			if (script.includes('-- SMOOTH_ACQUIRE_V1')) {
+				const [lease, counter, instance, leaseMs, counterTtl, keep] = a;
+				const held = smoothString(lease);
+				let replaced = NaN;
+				if (held !== null) {
+					const sep = held.indexOf(' ');
+					if (sep === -1 || held.slice(sep + 1) !== instance) return null;
+					const current = held.slice(0, sep);
+					if (current === keep) {
+						const left = stringExpiry.has(lease) ? stringExpiry.get(lease) - serverNowMs() : -1;
+						if (left > 0) return [current, left];
+					}
+					replaced = Number(current);
+				}
+				const t = timeReply();
+				let epoch = Number(t[0]) * 1000000 + Number(t[1]);
+				const stored = smoothString(counter);
+				let last = stored === null || stored === '' ? NaN : Number(stored);
+				if (Number.isFinite(replaced) && (!Number.isFinite(last) || replaced > last)) last = replaced;
+				if (Number.isFinite(last) && last >= epoch) {
+					if (last >= Number.MAX_SAFE_INTEGER) throw new Error('SMOOTH_EPOCH_EXHAUSTED the epoch counter is beyond the exact integer range');
+					epoch = last + 1;
+				}
+				const minted = epoch.toFixed(0);
+				smoothSetPx(counter, minted, counterTtl);
+				smoothSetPx(lease, minted + ' ' + instance, leaseMs);
+				return [minted, Number(leaseMs)];
+			}
+			if (script.includes('-- SMOOTH_RENEW_V1')) {
+				const [lease, counter, expected, leaseMs, counterTtl, epoch] = a;
+				if (smoothString(lease) !== expected) return 0;
+				smoothPexpire(lease, leaseMs);
+				if (smoothString(counter) === null) smoothSetPx(counter, epoch, counterTtl);
+				else smoothPexpire(counter, counterTtl);
+				return 1;
+			}
+			if (script.includes('-- SMOOTH_RELEASE_V1')) {
+				const [lease, expected] = a;
+				if (smoothString(lease) !== expected) return 0;
+				store.delete(lease);
+				stringExpiry.delete(lease);
+				return 1;
+			}
+			if (script.includes('-- SMOOTH_PUBLISH_V1')) {
+				const [lease, expected, channel, ...frames] = a;
+				if (smoothString(lease) !== expected) return 0;
+				// publish() delivers synchronously before its first await.
+				for (const frame of frames) r.publish(channel, frame);
+				return 1;
+			}
+			if (script.includes('-- SMOOTH_SNAPSHOT_V1')) {
+				const [lease, snap, expected, value, ttlMs] = a;
+				if (smoothString(lease) !== expected) return 0;
+				smoothSetPx(snap, value, ttlMs);
+				return 1;
+			}
+			throw new Error('mock-redis: unrecognized smooth script');
 		}
 
 		function evalRegistryRefresh(args) {

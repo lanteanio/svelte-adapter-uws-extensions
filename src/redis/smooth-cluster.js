@@ -1,13 +1,15 @@
 /**
  * Redis-backed cluster coordinator for server-authoritative smooth entities
- * (`svelte-realtime` `live.smooth`).
+ * (`svelte-realtime` `live.smooth`), implementing the realtime `SmoothCluster`
+ * contract with `ownershipVersion: 1`.
  *
  * The authority itself lives in the adapter
  * (`svelte-adapter-uws/plugins/smooth`) and is owned per instance by the
- * realtime layer. This module is pure transport: it carries a topic's
- * commands to the single instance that owns the topic's tick, carries that
- * owner's broadcasts/acks/events back out to every instance's local clients,
- * and gates tick ownership to one instance per topic via a Redis lease.
+ * realtime layer. This module is the transport and the ownership authority: it
+ * carries a topic's commands to the single instance that owns the topic's tick,
+ * carries that owner's broadcasts/acks/sync replies back out to every
+ * instance's local clients, and grants tick ownership to one instance per topic
+ * as an epoch-numbered Redis lease.
  *
  * The model, and why it differs from the document relay:
  *
@@ -16,32 +18,38 @@
  *     and converge by relaying opaque bytes (`redis/crdt`). The smooth
  *     authority is the opposite: `apply(state, command, ctx)` is a
  *     single-writer, order-dependent, NON-idempotent step (it reseeds its RNG
- *     per command id and fires one-shot events). A naive N-instance fan-out
- *     where every instance ticks would double-apply commands and double-fire
- *     events. So exactly ONE instance owns a topic's tick; the others forward
- *     their clients' commands to it and relay its output back.
- *   - **Ownership is a per-topic lease.** `SET NX PX` claims it,
- *     compare-and-pexpire renews it, compare-and-delete releases it (the same
- *     lease shape `redis/crdt`'s persist gate and `redis/leader` use). The
- *     lease holder is the sole authority for that topic; it renews while it
- *     holds live entities and releases when its last local subscriber leaves.
- *     On owner death the lease expires and another instance acquires a fresh
- *     authority - clients re-sync, exactly as they would after a
- *     single-instance server restart.
+ *     per command id and fires one-shot events). So exactly ONE instance owns
+ *     a topic's tick; the others forward their clients' commands to it and
+ *     relay its output back.
+ *   - **Ownership is an epoch-numbered lease.** Each tenure of a topic gets an
+ *     epoch, a canonical decimal string minted atomically with the lease and
+ *     strictly greater than every earlier epoch of that topic. The minting
+ *     script takes the larger of the last epoch plus one and the Redis server
+ *     time in microseconds, so the order survives the counter key expiring,
+ *     being evicted, or being lost in a restart without persistence or a
+ *     failover that drops recent writes: a later tenure is minted later. The
+ *     lease value names the epoch and the instance, so a renewal or release
+ *     only ever touches the tenure it names, and a queued release can never
+ *     delete a successor's lease.
+ *   - **Authoritative output is fenced at the write.** Broadcasts, acks, sync
+ *     replies and snapshot writes run as one Lua call that compares the live
+ *     lease against the caller's epoch and instance and only then PUBLISHes or
+ *     SETs. The check happens when Redis executes the call, so a write that
+ *     sat in the client's offline queue through a disconnect or a takeover is
+ *     dropped instead of interleaving a replaced owner's output with its
+ *     successor's. A cell topic (`__smoothcell:<name>#<cell>`) uses the lease
+ *     of its base topic (`__smooth:<name>`): base and cell frames share one
+ *     lease, one epoch, one key slot and one ordered stream.
  *   - **Commands forward fire-and-forget; sync is request/response.** A
- *     non-owner relays a command batch as one envelope and expects no reply
- *     (the volatile grain). A cold-joining client needs the owner's catalog
- *     back, so its sync is a correlation-id request the owner answers with a
- *     targeted reply - unlike the document relay, where any peer can answer a
- *     sync idempotently, a smooth sync must reach exactly the one owner and
- *     correlate exactly one reply.
+ *     non-owner relays a command batch as one envelope and expects no reply.
+ *     A cold-joining client's sync is a correlation-id request the owner
+ *     answers with a targeted reply.
  *   - **Broadcasts fan out; acks are targeted.** The owner relays each
  *     update/event/remove once; EVERY instance re-emits it to its own local
  *     subscribers. An ack is relayed to the single instance the commanding
- *     client is connected to. One-shot events carry a per-topic monotonic
- *     sequence so a receiving instance can drop a redelivered or
- *     lease-overlap-duplicated event (events are non-idempotent and
- *     author-exclusion is structurally insufficient across instances).
+ *     client is connected to. Each frame carries the owner's epoch and a
+ *     per-topic sequence, so receivers drop frames from a replaced tenure and
+ *     redelivered or regressing ones.
  *
  * The relay channel carries opaque entity state and commands between TRUSTED
  * instances: a peer has already authorized its client's command before
@@ -58,10 +66,9 @@
  * @module svelte-adapter-uws-extensions/redis/smooth
  */
 
-import { randomBytes } from '../shared/runtime.js';
+import { randomBytes, microtask, monotonicNow } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator, isValidBusTopic } from '../shared/bus-validate.js';
-import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -78,6 +85,164 @@ const KIND_ACK = 'ack';
 const KIND_LEAVE = 'leave';
 const KIND_SHOOT = 'shoot';
 
+/** The adapter smooth plugin's wire topic prefixes (`SMOOTH_TOPIC_PREFIX`, `CELL_TOPIC_PREFIX`). */
+const SMOOTH_TOPIC_PREFIX = '__smooth:';
+const CELL_TOPIC_PREFIX = '__smoothcell:';
+
+/**
+ * Lifetime of a topic's epoch counter key, set by every new tenure and
+ * refreshed by every renewal. The server-time floor in the minting script
+ * keeps epochs ordered after the key lapses; the key itself covers a Redis
+ * clock that steps backwards, for as long as this after the topic's last
+ * tenure.
+ */
+const EPOCH_COUNTER_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Upper bounds for one fenced publish call. A topic has one call in flight;
+ * the frames queued behind it go out in the next call, split into several
+ * waiting calls past these bounds. 1024 frames keep a busy world (every cell
+ * shares its base topic's lane) well ahead of its tick rate at a few
+ * milliseconds per round trip, and the script still runs in about a
+ * millisecond on Redis.
+ */
+const MAX_FENCED_FRAMES = 1024;
+const MAX_FENCED_BYTES = 512 * 1024;
+
+/**
+ * Waiting calls one topic may queue while its call in flight is stalled (a
+ * reconnect with the offline queue on). Past it the oldest waiting call is
+ * dropped: those frames are stale by the time Redis is back, receivers treat
+ * the gap like any lost relay, and memory stays bounded.
+ */
+const MAX_FENCED_WAITING = 64;
+
+/** Tenures tracked before expired ones are swept on the next new tenure. */
+const MAX_HELD_SWEEP = 1024;
+
+/** Cell topics whose lease topic is remembered per coordinator. */
+const MAX_LEASE_TOPIC_CACHE = 4096;
+
+/**
+ * Acquire or keep this instance's tenure of a topic.
+ *
+ * KEYS[1] = lease key, KEYS[2] = epoch counter key
+ * ARGV[1] = instance id, ARGV[2] = lease ms, ARGV[3] = counter ttl ms,
+ * ARGV[4] = the epoch of the tenure the caller still holds, or ''
+ *
+ * Realtime repeats the acquisition on every sync it serves. When this
+ * instance's live lease names the tenure the caller still holds, the tenure
+ * continues: the same epoch and the time left on the lease, which is NOT
+ * extended (renewals extend it). Any other lease of this instance belongs to a
+ * tenure the caller gave up, and is replaced like a free or expired one by a
+ * new epoch: the larger of the stored counter (or the replaced epoch) plus one
+ * and the server time in microseconds, so a lost counter can never mint an
+ * epoch a receiver has already seen. Returns {epoch, remaining ms}, or false
+ * when another instance's tenure is live.
+ */
+const SMOOTH_ACQUIRE_SCRIPT = `-- SMOOTH_ACQUIRE_V1
+local held = redis.call('GET', KEYS[1])
+local replaced = nil
+if held then
+  local sep = string.find(held, ' ', 1, true)
+  if not sep or string.sub(held, sep + 1) ~= ARGV[1] then return false end
+  local current = string.sub(held, 1, sep - 1)
+  if current == ARGV[4] then
+    local left = redis.call('PTTL', KEYS[1])
+    if left > 0 then return {current, left} end
+  end
+  replaced = tonumber(current)
+end
+local t = redis.call('TIME')
+local epoch = tonumber(t[1]) * 1000000 + tonumber(t[2])
+local last = tonumber(redis.call('GET', KEYS[2]) or '')
+if replaced and (not last or replaced > last) then last = replaced end
+if last and last >= epoch then
+  if last >= 9007199254740991 then
+    return redis.error_reply('SMOOTH_EPOCH_EXHAUSTED the epoch counter is beyond the exact integer range')
+  end
+  epoch = last + 1
+end
+local minted = string.format('%.0f', epoch)
+redis.call('SET', KEYS[2], minted, 'PX', ARGV[3])
+redis.call('SET', KEYS[1], minted .. ' ' .. ARGV[1], 'PX', ARGV[2])
+return {minted, tonumber(ARGV[2])}
+`;
+
+/**
+ * Extend this instance's live tenure; never recreates an expired lease. A
+ * counter key lost during the tenure is written back with the tenure's epoch.
+ *
+ * KEYS[1] = lease key, KEYS[2] = epoch counter key
+ * ARGV[1] = expected lease value (epoch and instance id), ARGV[2] = lease ms,
+ * ARGV[3] = counter ttl ms, ARGV[4] = the tenure's epoch
+ */
+const SMOOTH_RENEW_SCRIPT = `-- SMOOTH_RENEW_V1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+if redis.call('PEXPIRE', KEYS[2], ARGV[3]) == 0 then
+  redis.call('SET', KEYS[2], ARGV[4], 'PX', ARGV[3])
+end
+return 1
+`;
+
+/**
+ * Release the named tenure only.
+ *
+ * KEYS[1] = lease key
+ * ARGV[1] = expected lease value (epoch and instance id)
+ */
+const SMOOTH_RELEASE_SCRIPT = `-- SMOOTH_RELEASE_V1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+return 1
+`;
+
+/**
+ * Publish frames only while the named tenure is live, in order.
+ *
+ * KEYS[1] = lease key
+ * ARGV[1] = expected lease value, ARGV[2] = relay channel, ARGV[3..] = frames
+ */
+const SMOOTH_PUBLISH_SCRIPT = `-- SMOOTH_PUBLISH_V1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+for i = 3, #ARGV do
+  redis.call('PUBLISH', ARGV[2], ARGV[i])
+end
+return 1
+`;
+
+/**
+ * Write the snapshot only while the named tenure is live.
+ *
+ * KEYS[1] = lease key, KEYS[2] = snapshot key
+ * ARGV[1] = expected lease value, ARGV[2] = encoded snapshot, ARGV[3] = ttl ms
+ */
+const SMOOTH_SNAPSHOT_SCRIPT = `-- SMOOTH_SNAPSHOT_V1
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
+return 1
+`;
+
+/** A canonical ownership epoch: a positive decimal string without leading zeros. */
+function isEpoch(value) {
+	return typeof value === 'string' && /^[1-9][0-9]*$/.test(value);
+}
+
+/**
+ * The logical topic whose lease governs `wireTopic`: a cell topic
+ * `__smoothcell:<name>#<cell>` belongs to `__smooth:<name>`; every other topic
+ * is its own.
+ * @param {string} wireTopic
+ */
+function leaseTopic(wireTopic) {
+	if (wireTopic.startsWith(CELL_TOPIC_PREFIX)) {
+		const hash = wireTopic.lastIndexOf('#');
+		if (hash > CELL_TOPIC_PREFIX.length) return SMOOTH_TOPIC_PREFIX + wireTopic.slice(CELL_TOPIC_PREFIX.length, hash);
+	}
+	return wireTopic;
+}
+
 /** Coerce a positive-number option, else the default. */
 function positive(v, fallback) {
 	return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback;
@@ -87,10 +252,10 @@ function positive(v, fallback) {
  * @typedef {Object} SmoothClusterOptions
  * @property {number} [leaseMs=10000] - Per-topic ownership-lease TTL. The lease
  *   holder is the sole tick authority for a topic; the realtime layer renews it
- *   (via `renewOwner`) on a cadence well inside this TTL while it holds live
- *   entities, so the lease only rotates when the holder goes quiet or dies.
- *   Default 10s leaves room for a renew at ~TTL/3 to survive a GC pause plus a
- *   Redis blip while still damping ownership thrash.
+ *   (via `renewOwner`) at most every three seconds or a third of the granted
+ *   duration while it holds live entities, so the lease only rotates when the
+ *   holder goes quiet or dies. A grant guarantees the caller 98% of this; the
+ *   rest absorbs clock rate differences between Redis and the instance.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound relay
  *   envelopes larger than this BEFORE JSON.parse. Defends against a bus-side
  *   DoS on shared-Redis deployments.
@@ -135,6 +300,36 @@ export function createSmoothCluster(client, options = {}) {
 	const channel = client.key('smooth:events');
 	const instanceId = randomBytes(8).toString('hex');
 	const leaseMs = positive(options.leaseMs, 10000);
+	// The duration a grant guarantees to the caller. Redis starts the PX clock
+	// when it executes the call, after the caller started its own, so the lease
+	// already outlives the caller's deadline by the round trip; the 2% margin
+	// covers the two clocks running at slightly different rates.
+	const grantedLeaseMs = leaseMs - Math.floor(leaseMs / 50);
+	// Realtime starts a new tenure whenever its record does not hold one, but it
+	// does not tell the coordinator when a tenure ends locally: a demotion (its
+	// deadline passed, a renewal failed or came back late) releases nothing, and
+	// neither does forgetting a demoted record. This instance's lease can then
+	// still be live in Redis. `held` mirrors the caller's view: the epoch of the
+	// tenure it may still hold and when that tenure ends at the latest. A tenure
+	// counts as held from its grant until `holdMarginMs` before the deadline the
+	// caller computed, so wherever the two views disagree the coordinator has
+	// already let go: an acquisition for a tenure that is not held gets a new
+	// epoch instead of reusing one whose sequence receivers have seen.
+	const holdMarginMs = Math.floor(leaseMs / 10);
+	/** @type {Map<string, { epoch: string, deadline: number }>} */
+	const held = new Map();
+	/** The epoch of the tenure the caller may still hold on `topic` at `at`, or ''. */
+	function heldEpoch(topic, at) {
+		const tenure = held.get(topic);
+		if (tenure === undefined) return '';
+		if (at < tenure.deadline) return tenure.epoch;
+		held.delete(topic);
+		return '';
+	}
+	/** Drop tenures whose deadline passed; a topic demoted without a release is never asked again. */
+	function pruneHeld(at) {
+		for (const [topic, tenure] of held) if (at >= tenure.deadline) held.delete(topic);
+	}
 	// Warm-handoff snapshot TTL. Each owner write refreshes it, so a live
 	// owner's snapshot never expires; a dead owner's self-expires a few lease
 	// periods after its last write (default 3x the lease).
@@ -165,24 +360,72 @@ export function createSmoothCluster(client, options = {}) {
 	// One report per failure streak: every relay retries a failed subscribe.
 	let subscribeFailing = false;
 	let destroyed = false;
+	// A caller without epochs predates the v1 contract; reported once.
+	let missingEpochReported = false;
 	// Admissions waiting for subscription or owner discovery have no publish verdict.
 	const waitingPublishes = new Set();
 	const ignorePublishFailure = () => {};
 	const publishSucceeded = b ? () => b.success() : undefined;
 	const publishFailed = b ? (err) => b.failure(err) : ignorePublishFailure;
 
+	// One lane per lease topic sends that topic's fenced frames one script call
+	// at a time, so a call that ioredis resends (NOSCRIPT after a failover, a
+	// Cluster redirect) cannot be overtaken by the topic's next call. Frames
+	// join the lane's last waiting batch until it reaches the bounds or the
+	// epoch changes, so while a call is in flight everything queued behind it
+	// goes out in the next call rather than one call per turn. An idle lane
+	// starts at the end of the turn, so one turn's frames share a call.
+	/** @typedef {{ topic: string, epoch: string, expected: string, frames: string[], bytes: number }} FencedBatch */
+	/** @typedef {{ busy: boolean, scheduled: boolean, waiting: FencedBatch[] }} FencedLane */
+	/** @type {Map<string, FencedLane>} */
+	const fencedLanes = new Map();
+	/** @type {Array<[string, FencedLane]>} idle lanes to start at the end of this turn */
+	let fencedReady = [];
+	let fencedScheduled = false;
+	// The last epoch that passed validation: relays repeat one epoch per tick.
+	/** @type {string | null} */
+	let lastValidEpoch = null;
+	// One backlog report per streak; a lane that drains re-arms it.
+	let backlogReported = false;
+	// Wire topic -> lease topic, so a cell frame does not slice and concatenate
+	// its base topic each time. Cleared rather than evicted when full.
+	/** @type {Map<string, string>} */
+	const leaseTopics = new Map();
+	function leaseTopicOf(wireTopic) {
+		if (!wireTopic.startsWith(CELL_TOPIC_PREFIX)) return wireTopic;
+		let topic = leaseTopics.get(wireTopic);
+		if (topic === undefined) {
+			if (leaseTopics.size >= MAX_LEASE_TOPIC_CACHE) leaseTopics.clear();
+			topic = leaseTopic(wireTopic);
+			leaseTopics.set(wireTopic, topic);
+		}
+		return topic;
+	}
+	// The lease reported failing; one report per failure streak.
+	let leaseFailing = false;
+	function leaseFailed(method, error) {
+		if (leaseFailing) return;
+		leaseFailing = true;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_LEASE_FAILED, { error, attributes: { method } });
+	}
+	/** Stop holding tenure `epoch` and release its lease without waiting; the TTL is the fallback. */
+	function handBack(topic, epoch) {
+		if (held.get(topic)?.epoch === epoch) held.delete(topic);
+		try {
+			Promise.resolve(evalCached(redis, SMOOTH_RELEASE_SCRIPT, 1, leaseKey(topic), epoch + ' ' + instanceId)).catch(() => {});
+		} catch { /* the lease expires on its own */ }
+	}
+
 	const onCluster = isCluster(redis);
-	// On a cluster, every publish goes through the SINGLE master that owns the
-	// relay channel's slot. ioredis routes a keyless PUBLISH to a varying node, and
-	// the cluster bus then delivers those publishes to a subscriber OUT OF ORDER
-	// across nodes (verified empirically on Redis 7.4 and Valkey 9). The receive
-	// side dedups broadcasts by a per-owner monotonic seq, so a late-arriving
-	// lower-seq broadcast is dropped as a duplicate - which loses a one-shot event
-	// (updates still converge latest-wins, but an event fires zero times). Pinning
-	// every publish to one node makes that node serialize them, so a subscriber's
-	// single bus link delivers them in order. Regular PUBLISH still fans out
-	// cluster-wide from that node, so this fixes ordering without narrowing reach.
-	// Standalone keeps its single ordered connection unchanged.
+	// On a cluster, every UNFENCED publish (commands, sync requests, leaves,
+	// shots) goes through the SINGLE master that owns the relay channel's slot.
+	// ioredis routes a keyless PUBLISH to a varying node, and the cluster bus
+	// then delivers those publishes to a subscriber OUT OF ORDER across nodes
+	// (verified empirically on Redis 7.4 and Valkey 9); the owner drops command
+	// ids at or below its last ack, so a reordered batch would be lost. Pinning
+	// every publish to one node makes that node serialize them. Fenced output
+	// needs no pinning: its script runs on the node that owns the topic's lease
+	// slot, which serializes every frame of that topic the same way.
 	/** @type {Promise<any> | null} resolves to the connection to PUBLISH through (cluster only) */
 	let pubTarget = null;
 	let degradedPubWarned = false;
@@ -208,10 +451,9 @@ export function createSmoothCluster(client, options = {}) {
 			pubTarget = null;
 			// Degraded fallback: still pin to a SINGLE node so a burst stays in order.
 			// A keyless cluster PUBLISH would route to a varying node and the bus would
-			// reorder it, silently dropping the receiver's lower-seq one-shot events -
-			// the exact failure this pinning prevents - so any one master beats the
-			// cluster client. Only a total master-less outage (no delivery anyway)
-			// falls through to redis.
+			// reorder it - the exact failure this pinning prevents - so any one master
+			// beats the cluster client. Only a total master-less outage (no delivery
+			// anyway) falls through to redis.
 			try {
 				const masters = redis.nodes('master');
 				if (masters.length) {
@@ -227,24 +469,35 @@ export function createSmoothCluster(client, options = {}) {
 		return pubTarget;
 	}
 
-	/** Publish one envelope, after the subscriber is up so we never miss a reply we caused. */
-	function publish(obj) {
-		if (destroyed) return;
-		let releaseAdmission;
-		try { releaseAdmission = guardBreaker(b); } catch { return; }
-		let msg;
-		try { msg = JSON.stringify(obj); } catch (err) { releaseAdmission(); throw err; }
-		if (destroyed) { releaseAdmission(); return; }
+	/**
+	 * Run one breaker-admitted write once the relay subscriber is up, so this
+	 * instance never misses a reply its write causes. `write(begin, failed)`
+	 * calls `begin()` right before sending (false: cancelled, send nothing) and
+	 * settles the breaker through `failed` or `publishSucceeded`.
+	 * `abandoned` runs once when the write is given up before `write` sends it
+	 * (cancelled, destroyed, or the subscription failed).
+	 * @param {() => void} releaseAdmission
+	 * @param {(begin: () => boolean, failed: (err: unknown) => void) => void} write
+	 * @param {() => void} [abandoned]
+	 */
+	function afterSubscribed(releaseAdmission, write, abandoned = ignorePublishFailure) {
 		// Healthy admissions own no recovery probe; only probing work needs cancellation tracking.
 		const trackProbe = b && b.state !== 'healthy';
 		let waiting = true;
 		let cancelled = false;
+		let settled = false;
+		const giveUp = () => {
+			if (settled) return;
+			settled = true;
+			abandoned();
+		};
 		const cancel = trackProbe ? () => {
 			if (!waiting) return;
 			waiting = false;
 			cancelled = true;
 			waitingPublishes.delete(cancel);
 			releaseAdmission();
+			giveUp();
 		} : ignorePublishFailure;
 		const failed = trackProbe ? (err) => {
 			if (cancelled) return;
@@ -252,31 +505,145 @@ export function createSmoothCluster(client, options = {}) {
 			waitingPublishes.delete(cancel);
 			b.failure(err);
 		} : publishFailed;
-		const send = (t) => {
-			if (destroyed || cancelled) { cancel(); return; }
+		const begin = () => {
+			if (destroyed || cancelled) { cancel(); giveUp(); return false; }
 			waiting = false;
+			settled = true;
 			if (trackProbe) waitingPublishes.delete(cancel);
-			const rejected = onCluster ? (err) => {
-				// A failed pinned owner must be resolved again after failover.
-				if (t !== redis) pubTarget = null;
-				failed(err);
-			} : failed;
-			try {
-				Promise.resolve(t.publish(channel, msg)).then(publishSucceeded, rejected);
-			} catch (err) { rejected(err); }
+			return true;
 		};
 		const ready = (failure) => {
-			if (destroyed || cancelled) { cancel(); return; }
-			if (failure) { failed(failure.error); return; }
-			if (onCluster) resolvePubTarget().then(send, failed);
-			else send(redis);
+			if (destroyed || cancelled) { cancel(); giveUp(); return; }
+			if (failure) { failed(failure.error); giveUp(); return; }
+			write(begin, failed);
 		};
 		if (trackProbe) waitingPublishes.add(cancel);
 		if (subscriberRequired && !subscriber) {
-			try { ensureSubscriber(); } catch (err) { failed(err); return; }
+			try { ensureSubscriber(); } catch (err) { failed(err); giveUp(); return; }
 		}
-		if (subscriberReady) subscriberReady.then(ready, failed);
+		if (subscriberReady) subscriberReady.then(ready, (err) => { failed(err); giveUp(); });
 		else ready();
+	}
+
+	/** Publish one unfenced envelope (a request to the owner). */
+	function publish(obj) {
+		if (destroyed) return;
+		let releaseAdmission;
+		try { releaseAdmission = guardBreaker(b); } catch { return; }
+		let msg;
+		try { msg = JSON.stringify(obj); } catch (err) { releaseAdmission(); throw err; }
+		if (destroyed) { releaseAdmission(); return; }
+		afterSubscribed(releaseAdmission, (begin, failed) => {
+			const send = (t) => {
+				if (!begin()) return;
+				const rejected = onCluster ? (err) => {
+					// A failed pinned owner must be resolved again after failover.
+					if (t !== redis) pubTarget = null;
+					failed(err);
+				} : failed;
+				try {
+					Promise.resolve(t.publish(channel, msg)).then(publishSucceeded, rejected);
+				} catch (err) { rejected(err); }
+			};
+			if (onCluster) resolvePubTarget().then(send, failed);
+			else send(redis);
+		});
+	}
+
+	/** Report, once per coordinator, a caller that predates ownership epochs. */
+	function reportMissingEpoch(method) {
+		if (missingEpochReported) return;
+		missingEpochReported = true;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_EPOCH_MISSING, { attributes: { method } });
+	}
+
+	/**
+	 * Queue one authoritative frame for the fenced publish of its tenure. Frames
+	 * of one topic go out in call order, many per script call, each call after
+	 * one lease check at Redis.
+	 * @param {string} method
+	 * @param {string} wireTopic
+	 * @param {unknown} epoch
+	 * @param {object} obj
+	 */
+	function publishFenced(method, wireTopic, epoch, obj) {
+		if (destroyed) return;
+		if (epoch !== lastValidEpoch) {
+			if (!isEpoch(epoch)) { reportMissingEpoch(method); return; }
+			lastValidEpoch = epoch;
+		}
+		const msg = JSON.stringify(obj);
+		const bytes = Buffer.byteLength(msg);
+		const topic = leaseTopicOf(wireTopic);
+		let lane = fencedLanes.get(topic);
+		if (lane === undefined) {
+			lane = { busy: false, scheduled: false, waiting: [] };
+			fencedLanes.set(topic, lane);
+		}
+		let batch = lane.waiting[lane.waiting.length - 1];
+		if (batch === undefined || batch.epoch !== epoch || batch.frames.length >= MAX_FENCED_FRAMES || batch.bytes + bytes > MAX_FENCED_BYTES) {
+			if (lane.waiting.length >= MAX_FENCED_WAITING) {
+				lane.waiting.shift();
+				if (!backlogReported) {
+					backlogReported = true;
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_RELAY_BACKLOG, { attributes: { frames: MAX_FENCED_FRAMES, waiting: MAX_FENCED_WAITING } });
+				}
+			}
+			batch = { topic, epoch, expected: epoch + ' ' + instanceId, frames: [], bytes: 0 };
+			lane.waiting.push(batch);
+		}
+		batch.frames.push(msg);
+		batch.bytes += bytes;
+		if (!lane.busy && !lane.scheduled) {
+			lane.scheduled = true;
+			fencedReady.push([topic, lane]);
+			if (!fencedScheduled) {
+				fencedScheduled = true;
+				microtask(flushFenced);
+			}
+		}
+	}
+
+	function flushFenced() {
+		fencedScheduled = false;
+		const ready = fencedReady;
+		fencedReady = [];
+		for (const [topic, lane] of ready) {
+			lane.scheduled = false;
+			if (!lane.busy && fencedLanes.get(topic) === lane) pumpFenced(topic, lane);
+		}
+	}
+
+	/** Send the next batch of a lease topic once the previous one has settled. */
+	function pumpFenced(topic, lane) {
+		const batch = lane.waiting.shift();
+		if (batch === undefined || destroyed) {
+			lane.busy = false;
+			if (fencedLanes.get(topic) === lane) fencedLanes.delete(topic);
+			backlogReported = false;
+			return;
+		}
+		lane.busy = true;
+		sendFenced(batch, () => pumpFenced(topic, lane));
+	}
+
+	/**
+	 * @param {FencedBatch} batch
+	 * @param {() => void} done - runs once the call settled or was given up
+	 */
+	function sendFenced(batch, done) {
+		if (destroyed) { done(); return; }
+		let releaseAdmission;
+		try { releaseAdmission = guardBreaker(b); } catch { done(); return; }
+		afterSubscribed(releaseAdmission, (begin, failed) => {
+			if (!begin()) return; // begin() already ran `done` through `abandoned`
+			// A refused fence (another tenure is live) is a healthy Redis reply.
+			let pending;
+			try {
+				pending = evalCached(redis, SMOOTH_PUBLISH_SCRIPT, 1, leaseKey(batch.topic), batch.expected, channel, ...batch.frames);
+			} catch (err) { failed(err); done(); return; }
+			Promise.resolve(pending).then(() => { if (publishSucceeded) publishSucceeded(); done(); }, (err) => { failed(err); done(); });
+		}, done);
 	}
 
 	/** Bring up the relay subscriber once; idempotent. */
@@ -310,20 +677,20 @@ export function createSmoothCluster(client, options = {}) {
 			} else if (kind === KIND_SYNC_REPLY) {
 				// Targeted: only the requester applies a reply addressed to it.
 				if (parsed.to !== instanceId) return;
-				if (handlers.onSyncReply && typeof parsed.c === 'string') handlers.onSyncReply(topic, parsed.c, parsed.p);
+				if (handlers.onSyncReply && typeof parsed.c === 'string' && isEpoch(parsed.ep)) {
+					handlers.onSyncReply(topic, parsed.c, parsed.p, parsed.ep);
+				}
 			} else if (kind === KIND_BROADCAST) {
-				if (handlers.onBroadcast && typeof parsed.e === 'string') {
-					// `parsed.i` (the owner that minted this broadcast) rides along
-					// so the receiver can reset its per-topic seq watermark on an
-					// ownership handoff - a fresh owner restarts the seq counter, so
-					// without the owner identity its lower seqs would be dropped.
-					handlers.onBroadcast(topic, parsed.e, parsed.d, parsed.x, parsed.s, parsed.i);
+				// The receiver keeps one watermark per logical topic: it drops a
+				// lower epoch, and a repeated or regressing seq within an epoch.
+				if (handlers.onBroadcast && typeof parsed.e === 'string' && isEpoch(parsed.ep)) {
+					handlers.onBroadcast(topic, parsed.e, parsed.d, parsed.x, parsed.s, parsed.i, parsed.ep);
 				}
 			} else if (kind === KIND_ACK) {
 				// Targeted: only the instance the commanding client is on applies it.
 				if (parsed.to !== instanceId) return;
-				if (handlers.onAck && typeof parsed.id === 'string') {
-					handlers.onAck(topic, parsed.id, parsed.p);
+				if (handlers.onAck && typeof parsed.id === 'string' && isEpoch(parsed.ep)) {
+					handlers.onAck(topic, parsed.id, parsed.p, parsed.ep);
 				}
 			} else if (kind === KIND_LEAVE) {
 				if (handlers.onLeave && typeof parsed.id === 'string') {
@@ -352,18 +719,41 @@ export function createSmoothCluster(client, options = {}) {
 		});
 	}
 
-	/** Lease key for a topic's tick ownership. */
-	function ownerKey(wireTopic) {
-		return client.key('smooth:owner:' + wireTopic);
+	// A topic's lease, epoch counter and snapshot share the `{topic}` hash tag,
+	// so the scripts that touch them together run on one Cluster slot.
+
+	/** Lease key for a logical topic's tick ownership; the value is `<epoch> <instanceId>`. */
+	function leaseKey(topic) {
+		return client.key('smooth:lease:{' + topic + '}');
 	}
 
-	/** Snapshot key for a topic's warm-handoff state (one string blob per topic). */
-	function snapKey(wireTopic) {
-		return client.key('smooth:snap:' + wireTopic);
+	/** Epoch counter key for a logical topic (outlives its leases). */
+	function epochKey(topic) {
+		return client.key('smooth:epoch:{' + topic + '}');
+	}
+
+	/** Snapshot key for a logical topic's warm-handoff state (one string blob). */
+	function snapKey(topic) {
+		return client.key('smooth:snap:{' + topic + '}');
+	}
+
+	// A key prefix with an unmatched `{` moves the hash tag into the prefix and
+	// splits a topic's keys across slots; on a Cluster every script would fail
+	// with CROSSSLOT. Refuse it here instead.
+	if (onCluster) {
+		const outer = typeof redis.options?.keyPrefix === 'string' ? redis.options.keyPrefix : '';
+		const probe = SMOOTH_TOPIC_PREFIX + 'probe';
+		const lease = keySlot(outer + leaseKey(probe));
+		if (lease !== keySlot(outer + epochKey(probe)) || lease !== keySlot(outer + snapKey(probe))) {
+			throw new Error('smooth cluster: the key prefix contains an unmatched "{", which splits a topic\'s keys across Cluster slots; use a prefix without braces or with a complete {tag}');
+		}
 	}
 
 	return {
-		/** This instance's relay identity (stable for the coordinator's life). */
+		/** The realtime `SmoothCluster` contract version this coordinator implements. */
+		ownershipVersion: /** @type {1} */ (1),
+
+		/** This instance's relay identity (random per coordinator, never reused). */
 		instanceId,
 
 		/**
@@ -371,11 +761,12 @@ export function createSmoothCluster(client, options = {}) {
 		 * realtime layer calls this once per coordinator with:
 		 *   - onCommand(wireTopic, identity, originInstance, batch): owner enqueues the forwarded batch.
 		 *   - onSync(wireTopic, identity, originInstance, corr): owner ensures the entity and replies via sendSyncReply.
-		 *   - onSyncReply(wireTopic, corr, payload): requester resolves the pending sync for `corr`.
-		 *   - onBroadcast(wireTopic, event, data, excludeIdentity, seq, ownerInstance): every instance re-emits to local subscribers (seq-deduped per owner).
-		 *   - onAck(wireTopic, identity, payload): the commanding client's instance delivers the ack to its local socket.
+		 *   - onSyncReply(wireTopic, corr, payload, epoch): requester resolves the pending sync for `corr`.
+		 *   - onBroadcast(wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch): every instance re-emits to local subscribers.
+		 *   - onAck(wireTopic, identity, payload, epoch): the commanding client's instance delivers the ack to its local socket.
 		 *   - onLeave(wireTopic, identity, originInstance): owner drops the surrogate and broadcasts the remove.
 		 *   - onShoot(wireTopic, identity, originInstance, payload): owner resolves a forwarded shot against its ring (the payload carries edge-measured durations).
+		 * Frames from the owner that carry no valid epoch are dropped.
 		 * @param {{ onCommand?: Function, onSync?: Function, onSyncReply?: Function, onBroadcast?: Function, onAck?: Function, onLeave?: Function, onShoot?: Function }} h
 		 */
 		onMessage(h) {
@@ -394,8 +785,7 @@ export function createSmoothCluster(client, options = {}) {
 		/**
 		 * Forward a client's command batch to the topic's owner (fire-and-forget,
 		 * ONE envelope so intra-batch order is preserved). Only the owner's
-		 * onCommand handler acts on it; non-owners that receive the broadcast
-		 * have no authority for the topic and ignore it.
+		 * onCommand handler acts on it.
 		 * @param {string} wireTopic
 		 * @param {string} identity - the commanding client's stable identity.
 		 * @param {string} originInstance - the instance the client is connected to (for ack routing).
@@ -438,39 +828,48 @@ export function createSmoothCluster(client, options = {}) {
 
 		/**
 		 * Answer a sync request with the catalog, targeted at the requester.
+		 * Published only while the tenure `epoch` names is live.
 		 * @param {string} wireTopic
 		 * @param {string} corr - the request's correlation id.
 		 * @param {string} toInstance - the requester's instance id.
 		 * @param {any} payload - the catalog reply (e.g. `{ ack, states }`).
+		 * @param {string} epoch - the answering owner's epoch.
 		 */
-		sendSyncReply(wireTopic, corr, toInstance, payload) {
-			publish({ i: instanceId, k: KIND_SYNC_REPLY, t: wireTopic, c: corr, to: toInstance, p: payload });
+		sendSyncReply(wireTopic, corr, toInstance, payload, epoch) {
+			publishFenced('sendSyncReply', wireTopic, epoch,
+				{ i: instanceId, k: KIND_SYNC_REPLY, t: wireTopic, c: corr, to: toInstance, p: payload, ep: epoch });
 		},
 
 		/**
 		 * Relay one of the owner's broadcasts (update / event / remove) to every
-		 * other instance so they re-emit it to their local subscribers. The owner
-		 * emits to its OWN subscribers locally and echo-suppression keeps it from
-		 * re-processing this relay.
+		 * other instance so they re-emit it to their local subscribers. Published
+		 * only while the tenure `epoch` names is live. The owner emits to its OWN
+		 * subscribers locally and echo-suppression keeps it from re-processing
+		 * this relay.
 		 * @param {string} wireTopic
 		 * @param {string} event
 		 * @param {any} data
 		 * @param {string | undefined} excludeIdentity - author to exclude on the re-emitting side.
-		 * @param {number} seq - per-topic monotonic sequence for receive-side dedup.
+		 * @param {number} seq - per-topic sequence for receive-side dedup, shared by base and cell topics.
+		 * @param {string} epoch - the owner's epoch.
 		 */
-		relayBroadcast(wireTopic, event, data, excludeIdentity, seq) {
-			publish({ i: instanceId, k: KIND_BROADCAST, t: wireTopic, e: event, d: data, x: excludeIdentity, s: seq });
+		relayBroadcast(wireTopic, event, data, excludeIdentity, seq, epoch) {
+			publishFenced('relayBroadcast', wireTopic, epoch,
+				{ i: instanceId, k: KIND_BROADCAST, t: wireTopic, e: event, d: data, x: excludeIdentity, s: seq, ep: epoch });
 		},
 
 		/**
 		 * Relay an ack to the single instance the commanding client is on.
+		 * Published only while the tenure `epoch` names is live.
 		 * @param {string} wireTopic
 		 * @param {string} identity - the commanding client's identity (resolved to a local socket there).
 		 * @param {string} toInstance - the instance the client is connected to.
 		 * @param {any} payload - the ack payload.
+		 * @param {string} epoch - the owner's epoch.
 		 */
-		relayAck(wireTopic, identity, toInstance, payload) {
-			publish({ i: instanceId, k: KIND_ACK, t: wireTopic, id: identity, to: toInstance, p: payload });
+		relayAck(wireTopic, identity, toInstance, payload, epoch) {
+			publishFenced('relayAck', wireTopic, epoch,
+				{ i: instanceId, k: KIND_ACK, t: wireTopic, id: identity, to: toInstance, p: payload, ep: epoch });
 		},
 
 		/**
@@ -486,53 +885,124 @@ export function createSmoothCluster(client, options = {}) {
 		},
 
 		/**
-		 * Become (or stay) the topic's tick owner. Resolves true when this
-		 * instance holds the lease and may tick; false when another instance
-		 * holds it. Claims a free or expired lease (`SET NX PX`); if held,
-		 * renews only when it is already ours. Rejects on a Redis error so the
-		 * caller can decide how to degrade.
+		 * Become (or stay) the topic's tick owner. Resolves `{ epoch, leaseMs }`
+		 * when this instance holds the lease, null when another instance does.
+		 * While the caller still holds its tenure, the tenure continues: the same
+		 * epoch and the time left on the lease, which an acquisition does not
+		 * extend. Otherwise the caller gets a new tenure under an epoch greater
+		 * than every earlier one of the topic, replacing a lease this instance
+		 * left behind. Rejects on a Redis error, which never grants ownership.
 		 * @param {string} wireTopic
-		 * @returns {Promise<boolean>}
+		 * @returns {Promise<{ epoch: string, leaseMs: number } | null>}
 		 */
 		async acquireOwner(wireTopic) {
-			if (destroyed) return false;
-			const key = ownerKey(wireTopic);
-			const r = await redis.set(key, instanceId, 'NX', 'PX', leaseMs);
-			if (r === 'OK') return true; // newly acquired (free or expired)
-			// Held by someone: renew only if it is ours (compare-and-pexpire).
-			const renew = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, instanceId, leaseMs);
-			return Number(renew) === 1;
-		},
-
-		/**
-		 * Renew this instance's ownership lease, WITHOUT acquiring a free one.
-		 * Resolves true when the lease was ours and its TTL was refreshed; false
-		 * when we no longer own it (expired and unclaimed, or taken over). The
-		 * realtime layer calls this on its tick while it holds live entities; a
-		 * false result means it must stop ticking the topic and re-sync. Rejects
-		 * on a Redis error.
-		 * @param {string} wireTopic
-		 * @returns {Promise<boolean>}
-		 */
-		async renewOwner(wireTopic) {
-			if (destroyed) return false;
-			const renew = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, ownerKey(wireTopic), instanceId, leaseMs);
-			return Number(renew) === 1;
-		},
-
-		/**
-		 * Release this instance's ownership lease (compare-and-delete: only when
-		 * it is ours) so a sibling can take over within a renew cycle instead of
-		 * waiting out the TTL. Best-effort: never throws (the TTL is the safety
-		 * net), resolves true when released, false when not ours or on a Redis
-		 * error.
-		 * @param {string} wireTopic
-		 * @returns {Promise<boolean>}
-		 */
-		async releaseOwner(wireTopic) {
-			if (destroyed) return false;
+			if (destroyed) return null;
+			const topic = leaseTopicOf(wireTopic);
+			const started = monotonicNow();
+			const keep = heldEpoch(topic, started);
+			let reply;
 			try {
-				const released = await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, ownerKey(wireTopic), instanceId);
+				reply = await evalCached(redis, SMOOTH_ACQUIRE_SCRIPT, 2,
+					leaseKey(topic), epochKey(topic), instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, keep);
+			} catch (err) {
+				held.delete(topic);
+				leaseFailed('acquireOwner', err);
+				throw err;
+			}
+			leaseFailing = false;
+			if (!Array.isArray(reply)) { held.delete(topic); return null; }
+			const epoch = String(reply[0]);
+			const left = Number(reply[1]);
+			if (!isEpoch(epoch) || !Number.isSafeInteger(left) || left < 1) {
+				held.delete(topic);
+				throw new Error('smooth cluster: the acquire script answered a malformed lease');
+			}
+			// The guarantee keeps the same 2% margin as a full grant.
+			const guaranteed = left - Math.floor(left / 50);
+			// The caller measures this grant from the same moment as `started`
+			// and discards it once `started + guaranteed` has passed, without
+			// releasing anything: a grant whose reply comes back that late (it
+			// sat in the offline queue) is handed back here instead.
+			const deadline = started + guaranteed - holdMarginMs;
+			const now = monotonicNow();
+			if (epoch === keep) {
+				// A continuing tenure must also reach the caller before the
+				// deadline it already holds, or the caller has demoted.
+				const tenure = held.get(topic);
+				if (destroyed || tenure === undefined || tenure.epoch !== epoch || now >= tenure.deadline || now >= deadline) {
+					handBack(topic, epoch);
+					return null;
+				}
+				if (deadline < tenure.deadline) tenure.deadline = deadline;
+				return { epoch, leaseMs: guaranteed };
+			}
+			if (destroyed || now >= deadline) {
+				handBack(topic, epoch);
+				return null;
+			}
+			if (held.size >= MAX_HELD_SWEEP) pruneHeld(now);
+			held.set(topic, { epoch, deadline });
+			return { epoch, leaseMs: guaranteed };
+		},
+
+		/**
+		 * Extend this instance's live tenure `epoch`. Resolves the same shape and
+		 * epoch when it was still live and held, null when it expired, another
+		 * tenure replaced it, or the reply came back after the caller's deadline
+		 * (the tenure is then handed back). An expired lease is never recreated.
+		 * Rejects on a Redis error.
+		 * @param {string} wireTopic
+		 * @param {string} epoch
+		 * @returns {Promise<{ epoch: string, leaseMs: number } | null>}
+		 */
+		async renewOwner(wireTopic, epoch) {
+			if (destroyed) return null;
+			if (!isEpoch(epoch)) { reportMissingEpoch('renewOwner'); return null; }
+			const topic = leaseTopicOf(wireTopic);
+			const started = monotonicNow();
+			if (heldEpoch(topic, started) !== epoch) {
+				handBack(topic, epoch);
+				return null;
+			}
+			let renewed;
+			try {
+				renewed = await evalCached(redis, SMOOTH_RENEW_SCRIPT, 2,
+					leaseKey(topic), epochKey(topic), epoch + ' ' + instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, epoch);
+			} catch (err) {
+				if (held.get(topic)?.epoch === epoch) held.delete(topic);
+				leaseFailed('renewOwner', err);
+				throw err;
+			}
+			leaseFailing = false;
+			const tenure = held.get(topic);
+			if (Number(renewed) !== 1) {
+				if (tenure?.epoch === epoch) held.delete(topic);
+				return null;
+			}
+			if (destroyed || tenure === undefined || tenure.epoch !== epoch || monotonicNow() >= tenure.deadline) {
+				handBack(topic, epoch);
+				return null;
+			}
+			tenure.deadline = started + grantedLeaseMs - holdMarginMs;
+			return { epoch, leaseMs: grantedLeaseMs };
+		},
+
+		/**
+		 * Release this instance's tenure `epoch` so a sibling can take over within
+		 * a renew cycle instead of waiting out the TTL. Releases nothing when the
+		 * lease names another tenure, so a late release never frees a successor.
+		 * Best-effort: never throws, resolves true when released, false otherwise.
+		 * @param {string} wireTopic
+		 * @param {string} epoch
+		 * @returns {Promise<boolean>}
+		 */
+		async releaseOwner(wireTopic, epoch) {
+			if (destroyed) return false;
+			if (!isEpoch(epoch)) { reportMissingEpoch('releaseOwner'); return false; }
+			const topic = leaseTopicOf(wireTopic);
+			if (held.get(topic)?.epoch === epoch) held.delete(topic);
+			try {
+				const released = await evalCached(redis, SMOOTH_RELEASE_SCRIPT, 1, leaseKey(topic), epoch + ' ' + instanceId);
 				return Number(released) === 1;
 			} catch {
 				return false;
@@ -548,7 +1018,10 @@ export function createSmoothCluster(client, options = {}) {
 		async currentOwner(wireTopic) {
 			if (destroyed) return null;
 			try {
-				return await redis.get(ownerKey(wireTopic));
+				const value = await redis.get(leaseKey(leaseTopicOf(wireTopic)));
+				if (typeof value !== 'string') return null;
+				const sep = value.indexOf(' ');
+				return sep > 0 ? value.slice(sep + 1) : null;
 			} catch {
 				return null;
 			}
@@ -557,29 +1030,32 @@ export function createSmoothCluster(client, options = {}) {
 		/**
 		 * Persist a topic's catalog as its warm-handoff snapshot so a sibling
 		 * that takes over after this owner dies can seed entities from their last
-		 * state instead of resetting them to `initial`. Owner-only by contract:
-		 * the realtime layer calls this only while it owns the topic's tick.
-		 * Fire-and-forget and best-effort - breaker-guarded, never throws, and
+		 * state instead of resetting them to `initial`. Written only while the
+		 * tenure `epoch` names is live, so a replaced owner cannot overwrite its
+		 * successor's state. Best-effort - breaker-guarded, never throws, and
 		 * expires after `snapshotTtlMs` (refreshed on every write).
 		 * @param {string} wireTopic
 		 * @param {any} payload - the owner's catalog (`Array<{ key, state }>`).
+		 * @param {string} epoch - the owner's epoch.
 		 * @returns {Promise<void>}
 		 */
-		async writeSnapshot(wireTopic, payload) {
+		async writeSnapshot(wireTopic, payload, epoch) {
 			if (destroyed) return;
+			if (!isEpoch(epoch)) { reportMissingEpoch('writeSnapshot'); return; }
 			let releaseAdmission;
 			try { releaseAdmission = guardBreaker(b); } catch { return; }
 			let encoded;
 			try { encoded = JSON.stringify(payload); } catch { releaseAdmission(); return; }
 			if (destroyed) { releaseAdmission(); return; }
+			const topic = leaseTopicOf(wireTopic);
 			try {
-				await redis.set(snapKey(wireTopic), encoded, 'PX', snapshotTtlMs);
+				await evalCached(redis, SMOOTH_SNAPSHOT_SCRIPT, 2, leaseKey(topic), snapKey(topic), epoch + ' ' + instanceId, encoded, snapshotTtlMs);
 				if (b) b.success();
 			} catch (err) { if (b) b.failure(err); }
 		},
 
 		/**
-		 * Read a topic's warm-handoff snapshot (the catalog the previous owner
+		 * Read a topic's warm-handoff snapshot (the catalog the last live owner
 		 * persisted), or null when absent, expired, or on a Redis/parse error. A
 		 * fresh owner calls this on acquire to seed entities from their last known
 		 * state. Best-effort: never throws.
@@ -591,7 +1067,7 @@ export function createSmoothCluster(client, options = {}) {
 			if (b) { try { b.guard(); } catch { return null; } }
 			let raw;
 			try {
-				raw = await redis.get(snapKey(wireTopic));
+				raw = await redis.get(snapKey(leaseTopicOf(wireTopic)));
 				if (b) b.success();
 			} catch (err) {
 				if (b) b.failure(err);
@@ -600,10 +1076,14 @@ export function createSmoothCluster(client, options = {}) {
 			try { return raw == null ? null : JSON.parse(raw); } catch { return null; }
 		},
 
-		/** Tear down the subscriber. Idempotent. */
+		/** Tear down the subscriber and drop queued relays. Idempotent. */
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			fencedReady = [];
+			fencedLanes.clear();
+			held.clear();
+			leaseTopics.clear();
 			for (const cancel of waitingPublishes) cancel();
 			handlers = {
 				onCommand: null, onSync: null, onSyncReply: null,

@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`createSmoothCluster` implements the `svelte-realtime` `SmoothCluster` contract with `ownershipVersion: 1`; clustered `live.smooth` needs `svelte-realtime >= 0.6.0-next.92`.** `acquireOwner(topic)` and `renewOwner(topic, epoch)` resolve `{ epoch, leaseMs }` or `null` instead of a boolean. An acquisition by the instance whose tenure is still live answers the same epoch and the time left on the lease without extending it (only renewals extend a lease); once that tenure ended on the caller's side (released, a renewal failed or came back after the caller's deadline, or the deadline passed), the next acquisition gets a new, greater epoch. `releaseOwner`, `relayBroadcast`, `relayAck`, `sendSyncReply` and `writeSnapshot` take the owner's epoch as their last argument, and `onBroadcast`, `onAck` and `onSyncReply` receive it last; owner frames without a valid epoch are dropped. An older `svelte-realtime` calls these without an epoch: each such call is refused, reported once per coordinator as `EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`.
+- **Smooth ownership uses new Redis keys.** `smooth:lease:{<topic>}` holds `<epoch> <instanceId>` and replaces `smooth:owner:<topic>`; `smooth:epoch:{<topic>}` holds the topic's last epoch (24 h TTL, set by every new tenure and refreshed by every renewal); the warm-handoff snapshot moves from `smooth:snap:<topic>` to `smooth:snap:{<topic>}`. A coordinator of this release does not see a lease held by an earlier one, so stop the old instances before the new ones take traffic, or a topic can have one owner of each kind until they stop. A snapshot written by an earlier release is not read. Redis ACL key patterns naming the old keys need the new ones, and the acquire script calls `TIME`, so the Redis user also needs `+time`. A failing acquire or renew is reported once per failure streak as `EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`; on a Cluster, a key prefix with an unmatched `{` is refused at construction because it would split a topic's keys across slots.
+
+### Fixed
+
+- **A replaced smooth owner can no longer interleave its output with its successor's.** Broadcasts, acks, sync replies and snapshot writes run as one Lua call that checks the live lease's epoch and instance when Redis executes it, so output from an owner that stalled past its lease, or that waited in the ioredis offline queue through a disconnect, is dropped by Redis. Before, receivers took both owners' frames during a takeover: state snapped back and one-shot events arrived twice. A cell topic (`__smoothcell:<name>#<cell>`) is fenced on the lease of `__smooth:<name>`, so base and cell frames share one epoch, key slot and ordered stream.
+- **Smooth epochs keep increasing when Redis loses the epoch counter.** A new epoch is the larger of the stored epoch plus one and the Redis server time in microseconds, so expiry, eviction, a restart without persistence or a failover that drops recent writes cannot make a new owner reuse an epoch receivers have already seen, as long as the Redis servers' clocks agree to within the time a failover takes.
+
+### Changed
+
+- **A smooth lease grant guarantees 98% of `leaseMs` to the caller.** Redis starts the lease clock when it runs the call, after the caller started its own; the 2% margin covers the two clocks running at slightly different rates.
+
+### Performance
+
+- **Smooth owner frames go to Redis many per script call instead of one PUBLISH each.** A topic has at most one call in flight, so a resent call cannot be overtaken; frames queued meanwhile go out together in the next call (up to 1024 frames or 512 KiB). A stalled call holds at most 64 calls queued behind it; past that the oldest are dropped and reported once as `EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG`. On a real Redis 7.4, relaying 1 to 200 frames per tick back to back costs 45-65% less Node CPU and 74-80% less Redis CPU per frame. A frame that goes out alone, on a topic that relays less often than one Redis round trip, pays for the lease check: about 29% more Node CPU and 22% more Redis CPU than a bare PUBLISH.
+
 ## [0.6.0-next.65] - 2026-11-06
 
 *Not published to npm; development candidate.*

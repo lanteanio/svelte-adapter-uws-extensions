@@ -103,6 +103,9 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SHARDED_RELAY_BURST: 'EXTENSIONS-ERR-SHARDED-RELAY-BURST',
 	REDIS_DUPLICATES: 'EXTENSIONS-ERR-REDIS-DUPLICATES',
 	SMOOTH_OWNER_FALLBACK: 'EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK',
+	SMOOTH_EPOCH_MISSING: 'EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING',
+	SMOOTH_LEASE_FAILED: 'EXTENSIONS-ERR-SMOOTH-LEASE-FAILED',
+	SMOOTH_RELAY_BACKLOG: 'EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG',
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
@@ -911,6 +914,36 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Delivery continues through the fallback master without intervention.',
 		nextAction: 'None if the cluster was resharding. On a stable cluster, check that every master is reachable from this instance.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-owner-fallback'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_EPOCH_MISSING,
+		event: 'redis.smooth.epoch.missing', component: 'runtime.redis.smooth', severity: 'error',
+		problemPrefix: 'A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.',
+		cause: 'svelte-realtime older than 0.6.0-next.92 drives the coordinator with boolean leases and epoch-less relays. The method attribute names the first such call.',
+		consequence: 'Each such call is refused: renewals answer null, releases answer false, and broadcasts, acks, sync replies and snapshot writes are not sent, so clustered live.smooth topics do not work. Reported once per coordinator.',
+		automaticRecovery: 'None.',
+		nextAction: 'Upgrade svelte-realtime to 0.6.0-next.92 or later on every instance.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-epoch-missing'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_LEASE_FAILED,
+		event: 'redis.smooth.lease.failed', component: 'runtime.redis.smooth', severity: 'error',
+		problemPrefix: 'A smooth ownership lease call failed at Redis.',
+		cause: 'Redis rejected the acquire or renew script: the server is unreachable or out of memory, or the Redis user lacks EVALSHA/EVAL, TIME (called inside the acquire script) or the smooth:* key pattern. The method attribute names the call.',
+		consequence: 'svelte-realtime treats the failure as not owning: no instance starts ticking the topic, and an owner whose renewal failed stops. Reported once per failure streak.',
+		automaticRecovery: 'The next acquire or renew that succeeds re-arms this report.',
+		nextAction: 'Check Redis connectivity, and that the Redis user may run scripts that call TIME and use keys matching smooth:*.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-lease-failed'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_RELAY_BACKLOG,
+		event: 'redis.smooth.relay.backlog', component: 'runtime.redis.smooth', severity: 'warn',
+		problemPrefix: 'Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.',
+		cause: 'The topic\'s script call in flight did not settle (Redis slow, or reconnecting with the offline queue on) while its owner kept relaying. The frames and waiting attributes give the bound: waiting calls of up to frames frames each.',
+		consequence: 'Receivers miss the dropped updates and events: entity state catches up with the next update, one-shot events in the dropped frames are lost. Reported once until the topic\'s queue drains.',
+		automaticRecovery: 'Relaying continues with the newest frames once the call in flight settles.',
+		nextAction: 'Check Redis latency and connectivity from this instance.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-relay-backlog'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED,

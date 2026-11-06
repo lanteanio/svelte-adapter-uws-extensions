@@ -1,20 +1,22 @@
 /**
  * Integration tests for the smooth cluster coordinator (redis/smooth-cluster.js)
  * against a real Redis server. Two coordinators on separate connections share
- * one Redis, modeling two server instances. The high-value scenarios the
- * in-memory mock cannot prove on the wire: real cross-connection command
- * forwarding, the correlated sync request/reply roundtrip across connections,
- * broadcast fan-out and targeted ack delivery, and the per-topic ownership lease
- * (SET NX PX + compare-and-pexpire renew + compare-and-delete release) enforcing
- * exactly one owner per topic, including TTL handoff after an owner goes quiet.
+ * one Redis, modeling two server instances. The scenarios the in-memory mock
+ * cannot prove: the Lua lease scripts (epoch minting from the server clock,
+ * conditional renew and release), fencing of an owner's output at the actual
+ * write, including a write that waited in the client's offline queue through a
+ * takeover, the order of a fenced burst on the wire, and real PX expiry.
  *
  * Runs in both backend tiers (standalone + cluster-mirror) via the shared
- * backend helper. The mock suite at test/redis/smooth-cluster.test.js stays the
- * exhaustive behavior surface; this file focuses on what only a real server can prove.
+ * backend helper; on a cluster the lease, epoch counter and snapshot keys of a
+ * topic must share a slot, or the scripts fail with CROSSSLOT. The mock suite at
+ * test/redis/smooth-cluster.test.js stays the exhaustive behavior surface.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createSmoothCluster } from '../../../src/redis/smooth-cluster.js';
+
+const PREFIX = 'inttest-smooth:';
 
 function wait(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -29,23 +31,28 @@ async function waitFor(fn, timeoutMs = 2000) {
 	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
+/** Epoch order: compare length, then characters (never as numbers). */
+const epochOrder = (a, b) => a.length !== b.length ? a.length - b.length : a === b ? 0 : a < b ? -1 : 1;
+
 describe('redis smooth cluster coordinator (integration)', () => {
 	let client;
 	const coordinators = [];
+	const clients = [];
 
 	beforeAll(() => {
-		client = createBackendClient({ keyPrefix: 'inttest-smooth:' });
+		client = createBackendClient({ keyPrefix: PREFIX });
 	});
 
 	beforeEach(async () => {
 		await resetBackendKeys(client);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		while (coordinators.length > 0) {
 			const c = coordinators.pop();
 			try { c.destroy(); } catch { /* ignore */ }
 		}
+		while (clients.length > 0) await clients.pop().quit().catch(() => {});
 	});
 
 	afterAll(async () => {
@@ -84,9 +91,9 @@ describe('redis smooth cluster coordinator (integration)', () => {
 				if (wireTopic === '__smooth:warmup') warmups.add(originInstance);
 				else syncs.push({ wireTopic, identity, originInstance, corr });
 			},
-			onSyncReply: (wireTopic, corr, payload) => syncReplies.push({ wireTopic, corr, payload }),
-			onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance) => broadcasts.push({ wireTopic, event, data, excludeIdentity, seq, ownerInstance }),
-			onAck: (wireTopic, identity, payload) => acks.push({ wireTopic, identity, payload }),
+			onSyncReply: (wireTopic, corr, payload, epoch) => syncReplies.push({ wireTopic, corr, payload, epoch }),
+			onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch) => broadcasts.push({ wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch }),
+			onAck: (wireTopic, identity, payload, epoch) => acks.push({ wireTopic, identity, payload, epoch }),
 			onLeave: (wireTopic, identity, originInstance) => leaves.push({ wireTopic, identity, originInstance })
 		});
 		return { commands, syncs, syncReplies, broadcasts, acks, leaves, warmups };
@@ -117,12 +124,13 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(rb.commands).toEqual([]); // sender echo-suppressed
 	});
 
-	it('round-trips a correlated sync request and a targeted reply', async () => {
+	it('round-trips a correlated sync request and a targeted reply carrying the owner epoch', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
 		const ra = recorder(a);
 		const rb = recorder(b);
 		await warmup(a, b, ra, rb);
+		const { epoch } = await a.acquireOwner('__smooth:room:9');
 
 		// B cold-joins room:9.
 		b.requestSync('__smooth:room:9', 'player-2', b.instanceId, 'corr-9');
@@ -130,9 +138,9 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(ra.syncs[0]).toMatchObject({ wireTopic: '__smooth:room:9', identity: 'player-2', originInstance: b.instanceId, corr: 'corr-9' });
 
 		// A answers, targeted at B and correlated by corr-9.
-		a.sendSyncReply('__smooth:room:9', 'corr-9', b.instanceId, { ack: 3, states: [{ key: 'k', data: { x: 1 } }] });
+		a.sendSyncReply('__smooth:room:9', 'corr-9', b.instanceId, { ack: 3, states: [{ key: 'k', data: { x: 1 } }] }, epoch);
 		await waitFor(() => rb.syncReplies.length > 0);
-		expect(rb.syncReplies[0]).toEqual({ wireTopic: '__smooth:room:9', corr: 'corr-9', payload: { ack: 3, states: [{ key: 'k', data: { x: 1 } }] } });
+		expect(rb.syncReplies[0]).toEqual({ wireTopic: '__smooth:room:9', corr: 'corr-9', payload: { ack: 3, states: [{ key: 'k', data: { x: 1 } }] }, epoch });
 		expect(ra.syncReplies).toEqual([]); // not addressed to A
 	});
 
@@ -142,88 +150,243 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		const ra = recorder(a);
 		const rb = recorder(b);
 		await warmup(a, b, ra, rb);
+		const { epoch } = await a.acquireOwner('__smooth:room:1');
 
-		a.relayBroadcast('__smooth:room:1', 'update', { key: 'k', data: { hp: 50 } }, 'player-1', 7);
+		a.relayBroadcast('__smooth:room:1', 'update', { key: 'k', data: { hp: 50 } }, 'player-1', 7, epoch);
 		await waitFor(() => rb.broadcasts.length > 0);
-		expect(rb.broadcasts[0]).toEqual({ wireTopic: '__smooth:room:1', event: 'update', data: { key: 'k', data: { hp: 50 } }, excludeIdentity: 'player-1', seq: 7, ownerInstance: a.instanceId });
+		expect(rb.broadcasts[0]).toEqual({ wireTopic: '__smooth:room:1', event: 'update', data: { key: 'k', data: { hp: 50 } }, excludeIdentity: 'player-1', seq: 7, ownerInstance: a.instanceId, epoch });
 
-		a.relayAck('__smooth:room:1', 'player-2', b.instanceId, { ack: 7 });
+		a.relayAck('__smooth:room:1', 'player-2', b.instanceId, { ack: 7 }, epoch);
 		await waitFor(() => rb.acks.length > 0);
-		expect(rb.acks[0]).toEqual({ wireTopic: '__smooth:room:1', identity: 'player-2', payload: { ack: 7 } });
+		expect(rb.acks[0]).toEqual({ wireTopic: '__smooth:room:1', identity: 'player-2', payload: { ack: 7 }, epoch });
 		expect(ra.acks).toEqual([]); // not addressed to A
 	});
 
-	it('grants the per-topic ownership lease to exactly one instance', async () => {
+	it('grants the per-topic ownership lease to exactly one instance and keeps the holder\'s epoch', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
-		expect(await a.acquireOwner('__smooth:room:lease')).toBe(true);
-		expect(await b.acquireOwner('__smooth:room:lease')).toBe(false); // a owns it
-		expect(await a.renewOwner('__smooth:room:lease')).toBe(true);     // holder renews
-		expect(await b.renewOwner('__smooth:room:lease')).toBe(false);    // contender cannot
+		const grant = await a.acquireOwner('__smooth:room:lease');
+		expect(grant).toEqual({ epoch: expect.stringMatching(/^[1-9][0-9]*$/), leaseMs: 9800 });
+		expect(await b.acquireOwner('__smooth:room:lease')).toBeNull();           // a owns it
+		await wait(50);
+		const again = await a.acquireOwner('__smooth:room:lease');                // the holder keeps its tenure
+		expect(again.epoch).toBe(grant.epoch);
+		expect(again.leaseMs).toBeLessThan(grant.leaseMs);                       // and the lease was not extended
+		expect(await client.redis.pttl(client.key('smooth:lease:{__smooth:room:lease}'))).toBeLessThan(9990);
+		expect(await a.renewOwner('__smooth:room:lease', grant.epoch)).toEqual(grant);
+		expect(await client.redis.pttl(client.key('smooth:lease:{__smooth:room:lease}'))).toBeGreaterThan(9900);
+		expect(await b.renewOwner('__smooth:room:lease', grant.epoch)).toBeNull(); // contender cannot
 		expect(await b.currentOwner('__smooth:room:lease')).toBe(a.instanceId);
+		const ttl = await client.redis.pttl(client.key('smooth:epoch:{__smooth:room:lease}'));
+		expect(ttl).toBeGreaterThan(23 * 60 * 60 * 1000);
+		expect(ttl).toBeLessThanOrEqual(24 * 60 * 60 * 1000);
 	});
 
-	it('lets a sibling take over after release without waiting out the TTL', async () => {
+	it('lets a sibling take over after release with a greater epoch, and ignores a late release', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
-		expect(await a.acquireOwner('__smooth:room:rel')).toBe(true);
-		expect(await a.releaseOwner('__smooth:room:rel')).toBe(true);
-		expect(await b.acquireOwner('__smooth:room:rel')).toBe(true); // free immediately after release
+		const first = await a.acquireOwner('__smooth:room:rel');
+		expect(await a.releaseOwner('__smooth:room:rel', first.epoch)).toBe(true);
+		const second = await b.acquireOwner('__smooth:room:rel'); // free immediately after release
+		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+		expect(await a.releaseOwner('__smooth:room:rel', first.epoch)).toBe(false);
+		expect(await b.currentOwner('__smooth:room:rel')).toBe(b.instanceId);
 	});
 
-	it('lets a different instance acquire after the owner goes quiet and the lease TTL expires', async () => {
+	it('lets a different instance acquire with a greater epoch after the owner goes quiet and the lease expires', async () => {
 		const a = track(createSmoothCluster(client, { leaseMs: 300 }));
 		const b = track(createSmoothCluster(client, { leaseMs: 300 }));
-		expect(await a.acquireOwner('__smooth:room:ttl')).toBe(true);
-		expect(await b.acquireOwner('__smooth:room:ttl')).toBe(false);
+		const first = await a.acquireOwner('__smooth:room:ttl');
+		expect(await b.acquireOwner('__smooth:room:ttl')).toBeNull();
 		// Let A's lease lapse without renewal; B can then take over with a fresh authority.
-		await waitForExpiry('smooth:owner:__smooth:room:ttl');
-		expect(await b.acquireOwner('__smooth:room:ttl')).toBe(true);
+		await waitForExpiry('smooth:lease:{__smooth:room:ttl}');
+		expect(await a.renewOwner('__smooth:room:ttl', first.epoch)).toBeNull(); // an expired lease is not recreated
+		const second = await b.acquireOwner('__smooth:room:ttl');
+		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+	});
+
+	it('mints a greater epoch from the server clock after the lease and counter are lost', async () => {
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(client));
+		const T = '__smooth:room:restart';
+		const first = await a.acquireOwner(T);
+		// A restart without persistence (or a failover that drops recent writes)
+		// loses both keys while A's tenure is nominally live.
+		await client.redis.del(client.key('smooth:lease:{' + T + '}'));
+		await client.redis.del(client.key('smooth:epoch:{' + T + '}'));
+		await wait(2);
+		const second = await b.acquireOwner(T);
+		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+		expect(await a.renewOwner(T, first.epoch)).toBeNull();
+	});
+
+	it('drops a replaced owner\'s late broadcast, ack and sync reply, and delivers its successor\'s', async () => {
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(client));
+		const ra = recorder(a);
+		const rb = recorder(b);
+		await warmup(a, b, ra, rb);
+		const T = '__smooth:room:fence';
+		const first = await a.acquireOwner(T);
+		await a.releaseOwner(T, first.epoch);
+		const second = await b.acquireOwner(T);
+
+		a.relayBroadcast(T, 'update', { key: 'k', data: 'stale' }, undefined, 5, first.epoch);
+		a.relayAck(T, 'p', b.instanceId, { id: 1 }, first.epoch);
+		a.sendSyncReply(T, 'corr', b.instanceId, { ack: 0, states: [] }, first.epoch);
+		b.relayBroadcast(T, 'update', { key: 'k', data: 'fresh' }, undefined, 0, second.epoch);
+		await waitFor(() => ra.broadcasts.length > 0);
+		// A marker from A's live connection after the stale frames proves they had their chance.
+		a.relayCommand(T, 'marker', a.instanceId, [{ id: 1 }]);
+		await waitFor(() => rb.commands.length > 0);
+		expect(rb.broadcasts).toEqual([]);
+		expect(rb.acks).toEqual([]);
+		expect(rb.syncReplies).toEqual([]);
+		expect(ra.broadcasts.map((f) => [f.data.data, f.epoch])).toEqual([['fresh', second.epoch]]);
+	});
+
+	it('drops a fenced write that waited in the offline queue while another instance took over', async () => {
+		// createRedisClient turns offline buffering off after the first ready; a
+		// raw ioredis client (every Cluster client) keeps it on. Model that.
+		const offline = createBackendClient({ keyPrefix: PREFIX, options: { retryStrategy: () => 800, clusterRetryStrategy: () => 800 } });
+		clients.push(offline);
+		await offline.redis.ping();
+		offline.redis.options.enableOfflineQueue = true;
+		// Record the reply of every fenced publish script A sends for T: 1
+		// published, 0 refused by the lease check. ioredis sends EVAL the first
+		// time and EVALSHA after; the publish script is the one carrying the
+		// relay channel.
+		const T = '__smooth:room:offline';
+		const leaseKey = offline.key('smooth:lease:{' + T + '}');
+		const relayChannel = offline.key('smooth:events');
+		// A command resent after a reconnect passes through again (renamed to
+		// EVAL), so each command object is recorded once.
+		const fencedReplies = [];
+		const seen = new WeakSet();
+		const sendCommand = offline.redis.sendCommand.bind(offline.redis);
+		offline.redis.sendCommand = (command, ...rest) => {
+			const sent = sendCommand(command, ...rest);
+			const args = command.args.map(String);
+			if (!seen.has(command) && (command.name === 'eval' || command.name === 'evalsha') && args.includes(leaseKey) && args.includes(relayChannel)) {
+				seen.add(command);
+				command.promise.then((reply) => fencedReplies.push(reply), (error) => fencedReplies.push(error));
+			}
+			return sent;
+		};
+		const a = track(createSmoothCluster(offline, { leaseMs: 300 }));
+		const b = track(createSmoothCluster(client, { leaseMs: 300 }));
+		const ra = recorder(a);
+		const rb = recorder(b);
+		await warmup(a, b, ra, rb);
+		const first = await a.acquireOwner(T);
+
+		// Control: while the tenure is live a fenced frame is published.
+		a.relayBroadcast(T, 'update', { key: 'k', data: 'live' }, undefined, 0, first.epoch);
+		await waitFor(() => rb.broadcasts.length === 1 && fencedReplies.length === 1);
+		expect(fencedReplies).toEqual([1]);
+
+		// A loses its command connection while its tenure is live and queues output.
+		offline.redis.disconnect(true);
+		a.relayBroadcast(T, 'update', { key: 'k', data: 'queued' }, undefined, 1, first.epoch);
+
+		// The tenure lapses and B takes over before A reconnects.
+		await waitForExpiry('smooth:lease:{' + T + '}');
+		const second = await b.acquireOwner(T);
+		expect(second).not.toBeNull();
+
+		// A reconnects and its queued script runs: Redis refuses it at execution.
+		await waitFor(() => fencedReplies.length === 2, 10_000);
+		expect(fencedReplies[1]).toBe(0);
+		await wait(100);
+		expect(rb.broadcasts.map((f) => f.data.data)).toEqual(['live']);
+	});
+
+	it('fences the output of this instance\'s earlier tenure across connections', async () => {
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(client));
+		const ra = recorder(a);
+		const rb = recorder(b);
+		await warmup(a, b, ra, rb);
+		const T = '__smooth:room:self';
+		const first = await a.acquireOwner(T);
+		await a.releaseOwner(T, first.epoch);
+		const second = await a.acquireOwner(T);
+		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+		a.relayBroadcast(T, 'update', { key: 'k', data: 'old' }, undefined, 9, first.epoch);
+		a.relayBroadcast(T, 'update', { key: 'k', data: 'new' }, undefined, 0, second.epoch);
+		await a.writeSnapshot(T, [{ key: 'p', state: 'new' }], second.epoch);
+		await a.writeSnapshot(T, [{ key: 'p', state: 'old' }], first.epoch);
+		await waitFor(() => rb.broadcasts.length > 0);
+		await wait(100);
+		expect(rb.broadcasts.map((f) => f.data.data)).toEqual(['new']);
+		expect(await b.readSnapshot(T)).toEqual([{ key: 'p', state: 'new' }]);
+	});
+
+	it('fences cell frames on the base lease and keeps a large burst in order on the wire', async () => {
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(client));
+		const ra = recorder(a);
+		const rb = recorder(b);
+		await warmup(a, b, ra, rb);
+		const base = '__smooth:arena';
+		const { epoch } = await a.acquireOwner(base);
+		for (let seq = 0; seq < 400; seq++) {
+			const topic = seq % 3 === 0 ? base : '__smoothcell:arena#' + (seq % 5) + ',' + (seq % 7);
+			a.relayBroadcast(topic, 'update', { seq }, undefined, seq, epoch);
+		}
+		await waitFor(() => rb.broadcasts.length >= 400, 10_000);
+		expect(rb.broadcasts.map((f) => f.seq)).toEqual(Array.from({ length: 400 }, (_, i) => i));
+		expect(await b.acquireOwner('__smoothcell:arena#1,1')).toBeNull();
 	});
 
 	/**
 	 * A minimal model of a realtime smooth instance around a coordinator: it owns
-	 * a set of topics, applies forwarded commands to a tiny authority with the
-	 * same drop-stale guard the realtime layer uses, relays the resulting update +
-	 * event + ack, and on the receive side dedups broadcasts by per-owner seq.
+	 * a set of topics under the epoch it was granted, applies forwarded commands
+	 * to a tiny authority with the same drop-stale guard the realtime layer uses,
+	 * relays the resulting update + event + ack, and on the receive side keeps one
+	 * watermark per topic: a lower epoch is dropped, a higher one resets the seq.
 	 * Enough to prove the end-to-end correctness invariants (apply-once,
 	 * drop-stale, fire-once, clean handoff) over a REAL Redis - without importing
 	 * the realtime singleton (which cannot run two instances in one process).
 	 */
 	function instance(opts) {
 		const sm = track(createSmoothCluster(client, opts));
-		const owned = new Set();
+		const owned = new Map();     // topic -> epoch
 		const authority = new Map(); // topic -> Map(identity -> { state, lastAckedId })
 		const seqByTopic = new Map();
-		const seen = new Map();      // topic -> { owner, seq } receive watermark
+		const seen = new Map();      // topic -> { epoch, seq } receive watermark
 		const firedEvents = [];      // { topic, key } events actually delivered here
 		const appliedUpdates = [];   // { topic, key, state } updates applied here
 		const auth = (t) => { let m = authority.get(t); if (!m) { m = new Map(); authority.set(t, m); } return m; };
 		const nextSeq = (t) => { const s = seqByTopic.get(t) || 0; seqByTopic.set(t, s + 1); return s; };
 		sm.onMessage({
 			onCommand: (t, identity, origin, batch) => {
-				if (!owned.has(t)) return;             // only the owner applies
+				const epoch = owned.get(t);
+				if (epoch === undefined) return;       // only the owner applies
 				const m = auth(t);
 				let e = m.get(identity);
 				if (!e) { e = { state: 0, lastAckedId: 0 }; m.set(identity, e); }
 				const fresh = batch.filter((c) => c.id > e.lastAckedId);
 				if (fresh.length === 0) return;        // drop-stale: nothing fresh, no relay
 				for (const c of fresh) { e.state += c.delta; e.lastAckedId = c.id; }
-				sm.relayBroadcast(t, 'update', { key: identity, data: e.state }, undefined, nextSeq(t));
-				sm.relayBroadcast(t, 'event', { type: 'tick', key: identity + ':' + e.lastAckedId }, undefined, nextSeq(t));
-				sm.relayAck(t, identity, origin, { id: e.lastAckedId, state: e.state });
+				sm.relayBroadcast(t, 'update', { key: identity, data: e.state }, undefined, nextSeq(t), epoch);
+				sm.relayBroadcast(t, 'event', { type: 'tick', key: identity + ':' + e.lastAckedId }, undefined, nextSeq(t), epoch);
+				sm.relayAck(t, identity, origin, { id: e.lastAckedId, state: e.state }, epoch);
 			},
 			onSync: (t, identity, origin, corr) => {
-				if (!owned.has(t)) return;
+				const epoch = owned.get(t);
+				if (epoch === undefined) return;
 				const m = auth(t);
 				if (!m.has(identity)) m.set(identity, { state: 0, lastAckedId: 0 });
-				sm.sendSyncReply(t, corr, origin, { ack: m.get(identity).lastAckedId, states: [...m].map(([k, v]) => ({ key: k, state: v.state })) });
+				sm.sendSyncReply(t, corr, origin, { ack: m.get(identity).lastAckedId, states: [...m].map(([k, v]) => ({ key: k, state: v.state })) }, epoch);
 			},
 			onSyncReply: () => {},
-			onBroadcast: (t, event, data, _exclude, seq, owner) => {
+			onBroadcast: (t, event, data, _exclude, seq, _owner, epoch) => {
 				let w = seen.get(t);
-				if (!w || w.owner !== owner) { w = { owner, seq: -1 }; seen.set(t, w); } // reset on handoff
-				if (seq <= w.seq) return;              // per-owner seq dedup
+				const order = w ? epochOrder(epoch, w.epoch) : 1;
+				if (order < 0) return;                 // a replaced tenure
+				if (order > 0) { w = { epoch, seq: -1 }; seen.set(t, w); }
+				if (seq <= w.seq) return;              // repeated or regressing within the tenure
 				w.seq = seq;
 				if (event === 'event') firedEvents.push({ topic: t, key: data.key });
 				else if (event === 'update') appliedUpdates.push({ topic: t, key: data.key, state: data.data });
@@ -233,8 +396,14 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		});
 		return {
 			sm, firedEvents, appliedUpdates,
-			async acquire(t) { const ok = await sm.acquireOwner(t); if (ok) owned.add(t); return ok; },
-			async release(t) { owned.delete(t); return sm.releaseOwner(t); },
+			async acquire(t) {
+				const grant = await sm.acquireOwner(t);
+				if (grant === null) return false;
+				if (owned.get(t) !== grant.epoch) { authority.delete(t); seqByTopic.delete(t); }
+				owned.set(t, grant.epoch);
+				return true;
+			},
+			async release(t) { const epoch = owned.get(t); owned.delete(t); return sm.releaseOwner(t, epoch); },
 			forward(t, identity, batch) { sm.relayCommand(t, identity, sm.instanceId, batch); },
 			authState: (t, identity) => { const m = authority.get(t); const e = m && m.get(identity); return e ? e.state : undefined; }
 		};
@@ -292,10 +461,11 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(new Set(keys).size).toBe(keys.length);
 		expect(keys).toEqual(['p:1', 'p:2']);
 
-		// Handoff: A releases ownership; B acquires a fresh authority and becomes the
-		// owner. A (now a non-owner) forwards a command for a NEW client 'q', which
-		// B applies once in its fresh authority - the old 'p' entity is not carried
-		// over (reset-on-handoff) and nothing double-applies across the transition.
+		// Handoff: A releases ownership; B acquires a fresh authority under a
+		// greater epoch and becomes the owner. A (now a non-owner) forwards a
+		// command for a NEW client 'q', which B applies once in its fresh authority
+		// - the old 'p' entity is not carried over (reset-on-handoff) and nothing
+		// double-applies across the transition.
 		await a.release(T);
 		expect(await b.acquire(T)).toBe(true);
 		a.forward(T, 'q', [{ id: 1, delta: 4 }]);
@@ -304,7 +474,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(a.appliedUpdates.filter((u) => u.key === 'q').map((u) => u.state)).toEqual([4]);
 	});
 
-	it('persists a topic snapshot one connection can read after another wrote it', async () => {
+	it('persists a topic snapshot one connection can read after the live owner wrote it', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
 		const T = '__smooth:snap:1';
@@ -312,17 +482,31 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			{ key: 'p1', state: { x: 3, y: 7 } },
 			{ key: 'p2', state: { x: -1, y: 0 } }
 		];
-		await a.writeSnapshot(T, catalog);
+		const { epoch } = await a.acquireOwner(T);
+		await a.writeSnapshot(T, catalog, epoch);
 		expect(await b.readSnapshot(T)).toEqual(catalog); // a different connection reads it
 		expect(await b.readSnapshot('__smooth:snap:absent')).toBeNull();
+	});
+
+	it('keeps a replaced owner from overwriting its successor\'s snapshot', async () => {
+		const a = track(createSmoothCluster(client));
+		const b = track(createSmoothCluster(client));
+		const T = '__smooth:snap:fence';
+		const first = await a.acquireOwner(T);
+		await a.releaseOwner(T, first.epoch);
+		const second = await b.acquireOwner(T);
+		await b.writeSnapshot(T, [{ key: 'p', state: 'fresh' }], second.epoch);
+		await a.writeSnapshot(T, [{ key: 'p', state: 'stale' }], first.epoch);
+		expect(await a.readSnapshot(T)).toEqual([{ key: 'p', state: 'fresh' }]);
 	});
 
 	it('expires a snapshot after snapshotTtlMs (real PX, not testable on the mock)', async () => {
 		const a = track(createSmoothCluster(client, { snapshotTtlMs: 300 }));
 		const T = '__smooth:snap:ttl';
-		await a.writeSnapshot(T, [{ key: 'p', state: { v: 1 } }]);
+		const { epoch } = await a.acquireOwner(T);
+		await a.writeSnapshot(T, [{ key: 'p', state: { v: 1 } }], epoch);
 		expect(await a.readSnapshot(T)).toEqual([{ key: 'p', state: { v: 1 } }]); // present now
-		await waitForExpiry('smooth:snap:' + T);
+		await waitForExpiry('smooth:snap:{' + T + '}');
 		expect(await a.readSnapshot(T)).toBeNull(); // self-expired
 	});
 
@@ -335,12 +519,12 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		// Snapshot expiry has its own test. Keep this snapshot alive throughout
 		// the bounded ownership poll, including host stalls or backend clock catch-up.
 		// A owns the topic and persists its catalog without renewing the lease.
-		expect(await a.acquireOwner(T)).toBe(true);
-		await a.writeSnapshot(T, catalog);
+		const { epoch } = await a.acquireOwner(T);
+		await a.writeSnapshot(T, catalog, epoch);
 
 		// A goes quiet; its lease lapses and B takes over with a fresh authority.
-		await waitForExpiry('smooth:owner:' + T);
-		expect(await b.acquireOwner(T)).toBe(true);
+		await waitForExpiry('smooth:lease:{' + T + '}');
+		expect(await b.acquireOwner(T)).not.toBeNull();
 
 		// The fresh owner recovers the previous owner's state instead of starting empty.
 		expect(await b.readSnapshot(T)).toEqual(catalog);
