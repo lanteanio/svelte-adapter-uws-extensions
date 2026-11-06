@@ -1044,6 +1044,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// synchronous; introducing an `await` inside one would break this.
 			async eval(script, numKeys, ...args) {
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
+				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
 				// Registry event routed by the user's row key; the key only
 				// picks the node, the script publishes.
 				if (script.includes('REGISTRY_ANNOUNCE')) {
@@ -2763,6 +2764,64 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return 1;
 			}
 			throw new Error('mock-redis: unrecognized smooth script');
+		}
+
+		// Aggregate generation scripts (redis/aggregate-generations.js), modelled
+		// from their text: decimal sequences compared by length, then characters.
+		function evalAggregate(script, args) {
+			const a = args.map(String);
+			const less = (x, y) => (x.length !== y.length ? x.length < y.length : x < y);
+			const canonical = (s, max) => s === '0' || (s.length <= max.length && /^[1-9][0-9]*$/.test(s) && !less(max, s));
+			if (script.includes('-- AGGREGATE_ISSUE_V1')) {
+				const [counter, max] = a;
+				pruneExpiredString(counter);
+				const current = store.has(counter) ? store.get(counter) : '0';
+				if (!canonical(current, max)) throw new Error('AGGREGATE_CORRUPT the stored counter is not a canonical sequence');
+				if (current === max) throw new Error('AGGREGATE_EXHAUSTED the erasure sequence reached 2^128-1');
+				const next = (BigInt(current) + 1n).toString();
+				store.set(counter, next);
+				return next;
+			}
+			if (script.includes('-- AGGREGATE_ADVANCE_V1')) {
+				const [counter, marks, max, topic, sequence, capacity, rewrite] = a;
+				pruneExpiredString(counter);
+				pruneExpiredFields(marks);
+				const issued = store.has(counter) ? store.get(counter) : '0';
+				if (!canonical(issued, max)) throw new Error('AGGREGATE_CORRUPT the stored counter is not a canonical sequence');
+				if (sequence === '0' || less(issued, sequence)) {
+					throw new Error('AGGREGATE_UNISSUED the erasure sequence was not issued in this namespace');
+				}
+				let h = hashes.get(marks);
+				let mark = h ? h.get(topic) : undefined;
+				if (mark !== undefined) {
+					if (!canonical(mark, max)) throw new Error('AGGREGATE_CORRUPT the stored mark is not a canonical sequence');
+				} else {
+					if ((h ? h.size : 0) >= Number(capacity)) throw new Error('AGGREGATE_CAPACITY the namespace holds its maximum number of topics');
+					mark = '0';
+				}
+				if (less(mark, sequence)) {
+					if (!h) { h = new Map(); hashes.set(marks, h); }
+					h.set(topic, sequence);
+					return [sequence, 1];
+				}
+				if (rewrite === '1') {
+					if (!h) { h = new Map(); hashes.set(marks, h); }
+					h.set(topic, mark);
+					return [mark, 1];
+				}
+				return [mark, 0];
+			}
+			if (script.includes('-- AGGREGATE_READ_V1')) {
+				const [marks, max, topic, rewrite] = a;
+				pruneExpiredFields(marks);
+				const h = hashes.get(marks);
+				const mark = h ? h.get(topic) : undefined;
+				if (mark === undefined) return '0';
+				if (!canonical(mark, max)) throw new Error('AGGREGATE_CORRUPT the stored mark is not a canonical sequence');
+				if (rewrite === '1') h.set(topic, mark);
+				return mark;
+			}
+			throw new Error('mock-redis: unrecognized aggregate script');
 		}
 
 		function evalRegistryRefresh(args) {

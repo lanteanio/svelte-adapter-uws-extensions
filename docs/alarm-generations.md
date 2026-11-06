@@ -91,6 +91,11 @@ Callback side effects are not transactional with `complete`. Deduplicate them
 with the realtime idempotency key, `JSON.stringify([topic, generation])`, scoped
 to this store's namespace.
 
+## Storage layout
+
+- **Redis.** The due-index ZSET (`{alarms}:due`) and metadata hash (`{alarms}:meta`) share a slot with three generation hashes (`{alarms}:reserved`, `{alarms}:committed`, `{alarms}:current`), the retry attempt hash `{alarms}:attempt`, the retained execution hash `{alarms}:executions` and its lexical index ZSET `{alarms}:execution-order`. Atomic scripts reserve generations, conditionally commit, cancel or claim a schedule, and fence execution outcomes by attempt. All eight keys are checked for the same slot at construction. Run the alarm namespace under a `noeviction` memory policy so Redis never evicts retained work.
+- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. A claim counts retained executions up to the 100000 bound from its statement snapshot, so the check reads at most min(retained, 100000) rows and writes no shared row; concurrent claims can pass the bound by fewer than the number in flight. Restore all three tables with the migration ledger.
+
 ## PostgreSQL rollout and recovery
 
 Stop all old topic-only writers before migration and restart only realtime

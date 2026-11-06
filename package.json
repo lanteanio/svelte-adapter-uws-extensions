@@ -45,6 +45,10 @@
 			"types": "./src/redis/alarm-store.d.ts",
 			"default": "./src/redis/alarm-store.js"
 		},
+		"./redis/aggregate-generations": {
+			"types": "./src/redis/aggregate-generations.d.ts",
+			"default": "./src/redis/aggregate-generations.js"
+		},
 		"./redis/sharded-pubsub": {
 			"types": "./src/redis/sharded-pubsub.d.ts",
 			"default": "./src/redis/sharded-pubsub.js"

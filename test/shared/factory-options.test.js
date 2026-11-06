@@ -48,6 +48,7 @@ import { createDegradationPolicy } from '../../src/shared/degradation.js';
 import { createAdmissionControl } from '../../src/shared/admission.js';
 import { createBusValidator } from '../../src/shared/bus-validate.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
+import { createAggregateGenerationStore } from '../../src/redis/aggregate-generations.js';
 import { capabilityCookie } from '../../src/capability-cookie.js';
 import { createMetrics, wirePublishRateMetrics, wireClusterPublishRateMetrics } from '../../src/prometheus/index.js';
 
@@ -233,6 +234,16 @@ const cases = [
 			[{ onError: 'log' }, 'crdt cluster: onError must be a function']
 		],
 		[{ persistLeaseMs: 6000 }, { persistLeaseMs: null }, { breaker: null }, { onError: null }]],
+	['createAggregateGenerationStore', (o) => createAggregateGenerationStore(redis, { namespace: 'agg', ...o }), ['maxTopic', 'maxTopics'],
+		[
+			[{ maxTopics: 0 }, 'aggregate generation store: maxTopics must be an integer >= 1'],
+			[{ minReplicas: 1.5 }, 'aggregate generation store: minReplicas must be an integer >= 1'],
+			[{ durability: 'sync' }, "aggregate generation store: durability must be 'replicated' or undefined, got sync"],
+			[{ namespace: 'has space' }, 'aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens'],
+			[{ namespace: 'x'.repeat(129) }, 'aggregate generation store: namespace must be 1-128'],
+			[{ replicationTimeoutMs: 0 }, 'aggregate generation store: replicationTimeoutMs must be an integer >= 1']
+		],
+		[{ maxTopics: 5 }, { maxTopics: null }, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 1 }]],
 	['createSmoothCluster', (o) => createSmoothCluster(redis, o), ['leasems', 'leaseMs'],
 		[
 			[{ leaseMs: 1500.5 }, 'smooth cluster: leaseMs must be an integer >= 1'],

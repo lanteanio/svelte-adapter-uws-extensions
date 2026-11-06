@@ -116,6 +116,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBSUB_SUBSCRIBER: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER',
 	PUBSUB_SUBSCRIBE: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBE',
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
+	AGGREGATE_GENERATION_CONNECTION: 'EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION',
 	CRDT_SUBSCRIBE: 'EXTENSIONS-ERR-CRDT-SUBSCRIBE',
 	SMOOTH_SUBSCRIBE: 'EXTENSIONS-ERR-SMOOTH-SUBSCRIBE',
 	TOPIC_BROADCAST_SUBSCRIBE: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE',
@@ -1044,6 +1045,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: REDIS_RECONNECTS + ' Updates missed during the outage are not recovered automatically.',
 		nextAction: 'Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.',
 		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-subscriber'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.AGGREGATE_GENERATION_CONNECTION,
+		event: 'redis.aggregate-generations.connection.failed', component: 'runtime.redis.aggregate-generations', severity: 'error',
+		problemPrefix: 'The aggregate generation store connection reported an error.',
+		cause: 'The connection that durability: \'replicated\' gives the store emitted an error.',
+		consequence: 'Store operations fail while it is down; svelte-realtime keeps a reset aggregate closed and reports FORGET_INCOMPLETE until a retry succeeds. Reported once until the connection is ready again.',
+		automaticRecovery: REDIS_RECONNECTS + ' A connection that ended is replaced on the next operation.',
+		nextAction: 'Inspect Redis connectivity, then retry the erasures that reported FORGET_INCOMPLETE with their tokens.',
+		sources: ['src/redis/aggregate-generations.js'], anchor: 'extensions-err-aggregate-generation-connection'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER,

@@ -58,6 +58,14 @@
 			"status": "Supported API"
 		},
 		{
+			"path": "./redis/aggregate-generations",
+			"goal": "Share aggregate reset generations across workers",
+			"backend": "Redis",
+			"heading": "Right to erasure (`live.forget` durable layer)",
+			"prerequisites": "Redis client and authorized keys/topics",
+			"status": "Supported API"
+		},
+		{
 			"path": "./redis/sharded-pubsub",
 			"goal": "Route pub/sub by shard",
 			"backend": "Redis",

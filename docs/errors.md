@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 84 diagnostic events. Each is one canonical line
+- 85 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -116,6 +116,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber) | `redis.pubsub.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.failed severity=error] The pub/sub bus subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe) | `redis.pubsub.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection) | `redis.aggregate-generations.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber) | `redis.smooth.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER](#extensions-err-topic-broadcast-subscriber) | `redis.topic-broadcast.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscriber.failed severity=error] The topic-broadcast subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBE](#extensions-err-crdt-subscribe) | `redis.crdt.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscribe.failed severity=error] The CRDT relay could not subscribe to its channel.` |
@@ -132,7 +133,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 84 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 85 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -214,6 +215,7 @@ Indexed events:
 - `redis.pubsub.subscriber.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber)
 - `redis.pubsub.subscribe.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe)
 - `redis.crdt.subscriber.failed` - [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber)
+- `redis.aggregate-generations.connection.failed` - [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection)
 - `redis.smooth.subscriber.failed` - [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber)
 - `redis.topic-broadcast.subscriber.failed` - [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER](#extensions-err-topic-broadcast-subscriber)
 - `redis.crdt.subscribe.failed` - [EXTENSIONS-ERR-CRDT-SUBSCRIBE](#extensions-err-crdt-subscribe)
@@ -1296,6 +1298,18 @@ the stable ID tag on the line):
 - **Next action:** Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.
 - **Runtime help:** `docs/errors.md#extensions-err-crdt-subscriber`
 - **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
+
+<a id="extensions-err-aggregate-generation-connection"></a>
+## `EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION`
+
+- **Code/event:** `redis.aggregate-generations.connection.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.`
+- **Cause:** The connection that durability: 'replicated' gives the store emitted an error.
+- **Consequence:** Store operations fail while it is down; svelte-realtime keeps a reset aggregate closed and reports FORGET_INCOMPLETE until a retry succeeds. Reported once until the connection is ready again.
+- **Automatic recovery:** The Redis client owns reconnection; this handler records the failure. A connection that ended is replaced on the next operation.
+- **Next action:** Inspect Redis connectivity, then retry the erasures that reported FORGET_INCOMPLETE with their tokens.
+- **Runtime help:** `docs/errors.md#extensions-err-aggregate-generation-connection`
+- **Runtime sources:** [src/redis/aggregate-generations.js](../src/redis/aggregate-generations.js)
 
 <a id="extensions-err-smooth-subscriber"></a>
 ## `EXTENSIONS-ERR-SMOOTH-SUBSCRIBER`
