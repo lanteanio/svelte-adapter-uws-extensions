@@ -16,7 +16,7 @@ import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { defineOptions, option } from '../shared/options.js';
+import { credential, defineOptions, option } from '../shared/options.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -289,11 +289,12 @@ const validateOptions = defineOptions({
 	label: 'redis client',
 	types: 'RedisClientOptions in redis/index.d.ts'
 }, {
-	url: option.string,
+	// The URL and the ioredis options carry the password and TLS material.
+	url: credential(option.string),
 	keyPrefix: option.string,
 	// Only literal false disables the shutdown hook.
 	autoShutdown: option.boolean,
-	options: option.object
+	options: credential(option.object)
 });
 
 /**

@@ -15,7 +15,7 @@ import { ConnectionError } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { defineOptions, option } from '../shared/options.js';
+import { credential, defineOptions, option } from '../shared/options.js';
 export { migrate, validateSchema, postgresMigrations, postgresReadiness } from './migrations.js';
 
 const { Pool, Client } = pg;
@@ -42,10 +42,12 @@ const validateOptions = defineOptions({
 	label: 'postgres',
 	types: 'PgClientOptions in postgres/index.d.ts'
 }, {
-	connectionString: option.string,
-	pool: option.known,
+	// The connection string, the pg options and a pool built from either
+	// carry the password and TLS material.
+	connectionString: credential(option.string),
+	pool: credential(option.known),
 	autoShutdown: option.boolean,
-	options: option.object,
+	options: credential(option.object),
 	maxInFlight: option.known,
 	metrics: option.collaborator
 });

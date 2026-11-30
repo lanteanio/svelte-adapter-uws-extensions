@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { inspect } from 'node:util';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
 import { createMetrics } from '../../src/prometheus/index.js';
@@ -443,15 +444,28 @@ describe('redis ratelimit', () => {
 		});
 
 		it.each([
-			['an object', { user: 'u1' }, '{"user":"u1"} (object)'],
-			['a function', () => 'u1', '(function)'],
-			['a symbol', Symbol('u1'), 'Symbol(u1) (symbol)']
+			['an object', { user: 'u1' }, 'an object'],
+			['a function', () => 'u1', 'a function'],
+			['a symbol', Symbol('u1'), 'a symbol'],
+			['an array', ['u1'], 'an array'],
+			['a class instance', new Map([['user', 'u1']]), 'an instance of Map']
 		])('custom function: %s is refused on consume and peek', async (_kind, key, shown) => {
 			const rl = createRateLimit(client, { points: 1, interval: 60000, keyBy: () => key });
-			const message = 'ratelimit: keyBy must return a string (or a number) - got ';
+			const message = 'redis ratelimit: keyBy must return a string (or a number) - got ' + shown +
+				'. Join the parts into one string yourself, e.g. `${user}:${ip}`.';
 			await expect(rl.consume(mockWs())).rejects.toThrow(message);
-			await expect(rl.consume(mockWs())).rejects.toThrow(shown);
 			await expect(rl.peek(mockWs())).rejects.toThrow(message);
+		});
+
+		it('custom function: a refused result is named by its kind, so user data never reaches the error', async () => {
+			// The whole user data object is the usual way to hit this refusal.
+			const rl = createRateLimit(client, { points: 1, interval: 60000, keyBy: (ws) => ws.getUserData() });
+			const ws = mockWs({ userId: 'user-7', sessionToken: 'canary-session-0451', email: 'user@example.test' });
+			for (const call of [() => rl.consume(ws), () => rl.peek(ws)]) {
+				const error = await call().catch((e) => e);
+				expect(error.message).toMatch(/- got an object\. Join/);
+				expect(inspect(error, { depth: 6 })).not.toMatch(/canary-session-0451|user-7|example\.test/);
+			}
 		});
 	});
 

@@ -2,6 +2,11 @@
 // unknown key warns (once, with a did-you-mean), a known key with a value the
 // factory cannot honor throws naming what it accepts, and null stays absent.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { inspect } from 'node:util';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as acorn from 'acorn';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -420,6 +425,153 @@ const nullDefaults = [
 describe.each(nullDefaults)('%s: null means not set', (_factory, build, keys) => {
 	it.each(keys)('%s: null takes the default', (key) => {
 		expect(() => keep(build({ [key]: null }))).not.toThrow();
+	});
+});
+
+describe('a refused credential option names the kind of value, never the value', () => {
+	const PASSWORD = 'canary-pw-0451';
+	const REDIS_URL = `redis://app:${PASSWORD}@cache.internal:6379/0`;
+	const PG_URL = `postgres://app:${PASSWORD}@db.internal:5432/app`;
+	const WITHHELD = 'The value is not shown because this option can carry a credential.';
+
+	/** The error a build throws, and everything a reader of the log would get: the inspected error and each console line. */
+	function refusal(build) {
+		const printed = [];
+		const error = vi.spyOn(console, 'error').mockImplementation((...args) => { printed.push(...args); });
+		const log = vi.spyOn(console, 'log').mockImplementation((...args) => { printed.push(...args); });
+		let thrown;
+		try { keep(build()); } catch (e) { thrown = e; }
+		error.mockRestore();
+		log.mockRestore();
+		printed.push(...warn.mock.calls.flat());
+		return { thrown, text: [inspect(thrown, { depth: 8 }), ...printed.map(String)].join('\n') };
+	}
+
+	/** Nothing of the value: not the password, not the host, not the bytes of a Buffer rendered as numbers. */
+	function expectWithheld(text) {
+		expect(text).not.toContain(PASSWORD);
+		expect(text).not.toContain('.internal');
+		expect(text).not.toMatch(/\d+,\d+,\d+/);
+	}
+
+	const carriers = (url) => [
+		['a URL instance', new URL(url), 'an instance of URL'],
+		['an array', [url], 'an array'],
+		['a { href } wrapper', { href: url }, 'an object'],
+		['a Buffer', Buffer.from(url), 'an instance of Buffer'],
+		['a function', () => url, 'a function']
+	];
+	const bags = [
+		['a JSON string', JSON.stringify({ password: PASSWORD, host: 'cache.internal' }), 'a string'],
+		['an array', [{ password: PASSWORD }], 'an array'],
+		['a function', () => ({ password: PASSWORD }), 'a function']
+	];
+
+	it.each(carriers(REDIS_URL))('createRedisClient url as %s', (_label, value, kind) => {
+		const { thrown, text } = refusal(() => createRedisClient({ url: value, autoShutdown: false, options: { lazyConnect: true } }));
+		expect(thrown.message).toBe(`redis client: url must be a string - got ${kind}. ${WITHHELD}`);
+		expectWithheld(text);
+	});
+
+	it.each(bags)('createRedisClient options as %s', (_label, value, kind) => {
+		const { thrown, text } = refusal(() => createRedisClient({ url: 'redis://localhost:6379', autoShutdown: false, options: value }));
+		expect(thrown.message).toBe(`redis client: options must be an object - got ${kind}. ${WITHHELD}`);
+		expectWithheld(text);
+	});
+
+	it.each(carriers(PG_URL))('createPgClient connectionString as %s', (_label, value, kind) => {
+		const { thrown, text } = refusal(() => createPgClient({ connectionString: value, autoShutdown: false }));
+		expect(thrown.message).toBe(`postgres: connectionString must be a string - got ${kind}. ${WITHHELD}`);
+		expectWithheld(text);
+	});
+
+	it.each(bags)('createPgClient options as %s', (_label, value, kind) => {
+		const { thrown, text } = refusal(() => createPgClient({ pool: pool(), options: value }));
+		expect(thrown.message).toBe(`postgres: options must be an object - got ${kind}. ${WITHHELD}`);
+		expectWithheld(text);
+	});
+
+	it.each([
+		['a connection string', PG_URL],
+		['a config object', { connectionString: PG_URL, password: PASSWORD }],
+		['an array', [PG_URL]]
+	])('createPgClient pool as %s', (_label, value) => {
+		const { thrown, text } = refusal(() => createPgClient({ pool: value }));
+		expect(thrown.message).toBe('postgres: pool must be a pg.Pool instance');
+		expectWithheld(text);
+	});
+
+	it.each([
+		['secret', 'an array', [PASSWORD + PASSWORD]],
+		['secret', 'an object', { value: PASSWORD + PASSWORD }],
+		['secret', 'a Buffer', Buffer.from(PASSWORD + PASSWORD)],
+		['secret', 'a short string', PASSWORD],
+		['secret', 'a padded string', PASSWORD[0].repeat(40)],
+		['previousSecret', 'an array', [PASSWORD + PASSWORD]],
+		['previousSecret', 'a short string', PASSWORD],
+		['previousSecret', 'a number', 4510451]
+	])('capabilityCookie %s as %s', (key, _label, value) => {
+		const { thrown, text } = refusal(() => capabilityCookie({ secret: '0123456789abcdef', [key]: value }));
+		expect(thrown.message).toMatch(new RegExp(`^capability-cookie: ${key} (must be|has too few)`));
+		expect(text).not.toContain(PASSWORD);
+		expect(text).not.toContain(PASSWORD[0].repeat(8));
+		expect(text).not.toMatch(/\d+,\d+,\d+/);
+	});
+
+	it('a connection URL handed to another option is shown with its password masked', () => {
+		const wrong = [
+			() => createRedisClient({ autoShutdown: REDIS_URL, options: { lazyConnect: true } }),
+			() => createRedisClient({ autoShutdown: false, keyPrefix: new URL(REDIS_URL), options: { lazyConnect: true } }),
+			() => createPubSubBus(redis, { breaker: REDIS_URL }),
+			() => createPgClient({ pool: pool(), autoShutdown: PG_URL }),
+			() => createPgClient({ pool: pool(), metrics: PG_URL })
+		];
+		for (const build of wrong) {
+			const { thrown, text } = refusal(build);
+			expect(thrown.message).toMatch(/:\/\/app:\*\*\*@(cache|db)\.internal/);
+			expect(text).not.toContain(PASSWORD);
+		}
+	});
+
+	it('every factory option declared as a credential is one of the options pinned above', () => {
+		const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
+		const files = (dir) => readdirSync(dir).flatMap((name) => {
+			const full = path.join(dir, name);
+			if (statSync(full).isDirectory()) return files(full);
+			return name.endsWith('.js') ? [full] : [];
+		});
+		const walk = (node, visit) => {
+			if (!node || typeof node.type !== 'string') return;
+			visit(node);
+			for (const key in node) {
+				const value = node[key];
+				if (Array.isArray(value)) for (const child of value) walk(child, visit);
+				else if (value && typeof value.type === 'string') walk(value, visit);
+			}
+		};
+		const declared = [];
+		for (const file of files(srcDir)) {
+			const ast = acorn.parse(readFileSync(file, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+			walk(ast, (node) => {
+				if (node.type !== 'CallExpression' || node.callee.name !== 'defineOptions') return;
+				const schema = node.arguments[1];
+				if (schema?.type !== 'ObjectExpression') return;
+				for (const property of schema.properties) {
+					if (property.value?.type === 'CallExpression' && property.value.callee.name === 'credential') {
+						declared.push(path.relative(srcDir, file).split(path.sep).join('/') + ' ' + property.key.name);
+					}
+				}
+			});
+		}
+		expect(declared.sort()).toEqual([
+			'capability-cookie.js previousSecret',
+			'capability-cookie.js secret',
+			'postgres/index.js connectionString',
+			'postgres/index.js options',
+			'postgres/index.js pool',
+			'redis/index.js options',
+			'redis/index.js url'
+		]);
 	});
 });
 

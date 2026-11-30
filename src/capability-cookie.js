@@ -27,7 +27,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { randomBytes, wallEpoch } from './shared/runtime.js';
 import { emitRegisteredFailure } from './shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from './error-registry.js';
-import { defineOptions, option } from './shared/options.js';
+import { credential, defineOptions, option } from './shared/options.js';
 
 /** Default cookie name. */
 const DEFAULT_COOKIE_NAME = 'sauws_cap';
@@ -228,8 +228,9 @@ const validateOptions = defineOptions({
 	label: 'capability-cookie',
 	types: 'CapabilityCookieOptions in capability-cookie.d.ts'
 }, {
-	secret: option.known,
-	previousSecret: option.known,
+	// Judged by assertSecretStrength, which names only the length.
+	secret: credential(option.known),
+	previousSecret: credential(option.known),
 	ttlSeconds: option.known,
 	cookieName: option.known,
 	// Read as a truthy flag: 0 or '' would drop the Secure attribute.

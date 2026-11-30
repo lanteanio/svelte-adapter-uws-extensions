@@ -27,6 +27,8 @@
  * @module svelte-adapter-uws-extensions/shared/options
  */
 
+import { redactConnectionUrl } from './sensitive.js';
+
 /**
  * Milliseconds ceiling of a Node timer delay. `setTimeout` / `setInterval`
  * store the delay in a signed 32-bit integer, and a larger delay overflows to
@@ -51,17 +53,53 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
  * ones. `JSON.stringify` handles most, returns `undefined` for a function or a
  * symbol, and throws on a BigInt or a circular object.
  *
+ * The message reaches the startup log, so the password of a connection URL is
+ * masked wherever one appears in the rendering: a URL handed to the wrong
+ * option is refused by that option's rule and would otherwise be printed
+ * whole. An option that is itself a credential is declared with
+ * {@link credential}, whose refusal prints no part of the value at all.
+ *
  * @param {unknown} value
  * @returns {string}
  */
 export function describeValue(value) {
 	if (typeof value === 'bigint') return `${value}n`;
+	let text;
 	try {
 		const json = JSON.stringify(value);
-		return json === undefined ? String(value) : json;
+		text = json === undefined ? String(value) : json;
 	} catch {
-		return String(value);
+		text = String(value);
 	}
+	return redactConnectionUrl(text);
+}
+
+/** A class name that is safe to print: an identifier of ordinary length. */
+const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
+
+/**
+ * Name the kind of a value and nothing of its content: its type, or for an
+ * object its class. For a value that can carry a credential or a user's data,
+ * where even a masked or truncated rendering could hand a reader of the log
+ * something to work with.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function describeKind(value) {
+	if (value === null) return 'null';
+	if (value === undefined) return 'undefined';
+	if (Array.isArray(value)) return 'an array';
+	const type = typeof value;
+	if (type !== 'object') return `a ${type}`;
+	let name;
+	try {
+		// A proxy or an accessor may throw here; the kind is then just "an object".
+		const proto = Object.getPrototypeOf(value);
+		if (proto !== null && proto !== Object.prototype) name = proto.constructor?.name;
+	} catch { /* named below */ }
+	if (typeof name !== 'string' || name === 'Object' || !CLASS_NAME.test(name)) return 'an object';
+	return `an instance of ${name}`;
 }
 
 /**
@@ -72,6 +110,19 @@ export function describeValue(value) {
  */
 function refuse(surface, expected, value) {
 	throw new Error(`${surface} must be ${expected} - got ${describeValue(value)} (${typeof value}).`);
+}
+
+/**
+ * @param {string} surface
+ * @param {string} expected
+ * @param {unknown} value
+ * @returns {never}
+ */
+function refuseCredential(surface, expected, value) {
+	throw new Error(
+		`${surface} must be ${expected} - got ${describeKind(value)}. ` +
+		'The value is not shown because this option can carry a credential.'
+	);
 }
 
 /**
@@ -90,6 +141,12 @@ function throwTimerOverflow(surface, ceiling, unit, value) {
 	);
 }
 
+/** What each {@link rule} accepts, so {@link credential} can refuse in its own words. */
+const ruleParts = new WeakMap();
+
+/** Rules declared through {@link credential}. */
+const credentialRules = new WeakSet();
+
 /**
  * A value rule: `test` decides, `expected` names what passes. Every rule is a
  * `(surface, value) => void` that throws on a value it refuses.
@@ -99,9 +156,48 @@ function throwTimerOverflow(surface, ceiling, unit, value) {
  * @returns {(surface: string, value: unknown) => void}
  */
 function rule(expected, test) {
-	return (surface, value) => {
+	const check = (surface, value) => {
 		if (!test(value)) refuse(surface, expected, value);
 	};
+	ruleParts.set(check, { expected, test });
+	return check;
+}
+
+/**
+ * Option names that say the value is a credential or a connection target that
+ * embeds one. `defineOptions` refuses a schema that declares such a key any
+ * other way than through {@link credential}, so adding one cannot leave its
+ * value in a refusal by oversight. A value of this kind under another name
+ * (a driver options bag, a pool) is declared the same way by hand.
+ */
+const CREDENTIAL_NAME = /secret|passw(?:or)?d|passphrase|token|credential|connectionstring|dsn|ur[il]$/i;
+
+/**
+ * Declare an option whose value can carry a credential: a connection URL, a
+ * driver options bag holding a password or TLS key, a signing secret, a pool
+ * built from any of them. The rule judges the value as before; its refusal
+ * names the kind of value received and never the value, because a
+ * configuration error is thrown at startup and lands in the log.
+ *
+ * Takes a rule of the `option` table that judges a type, or `option.known`
+ * for a key the factory judges itself - a declaration that the factory's own
+ * messages must keep the value out as well.
+ *
+ * @param {(surface: string, value: unknown) => void} check
+ * @returns {(surface: string, value: unknown) => void}
+ */
+export function credential(check) {
+	const parts = ruleParts.get(check);
+	if (parts === undefined && check !== option.known) {
+		throw new TypeError('options: credential() takes option.known or a type rule of the option table');
+	}
+	const guarded = parts === undefined
+		? () => {}
+		: (surface, value) => {
+			if (!parts.test(value)) refuseCredential(surface, parts.expected, value);
+		};
+	credentialRules.add(guarded);
+	return guarded;
 }
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -354,6 +450,14 @@ export function defineOptions({ factory, label, types }, schema, { nested } = {}
 	const known = new Set(Object.keys(schema));
 	const keepsNull = new Set(Object.keys(schema).filter((key) => schema[key] === option.nullable));
 	const entries = Object.entries(schema);
+	for (const [key, check] of entries) {
+		if (CREDENTIAL_NAME.test(key) && !credentialRules.has(check)) {
+			throw new TypeError(
+				`${factory}: option '${key}' is named like a credential, so its rule must be declared with credential() ` +
+				'to keep a refused value out of the message'
+			);
+		}
+	}
 	return function validateOptions(bag) {
 		if (bag === null || typeof bag !== 'object') return bag;
 		const options = /** @type {Record<string, unknown>} */ (bag);

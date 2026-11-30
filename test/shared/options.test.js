@@ -3,7 +3,10 @@ import {
 	MAX_TIMER_INTERVAL_MS,
 	allOf,
 	assertWholeExpiry,
+	credential,
 	defineOptions,
+	describeKind,
+	describeValue,
 	interval,
 	option,
 	suggestOptionKey,
@@ -166,6 +169,126 @@ describe('defineOptions: value rules', () => {
 		const { validate } = validator({ enabled: option.boolean });
 		expect(() => validate({ enabled: 'yes', enabledd: true })).toThrow();
 		expect(warn).not.toHaveBeenCalled();
+	});
+});
+
+describe('credential options', () => {
+	const PASSWORD = 'canary-pw-0451';
+	const URL_TEXT = `redis://app:${PASSWORD}@cache.internal:6379/0`;
+	class Wrapper { constructor() { this.href = URL_TEXT; } }
+
+	// Every shape a configuration loader can hand over in place of the string
+	// or the object, each carrying the password somewhere a renderer would reach.
+	const carriers = [
+		['an instance of URL', new URL(URL_TEXT), 'an instance of URL'],
+		['an array', [URL_TEXT], 'an array'],
+		['a wrapper object', { href: URL_TEXT }, 'an object'],
+		['a class instance', new Wrapper(), 'an instance of Wrapper'],
+		['a Buffer', Buffer.from(URL_TEXT), 'an instance of Buffer'],
+		['a function', () => URL_TEXT, 'a function'],
+		['a symbol', Symbol(URL_TEXT), 'a symbol'],
+		['a Map', new Map([[URL_TEXT, PASSWORD]]), 'an instance of Map'],
+		['an object without a prototype', Object.assign(Object.create(null), { password: PASSWORD }), 'an object'],
+		['an object whose class cannot be read', new Proxy({}, { getPrototypeOf() { throw new Error(PASSWORD); } }), 'an object'],
+		['an object with an unprintable class name', new (class { static name = URL_TEXT; })(), 'an object']
+	];
+
+	it.each(carriers)('a string credential refuses %s by its kind alone', (_label, value, kind) => {
+		const { validate } = validator({ url: credential(option.string) });
+		let error;
+		try { validate({ url: value }); } catch (e) { error = e; }
+		expect(error.constructor).toBe(Error);
+		expect(error.message).toBe(
+			`thing: url must be a string - got ${kind}. The value is not shown because this option can carry a credential.`
+		);
+		expect(error.message).not.toContain(PASSWORD);
+	});
+
+	it('an object credential refuses a string, a number and an array without their content', () => {
+		const { validate } = validator({ driver: credential(option.object) });
+		const bag = JSON.stringify({ password: PASSWORD });
+		expect(() => validate({ driver: bag })).toThrow(
+			'thing: driver must be an object - got a string. The value is not shown because this option can carry a credential.'
+		);
+		expect(() => validate({ driver: 4510451 })).toThrow('thing: driver must be an object - got a number. The value');
+		expect(() => validate({ driver: [{ password: PASSWORD }] })).toThrow('thing: driver must be an object - got an array. The value');
+		expect(() => validate({ driver: true })).toThrow('got a boolean.');
+		expect(() => validate({ driver: 10n })).toThrow('got a bigint.');
+	});
+
+	it('accepts what the wrapped rule accepts, and null or undefined as not set', () => {
+		const { validate } = validator({ url: credential(option.string), driver: credential(option.object), pool: credential(option.known) });
+		expect(() => validate({ url: URL_TEXT, driver: { password: PASSWORD }, pool: 5 })).not.toThrow();
+		expect(() => validate({ url: null, driver: undefined, pool: null })).not.toThrow();
+		expect(warn).not.toHaveBeenCalled();
+	});
+
+	it('takes only a type rule or option.known', () => {
+		expect(() => credential(interval())).toThrow('options: credential() takes option.known or a type rule of the option table');
+		expect(() => credential(option.nullable)).toThrow(TypeError);
+		expect(() => credential(() => {})).toThrow(TypeError);
+	});
+
+	it.each([
+		'secret', 'previousSecret', 'password', 'dbPassword', 'passwd', 'passphrase', 'token', 'scrapeToken',
+		'credentials', 'connectionString', 'dsn', 'url', 'redisUrl', 'uri', 'databaseUri'
+	])('a schema cannot declare %s without credential()', (key) => {
+		expect(() => validator({ [key]: option.string })).toThrow(
+			new RegExp(`^createThing\\d+: option '${key}' is named like a credential, so its rule must be declared with credential\\(\\)`)
+		);
+		expect(() => validator({ [key]: option.known })).toThrow(TypeError);
+		expect(() => validator({ [key]: credential(option.string) })).not.toThrow();
+		expect(() => validator({ [key]: credential(option.known) })).not.toThrow();
+	});
+
+	it('leaves ordinary names alone', () => {
+		expect(() => validator({
+			keyPrefix: option.string, key: option.known, leaderKey: option.known, cookieName: option.known,
+			sessionIdentify: option.known, channel: option.string, durability: option.known, instanceId: option.known
+		})).not.toThrow();
+	});
+});
+
+describe('describeValue and describeKind', () => {
+	const PASSWORD = 'canary-pw-0451';
+	const URL_TEXT = `postgres://app:${PASSWORD}@db.internal:5432/app`;
+
+	it('describeValue masks the password of a connection URL wherever the rendering carries one', () => {
+		expect(describeValue(URL_TEXT)).toBe('"postgres://app:***@db.internal:5432/app"');
+		expect(describeValue(new URL(URL_TEXT))).toBe('"postgres://app:***@db.internal:5432/app"');
+		expect(describeValue([URL_TEXT])).toBe('["postgres://app:***@db.internal:5432/app"]');
+		expect(describeValue({ href: URL_TEXT, port: 5432 })).toBe('{"href":"postgres://app:***@db.internal:5432/app","port":5432}');
+		expect(describeValue('postgres://db.internal/app?password=' + PASSWORD)).toBe('"postgres://db.internal/app?password=***"');
+	});
+
+	it('a value refused by an ordinary rule carries the masked URL, never the password', () => {
+		const { validate } = validator({ enabled: option.boolean, breaker: option.collaborator, heartbeat: interval() });
+		for (const bag of [{ enabled: URL_TEXT }, { breaker: URL_TEXT }, { heartbeat: URL_TEXT }, { enabled: [new URL(URL_TEXT)] }]) {
+			let error;
+			try { validate(bag); } catch (e) { error = e; }
+			expect(error.message).toContain('postgres://app:***@db.internal:5432/app');
+			expect(error.message).not.toContain(PASSWORD);
+		}
+	});
+
+	it('describeValue leaves every other value as it rendered before', () => {
+		expect(describeValue('false')).toBe('"false"');
+		expect(describeValue(1.5)).toBe('1.5');
+		expect(describeValue(10n)).toBe('10n');
+		expect(describeValue([1, 'a'])).toBe('[1,"a"]');
+		expect(describeValue({ a: { b: null } })).toBe('{"a":{"b":null}}');
+		expect(describeValue(undefined)).toBe('undefined');
+		expect(describeValue(Symbol('s'))).toBe('Symbol(s)');
+		const circular = {};
+		circular.self = circular;
+		expect(describeValue(circular)).toBe('[object Object]');
+	});
+
+	it('describeKind names the type or the class and nothing else', () => {
+		expect([null, undefined, 'x', 1, true, 1n, Symbol('x'), () => {}, [], {}, new Date(0), new Map(), new Error('x')].map(describeKind)).toEqual([
+			'null', 'undefined', 'a string', 'a number', 'a boolean', 'a bigint', 'a symbol', 'a function',
+			'an array', 'an object', 'an instance of Date', 'an instance of Map', 'an instance of Error'
+		]);
 	});
 });
 
