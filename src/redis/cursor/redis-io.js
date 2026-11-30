@@ -17,13 +17,20 @@
 import { wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
-import { execMultiSlot, firstCommandError, coalescedByOwner } from '../../shared/cluster.js';
+import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { createInputDropReporter } from '../../shared/input-drops.js';
 import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
+
+// A bare Cluster PUBLISH may choose a different master for each frame. Send
+// through the topic hash's owner so the cluster bus sees one ordered source.
+// The hash is only a routing key. Every peer still uses the global channel.
+// EVAL sends the body directly so a cold script cache cannot replay an earlier
+// frame after a later frame that found the script loaded.
+const PUBLISH_ON_TOPIC = "return redis.call('PUBLISH', ARGV[1], ARGV[2])";
 
 // Backoff for reopening a relay subscription that could not open.
 const SUBSCRIBE_RETRY_MIN_MS = 1000;
@@ -65,6 +72,7 @@ export function createRedisIo({
 	const cursorTtlMs = cursorTtl * 1000;
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
 	const hashKeyPrefix = client.key('cursor:{');
+	const clustered = isCluster(redis);
 
 	/**
 	 * Coalesced HSET writes. Latest-wins per (topic, key). Drained on the
@@ -405,7 +413,8 @@ export function createRedisIo({
 		const publish = () => {
 			if (disposed) return;
 			try { b?.guard(); } catch { inputDropped('breaker_open', 'relay_send'); return; }
-			redis.publish(channel, msg).then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
+			const sent = clustered ? redis.eval(PUBLISH_ON_TOPIC, 1, hashKey(topic), channel, msg) : redis.publish(channel, msg);
+			sent.then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
 		};
 		if (subscriberReady) subscriberReady.then(publish);
 		else publish();
@@ -466,10 +475,10 @@ export function createRedisIo({
 	async function removeKeysBatch(topics, key, notifyLocal = false) {
 		const commands = [];
 		for (const t of topics) {
-			commands.push(['hdel', hashKey(t), key]);
-			commands.push(['publish', channel, JSON.stringify({
-				instanceId, topic: t, event: EVENTS.REMOVE, payload: { key }
-			})]);
+			const ownerKey = hashKey(t);
+			const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });
+			commands.push(['hdel', ownerKey, key]);
+			commands.push(clustered ? ['eval', PUBLISH_ON_TOPIC, 1, ownerKey, channel, msg] : ['publish', channel, msg]);
 		}
 		let results;
 		try {

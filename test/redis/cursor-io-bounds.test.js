@@ -26,6 +26,30 @@ function setup(activeTopics, snapshotIntervalMs = 100, extra = {}) {
 	return { client, waiting, batches };
 }
 
+it('routes moves and batched removals from each topic through the same Cluster slot', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [];
+	const channel = client.key('cursor:events');
+	const seen = [];
+	redis.publish = async (target, message) => seen.push({ ownerKey: null, target, ...JSON.parse(message) });
+	redis.eval = async (_script, keys, ownerKey, target, message) => {
+		expect(keys).toBe(1);
+		return seen.push({ ownerKey, target, ...JSON.parse(message) });
+	};
+	io = createRedisIo({ client, redis, channel, instanceId: 'publisher', cursorTtl: 1, activeTopics: new Set() });
+	const topics = ['left', 'right'];
+	for (const topic of topics) io.relay(topic, 'update', { key: 'socket' });
+	expect(await io.removeKeysBatch(topics, 'socket')).toBe(true);
+	for (const topic of topics) io.relay(topic, 'join', { key: 'socket' });
+	for (const topic of topics) {
+		const messages = seen.filter(message => message.topic === topic);
+		expect(messages.map(message => message.event)).toEqual(['update', 'remove', 'join']);
+		expect(messages.every(message => message.ownerKey === io.hashKey(topic) &&
+			message.target === channel && message.instanceId === 'publisher')).toBe(true);
+	}
+});
+
 it('bounds cleanup pipelines and coalesces overlapping ticks until a sweep settles', async () => {
 	const { waiting, batches } = setup(new Set(Array.from({ length: 600 }, (_, i) => 'topic' + i)));
 	io.startCleanupTimer();
