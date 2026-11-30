@@ -76,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Redis and Valkey Cluster, cursor moves for one topic now enter through the same master in publication order. A stalled subscriber does not delay a cursor erasure.
+
 - A wire subscription to a Redis presence roster now returns `RATE_LIMITED` when the connection has reached its subscription cap.
 
 - Redis presence gives anonymous roster keys a random scope per factory. Keyless connections on different workers now keep separate entries and can leave independently. Existing entries expire under their configured presence TTL.

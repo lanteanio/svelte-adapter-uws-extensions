@@ -15,7 +15,7 @@
  */
 
 import Redis from 'ioredis';
-import { wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
+import { microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
@@ -461,7 +461,7 @@ export function createRedisIo({
 		if (pendingMoves.moves.length >= 64 || pendingMoves.chars >= maxMoveChars) flushClusterMoves();
 		else if (!moveFlushQueued) {
 			moveFlushQueued = true;
-			queueMicrotask(() => { moveFlushQueued = false; flushClusterMoves(); });
+			microtask(() => { moveFlushQueued = false; flushClusterMoves(); });
 		}
 	}
 
