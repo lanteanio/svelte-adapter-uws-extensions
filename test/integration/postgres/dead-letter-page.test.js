@@ -89,7 +89,7 @@ it('seeks both metadata indexes through a large equal-time group', async () => {
 	const query = client.query.bind(client);
 	const plans = [];
 	client.query = async (sql, args) => {
-		if (typeof sql === 'string' && sql.includes('data_bytes AS bytes') && sql.includes('::bigint)')) {
+		if (typeof sql === 'string' && sql.includes('data_bytes AS bytes') && args.length >= (sql.includes('topic DESC') ? 4 : 3)) {
 			plans.push((await query('EXPLAIN (ANALYZE, FORMAT JSON) ' + sql, args)).rows[0]['QUERY PLAN'][0].Plan);
 		}
 		return query(sql, args);

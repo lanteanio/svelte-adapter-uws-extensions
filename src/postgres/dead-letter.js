@@ -575,16 +575,32 @@ export function createDeadLetter(client, options = {}) {
 			if (typeof namespace !== 'string') throw new Error('postgres dead-letter: missing page identity');
 			const store = 'pg:' + createHash('sha256').update(JSON.stringify([table.toLowerCase(), namespace])).digest('base64url');
 			const boundary = decodeBoundary(after, store, topic);
-			const conditions = [liveRows], values = [];
-			if (topic !== undefined) conditions.push('topic = $' + values.push(topic));
-			if (boundary) {
-				const time = values.push(boundary.failedAt), id = values.push(boundary.id);
-				conditions.push(`(failed_at, ${pkCol}) < ($${time}::bigint, $${id}::bigint)`);
+			const conditions = [], values = [];
+			let ordering = `failed_at DESC, ${pkCol} DESC`;
+			if (topic === undefined) {
+				conditions.push(liveRows);
+				if (boundary) {
+					values.push(boundary.failedAt, boundary.id);
+					conditions.push(`(failed_at, ${pkCol}) < ($1::bigint, $2::bigint)`);
+				}
+			} else {
+				// Equality alone lets the planner scan the global order and discard
+				// unrelated topics. Both endpoints and the order use the topic index.
+				values.push(topic);
+				const cutoff = ttlMs > 0 ? `(extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : "'-9223372036854775808'::bigint";
+				conditions.push(`(topic, failed_at) >= ($1::text, ${cutoff})`);
+				if (boundary) {
+					values.push(boundary.failedAt, boundary.id);
+					conditions.push(`(topic, failed_at, ${pkCol}) < ($1::text, $2::bigint, $3::bigint)`);
+				} else {
+					conditions.push("(topic, failed_at) <= ($1::text, '9223372036854775807'::bigint)");
+				}
+				ordering = 'topic DESC, ' + ordering;
 			}
 			const bound = values.push(limit);
 			const metadata = await withBreaker(b, () => client.query(
 				`SELECT ${pkCol} AS id, failed_at AS at, data_bytes AS bytes FROM ${table}
-				 WHERE ${conditions.join(' AND ')} ORDER BY failed_at DESC, ${pkCol} DESC LIMIT $${bound}`, values
+				 WHERE ${conditions.join(' AND ')} ORDER BY ${ordering} LIMIT $${bound}`, values
 			));
 			const { selected, continues } = selectPage(metadata.rows, limit, maxBytes);
 			if (selected.length === 0) return { records: [], next: null };
