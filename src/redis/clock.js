@@ -143,7 +143,7 @@ const validateOptions = defineOptions({
 	immediate: option.boolean,
 	ntp: option.known,
 	leader: option.known,
-	leaderKey: option.known,
+	leaderKey: option.string,
 	legacyLeaderKeyFallback: option.known,
 	leaderTtlMs: option.known,
 	onSample: option.known,
@@ -210,7 +210,7 @@ export function createClusterClock(client, options = {}) {
 	if (leader !== undefined && (typeof leader !== 'object' || leader === null || typeof leader.isLeader !== 'function')) {
 		throw new Error('cluster clock: leader must expose isLeader() (see redis/leader createLeader)');
 	}
-	const rawLeaderKey = options.leaderKey !== undefined ? String(options.leaderKey) : DEFAULT_LEADER_KEY;
+	const rawLeaderKey = options.leaderKey !== undefined ? options.leaderKey : DEFAULT_LEADER_KEY;
 	if (rawLeaderKey.length === 0) {
 		throw new Error('cluster clock: leaderKey must be a non-empty string');
 	}

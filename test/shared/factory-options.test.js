@@ -352,6 +352,13 @@ const cases = [
 		[{ mapTopic: null }]]
 ];
 
+it('rejects non-string Redis leader identifiers before coercion', () => {
+	const value = { toString() { throw new Error('coerced'); } };
+	expect(() => createLeader(redis, { key: value })).toThrow(/key must be a string/);
+	expect(() => createLeader(redis, { instanceId: 7 })).toThrow(/instanceId must be a string/);
+	expect(() => createClusterClock(redis, { leaderKey: value })).toThrow(/leaderKey must be a string/);
+});
+
 it('recognizes the tenant-qualified erasure extractor in task runner options', () => {
 	keep(createTaskRunner(pg, { autoMigrate: false, recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0, forgetIdentity: () => null }));
 	expect(unknownWarnings()).toEqual([]);

@@ -71,8 +71,8 @@ const validateOptions = defineOptions({
 	label: 'leader',
 	types: 'LeaderOptions in redis/leader.d.ts'
 }, {
-	key: option.known,
-	instanceId: option.known,
+	key: option.string,
+	instanceId: option.string,
 	// Sent to Redis as PX / PEXPIRE.
 	leaseMs: wholeExpiry(),
 	renewMs: timerCeiling(),
@@ -108,12 +108,12 @@ export function createLeader(client, options = {}) {
 	if (!client || !client.redis) {
 		throw new Error('leader: client (from createRedisClient) is required');
 	}
-	const key = options.key !== undefined ? String(options.key) : DEFAULT_KEY;
+	const key = options.key !== undefined ? options.key : DEFAULT_KEY;
 	if (key.length === 0) {
 		throw new Error('leader: key must be a non-empty string');
 	}
 	const instanceId = options.instanceId !== undefined
-		? String(options.instanceId)
+		? options.instanceId
 		: randomBytes(8).toString('hex');
 	if (instanceId.length === 0) {
 		throw new Error('leader: instanceId must be a non-empty string');

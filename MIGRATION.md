@@ -74,6 +74,10 @@ for the catalog contract, migration limits and role setup.
 
 ## 1. Fails at startup
 
+### Redis leader and clock identifiers must be strings
+
+Pass strings for `createLeader` options `key` and `instanceId`, and for the cluster clock's `leaderKey`. Earlier versions converted supplied values to strings. Convert intended numeric identifiers explicitly before construction.
+
 ### Redis session option validation
 
 `createDistributedSession` now reads the adapter's `ttl` option in milliseconds. Use a positive finite number. Redis rounds a fractional lifetime up to a whole millisecond. If you also supply the older `ttlMs`, both must resolve to the same lifetime. A supplied `maxEntries` must be a positive integer. It sets an in-memory limit in the adapter. The distributed store accepts the value with an advisory and relies on Redis expiry for retention.
@@ -1234,8 +1238,8 @@ object, an array, a function or a symbol. Callers for whom a `keyBy` returns
 `undefined` or `null` start once with a full allowance, and an earlier ban on
 them no longer applies.
 
-**Why.** The result was turned into a string, so every object shared the
-bucket `[object Object]`, one allowance for all of those callers, and
+**Why.** Plain objects used the bucket `[object Object]`. Arrays and objects
+with a custom string representation used that representation as their key, and
 `undefined` and `null` were metered together with the callers keyed by the
 strings `'undefined'` and `'null'`. A result is now keyed as `createRateLimit`
 keys it: a number by its string form, and `undefined` and `null` in one no-key
@@ -1243,7 +1247,9 @@ bucket per dimension, apart from those two strings. The buckets they used
 before are not read again and expire on their own.
 
 **Action.** Return one string per caller from every dimension's `keyBy`,
-joining the parts yourself (`${tenant}:${user}`). `reset`, `ban` and `unban`
+joining the parts yourself (`${tenant}:${user}`). If an array or custom object
+previously provided a distinct key, return its intended string explicitly.
+`reset`, `ban` and `unban`
 called with the key `'undefined'` or `'null'` address the callers whose
 `keyBy` returns that string, so stop using them for callers without a key.
 

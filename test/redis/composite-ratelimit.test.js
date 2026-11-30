@@ -294,6 +294,20 @@ describe('composite ratelimit keyBy results', () => {
 		expect(stored(client, 'account').sort()).toEqual(['\0no-key', 'null', 'undefined']);
 	});
 
+	it('keeps string-key admin operations separate from the bucket for missing keys', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims(ws => ws.getUserData().user) });
+		const missing = mockWs({ ip: '1.1.1.1' });
+		const named = mockWs({ user: 'undefined', ip: '1.1.1.2' });
+		await composite.consume(missing, 2);
+		await composite.ban('account', 'undefined', 60000);
+		expect((await composite.peek(named)).allowed).toBe(false);
+		await composite.unban('account', 'undefined');
+		await composite.reset('account', 'undefined');
+		expect((await composite.peek(named)).allowed).toBe(true);
+		expect((await composite.peek(missing)).allowed).toBe(false);
+	});
+
 	it('keeps the no-key bucket of one tenant apart from another tenant\'s', async () => {
 		const client = mockRedisClient('test-key:');
 		const composite = createCompositeRateLimit(client, {
