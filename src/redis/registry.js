@@ -29,7 +29,7 @@ import { operationError } from '../shared/errors.js';
  */
 
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
-import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
+import { connectionSessionId } from 'svelte-adapter-uws/connection';
 import { EXTENSIONS_ERROR_IDS, extensionsError } from '../error-registry.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import {
@@ -2089,8 +2089,7 @@ export function createConnectionRegistry(client, options) {
 					if (!userId) return;
 					ud = ws.getUserData ? ws.getUserData() : {};
 				} catch { return; }
-				// Read the session id via the adapter's slot symbol.
-				const sessionId = sessionIdFromUserData(ud);
+				const sessionId = sessionIdOf(ws, ud);
 				if (!sessionId) return;
 
 				// If this user was previously local with a different sessionId,
@@ -2209,15 +2208,18 @@ export function createConnectionRegistry(client, options) {
 }
 
 /**
- * Read the per-connection session id from the adapter's userData slot.
- * Falls back to a plain string key so test mocks that stamp `sessionId`
- * directly onto userData work without booting a real adapter.
+ * The connection's session id: the one the adapter stamped, read through the
+ * accessor of its `connection` entry, which has no import graph, so loading
+ * the registry loads nothing of the adapter's test server. Falls back to a
+ * plain `sessionId` on userData so a test double that stamps one works
+ * without a real adapter.
  *
+ * @param {{ getUserData(): unknown }} ws
  * @param {Record<string | symbol, any>} ud
  */
-function sessionIdFromUserData(ud) {
-	if (!ud) return null;
-	if (ud[WS_SESSION_ID]) return String(ud[WS_SESSION_ID]);
-	if (ud.sessionId) return String(ud.sessionId);
+function sessionIdOf(ws, ud) {
+	const stamped = connectionSessionId(ws);
+	if (stamped) return stamped;
+	if (ud && ud.sessionId) return String(ud.sessionId);
 	return null;
 }

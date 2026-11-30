@@ -4534,7 +4534,7 @@ The `createConnectionRegistry` extension is the exception in this category: its 
 
 ### Postgres LISTEN/NOTIFY
 
-The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg, { channel: '...' })`). It is NOT auto-prefixed. Multi-tenant deployments must either run one channel per tenant (`channel: \`tenant-${tenantId}:table_changes\``) or have the trigger emit a payload that carries the tenant id and gate the forward path on the subscriber side. The former is cleaner; the latter is necessary only when a single trigger has to fan out to multiple subscribers AND the trigger cannot encode the tenant in the channel name.
+The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg, { channel: '...' })`). It is NOT auto-prefixed. Multi-tenant deployments must either run one channel per tenant (`channel: \`tenant_${tenantKey}_changes\``, where `tenantKey` is a short key of letters, digits and underscores, because a channel name takes nothing else) or have the trigger emit a payload that carries the tenant id and gate the forward path on the subscriber side. The former is cleaner; the latter is necessary only when a single trigger has to fan out to multiple subscribers AND the trigger cannot encode the tenant in the channel name.
 
 ### Per-database isolation (alternative)
 
