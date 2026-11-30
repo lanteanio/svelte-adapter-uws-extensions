@@ -248,6 +248,7 @@ export function createJobQueue(client, options = {}) {
 	return {
 		ready: schema.ready,
 		status: schema.status,
+		recheck: schema.recheck,
 		async enqueue(queue, payload, opts = {}) {
 			if (typeof queue !== 'string' || queue.length === 0) {
 				throw new Error('postgres jobs: queue must be a non-empty string');

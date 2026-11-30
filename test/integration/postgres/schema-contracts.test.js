@@ -39,6 +39,7 @@ describe('PostgreSQL schema contracts', () => {
 		stores.push(component);
 		try {
 			await postgresReadiness(runtime, [component]);
+			expect(await component.recheck()).toEqual({ state: 'ready', error: null });
 			expect(component.status()).toEqual({ state: 'ready', error: null });
 		} finally { await runtime.end(); }
 		expect((await client.query('SELECT version FROM svti_schema_migrations WHERE table_name = $1 ORDER BY version', [table])).rows).toEqual((store === 'dead-letter' ? [1, 2, 3, 4, 5, 6] : store === 'tasks' ? [1, 2, 3, 4, 5] : store === 'alarm-store' ? [1, 2, 3, 4] : store === 'replay' || store === 'jobs' ? [1, 2, 3] : [1, 2]).map(version => ({ version })));

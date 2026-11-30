@@ -127,6 +127,7 @@ export function createAlarmStore(client, options = {}) {
 	return {
 		ready: schema.ready,
 		status: schema.status,
+		recheck: schema.recheck,
 
 		async nextGeneration(topic) {
 			assertTopic(topic);

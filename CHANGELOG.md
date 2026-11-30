@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- PostgreSQL stores expose a read-only `recheck()` for schema drift after startup. Concurrent calls share a catalog pass. The task runner and idempotency store expose per-sweep errors through `sweepFailures()`, which clears each entry after its next successful pass.
 - The PostgreSQL notification bridge sends a source-gap notice after reconnect or advisory leader acquisition. Configure `gapTopics` on each worker to include topics only a peer serves.
 
 - The circuit breaker returns a release function from `guard(key?)` so a caller can hand back a probe when an operation ends without a backend verdict.

@@ -13,6 +13,9 @@ const LOCK = "hashtextextended(current_database() || ':' || current_schema() || 
 // or an explicit migrate() with raised bounds is the remedy.
 const boundedDdl = new WeakSet();
 
+// Only a comparison of returned catalog data can confirm a schema difference.
+class SchemaDifference extends Error {}
+
 const TYPES = 'PostgresSchemaOptions in postgres/index.d.ts';
 const schemaOptionsFor = (factory) => defineOptions({ factory, label: 'postgres migrations', types: TYPES }, {
 	store: option.known,
@@ -172,20 +175,20 @@ async function validateColumns(client, schema, known = schema) {
 		const permitted = known.tables.find(entry => entry.name === relation.name) ?? relation;
 		const columns = [...relation.columns, ...permitted.columns.filter(column => !relation.columns.some(entry => entry[0] === column[0]) && rows.some(entry => entry.column_name === column[0]))];
 		for (const actual of rows) {
-			if (actual.not_null && !columns.some(column => column[0] === actual.column_name)) throw new Error(`postgres schema: unexpected required column ${relation.name}.${actual.column_name}`);
-			if (!columns.some(column => column[0] === actual.column_name) && (actual.column_default != null || actual.generated || actual.identity)) throw new Error(`postgres schema: unexpected computed column ${relation.name}.${actual.column_name}`);
+			if (actual.not_null && !columns.some(column => column[0] === actual.column_name)) throw new SchemaDifference(`postgres schema: unexpected required column ${relation.name}.${actual.column_name}`);
+			if (!columns.some(column => column[0] === actual.column_name) && (actual.column_default != null || actual.generated || actual.identity)) throw new SchemaDifference(`postgres schema: unexpected computed column ${relation.name}.${actual.column_name}`);
 		}
 		for (const column of columns) {
 			const [name] = column;
 			const actual = rows.find(entry => entry.column_name === name);
-			if (!actual) throw new Error(`postgres schema: ${relation.name} is missing expected column ${name}`);
-			if (actual.generated || actual.identity) throw new Error(`postgres schema: incompatible generated or identity column ${relation.name}.${name}`);
+			if (!actual) throw new SchemaDifference(`postgres schema: ${relation.name} is missing expected column ${name}`);
+			if (actual.generated || actual.identity) throw new SchemaDifference(`postgres schema: incompatible generated or identity column ${relation.name}.${name}`);
 			// A checkpoint replayed over a schema that already holds a later
 			// version (a manually provisioned schema adopted without a ledger)
 			// may find the column in its later definition; either one is valid.
 			const later = permitted.columns.find(entry => entry[0] === name);
 			const problem = columnProblem(actual, column);
-			if (problem && (later === column || !later || columnProblem(actual, later))) throw new Error(`postgres schema: incompatible ${problem} for ${relation.name}.${name}`);
+			if (problem && (later === column || !later || columnProblem(actual, later))) throw new SchemaDifference(`postgres schema: incompatible ${problem} for ${relation.name}.${name}`);
 		}
 	}
 }
@@ -208,7 +211,7 @@ export async function validateSchema(client, options) {
 	if (ledger.rows[0]?.present) {
 		const { rows } = await query(`SELECT store, version, checksum FROM ${LEDGER} WHERE table_name = $1 ORDER BY version`, [schema.table]);
 		validateLedger(rows, schema);
-		if (rows.length && rows.length !== schema.versions.length) throw new Error(`postgres migrations: incomplete ledger for ${schema.table}`);
+		if (rows.length && rows.length !== schema.versions.length) throw new SchemaDifference(`postgres migrations: incomplete ledger for ${schema.table}`);
 	}
 	await validateCatalog({ query }, schema);
 }
@@ -216,7 +219,7 @@ export async function validateSchema(client, options) {
 function validateLedger(rows, schema) {
 	for (const [index, row] of rows.entries()) {
 		const expected = schema.versions.find(entry => entry.version === row.version);
-		if (!expected || row.version !== index + 1 || row.store !== schema.store || row.checksum !== expected.checksum) throw new Error(`postgres migrations: incompatible ledger for ${schema.table} version ${row.version}`);
+		if (!expected || row.version !== index + 1 || row.store !== schema.store || row.checksum !== expected.checksum) throw new SchemaDifference(`postgres migrations: incompatible ledger for ${schema.table} version ${row.version}`);
 	}
 }
 
@@ -239,35 +242,35 @@ async function validateCatalog(client, schema, known = schema) {
 	for (const relation of schema.tables) {
 		const permitted = known.tables.find(entry => entry.name === relation.name) ?? relation;
 		const privileges = await client.query('SELECT privilege, has_table_privilege(to_regclass($1), privilege) AS granted FROM unnest($2::text[]) privilege', [relation.name, relation.privileges]);
-		for (const privilege of privileges.rows) if (!privilege.granted) throw new Error(`postgres schema: missing ${privilege.privilege} privilege on ${relation.name}`);
+		for (const privilege of privileges.rows) if (!privilege.granted) throw new SchemaDifference(`postgres schema: missing ${privilege.privilege} privilege on ${relation.name}`);
 		for (const [name, , , fallback] of relation.columns) if (fallback === 'serial') {
 			const sequence = await client.query(`SELECT has_sequence_privilege(pg_get_serial_sequence($1, $2), 'USAGE') OR has_sequence_privilege(pg_get_serial_sequence($1, $2), 'UPDATE') AS allowed,
 				pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', pg_get_serial_sequence($1, $2)::regclass::text) AS default_matches
 				FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 				WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped`, [relation.name, name]);
-			if (!sequence.rows[0]?.default_matches) throw new Error(`postgres schema: incompatible serial default for ${relation.name}.${name}`);
-			if (!sequence.rows[0]?.allowed) throw new Error(`postgres schema: missing sequence privilege for ${relation.name}.${name}`);
+			if (!sequence.rows[0]?.default_matches) throw new SchemaDifference(`postgres schema: incompatible serial default for ${relation.name}.${name}`);
+			if (!sequence.rows[0]?.allowed) throw new SchemaDifference(`postgres schema: missing sequence privilege for ${relation.name}.${name}`);
 		}
 		const indexes = await readIndexes(client, relation.name);
-		if (!indexes.some(entry => entry.primary && entry.valid && JSON.stringify(entry.columns) === JSON.stringify(relation.primary))) throw new Error(`postgres schema: missing primary key on ${relation.name}`);
+		if (!indexes.some(entry => entry.primary && entry.valid && JSON.stringify(entry.columns) === JSON.stringify(relation.primary))) throw new SchemaDifference(`postgres schema: missing primary key on ${relation.name}`);
 		for (const expected of relation.indexes) {
-			if (!compatibleIndex(indexes.find(entry => entry.name === expected.name), expected)) throw new Error(`postgres schema: missing or incompatible index ${expected.name}`);
+			if (!compatibleIndex(indexes.find(entry => entry.name === expected.name), expected)) throw new SchemaDifference(`postgres schema: missing or incompatible index ${expected.name}`);
 		}
 		for (const actual of indexes) {
-			if (actual.unique && !actual.primary && !permitted.indexes.some(expected => expected.name === actual.name && compatibleIndex({ ...actual, valid: true }, expected))) throw new Error(`postgres schema: unexpected unique index ${actual.name}`);
+			if (actual.unique && !actual.primary && !permitted.indexes.some(expected => expected.name === actual.name && compatibleIndex({ ...actual, valid: true }, expected))) throw new SchemaDifference(`postgres schema: unexpected unique index ${actual.name}`);
 		}
 		const restrictions = await client.query("SELECT conname AS name FROM pg_constraint WHERE conrelid = to_regclass($1) AND contype IN ('f', 'x')", [relation.name]);
-		if (restrictions.rows.length) throw new Error(`postgres schema: unexpected foreign-key or exclusion constraint ${restrictions.rows[0].name}`);
+		if (restrictions.rows.length) throw new SchemaDifference(`postgres schema: unexpected foreign-key or exclusion constraint ${restrictions.rows[0].name}`);
 		const checks = await client.query(`SELECT conname AS name, convalidated AS valid, pg_get_expr(conbin, conrelid) AS expression FROM pg_constraint WHERE conrelid = to_regclass($1) AND contype = 'c'`, [relation.name]);
 		for (const expected of relation.checks) {
 			const actual = checks.rows.find(entry => entry.name === expected.name);
 			const expression = schemaExpression(actual?.expression);
-			if (!actual?.valid || expression === null || expression !== schemaExpression(expected.expression)) throw new Error(`postgres schema: missing or incompatible check ${expected.name}`);
+			if (!actual?.valid || expression === null || expression !== schemaExpression(expected.expression)) throw new SchemaDifference(`postgres schema: missing or incompatible check ${expected.name}`);
 		}
 		for (const actual of checks.rows) {
 			const expected = permitted.checks.find(entry => entry.name === actual.name);
 			const expression = schemaExpression(actual.expression);
-			if (!expected || expression === null || expression !== schemaExpression(expected.expression)) throw new Error(`postgres schema: unexpected or incompatible check ${actual.name}`);
+			if (!expected || expression === null || expression !== schemaExpression(expected.expression)) throw new SchemaDifference(`postgres schema: unexpected or incompatible check ${actual.name}`);
 		}
 		if (!relation.triggers?.length) continue;
 		// Statement triggers that maintain companion state: each must fire for
@@ -286,16 +289,25 @@ async function validateCatalog(client, schema, known = schema) {
 			if (!actual || !['O', 'A'].includes(actual.enabled) || Number(actual.type) !== expected.type || (actual.old_table ?? null) !== expected.oldTable
 				|| (actual.new_table ?? null) !== expected.newTable || actual.function !== expected.function || actual.function_schema !== actual.schema
 				|| !(actual.config ?? []).includes(expected.config) || actual.source !== expected.source.replaceAll('@S@', schemaName)) {
-				throw new Error(`postgres schema: missing or incompatible trigger ${expected.name}`);
+				throw new SchemaDifference(`postgres schema: missing or incompatible trigger ${expected.name}`);
 			}
 		}
 	}
 }
 
 /** Await connectivity and every explicitly selected component before serving traffic. */
-export async function postgresReadiness(client, components = []) {
+export async function postgresReadiness(client, components = [], { recheck = false } = {}) {
 	await client.check();
-	const results = await Promise.allSettled(components.map(component => Promise.resolve().then(() => component.ready())));
+	const results = await Promise.allSettled(components.map(async component => {
+		let observed;
+		if (recheck && typeof component.recheck === 'function') {
+			observed = await component.recheck();
+		} else {
+			await component.ready();
+			if (typeof component.recheck === 'function') observed = component.status?.();
+		}
+		if (observed?.state === 'failed') throw observed.error;
+	}));
 	const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
 	if (errors.length) throw new AggregateError(errors, 'PostgreSQL components are not ready');
 }
@@ -307,9 +319,31 @@ export function createStoreSchema(client, store, table, automatic) {
 		|| /^(08|40|53)/.test(error?.code ?? '')
 		|| ['55P03', '57014', '57P01', '57P02', '57P03', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN'].includes(error?.code));
 	let state = 'idle', failure = null, pending = null, complete = false, retryAt = 0, retryDelay = 0;
+	let observation = null, checkingCatalog = null;
+	const status = () => observation ? { ...observation } : { state, error: failure };
+
+	function recheck() {
+		if (checkingCatalog) return checkingCatalog;
+		// An in-flight startup owns its migration. A refresh itself only reads.
+		const comparison = pending ?? Promise.resolve().then(() => validateSchema(client, { store, table }));
+		checkingCatalog = comparison.then(() => {
+			// A repaired cold store can run its original initialization on the
+			// next ordinary operation. A read-only probe never replaces migration.
+			if (!complete && state === 'failed') { state = 'idle'; failure = null; }
+			observation = { state: 'ready', error: null };
+			return status();
+		}, error => {
+			if (!(error instanceof SchemaDifference)) throw error;
+			observation = { state: 'failed', error };
+			return status();
+		}).finally(() => { checkingCatalog = null; });
+		return checkingCatalog;
+	}
 	function ready() {
 		if (complete) return Promise.resolve();
 		if (pending) return pending;
+		if (checkingCatalog) return checkingCatalog.then(ready, ready);
+		observation = null;
 		state = 'checking'; failure = null;
 		pending = Promise.resolve().then(async () => {
 			const delay = retryAt - monotonicNow();
@@ -330,6 +364,7 @@ export function createStoreSchema(client, store, table, automatic) {
 		// next ordinary operation.
 		ensure: automatic ? () => state === 'failed' ? Promise.reject(failure) : ready() : () => Promise.resolve(),
 		ready,
-		status: () => ({ state, error: failure })
+		recheck,
+		status
 	};
 }

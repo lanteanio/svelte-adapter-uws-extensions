@@ -721,10 +721,11 @@ export function createTaskRunner(client, options = {}) {
 	// lacks a column this release reads would stop dispatch on every tick with
 	// nothing in the log. One report per failure streak per sweep; a success
 	// re-arms it.
-	const sweepFailing = { dispatch: false, recovery: false, cleanup: false };
+	const failedSweeps = {};
 	function reportSweepFailure(sweep, err) {
-		if (sweepFailing[sweep]) return;
-		sweepFailing[sweep] = true;
+		const alreadyReported = Object.hasOwn(failedSweeps, sweep);
+		failedSweeps[sweep] = err;
+		if (alreadyReported) return;
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP, { error: err, attributes: { sweep } });
 	}
 
@@ -754,7 +755,6 @@ export function createTaskRunner(client, options = {}) {
 			const leaseStarted = monotonicNow();
 			const rows = await sql[method](batchLimit, names);
 			b?.success();
-			sweepFailing[method === 'claimPending' ? 'dispatch' : 'recovery'] = false;
 			for (const row of rows) {
 				yield { row, permit: reserved.get(row.name)?.pop(), leaseStarted };
 			}
@@ -767,6 +767,7 @@ export function createTaskRunner(client, options = {}) {
 			const leaseStarted = monotonicNow();
 			for (const row of await sql[method](limit - batchLimit, inlineNames)) yield { row, leaseStarted };
 		}
+		delete failedSweeps[method === 'claimPending' ? 'dispatch' : 'recovery'];
 	}
 	async function recoveryTick() {
 		if (recoveryRunning || destroyed || handlers.size === 0) return;
@@ -861,7 +862,7 @@ export function createTaskRunner(client, options = {}) {
 	const cleanup = scheduleCleanup({
 		client, table, kind: 'tasks', interval: cleanupInterval, metrics: m,
 		ready: sql.ensureTable, healthy: () => !destroyed && (!b || b.isHealthy),
-		success() { b?.success(); sweepFailing.cleanup = false; },
+		success() { b?.success(); delete failedSweeps.cleanup; },
 		failure(error) { pgFailure(b, error); reportSweepFailure('cleanup', error); },
 		async work(budget) {
 			while (budget.available) {
@@ -1167,6 +1168,8 @@ export function createTaskRunner(client, options = {}) {
 
 		ready: sql.schema.ready,
 		status: sql.schema.status,
+		recheck: sql.schema.recheck,
+		sweepFailures: () => ({ ...failedSweeps }),
 
 		async list(listOptions = {}) {
 			const includeStack = listOptions.includeStack;

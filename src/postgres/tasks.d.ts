@@ -318,6 +318,8 @@ export interface TaskAwaitOptions {
 }
 
 export interface TaskRunner extends PostgresStoreReadiness {
+	/** Latest failure for each affected sweep. A complete successful pass removes its entry. */
+	sweepFailures(): Partial<Record<'dispatch' | 'recovery' | 'cleanup', unknown>>;
 	/**
 	 * Register a task handler. Throws if the name is taken or invalid.
 	 *

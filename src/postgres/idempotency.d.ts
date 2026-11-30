@@ -39,6 +39,8 @@ export interface PgIdempotencyStore extends PostgresStoreReadiness {
 	clear(): Promise<void>;
 	/** Await automatic migration, or read-only schema validation with autoMigrate: false. */
 	ready(): Promise<void>;
+	/** Latest cleanup failure while its sweep is failing. A successful pass removes the entry. */
+	sweepFailures(): Partial<Record<'cleanup', unknown>>;
 	/** Stop the cleanup timer (call on shutdown if not relying on autoShutdown). */
 	destroy(): void;
 }

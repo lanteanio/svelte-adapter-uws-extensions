@@ -154,7 +154,7 @@ export function createForgetJobStore(client, options = {}) {
 	timer = setIntervalTimer(tick, 60000);
 	timer?.unref?.();
 	return {
-		ready: schema.ready, status: schema.status,
+		ready: schema.ready, status: schema.status, recheck: schema.recheck,
 		async begin(intent) {
 			runRequest(intent, true);
 			if (typeof intent.userId !== 'string' || typeof intent.userIdHash !== 'string' || (intent.tenantId !== null && typeof intent.tenantId !== 'string')) throw new TypeError('postgres forget jobs: invalid erasure identity');

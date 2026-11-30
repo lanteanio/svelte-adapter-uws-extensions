@@ -198,7 +198,7 @@ export const redis = createRedisClient({
 
 ## Postgres client
 
-Factory that wraps [pg](https://github.com/brianc/node-postgres) Pool with lifecycle management. Use `await pg.check()` for the server preflight and `await postgresReadiness(pg, stores)` before traffic. Every durable store has `ready()` and `status()`. A deployment role can apply versioned DDL with `migrate(pg, { store, table })`; runtime stores with `autoMigrate: false` validate schema and privileges when `ready()` is awaited. See [schema transitions and readiness](docs/postgres-support.md#schema-transitions-and-readiness). Two construction modes:
+Factory that wraps [pg](https://github.com/brianc/node-postgres) Pool with lifecycle management. Use `await pg.check()` for the server preflight and `await postgresReadiness(pg, stores)` before traffic. Every durable store has `ready()`, a query-free `status()`, and a read-only `recheck()` for post-boot schema changes. The task runner and idempotency store expose active maintenance failures through `sweepFailures()`. A deployment role can apply versioned DDL with `migrate(pg, { store, table })`; runtime stores with `autoMigrate: false` validate schema and privileges when `ready()` is awaited. See [schema transitions and readiness](docs/postgres-support.md#schema-transitions-and-readiness). Two construction modes:
 
 ```js
 // src/lib/server/pg.js

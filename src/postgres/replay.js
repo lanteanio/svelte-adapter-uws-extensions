@@ -521,6 +521,7 @@ export function createReplay(client, options = {}) {
 	const tracker = {
 		ready: schema.ready,
 		status: schema.status,
+		recheck: schema.recheck,
 		async publish(platform, topic, event, data) {
 			// Serialize and size-check before the storage try-block. Caller-input
 			// failures must not enter the breaker or trigger local fan-out.

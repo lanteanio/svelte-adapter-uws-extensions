@@ -137,10 +137,12 @@ export function createIdempotencyStore(client, options = {}) {
 		}
 	}
 
+	const failedSweeps = {};
 	const cleanup = scheduleCleanup({
 		client, table, kind: 'idempotency', interval: cleanupInterval, metrics: m,
 		ready: ensureTable, healthy: () => !b || b.isHealthy,
-		success: () => b?.success(), failure: (error) => pgFailure(b, error),
+		success() { b?.success(); delete failedSweeps.cleanup; },
+		failure(error) { failedSweeps.cleanup = error; pgFailure(b, error); },
 		async work(budget) {
 			while (budget.available) {
 				const limit = budget.limit;
@@ -343,6 +345,8 @@ export function createIdempotencyStore(client, options = {}) {
 
 		ready: schema.ready,
 		status: schema.status,
+		recheck: schema.recheck,
+		sweepFailures: () => ({ ...failedSweeps }),
 
 		destroy() {
 			cleanup.stop();

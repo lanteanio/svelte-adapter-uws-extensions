@@ -364,6 +364,14 @@ writing role, so a role that changes dead-letter rows also needs its grants on
 actual runtime login: testing with the owner or superuser can conceal missing
 grants. Trigger behavior and row-level policies still need application tests.
 
+### Observing schema and sweeps after startup
+
+Every PostgreSQL store exposes `status()` and `recheck()`. Read `status()` freely on an admin or health endpoint. It returns the latest initialization or completed schema observation without querying PostgreSQL. Call `await store.recheck()` after DDL, or on an operator's request, to compare the live catalogs, grants and ledger. A confirmed difference resolves to `{ state: 'failed', error }`. A successful comparison returns `{ state: 'ready', error: null }`. If the connection or a catalog query fails before the comparison completes, the call rejects and the previous observation stays available. A refresh uses read-only queries with either `autoMigrate` setting and concurrent refreshes on one store share the same pass.
+
+`postgresReadiness(client, components)` checks connectivity, initialization and any previously observed store failure. Pass `{ recheck: true }` as its third argument to refresh all selected stores. A component that supplies only `ready()` still uses that method. Ordinary operations keep their existing initialization behavior.
+
+The task runner and idempotency store also expose `sweepFailures()`. This returns a snapshot keyed by sweeps that are currently failing. The task runner tracks `dispatch`, `recovery` and `cleanup`. The idempotency store tracks `cleanup`. Each entry contains the latest error until that sweep completes successfully, including a pass that finds no work. Skipped sweeps keep their preceding state. This accessor uses the work already being performed and issues no catalog queries. An empty object indicates no observed failure streak. The error values include the original database error details.
+
 ### Versioned migration behavior
 
 `postgresMigrations({ store, table })` returns the versioned SQL and SHA-256

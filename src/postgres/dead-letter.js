@@ -506,6 +506,7 @@ export function createDeadLetter(client, options = {}) {
 	return {
 		ready: () => schema.ready().then(reconcileCounts),
 		status: schema.status,
+		recheck: schema.recheck,
 		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
 		keyedAdd: true,
 

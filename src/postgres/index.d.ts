@@ -93,8 +93,10 @@ export interface PostgresStoreStatus {
 export interface PostgresStoreReadiness {
 	/** Migrate automatically, or inspect the schema read-only when autoMigrate is false. Failed calls can be retried. */
 	ready(): Promise<void>;
-	/** Initialization state; a successful check is a point-in-time result. */
+	/** Last initialization or completed catalog comparison, read without a database query. */
 	status(): PostgresStoreStatus;
+	/** Read-only catalog comparison. Schema differences resolve as failed. An incomplete check rejects and preserves the last observation. */
+	recheck(): Promise<PostgresStoreStatus>;
 }
 /** Ordered, checksummed SQL for the selected store. Does not access the database. */
 export function postgresMigrations(options: PostgresSchemaOptions): PostgresMigration[];
@@ -102,5 +104,5 @@ export function postgresMigrations(options: PostgresSchemaOptions): PostgresMigr
 export function migrate(client: PgClient, options: PostgresMigrationOptions): Promise<void>;
 /** Read-only catalog, required privileges and present migration-ledger validation. */
 export function validateSchema(client: PgClient, options: PostgresSchemaOptions): Promise<void>;
-/** Check connectivity and await all supplied store readiness gates. Rejects with AggregateError for store failures. */
-export function postgresReadiness(client: PgClient, components?: readonly Pick<PostgresStoreReadiness, 'ready'>[]): Promise<void>;
+/** Check connectivity and selected components. Pass recheck to compare the live catalogs. Store failures produce an AggregateError. */
+export function postgresReadiness(client: PgClient, components?: readonly (Pick<PostgresStoreReadiness, 'ready'> & Partial<Pick<PostgresStoreReadiness, 'status' | 'recheck'>>)[], options?: { recheck?: boolean }): Promise<void>;
