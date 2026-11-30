@@ -445,22 +445,23 @@ export function createDeadLetter(client, options = {}) {
 
 		async summary() {
 			await ensureTable();
-			const totals = await withBreaker(b, () => client.query(
-				`SELECT count(*)::int AS total, min(failed_at) AS oldest, max(failed_at) AS newest FROM ${table} WHERE ${liveRows}`
-			));
-			const byTopicRows = await withBreaker(b, () => client.query(
-				`SELECT topic, count(*)::int AS n FROM ${table} WHERE ${liveRows} GROUP BY topic`
+			const { rows } = await withBreaker(b, () => client.query(
+				`SELECT topic, count(*) AS n, min(failed_at) AS oldest, max(failed_at) AS newest
+				   FROM ${table} WHERE ${liveRows} GROUP BY topic`
 			));
 			/** @type {Record<string, number>} */
 			const byTopic = Object.create(null);
-			for (const r of byTopicRows.rows) byTopic[r.topic] = r.n;
-			const t = totals.rows[0];
-			return {
-				total: t.total,
-				byTopic,
-				oldest: t.oldest == null ? null : Number(t.oldest),
-				newest: t.newest == null ? null : Number(t.newest)
-			};
+			let total = 0;
+			let oldest = Infinity;
+			let newest = -Infinity;
+			for (const row of rows) {
+				const count = Number(row.n);
+				byTopic[row.topic] = count;
+				total += count;
+				oldest = Math.min(oldest, Number(row.oldest));
+				newest = Math.max(newest, Number(row.newest));
+			}
+			return { total, byTopic, oldest: total ? oldest : null, newest: total ? newest : null };
 		},
 
 		/**

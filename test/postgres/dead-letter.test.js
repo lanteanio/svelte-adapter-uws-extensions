@@ -86,7 +86,10 @@ function fakePg(nowFn = () => Date.now()) {
 			let visible = rows;
 			if (s.startsWith('SELECT')) {
 				const ttl = s.match(/failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)/);
-				if (ttl) visible = rows.filter(r => r.failed_at >= nowFn() - Number(ttl[1]));
+				if (ttl) {
+					const cutoff = nowFn() - Number(ttl[1]);
+					visible = rows.filter(r => r.failed_at >= cutoff);
+				}
 				s = s.replace(/(?: AND| WHERE) (?:TRUE|failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - \d+)/, '');
 			}
 			if (s.startsWith('INSERT INTO svti_dead_letter_purges')) {
@@ -206,21 +209,17 @@ function fakePg(nowFn = () => Date.now()) {
 				const out = visible.slice().sort((a, b) => b.svti_dead_letter_id - a.svti_dead_letter_id).slice(0, values[0]);
 				return { rows: out.map(hydrate), rowCount: out.length };
 			}
-			if (s.startsWith('SELECT count(*)::int AS total')) {
-				const total = visible.length;
-				return {
-					rows: [{
-						total,
-						oldest: total ? Math.min(...visible.map((r) => r.failed_at)) : null,
-						newest: total ? Math.max(...visible.map((r) => r.failed_at)) : null
-					}],
-					rowCount: 1
-				};
-			}
-			if (s.startsWith('SELECT topic, count(*)::int AS n FROM svti_dead_letter GROUP BY topic')) {
-				const map = new Map();
-				for (const r of visible) map.set(r.topic, (map.get(r.topic) ?? 0) + 1);
-				return { rows: [...map].map(([topic, n]) => ({ topic, n })), rowCount: map.size };
+			if (s === 'SELECT topic, count(*) AS n, min(failed_at) AS oldest, max(failed_at) AS newest FROM svti_dead_letter GROUP BY topic') {
+				const groups = new Map();
+				for (const { topic, failed_at } of visible) {
+					const group = groups.get(topic) ?? { topic, n: 0, oldest: failed_at, newest: failed_at };
+					group.n++;
+					group.oldest = Math.min(group.oldest, failed_at);
+					group.newest = Math.max(group.newest, failed_at);
+					groups.set(topic, group);
+				}
+				const out = [...groups.values()].map(g => ({ topic: g.topic, n: String(g.n), oldest: String(g.oldest), newest: String(g.newest) }));
+				return { rows: out, rowCount: out.length };
 			}
 			throw new Error('fakePg: unhandled query: ' + s);
 		}
@@ -326,6 +325,18 @@ describe('postgres dead-letter store', () => {
 		expect(await store.summary()).toEqual({ total: 3, byTopic: { a: 2, b: 1 }, oldest: 10, newest: 30 });
 		await store.clear();
 		expect(await store.summary()).toEqual({ total: 0, byTopic: {}, oldest: null, newest: null });
+	});
+
+	it('uses one database clock reading for all fields when a topic reaches its TTL', async () => {
+		const dbNow = vi.fn(() => 100_000);
+		client = fakePg(dbNow);
+		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
+		await store.add(rec({ topic: 'boundary', failedAt: 99_000 }));
+		await store.add(rec({ topic: 'fresh', failedAt: 99_900 }));
+
+		dbNow.mockReturnValueOnce(100_000).mockReturnValue(100_001);
+		expect(await store.summary()).toEqual({ total: 2, byTopic: { boundary: 1, fresh: 1 }, oldest: 99_000, newest: 99_900 });
+		expect(await store.summary()).toEqual({ total: 1, byTopic: { fresh: 1 }, oldest: 99_900, newest: 99_900 });
 	});
 
 	it('retains prototype-named topics as own summary buckets', async () => {

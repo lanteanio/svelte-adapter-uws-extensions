@@ -78,6 +78,27 @@ describe('bounded PostgreSQL dead-letter retention', () => {
 		expect(await physicalCount()).toBe(1);
 		expect((await dlq.get(live)).id).toBe(live);
 	});
+	it('keeps totals, topics and timestamps together when a delete commits during summary', async () => {
+		let deleteAfterRead = false;
+		const dlq = store({
+			...client,
+			async query(sql, values) {
+				const result = await client.query(sql, values);
+				if (deleteAfterRead) {
+					deleteAfterRead = false;
+					await client.query(`DELETE FROM ${table} WHERE topic = 'removed'`);
+				}
+				return result;
+			}
+		}, { cleanupInterval: 0 });
+		await dlq.add({ ...record(), topic: 'removed', failedAt: 10 });
+		await dlq.add({ ...record(), topic: 'retained', failedAt: 20 });
+		await dlq.add({ ...record(), topic: 'removed', failedAt: 30 });
+
+		deleteAfterRead = true;
+		expect(await dlq.summary()).toEqual({ total: 3, byTopic: { removed: 2, retained: 1 }, oldest: 10, newest: 30 });
+		expect(await dlq.summary()).toEqual({ total: 1, byTopic: { retained: 1 }, oldest: 20, newest: 20 });
+	});
 	it('two replicas skip a held cleanup lock without rejecting committed captures', async () => {
 		const ticks = timers(), metrics = createMetrics();
 		const peer = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
