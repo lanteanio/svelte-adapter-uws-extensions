@@ -52,7 +52,7 @@
  * Right-to-erasure completeness: `purgeUser` writes a forget tombstone for the
  * purged (tenant, user) pair (`{prefix}dlq:tombstone:v2:{dlq}:<JSON
  * [tenant or null, user]>` = server time at purge, `forgetTombstoneMs` PX,
- * default 10 min) BEFORE it
+ * default 10 min) and a fresh co-expiring token at its `:generation` key BEFORE it
  * deletes the user's records, and `add` drops a record of that user in that
  * scope whose delivery was in flight when that purge ran - otherwise a
  * long-running delivery that fails AFTER a `live.forget` would resurrect the
@@ -64,6 +64,7 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
+import { randomUUID } from 'node:crypto';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow } from '../shared/runtime.js';
@@ -131,24 +132,28 @@ end
 `;
 
 // Read the clock on the node owning the fence. A purge also installs its
-// timestamp here, keeping the latest fence across overlapping calls or a clock step.
+// timestamp and a fresh generation. The generation distinguishes purges even
+// when the server clock repeats or moves backward between read and write.
 const FENCE_CLOCK = `-- DLQ_FENCE_CLOCK
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local prior = redis.call('GET', KEYS[1])
+local generation = redis.call('GET', KEYS[2])
 if ARGV[1] then
 	redis.call('SET', KEYS[1], math.max(now, tonumber(prior) or now), 'PX', ARGV[1])
+	redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[1])
 end
-return { now, prior }
+return { now, prior, generation }
 `;
 
-// ARGV: record json, failedAt, tenant scope, max, ttlMs, expiry cutoff, delivery start.
+// ARGV: record json, failedAt, tenant scope, max, ttlMs, expiry cutoff, delivery start, observed purge generation.
 // Returns { id, records evicted by the max cap }.
 const ADD_SCRIPT = `-- DLQ_ADD
 ${PRELUDE}
 if KEYS[8] then
 	local purge = tonumber(redis.call('GET', KEYS[8]))
-	if purge and purge >= tonumber(ARGV[7]) then return { false, 0 } end
+	local generation = redis.call('GET', KEYS[9])
+	if (generation and generation ~= ARGV[8]) or (purge and purge >= tonumber(ARGV[7])) then return { false, 0 } end
 end
 if redis.call('HLEN', KEYS[4]) ~= redis.call('ZCARD', KEYS[3]) or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6]) then
 	-- Records without a tenant entry (stored by an earlier release) get the
@@ -370,8 +375,10 @@ export function createDeadLetter(client, options = {}) {
 			}
 			let serverNow;
 			let serverStart = 0;
+			let observedGeneration = '';
 			if (fence !== undefined) {
-				const [now, previous] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 1, fence));
+				const [now, previous, generation] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation'));
+				observedGeneration = generation ?? '';
 				serverNow = Number(now);
 				// Sample elapsed time after the Redis reply so network latency can
 				// only move the inferred start earlier. Compare at millisecond precision.
@@ -405,10 +412,10 @@ export function createDeadLetter(client, options = {}) {
 			// drops records at or before the inclusive server-clock cutoff, and
 			// evicts over-cap records from the largest tenant scope. The record
 			// stamps are display data; serverNow is the only expiry reference.
-			const captureKeys = fence === undefined ? keys : [...keys, fence];
+			const captureKeys = fence === undefined ? keys : [...keys, fence, fence + ':generation'];
 			const [id, evicted] = await withBreaker(b, () => evalCached(
 				redis, ADD_SCRIPT, captureKeys.length, ...captureKeys,
-				json, failedAt, topicTenantScope(rec.topic) ?? '', max, ttlMs, ttlMs > 0 ? serverNow - ttlMs : 0, serverStart
+				json, failedAt, topicTenantScope(rec.topic) ?? '', max, ttlMs, ttlMs > 0 ? serverNow - ttlMs : 0, serverStart, observedGeneration
 			));
 			if (id == null) return null;
 			mAdded?.inc({ topic: mt(rec.topic) });
@@ -514,7 +521,8 @@ export function createDeadLetter(client, options = {}) {
 				// window is the documented residual, sized by `forgetTombstoneMs`).
 				// Server clock (TIME), never the caller's, so add()'s server-clock
 				// comparison is skew-immune.
-				await evalCached(redis, FENCE_CLOCK, 1, tombstoneKey(tenantId || null, userId), forgetTombstoneMs);
+				const fence = tombstoneKey(tenantId || null, userId);
+				await evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation', forgetTombstoneMs, randomUUID());
 
 				const all = await redis.hgetall(recsKey);
 				if (!all) return 0;

@@ -46,6 +46,40 @@ describe('dead-letter erasure tombstone identity on a real server', () => {
 		expect(await store.count()).toBe(0);
 	});
 
+	it.each([false, true])('refuses a concurrent purge after a clock rollback (existing purge at that millisecond: %s)', async seeded => {
+		const reached = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		let now = 9000;
+		const redis = {
+			hgetall: key => client.redis.hgetall(key),
+			defineCommand(name, { lua }) {
+				this[name] = async (numKeys, ...args) => {
+					if (lua.startsWith('-- DLQ_ADD')) {
+						reached.resolve();
+						await resume.promise;
+					}
+					// Control only the node's TIME reading. The fence, expiry and
+					// delayed add all execute atomically on the actual Redis slot.
+					const script = lua.startsWith('-- DLQ_FENCE_CLOCK')
+						? lua.replace("redis.call('TIME')", '{ ' + Math.floor(now / 1000) + ', ' + (now % 1000) * 1000 + ' }')
+						: lua;
+					return client.redis.eval(script, numKeys, ...args);
+				};
+			}
+		};
+		const controlled = createDeadLetter({ ...client, redis }, { forgetUserId: byAuthor });
+		if (seeded) await controlled.purgeUser('one', 'user');
+		now = 10000;
+		const pending = controlled.add(rec('@t/one/orders', 'user'));
+		try {
+			await reached.promise;
+			now = 9000;
+			expect(await controlled.purgeUser('one', 'user')).toBe(0);
+		} finally { resume.resolve(); }
+		expect(await pending).toBeNull();
+		expect(await store.count()).toBe(0);
+	});
+
 	it('keeps tenant users and slash-bearing untenanted users apart in both directions', async () => {
 		const startedAt = monotonicNow();
 		await store.purgeUser('one', 'user');
