@@ -79,6 +79,8 @@ import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-lett
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
+import { createBackgroundMetrics } from '../shared/background-metrics.js';
+import { sampleRedisBackgroundQueue } from '../shared/background-queue.js';
 import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -390,6 +392,8 @@ export function createDeadLetter(client, options = {}) {
 	const seqKey = client.key('dlq:seq:{dlq}');
 	const recsKey = client.key('dlq:recs:{dlq}');
 	const orderKey = client.key('dlq:order:{dlq}');
+	const background = m ? createBackgroundMetrics(m, 'dlq', false) : null;
+	const backgroundQueue = background ? sampleRedisBackgroundQueue(client, orderKey, ttlMs, background) : null;
 	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}'), client.key('dlq:capture:{dlq}'), client.key('dlq:capture-owner:{dlq}'), client.key('dlq:bytes:{dlq}'),
 		client.key('dlq:page:{dlq}'), client.key('dlq:topic-page:{dlq}'), client.key('dlq:page-member:{dlq}'), client.key('dlq:page-generation:{dlq}')];
 
@@ -581,6 +585,7 @@ export function createDeadLetter(client, options = {}) {
 		if (result === 0) return null;
 		if (result === 1) {
 			mAdded?.inc({ topic: mt(snap.topic) });
+			backgroundQueue?.poke();
 			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
 		}
 		return String(id);
@@ -742,6 +747,10 @@ export function createDeadLetter(client, options = {}) {
 
 		async clear() {
 			await withBreaker(b, () => redis.del(...keys));
+		},
+		destroy() {
+			backgroundQueue?.stop();
+			background?.stop();
 		}
 	};
 }

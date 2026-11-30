@@ -1,0 +1,312 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMetrics } from '../../src/prometheus/index.js';
+import { BACKGROUND_METRICS } from '../../src/shared/background-metrics.js';
+import { createJobQueue } from '../../src/postgres/jobs.js';
+import { createTaskRunner } from '../../src/postgres/tasks.js';
+import { createDeadLetter as createRedisDeadLetter } from '../../src/redis/dead-letter.js';
+import { mockPgClient } from '../helpers/mock-pg.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
+
+const NAME = 'svelte_realtime_background_';
+async function flush() { for (let i = 0; i < 300; i++) await Promise.resolve(); }
+function sample(registry, suffix, kind) {
+	const line = registry.serialize().split('\n').find(line => line.startsWith(`${NAME}${suffix}{kind="${kind}"}`));
+	return line ? Number(line.slice(line.lastIndexOf(' ') + 1)) : 0;
+}
+
+describe('durable background metrics', () => {
+	let clock;
+	let producers;
+	beforeEach(() => {
+		clock = 100_000;
+		producers = [];
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+		setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock } });
+	});
+	afterEach(async () => {
+		for (const producer of producers) producer.destroy();
+		await flush();
+		vi.clearAllTimers();
+		vi.useRealTimers();
+		resetRuntimeEnv();
+	});
+	function runner(client, metrics) {
+		const value = createTaskRunner(client, { metrics, dispatchInterval: 0, recoveryInterval: 0, cleanupInterval: 0 });
+		producers.push(value);
+		return value;
+	}
+
+	// The integration tier supplies the pinned realtime checkout, whose server
+	// export is the authority for compatibility. Both producers register on the
+	// same real registry to verify all bounded-series defaults as well.
+	it.runIf(process.env.SVELTE_REALTIME_BACKGROUND_SOURCE)('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
+		const { BACKGROUND_METRICS: lead } = await import(process.env.SVELTE_REALTIME_BACKGROUND_SOURCE);
+		const registry = createMetrics();
+		for (const [field, descriptor] of Object.entries(BACKGROUND_METRICS)) {
+			expect(descriptor).toEqual(lead[field]);
+			const { type, name, help, labelNames, buckets } = lead[field];
+			if (type === 'histogram') registry.histogram(name, help, { labelNames, buckets });
+			else registry[type](name, help, labelNames);
+		}
+		runner(mockPgClient(), registry);
+		expect(registry.serialize()).toContain(NAME + 'retries_exhausted_total');
+	});
+
+	it('registers byte-identical descriptors beside another producer of the schema', async () => {
+		const m = createMetrics();
+		const total = m.counter(NAME + 'total', 'Background work items by kind and result', ['kind', 'result']);
+		const duration = m.histogram(NAME + 'duration_seconds', 'Background work item run time in seconds by kind and result', {
+			labelNames: ['kind', 'result'], buckets: [0.001, 0.005, 0.025, 0.1, 0.25, 1, 2.5, 10, 30, 60, 300, 900, 3600]
+		});
+		m.gauge(NAME + 'inflight', 'Background work items running in this process', ['kind']);
+		m.gauge(NAME + 'queued', 'Background work items waiting to start', ['kind']);
+		m.gauge(NAME + 'oldest_age_seconds', 'Age in seconds of the oldest waiting background work item', ['kind']);
+		m.counter(NAME + 'retries_exhausted_total', 'Background work items that failed on the last attempt their retry policy allows', ['kind']);
+		const tasks = runner(mockPgClient(), m);
+		tasks.register('work', async () => { clock += 250; return 1; });
+		await expect(tasks.run('work')).resolves.toBe(1);
+		await flush();
+		expect(total.serialize()).toContain('total{kind="task",result="ok"} 1');
+		expect(duration.serialize()).toContain('duration_seconds_sum{kind="task",result="ok"} 0.25');
+		expect(sample(m, 'inflight', 'task')).toBe(0);
+	});
+
+	it('counts attempts and only exhausts retries on their final allowed failure', async () => {
+		const m = createMetrics();
+		const tasks = runner(mockPgClient(), m);
+		tasks.register('retrying', async () => { clock += 10; throw new Error('failed'); }, { retry: { maxAttempts: 3, backoff: () => 0 } });
+		await expect(tasks.run('retrying')).rejects.toThrow('failed');
+		tasks.register('declined', async () => { throw new Error('declined'); }, { retry: { maxAttempts: 3, on: () => false } });
+		await expect(tasks.run('declined')).rejects.toThrow('declined');
+		await flush();
+		expect(m.serialize()).toContain('total{kind="task",result="error"} 4');
+		expect(sample(m, 'retries_exhausted_total', 'task')).toBe(1);
+	});
+
+	it('sums local running handlers and retains them through runner destruction', async () => {
+		const m = createMetrics();
+		const a = runner(mockPgClient(), m);
+		const b = runner(mockPgClient(), m);
+		let finishA, finishB;
+		a.register('work', () => new Promise(resolve => { finishA = resolve; }));
+		b.register('work', () => new Promise(resolve => { finishB = resolve; }));
+		const first = a.run('work');
+		const second = b.run('work');
+		await flush();
+		expect(sample(m, 'inflight', 'task')).toBe(2);
+		a.destroy();
+		await flush();
+		expect(sample(m, 'inflight', 'task')).toBe(2);
+		finishA(1);
+		finishB(2);
+		await Promise.all([first, second]);
+		await flush();
+		expect(sample(m, 'inflight', 'task')).toBe(0);
+	});
+
+	it('records manual job claims through local complete and fail without counting missing rows', async () => {
+		const m = createMetrics();
+		const jobs = createJobQueue(mockPgClient(), { metrics: m });
+		producers.push(jobs);
+		await jobs.enqueue('work', 1);
+		await jobs.enqueue('work', 2);
+		const claims = await jobs.claim('work', { batchSize: 2 });
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(2);
+		clock += 100;
+		await jobs.complete([claims[0], { id: '99999', claimToken: claims[0].claimToken }]);
+		clock += 200;
+		await jobs.fail(claims[1]);
+		await jobs.complete(claims[0]);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="ok"} 1');
+		expect(m.serialize()).toContain('total{kind="job",result="error"} 1');
+		expect(m.serialize()).toContain('duration_seconds_sum{kind="job",result="ok"} 0.1');
+		expect(sample(m, 'retries_exhausted_total', 'job')).toBe(0);
+	});
+
+	it('writes shared queue gauges from one advisory owner and zeroes it at handover', async () => {
+		const client = mockPgClient();
+		const ma = createMetrics(), mb = createMetrics();
+		const a = createJobQueue(client, { metrics: ma });
+		const b = createJobQueue(client, { metrics: mb });
+		producers.push(a, b);
+		await a.enqueue('work', 1);
+		await a.enqueue('work', 2);
+		clock += 2000;
+		await vi.advanceTimersByTimeAsync(1000);
+		await flush();
+		expect(sample(ma, 'queued', 'job') + sample(mb, 'queued', 'job')).toBe(2);
+		const [owner, oldMetrics, nextMetrics] = sample(ma, 'queued', 'job') ? [a, ma, mb] : [b, mb, ma];
+		expect(sample(oldMetrics, 'oldest_age_seconds', 'job')).toBeGreaterThanOrEqual(2);
+		owner.destroy();
+		expect(sample(oldMetrics, 'queued', 'job')).toBe(0);
+		expect(sample(oldMetrics, 'oldest_age_seconds', 'job')).toBe(0);
+		await flush();
+		await vi.advanceTimersByTimeAsync(1000);
+		await flush();
+		expect(sample(nextMetrics, 'queued', 'job')).toBe(2);
+	});
+
+	it('expires an idle local observation before a remote successor completes it', async () => {
+		const client = mockPgClient();
+		const m = createMetrics();
+		const local = createJobQueue(client, { metrics: m, visibilityTimeout: 100 });
+		const remote = createJobQueue(client);
+		producers.push(local, remote);
+		await local.enqueue('work', 1);
+		const [old] = await local.claim('work');
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(1);
+		// No operation on the local queue drives expiry or successor cleanup.
+		clock += 101;
+		await vi.advanceTimersByTimeAsync(101);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+		expect(m.serialize()).not.toContain('duration_seconds_count{kind="job",result="timeout"}');
+		const [current] = await remote.claim('work');
+		expect(current.claimToken).not.toBe(old.claimToken);
+		expect(await remote.complete(current)).toBe(1);
+		clock += 1000;
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+	});
+
+	it('extends only a matching local observation and canonicalizes handle keys', async () => {
+		const m = createMetrics();
+		const jobs = createJobQueue(mockPgClient(), { metrics: m, visibilityTimeout: 100 });
+		producers.push(jobs);
+		await jobs.enqueue('work', 1);
+		const [job] = await jobs.claim('work');
+		const handle = { id: String(job.id).padStart(5, '0'), claimToken: job.claimToken.toUpperCase() };
+		clock += 50;
+		await vi.advanceTimersByTimeAsync(50);
+		expect(await jobs.extend(handle, 500)).toBe(1);
+		clock += 60;
+		await vi.advanceTimersByTimeAsync(60);
+		expect(sample(m, 'inflight', 'job')).toBe(1);
+		expect(await jobs.complete(handle)).toBe(1);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="ok"} 1');
+	});
+
+	it('does not create a second outcome for a late valid-generation acknowledgement', async () => {
+		const m = createMetrics();
+		const jobs = createJobQueue(mockPgClient(), { metrics: m, visibilityTimeout: 100 });
+		producers.push(jobs);
+		await jobs.enqueue('work', 1);
+		const [job] = await jobs.claim('work');
+		clock += 101;
+		await vi.advanceTimersByTimeAsync(101);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		// The observation deadline does not revoke an unreplaced SQL token.
+		expect(await jobs.complete(job)).toBe(1);
+		expect(await jobs.complete(job)).toBe(0);
+		await flush();
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+		expect(m.serialize()).not.toContain('total{kind="job",result="ok"}');
+		jobs.destroy();
+		await flush();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('reorders extended deadlines and removes duplicate-settled entries without stale timers', async () => {
+		const m = createMetrics();
+		const jobs = createJobQueue(mockPgClient(), { metrics: m });
+		producers.push(jobs);
+		await jobs.enqueue('first', 1);
+		const [first] = await jobs.claim('first', { visibilityTimeoutMs: 100 });
+		clock += 20;
+		await vi.advanceTimersByTimeAsync(20);
+		await jobs.enqueue('second', 2);
+		await jobs.claim('second', { visibilityTimeoutMs: 300 });
+		expect(await jobs.extend(first, 500)).toBe(1);
+		clock += 301;
+		await vi.advanceTimersByTimeAsync(301);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(1);
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+		expect(await jobs.complete([first, first])).toBe(1);
+		clock += 1000;
+		await vi.advanceTimersByTimeAsync(1000);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="ok"} 1');
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+		jobs.destroy();
+		await flush();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('clears one queue observation without inventing an outcome for it', async () => {
+		const m = createMetrics();
+		const jobs = createJobQueue(mockPgClient(), { metrics: m });
+		producers.push(jobs);
+		await jobs.enqueue('cleared', 1);
+		await jobs.enqueue('waiting', 2);
+		await jobs.claim('cleared', { visibilityTimeoutMs: 100 });
+		await jobs.claim('waiting', { visibilityTimeoutMs: 200 });
+		await jobs.clear('cleared');
+		clock += 201;
+		await vi.advanceTimersByTimeAsync(201);
+		await flush();
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(m.serialize()).toContain('total{kind="job",result="timeout"} 1');
+		expect(m.serialize()).not.toContain('result="ok"');
+		expect(m.serialize()).not.toContain('result="error"');
+	});
+
+	it('zeros gauges on destruction and ignores a late sampler response', async () => {
+		const client = mockPgClient();
+		const m = createMetrics();
+		const createClient = client.createClient;
+		let finishSample;
+		vi.spyOn(client, 'createClient').mockImplementation(() => {
+			const connection = createClient();
+			const query = connection.query.bind(connection);
+			connection.query = (input, values) => {
+				if (typeof input === 'object' && input.text.includes('AS queued')) return new Promise(resolve => { finishSample = resolve; });
+				return query(input, values);
+			};
+			return connection;
+		});
+		const jobs = createJobQueue(client, { metrics: m });
+		producers.push(jobs);
+		await jobs.enqueue('work', 1);
+		await flush();
+		expect(finishSample).toBeTypeOf('function');
+		jobs.destroy();
+		finishSample({ rows: [{ queued: 99, oldest: 1, observed: clock }], rowCount: 1 });
+		await flush();
+		expect(sample(m, 'queued', 'job')).toBe(0);
+		expect(sample(m, 'oldest_age_seconds', 'job')).toBe(0);
+		expect(sample(m, 'inflight', 'job')).toBe(0);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('does not create metric samplers, instruments or claim state with metrics off', async () => {
+		const client = mockPgClient();
+		const dedicated = vi.spyOn(client, 'createClient');
+		const redis = mockRedisClient();
+		const script = vi.spyOn(redis.redis, 'eval');
+		const jobs = createJobQueue(client);
+		const dlq = createRedisDeadLetter(redis, { ttlMs: 1000 });
+		producers.push(jobs, dlq);
+		const tasks = runner(client, undefined);
+		await tasks.ready();
+		tasks.register('work', async () => 1);
+		await jobs.enqueue('work', 1);
+		const [job] = await jobs.claim('work');
+		await jobs.complete(job);
+		await tasks.run('work');
+		await flush();
+		expect(dedicated).not.toHaveBeenCalled();
+		expect(script).not.toHaveBeenCalled();
+	});
+});

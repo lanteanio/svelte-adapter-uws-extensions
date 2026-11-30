@@ -3192,7 +3192,7 @@ rather than estimated. The adapter owns snapshot sequencing and rendering. Outsi
 
 ## Prometheus metrics
 
-Exposes extension metrics in Prometheus text exposition format. No external dependencies. Zero overhead when not enabled - every metric call uses optional chaining on a nullish reference, so V8 short-circuits on a single pointer check.
+Exposes extension metrics in Prometheus text exposition format. No external dependencies. Zero overhead when not enabled - every metric call uses optional chaining on a nullish reference, so V8 short-circuits on a single pointer check. Jobs, task attempts and durable dead-letter backlog share the [background work metric schema](docs/background-metrics.md) with svelte-realtime.
 
 Built-in topic, group, tenant and lock/leader key labels collapse to `all` by default. Supply `mapTopic` (or the lock/leader `mapKey`) only when you can map identifiers to a small set of non-identifying classes. An explicit identity mapper restores raw labels and makes their privacy and retention your responsibility. Application-defined metric labels are also your responsibility. Erasing replay or other payloads cannot delete previously scraped time series; avoid recording personal identifiers in labels. Publish-rate gauges sum sampled topics in each mapped class; presence gauges sum per-topic user memberships in each class.
 

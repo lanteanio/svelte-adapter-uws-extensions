@@ -1074,7 +1074,7 @@ export function mockPgClient(options = {}) {
 		//   UPDATE svti_jobs j SET claimed_until = j.claimed_until + ... WHERE <owned>
 		// The bulk statements use width_bucket to select the token or list
 		// of tokens submitted for the matching id.
-		if (/^(?:DELETE FROM|UPDATE) \w+ j\b/.test(sql)) {
+		if (/^(?:DELETE FROM|UPDATE) \w+ j\b/.test(sql) || sql.startsWith('WITH held AS (SELECT j.svti_jobs_id, j.claim_token')) {
 			const bulk = sql.includes('$1::bigint[]');
 			const array = value => Array.isArray(value) ? value : value.slice(1, -1).split(',');
 			const ids = (bulk ? array(values[0]) : [values[0]]).map(id => BigInt(id));
@@ -1096,7 +1096,7 @@ export function mockPgClient(options = {}) {
 			const out = [];
 			for (const row of [...jobRows.values()]) {
 				if (!predicates.every(holds => holds(row))) continue;
-				out.push({ queue: row.queue });
+				out.push(sql.includes('j.svti_jobs_id AS id') ? { queue: row.queue, id: row.id, claim_token: row.claim_token } : { queue: row.queue });
 				if (sql.startsWith('DELETE FROM')) jobRows.delete(row.id);
 				else if (sql.includes('SET claimed_at = NULL')) {
 					row.claimed_at = null;
@@ -1109,6 +1109,18 @@ export function mockPgClient(options = {}) {
 			}
 			return { rows: sql.includes('RETURNING') ? out : [], rowCount: out.length };
 		}
+
+		// Read-only background queue snapshots use the same retained rows as the
+		// public queue and runner methods, including expired visibility claims.
+		if (sql.includes('AS queued') && sql.includes('AS observed') && sql.includes('min(created_at)')) {
+			const timestamp = now();
+			const pending = sql.includes("status = 'pending'")
+				? [...taskRows.values()].filter(row => row.status === 'pending')
+				: [...jobRows.values()].filter(row => row.claimed_at === null || row.claimed_until <= timestamp);
+			const oldest = pending.length ? Math.min(...pending.map(row => Number(row.created_at))) : null;
+			return { rows: [{ queued: pending.length, oldest, observed: timestamp }], rowCount: 1 };
+		}
+
 
 		// Job pending count for one queue
 		if (

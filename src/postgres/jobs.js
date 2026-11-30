@@ -38,6 +38,10 @@ import {
 	runTraceOperation
 } from '../shared/trace-context.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
+import { assertPgOpen } from './_client-lifecycle.js';
+import { createBackgroundMetrics, createJobMeasurements } from '../shared/background-metrics.js';
+import { samplePgBackgroundQueue } from '../shared/background-queue.js';
+import { monotonicNow } from '../shared/runtime.js';
 
 /**
  * @typedef {Object} JobQueueOptions
@@ -88,6 +92,7 @@ export function createJobQueue(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	if (m) assertPgOpen(client);
 	const mEnqueued = m?.counter('jobs_enqueued_total', 'Jobs enqueued', ['queue']);
 	const mClaimed = m?.counter('jobs_claimed_total', 'Jobs claimed (rows returned by claim)', ['queue']);
 	const mCompleted = m?.counter('jobs_completed_total', 'Jobs completed (deleted)', ['queue']);
@@ -95,6 +100,14 @@ export function createJobQueue(client, options = {}) {
 
 	const schema = createStoreSchema(client, 'jobs', table, autoMigrate);
 	const ensureTable = schema.ensure;
+	const background = m ? createBackgroundMetrics(m, 'job') : null;
+	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
+		`SELECT count(*)::integer AS queued,
+		        extract(epoch from min(created_at)) * 1000 AS oldest,
+		        extract(epoch from clock_timestamp()) * 1000 AS observed
+		   FROM ${table} WHERE claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp())`,
+		ensureTable, background) : null;
+	const measurements = background ? createJobMeasurements(background, backgroundQueue) : null;
 
 	function asArray(idOrIds) {
 		return Array.isArray(idOrIds) ? idOrIds : [idOrIds];
@@ -208,9 +221,24 @@ export function createJobQueue(client, options = {}) {
 		} else {
 			text = `UPDATE ${table} j SET claimed_until = GREATEST(j.claimed_until, clock_timestamp()) + ($3 || ' milliseconds')::interval WHERE ${owned}`;
 		}
-		const returning = Boolean(method === 'complete' ? mCompleted : method === 'fail' ? mFailed : undefined);
-		if (returning) text += ' RETURNING j.queue';
-		return { name: 'jobs_ack_' + method[0] + shape + (returning ? 'q' : '_') + '_' + table, text };
+		if (measurements) {
+			let token = 'j.claim_token';
+			if (method === 'fail') {
+				// Releasing clears the stored token. A single or distinct-id request
+				// already names the exact matched token. For aliases of the same id
+				// lock the matching row and carry its old token through the update.
+				if (shape === '1') token = '$2::uuid';
+				else if (shape === 's') token = '($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]';
+				else {
+					text = `WITH held AS (SELECT j.svti_jobs_id, j.claim_token FROM ${table} j WHERE ${owned} FOR UPDATE)
+						UPDATE ${table} j SET claimed_at = NULL, claimed_until = NULL, claim_token = NULL
+						FROM held WHERE j.svti_jobs_id = held.svti_jobs_id`;
+					token = 'held.claim_token';
+				}
+			}
+			text += ' RETURNING j.queue, j.svti_jobs_id AS id, ' + token + ' AS claim_token';
+		}
+		return { name: 'jobs_ack_' + method[0] + shape + (measurements ? 'b' : '_') + '_' + table, text };
 	}
 	const acknowledgements = {};
 	for (const method of ['complete', 'fail', 'extend']) {
@@ -288,6 +316,7 @@ export function createJobQueue(client, options = {}) {
 				: await runTraceOperation(opts.platform, 'postgres.jobs.enqueue', 'producer',
 					explicit ?? liveTraceContext(opts.platform), POSTGRES_TRACE_ATTRIBUTES, insert);
 			mEnqueued?.inc({ queue });
+			backgroundQueue?.poke();
 			return res.rows[0].id;
 		},
 
@@ -315,8 +344,10 @@ export function createJobQueue(client, options = {}) {
 				throw new Error('postgres jobs: visibilityTimeoutMs must be a positive number');
 			}
 
+			let metricsSubmitted;
 			const res = await withBreaker(b, async () => {
 				await ensureTable();
+				if (measurements) metricsSubmitted = monotonicNow();
 				// The repeated `claimed_at IS NOT NULL` lets the expired branch
 				// read the partial visibility index instead of every live lease
 				// of the queue.
@@ -342,6 +373,7 @@ export function createJobQueue(client, options = {}) {
 					values: [queue, batchSize, String(visibilityTimeoutMs)]
 				});
 			});
+			measurements?.claim(res.rows, queue, metricsSubmitted, visibilityTimeoutMs);
 			if (res.rows.length > 0) mClaimed?.inc({ queue }, res.rows.length);
 			// The stored context is handed back for the worker to continue; a
 			// consumer operation belongs around the worker's processing of the
@@ -361,7 +393,9 @@ export function createJobQueue(client, options = {}) {
 		async complete(handleOrHandles) {
 			const claims = asClaims(handleOrHandles, 'complete');
 			if (claims.length === 0) return 0;
-			const res = await acknowledge('complete', claims);
+			const observation = measurements?.begin(claims);
+			const pending = acknowledge('complete', claims);
+			const res = await (measurements ? measurements.observe(observation, pending, 'ok') : pending);
 			if (mCompleted) {
 				for (const row of res.rows) mCompleted.inc({ queue: row.queue });
 			}
@@ -371,7 +405,9 @@ export function createJobQueue(client, options = {}) {
 		async fail(handleOrHandles) {
 			const claims = asClaims(handleOrHandles, 'fail');
 			if (claims.length === 0) return 0;
-			const res = await acknowledge('fail', claims);
+			const observation = measurements?.begin(claims);
+			const pending = acknowledge('fail', claims);
+			const res = await (measurements ? measurements.observe(observation, pending, 'error') : pending);
 			if (mFailed) {
 				for (const row of res.rows) mFailed.inc({ queue: row.queue });
 			}
@@ -385,6 +421,7 @@ export function createJobQueue(client, options = {}) {
 			const claims = asClaims(handleOrHandles, 'extend');
 			if (claims.length === 0) return 0;
 			const res = await acknowledge('extend', claims, additionalMs);
+			measurements?.extend(res.rows, additionalMs);
 			return res.rowCount;
 		},
 
@@ -419,10 +456,13 @@ export function createJobQueue(client, options = {}) {
 				}
 				return client.query(`DELETE FROM ${table}`);
 			});
+			measurements?.clear(queue);
 		},
 
 		destroy() {
-			// No timers; reserved for symmetry with other extensions.
+			backgroundQueue?.stop();
+			measurements?.stop();
+			background?.stop();
 		}
 	};
 }

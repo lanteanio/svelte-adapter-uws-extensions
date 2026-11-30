@@ -44,6 +44,7 @@
  * @module svelte-adapter-uws-extensions/postgres/tasks
  */
 
+import { assertPgOpen } from './_client-lifecycle.js';
 import {
 	randomUuid,
 	monotonicNow,
@@ -79,6 +80,8 @@ import {
 	runTraceOperation
 } from '../shared/trace-context.js';
 import { defineOptions, describeValue, option, timerCeiling } from '../shared/options.js';
+import { createBackgroundMetrics } from '../shared/background-metrics.js';
+import { samplePgBackgroundQueue } from '../shared/background-queue.js';
 
 export { TaskInFlightError, UnknownTaskError, TaskFenceLostError, TaskEnqueueConflictError, TaskEnqueueOutcomeUnknownError, TaskEnqueueUnsettledError };
 
@@ -396,6 +399,7 @@ export function createTaskRunner(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	if (m) assertPgOpen(client);
 	const mRunStart = m?.counter('tasks_started_total', 'Tasks started', ['name']);
 	const mRunCommit = m?.counter('tasks_committed_total', 'Tasks committed', ['name']);
 	const mRunFail = m?.counter('tasks_failed_total', 'Tasks failed', ['name']);
@@ -405,6 +409,7 @@ export function createTaskRunner(client, options = {}) {
 	const mEnqueued = m?.counter('tasks_enqueued_total', 'Tasks enqueued', ['name']);
 	const mFenceLost = m?.counter('tasks_fence_lost_total', 'Attempts whose fence was taken over mid-run', ['name']);
 	const mIdemHit = m?.counter('tasks_idempotency_hits_total', 'Cached results returned without running');
+	const background = m ? createBackgroundMetrics(m, 'task') : null;
 
 	/** @type {Map<string, TaskRegistration>} */
 	const handlers = new Map();
@@ -421,6 +426,11 @@ export function createTaskRunner(client, options = {}) {
 	const serializeErrorCause = options.serializeErrorCause === true;
 
 	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes });
+	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
+		`SELECT count(*)::integer AS queued,
+		        extract(epoch from min(created_at)) * 1000 AS oldest,
+		        extract(epoch from clock_timestamp()) * 1000 AS observed
+		   FROM ${table} WHERE status = 'pending'`, sql.ensureTable, background) : null;
 
 	if (autoMigrate) sql.schema.ready().catch(() => {});
 
@@ -472,8 +482,11 @@ export function createTaskRunner(client, options = {}) {
 			}
 		});
 
+		let metricsStarted;
+		let metricsResult = 'error';
 		try {
 			if (!heartbeat.valid()) throw controller.signal.reason;
+			metricsStarted = background?.start();
 			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => reg.executor({
 					input,
 					idempotencyKey,
@@ -486,6 +499,7 @@ export function createTaskRunner(client, options = {}) {
 			);
 			if (fenceProvider) await heartbeat.finish();
 			if (heartbeatLost || !heartbeat.valid()) throw controller.signal.reason;
+			metricsResult = 'ok';
 			return result;
 		} catch (error) {
 			// Preserve the caller's original error, but do not fail or rearm a row
@@ -493,6 +507,7 @@ export function createTaskRunner(client, options = {}) {
 			if (heartbeatLost || !heartbeat.valid()) throw new AbandonedTaskAttempt(error);
 			throw error;
 		} finally {
+			background?.finish(metricsStarted, metricsResult);
 			heartbeat.stop();
 			if (!controller.signal.aborted) controller.abort();
 		}
@@ -702,6 +717,7 @@ export function createTaskRunner(client, options = {}) {
 						// Background caller only: outcome not yet terminal; discarded.
 						return result;
 					}
+					if (retry && attempt >= retry.maxAttempts) background?.exhausted();
 					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: serialiseErrorSafe(handlerError, { includeCause: serializeErrorCause }) });
 					mRunFail?.inc({ name });
 					throw handlerError;
@@ -1279,6 +1295,8 @@ export function createTaskRunner(client, options = {}) {
 				dispatchTimer = null;
 			}
 			cleanup.stop();
+			backgroundQueue?.stop();
+			background?.stop();
 			for (const reg of handlers.values()) {
 				if (reg.pool) reg.pool.destroy();
 			}

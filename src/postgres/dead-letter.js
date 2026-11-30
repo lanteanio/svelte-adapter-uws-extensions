@@ -83,6 +83,9 @@ import { scheduleCleanup } from './_cleanup.js';
 import { TENANT_TOPIC_NS, tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
+import { createBackgroundMetrics } from '../shared/background-metrics.js';
+import { samplePgBackgroundQueue } from '../shared/background-queue.js';
+import { assertPgOpen } from './_client-lifecycle.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { withTransaction } from '../shared/pg-tx.js';
 
@@ -174,6 +177,7 @@ export function createDeadLetter(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	if (m) assertPgOpen(client);
 	const mt = m?.mapTopic || (() => 'all');
 	const mAdded = m?.counter('dead_letter_added_total', 'Undeliverable webhook events captured to the dead-letter store', ['topic']);
 	const mEvicted = m?.counter('dead_letter_evicted_total', 'Dead-letter records evicted by the max cap from the tenant scope holding the most records');
@@ -340,6 +344,11 @@ export function createDeadLetter(client, options = {}) {
 	}
 
 	const liveRows = ttlMs > 0 ? `failed_at >= (extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : 'TRUE';
+	const background = m ? createBackgroundMetrics(m, 'dlq', false) : null;
+	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
+		`SELECT count(*)::integer AS queued, min(failed_at) AS oldest,
+		        extract(epoch from clock_timestamp()) * 1000 AS observed
+		   FROM ${table} WHERE ${liveRows}`, ensureTable, background) : null;
 
 	// The delivery start on the database clock: dbNow minus the delivery's
 	// monotonic duration, read after the lock reply. The reply's latency moves
@@ -456,6 +465,7 @@ export function createDeadLetter(client, options = {}) {
 			// cause a duplicate retry.
 			commit(id);
 			mAdded?.inc({ topic: mt(snap.topic) });
+			backgroundQueue?.poke();
 			await cleanup.run().catch(() => { /* capture already persisted */ });
 		}
 		return id;
@@ -679,6 +689,8 @@ export function createDeadLetter(client, options = {}) {
 		/** Stop retention maintenance. */
 		destroy() {
 			cleanup.stop();
+			backgroundQueue?.stop();
+			background?.stop();
 		}
 	};
 }

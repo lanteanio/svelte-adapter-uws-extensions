@@ -79,6 +79,8 @@ export interface RedisDeadLetterStore {
 	/** Right-to-erasure: drop every record belonging to a user (needs `forgetUserId`). */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	clear(): Promise<void>;
+	/** Release the shared depth/age sampler owned by this store. */
+	destroy(): void;
 }
 
 /**

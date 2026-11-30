@@ -2,6 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { createMetrics } from '../../src/prometheus/index.js';
 
 describe('metric registration descriptors', () => {
+	it('retains normal label validation and live values outside stable frozen label objects', () => {
+		const registry = createMetrics();
+		const a = registry.counter('first', 'First', ['kind']);
+		const b = registry.counter('second', 'Second', ['result']);
+		const frozen = Object.freeze({ kind: 'fixed' });
+		a.inc(frozen); a.inc(frozen);
+		expect(() => b.inc(frozen)).toThrow('unexpected label');
+		let value = 'old';
+		const getter = Object.freeze({ get kind() { return value; } });
+		const coercion = Object.freeze({ kind: { toString() { return value; } } });
+		const mutable = { kind: value };
+		for (const labels of [getter, coercion, mutable]) a.inc(labels);
+		value = mutable.kind = 'new';
+		for (const labels of [getter, coercion, mutable]) a.inc(labels);
+		expect(registry.serialize()).toContain('first{kind="fixed"} 2');
+		expect(registry.serialize()).toContain('first{kind="old"} 3');
+		expect(registry.serialize()).toContain('first{kind="new"} 3');
+	});
+
 	it.each(['counter', 'gauge', 'histogram'])('%s refuses help and cap drift without changing existing samples', (kind) => {
 		const metrics = createMetrics();
 		const metric = metrics[kind]('shared', 'Original', { maxSeries: 2 });

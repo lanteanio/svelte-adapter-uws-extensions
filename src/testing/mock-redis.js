@@ -1223,6 +1223,16 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes('ORDERED_ALARM_GENERATIONS_V2')) {
 					return evaluateAlarmGeneration(args, { sortedSets, hashes });
 				}
+				if (script.includes('-- DLQ_BACKGROUND_METRICS')) {
+					const [lease, order, owner, leaseMs, ttlMs] = args;
+					const existing = commands.get(lease);
+					if (existing !== null && existing !== owner) return [0];
+					commands.set(lease, owner, 'PX', Number(leaseMs));
+					const time = serverNowMs();
+					const min = Number(ttlMs) > 0 ? '(' + (time - Number(ttlMs)) : '-inf';
+					const first = commands.zrangebyscore(order, min, '+inf', 'WITHSCORES', 'LIMIT', 0, 1);
+					return [1, commands.zcount(order, min, '+inf'), first[1] ?? 0, time];
+				}
 				if (script.includes('-- DLQ_FENCE_CLOCK')) {
 					const [fence, generationKey, ttl, generation] = args;
 					pruneExpiredString(fence);

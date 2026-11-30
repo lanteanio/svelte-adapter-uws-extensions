@@ -11,6 +11,7 @@
  * @module svelte-adapter-uws-extensions/prometheus
  */
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { types } from 'node:util';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -101,6 +102,25 @@ function validateLabels(labels, labelNames, metricName) {
 	}
 }
 
+// Frozen own primitive data properties have stable text. Accessors, inherited
+// labels, proxies and shallow-frozen objects can change their values between
+// samples. They always take the regular validation and serialization path.
+function seriesKey(metric, labels) {
+	const cached = metric.frozenKeys?.get(labels);
+	if (cached !== undefined) return cached;
+	validateLabels(labels, metric.labelNames, metric.name);
+	const key = labelKey(labels);
+	if (labels && typeof labels === 'object' && !types.isProxy(labels) && Object.isFrozen(labels) &&
+		metric.labelNames.every(name => {
+			const d = Object.getOwnPropertyDescriptor(labels, name);
+			return d?.enumerable && 'value' in d &&
+				(d.value === null || (typeof d.value !== 'object' && typeof d.value !== 'function'));
+		})) {
+		(metric.frozenKeys ??= new WeakMap()).set(labels, key);
+	}
+	return key;
+}
+
 function formatValue(v) {
 	if (v === Infinity) return '+Inf';
 	if (v === -Infinity) return '-Inf';
@@ -166,8 +186,7 @@ class Counter {
 		const val = n ?? 1;
 		assertFinite(val, 'counter.inc()');
 		if (val < 0) throw new Error('counter value must not be negative');
-		validateLabels(labels, this.labelNames, this.name);
-		const key = labelKey(labels);
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		const existing = this.samples.get(key);
 		if (!existing && this.samples.size >= this.maxSeries) {
 			recordSeriesDrop(this);
@@ -226,8 +245,7 @@ class Gauge {
 			labels = undefined;
 		}
 		assertFinite(n, 'gauge.set()');
-		validateLabels(labels, this.labelNames, this.name);
-		const key = labelKey(labels);
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		if (!this.samples.has(key) && this.samples.size >= this.maxSeries) {
 			recordSeriesDrop(this);
 			return;
@@ -242,8 +260,7 @@ class Gauge {
 		}
 		const val = n ?? 1;
 		assertFinite(val, 'gauge.inc()');
-		validateLabels(labels, this.labelNames, this.name);
-		const key = labelKey(labels);
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		if (!this.samples.has(key) && this.samples.size >= this.maxSeries) {
 			recordSeriesDrop(this);
 			return;
@@ -259,8 +276,7 @@ class Gauge {
 		}
 		const val = n ?? 1;
 		assertFinite(val, 'gauge.dec()');
-		validateLabels(labels, this.labelNames, this.name);
-		const key = labelKey(labels);
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		if (!this.samples.has(key) && this.samples.size >= this.maxSeries) {
 			recordSeriesDrop(this);
 			return;
@@ -274,8 +290,8 @@ class Gauge {
 	}
 
 	remove(labels) {
-		validateLabels(labels, this.labelNames, this.name);
-		this.samples.delete(labelKey(labels));
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
+		this.samples.delete(key);
 	}
 
 	serialize() {
@@ -374,8 +390,7 @@ class Histogram {
 		if (!this.allowNegative && value < 0) {
 			throw new Error('histogram value must not be negative (pass `allowNegative: true` at histogram() registration to opt in)');
 		}
-		validateLabels(labels, this.labelNames, this.name);
-		const key = labelKey(labels);
+		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		let state = this.samples.get(key);
 		if (!state) {
 			if (this.samples.size >= this.maxSeries) {
