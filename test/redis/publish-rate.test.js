@@ -1,3 +1,4 @@
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -166,21 +167,32 @@ describe('redis publish-rate aggregator', () => {
 	});
 
 	describe('staleAfter pruning', () => {
-		it('drops a remote slice whose ts is older than staleAfter', async () => {
+		it.each([-5000, 5000])('ages a replica with a %i ms wall clock offset from its last receipt', async clockOffset => {
+			let received = 100;
+			setRuntimeEnv({ clock: { monotonic: () => received } });
 			const agg = createPublishRateAggregator(client, { staleAfter: 50 });
-			await agg.activate(platform);
-
-			const stale = JSON.stringify({
-				instanceId: 'gone-inst',
-				ts: Date.now() - 200,
-				slice: [{ topic: 'phantom', messagesPerSec: 50, bytesPerSec: 500 }]
-			});
-			client.redis.publish('uws:pressure:rates', stale);
-			await new Promise((r) => setImmediate(r));
-
-			const merged = agg.topPublishers;
-			expect(merged.find((t) => t.topic === 'phantom')).toBeUndefined();
-			await agg.deactivate();
+			try {
+				await agg.activate(platform);
+				const refresh = () => client.redis.publish('uws:pressure:rates', JSON.stringify({
+					instanceId: 'replica',
+					ts: Date.now() + clockOffset,
+					slice: [{ topic: 'sim', messagesPerSec: 50, bytesPerSec: 500 }],
+					subs: [{ topic: 'sim', count: 2 }]
+				}));
+				await refresh();
+				received += 45;
+				expect(agg.subscribersOf('sim')).toBe(2);
+				await refresh();
+				received += 50;
+				expect(agg.topPublishers.some(row => row.topic === 'sim')).toBe(true);
+				expect(agg.subscribersOf('sim')).toBe(2);
+				received++;
+				expect(agg.topPublishers.some(row => row.topic === 'sim')).toBe(false);
+				expect(agg.subscribersOf('sim')).toBe(0);
+			} finally {
+				await agg.deactivate();
+				resetRuntimeEnv();
+			}
 		});
 	});
 
@@ -598,21 +610,6 @@ describe('redis publish-rate aggregator', () => {
 			await agg.deactivate();
 		});
 
-		it('drops a remote subs contribution past staleAfter', async () => {
-			const agg = createPublishRateAggregator(client, { staleAfter: 50 });
-			await agg.activate(platform);
-
-			client.redis.publish('uws:pressure:rates', JSON.stringify({
-				instanceId: 'gone',
-				ts: Date.now() - 200,
-				slice: [],
-				subs: [{ topic: 'phantom', count: 12 }]
-			}));
-			await new Promise((r) => setImmediate(r));
-
-			expect(agg.subscribersOf('phantom')).toBe(0);
-			await agg.deactivate();
-		});
 
 		it('reads the local slice fresh on every call (no stale cache)', async () => {
 			let count = 1;

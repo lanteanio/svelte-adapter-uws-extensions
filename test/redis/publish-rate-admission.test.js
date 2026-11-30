@@ -1,3 +1,4 @@
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -91,14 +92,20 @@ describe('publish-rate admission beyond displayed topics', () => {
 		expect(accepts('new', 1)).toBe(true);
 	});
 
-	it('invalidates cached known-topic bounds on remote updates and staleness', async () => {
-		const { accepts, remote } = await setup([topicRate('known', 10)], 10, { staleAfter: 50 });
-		await remote([topicRate('known', 20)], 20);
-		expect(accepts('known', 31)).toBe(true);
-		await remote([topicRate('other', 100)], 100);
-		expect(accepts('known', 31)).toBe(false);
-		await remote([topicRate('other', 100)], 100, { ts: Date.now() - 100 });
-		expect(accepts('known', 31)).toBe(true);
+	it('invalidates cached known-topic bounds on remote updates and receipt expiry', async () => {
+		let clock = 0;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		try {
+			const { accepts, remote } = await setup([topicRate('known', 10)], 10, { staleAfter: 50 });
+			await remote([topicRate('known', 20)], 20);
+			expect(accepts('known', 31)).toBe(true);
+			await remote([topicRate('other', 100)], 100, { ts: Date.now() - 100 });
+			expect(accepts('known', 31)).toBe(false);
+			clock += 51;
+			expect(accepts('known', 31)).toBe(true);
+		} finally {
+			resetRuntimeEnv();
+		}
 	});
 
 	it('fails closed without an active local sample', async () => {

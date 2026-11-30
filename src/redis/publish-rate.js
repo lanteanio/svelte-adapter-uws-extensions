@@ -27,7 +27,7 @@
  */
 
 import { assert } from '../shared/assert.js';
-import { randomBytes, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { randomBytes, wallEpoch, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { MAX_AGGREGATOR_REMOTE_INSTANCES, MAX_REMOTE_SLICE_ENTRIES } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -133,7 +133,7 @@ export function createPublishRateAggregator(client, options = {}) {
 	/**
 	 * Per-remote-instance slice cache. Local slice is read fresh from
 	 * platform on each merge so it's always current.
-	 * @type {Map<string, { ts: number, publishRate?: number, slice: Array<{topic: string, messagesPerSec: number, bytesPerSec: number}> }>}
+	 * @type {Map<string, { receivedAt: number, publishRate?: number, slice: Array<{topic: string, messagesPerSec: number, bytesPerSec: number}> }>}
 	 */
 	const remoteSlices = new Map();
 
@@ -141,7 +141,7 @@ export function createPublishRateAggregator(client, options = {}) {
 	 * Per-remote-instance subscriber-count cache. Same staleness rules as
 	 * `remoteSlices`. Local count is read fresh from `subjects()` on each
 	 * `subscribersOf(topic)` query so it's always current.
-	 * @type {Map<string, { ts: number, subs: Map<string, number> }>}
+	 * @type {Map<string, { receivedAt: number, subs: Map<string, number> }>}
 	 */
 	const remoteSubs = new Map();
 
@@ -195,15 +195,15 @@ export function createPublishRateAggregator(client, options = {}) {
 		// another instance and compared here, so it must be wall-clock (monotonic is
 		// per-process and meaningless across instances) AND precise enough to honor a
 		// sub-second staleAfter - the cached clock quantizes the delta to ~1s.
-		const nowTs = wallEpoch();
+		const nowTs = monotonicNow();
 		for (const [id, entry] of remoteSlices) {
-			if (nowTs - entry.ts > staleAfter) {
+			if (nowTs - entry.receivedAt > staleAfter) {
 				remoteSlices.delete(id);
 				mergedRev++;
 			}
 		}
 		for (const [id, entry] of remoteSubs) {
-			if (nowTs - entry.ts > staleAfter) remoteSubs.delete(id);
+			if (nowTs - entry.receivedAt > staleAfter) remoteSubs.delete(id);
 		}
 	}
 
@@ -281,11 +281,8 @@ export function createPublishRateAggregator(client, options = {}) {
 				'publish-rate.echo-suppression',
 				{ instanceId: env.instanceId }
 			);
-			// A publisher-controlled ts must not defeat staleness pruning:
-			// clamp to now so a far-future ts cannot pin a forged entry
-			// against `staleAfter` forever.
-			const now = wallEpoch();
-			const ts = typeof env.ts === 'number' ? Math.min(env.ts, now) : now;
+			// A heartbeat is fresh for one staleAfter window on this receiver's clock.
+			const receivedAt = monotonicNow();
 			if (remoteSlices.size >= MAX_AGGREGATOR_REMOTE_INSTANCES && !remoteSlices.has(env.instanceId)) {
 				// At the bound, admit a newcomer only by evicting an entry that
 				// is genuinely STALE, and drop it otherwise.
@@ -293,7 +290,7 @@ export function createPublishRateAggregator(client, options = {}) {
 				// Neither of the obvious rules works. Refusing every newcomer
 				// lets a flood of forged ids hold the table from cold and lock
 				// real siblings out. Always evicting the oldest is no better:
-				// `ts` is clamped to now, so a newcomer is never older than
+				// a newly received envelope is never older than
 				// what is tracked and the eviction always fires - a flood that
 				// merely refreshes faster than `publishInterval` then evicts
 				// live siblings and the aggregate goes blind anyway.
@@ -320,7 +317,7 @@ export function createPublishRateAggregator(client, options = {}) {
 				}
 				const oldestId = remoteSlices.keys().next().value;
 				const oldest = oldestId === undefined ? undefined : remoteSlices.get(oldestId);
-				if (!oldest || (now - oldest.ts) <= staleAfter) {
+				if (!oldest || (receivedAt - oldest.receivedAt) <= staleAfter) {
 					mRemoteDropped?.inc();
 					return;
 				}
@@ -338,7 +335,7 @@ export function createPublishRateAggregator(client, options = {}) {
 			const slice = env.slice.length > MAX_REMOTE_SLICE_ENTRIES
 				? env.slice.slice(0, MAX_REMOTE_SLICE_ENTRIES)
 				: env.slice;
-			remoteSlices.set(env.instanceId, { ts, slice, publishRate: env.publishRate });
+			remoteSlices.set(env.instanceId, { receivedAt, slice, publishRate: env.publishRate });
 			mergedRev++;
 			if (Array.isArray(env.subs)) {
 				const subsMap = new Map();
@@ -350,7 +347,7 @@ export function createPublishRateAggregator(client, options = {}) {
 					const c = Number(s.count) || 0;
 					subsMap.set(s.topic, (subsMap.get(s.topic) || 0) + c);
 				}
-				remoteSubs.set(env.instanceId, { ts, subs: subsMap });
+				remoteSubs.set(env.instanceId, { receivedAt, subs: subsMap });
 			}
 		});
 		// A deactivate() meanwhile closes this connection and cancels the

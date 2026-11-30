@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Publish-rate aggregation measures sibling freshness from the most recent receipt. A replica with a fast or slow wall clock contributes its subscribers and rates for the same interval as its peers.
+
 - Redis dead-letter capture checks the user's erasure fence in the same operation that writes the record. A capture from before a completed purge can no longer restore the erased payload during the tombstone window.
 - Connection diagnostics redact credentials in Redis addresses without a scheme, including Unix socket query options.
 
