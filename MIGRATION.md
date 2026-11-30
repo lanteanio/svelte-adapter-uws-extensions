@@ -241,6 +241,29 @@ type gate now fails any runtime export its declaration omits.
 `createRateLimit(client, { ..., localFloorOnStorageFailure: true })` (or
 `{ points, interval }` for a tighter per-instance budget).
 
+### Redis webhook controls refuse `intervalMs` and `probeConcurrency`
+
+**Symptom.** `redis retry budget: intervalMs was removed. The budget refills
+continuously, as the adapter's createRetryBudget does: pass refillPerSec:
+capacity * 1000 / intervalMs for the same rate` from `createRetryBudget`, or
+`redis webhook breaker: probeConcurrency was removed. The breaker admits one
+half-open probe per reset window, as the adapter's createWebhookBreaker does`
+from `createWebhookBreaker`, thrown at construction.
+
+**Why.** The Redis controls take the options of the adapter's in-process
+`createRetryBudget` and `createWebhookBreaker`, so one webhook configuration
+runs on either. The adapter's budget is a continuously refilled token bucket
+and its breaker admits exactly one probe, so neither option has a meaning
+there. A delivery control is a safety limit: a configuration that names a
+removed option is refused rather than run on a warning.
+
+**Action.** Replace `intervalMs` with `refillPerSec: capacity * 1000 /
+intervalMs`, so `{ capacity: 100, intervalMs: 10000 }` becomes
+`{ capacity: 100, refillPerSec: 10 }`. The average rate stays; the shape
+changes: the fixed window refilled all at once and let up to twice `capacity`
+retries through around a window edge, while the bucket allows `capacity` in a
+burst and `refillPerSec` per second after that. Drop `probeConcurrency`.
+
 ## 2. Needs an operational step
 
 ### Connection registry session routing moves to `regsess:`
@@ -363,7 +386,7 @@ is shown and a custom value replaces it:
 | Locks, leader, task fences | `lock:*`, `lock-fences:*`, `leader`, `fence:*` |
 | Cluster clock, topic broadcast | `clock:leader-offset`, `{topic-broadcast}:instances` |
 | Rate limits | `v2:ratelimit:*`, `v2:ratelimits:*`, `v2:ratelimitg:*` (per principal), `v1:ratelimit-tenant:*`, `v1:ratelimits-tenant:*`, `v1:ratelimitg-tenant:*` (`budget: 'tenant'`), `v1:ratelimitc:*` (composite), `v1:ratelimit-control:*`, exact `v1:ratelimit:emergency` (legacy factor access), `v1:upgrade-bucket:*` |
-| Webhook controls | `whbudget:*`, `whbreaker:*` |
+| Webhook controls | `whbudget:*`, `whbreaker:*`, `whadmission:*` |
 
 Channels need their own `&` patterns. The bus `channel` (`uws:pubsub`), the
 sharded bus `channelPrefix` (`uws:sharded:*`) and the publish-rate aggregator's
@@ -1253,6 +1276,22 @@ previously provided a distinct key, return its intended string explicitly.
 called with the key `'undefined'` or `'null'` address the callers whose
 `keyBy` returns that string, so stop using them for callers without a key.
 
+### The Redis webhook breaker has `reset()` instead of `destroy()`
+
+**Symptom.** `TypeError: <name>.destroy is not a function` where code calls
+`destroy()` on a breaker from `createWebhookBreaker`.
+
+**Why.** `destroy()` existed only on the Redis breaker and emptied the
+instance's view of the circuits. The breaker has the adapter's `reset(key?)`
+instead.
+
+**Action.** Remove the call: the breaker holds no timer or connection, so
+nothing needs releasing at shutdown. To return endpoints to healthy, await
+`breaker.reset(key)` for one or `breaker.reset()` for all. Unlike `destroy()`,
+it also deletes the shared failure counts every instance adds to; another
+instance keeps its own view of an open circuit until its probe succeeds or it
+is reset there.
+
 ## 4. Silent behaviour changes to audit
 
 ### Redis sessions honor a configured `ttl`
@@ -1695,6 +1734,35 @@ A sharded bus given a `breaker` now publishes `degraded` / `recovered` on
 Redis user that channel; a refusal is reported as
 `EXTENSIONS-ERR-SHARDED-HEALTH-CHANNEL`. Tests that count a sharded bus's
 platform publishes with a breaker see these events.
+
+### Redis webhook budgets and breakers follow the adapter's controls
+
+**Symptom.** With the default options, a retry burst to one endpoint stops at
+100 retries instead of up to 200 around a window edge, and refills at 10 per
+second. Once 1024 endpoints are spending their budgets at the same time, a
+retry for a further endpoint is refused. A breaker opens on failures spaced
+further apart than `resetMs`, and `stateOf` answers `'broken'` after `resetMs`
+until a `guard` lets the probe through.
+
+**Why.** `createRetryBudget` and `createWebhookBreaker` take the meaning of the
+adapter's in-process controls. The budget is a continuous token bucket with a
+fleet-wide `maxKeys` (default 1024), stored in `whbudget:{budget}:tokens` and
+`whbudget:{budget}:full` instead of one hash per endpoint; buckets of the
+earlier layout are not read and expire on their own. The breaker's shared
+failure count is cleared by a success and kept `max(resetMs, 24 h)` past the
+latest failure, where it expired after `resetMs`; the breaker also takes
+`maxKeys`, the instance's bound on tracked endpoints. The default is now 1024,
+where earlier versions evicted the oldest entry at 4096. When 1024 tracked
+endpoints are failing, a new endpoint goes untracked on that instance and its
+circuit stays healthy. Set `maxKeys` for the number of failing endpoints the
+instance needs to eject at once.
+
+**Action.** Size `capacity`, `refillPerSec` and `maxKeys` for the retry rate
+and endpoint count you expect; the `whbudget:*` ACL pattern already covers the
+new keys. Grant the breaker's Redis user `+multi` and `+exec` along with
+`+incr` and `+pexpire` so it can record each failure and expiry together.
+Read `'broken'` from `stateOf` as open whether or not `resetMs` has
+passed.
 
 ## 5. Test-only
 

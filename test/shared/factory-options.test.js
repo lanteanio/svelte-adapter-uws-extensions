@@ -37,7 +37,7 @@ import { createRedisFence } from '../../src/redis/fence.js';
 import { createFunctionLibrary } from '../../src/redis/functions.js';
 import { createIdempotencyStore as createRedisIdempotency } from '../../src/redis/idempotency.js';
 import { createUpgradeBucket, createLocalUpgradeBucket } from '../../src/redis/upgrade-bucket.js';
-import { createRetryBudget, createWebhookBreaker } from '../../src/redis/webhook-controls.js';
+import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from '../../src/redis/webhook-controls.js';
 import { createDeadLetter as createRedisDeadLetter } from '../../src/redis/dead-letter.js';
 import { createPgClient } from '../../src/postgres/index.js';
 import { createAlarmStore as createPgAlarmStore } from '../../src/postgres/alarm-store.js';
@@ -297,6 +297,9 @@ const cases = [
 	['createWebhookBreaker', (o) => createWebhookBreaker(redis, o), ['resetms', 'resetMs'],
 		[[{ breaker: 'x' }, 'redis webhook breaker: breaker must be an object (or omitted)']],
 		[{ breaker: null }]],
+	['createWebhookAdmission', (o) => createWebhookAdmission(redis, o), ['refilPerSec', 'refillPerSec'],
+		[[{ breaker: 1 }, 'redis webhook admission: breaker must be an object (or omitted)']],
+		[{ breaker: null }, { maxKeys: null }]],
 	['createDeadLetter', (o) => createRedisDeadLetter(redis, o), ['forgetUserID', 'forgetUserId'],
 		[[{ metrics: 'on' }, 'redis dead-letter: metrics must be an object (or omitted)']],
 		[{ breaker: null }, { metrics: null }]],
@@ -738,6 +741,7 @@ describe('values shared with the in-memory plugins read the same way', () => {
 		['createSmoothCluster', () => createSmoothCluster(redis, null)],
 		['createRetryBudget', () => createRetryBudget(redis, null)],
 		['createWebhookBreaker', () => createWebhookBreaker(redis, null)],
+		['createWebhookAdmission', () => createWebhookAdmission(redis, null)],
 		['createCrdtCluster', () => createCrdtCluster(redis, null)]
 	])('%s takes a null options object as no options', (_name, build) => {
 		expect(() => keep(build())).not.toThrow();

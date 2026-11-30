@@ -196,3 +196,47 @@ describe('stream commands', () => {
 		expect(await client.redis.xadd('s', '1-0', 'v', 'b')).toBe('1-0');
 	});
 });
+
+describe('PEXPIRE with a timeout that is not in the future', () => {
+	async function seeded() {
+		const client = mockRedisClient('');
+		const r = client.redis;
+		await r.set('str', '1');
+		await r.hset('hash', 'f', '1');
+		await r.zadd('zset', 1, 'm');
+		await r.xadd('stream', '1-0', 'f', 'v');
+		return r;
+	}
+
+	it.each(['str', 'hash', 'zset', 'stream'])('deletes the %s key, as Redis deletes any type', async (key) => {
+		const r = await seeded();
+		expect(await r.pexpire(key, 0)).toBe(1);
+		expect(await r.exists(key)).toBe(0);
+		expect(await r.pexpire(key, 0)).toBe(0);
+	});
+
+	it.each(['str', 'hash', 'zset', 'stream'])('deletes the %s key on EXPIRE as well', async (key) => {
+		const r = await seeded();
+		expect(await r.expire(key, -5)).toBe(1);
+		expect(await r.exists(key)).toBe(0);
+	});
+
+	it.each(['str', 'hash', 'zset', 'stream'])('applies NX, XX and LT to a past timeout on a %s key', async (key) => {
+		for (const [flag, expiring, deleted] of [
+			['NX', false, 1], ['NX', true, 0],
+			['XX', false, 0], ['XX', true, 1],
+			['LT', false, 1], ['LT', true, 1]
+		]) {
+			const r = await seeded();
+			if (expiring) await r.pexpire(key, 60_000);
+			expect(await r.pexpire(key, 0, flag)).toBe(deleted);
+			expect(await r.exists(key)).toBe(1 - deleted);
+		}
+	});
+
+	it.each(['str', 'hash', 'zset', 'stream'])('keeps the %s key under GT, which no past timeout passes', async (key) => {
+		const r = await seeded();
+		expect(await r.pexpire(key, -1, 'GT')).toBe(0);
+		expect(await r.exists(key)).toBe(1);
+	});
+});

@@ -4605,13 +4605,13 @@ Per-tenant prefixes add a handful of bytes to every key name and every published
 
 ## Webhook delivery controls
 
-Import `createRetryBudget` and `createWebhookBreaker` from
-`svelte-adapter-uws-extensions/redis/webhook-controls` to share webhook retry
-allowances and endpoint ejection across replicas. Construct both with your Redis
-client and pass them to the delivery integration in svelte-realtime. Authorize
-webhook registrations and validate destination URLs before delivery. The
-[declarations](./src/redis/webhook-controls.d.ts) describe their asynchronous
-budget and outcome methods.
+Import `createWebhookAdmission`, `createRetryBudget` and `createWebhookBreaker` from `svelte-adapter-uws-extensions/redis/webhook-controls` to share allowances and endpoint ejection across replicas.
+Each accepts the adapter control's options and a Redis client.
+Pass the gate as `hooks.admission` to `deliverWebhook`, and the budget and breaker to the svelte-realtime delivery integration.
+Authorize registrations and validate destination URLs first. Delivery admits and retries when Redis cannot answer.
+See the [asynchronous methods](./src/redis/webhook-controls.d.ts).
+
+Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff.
 
 ## Bus envelope validation
 

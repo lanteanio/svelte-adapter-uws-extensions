@@ -1,24 +1,31 @@
 /**
  * Cluster-shared delivery controls for svelte-realtime's outbound webhooks: a
- * retry budget and an endpoint-ejection circuit breaker backed by Redis, so a
- * fleet of instances shares one retry budget and one view of a failing endpoint
- * instead of each deciding in isolation.
+ * first-attempt admission gate, a retry budget and an endpoint-ejection circuit
+ * breaker backed by Redis, so a fleet of instances shares one allowance per
+ * destination, one retry budget per endpoint and one view of a failing
+ * endpoint instead of each deciding in isolation.
  *
- * Both implement the interface svelte-realtime's outbound-webhook delivery
- * consumes (the adapter's `plugins/webhooks` `RetryBudget` / `WebhookBreaker`
- * shapes). Wire them:
+ * Each takes the options and has the members of the adapter's in-process
+ * control of the same name (`createWebhookAdmission` / `createRetryBudget` /
+ * `createWebhookBreaker` from `svelte-adapter-uws/plugins/webhooks`), with the
+ * fleet in place of the instance wherever the state lives in Redis, and
+ * answers asynchronously where the adapter's answers at once.
+ * svelte-realtime takes the budget and the breaker:
  *
- *   import { createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws-extensions/redis/webhook-controls';
+ *   import { createWebhookAdmission, createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws-extensions/redis/webhook-controls';
  *   configureWebhooks({
  *     budget: createRetryBudget(redisClient),
  *     breaker: createWebhookBreaker(redisClient)
  *   });
  *
+ * and the adapter's `deliverWebhook` takes the gate as `hooks.admission`:
+ *
+ *   deliverWebhook(config, topic, event, data, { admission: createWebhookAdmission(redisClient), key });
+ *
  * Needs svelte-realtime >= 0.6.0-next.72 / svelte-adapter-uws >= 0.6.0-next.61,
- * which added the delivery-control hooks. The single-instance defaults ship in
- * the adapter (`createRetryBudget` / `createWebhookBreaker` from
- * `svelte-adapter-uws/plugins/webhooks`); these are their cluster substitutes,
- * keyed by the webhook registration id so each endpoint's state is isolated.
+ * which added the delivery-control hooks. The budget and the breaker are keyed
+ * by the webhook registration id so each endpoint's state is isolated; the
+ * admission gate is keyed by the destination address the delivery pinned.
  *
  * @module svelte-adapter-uws-extensions/redis/webhook-controls
  */
@@ -26,11 +33,38 @@
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow } from '../shared/runtime.js';
-import { CONSUME_SCRIPT } from './token-bucket-script.js';
+import { scanAndUnlink } from '../shared/redis-scan.js';
 import { defineOptions, option } from '../shared/options.js';
 
-/** Cap on distinct locally-cached breaker keys before the oldest is evicted. */
-const MAX_BREAKER_KEYS = 4096;
+/** The adapter's default for every control's `maxKeys`. */
+const MAX_KEYS_DEFAULT = 1024;
+
+/**
+ * How long the shared failure count outlives the latest failure, unless
+ * `resetMs` is longer. The adapter's count never expires: failures count toward
+ * the threshold until a success clears them. A key in Redis needs an expiry, or
+ * an endpoint that stops failing and is never delivered to again keeps its
+ * count forever; a day keeps failures up to a day apart consecutive, and the
+ * count does not depend on how short `resetMs` is.
+ */
+const FAILURE_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * How long a reclaim pass of the breaker's table that freed nothing waits
+ * before running again, as on the adapter.
+ */
+const SWEEP_RETRY_MS = 1000;
+
+/**
+ * An option these controls no longer take, refused at construction with what
+ * replaces it. A delivery control is a safety limit, so a configuration that
+ * names one must not run on the generic unknown-option warning.
+ *
+ * @param {string} message
+ */
+const removed = (message) => () => {
+	throw new Error(message);
+};
 
 /**
  * Thrown by a cluster breaker's `guard` when an endpoint's circuit is open.
@@ -48,51 +82,289 @@ export class WebhookCircuitOpenError extends Error {
 	}
 }
 
+// One hash and one sorted set hold every key of a gate (a destination) or of a
+// retry budget (an endpoint), under one hash tag so both live in one Cluster
+// slot and a script can read them together. The hash maps a key to
+// `<tokens> <refilledAtMs>`; the sorted set scores it by the millisecond its
+// bucket is full again (`+inf` without a refill). A bucket that is full holds
+// nothing down, so it is the one entry a new key may replace at the `maxKeys`
+// cap, and once every bucket is full the two keys may expire as a whole.
+//
+// KEYS[1] = tokens hash, KEYS[2] = full-at sorted set
+// ARGV[1] = capacity, ARGV[2] = refillPerSec, ARGV[3] = maxKeys,
+// ARGV[4] = key expiry in ms (0 = none), ARGV[5] = the bucket's key
+// Returns 1 when a token was taken, 0 when none was left.
+const ADMISSION_TAKE_SCRIPT = `
+-- WEBHOOK_ADMISSION_TAKE_V1
+local tokensKey = KEYS[1]
+local fullKey = KEYS[2]
+local capacity = tonumber(ARGV[1])
+local refillPerSec = tonumber(ARGV[2])
+local maxKeys = tonumber(ARGV[3])
+local ttlMs = tonumber(ARGV[4])
+local destination = ARGV[5]
+if capacity == nil or refillPerSec == nil or maxKeys == nil or ttlMs == nil or destination == nil then
+  return redis.error_reply('WEBHOOK_ADMISSION_TAKE: capacity/refillPerSec/maxKeys/ttlMs must be numeric')
+end
+
+local rtime = redis.call('TIME')
+local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
+
+local tokens = nil
+local ts = nil
+local raw = redis.call('HGET', tokensKey, destination)
+if raw then
+  local sep = string.find(raw, ' ', 1, true)
+  if sep then
+    tokens = tonumber(string.sub(raw, 1, sep - 1))
+    ts = tonumber(string.sub(raw, sep + 1))
+  end
+end
+
+if tokens == nil or ts == nil then
+  -- A destination with no bucket needs a slot. At the cap it takes the slot
+  -- of a destination whose bucket has refilled to full, and is refused when
+  -- every tracked destination is still spending. The '' slot is the caller's
+  -- global one: it is neither capped nor given away.
+  if not raw and destination ~= '' and redis.call('ZCARD', fullKey) >= maxKeys then
+    local full = redis.call('ZRANGEBYSCORE', fullKey, '-inf', now, 'LIMIT', 0, 2)
+    local victim = nil
+    for i = 1, #full do
+      if full[i] ~= '' then
+        victim = full[i]
+        break
+      end
+    end
+    if victim == nil then
+      return 0
+    end
+    redis.call('ZREM', fullKey, victim)
+    redis.call('HDEL', tokensKey, victim)
+  end
+  tokens = capacity
+  ts = now
+elseif now > ts then
+  tokens = tokens + (now - ts) / 1000 * refillPerSec
+  ts = now
+end
+if tokens > capacity then
+  tokens = capacity
+end
+
+local allowed = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+  allowed = 1
+end
+
+redis.call('HSET', tokensKey, destination, string.format('%.17g', tokens) .. ' ' .. string.format('%.17g', ts))
+if tokens >= capacity then
+  redis.call('ZADD', fullKey, string.format('%.17g', ts), destination)
+elseif refillPerSec > 0 then
+  redis.call('ZADD', fullKey, string.format('%.17g', ts + (capacity - tokens) / refillPerSec * 1000), destination)
+else
+  redis.call('ZADD', fullKey, '+inf', destination)
+end
+if ttlMs > 0 then
+  redis.call('PEXPIRE', tokensKey, ARGV[4])
+  redis.call('PEXPIRE', fullKey, ARGV[4])
+else
+  redis.call('PERSIST', tokensKey)
+  redis.call('PERSIST', fullKey)
+end
+return allowed
+`;
+
+// Read-only: the tokens a destination holds now, as a decimal string so a
+// fraction survives the reply. No bucket means nothing was spent.
+//
+// KEYS[1] = tokens hash
+// ARGV[1] = capacity, ARGV[2] = refillPerSec, ARGV[3] = destination
+const ADMISSION_TOKENS_SCRIPT = `
+-- WEBHOOK_ADMISSION_TOKENS_V1
+local capacity = tonumber(ARGV[1])
+local refillPerSec = tonumber(ARGV[2])
+if capacity == nil or refillPerSec == nil or ARGV[3] == nil then
+  return redis.error_reply('WEBHOOK_ADMISSION_TOKENS: capacity/refillPerSec must be numeric')
+end
+local raw = redis.call('HGET', KEYS[1], ARGV[3])
+local tokens = nil
+local ts = nil
+if raw then
+  local sep = string.find(raw, ' ', 1, true)
+  if sep then
+    tokens = tonumber(string.sub(raw, 1, sep - 1))
+    ts = tonumber(string.sub(raw, sep + 1))
+  end
+end
+if tokens == nil or ts == nil then
+  return string.format('%.17g', capacity)
+end
+local rtime = redis.call('TIME')
+local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
+if now > ts then
+  tokens = tokens + (now - ts) / 1000 * refillPerSec
+end
+if tokens > capacity then
+  tokens = capacity
+end
+return string.format('%.17g', tokens)
+`;
+
+// Hand one destination its full allowance back, or every destination's.
+// Removing a bucket is the same as refilling it: the next take recreates it
+// full.
+//
+// KEYS[1] = tokens hash, KEYS[2] = full-at sorted set
+// ARGV[1] = '1' for every destination, '0' for the one in ARGV[2]
+const ADMISSION_RESET_SCRIPT = `
+-- WEBHOOK_ADMISSION_RESET_V1
+if ARGV[1] == '1' then
+  redis.call('DEL', KEYS[1], KEYS[2])
+else
+  redis.call('HDEL', KEYS[1], ARGV[2])
+  redis.call('ZREM', KEYS[2], ARGV[2])
+end
+return 1
+`;
+
+/** The adapter's token-bucket options, which the gate and the budget both take. */
+const BUCKET_OPTIONS = {
+	capacity: option.known,
+	refillPerSec: option.known,
+	maxKeys: option.known,
+	breaker: option.collaborator
+};
+
+const validateWebhookAdmissionOptions = defineOptions({
+	factory: 'createWebhookAdmission',
+	label: 'redis webhook admission',
+	types: 'RedisWebhookAdmissionOptions in redis/webhook-controls.d.ts'
+}, BUCKET_OPTIONS);
+
 const validateRetryBudgetOptions = defineOptions({
 	factory: 'createRetryBudget',
 	label: 'redis retry budget',
 	types: 'RedisRetryBudgetOptions in redis/webhook-controls.d.ts'
 }, {
-	capacity: option.known,
-	intervalMs: option.known,
-	breaker: option.collaborator
+	...BUCKET_OPTIONS,
+	intervalMs: removed(
+		'redis retry budget: intervalMs was removed. The budget refills continuously, as the adapter\'s ' +
+		'createRetryBudget does: pass refillPerSec: capacity * 1000 / intervalMs for the same rate'
+	)
 });
 
 /**
- * Create a Redis-backed retry budget: a windowed token bucket shared across the
- * fleet. `take(key)` consumes one token, resolving to whether a retry may
- * proceed; up to `capacity` retries are allowed per `intervalMs` window PER
- * endpoint (keyed by the webhook id). Reuses the audited token-bucket script the
- * rate limiter uses (windowed refill, not the continuous bucket of the adapter's
- * in-process default - both satisfy the `take` contract). A backend blip rejects
- * `take`; the delivery path treats that as fail-open (a retry throttle must never
- * wedge delivery when Redis is down).
+ * One token bucket per key, shared by the fleet, as the adapter builds both its
+ * admission gate and its retry budget from one bucket: `take(key)` consumes one
+ * token and resolves to whether it had one, and tokens refill continuously at
+ * `refillPerSec` up to `capacity`, on the Redis server's clock.
+ *
+ * `maxKeys` bounds how many keys hold an allowance down at once, for the whole
+ * fleet rather than per instance: at the cap a new key takes the slot of one
+ * whose bucket has refilled to full, and is refused when every tracked key is
+ * still spending. That is the adapter's rule, and it is what makes
+ * `maxKeys * capacity` a bound on the burst and `maxKeys * refillPerSec` on the
+ * sustained rate: churning keys never hands a drained bucket back. Keys that
+ * keep spending can hold every slot, and a new key is then refused until one
+ * of them refills. Redis checks the next refill by score on each miss. The
+ * adapter backs off after an unsuccessful scan of its in-memory table.
+ *
+ * Every control on one client key prefix and `base` shares one state, so give
+ * them the same options. With `refillPerSec: 0` an allowance never returns by
+ * itself and the keys carry no expiry; `reset` hands it back.
  *
  * @param {import('./index.js').RedisClient} client
- * @param {{ capacity?: number, intervalMs?: number, breaker?: object }} [options]
+ * @param {string} label - prefixes the option refusals, as the adapter's do
+ * @param {{ capacity?: number, refillPerSec?: number, maxKeys?: number, breaker?: object }} options
+ * @param {string} base - the key both Redis keys extend; carries the hash tag
  */
-export function createRetryBudget(client, options = {}) {
-	options = validateRetryBudgetOptions(options ?? {});
+function createSharedBuckets(client, label, options, base) {
 	const capacity = options.capacity ?? 100;
-	const intervalMs = options.intervalMs ?? 10000;
-	if (!Number.isFinite(capacity) || capacity < 1) {
-		throw new Error('redis retry budget: capacity must be a number >= 1');
+	const refillPerSec = options.refillPerSec ?? 10;
+	const maxKeys = options.maxKeys ?? MAX_KEYS_DEFAULT;
+	if (!Number.isFinite(capacity) || capacity <= 0) {
+		throw new Error(label + ': capacity must be a positive number');
 	}
-	if (!Number.isInteger(intervalMs) || intervalMs < 1) {
-		throw new Error('redis retry budget: intervalMs must be a positive integer');
+	if (!Number.isFinite(refillPerSec) || refillPerSec < 0) {
+		throw new Error(label + ': refillPerSec must be a non-negative number');
+	}
+	if (!Number.isInteger(maxKeys) || maxKeys < 1) {
+		throw new Error(label + ': maxKeys must be a positive integer');
 	}
 	const redis = client.redis;
 	const b = options.breaker;
+	const tokensKey = client.key(base + ':tokens');
+	const fullKey = client.key(base + ':full');
+	// An empty bucket is full again after capacity / refillPerSec seconds, so
+	// that long after the last take no key holds anything and the keys can go.
+	// A span Redis cannot take as an expiry is left without one.
+	const refillMs = refillPerSec > 0 ? Math.ceil(capacity / refillPerSec * 1000) : 0;
+	const ttlMs = Number.isSafeInteger(refillMs) ? refillMs : 0;
 
 	return {
 		async take(key) {
-			const bk = client.key('whbudget:{' + String(key ?? '') + '}');
-			// CONSUME_SCRIPT returns [allowed, remaining, resetMs]; cost 1, no ban
-			// (blockDuration 0), no emergency scale.
-			const res = await withBreaker(b, () => evalCached(redis, CONSUME_SCRIPT, 1, bk, capacity, intervalMs, 1, 0));
-			return Array.isArray(res) && Number(res[0]) === 1;
+			const res = await withBreaker(b, () => evalCached(
+				redis, ADMISSION_TAKE_SCRIPT, 2, tokensKey, fullKey,
+				capacity, refillPerSec, maxKeys, ttlMs, String(key ?? '')
+			));
+			return Number(res) === 1;
+		},
+
+		async tokensFor(key) {
+			const res = await withBreaker(b, () => evalCached(
+				redis, ADMISSION_TOKENS_SCRIPT, 1, tokensKey,
+				capacity, refillPerSec, String(key ?? '')
+			));
+			return Number(res);
+		},
+
+		async reset(key) {
+			const all = key === undefined;
+			await withBreaker(b, () => evalCached(
+				redis, ADMISSION_RESET_SCRIPT, 2, tokensKey, fullKey,
+				all ? '1' : '0', all ? '' : String(key ?? '')
+			));
 		}
 	};
+}
+
+/**
+ * Create a Redis-backed first-attempt admission gate: one token bucket per
+ * destination, shared across the fleet, with the options and members of the
+ * adapter's `createWebhookAdmission`. The delivery path passes
+ * `<address>:<port>` for every address it pinned the socket to, as it does to
+ * the adapter's gate.
+ *
+ * A Redis error rejects `take`. The adapter's delivery admits on a rejected
+ * `take` (a shared gate having a bad minute must not become an outbound
+ * outage), so a store outage fails open at the delivery layer; only a `false`
+ * refuses.
+ *
+ * @param {import('./index.js').RedisClient} client
+ * @param {{ capacity?: number, refillPerSec?: number, maxKeys?: number, breaker?: object }} [options]
+ */
+export function createWebhookAdmission(client, options = {}) {
+	options = validateWebhookAdmissionOptions(options ?? {});
+	return createSharedBuckets(client, 'redis webhook admission', options, 'whadmission:{gate}');
+}
+
+/**
+ * Create a Redis-backed retry budget: one token bucket per endpoint (keyed by
+ * the webhook registration id), shared across the fleet, with the options and
+ * members of the adapter's `createRetryBudget`. It caps retry amplification: a
+ * storm of failing deliveries to one endpoint cannot launch unbounded retry
+ * work anywhere in the fleet.
+ *
+ * A Redis error rejects `take`, and the adapter's delivery retries on a
+ * rejected `take`, so a store outage fails open there as well.
+ *
+ * @param {import('./index.js').RedisClient} client
+ * @param {{ capacity?: number, refillPerSec?: number, maxKeys?: number, breaker?: object }} [options]
+ */
+export function createRetryBudget(client, options = {}) {
+	options = validateRetryBudgetOptions(options ?? {});
+	return createSharedBuckets(client, 'redis retry budget', options, 'whbudget:{budget}');
 }
 
 const validateWebhookBreakerOptions = defineOptions({
@@ -102,111 +374,181 @@ const validateWebhookBreakerOptions = defineOptions({
 }, {
 	failureThreshold: option.known,
 	resetMs: option.known,
-	probeConcurrency: option.known,
+	maxKeys: option.known,
+	probeConcurrency: removed(
+		'redis webhook breaker: probeConcurrency was removed. The breaker admits one half-open probe per ' +
+		'reset window, as the adapter\'s createWebhookBreaker does'
+	),
 	breaker: option.collaborator
 });
 
 /**
- * Create a Redis-backed endpoint-ejection breaker shared across the fleet.
- * Failures increment a shared per-endpoint counter (TTL `resetMs`); when the
- * combined count across the fleet reaches `failureThreshold` the endpoint's
- * circuit opens and deliveries fast-fail (`guard` throws), healing after a probe
- * delivery succeeds. `guard` is SYNCHRONOUS (the delivery path calls it inline),
- * so it reads a small local view of the circuit that each `failure`/`success`
- * round-trip refreshes from the shared counter: an instance learns an endpoint is
- * ejected on its next `failure()`, and with leader-gated fan-out (one instance
- * delivers) that view is authoritative. After `resetMs` the local view allows one
- * half-open probe; a probe success closes the circuit, a probe failure re-opens
- * it. `failure`/`success` return a promise that never rejects (a backend blip
- * degrades to no ejection, never a broken delivery path) - awaitable in tests,
- * ignored by the delivery caller. `probeConcurrency` bounds the half-open
- * probes admitted per reset window (default one, the prior fixed behavior).
+ * Create a Redis-backed endpoint-ejection breaker shared across the fleet, with
+ * the options and members of the adapter's `createWebhookBreaker`. Failures
+ * increment a shared per-endpoint count; when the count across the fleet
+ * reaches `failureThreshold` the endpoint's circuit opens and deliveries
+ * fast-fail (`guard` throws). After `resetMs` the next `guard` lets one
+ * half-open probe through: its success closes the circuit, its failure re-opens
+ * it and restarts the window.
+ *
+ * `guard` is SYNCHRONOUS (the delivery path calls it inline), so it reads this
+ * instance's view of the circuits, which each `failure` round trip refreshes
+ * from the shared count: an instance learns an endpoint is ejected on its next
+ * `failure()`, and with leader-gated fan-out (one instance delivers) that view
+ * is authoritative. `failure` and `success` return a promise that never rejects
+ * (a backend blip degrades to no ejection, never a broken delivery path);
+ * `reset` rejects on a Redis error.
+ *
+ * The shared count is cleared by a success and expires `max(resetMs, 24 h)`
+ * after the latest failure; the adapter's count never expires, so failures
+ * more than a day apart count here as a new run. `maxKeys` bounds the keys
+ * this instance tracks, with the adapter's rule: at the cap a new key takes
+ * the slot of one with no failure since its last success, and when there is
+ * none it goes untracked and is never ejected on this instance, rather than an
+ * ejected endpoint being dropped. An untracked key's failures still count
+ * toward the shared count another instance may act on.
  *
  * @param {import('./index.js').RedisClient} client
- * @param {{ failureThreshold?: number, resetMs?: number, probeConcurrency?: number, breaker?: object }} [options]
+ * @param {{ failureThreshold?: number, resetMs?: number, maxKeys?: number, breaker?: object }} [options]
  */
 export function createWebhookBreaker(client, options = {}) {
 	options = validateWebhookBreakerOptions(options ?? {});
 	const failureThreshold = options.failureThreshold ?? 5;
 	const resetMs = options.resetMs ?? 30000;
-	const probeConcurrency = options.probeConcurrency ?? 1;
+	const maxKeys = options.maxKeys ?? MAX_KEYS_DEFAULT;
 	if (!Number.isInteger(failureThreshold) || failureThreshold < 1) {
 		throw new Error('redis webhook breaker: failureThreshold must be a positive integer');
 	}
-	if (!Number.isInteger(resetMs) || resetMs < 1) {
-		throw new Error('redis webhook breaker: resetMs must be a positive integer');
+	if (!Number.isFinite(resetMs) || resetMs < 0) {
+		throw new Error('redis webhook breaker: resetMs must be a non-negative number');
 	}
-	if (!Number.isInteger(probeConcurrency) || probeConcurrency < 1) {
-		throw new Error('redis webhook breaker: probeConcurrency must be a positive integer');
+	if (!Number.isInteger(maxKeys) || maxKeys < 1) {
+		throw new Error('redis webhook breaker: maxKeys must be a positive integer');
 	}
+	// PEXPIRE takes a whole number of milliseconds within the integer range.
+	const failureTtlMs = Math.max(Math.min(Math.ceil(resetMs), Number.MAX_SAFE_INTEGER), FAILURE_RETENTION_MS);
 	const redis = client.redis;
 	const b = options.breaker;
 
-	/** Local view for the synchronous guard: key -> { open, until, probes }. */
-	const local = new Map();
-	function view(key) {
-		const k = String(key ?? '');
-		let v = local.get(k);
-		if (!v) {
-			if (local.size >= MAX_BREAKER_KEYS) {
-				const oldest = local.keys().next().value;
-				if (oldest !== undefined) local.delete(oldest);
-			}
-			v = { open: false, until: 0, probes: 0 };
-			local.set(k, v);
-		}
-		return v;
-	}
-	function openLocal(key) {
-		const v = view(key);
-		v.open = true;
-		v.until = monotonicNow() + resetMs;
-		v.probes = 0;
-	}
-	function closeLocal(key) {
-		const v = view(key);
-		v.open = false;
-		v.until = 0;
-		v.probes = 0;
+	/**
+	 * This instance's circuits, kept exactly as the adapter keeps its own
+	 * (svelte-adapter-uws src/plugins/webhooks/controls.js, createWebhookBreaker):
+	 * `state`, whether the key has failed since its last success (`failing`,
+	 * the adapter's `failures > 0`), and when the circuit opened. `guard`,
+	 * `success` and `failure` create an entry for a key they have not seen; at
+	 * `maxKeys` entries a new key reclaims only entries that hold no failure
+	 * record, and when none can be reclaimed it gets a detached healthy state:
+	 * it goes untracked here and is never ejected here, instead of an ejected
+	 * endpoint being let back in. The '' slot of a caller that names no key is
+	 * never refused. What differs from the adapter is only when a circuit opens:
+	 * on the count the whole fleet shares, read back by each `failure`.
+	 *
+	 * @type {Map<string, { state: 'healthy' | 'broken' | 'probing', failing: boolean, openedAt: number, cleared: number }>}
+	 */
+	const states = new Map();
+	let sweepBlockedUntil = 0;
+	const keyOf = (key) => String(key ?? '');
+	const failKey = (k) => client.key('whbreaker:fail:' + k);
+
+	/** An entry that is healthy with no failure since its last success is one a fresh key starts as. */
+	function holdsFailureRecord(s) {
+		return s.state !== 'healthy' || s.failing;
 	}
 
-	const failKey = (key) => client.key('whbreaker:fail:' + String(key ?? ''));
+	function stateFor(k) {
+		let s = states.get(k);
+		if (s) return s;
+		s = { state: 'healthy', failing: false, openedAt: 0, cleared: 0 };
+		if (k !== '' && states.size >= maxKeys) {
+			const nowMs = monotonicNow();
+			let freed = 0;
+			if (nowMs >= sweepBlockedUntil) {
+				for (const [key, entry] of states) {
+					if (key !== '' && !holdsFailureRecord(entry)) { states.delete(key); freed++; }
+				}
+				if (freed === 0) sweepBlockedUntil = nowMs + SWEEP_RETRY_MS;
+			}
+			if (freed === 0) return s;
+		}
+		states.set(k, s);
+		return s;
+	}
+
+	/** Back to the state a fresh key starts in; a failure already in flight no longer opens it. */
+	function clear(s) {
+		s.state = 'healthy';
+		s.failing = false;
+		s.openedAt = 0;
+		s.cleared++;
+	}
 
 	return {
+		/**
+		 * The key's circuit, for tests and observability. Reads only: a key with
+		 * no entry has recorded no failure and is healthy.
+		 */
 		stateOf(key) {
-			const v = local.get(String(key ?? ''));
-			if (!v || !v.open) return 'healthy';
-			if (v.probes > 0) return 'probing';
-			return monotonicNow() >= v.until ? 'probing' : 'broken';
+			const s = states.get(keyOf(key));
+			return s === undefined ? 'healthy' : s.state;
 		},
 
 		guard(key) {
-			const v = local.get(String(key ?? ''));
-			if (!v || !v.open) return; // healthy or not-yet-seen -> allow
-			if (monotonicNow() < v.until) throw new WebhookCircuitOpenError(key); // still open
-			if (v.probes >= probeConcurrency) throw new WebhookCircuitOpenError(key); // probe budget spent
-			v.probes++; // reset window elapsed: admit a bounded probe
+			const s = stateFor(keyOf(key));
+			if (s.state === 'healthy') return;
+			if (s.state === 'broken' && monotonicNow() - s.openedAt >= resetMs) {
+				// The reset window elapsed: let exactly one probe through and hold
+				// the circuit half-open until it succeeds or fails.
+				s.state = 'probing';
+				return;
+			}
+			throw new WebhookCircuitOpenError(key);
 		},
 
 		success(key) {
-			closeLocal(key); // heal the local view immediately (guard sees it now)
-			return withBreaker(b, () => redis.del(failKey(key))).then(() => {}, () => {});
+			const k = keyOf(key);
+			clear(stateFor(k)); // healthy here at once; guard sees it now
+			return withBreaker(b, () => redis.del(failKey(k))).then(() => {}, () => {});
 		},
 
 		failure(_err, key) {
-			const v = local.get(String(key ?? ''));
-			const wasProbing = !!(v && v.probes > 0);
-			return withBreaker(b, () => redis.incr(failKey(key)))
-				.then((n) => withBreaker(b, () => redis.pexpire(failKey(key), resetMs)).then(() => {
-					// A failed half-open probe re-opens regardless of count; otherwise
-					// open once the SHARED count reaches the threshold.
-					if (wasProbing || Number(n) >= failureThreshold) openLocal(key);
-				}))
-				.then(() => {}, () => {});
+			const k = keyOf(key);
+			const s = stateFor(k);
+			if (s.state === 'probing') {
+				// The half-open probe failed: re-open and restart the reset window.
+				s.state = 'broken';
+				s.openedAt = monotonicNow();
+			}
+			s.failing = true;
+			const cleared = s.cleared;
+			const counter = failKey(k);
+			return withBreaker(b, async () => {
+				const [[incrError, count], [expiryError]] = await redis.multi()
+					.incr(counter).pexpire(counter, failureTtlMs).exec();
+				if (incrError) throw incrError;
+				if (expiryError) throw expiryError;
+				return count;
+			}).then((count) => {
+				// A success or reset during the request clears this failure locally.
+				if (s.state === 'healthy' && s.cleared === cleared && Number(count) >= failureThreshold) {
+					s.state = 'broken';
+					s.openedAt = monotonicNow();
+				}
+			}, () => {});
 		},
 
-		destroy() {
-			local.clear();
+		async reset(key) {
+			// Slots just became reclaimable, so let the next miss look again.
+			sweepBlockedUntil = 0;
+			if (key === undefined) {
+				for (const s of states.values()) clear(s);
+				states.clear();
+				await withBreaker(b, () => scanAndUnlink(redis, client.key('whbreaker:fail:*')));
+				return;
+			}
+			const k = keyOf(key);
+			const s = states.get(k);
+			if (s !== undefined) clear(s);
+			await withBreaker(b, () => redis.del(failKey(k)));
 		}
 	};
 }

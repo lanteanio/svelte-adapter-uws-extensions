@@ -809,17 +809,32 @@
 			"restore": "reconcile",
 			"roles": [
 				{
-					"id": "budget",
+					"id": "budget-tokens",
 					"type": "hash",
-					"template": "whbudget:{<key>}"
+					"template": "whbudget:{budget}:tokens"
+				},
+				{
+					"id": "budget-full",
+					"type": "zset",
+					"template": "whbudget:{budget}:full"
 				},
 				{
 					"id": "failure-count",
 					"type": "string",
 					"template": "whbreaker:fail:<key>"
+				},
+				{
+					"id": "admission-tokens",
+					"type": "hash",
+					"template": "whadmission:{gate}:tokens"
+				},
+				{
+					"id": "admission-full",
+					"type": "zset",
+					"template": "whadmission:{gate}:full"
 				}
 			],
-			"notes": "Coordinate retry budgets with delivery and external endpoint reconciliation."
+			"notes": "Coordinate retry budgets with delivery and external endpoint reconciliation. Restore the two budget keys together or neither, and the two admission keys together or neither: a key absent from a tokens hash gets a full allowance on its next take, and one absent from a full-at sorted set does not count toward maxKeys until then."
 		}
 	],
 	"externalState": [

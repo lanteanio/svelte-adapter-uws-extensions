@@ -161,10 +161,21 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		: null;
 	const store = new Map();       // key -> value (string)
 	const stringExpiry = new Map(); // key -> expireAtMs (SET ... EX/PX/EXAT/PXAT)
-	const sortedSets = new Map();  // key -> [{score, member}]
-	const hashes = new Map();      // key -> Map<field, value>
+	const collectionExpiry = new Map(); // key -> expireAtMs for hashes, sorted sets and streams
+	class CollectionMap extends Map {
+		get(key) { pruneExpiredCollection(key); return super.get(key); }
+		has(key) { pruneExpiredCollection(key); return super.has(key); }
+		set(key, value) { pruneExpiredCollection(key); return super.set(key, value); }
+		delete(key) {
+			const deleted = super.delete(key);
+			if (deleted) collectionExpiry.delete(key);
+			return deleted;
+		}
+	}
+	const sortedSets = new CollectionMap();  // key -> [{score, member}]
+	const hashes = new CollectionMap();      // key -> Map<field, value>
 	const hashFieldExpiry = new Map(); // key -> Map<field, expireAtMs> (Redis 7.4+ HEXPIRE)
-	const streams = new Map();     // key -> [{id, fields: [[k, v], ...]}]
+	const streams = new CollectionMap();     // key -> [{id, fields: [[k, v], ...]}]
 	// A stream's last-id is retained independently of its entries: XDEL removes
 	// entries but does NOT rewind it, so re-adding a deleted id still fails on
 	// real Redis. Deriving it from the tail entry instead would let a purge
@@ -285,8 +296,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	// forget tombstone; an NX re-acquire after a lease lapses) drive a VIRTUAL
 	// clock they advance explicitly, so expiry is deterministic.
 	// WHO deliberately does NOT: the eval-path compare-and-set scripts (fence /
-	// lock heartbeat + release, idempotency acquire/commit/abort) and the
-	// PEXPIRE / EXPIRE stubs are TTL-inert. A lease's renew loop refreshes its
+	// lock heartbeat + release, idempotency acquire/commit/abort) are
+	// TTL-inert. A lease's renew loop refreshes its
 	// TTL THROUGH those inert paths, and the leader/lock/fence unit tests run on
 	// REAL timers (no virtual clock); if the eval heartbeat pruned, a renew
 	// interval that briefly starved past the lease would expire a still-renewing
@@ -299,6 +310,16 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			store.delete(key);
 			stringExpiry.delete(key);
 		}
+	}
+
+	function pruneExpiredCollection(key) {
+		const at = collectionExpiry.get(key);
+		if (at === undefined || serverNowMs() <= at) return;
+		hashes.delete(key);
+		sortedSets.delete(key);
+		streams.delete(key);
+		hashFieldExpiry.delete(key);
+		streamLastIds.delete(key);
 	}
 
 	// Lazy expiry of TTL'd hash fields. Real Redis 7.4+ expires fields at
@@ -498,39 +519,30 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return count;
 			},
-			async expire(key) {
-				// Real Redis EXPIRE returns 1 if the timeout was set, 0 if
-				// the key does not exist. TTL itself is not simulated; tests
-				// that exercise expiry should mutate the store directly.
-				const exists = store.has(key) || sortedSets.has(key)
-					|| hashes.has(key) || streams.has(key);
-				return exists ? 1 : 0;
+			async expire(key, seconds, flag) {
+				return r.pexpire(key, Number(seconds) * 1000, flag);
 			},
-			// Remaining TTL of a string key in ms: -2 when absent, -1 without one.
 			async pttl(key) {
 				pruneExpiredString(key);
-				if (!store.has(key)) return -2;
-				const expireAt = stringExpiry.get(key);
-				return expireAt === undefined ? -1 : Math.max(0, expireAt - serverNowMs());
+				if (!store.has(key) && !sortedSets.has(key) && !hashes.has(key) && !streams.has(key)) return -2;
+				const expires = store.has(key) ? stringExpiry : collectionExpiry;
+				const at = expires.get(key);
+				return at === undefined ? -1 : Math.max(0, at - serverNowMs());
 			},
 			async pexpire(key, ms, flag) {
-				// String keys keep a real expiry, with the NX / XX / GT / LT
-				// conditions; other types keep the existence-only stub.
 				pruneExpiredString(key);
-				if (store.has(key)) {
-					const next = serverNowMs() + Number(ms);
-					const current = stringExpiry.get(key);
-					const condition = flag === undefined ? '' : String(flag).toUpperCase();
-					if (condition === 'GT' && (current === undefined || next <= current)) return 0;
-					if (condition === 'LT' && current !== undefined && next >= current) return 0;
-					if (condition === 'NX' && current !== undefined) return 0;
-					if (condition === 'XX' && current === undefined) return 0;
-					stringExpiry.set(key, next);
-					return 1;
-				}
-				const exists = store.has(key) || sortedSets.has(key)
-					|| hashes.has(key) || streams.has(key);
-				return exists ? 1 : 0;
+				if (!store.has(key) && !sortedSets.has(key) && !hashes.has(key) && !streams.has(key)) return 0;
+				const expires = store.has(key) ? stringExpiry : collectionExpiry;
+				const next = serverNowMs() + Number(ms);
+				const current = expires.get(key);
+				const condition = String(flag ?? '').toUpperCase();
+				if (condition === 'GT' && (current === undefined || next <= current)) return 0;
+				if (condition === 'LT' && current !== undefined && next >= current) return 0;
+				if (condition === 'NX' && current !== undefined) return 0;
+				if (condition === 'XX' && current === undefined) return 0;
+				if (Number(ms) <= 0) return r.del(key);
+				expires.set(key, next);
+				return 1;
 			},
 
 			// Replication ack stub. Tests configure behavior via:
@@ -1061,6 +1073,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
+				if (script.includes('-- WEBHOOK_ADMISSION_')) return evalWebhookAdmission(script, args);
 				// Registry event routed by the user's row key; the key only
 				// picks the node, the script publishes.
 				if (script.includes('REGISTRY_ANNOUNCE')) {
@@ -1269,6 +1282,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const matchIdx = args.indexOf('MATCH');
 				const pattern = matchIdx !== -1 ? args[matchIdx + 1] : '*';
 
+				for (const key of collectionExpiry.keys()) pruneExpiredCollection(key);
 				const allKeys = [...store.keys(), ...sortedSets.keys(), ...hashes.keys(), ...streams.keys()];
 				const matched = allKeys.filter((k) => globMatch(pattern, k));
 				return ['0', matched];
@@ -2836,6 +2850,84 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return mark;
 			}
 			throw new Error('mock-redis: unrecognized aggregate script');
+		}
+
+		/** A stored `<tokens> <refilledAtMs>` value; NaN where Lua's tonumber answers nil. */
+		function admissionBucket(raw) {
+			const sep = raw === undefined ? -1 : raw.indexOf(' ');
+			const read = (text) => (text.trim() === '' ? NaN : Number(text));
+			return sep === -1 ? [NaN, NaN] : [read(raw.slice(0, sep)), read(raw.slice(sep + 1))];
+		}
+		function evalWebhookAdmission(script, args) {
+			const a = args.map(String);
+			if (script.includes('-- WEBHOOK_ADMISSION_TAKE_V1')) {
+				const [tokensKey, fullKey, , , , ttl, destination] = a;
+				const capacity = Number(a[2]);
+				const refillPerSec = Number(a[3]);
+				const maxKeys = Number(a[4]);
+				const now = evalTimeNowMs();
+				let h = hashes.get(tokensKey);
+				let set = sortedSets.get(fullKey);
+				const raw = h?.get(destination);
+				let [tokens, ts] = admissionBucket(raw);
+				if (Number.isNaN(tokens) || Number.isNaN(ts)) {
+					if (raw === undefined && destination !== '' && (set ? set.length : 0) >= maxKeys) {
+						const victim = set.filter((e) => e.score <= now).slice(0, 2).find((e) => e.member !== '');
+						if (!victim) return 0;
+						set.splice(set.indexOf(victim), 1);
+						h?.delete(victim.member);
+					}
+					tokens = capacity;
+					ts = now;
+				} else if (now > ts) {
+					tokens = tokens + (now - ts) / 1000 * refillPerSec;
+					ts = now;
+				}
+				if (tokens > capacity) tokens = capacity;
+				let allowed = 0;
+				if (tokens >= 1) {
+					tokens -= 1;
+					allowed = 1;
+				}
+				if (!h) { h = new Map(); hashes.set(tokensKey, h); }
+				h.set(destination, tokens + ' ' + ts);
+				const score = tokens >= capacity ? ts : refillPerSec > 0 ? ts + (capacity - tokens) / refillPerSec * 1000 : Infinity;
+				if (!set) { set = []; sortedSets.set(fullKey, set); }
+				const entry = set.find((e) => e.member === destination);
+				if (entry) entry.score = score;
+				else set.push({ score, member: destination });
+				// By score, then by member, as Redis orders a sorted set.
+				set.sort((x, y) => (x.score < y.score ? -1 : x.score > y.score ? 1 : x.member < y.member ? -1 : x.member > y.member ? 1 : 0));
+				for (const key of [tokensKey, fullKey]) {
+					if (Number(ttl) > 0) collectionExpiry.set(key, serverNowMs() + Number(ttl));
+					else collectionExpiry.delete(key);
+				}
+				return allowed;
+			}
+			if (script.includes('-- WEBHOOK_ADMISSION_TOKENS_V1')) {
+				const [tokensKey, , , destination] = a;
+				const capacity = Number(a[1]);
+				let [tokens, ts] = admissionBucket(hashes.get(tokensKey)?.get(destination));
+				if (Number.isNaN(tokens) || Number.isNaN(ts)) return String(capacity);
+				const now = evalTimeNowMs();
+				if (now > ts) tokens = tokens + (now - ts) / 1000 * Number(a[2]);
+				if (tokens > capacity) tokens = capacity;
+				return String(tokens);
+			}
+			if (script.includes('-- WEBHOOK_ADMISSION_RESET_V1')) {
+				const [tokensKey, fullKey, all, destination] = a;
+				const h = hashes.get(tokensKey);
+				const set = sortedSets.get(fullKey);
+				if (all !== '1') {
+					h?.delete(destination);
+					const at = set ? set.findIndex((e) => e.member === destination) : -1;
+					if (at !== -1) set.splice(at, 1);
+				}
+				if (all === '1' || h?.size === 0) hashes.delete(tokensKey);
+				if (all === '1' || set?.length === 0) sortedSets.delete(fullKey);
+				return 1;
+			}
+			throw new Error('mock-redis: unrecognized webhook admission script');
 		}
 
 		function evalRegistryRefresh(args) {

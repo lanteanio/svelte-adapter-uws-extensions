@@ -99,7 +99,7 @@
 		},
 		{
 			"path": "./redis/webhook-controls",
-			"goal": "Share webhook retry budgets and endpoint ejection",
+			"goal": "Share webhook admission, retry budgets and endpoint ejection",
 			"backend": "Redis",
 			"heading": "Webhook delivery controls",
 			"prerequisites": "Redis client and authorized keys/topics",
