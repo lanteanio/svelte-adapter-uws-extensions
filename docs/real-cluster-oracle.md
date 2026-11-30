@@ -86,7 +86,7 @@ INTEGRATION_COMPOSE_PROJECT=docs-oracle \
 INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE=58600 \
 INTEGRATION_REDIS_CLUSTER_SUBNET=10.249.60 \
 npm run oracle:real-cluster -- \
-  --extensions 0.6.0-next.63 --adapter 0.6.0-next.96 --realtime 0.6.0-next.91 \
+  --extensions <version> --adapter <version> --realtime <version> \
   --work-dir ../oracle-run --out ../oracle-run/result.json
 ```
 

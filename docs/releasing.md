@@ -1,8 +1,10 @@
 # Releasing
 
-Publication requires this package's version to lie inside the release series the installed adapter declares, and its Node engine to equal that adapter's Node range. `prepublishOnly` runs `node scripts/check-compatibility.js --release` before the ordinary checks and `node scripts/verify-candidate.js` after them; development checks permit a version stamp outside the series, but still enforce the Node range, the native build and the wire protocol revision. The check reads `docs/compatibility.v2.csv` from the installed adapter when it ships that file and `docs/compatibility.v1.csv` otherwise, and from either only the series, `node`, `uwebsockets` and `wire_protocol` columns: no exact version or commit of this package or of `svelte-realtime` comes from the adapter.
+A version of this package is published as one member of a set. The adapter, extensions and realtime tarballs are packed once, qualified together and then published back to back, the adapter first. Before a set is published, no file of this package names a version or a commit of the package published after it; its floor on the adapter is its own peer range.
 
-This is the publication contract for `svelte-adapter-uws-extensions`. Release preparation does not authorize pushing tags or publishing a version. The checked-in path verifies a candidate; an authorized maintainer controls promotion.
+`prepublishOnly` is the local gate. `node scripts/check-compatibility.js --release` holds this version to the release series the installed adapter declares, `npm run check` runs the ordinary checks, and `node scripts/verify-candidate.js` refuses unless this checkout publishes the qualified bytes. Development checks permit a version stamp outside the series, but still enforce the adapter's Node range, native build and wire protocol revision. The compatibility check reads `docs/compatibility.v2.csv` from the installed adapter when it ships that file and `docs/compatibility.v1.csv` otherwise, and from either only the series, `node`, `uwebsockets` and `wire_protocol` columns: no exact version or commit of this package or of `svelte-realtime` comes from the adapter.
+
+This is the publication contract for `svelte-adapter-uws-extensions`. Release preparation does not authorize pushing, tagging or publishing a version. The checked-in path verifies a candidate; an authorized maintainer publishes it.
 
 ## Release scope and acceptance
 
@@ -10,12 +12,12 @@ The 0.6 line provides shared Redis and Postgres state for applications whose Web
 
 The ecosystem's current promotion requirements live in the adapter's [stable-promotion contract](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/releasing.md#stable-promotion). Before extensions promotes to `latest`, retain evidence for the exact candidate:
 
-- Application consumers can install all declared exports and types from the retained tarball: `verify:pr`, the packed declaration/consumer suites, `publint` and the packed type-resolution gate pass on every gated platform. The shipped examples and preflight run with the declared adapter/native tuple.
+- Application consumers can install all declared exports and types from the candidate tarball: `verify:pr`, the packed declaration/consumer suites, `publint` and the packed type-resolution gate pass on every gated platform. The shipped examples and preflight run with the adapter of the set and its native build.
 - Operators can run the affected modules against real services: `verify:release` passes every storage backend tier against real servers (standalone Redis, Postgres, Postgres behind PgBouncer, standalone Valkey, and Redis and Valkey Cluster both natively and with the standalone suite mirrored onto them) and the NTP tier against loopback UDP responders. The `Integration` workflow passes the same tiers on the Node floor and on the current line for the release commit; retain its job summaries, which record the Node version and the digest of every server image. Relevant disconnect, retry, erasure, lease-loss and recovery regressions must pass rather than relying on a throughput result alone.
 - Operators have a measured capacity envelope for the changed hot paths: retain the baseline/candidate runs, workload shape, environment, throughput and latency distribution, errors and recovery under load. The affected benchmark must show no unexplained regression. Results from another workload or a shared noisy host are not proof of a speedup or fleet-wide capacity.
-- Consumers receive a jointly qualified set: the exact adapter, extensions and realtime artifacts were installed and exercised together, the cross-repository gate is green for them, and wire/persistence revisions remain compatible. A compatibility row names a release series; it is not publication or qualification evidence.
+- Consumers receive a jointly qualified set: the three candidate tarballs of one `candidates.json` were installed and exercised together, `npm run gate:cross-repo -- --candidates <candidates.json>` is green for them, and wire/persistence revisions remain compatible. A compatibility row names a release series; it is not publication or qualification evidence.
 - Maintainers can account for failures and changes: operational error references and diagnostics match the shipped code; README, MIGRATION and changelog describe the exact artifact; documented migration/rollback procedures cover its storage and wire changes. No known reachable defect is left without a documented workaround and an explicit acceptance decision.
-- Publication and routing identities are reconciled: all published versions have their immutable registry row and changelog heading, the candidate has retained-artifact/provenance evidence, and the required consumer checks pass before `next` or `latest` moves. A missing evidence item blocks promotion; do not weaken a gate in the change claiming readiness.
+- Publication and routing identities are reconciled: all published versions have their immutable registry row and changelog heading, the candidate has its `candidates.json` entry or, for a hosted publication, its retained artifact and provenance, and the required consumer checks pass before `next` or `latest` moves. A missing evidence item blocks promotion; do not weaken a gate in the change claiming readiness.
 
 The [real-cluster oracle](./real-cluster-oracle.md) records cross-instance delivery evidence for exact packed extensions, adapter and realtime artifacts on a real Redis Cluster, with tarball integrities and topology in one JSON result.
 
@@ -25,10 +27,28 @@ These are release acceptance conditions, not claims that the current development
 
 - `dev` contains development candidates; prerelease versions use `publishConfig.tag: next`.
 - `main` contains stable releases; stable versions use `publishConfig.tag: latest`.
-- Prepare an annotated immutable tag `svelte-adapter-uws-extensions@<version>` on the reviewed release commit. The tag must match package name/version exactly and its commit must belong to the corresponding remote branch.
-- Record the source commit and tag, retained tarball SHA-256, npm integrity/shasum, publication time and workflow run URL with the release evidence. A dist-tag is a movable routing pointer, not artifact identity.
+- A publication from the main checkout creates no Git tag. A hosted publication starts from an annotated immutable tag `svelte-adapter-uws-extensions@<version>` on the release commit; the tag must match package name/version exactly and its commit must belong to the corresponding remote branch.
+- Record the source commit, npm integrity and shasum and the publication time from the registry; for a hosted publication also the tag and the workflow run URL. A dist-tag is a movable routing pointer, not artifact identity.
 
-Never reuse a version or move its Git tag. Upgrade the coordinated adapter/realtime/extensions tuple before promotion; use the [compatibility table](../README.md#version-compatibility) and each package's migration guide. A package passing its own suite does not certify a sibling's behavior.
+Never reuse a version or move a Git tag. The three packages of a series are published together: install the versions one dist-tag names (see the [compatibility table](../README.md#version-compatibility)) and follow each package's migration guide. A package passing its own suite does not certify a sibling's behavior.
+
+## Publication
+
+A release is published from the main checkout with `npm publish`, after the set it belongs to was qualified.
+
+1. **Freeze.** Commit the version, its changelog heading and the regenerated blocks (`node scripts/check-compatibility.js --write`) on `dev` for a prerelease or on `main` for a stable version, with `publishConfig.tag` set to `next` or `latest`. From this commit until the release is recorded, nothing is committed.
+2. **Pack once.** The adapter's coordinator packs the adapter, extensions and realtime checkouts with scripts disabled into one folder and writes `candidates.json` beside the tarballs. It lists the three packages in publish order, each with its name, version, commit, tarball file, npm sha512 integrity and sha1 shasum.
+3. **Qualify the candidates together.** Every qualification installs those tarballs, not a checkout. `npm run gate:cross-repo -- --candidates <candidates.json>` checks each tarball's recorded integrity instead of packing and then runs its cross-package rungs on them. A failure anywhere ends the freeze of all three packages; the repair is packed and qualified again as a new set.
+4. **Publish in order.** The adapter is published first, then this package, then realtime. In the clean main checkout at the frozen commit, set `RELEASE_CANDIDATES` to the path of `candidates.json` and run `npm publish`. The last step of `prepublishOnly` is `scripts/verify-candidate.js` (`npm run verify:candidate -- <candidates.json>` runs it alone). It refuses unless `package.json` states the candidate version, `HEAD` is the candidate commit, the working tree is clean with untracked files counted, `npm pack` yields the candidate integrity and shasum, every packed file is the blob that commit holds, the adapter is on the registry with its candidate integrity, and this version is not on the registry yet. npm packs straight after it, and equal integrity means the published bytes are the qualified bytes.
+5. **Record.** Once the registry holds the version, append its Published releases row from registry data as [Manifest maintenance](#manifest-maintenance) describes. That commit ends the freeze.
+
+Publish from the main checkout only. npm records the registry `gitHead` for a directory whose `.git` is a directory, not for a linked worktree and not for a tarball file, and `verify-candidate` refuses a checkout where it is not. `git status` reports a clean tree from its stat cache, so `verify-candidate` reads the packed tarball instead: a file that kept other line endings from an older checkout, or an ignored file inside a packed directory, is named and refused.
+
+When the lockfile names the adapter version of the set, `verify-candidate` requires that entry's integrity to be the candidate's. Once the adapter is published, `npm run check:lockfile` regenerates the lockfile from the registry and requires it unchanged.
+
+Anyone can confirm a published version afterwards: `npm pack --ignore-scripts` in a clean clone at the registry `gitHead` yields the registry integrity.
+
+Overriding npm lifecycle execution deliberately bypasses the local gate and is not a supported publication route.
 
 ## Hosted publication
 
@@ -40,47 +60,45 @@ The tag-only [release.yml](https://github.com/lanteanio/svelte-adapter-uws-exten
 
 A job output reaches a later step through `env:` and is validated by the script that reads it; no `run:` script contains a workflow expression. `check-workflow-expressions.js` holds every workflow of the repository to that and runs in `npm run check`.
 
-`check-release-workflow.js` checks closed workflow/job/step key inventories, exact commands and action commits, the pack and comparison bodies, and the complete package-script inventory. Script changes must update the explicit reviewed inventory in the same change. Plain local `npm publish` invokes `prepublishOnly`, whose last step is `scripts/verify-candidate.js`. It reads the `candidates.json` of the jointly qualified set from the path in `RELEASE_CANDIDATES` and refuses unless `HEAD` is the candidate commit, the working tree is clean, `.git` is a directory, `npm pack` yields the candidate integrity, every packed file is the blob of that commit, and every package published earlier in the set is on the registry with its candidate integrity. npm packs straight after it. Overriding npm lifecycle execution deliberately bypasses that local guard and is not a supported publication route.
+`check-release-workflow.js` checks closed workflow/job/step key inventories, exact commands and action commits, the pack and comparison bodies, and the complete package-script inventory. Script changes must update the explicit reviewed inventory in the same change.
 
 Each storage integration tier starts and removes its own Docker Compose stack from digest-pinned images, one tier after another on the release runner; the NTP tier runs against loopback UDP responders. The lanes are listed in [CONTRIBUTING](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/CONTRIBUTING.md#verification-inventory). A local pass of `check-release-workflow.js` checks the workflow definition only; it does not show that the hosted job ran or that npm received the package.
 
 ## External setup
 
-Before the first authorized release, configure the npm trusted publisher for package `svelte-adapter-uws-extensions`, GitHub owner `lanteanio`, repository `svelte-adapter-uws-extensions`, workflow filename `release.yml`, and environment `npm-release`. Configure that GitHub environment with required reviewers, prevent self-review, and restrict deployment to the package's version tags. Protect `dev`, `main`, and version tags against unreviewed updates/deletion. This repository cannot prove these account-level settings from local files.
+Before the first authorized hosted release, configure the npm trusted publisher for package `svelte-adapter-uws-extensions`, GitHub owner `lanteanio`, repository `svelte-adapter-uws-extensions`, workflow filename `release.yml`, and environment `npm-release`. Configure that GitHub environment with required reviewers, prevent self-review, and restrict deployment to the package's version tags. Protect `dev`, `main`, and version tags against unreviewed updates/deletion. This repository cannot prove these account-level settings from local files.
 
 Follow the [npm trusted-publisher setup](https://docs.npmjs.com/trusted-publishers/) for the account-side identity. Use public GitHub-hosted runners and npm trusted publishing/OIDC; there is no token fallback. The workflow fails closed if trust, environment approval, identity, tests, the integrity comparison, or provenance publication fails. Configure trust and review the concrete candidate before pushing a release tag.
 
-After verifying trusted publication, revoke existing automation tokens with publish access and disable token publication for this package in npm. Remove registry tokens from repository and environment secrets. Keep the OIDC workflow as the sole publication identity; a local lifecycle check does not prevent someone holding a valid token from publishing unrelated bytes.
+Revoke automation tokens with publish access and disable token publication for this package in npm, so that a publication needs either a maintainer's interactive two-factor login or the hosted workflow's OIDC identity. Remove registry tokens from repository and environment secrets. A local lifecycle check does not prevent someone holding a valid token from publishing unrelated bytes.
 
-## Candidate promotion and recovery
+## Hosted candidate promotion and recovery
 
-After quarantine publication, install the exact `package@version` in a clean consumer, run preflight and the affected real-backend route, inspect npm provenance/integrity against the retained evidence, and verify the coordinated ecosystem tuple. Only then may an authorized maintainer move `next` or `latest` to that immutable version. A failed candidate stays out of those channels; fix it under a new version.
+A hosted publication lands on the quarantine `candidate` dist-tag. Install the exact `package@version` in a clean consumer, run preflight and the affected real-backend route, compare the registry integrity with the pack job's output and with `npm pack --ignore-scripts` in a clean clone at the registry `gitHead`, and confirm the other two packages of the set. Only then may an authorized maintainer move `next` or `latest` to that immutable version. A failed candidate stays out of those channels; fix it under a new version.
 
-For an incident, capture the currently routed version and integrity before changing anything. Restore the intended dist-tag to the previously verified immutable version, reinstall that exact artifact, and follow [MIGRATION](../MIGRATION.md) for storage/wire compatibility. Moving a dist-tag does not roll back persistent data or already installed consumers. A stable hotfix starts from the recorded stable release tag, receives a new version and the same verification, and its source change is merged back to `dev` through review.
+For an incident, capture the currently routed version and integrity before changing anything. Restore the intended dist-tag to the previously verified immutable version, reinstall that exact artifact, and follow [MIGRATION](../MIGRATION.md) for storage/wire compatibility. Moving a dist-tag does not roll back persistent data or already installed consumers. A stable hotfix starts from the recorded stable release commit, receives a new version and the same verification, and its source change is merged back to `dev` through review.
 
-## Preflight and freeze
+## Hosted candidate events
 
-Choose a canonical npm SemVer without build metadata. Freeze the reviewed source SHA and run the full release verification contract above. Append a `proposed` candidate event with its SHA, planned exact tag, target channel, UTC time and evidence. The development package version may still equal a previously published baseline; its value alone never proves publication or candidate readiness. Change version, lockfile and publication channel together before preparing an actual new candidate.
+A hosted publication is recorded as a candidate lifecycle. Choose a canonical npm SemVer without build metadata. Freeze the reviewed source SHA and run the full release verification contract above. Append a `proposed` candidate event with its SHA, planned exact tag, target channel, UTC time and evidence. The development package version may still equal a previously published baseline; its value alone never proves publication or candidate readiness. Change version, lockfile and publication channel together before preparing an actual new candidate.
 
 Once tagged, source changes require a new version and candidate. Append `tagged` only after the annotated tag actually exists. Never delete, reuse, or retarget a release tag. Do not invent future events, timestamps, digests or successful runs in order to prepare the manifest.
 
-## Prerelease publication
+For a prerelease, freeze on `dev` and target `next`. The hosted workflow publishes the tagged tree to `candidate` first. Only after actual registry metadata exists, append the immutable published row and `published` candidate event. Preserve its npm `gitHead`, integrity, shasum and publication time from the primary registry record; link the exact workflow run in Notes. Append the corresponding `candidate` routing event. Every published identity that carries a version tag needs the complete `proposed -> tagged -> published` lifecycle and candidate quarantine route.
 
-For a prerelease, freeze on `dev` and target `next`. The verified workflow publishes the retained tarball to `candidate` first. Only after actual registry metadata exists, append the immutable published row and `published` candidate event. Preserve its npm `gitHead`, integrity, shasum and publication time from the primary registry record; link the exact workflow run and retained digest in Notes. Append the corresponding `candidate` routing event. Every non-legacy published identity needs the complete `proposed -> tagged -> published` lifecycle and candidate quarantine route.
-
-After exact-artifact consumer verification and ecosystem review, append a forward routing event for moving `next`. Record the observed old and new versions and the operation's UTC time. Normal promotion must strictly increase npm SemVer precedence. Perform coordinated family promotion in dependency order: adapter, extensions, then realtime. Each owner retains its own verification evidence.
+After exact-artifact consumer verification, append a forward routing event for moving `next`. Record the observed old and new versions and the operation's UTC time. Normal promotion must strictly increase npm SemVer precedence. Promote the packages of a set in publish order: adapter, extensions, then realtime. Each owner retains its own verification evidence.
 
 ## Stable promotion
 
-Freeze the reviewed stable source on `main`, select a fresh stable version and set `publishConfig.tag` to `latest`. Run the same verification and quarantine lifecycle. Stable promotion publishes a new immutable version; it does not rename a prerelease or infer sibling compatibility from one package's suite. Move `latest` only after exact-artifact acceptance and the reviewed compatibility tuple. Record the previous and new immutable identities in the routing event.
+Freeze the reviewed stable source on `main`, select a fresh stable version and set `publishConfig.tag` to `latest`. Run the same qualification and publication steps. Stable promotion publishes a new immutable version; it does not rename a prerelease or infer sibling compatibility from one package's suite. Move `latest` only after exact-artifact acceptance of the whole set. Record the previous and new immutable identities in the routing event.
 
 ## Abort
 
-Before publication, append `aborted` to a proposed or tagged candidate, record the failure evidence and leave existing tags intact. After registry publication, retain the published identity even if acceptance fails. Record `routing-aborted` for the quarantined artifact, remove or restore the candidate pointer as recorded, and prepare fixes under a new version. Never use `npm unpublish` as an abort or rollback procedure.
+Before publication, a failed qualification ends the freeze: repair, change the version when the repair calls for it, then pack and qualify again. For a hosted candidate, append `aborted` to the proposed or tagged candidate, record the failure evidence and leave existing tags intact. After registry publication, retain the published identity even if acceptance fails. Record `routing-aborted` for a quarantined artifact, remove or restore the candidate pointer as recorded, and prepare fixes under a new version. Never use `npm unpublish` as an abort or rollback procedure.
 
 ## Stable hotfix
 
-Fork from the recorded immutable stable release tag, apply the smallest reviewed repair, and choose a new stable version. Verify, quarantine and promote through the same gates. Merge the repair back to `dev` through review before resuming ordinary development promotion; retain links to both the stable change and merge-back. An unreviewed development head is not a substitute for the stable incident baseline.
+Fork from the recorded immutable stable release commit, apply the smallest reviewed repair, and choose a new stable version. Qualify and publish through the same gates. Merge the repair back to `dev` through review before resuming ordinary development promotion; retain links to both the stable change and merge-back. An unreviewed development head is not a substitute for the stable incident baseline.
 
 ## Dist-tag rollback
 
