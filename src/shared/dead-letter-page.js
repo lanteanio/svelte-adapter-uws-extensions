@@ -24,16 +24,19 @@ export function encodeBoundary(store, topic, failedAt, id) {
 	return Buffer.from(JSON.stringify([1, store, topicIdentity(topic), String(failedAt), String(id)])).toString('base64url');
 }
 
-export function decodeBoundary(after, store, topic) {
+function bigintTimestamp(value) {
+	return /^(0|-?[1-9][0-9]{0,18})$/.test(value) && BigInt(value) >= -9223372036854775808n && BigInt(value) <= 9223372036854775807n;
+}
+
+export function decodeBoundary(after, store, topic, validTime = bigintTimestamp) {
 	if (after === null) return null;
 	try {
 		const value = JSON.parse(Buffer.from(after, 'base64url').toString('utf8'));
 		if (!Array.isArray(value) || value.length !== 5) throw Error();
 		const [version, namespace, filter, failedAt, id] = value;
-		const timestamp = /^(0|-?[1-9][0-9]{0,18})$/;
 		const positiveId = /^[1-9][0-9]{0,18}$/;
 		if (version !== 1 || namespace !== store || filter !== topicIdentity(topic)
-			|| typeof failedAt !== 'string' || !timestamp.test(failedAt) || BigInt(failedAt) < -9223372036854775808n || BigInt(failedAt) > 9223372036854775807n
+			|| typeof failedAt !== 'string' || !validTime(failedAt)
 			|| typeof id !== 'string' || !positiveId.test(id) || BigInt(id) > 9223372036854775807n
 			|| encodeBoundary(store, topic, failedAt, id) !== after) throw Error();
 		return { failedAt, id };

@@ -2621,7 +2621,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const drop = (id) => {
 				const scoped = hashes.get(pageMemberKey)?.get(id);
 				if (scoped !== undefined) {
-					zrem(pageKey, scoped.slice(-40));
+					zrem(pageKey, scoped.slice(-37));
 					zrem(topicPageKey, scoped);
 					hdel(pageMemberKey, id);
 				}
@@ -2646,9 +2646,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				try { rec = JSON.parse(json); } catch { return ''; }
 				return (rec && typeof rec === 'object' ? topicTenantScope(rec.topic) : null) ?? '';
 			};
-			const pageMember = (at, id) => String(at).padStart(19, '0') + '/' + pad(id);
+			const scoreKey = (at) => {
+				const bytes = Buffer.alloc(8);
+				bytes.writeDoubleBE(at === 0 ? 0 : at);
+				const bits = bytes.readBigUInt64BE(), sign = 1n << 63n;
+				return (bits & sign ? BigInt.asUintN(64, ~bits) : bits ^ sign).toString(16).padStart(16, '0');
+			};
+			const pageMember = (score, id) => score + '/' + pad(id);
 			function indexPage(at, id, topic) {
-				const member = pageMember(at, id), scoped = topic + ':' + member;
+				const member = pageMember(scoreKey(at), id), scoped = topic + ':' + member;
 				zadd(pageKey, 0, member);
 				zadd(topicPageKey, 0, scoped);
 				hash(pageMemberKey).set(id, scoped);
@@ -2668,9 +2674,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if ((store.get(epochKey) ?? '') !== epoch) return [-1];
 				const prefix = topic === '-' ? '' : topic + ':';
 				const boundary = id ? prefix + pageMember(at, id) : null;
-				const cutoff = Number(ttl) ? serverNowMs() - Number(ttl) : -Infinity;
+				const cutoff = Number(ttl) ? scoreKey(serverNowMs() - Number(ttl)) : null;
 				const candidates = members(prefix ? topicPageKey : pageKey).filter(m => m.startsWith(prefix)
-					&& (!boundary || m < boundary) && Number(m.slice(-40, -21)) > cutoff).sort().reverse();
+					&& (!boundary || m < boundary) && (!cutoff || m.slice(-37, -21) > cutoff)).sort().reverse();
 				if (mode === 'count') return [1, candidates.length];
 				const records = [];
 				let remaining = Number(maxBytes), last = '', more = candidates.length >= Number(limit);
@@ -2680,7 +2686,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (last && size > remaining) { more = true; break; }
 					const json = hashes.get(recsKey)?.get(candidate);
 					if (json !== undefined) records.push(candidate, json);
-					last = member.slice(-40);
+					last = member.slice(-37);
 					if (size > remaining) { more = true; break; }
 					remaining -= size;
 				}

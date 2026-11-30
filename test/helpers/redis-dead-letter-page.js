@@ -103,11 +103,13 @@ export function redisPageCases(connections) {
 		for (const topic of [undefined, 'legacy']) {
 			let next = null;
 			const result = [];
-			do {
+			for (let step = 0; step <= values.length; step++) {
 				const page = await b.page({ topic, limit: 1, after: next });
 				result.push(...page.records.map(row => row.failedAt));
 				next = page.next;
-			} while (next !== null);
+				if (next === null) break;
+			}
+			expect(next).toBeNull();
 			expect(result).toEqual(values.toReversed());
 		}
 	});

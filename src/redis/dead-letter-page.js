@@ -1,11 +1,34 @@
 // Page metadata lives on the collection's slot. Members sort by failure time
 // then numeric ID without converting an ID to a Lua or JavaScript number.
-export const PAGE_INDEX = `
-local function page_member(at, id)
-	return string.format('%019.0f', at) .. '/' .. string.rep('0', 20 - #id) .. id
+// Redis stores scores as IEEE-754 doubles. Older public writers accepted
+// negative and fractional failure times. Flipping the sign bit of positive
+// scores and complementing negative scores makes their bytes sort numerically.
+const SCORE_KEY = `
+local function score_key(at)
+	if at == 0 then at = 0 end
+	local raw = struct.pack('>d', at)
+	local negative = string.byte(raw, 1) >= 128
+	local hex = {}
+	for i = 1, 8 do
+		local byte = string.byte(raw, i)
+		if negative then byte = 255 - byte elseif i == 1 then byte = byte + 128 end
+		hex[i] = string.format('%02x', byte)
+	end
+	return table.concat(hex)
 end
+local function page_member(score, id)
+	return score .. '/' .. string.rep('0', 20 - #id) .. id
+end
+`;
+
+export function validScoreKey(value) {
+	return /^[0-9a-f]{16}$/.test(value);
+}
+
+export const PAGE_INDEX = `
+${SCORE_KEY}
 local function index_page(id, at, topic)
-	local member = page_member(at, id)
+	local member = page_member(score_key(at), id)
 	local scoped = topic .. ':' .. member
 	redis.call('ZADD', KEYS[11], 0, member)
 	redis.call('ZADD', KEYS[12], 0, scoped)
@@ -34,7 +57,7 @@ return 1
 `;
 
 export const READ_PAGE = `-- DLQ_READ_PAGE
-${PAGE_INDEX}
+${SCORE_KEY}
 local namespace = redis.call('GET', KEYS[14]) or ''
 if namespace ~= ARGV[1] then return { -1 } end
 local topic, time, id, limit, budget, ttl = ARGV[2], ARGV[3], ARGV[4], tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7])
@@ -45,10 +68,10 @@ local min = filtered and '[' .. prefix or '-'
 if ttl > 0 then
 	local t = redis.call('TIME')
 	local cutoff = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) - ttl
-	if cutoff >= 0 then min = '(' .. prefix .. string.format('%019.0f', cutoff) .. '~' end
+	min = '(' .. prefix .. score_key(cutoff) .. '~'
 end
 local max = filtered and '(' .. topic .. ';' or '+'
-if id ~= '' then max = '(' .. prefix .. page_member(tonumber(time), id) end
+if id ~= '' then max = '(' .. prefix .. page_member(time, id) end
 if ARGV[8] == 'count' then return { 1, redis.call('ZLEXCOUNT', key, min, max) } end
 local candidates = redis.call('ZREVRANGEBYLEX', key, max, min, 'LIMIT', 0, limit)
 local records, last, passed, more = {}, '', 0, #candidates == limit

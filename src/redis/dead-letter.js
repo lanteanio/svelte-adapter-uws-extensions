@@ -74,7 +74,7 @@
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createHash } from 'node:crypto';
-import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, READ_PAGE, pageTopic } from './dead-letter-page.js';
+import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
 import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -122,7 +122,8 @@ end
 local function drop(id)
 	local member = redis.call('HGET', KEYS[13], id)
 	if member then
-		redis.call('ZREM', KEYS[11], string.sub(member, -40))
+		-- 16 hexadecimal score digits, slash, 20 decimal ID digits.
+		redis.call('ZREM', KEYS[11], string.sub(member, -37))
 		redis.call('ZREM', KEYS[12], member)
 		redis.call('HDEL', KEYS[13], id)
 	end
@@ -458,7 +459,7 @@ export function createDeadLetter(client, options = {}) {
 		const state = await withBreaker(b, pageState);
 		if (!state.complete) throw new Error('redis dead-letter: call ready() to index the existing collection before paging');
 		const namespace = 'redis:' + createHash('sha256').update(JSON.stringify([seqKey, state.generation])).digest('base64url');
-		const boundary = decodeBoundary(request.after, namespace, request.topic);
+		const boundary = decodeBoundary(request.after, namespace, request.topic, validScoreKey);
 		const [status, result, next] = await withBreaker(b, () => evalCached(redis, READ_PAGE, keys.length, ...keys,
 			state.generation, request.topic === undefined ? '-' : pageTopic(request.topic),
 			boundary?.failedAt ?? '', boundary?.id ?? '', request.limit, request.maxBytes, ttlMs, mode));
@@ -466,7 +467,7 @@ export function createDeadLetter(client, options = {}) {
 			// A clear or initial capture changed the collection between our two reads.
 			// Recheck the namespace of an old cursor. A fresh traversal can use the
 			// same empty instant at which the previous collection disappeared.
-			if (request.after !== null) decodeBoundary(request.after, '', request.topic);
+			if (request.after !== null) decodeBoundary(request.after, '', request.topic, validScoreKey);
 			return mode === 'count' ? 0 : { records: [], next: null };
 		}
 		if (mode === 'count') return Number(result);
@@ -476,7 +477,7 @@ export function createDeadLetter(client, options = {}) {
 			if (rec) records.push(rec);
 		}
 		return { records, next: next ? encodeBoundary(namespace, request.topic,
-			BigInt(next.slice(0, 19)).toString(), BigInt(next.slice(20)).toString()) : null };
+			next.slice(0, 16), BigInt(next.slice(17)).toString()) : null };
 	}
 
 	/** Merge the hash field key (the id) back into the parsed record. */
@@ -563,6 +564,7 @@ export function createDeadLetter(client, options = {}) {
 		// Floor to integer ms, matching the Postgres backend's
 		// LEAST(NULLIF(floor($7), 0), now): a fractional sub-1ms stamp floors to
 		// 0 and becomes the server time on both backends.
+		const indexedTopic = pageTopic(snap.topic);
 		const failedAt = typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
 			? Math.floor(snap.failedAt)
 			: 0;
@@ -572,7 +574,7 @@ export function createDeadLetter(client, options = {}) {
 			redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
 			record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
 			snap.key === null ? '' : receiptIdentity(snap), serverStart,
-			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, pageTopic(snap.topic), randomUuid()
+			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, indexedTopic, randomUuid()
 		));
 		const result = Number(outcome);
 		if (result === -1) throw serializationError;
