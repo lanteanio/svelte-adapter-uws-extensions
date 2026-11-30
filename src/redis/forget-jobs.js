@@ -48,7 +48,8 @@ export function createForgetJobStore(client, options = {}) {
 	const max = Number.isInteger(options?.max) && options.max > 0 ? options.max : 10000;
 	const redis = client.redis;
 	if (redis.status === 'end') throw new Error('forget job store: Redis client has ended');
-	const keys = ['records', 'created', 'due', 'exhausted-due', 'cancelled', 'terminal-expiry', 'finished', 'exhausted', 'sequence']
+	const keys = ['records', 'created', 'due', 'exhausted-due', 'cancelled', 'terminal-expiry', 'finished', 'exhausted', 'sequence',
+		'created:pending', 'created:failed', 'created:exhausted', 'created:completed', 'created:abandoned']
 		.map(name => client.key('forget:{jobs}:' + name));
 	let destroyed = false, maintaining = false;
 	async function run(operation, request = {}) {

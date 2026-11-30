@@ -906,6 +906,31 @@
 					"id": "sequence",
 					"type": "string",
 					"template": "forget:{jobs}:sequence"
+				},
+				{
+					"id": "created:pending",
+					"type": "zset",
+					"template": "forget:{jobs}:created:pending"
+				},
+				{
+					"id": "created:failed",
+					"type": "zset",
+					"template": "forget:{jobs}:created:failed"
+				},
+				{
+					"id": "created:exhausted",
+					"type": "zset",
+					"template": "forget:{jobs}:created:exhausted"
+				},
+				{
+					"id": "created:completed",
+					"type": "zset",
+					"template": "forget:{jobs}:created:completed"
+				},
+				{
+					"id": "created:abandoned",
+					"type": "zset",
+					"template": "forget:{jobs}:created:abandoned"
 				}
 			],
 			"notes": "Restore records, all indexes and the monotonic sequence together. Preserve cancellation run fences and terminal deadlines. Reconcile erasures and external side effects before resuming work."

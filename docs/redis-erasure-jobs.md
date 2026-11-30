@@ -11,7 +11,7 @@ const jobs = createForgetJobStore(redisClient, { max: 10000 });
 configureForget({ jobs });
 ```
 
-The store implements `begin`, `renew`, `claim`, `complete`, `fail`, `abandon`, `get`, `list` and `due`. Every operation is atomic and uses Redis `TIME` for leases and retry times. A run keeps an expired lease until another run claims it. Cancellation immediately removes the user id, audit hash and cascade, and its run fence remains available after abandonment. A `claim` or `due` sweeps expired cancellations independently of the selected job or result limit.
+The store implements `begin`, `renew`, `claim`, `complete`, `fail`, `abandon`, `get`, `list` and `due`. Every operation is atomic and uses Redis `TIME` for leases and retry times. A run keeps an expired lease until another run claims it. Cancellation immediately removes the user id, audit hash and cascade, and its run fence remains available after abandonment. A `claim` or `due` sweeps all expired cancellations in batches of 100 references independently of the selected job or result limit. Lists read the creation index for the requested status, in blocks bounded by the remaining result limit and 100.
 
 `max` defaults to 10000. New jobs first make room by removing completed or abandoned records, then exhausted jobs. Pending and failed jobs are retained; when they fill the store, `begin` rejects before erasure can start. Exhausted work removed for capacity emits `forget.job-evicted` with its opaque job reference.
 

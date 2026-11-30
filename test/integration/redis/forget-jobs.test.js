@@ -6,7 +6,8 @@ import { keySlot } from '../../../src/shared/cluster.js';
 
 const intent = (id, extra = {}) => ({ id, runId: 'run:' + id, leaseMs: 60000, userId: 'user', userIdHash: 'audit', tenantId: 'tenant', cascade: { crdt: ['notes'] }, shared: ['store', 'deadLetter'], ...extra });
 const failure = (id, extra = {}) => ({ id, runId: 'run:' + id, code: 'STORE_FAILED', failedSurfaces: ['store'], sharedDone: [], rowsAffected: 0, retryAfterMs: 0, exhausted: false, ...extra });
-const suffixes = ['records', 'created', 'due', 'exhausted-due', 'cancelled', 'terminal-expiry', 'finished', 'exhausted', 'sequence'];
+const suffixes = ['records', 'created', 'due', 'exhausted-due', 'cancelled', 'terminal-expiry', 'finished', 'exhausted', 'sequence',
+	'created:pending', 'created:failed', 'created:exhausted', 'created:completed', 'created:abandoned'];
 
 describe('durable Redis erasure jobs', () => {
 	let client;
@@ -145,6 +146,21 @@ describe('durable Redis erasure jobs', () => {
 			expect(await store.claim({ id, runId: 'next:' + id, leaseMs: 1000 })).toEqual({ userId: id, userIdHash: id, tenantId: id, cascade: { crdt: [id] }, attempts: 2, shared: [id] });
 		}
 		expect((await store.list()).map(row => row.id)).toEqual(ids);
+	});
+
+	it('uses a creation index for a selective status and retires cancellations across multiple batches', async () => {
+		const store = make();
+		const ids = Array.from({ length: 205 }, (_, i) => String(i));
+		await Promise.all(ids.map(id => store.begin(intent(id, { leaseMs: 1 }))));
+		await Promise.all(ids.map(id => store.abandon({ id })));
+		await waitRedisMs(client, 10);
+		expect(await store.due({ limit: 0 })).toEqual([]);
+		expect(await client.redis.zcard(client.key('forget:{jobs}:created:pending'))).toBe(0);
+		expect(await client.redis.zcard(client.key('forget:{jobs}:created:abandoned'))).toBe(ids.length);
+		await store.begin(intent('selective'));
+		await store.fail(failure('selective'));
+		expect((await store.list({ status: 'failed', limit: 1 })).map(j => j.id)).toEqual(['selective']);
+		expect(await client.redis.zcard(client.key('forget:{jobs}:created:failed'))).toBe(1);
 	});
 
 	it('keeps only identity-free terminal metadata for thirty days and cleans it on access', async () => {

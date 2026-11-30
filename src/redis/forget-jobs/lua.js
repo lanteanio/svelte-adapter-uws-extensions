@@ -8,6 +8,7 @@ local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local none = cjson.null
 local evicted = {}
+local statusIndex = { pending = 10, failed = 11, exhausted = 12, completed = 13, abandoned = 14 }
 local function present(value) return value ~= nil and value ~= none end
 local function finished(j) return j.status == 'completed' or j.status == 'abandoned' end
 local function sequence()
@@ -16,6 +17,7 @@ local function sequence()
 	return string.rep('0', 20 - #value) .. value
 end
 local function unindex(j)
+	if j.indexedStatus then redis.call('ZREM', KEYS[statusIndex[j.indexedStatus]], j.createdMember) end
 	redis.call('ZREM', KEYS[3], j.dueMember)
 	redis.call('ZREM', KEYS[4], j.dueMember)
 	redis.call('ZREM', KEYS[5], j.id)
@@ -42,6 +44,8 @@ local function load(id, physical)
 end
 local function save(j, settle)
 	unindex(j)
+	j.indexedStatus = j.status
+	redis.call('ZADD', KEYS[statusIndex[j.status]], j.createdAt, j.createdMember)
 	if settle then j.settledMember = sequence() .. ':' .. j.id end
 	if finished(j) then
 		redis.call('ZADD', KEYS[6], j.terminalUntil, j.id)
@@ -87,18 +91,22 @@ for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[6], '-inf', now, 'LIMIT', 0
 end
 if op == 'maintain' then return result() end
 if op == 'clear' then
-	for i = 1, 8 do redis.call('DEL', KEYS[i]) end
+	for i = 1, #KEYS do if i ~= 9 then redis.call('DEL', KEYS[i]) end end
 	return result()
 end
 
 -- Cancellation retirement is independent of the requested job, status or
 -- result limit. An expired lease still belongs to its cancelled run.
 if op == 'claim' or op == 'due' then
-	for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now)) do
-		local j = load(id)
-		if j and j.cancelRequested and not finished(j) and not leased(j) then abandon(j)
-		elseif not j then redis.call('ZREM', KEYS[5], id) end
-	end
+	repeat
+		local batch = redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now, 'LIMIT', 0, 100)
+		for _, id in ipairs(batch) do
+			local j = load(id)
+			if not j or not j.cancelRequested or finished(j) then redis.call('ZREM', KEYS[5], id)
+			elseif leased(j) then redis.call('ZADD', KEYS[5], j.leaseUntil, id)
+			else abandon(j) end
+		end
+	until #batch < 100
 end
 
 if op == 'begin' then
@@ -134,12 +142,17 @@ end
 
 if op == 'list' then
 	local rows = {}
-	for _, member in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
-		local j = load(string.sub(member, 22), false)
-		if j and (not present(req.status) or j.status == req.status) then
-			table.insert(rows, public(j))
-			if #rows >= req.limit then break end
+	local index = present(req.status) and KEYS[statusIndex[req.status]] or KEYS[2]
+	local offset = 0
+	while #rows < req.limit do
+		local count = math.min(req.limit - #rows, 100)
+		local batch = redis.call('ZRANGE', index, offset, offset + count - 1)
+		for _, member in ipairs(batch) do
+			local j = load(string.sub(member, 22), false)
+			if j then table.insert(rows, public(j)) end
 		end
+		if #batch < count then break end
+		offset = offset + #batch
 	end
 	return result(rows)
 end
