@@ -343,6 +343,30 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		expect(backend.writes).toEqual([]);
 	});
 
+	it('sends one final merged state to all three holders after their isolated edits', async () => {
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const holders = [instance({}, quiet), instance({}, quiet), instance({}, quiet)];
+		const [a, b, c] = holders;
+		for (const holder of holders) await holder.join(TOPIC);
+		await settle();
+		await deaf(a, () => deaf(b, () => deaf(c, async () => {
+			a.edit(TOPIC, 'a', 1);
+			b.edit(TOPIC, 'b', 2);
+			c.edit(TOPIC, 'c', 3);
+			await settle();
+		})));
+		expect(holders.map(holder => holder.items(TOPIC))).toEqual([{ a: 1 }, { b: 2 }, { c: 3 }]);
+
+		const sends = vi.spyOn(client.redis, 'publish');
+		a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+		await settle();
+		for (const holder of holders) expect(holder.items(TOPIC)).toEqual({ a: 1, b: 2, c: 3 });
+		const updates = sends.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(env => env.k === 'u');
+		expect(updates).toHaveLength(1);
+		expect(itemsOf(updates[0].b)).toEqual({ a: 1, b: 2, c: 3 });
+		expect(backend.writes).toEqual([]);
+	});
+
 	it('keeps a replica holding edits the peers lack loaded until the relay delivered them', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const a = instance({ breaker });

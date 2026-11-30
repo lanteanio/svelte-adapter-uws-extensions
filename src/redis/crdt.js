@@ -752,16 +752,11 @@ export function createCrdtCluster(client, options = {}) {
 				} else if (parsed.b.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
 					// A peer holding a different state cannot be given this one.
 					cannotSync(topic, round.unpushable);
-				} else if (answersRound && round.mark === undefined && parsed.b.length > 0 && typeof parsed.i === 'string' && !round.replied.has(parsed.i)) {
-					// The peer sent its state because our digests differed. It may
-					// have missed our edits too, even a PUBLISH Redis accepted while
-					// both subscribers were offline. Return the merged state only
-					// if the peer lacks it. Its reply uses our round ID, so the
-					// return cannot count as an answer to a round of its own.
-					const merged = readState(declKey, topic);
-					if (merged && (merged.length !== parsed.b.length || merged.some((byte, i) => byte !== parsed.b[i]))) {
-						sendReply(declKey, topic, merged, parsed.i, round.id, []);
-					}
+				} else if (answersRound && typeof parsed.i === 'string' && !round.replied.has(parsed.i) && round.peerDigest !== null) {
+					// An empty reply describes a matching replica or an absent one.
+					// Keep just the common peer digest, or null once peers differ.
+					const digest = parsed.b.length > 0 ? digestOf(parsed.b) : round.digest;
+					round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
 				}
 			}
 			noteReply(topic, parsed.i, parsed.c);
@@ -927,7 +922,22 @@ export function createCrdtCluster(client, options = {}) {
 			ok = ok && expected !== null && round.replied.size >= expected && !oversize.has(round.topic);
 			if (ok && unrelayed.get(round.topic) === round.mark) unrelayed.delete(round.topic);
 		}
+		if (ok) shareMergedState(round);
 		round.resolve(ok);
+	}
+
+	/** Send at most one final state, after the round has merged its peers' replies. */
+	function shareMergedState(round) {
+		if (destroyed || round.peerDigest === undefined || round.peerDigest === round.digest || oversize.has(round.topic)) return;
+		const declKey = known.get(round.topic);
+		if (declKey === undefined) return;
+		const merged = readState(declKey, round.topic);
+		if (merged === null) return;
+		const digest = digestOf(merged);
+		// A marked round already pushed its initial state. Only another
+		// peer's contribution can make a further broadcast necessary.
+		if (digest === round.peerDigest || (round.mark !== undefined && digest === round.digest)) return;
+		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged });
 	}
 
 	/**
@@ -974,7 +984,11 @@ export function createCrdtCluster(client, options = {}) {
 		// meanwhile keeps it.
 		const mark = unrelayed.get(topic);
 		/** @type {any} */
-		const round = { id: randomBytes(6).toString('hex'), topic, mark, unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false, done: false, timer: null, resolve: null, promise: null, sent: null };
+		const round = {
+			id: randomBytes(6).toString('hex'), topic, mark, digest: digestOf(full), peerDigest: undefined,
+			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
+			done: false, timer: null, resolve: null, promise: null, sent: null
+		};
 		round.promise = new Promise((resolve) => { round.resolve = resolve; });
 		rounds.set(topic, round);
 		round.timer = setTimer(() => { round.timer = null; finishRound(round); }, syncWindowMs);
@@ -992,7 +1006,7 @@ export function createCrdtCluster(client, options = {}) {
 		// cover, so the round keeps the mark it settles.
 		round.unpushable = unpushable.get(topic) ?? null;
 		if (round.unpushable !== null) unrelayed.set(topic, /** @type {number} */ (mark));
-		const request = { i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: [], c: round.id, a: 1, h: digestOf(full) };
+		const request = { i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: [], c: round.id, a: 1, h: round.digest };
 		// A round whose state cannot be pushed needs every peer's answer. On
 		// a Redis Cluster the subscribers are counted before the request and
 		// after it, and the larger count is waited for; with no first count the
