@@ -25,6 +25,19 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL aggregate reset generations', () => {
+	it('observes changes to its companion schema after startup and reports repair', async () => {
+		const store = make(b);
+		await store.ready();
+		await a.query(`ALTER TABLE ${table}_marks RENAME COLUMN mark TO hidden_mark`);
+		try {
+			const comparison = await store.recheck();
+			expect(comparison.state).toBe('failed');
+			expect(comparison.error.message).toContain(`${table}_marks is missing expected column mark`);
+			expect(store.status()).toEqual(comparison);
+		} finally { await a.query(`ALTER TABLE ${table}_marks RENAME COLUMN hidden_mark TO mark`); }
+		expect(await store.recheck()).toEqual({ state: 'ready', error: null });
+	});
+
 	it('commits unique concurrent issuance and monotonically advances across independent pools and restarts', async () => {
 		const stores = [make(a), make(b)];
 		const issued = await Promise.all(Array.from({ length: 32 }, (_, i) => stores[i % 2].issueErasure()));

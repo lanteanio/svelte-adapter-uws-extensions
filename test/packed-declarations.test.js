@@ -61,7 +61,7 @@ import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 import { createForgetJobStore, type RedisForgetJobStore } from 'svelte-adapter-uws-extensions/redis/forget-jobs';
 import { createForgetJobStore as createPgForgetJobStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
-import type { PgClient } from 'svelte-adapter-uws-extensions/postgres';
+import type { PgClient, PostgresStoreStatus } from 'svelte-adapter-uws-extensions/postgres';
 import { createAggregateGenerationStore, type PgAggregateGenerationStore } from 'svelte-adapter-uws-extensions/postgres/aggregate-generations';
 import type { RedisAggregateGenerationStore } from 'svelte-adapter-uws-extensions/redis/aggregate-generations';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
@@ -100,6 +100,8 @@ const pgGenerations: PgAggregateGenerationStore = createAggregateGenerationStore
 const aggregateGenerationStore: RedisAggregateGenerationStore = pgGenerations;
 void aggregateGenerationStore.issueErasure().then(token => aggregateGenerationStore.advanceGeneration('topic', token));
 void pgGenerations.ready();
+const generationSchema: Promise<PostgresStoreStatus> = pgGenerations.recheck();
+void generationSchema;
 const pgErasureJobs: RedisForgetJobStore = createPgForgetJobStore(jobPgClient);
 void pgErasureJobs;
 const erasureLease: Promise<boolean | 'cancelled'> = erasureJobs.renew({ id: 'job', runId: 'run', leaseMs: 1000 });

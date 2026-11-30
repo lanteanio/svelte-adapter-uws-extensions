@@ -37,6 +37,7 @@ export function createAggregateGenerationStore(client, options) {
 		namespace,
 		ready: schema.ready,
 		status: schema.status,
+		recheck: schema.recheck,
 
 		async issueErasure() {
 			return write(async tx => {
