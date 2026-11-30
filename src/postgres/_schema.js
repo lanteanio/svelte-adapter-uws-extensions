@@ -302,6 +302,22 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 		]);
 		schema.checkpoints[5] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
 	}
+	if (store === 'dead-letter') {
+		const globalPage = index('page', ['failed_at', primary]);
+		const topicPage = index('topic_page', ['topic', 'failed_at', primary]);
+		const identity = { name: table + '_pages', columns: [text('slot', true), text('identity', true)], primary: ['slot'],
+			indexes: [], checks: [], additions: [], privileges: ['SELECT'] };
+		schema.tables.push(identity);
+		main.indexes = [...main.indexes, globalPage, topicPage];
+		// A backward scan of either B-tree supplies both descending keys. The
+		// equality on topic fixes the first column of the topic-specific index.
+		versions.push([
+			`CREATE TABLE IF NOT EXISTS ${identity.name} (slot TEXT PRIMARY KEY, identity TEXT NOT NULL)`,
+			`INSERT INTO ${identity.name} (slot, identity) VALUES ('store', gen_random_uuid()::text) ON CONFLICT (slot) DO UPDATE SET identity=EXCLUDED.identity`,
+			indexSql(table, globalPage), indexSql(table, topicPage)
+		]);
+		schema.checkpoints[6] = schema.tables;
+	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;
 		const checksum = createHash('sha256').update(JSON.stringify({ store, version, statements })).digest('hex');

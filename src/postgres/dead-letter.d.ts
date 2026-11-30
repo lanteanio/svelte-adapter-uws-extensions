@@ -76,6 +76,8 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	remove(id: string): Promise<boolean>;
 	count(filter?: { topic?: string }): Promise<number>;
 	list(filter?: { topic?: string; limit?: number }): Promise<DeadLetterRecord[]>;
+	/** A bounded keyset page. A continuation remains usable after removal of its boundary row. */
+	page(options?: { topic?: string; limit?: number; maxBytes?: number; after?: string | null }): Promise<{ records: DeadLetterRecord[]; next: string | null }>;
 	/** Topic counts are own properties of a null-prototype record, including prototype-named topics. */
 	summary(): Promise<{ total: number; byTopic: Record<string, number>; oldest: number | null; newest: number | null }>;
 	/**

@@ -76,6 +76,7 @@
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
+import { pageRequest, decodeBoundary, encodeBoundary, selectPage } from '../shared/dead-letter-page.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
@@ -564,6 +565,37 @@ export function createDeadLetter(client, options = {}) {
 				? await withBreaker(b, () => client.query(`SELECT * FROM ${table} WHERE topic = $1 AND ${liveRows} ORDER BY ${pkCol} DESC LIMIT $2`, [filter.topic, limit]))
 				: await withBreaker(b, () => client.query(`SELECT * FROM ${table} WHERE ${liveRows} ORDER BY ${pkCol} DESC LIMIT $1`, [limit]));
 			return res.rows.map(rowToRecord);
+		},
+
+		async page(options) {
+			const { topic, limit, maxBytes, after } = pageRequest(options);
+			await ensureTable();
+			const identity = await withBreaker(b, () => client.query(`SELECT identity FROM ${table}_pages WHERE slot = 'store'`));
+			const namespace = identity.rows[0]?.identity;
+			if (typeof namespace !== 'string') throw new Error('postgres dead-letter: missing page identity');
+			const store = 'pg:' + createHash('sha256').update(JSON.stringify([table.toLowerCase(), namespace])).digest('base64url');
+			const boundary = decodeBoundary(after, store, topic);
+			const conditions = [liveRows], values = [];
+			if (topic !== undefined) conditions.push('topic = $' + values.push(topic));
+			if (boundary) {
+				const time = values.push(boundary.failedAt), id = values.push(boundary.id);
+				conditions.push(`(failed_at, ${pkCol}) < ($${time}::bigint, $${id}::bigint)`);
+			}
+			const bound = values.push(limit);
+			const metadata = await withBreaker(b, () => client.query(
+				`SELECT ${pkCol} AS id, failed_at AS at, data_bytes AS bytes FROM ${table}
+				 WHERE ${conditions.join(' AND ')} ORDER BY failed_at DESC, ${pkCol} DESC LIMIT $${bound}`, values
+			));
+			const { selected, continues } = selectPage(metadata.rows, limit, maxBytes);
+			if (selected.length === 0) return { records: [], next: null };
+			const ids = selected.map(row => String(row.id));
+			const payloads = await withBreaker(b, () => client.query(
+				`SELECT * FROM ${table} WHERE ${pkCol} = ANY($1::bigint[]) AND ${liveRows}`, [ids]
+			));
+			const hydrated = new Map(payloads.rows.map(row => [String(row[pkCol]), rowToRecord(row)]));
+			const last = selected.at(-1);
+			return { records: ids.filter(id => hydrated.has(id)).map(id => hydrated.get(id)),
+				next: continues ? encodeBoundary(store, topic, last.at, last.id) : null };
 		},
 
 		async summary() {

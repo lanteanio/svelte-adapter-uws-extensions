@@ -213,6 +213,15 @@
 				],
 				[
 					"capture_hash"
+				],
+				[
+					"failed_at",
+					"$id"
+				],
+				[
+					"topic",
+					"failed_at",
+					"$id"
 				]
 			],
 			"serialColumn": "$id",
@@ -248,6 +257,20 @@
 			"indexColumns": [
 				[
 					"scope"
+				]
+			],
+			"restoreGroup": "postgres-dead-letter"
+		},
+		{
+			"id": "dead-letter-pages",
+			"table": "svti_dead_letter_pages",
+			"columns": {
+				"slot": "text",
+				"identity": "text"
+			},
+			"indexColumns": [
+				[
+					"slot"
 				]
 			],
 			"restoreGroup": "postgres-dead-letter"
