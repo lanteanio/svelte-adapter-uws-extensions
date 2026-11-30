@@ -171,6 +171,28 @@ describe('createAggregateGenerationStore', () => {
 			return cluster;
 		}
 
+		it('returns local capacity before allocating an erasure sequence and resumes after WAIT', async () => {
+			const cluster = clusterClient();
+			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
+			const hold = Promise.withResolvers();
+			const entered = Promise.withResolvers();
+			cluster.redis.duplicate = () => {
+				const conn = duplicate();
+				conn.wait = () => { entered.resolve(); return hold.promise; };
+				return conn;
+			};
+			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated' });
+			const first = durable.issueErasure();
+			await entered.promise;
+			const admitted = Array.from({ length: 509 }, () => durable.issueErasure());
+			const refused = durable.issueErasure().catch((err) => err);
+			const err = await Promise.race([refused, new Promise((resolve) => setImmediate(() => resolve(null)))]);
+			hold.resolve(1);
+			await Promise.all([first, ...admitted, refused]);
+			expect(err).toMatchObject({ name: 'RangeError', code: 'REDIS_REPLICATION_CAPACITY' });
+			expect((await durable.issueErasure()).sequence).toBe('511');
+		});
+
 		it('opens a Cluster duplicate with node deadlines of its own, also over a short node commandTimeout', async () => {
 			const cluster = clusterClient(1000);
 			const calls = [];
@@ -180,7 +202,7 @@ describe('createAggregateGenerationStore', () => {
 
 			expect((await durable.issueErasure()).sequence).toBe('1');
 			expect(calls).toHaveLength(1);
-			expect(calls[0][1].redisOptions).toEqual({ commandTimeout: 6000, autoResendUnfulfilledCommands: false });
+			expect(calls[0][1].redisOptions).toEqual({ commandTimeout: 6000, autoResendUnfulfilledCommands: false, reconnectOnError: null });
 		});
 
 		it('refreshes the slot map after a redirect and sends the script again with WAIT behind it', async () => {

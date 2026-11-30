@@ -1,4 +1,5 @@
-﻿import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { keySlot } from '../../src/shared/cluster.js';
 import { createReplicatedWriter } from '../../src/shared/replicated-writer.js';
 
@@ -20,7 +21,7 @@ function routedWriter(exec, maxRedirections = 3) {
 	};
 	const redis = { status: 'ready', options: { maxRedirections }, nodes: () => [], duplicate: () => owned };
 	const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
-	return { keys, run: (key) => writer.run(undefined, 'return 1', [key], [], () => true) };
+	return { keys, run: (key, breaker) => writer.run(breaker, 'return 1', [key], [], () => true) };
 }
 
 const replies = (batch) => [...batch.map(() => [null, 1]), [null, 1]];
@@ -36,8 +37,17 @@ describe('replicated writer admission across cluster owners', () => {
 		const admitted = [];
 		// Saturation of one owner leaves room for a different master.
 		for (let i = 0; i < 510; i++) admitted.push(run(keys[0]));
-		const atOwner = run(keys[0]).catch((err) => err);
-		expect((await run(keys[9])).reply).toBe(1);
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1 });
+		breaker.failure(new Error('previous backend failure'));
+		await vi.waitFor(() => expect(breaker.state).toBe('probing'));
+		const atOwner = run(keys[0], breaker).catch((err) => err);
+		await atOwner;
+		expect(breaker.state).toBe('probing');
+		// Local rejection gives back the half-open probe. A different owner can
+		// immediately use it and report a real backend success.
+		expect((await run(keys[9], breaker)).reply).toBe(1);
+		expect(breaker.state).toBe('healthy');
+		breaker.destroy();
 		// Fill the remaining 3,586 global reservations over eight masters, all
 		// below their owner cap. Even a free master now reaches the store cap.
 		for (let i = 0; i < 3586; i++) admitted.push(run(keys[1 + i % 8]));
