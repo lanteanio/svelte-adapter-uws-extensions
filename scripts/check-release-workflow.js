@@ -186,7 +186,7 @@ const EXPECTED_SCRIPTS = {
 	"preflight": "svelte-adapter-uws-preflight",
 	"check:lockfile": "node scripts/check-lockfile.js",
 	"verify:dependencies": "npm run check:lockfile && npm ls --all && node scripts/check-dependency-audit.js",
-	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check && node scripts/verify-candidate.js",
+	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check && node scripts/check-release-ledger.js --registry && node scripts/verify-candidate.js",
 	"verify:candidate": "node scripts/verify-candidate.js",
 	"verify:release": "npm run verify:dependencies && npm run verify:pr && npm run test:integration",
 	"check:publish": "publint && attw --pack . --profile esm-only",

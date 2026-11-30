@@ -2,7 +2,7 @@
 	"schemaVersion": 1,
 	"package": "svelte-adapter-uws-extensions",
 	"source": "https://registry.npmjs.org/svelte-adapter-uws-extensions",
-	"observedUTC": "2026-10-10T11:46:45.827Z",
+	"observedUTC": "2026-11-30T16:30:52.810Z",
 	"releases": [
 		{
 			"Package": "svelte-adapter-uws-extensions",
@@ -1092,6 +1092,39 @@
 			"npm shasum": "48cdab983e37c1774a0eb78b27fc014e8e547074",
 			"Published UTC": "2026-07-30T18:05:38.657Z",
 			"Notes": "Historical npm identity; no legacy Git tag recorded."
+		},
+		{
+			"Package": "svelte-adapter-uws-extensions",
+			"Version": "0.6.0-next.64",
+			"Target channel": "next",
+			"Git head": "bab9b7b944eb73bea93637fd4686881ff5fffe8b",
+			"Git tag": "legacy-none",
+			"npm integrity": "sha512-UlSHQDGQqjoMGRBOcCfITIpsdJB51yRGgclu8JVxr/ghOtGZO5uocdLuISdl0/s0j/jtEKVOR4Ihmz9S2pOhvw==",
+			"npm shasum": "5bf6f98261937fb141234ffefe7d7f6bb6650a76",
+			"Published UTC": "2026-10-13T22:11:16.126Z",
+			"Notes": "Published with npm publish from the main checkout; no version tag was created. Recorded from exact-version npm metadata on 2026-11-30."
+		},
+		{
+			"Package": "svelte-adapter-uws-extensions",
+			"Version": "0.5.11",
+			"Target channel": "latest",
+			"Git head": "e5a28e8f2074014dd82043c1721853635acc59e6",
+			"Git tag": "legacy-none",
+			"npm integrity": "sha512-DvEJjTpSTgdaw9k3WO+eb1HjsHII5Eubkw+BSWX4YGUdUNoVTOPsuULxgKV0tHJmsmm+qU8YFkpzXTxG00AQ/w==",
+			"npm shasum": "e628c564da7655bd007a20e8f77f5f00430bfaae",
+			"Published UTC": "2026-10-20T20:29:14.387Z",
+			"Notes": "Published from a tarball file, so the registry records no gitHead; Git head is the main commit that tarball was packed from. No version tag was created. Recorded from exact-version npm metadata on 2026-11-30."
+		},
+		{
+			"Package": "svelte-adapter-uws-extensions",
+			"Version": "0.6.0-next.65",
+			"Target channel": "next",
+			"Git head": "1e31abf39edd2d1b2e29191a7efb602e705dc420",
+			"Git tag": "legacy-none",
+			"npm integrity": "sha512-JYdqlmahr1E0FEFZsNhH16za4i/XVPAMkanSkIPTDlDQSiVR8hcKraMLs1ulZjUqBw5Smv8XE1FV8qRcyef2YA==",
+			"npm shasum": "1868953a5cdcb068844175b32418d9ad150147d2",
+			"Published UTC": "2026-11-06T18:33:55.551Z",
+			"Notes": "Published with npm publish from the main checkout; no version tag was created. Recorded from exact-version npm metadata on 2026-11-30."
 		}
 	]
 }

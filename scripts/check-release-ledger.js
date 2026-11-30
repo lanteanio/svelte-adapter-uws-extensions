@@ -4,7 +4,6 @@ import { valid } from 'semver';
 import { channelForVersion, eventTime, validateCandidateLifecycles, validateRoutingEvents } from './release-policy.js';
 
 const PACKAGE = 'svelte-adapter-uws-extensions';
-export const CANDIDATE_MARKER = '*Not published to npm; development candidate.*';
 export const SUPERSEDED_MARKER = '*Not published to npm; superseded before release.*';
 const HEADERS = {
 	'Candidate event log': ['Candidate', 'Event', 'Event UTC', 'Git head', 'Planned tag', 'Target channel', 'Evidence'],
@@ -41,19 +40,39 @@ export function changelogHeadings(changelog) {
 		if (headings.has(match[1])) throw new Error('duplicate release heading: ' + match[1]);
 		let body = index + 1;
 		while (lines[body]?.trim() === '') body++;
-		const marker = [CANDIDATE_MARKER, SUPERSEDED_MARKER].includes(lines[body]?.trim()) ? lines[body].trim() : null;
+		const marker = lines[body]?.trim() === SUPERSEDED_MARKER ? SUPERSEDED_MARKER : null;
 		headings.set(match[1], { marker });
 	}
 	if (unreleased !== 1) throw new Error('CHANGELOG must have exactly one Unreleased heading');
 	return headings;
 }
 
-export function validateReleaseLedger(manifest, changelog, baseline) {
+/**
+ * Reconcile the ledger, the changelog and the identity baseline offline.
+ *
+ * Every published row needs its dated changelog heading, and every heading
+ * needs a published row or the superseded marker. The one exception is the
+ * heading of `currentVersion`, the version package.json states: it is being
+ * prepared, or it is published and its row has not been appended yet. As soon
+ * as the package version moves on, that heading has to be settled, so a
+ * publication cannot stay unrecorded past the next version.
+ *
+ * A `legacy-none` row is a publication without a version tag: a historical
+ * one, or one made with npm publish from the main checkout. Its cells must
+ * equal the identity baseline, which is a copy of what the registry showed at
+ * `observedUTC`; an identity published after that time cannot be in it.
+ */
+export function validateReleaseLedger(manifest, changelog, baseline, currentVersion) {
+	if (typeof currentVersion !== 'string' || valid(currentVersion) !== currentVersion) throw new Error('invalid current package version: ' + currentVersion);
 	const releases = manifestTable(manifest, 'Published releases');
 	const headings = changelogHeadings(changelog);
 	if (baseline.schemaVersion !== 1 || baseline.package !== PACKAGE || !Array.isArray(baseline.releases)) throw new Error('invalid historical identity baseline');
+	const observed = eventTime(baseline.observedUTC, 'baseline observation');
 	const historical = new Map(baseline.releases.map(row => [row.Version, row]));
 	if (historical.size !== baseline.releases.length) throw new Error('duplicate historical baseline identity');
+	for (const row of baseline.releases) {
+		if (eventTime(row['Published UTC'], 'baseline identity ' + row.Version) > observed) throw new Error('baseline identity was published after the registry was observed: ' + row.Version);
+	}
 	const versions = new Set();
 	for (const row of releases) {
 		const version = row.Version;
@@ -74,18 +93,78 @@ export function validateReleaseLedger(manifest, changelog, baseline) {
 		if (headings.get(version).marker) throw new Error('published version is marked unpublished: ' + version);
 	}
 	for (const version of historical.keys()) if (!versions.has(version)) throw new Error('historical published identity removed: ' + version);
-	for (const [version, heading] of headings) if (!versions.has(version) && !heading.marker) throw new Error('unrecorded release heading needs an explicit unpublished marker: ' + version);
+	let open = 0;
+	for (const [version, heading] of headings) {
+		if (versions.has(version) || heading.marker) continue;
+		if (version !== currentVersion) throw new Error('release heading has neither a published row nor the superseded marker: ' + version);
+		open++;
+	}
 	const events = manifestTable(manifest, 'Candidate event log');
 	const lifecycle = validateCandidateLifecycles(events, releases);
 	validateRoutingEvents(manifestTable(manifest, 'Routing, corrections and rollback events'), releases, lifecycle);
-	return { releases: releases.length, headings: headings.size, unpublished: headings.size - releases.length };
+	return { releases: releases.length, headings: headings.size, unpublished: headings.size - releases.length, open };
 }
 
-function main() {
+/**
+ * Read every version the registry holds for this package, with the identity
+ * the ledger records for it.
+ *
+ * @param {string} source the registry document of the package
+ * @param {{ fetch?: typeof fetch }} [options]
+ * @returns {Promise<Map<string, { integrity: string | null, shasum: string | null, gitHead: string | null, published: string | null }>>}
+ */
+export async function readRegistryReleases(source, { fetch = globalThis.fetch } = {}) {
+	const response = await fetch(source, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
+	if (!response.ok) throw new Error('the registry answered ' + response.status + ' for ' + source);
+	const body = await response.json();
+	if (body?.name !== PACKAGE || !body.versions || typeof body.versions !== 'object') throw new Error('the registry answered with another document for ' + source);
+	return new Map(Object.entries(body.versions).map(([version, manifest]) => [version, {
+		integrity: manifest?.dist?.integrity ?? null,
+		shasum: manifest?.dist?.shasum ?? null,
+		gitHead: manifest?.gitHead ?? null,
+		published: body.time?.[version] ?? null
+	}]));
+}
+
+/**
+ * The ways the Published releases rows and the registry disagree; empty when
+ * the registry holds exactly the recorded identities. The registry records no
+ * `gitHead` for a version published from a tarball file, so a row's Git head
+ * is compared only where the registry has one.
+ *
+ * @param {Record<string, string>[]} releases rows of the Published releases table
+ * @param {Awaited<ReturnType<typeof readRegistryReleases>>} registry
+ * @returns {string[]}
+ */
+export function registryDifferences(releases, registry) {
+	const differences = [];
+	const recorded = new Map(releases.map(row => [row.Version, row]));
+	for (const [version, identity] of registry) {
+		const row = recorded.get(version);
+		if (!row) {
+			differences.push('the registry holds ' + version + ', which has no Published releases row');
+			continue;
+		}
+		for (const [field, actual] of [['npm integrity', identity.integrity], ['npm shasum', identity.shasum], ['Published UTC', identity.published]]) {
+			if (row[field] !== actual) differences.push(version + ' is recorded with ' + field + ' ' + row[field] + ', the registry has ' + actual);
+		}
+		if (identity.gitHead !== null && row['Git head'] !== identity.gitHead) differences.push(version + ' is recorded with Git head ' + row['Git head'] + ', the registry has ' + identity.gitHead);
+	}
+	for (const version of recorded.keys()) if (!registry.has(version)) differences.push('Published releases records ' + version + ', which the registry does not hold');
+	return differences;
+}
+
+async function main() {
 	const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-	const result = validateReleaseLedger(read('docs/release-manifest.md'), read('CHANGELOG.md'), JSON.parse(read('docs/release-identities.v1.json')));
-	console.log(`check-release-ledger: ${result.releases} immutable registry identities, ${result.headings} individual headings, ${result.unpublished} explicitly unpublished`);
+	const manifest = read('docs/release-manifest.md'), baseline = JSON.parse(read('docs/release-identities.v1.json'));
+	const version = JSON.parse(read('package.json')).version;
+	const result = validateReleaseLedger(manifest, read('CHANGELOG.md'), baseline, version);
+	console.log(`check-release-ledger: ${result.releases} immutable registry identities, ${result.headings} individual headings, ${result.unpublished - result.open} superseded before release` + (result.open ? `; ${version} has no published row yet` : ''));
+	if (!process.argv.includes('--registry')) return;
+	const differences = registryDifferences(manifestTable(manifest, 'Published releases'), await readRegistryReleases(baseline.source));
+	if (differences.length) throw new Error('the ledger and the registry disagree:\n- ' + differences.join('\n- '));
+	console.log('check-release-ledger: the registry holds exactly the recorded identities');
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	try { main(); } catch (error) { console.error('check-release-ledger: ' + error.message); process.exitCode = 1; }
+	main().catch(error => { console.error('check-release-ledger: ' + error.message); process.exitCode = 1; });
 }

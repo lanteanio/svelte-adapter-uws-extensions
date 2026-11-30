@@ -1629,7 +1629,9 @@ describe("release lineage contract", () => {
 			releases,
 			lifecycles,
 		);
-		expect(current.get("latest")).toBe("0.5.10");
-		expect(current.get("next")).toBe("0.6.0-next.63");
+		// The newest row without a version tag on each channel: what the
+		// dist-tag named when the registry was last observed.
+		expect(current.get("latest")).toBe("0.5.11");
+		expect(current.get("next")).toBe("0.6.0-next.65");
 	});
 });

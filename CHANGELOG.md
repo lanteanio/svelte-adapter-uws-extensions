@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README version table lists the release series of the three packages (`0.6.0-next`) instead of exact versions, and the install block states this package's own version beside the installed adapter's. `check-compatibility` reads `docs/compatibility.v2.csv` from the installed adapter when it ships that file and `docs/compatibility.v1.csv` otherwise, and from either only the series, `node`, `uwebsockets` and `wire_protocol` columns. It holds the installed adapter to its series, refuses an adapter that declares another wire protocol revision, and at publication requires this package's version to lie inside the extensions series the adapter declares; the adapter no longer has to name the exact version being published.
 - `check-compatibility` takes the adapter floor from this package's own `peerDependencies` range, which must be `>=` one exact version, and requires the development pin and the installed adapter to be that version. The README install and floor lines and the migration guide's floor are generated from it.
 - **`createRetryBudget` and `createWebhookBreaker` of `redis/webhook-controls` accept the option values and have the members of the adapter's in-process controls.** Retry budget `capacity` is any positive number; it was refused below 1. A retry costs one whole token, so `0.5` allows none and `2.5` allows two before a refill. Breaker `resetMs` is any non-negative number; it had to be a positive integer. The local circuit waits exactly that long, and with `0` an open circuit admits its probe at once. The breaker takes `maxKeys` (default 1024) with the adapter's rule: at the cap a new endpoint takes the slot of one with no failure since its last success, and when there is none it goes untracked on that instance and is never ejected there, rather than an ejected endpoint being dropped. `stateOf` answers `'broken'` after `resetMs` until a `guard` lets the probe through, as the adapter's does; it answered `'probing'`. The shared failure count is cleared by a success and expires `max(resetMs, 24 h)` after the latest failure. It expired `resetMs` after it (30 seconds for `0`), so failures further apart than that never added up to the threshold; the adapter's count never expires, and the two now differ only for failures more than a day apart. The refusals read `redis retry budget: capacity must be a positive number`, `redis retry budget: refillPerSec must be a non-negative number`, `redis webhook breaker: resetMs must be a non-negative number` and `redis webhook breaker: maxKeys must be a positive integer`.
+- The release ledger records 0.6.0-next.64, 0.5.11 and 0.6.0-next.65 with their registry identities, this changelog carries the 0.5.11 entry, and the identity baseline is observed again; a baseline entry published after the observation time is refused. A release heading needs a Published releases row or the superseded marker unless it belongs to the version `package.json` states, so a publication cannot stay unrecorded past the next version commit. `node scripts/check-release-ledger.js --registry`, which `prepublishOnly` runs, requires the registry to hold exactly the recorded identities: a published version without a row, or a row with another integrity, shasum, commit or publication time, fails it.
 
 ### Security
 
@@ -87,8 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A Postgres job claim no longer reads every live lease of its queue.** The expired-lease branch of the claim names `claimed_at IS NOT NULL`, so it reads the partial visibility index; acknowledgements do the same. On PostgreSQL 16 with 20000 live leases in the queue, claiming 1 job takes 86% less database time and claiming 25 jobs 56% less; in a queue without live leases, bulk `complete` and `fail` take 33-51% less. Writing the claim token adds up to about 6% to a 25-job claim in a queue without that backlog, and bulk `extend` 6-14%.
 
 ## [0.6.0-next.65] - 2026-11-06
-
-*Not published to npm; development candidate.*
 
 ### Breaking Changes
 
@@ -260,8 +259,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The mock Redis client's `publish` resolves to the number of subscribers that received the message**, like Redis, instead of always 1.
 
 ## [0.6.0-next.64] - 2026-10-13
-
-*Not published to npm; development candidate.*
 
 ### Breaking Changes
 
@@ -1310,6 +1307,24 @@ Historical notes were consolidated under [0.6.0-next.16](#060-next16---2026-06-1
 - **Peer dependency floor bumped to `svelte-adapter-uws ^0.6.0-next.5`** (was `^0.5.8`). The binary wire port imports `createCursorWireCodec` / `createPresenceWireCodec`, added to the adapter in `0.6.0-next.5`; apps wiring the adapter and extensions together MUST upgrade both in lockstep so a single install pulls the matching wire ends.
 
 - **`redis/cursor.js` now publishes every cursor WebSocket frame with `{ compress: false }`, matching the bundled in-memory cursor plugin for full wire parity.** `svelte-adapter-uws` >= 0.6.0-next.4 makes `websocket.compression` a real per-frame option (text frames default to compress-on). Without this opt-out, a clustered deployment that enabled `websocket.compression` would deflate the 60 Hz cursor hot path once per subscriber - on the order of 1-2.5 CPU cores per topic at high subscriber counts, since uWS permessage-deflate runs per recipient rather than once-and-fan-out. All cursor frames now opt out uniformly: live update/bulk/join/remove broadcasts, peer-relayed frames, and the one-shot catalog/snapshot sent on attach and on startup reconcile - so the Redis-backed and in-memory cursor backends are byte-for-byte identical on the wire under any compression setting. The mass-disconnect REMOVE batch path (`platform.publishBatched`) has no per-frame compress option and already sends uncompressed. No effect when `websocket.compression` is off (the default): the adapter resolves every compress flag to false regardless, so the wire is unchanged. Takes effect with a compression-capable adapter (>= 0.6.0-next.4); older adapters ignore the option harmlessly.
+
+## [0.5.11] - 2026-10-20
+
+### Changed
+
+- Document SvelteKit 3 support with svelte-adapter-uws 0.5.11 and its Vite plugin: the Kit 3 configuration and `#lib` imports, and releasing clients, buses and trackers during development from the `shutdown` export of `hooks.ws`, which the adapter calls for the replaced module when an edit makes Kit 3 evaluate the server modules again. Production keeps closing clients through `autoShutdown` after in-flight requests drain.
+- The installation notes state the declared `svelte-adapter-uws ^0.5.8` peer requirement instead of `>= 0.2.0`. The declared peer range is unchanged.
+- Clarify the existing close behavior since 0.5.5: `presence.join()` and `cursor.attach()` reject with `WsClosedError` (`code: 'WS_CLOSED'`) when a socket closes during the call. Await or catch these promises in hooks.
+
+### Fixed
+
+- `createRedisClient().quit()` and `createPgClient().end()` remove the client's `sveltekit:shutdown` listener. Clients released by development reloads no longer accumulate listeners and trigger `MaxListenersExceededWarning`.
+- Preserve relay suppression for cursor removals received from another instance, including batched delivery.
+- A failed construction-time migration of the PostgreSQL task runner or idempotency store no longer surfaces as an unhandled rejection. `ready()` still rejects with the original error, and its documentation now states that it stays rejected while later operations on the table retry the migration.
+- Contain throwing or rejected system channel subscriptions in the pub/sub open hook while continuing bus activation. A bus with a circuit breaker reports the failure once without exposing the underlying error.
+- A `cursor-snapshot` frame received while Redis fails or the circuit breaker is open no longer terminates the worker. `cursor.hooks.message` starts the snapshot without returning it, and the rejection from `list()` was unhandled. The cursor client sends this frame on every reconnect, so during an outage each reconnecting client could take down the next worker. The snapshot is skipped instead.
+- Releasing a presence, cursor or pub/sub subscriber whose `quit()` rejects, for example because its Redis client was already quit, no longer raises an unhandled rejection. The subscriber is disconnected instead.
+- Connections that open while the pub/sub bus is still activating share its subscriber. Before, each created its own, so remote messages could reach local subscribers more than once and the extra Redis connections stayed open. Overlapping activations all reject with the subscribe error when it fails. An `activate()` while `deactivate()` is still closing the previous subscriber keeps its new subscriber; before, the pending `deactivate()` closed it and the bus stopped receiving remote messages. The closing subscriber no longer forwards messages either, and a `deactivate()` that a breaker listener runs while an activation succeeds now takes effect.
 
 ## [0.5.10] - 2026-05-24
 
