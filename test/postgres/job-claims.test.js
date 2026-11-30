@@ -106,13 +106,14 @@ describe('job claim ownership', () => {
 			createJobQueue(client, { table: long.slice(0, 41) + 'r' })
 		];
 		try {
-			for (const jobs of queues) for (const method of ['complete', 'fail', 'extend']) for (const batchSize of [1, 2]) {
+			for (const jobs of queues) for (const method of ['complete', 'fail', 'extend']) for (const batchSize of [1, 2, 3]) {
 				for (let i = 0; i < batchSize; i++) await jobs.enqueue('work', i);
 				const claims = await jobs.claim('work', { batchSize });
-				expect(await jobs[method](batchSize === 1 ? claims[0] : claims, 1000)).toBe(batchSize);
+				const input = batchSize === 3 ? [...claims, claims[0]] : claims;
+				expect(await jobs[method](input, 1000)).toBe(batchSize);
 			}
 			for (const name of texts.keys()) expect(Buffer.byteLength(name), name).toBeLessThanOrEqual(63);
-			expect([...texts.keys()].filter(name => name.startsWith('jobs_ack_')).length).toBe(24);
+			expect([...texts.keys()].filter(name => name.startsWith('jobs_ack_')).length).toBe(36);
 		} finally { client.query = query; for (const jobs of queues) jobs.destroy(); }
 	});
 
@@ -125,7 +126,7 @@ describe('job claim ownership', () => {
 		expect(await queue.claim('work')).toEqual([]);
 	});
 
-	it('changes a job in a bulk call only when the call carries its current token, and each row at most once', async () => {
+	it('changes each matching claim once and skips stale handles', async () => {
 		for (let i = 0; i < 3; i++) await queue.enqueue('work', i);
 		const claims = await queue.claim('work', { batchSize: 3 });
 		const crossed = { id: claims[1].id, claimToken: claims[0].claimToken };
@@ -134,6 +135,21 @@ describe('job claim ownership', () => {
 		expect(await queue.extend([claims[0], claims[1], claims[2]], 1000)).toBe(2);
 		expect(await queue.complete(claims)).toBe(2);
 		expect(await queue.pending('work')).toBe(1);
+	});
+
+	it.each(['complete', 'fail', 'extend'])('matches each bulk %s handle by both id and token', async method => {
+		for (let i = 0; i < 3; i++) await queue.enqueue('work', i);
+		const [a, b, c] = await queue.claim('work', { batchSize: 3 });
+		const rows = client._getJobRows();
+		const before = [a, b].map(job => ({ ...rows.get(Number(job.id)) }));
+		const mismatches = [{ id: a.id, claimToken: b.claimToken }, { id: b.id, claimToken: a.claimToken }];
+		expect(await queue[method](mismatches, 1000)).toBe(0);
+		const valid = { id: '00' + c.id, claimToken: c.claimToken.toUpperCase() };
+		const mixed = [...mismatches, { id: c.id, claimToken: a.claimToken }, valid, valid,
+			{ id: c.id, claimToken: b.claimToken }];
+		expect(await queue[method](mixed, 1000)).toBe(1);
+		expect([a, b].map(job => rows.get(Number(job.id)))).toEqual(before);
+		expect(await queue.complete([b, a])).toBe(2);
 	});
 
 	it.each(['complete', 'fail', 'extend'])('requires handles for %s and validates an entire bulk before writing', async method => {
@@ -151,10 +167,8 @@ describe('job claim ownership', () => {
 		expect(await queue.extend([], 1000)).toBe(0);
 	});
 
-	// Rewrites the acknowledgement SQL the queue sends, to check that the
-	// double applies exactly the predicates a statement carries: each rewrite
-	// must change the outcome, or these tests could pass without the SQL
-	// guarding anything.
+	// Check the double against the predicates that remain when a condition
+	// is removed from the acknowledgement SQL.
 	function queueRewriting(single, bulk) {
 		const unsafeClient = {
 			...client,
@@ -171,7 +185,7 @@ describe('job claim ownership', () => {
 	}
 	const shapes = ['complete', 'fail', 'extend'].flatMap(method => ['single', 'bulk'].map(shape => [method, shape]));
 
-	it.each(shapes)('the mock exposes a missing SQL id predicate for %s with %s input', async (method, shape) => {
+	it.each(shapes)('the mock applies the remaining ownership predicates for %s with %s input', async (method, shape) => {
 		await queue.enqueue('work', 1);
 		await queue.enqueue('work', 2);
 		const [current, other] = await queue.claim('work', { batchSize: 2 });
@@ -184,7 +198,8 @@ describe('job claim ownership', () => {
 			['j.svti_jobs_id = ANY($1::bigint[]) AND ', '']
 		);
 		try {
-			expect(await unsafe[method](input, 1000)).toBe(1);
+			// The repeated-id statement still checks membership in the pairs.
+			expect(await unsafe[method](input, 1000)).toBe(shape === 'bulk' ? 0 : 1);
 			expect(client._getJobRows().get(Number(other.id))).toEqual(beforeOther);
 		} finally { unsafe.destroy(); }
 	});
@@ -195,7 +210,7 @@ describe('job claim ownership', () => {
 		const wrong = { id: current.id, claimToken: '00000000-0000-4000-8000-000000000001' };
 		const input = shape === 'bulk' ? [wrong, wrong] : wrong;
 		expect(await queue[method](input, 1000)).toBe(0);
-		const unsafe = queueRewriting([' AND j.claim_token = $2::uuid', ''], [' AND j.claim_token = ANY($2::uuid[])', '']);
+		const unsafe = queueRewriting([' AND j.claim_token = $2::uuid', ''], [' AND ((j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))) IS TRUE', '']);
 		try { expect(await unsafe[method](input, 1000)).toBe(1); }
 		finally { unsafe.destroy(); }
 	});

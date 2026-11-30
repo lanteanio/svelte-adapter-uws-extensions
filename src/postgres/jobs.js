@@ -104,12 +104,11 @@ export function createJobQueue(client, options = {}) {
 	// aborts the whole statement with a raw 22P02.
 	//
 	// Validated as DIGITS, not via Number(): the column is bigserial, which
-	// runs to 2^63, and pg hands those ids back as strings. A
+	// runs to 2^63 - 1, and pg hands those ids back as strings.
 	// Coercing every value through Number() would admit '0x10', '1e3',
 	// '12.0' and `true` even though pg rejects them, while applying a safe-
 	// integer check to strings would reject real ids above 2^53 that came
-	// straight out of pending(). The
-	// normalized strings are what gets sent.
+	// straight out of claim(). Canonical decimal strings sort exactly by length, then digits.
 	const MAX_JOB_IDS_PER_CALL = 1000;
 	const JOB_ID_RE = /^[0-9]{1,19}$/;
 	const CLAIM_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,32 +131,26 @@ export function createJobQueue(client, options = {}) {
 		);
 	}
 
-	function asIdArray(idOrIds) {
-		const ids = asArray(idOrIds);
-		if (ids.length > MAX_JOB_IDS_PER_CALL) {
-			throw new Error('postgres jobs: at most ' + MAX_JOB_IDS_PER_CALL + ' ids per call, got ' + ids.length);
+	function asJobId(id) {
+		let s = '';
+		if (typeof id === 'number') {
+			// An unsafe Number has already lost the caller's bigint identity:
+			// 9007199254740993 arrives here as 9007199254740992. Sending it
+			// can complete a different job, so larger ids must stay exact as
+			// decimal strings or bigint values.
+			if (!Number.isSafeInteger(id)) throw invalidJobId(id);
+			s = String(id);
+		} else if (typeof id === 'bigint' || typeof id === 'string') {
+			s = String(id);
 		}
-		return ids.map((id) => {
-			let s = '';
-			if (typeof id === 'number') {
-				// An unsafe Number has already lost the caller's bigint identity:
-				// 9007199254740993 arrives here as 9007199254740992. Sending it
-				// can complete a different job, so larger ids must stay exact as
-				// decimal strings or bigint values.
-				if (!Number.isSafeInteger(id)) throw invalidJobId(id);
-				s = String(id);
-			} else if (typeof id === 'bigint' || typeof id === 'string') {
-				s = String(id);
-			}
-			// Digits, non-zero, and inside the bigint range. A 19-digit value
-			// above 2^63-1 is still unparseable by Postgres and would abort
-			// the whole statement with a raw 22003, which is the class of
-			// failure this guard exists to keep out.
-			if (!JOB_ID_RE.test(s) || !/[1-9]/.test(s) || BigInt(s) > MAX_BIGINT) {
-				throw invalidJobId(id);
-			}
-			return s;
-		});
+		// Digits, non-zero, and inside the bigint range. A 19-digit value
+		// above 2^63-1 is still unparseable by Postgres and would abort
+		// the whole statement with a raw 22003, which is the class of
+		// failure this guard exists to keep out.
+		if (!JOB_ID_RE.test(s) || !/[1-9]/.test(s) || BigInt(s) > MAX_BIGINT) {
+			throw invalidJobId(id);
+		}
+		return s[0] === '0' ? BigInt(s).toString() : s;
 	}
 
 	// A handle is the { id, claimToken } pair claim() returned; the job object
@@ -168,8 +161,7 @@ export function createJobQueue(client, options = {}) {
 		if (handles.length > MAX_JOB_IDS_PER_CALL) {
 			throw new Error('postgres jobs: at most ' + MAX_JOB_IDS_PER_CALL + ' claims per call, got ' + handles.length);
 		}
-		const ids = [];
-		const tokens = [];
+		const pairs = [];
 		for (const handle of handles) {
 			if (handle === null || typeof handle !== 'object' || Array.isArray(handle) || !('id' in handle) || !('claimToken' in handle)) {
 				throw new TypeError('postgres jobs: ' + method + '() takes the claim handles claim() returned ({ id, claimToken }), not bare ids');
@@ -178,22 +170,24 @@ export function createJobQueue(client, options = {}) {
 			if (typeof token !== 'string' || !CLAIM_TOKEN_RE.test(token)) {
 				throw new TypeError('postgres jobs: ' + method + '() requires the claimToken claim() returned');
 			}
-			ids.push(handle.id);
-			tokens.push(token.toLowerCase());
+			pairs.push({ id: asJobId(handle.id), token: token.toLowerCase() });
 		}
-		return { ids: asIdArray(ids), tokens };
+		if (pairs.length > 1) pairs.sort((a, b) => {
+			if (a.id.length !== b.id.length) return a.id.length - b.id.length;
+			if (a.id === b.id) return 0;
+			return a.id < b.id ? -1 : 1;
+		});
+		return pairs;
 	}
 
 	// The token is the acknowledgement authority: every claim writes a fresh
 	// one, so a worker whose job was reclaimed holds a token that no longer
 	// matches and changes nothing. Expiry alone does not revoke it; it only
-	// lets another claim replace it. A bulk call changes a listed job only when
-	// the call carries that job's current token. Each claimed row gets its own
-	// random token, so carrying it means holding that claim, whichever entry
-	// it came in; the ids only let the primary key find the rows. Joining
-	// on the (id, token) pairs instead costs a quarter more per call and can
-	// plan as a scan of the whole table. `claimed_at IS NOT NULL` follows from
-	// the token (the schema checks it); it lets the planner read the partial
+	// lets another claim replace it. The id array gives Postgres an indexed
+	// lookup. For distinct sorted ids, width_bucket finds the exact slot
+	// once the id predicate matches. An id supplied more than once can have
+	// several tokens, so that statement tests membership in the zipped pairs.
+	// The claimed_at predicate also lets the planner use the partial
 	// visibility index, which holds only claimed rows. An extension counts
 	// from the moment the statement reads the row when the deadline already
 	// passed (clock_timestamp(), not the transaction's start), so a resolved 1
@@ -207,10 +201,14 @@ export function createJobQueue(client, options = {}) {
 	// before the table: no table name can make two shapes share a name, and
 	// the 13-byte prefix plus a 42-byte table stays inside the 63 bytes
 	// Postgres keeps of a prepared statement name.
-	function acknowledgement(method, single) {
-		const owned = single
-			? 'j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL AND j.claim_token = $2::uuid'
-			: 'j.svti_jobs_id = ANY($1::bigint[]) AND j.claimed_at IS NOT NULL AND j.claim_token = ANY($2::uuid[])';
+	const indexed = 'j.svti_jobs_id = ANY($1::bigint[]) AND j.claimed_at IS NOT NULL AND ';
+	const ownership = {
+		'1': 'j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL AND j.claim_token = $2::uuid',
+		s: indexed + 'j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]',
+		z: indexed + '((j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))) IS TRUE'
+	};
+	function acknowledgement(method, shape) {
+		const owned = ownership[shape];
 		let text;
 		if (method === 'complete') {
 			text = `DELETE FROM ${table} j WHERE ${owned}`;
@@ -221,18 +219,26 @@ export function createJobQueue(client, options = {}) {
 		}
 		const returning = Boolean(method === 'complete' ? mCompleted : method === 'fail' ? mFailed : undefined);
 		if (returning) text += ' RETURNING j.queue';
-		return { name: 'jobs_ack_' + method[0] + (single ? '1' : 'n') + (returning ? 'q' : '_') + '_' + table, text };
+		return { name: 'jobs_ack_' + method[0] + shape + (returning ? 'q' : '_') + '_' + table, text };
 	}
-	const acknowledgements = {
-		complete: [acknowledgement('complete', true), acknowledgement('complete', false)],
-		fail: [acknowledgement('fail', true), acknowledgement('fail', false)],
-		extend: [acknowledgement('extend', true), acknowledgement('extend', false)]
-	};
+	const acknowledgements = {};
+	for (const method of ['complete', 'fail', 'extend']) {
+		acknowledgements[method] = Object.fromEntries(['1', 's', 'z'].map(shape => [shape, acknowledgement(method, shape)]));
+	}
 	function acknowledge(method, claims, additionalMs) {
-		const single = claims.ids.length === 1;
-		const values = single ? [claims.ids[0], claims.tokens[0]] : [claims.ids, claims.tokens];
+		let shape = '1';
+		let values;
+		if (claims.length === 1) {
+			values = [claims[0].id, claims[0].token];
+		} else {
+			const repeated = claims.some((claim, i) => i > 0 && claim.id === claims[i - 1].id);
+			shape = repeated ? 'z' : 's';
+			// Decimal ids and canonical UUIDs need no array escaping.
+			values = ['{' + claims.map(claim => claim.id).join(',') + '}',
+				'{' + claims.map(claim => claim.token).join(',') + '}'];
+		}
 		if (method === 'extend') values.push(String(additionalMs));
-		const statement = acknowledgements[method][single ? 0 : 1];
+		const statement = acknowledgements[method][shape];
 		return withBreaker(b, async () => {
 			await ensureTable();
 			return client.query({ name: statement.name, text: statement.text, values });
@@ -353,7 +359,7 @@ export function createJobQueue(client, options = {}) {
 
 		async complete(handleOrHandles) {
 			const claims = asClaims(handleOrHandles, 'complete');
-			if (claims.ids.length === 0) return 0;
+			if (claims.length === 0) return 0;
 			const res = await acknowledge('complete', claims);
 			if (mCompleted) {
 				for (const row of res.rows) mCompleted.inc({ queue: row.queue });
@@ -363,7 +369,7 @@ export function createJobQueue(client, options = {}) {
 
 		async fail(handleOrHandles) {
 			const claims = asClaims(handleOrHandles, 'fail');
-			if (claims.ids.length === 0) return 0;
+			if (claims.length === 0) return 0;
 			const res = await acknowledge('fail', claims);
 			if (mFailed) {
 				for (const row of res.rows) mFailed.inc({ queue: row.queue });
@@ -376,7 +382,7 @@ export function createJobQueue(client, options = {}) {
 				throw new Error('postgres jobs: additionalMs must be a positive number');
 			}
 			const claims = asClaims(handleOrHandles, 'extend');
-			if (claims.ids.length === 0) return 0;
+			if (claims.length === 0) return 0;
 			const res = await acknowledge('extend', claims, additionalMs);
 			return res.rowCount;
 		},

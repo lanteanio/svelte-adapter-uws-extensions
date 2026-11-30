@@ -35,6 +35,45 @@ describe('PostgreSQL job claim scan bounds', () => {
 		} finally { await client?.end(); }
 	});
 
+	it('bounds bulk acknowledgement scans with many outstanding leases', async () => {
+		await client.query(`TRUNCATE ${TABLE} RESTART IDENTITY`);
+		await client.query(`INSERT INTO ${TABLE} (queue, claimed_at, claimed_until, claim_token)
+			SELECT 'plan', now(), now() + interval '1 hour', gen_random_uuid() FROM generate_series(1, $1)`, [ROWS]);
+		await client.query(`VACUUM (ANALYZE) ${TABLE}`);
+		const { rows: claims } = await client.query(`SELECT svti_jobs_id AS id, claim_token AS "claimToken"
+			FROM ${TABLE} WHERE svti_jobs_id % 3973 = 0 ORDER BY svti_jobs_id`);
+		expect(claims).toHaveLength(25);
+		const tx = await client.connect();
+		let acknowledgement;
+		const transactional = createJobQueue({ ...client, query(input, values) {
+			if (input?.name?.startsWith('jobs_ack_')) acknowledgement = input;
+			return tx.query(input, values);
+		} }, { table: TABLE, autoMigrate: false });
+		try {
+			await transactional.ready();
+			for (const method of ['extend', 'fail', 'complete']) for (const input of [claims, [...claims, claims[0]]]) {
+				await tx.query('BEGIN');
+				try {
+					await tx.query('SAVEPOINT before_ack');
+					expect(await transactional[method](input, 1000)).toBe(claims.length);
+					const { name, values } = acknowledgement;
+					// EXECUTE takes SQL literals. Let Postgres quote the values it
+					// received from the driver, including both arrays.
+					const args = values.map((_, i) => `quote_literal($${i + 1}::text)`);
+					const quoted = await tx.query(`SELECT ${args.join(" || ', ' || ")} AS args`, values);
+					for (const mode of ['force_generic_plan', 'force_custom_plan']) {
+						await tx.query('ROLLBACK TO SAVEPOINT before_ack');
+						await tx.query('SET LOCAL plan_cache_mode = ' + mode);
+						const result = await tx.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) EXECUTE ${name}(${quoted.rows[0].args})`);
+						const plan = result.rows[0]['QUERY PLAN'][0].Plan;
+						expect(relationScanRows(plan)).toBeLessThan(1000);
+						expect((plan['Shared Hit Blocks'] ?? 0) + (plan['Shared Read Blocks'] ?? 0)).toBeLessThan(1000);
+					}
+				} finally { await tx.query('ROLLBACK'); }
+			}
+		} finally { transactional.destroy(); tx.release(); }
+	});
+
 	it.each([
 		['all leases live', 'work', 0],
 		['absent target queue', 'missing', 0],

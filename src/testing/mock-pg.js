@@ -1065,20 +1065,23 @@ export function mockPgClient(options = {}) {
 		//   DELETE FROM svti_jobs j WHERE <owned>
 		//   UPDATE svti_jobs j SET claimed_at = NULL, claimed_until = NULL, claim_token = NULL WHERE <owned>
 		//   UPDATE svti_jobs j SET claimed_until = j.claimed_until + ... WHERE <owned>
-		// <owned> is `j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL
-		// AND j.claim_token = $2::uuid` for one handle, or the same with
-		// `= ANY($1::bigint[])` and `= ANY($2::uuid[])` for several. Each
-		// predicate is applied only when the statement has it, so a test that
-		// strips one from the SQL sees the double change the rows the real
-		// database would. A row changes at most once per statement.
+		// The sorted distinct-id statement uses width_bucket; repeated ids
+		// use the id and token from the same unnest row.
 		if (/^(?:DELETE FROM|UPDATE) \w+ j\b/.test(sql)) {
-			const ids = Array.isArray(values[0]) ? values[0].map(Number) : [Number(values[0])];
-			const tokens = (Array.isArray(values[1]) ? values[1] : [values[1]]).map(token => String(token).toLowerCase());
+			const bulk = sql.includes('$1::bigint[]');
+			const array = value => Array.isArray(value) ? value : value.slice(1, -1).split(',');
+			const ids = (bulk ? array(values[0]) : [values[0]]).map(id => BigInt(id));
+			const tokens = (bulk ? array(values[1]) : [values[1]]).map(token => token.toLowerCase());
 			const predicates = [];
-			if (/j\.svti_jobs_id = \$1::bigint\b/.test(sql)) predicates.push(row => row.id === ids[0]);
+			if (/j\.svti_jobs_id = \$1::bigint\b/.test(sql)) predicates.push(row => BigInt(row.id) === ids[0]);
 			if (/j\.claim_token = \$2::uuid\b/.test(sql)) predicates.push(row => row.claim_token === tokens[0]);
-			if (sql.includes('j.svti_jobs_id = ANY($1::bigint[])')) predicates.push(row => ids.includes(row.id));
-			if (sql.includes('j.claim_token = ANY($2::uuid[])')) predicates.push(row => tokens.includes(row.claim_token));
+			if (sql.includes('j.svti_jobs_id = ANY($1::bigint[])')) predicates.push(row => ids.includes(BigInt(row.id)));
+			if (sql.includes('j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]')) {
+				predicates.push(row => tokens[ids.findLastIndex(id => id <= BigInt(row.id))] === row.claim_token);
+			}
+			if (sql.includes('(j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))')) {
+				predicates.push(row => ids.some((id, i) => id === BigInt(row.id) && tokens[i] === row.claim_token));
+			}
 			if (sql.includes('j.claimed_at IS NOT NULL')) predicates.push(row => row.claimed_at !== null);
 			const out = [];
 			for (const row of [...jobRows.values()]) {

@@ -38,7 +38,7 @@ describe('PostgreSQL job claim fencing', () => {
 		expect(await jobs[method](current, 1000)).toBe(1);
 	});
 
-	it('changes a job in a bulk call only when the call carries its current token, with stale and duplicate handles', async () => {
+	it('changes matching claims once in a bulk call with stale and duplicate handles', async () => {
 		const jobs = create();
 		for (let i = 0; i < 3; i++) await jobs.enqueue('work', i);
 		const old = await jobs.claim('work', { batchSize: 3 });
@@ -52,6 +52,23 @@ describe('PostgreSQL job claim fencing', () => {
 		expect(await jobs.extend([old[0], old[2]], 1000)).toBe(1);
 		expect(await jobs.complete([old[0], replacement, old[2]])).toBe(2);
 		expect(await jobs.pending('work')).toBe(1);
+	});
+
+	it.each(['complete', 'fail', 'extend'])('matches each bulk %s handle by both id and token', async method => {
+		const jobs = create();
+		await jobs.ready();
+		await client.query("SELECT setval(pg_get_serial_sequence($1, 'svti_jobs_id'), 9999999999999999, false)", [TABLE]);
+		for (let i = 0; i < 3; i++) await jobs.enqueue('work', i);
+		const [a, b, c] = await jobs.claim('work', { batchSize: 3 });
+		const before = await Promise.all([read(a.id), read(b.id)]);
+		const mismatches = [{ id: a.id, claimToken: b.claimToken }, { id: b.id, claimToken: a.claimToken }];
+		expect(await jobs[method](mismatches, 1000)).toBe(0);
+		const valid = { id: '00' + c.id, claimToken: c.claimToken.toUpperCase() };
+		const mixed = [...mismatches, { id: c.id, claimToken: a.claimToken }, valid, valid,
+			{ id: c.id, claimToken: b.claimToken }];
+		expect(await jobs[method](mixed, 1000)).toBe(1);
+		expect(await Promise.all([read(a.id), read(b.id)])).toEqual(before);
+		expect(await jobs.complete([b, a])).toBe(2);
 	});
 
 	it('serializes concurrent acknowledgements so one mutation owns the outcome', async () => {
