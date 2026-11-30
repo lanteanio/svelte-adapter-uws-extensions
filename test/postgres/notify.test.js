@@ -199,6 +199,58 @@ describe('postgres notify bridge', () => {
 		if (bridge) await bridge.deactivate();
 	});
 
+	describe('source gap recovery', () => {
+		it('keeps recovery local and scoped to previously observed concrete application topics', async () => {
+			vi.useFakeTimers();
+			try {
+				const replica = mockCluster().createReplica();
+				bridge = createNotifyBridge(replica, { channel: 'changes', reconnectInterval: 10, allowSystemTopics: true });
+				await bridge.activate(platform);
+				replica._simulate('changes', JSON.stringify({ topic: '@t/a/items', event: 'changed' }));
+				replica._simulate('changes', JSON.stringify({ topic: '__private', event: 'changed' }));
+				replica._simulate('changes', JSON.stringify({ topic: 'other', event: '__realtime.gap', data: { source: 'foreign' } }));
+				expect(platform.published.map(item => item.topic)).toEqual(['@t/a/items', '__private']);
+				replica._killConnection();
+				await vi.advanceTimersByTimeAsync(50);
+				const notices = platform.published.filter(item => item.event === '__realtime.gap');
+				expect(notices).toEqual([{ topic: '@t/a/items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { relay: false, seq: false, jitterMs: 1000 } }]);
+			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
+		});
+
+		it('retries refused topics across bounded turns and suppresses duplicates and malformed provider entries', async () => {
+			vi.useFakeTimers();
+			try {
+				const replica = mockCluster().createReplica();
+				const topics = Array.from({ length: 270 }, (_, i) => '@t/a/items/' + i);
+				const provider = vi.fn().mockRejectedValueOnce(new Error('catalog unavailable')).mockResolvedValue([...topics, topics[0], '__realtime', null]);
+				bridge = createNotifyBridge(replica, { channel: 'changes', multiListener: 'advisory', lockId: 321, gapTopics: provider });
+				const calls = [];
+				platform.publish = (topic, event, data, options) => { calls.push({ topic, event, data, options }); return topic !== topics[0]; };
+				await bridge.activate(platform);
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(provider).toHaveBeenCalledTimes(2);
+				expect(calls.filter(call => call.topic === topics[0])).toHaveLength(5);
+				expect(calls.filter(call => call.topic !== topics[0]).map(call => call.topic)).toEqual(topics.slice(1));
+				expect(calls[0]).toEqual({ topic: topics[0], event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'leader-handover' }, options: { seq: false, jitterMs: 1000 } });
+			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
+		});
+
+		it('cancels a late catalog result on deactivate', async () => {
+			vi.useFakeTimers();
+			try {
+				let resolve;
+				const provider = vi.fn(() => new Promise(yes => { resolve = yes; }));
+				bridge = createNotifyBridge(mockCluster().createReplica(), { channel: 'changes', multiListener: 'advisory', lockId: 321, gapTopics: provider });
+				await bridge.activate(platform);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(provider).toHaveBeenCalledTimes(1);
+				await bridge.deactivate(); resolve(['private-previous-tenant']);
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(platform.published).toHaveLength(0);
+			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
+		});
+	});
+
 	describe('createNotifyBridge', () => {
 		it('throws if channel is missing', () => {
 			expect(() => createNotifyBridge(client)).toThrow('non-empty string');

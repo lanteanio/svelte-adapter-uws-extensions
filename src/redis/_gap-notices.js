@@ -1,11 +1,7 @@
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 
-/**
- * The adapter's reserved event for an external-source delivery gap
- * (its PROTOCOL.md section 4.1): subscribers of the envelope's topic may have
- * missed events, so a receiver drops its resume offsets and loads fresh state.
- */
-export const GAP_EVENT = '__realtime.gap';
+import { GAP_EVENT } from '../shared/source-gap.js';
+export { GAP_EVENT };
 
 // A round of notices waits this long for further losses to merge into it, and
 // two rounds are at least GAP_MIN_SPACING_MS apart. Every notice makes its

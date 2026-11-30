@@ -15,6 +15,8 @@ import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboar
 import { onPgShutdown } from './_client-lifecycle.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { pgFailure } from './_breaker.js';
+import { createNotifyGaps } from './_notify-gaps.js';
+import { GAP_EVENT } from '../shared/source-gap.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid } from '../shared/runtime.js';
 import { ConnectionError } from '../shared/errors.js';
@@ -36,6 +38,7 @@ import { defineOptions, option } from '../shared/options.js';
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
  *   Defaults to JSON.parse expecting { topic, event, data }.
+ * @property {string[] | (() => string[] | Promise<string[]>)} [gapTopics] - Concrete application topics the channel can affect across all workers. The provider runs after LISTEN resumes.
  * @property {boolean} [autoReconnect=true] - Reconnect on connection loss
  * @property {number} [reconnectInterval=3000] - Reconnect baseline in ms; retries are jittered from this value up to twice it
  * @property {'all' | 'advisory'} [multiListener='all'] -
@@ -116,6 +119,7 @@ const validateOptions = defineOptions({
 }, {
 	channel: option.known,
 	parse: option.known,
+	gapTopics: option.known,
 	autoReconnect: option.boolean,
 	reconnectInterval: option.known,
 	multiListener: option.known,
@@ -207,6 +211,8 @@ export function createNotifyBridge(client, options) {
 	/** @type {ReturnType<typeof setInterval> | null} */
 	let pollTimer = null;
 	let isLeader = false;
+	let listened = false;
+	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null);
 	let stopDashboard = null;
 	function startDashboard() {
 		if (stopDashboard) return;
@@ -263,10 +269,11 @@ export function createNotifyBridge(client, options) {
 			const result = parse(msg.payload, msg.channel);
 			parsed = true;
 			if (result && activePlatform) {
-				if (!validator.acceptEnvelope(result.topic, result.event)) {
+				if (result.event === GAP_EVENT || !validator.acceptEnvelope(result.topic, result.event)) {
 					mParseErrors?.inc({ channel });
 					return;
 				}
+				gaps.observe(result.topic);
 				// In advisory mode, only the leader receives notifications;
 				// it must publish *with* relay so the bus fans out to
 				// non-leader replicas. In 'all' mode every instance has
@@ -337,6 +344,7 @@ export function createNotifyBridge(client, options) {
 
 	function handleError(entry, error) {
 		if (!current(entry) || entry.failed) return;
+		gaps.cancel();
 		entry.failed = true;
 		entry.failureError = error;
 		b?.failure(error);
@@ -452,6 +460,9 @@ export function createNotifyBridge(client, options) {
 						if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 						entry.listening = true;
 						isLeader = true;
+						// A fresh leader cannot distinguish first deployment from a
+						// predecessor already gone. Use the same recovery gate for both.
+						gaps.recovered('leader-handover');
 					}
 				}
 			} else if (!entry.listening) {
@@ -459,6 +470,8 @@ export function createNotifyBridge(client, options) {
 				await waitEntry(entry, entry.client.query(`LISTEN ${quotedChannel}`));
 				if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 				entry.listening = true;
+				if (listened) gaps.recovered('reconnect');
+				listened = true;
 			}
 			if (current(entry)) b?.success();
 		} catch (error) {
@@ -466,7 +479,7 @@ export function createNotifyBridge(client, options) {
 			// configuration error that repeats on every reconnect) are not a
 			// dependency verdict; the finally block returns a half-open lease.
 			if (!entry?.failed && active && generation === epoch && error?.code !== 'PG_NOTIFY_SESSION_UNSTABLE') pgFailure(b, error);
-			if (conn === entry) { conn = null; isLeader = false; }
+			if (conn === entry) { gaps.cancel(); conn = null; isLeader = false; }
 			await closeEntry(entry);
 			throw error;
 		} finally {
@@ -477,6 +490,7 @@ export function createNotifyBridge(client, options) {
 	}
 
 	function stopAfterFailure() {
+		gaps.cancel();
 		active = false;
 		activePlatform = null;
 		activeTracing = false;
@@ -529,6 +543,7 @@ export function createNotifyBridge(client, options) {
 	}
 
 	function deactivate() {
+		gaps.clear();
 		stopDashboard?.();
 		stopDashboard = null;
 		if (deactivating) return deactivating;
@@ -560,6 +575,7 @@ export function createNotifyBridge(client, options) {
 		async activate(platform) {
 			if (deactivating) await deactivating;
 			startDashboard();
+			if (active && activePlatform !== platform) gaps.clear();
 			activePlatform = platform;
 			activeTracing = traceEnabled(platform);
 			if (active) {

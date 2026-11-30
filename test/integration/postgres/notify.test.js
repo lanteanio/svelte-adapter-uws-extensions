@@ -57,6 +57,24 @@ describe('postgres notify bridge (integration)', () => {
 		await client.end();
 	});
 
+	it('signals each declared topic after its real LISTEN session reconnects', async () => {
+		let listener;
+		const tracked = { ...client, createClient() { listener = client.createClient(); return listener; } };
+		const channel = 'inttest_gap_reconnect';
+		const topics = ['@t/acme/products', '@t/acme/prices'];
+		bridge = createNotifyBridge(tracked, { channel, gapTopics: topics, reconnectInterval: 300 });
+		await bridge.activate(platform);
+		expect(platform.published).toEqual([]);
+		const original = listener;
+		await original.end();
+		await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: topics[0], event: 'missed' })]);
+		await waitFor(() => platform.published.length === 2, 4000);
+		expect(listener).not.toBe(original);
+		expect(platform.published).toEqual(topics.map(topic => ({ topic, event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { seq: false, relay: false, jitterMs: 1000 } })));
+		await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: topics[0], event: 'restored' })]);
+		await waitFor(() => platform.published.some(item => item.event === 'restored'));
+	});
+
 	it('forwards a NOTIFY from a separate connection to platform.publish()', async () => {
 		bridge = createNotifyBridge(client, { channel: 'inttest_changes' });
 		await bridge.activate(platform);
@@ -255,6 +273,31 @@ describe('postgres notify bridge (integration)', () => {
 			expect(follower.platform.published[0]).toMatchObject({
 				topic: 't', event: 'after-failover', data: { n: 2 }
 			});
+		});
+
+		it('offers a relayed gap for peer-only topics when a follower acquires its first LISTEN', async () => {
+			const channel = 'inttest_gap_handover';
+			const first = makeAdvisoryBridge(channel);
+			await first.bridge.activate(first.platform);
+			const offered = [];
+			const follower = createNotifyBridge(client, {
+				channel, lockId, multiListener: 'advisory', pollInterval: 250,
+				gapTopics: () => ['@t/a/remote', '@t/b/remote']
+			});
+			bridges.push(follower);
+			const remote = mockPlatform();
+			remote.publish = (topic, event, data, options) => {
+				offered.push({ topic, event, data, options });
+				return topic !== '@t/a/remote' || offered.filter(item => item.topic === topic).length > 1;
+			};
+			await follower.activate(remote);
+			expect(offered).toEqual([]);
+			await first.bridge.deactivate();
+			await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: '@t/b/remote', event: 'missed' })]);
+			await waitFor(() => offered.length === 3);
+			expect(offered.map(item => item.topic)).toEqual(['@t/a/remote', '@t/b/remote', '@t/a/remote']);
+			for (const item of offered) expect(item).toMatchObject({ event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'leader-handover' }, options: { seq: false, jitterMs: 1000 } });
+			expect(offered.every(item => item.options.relay !== false)).toBe(true);
 		});
 
 		it('a single-bridge cluster keeps working: no follower needed', async () => {

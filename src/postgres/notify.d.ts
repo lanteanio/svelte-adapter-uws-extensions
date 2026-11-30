@@ -26,6 +26,13 @@ export interface NotifyBridgeOptions {
 	 */
 	parse?: (payload: string, channel: string) => NotifyEnvelope | null;
 
+	/**
+	 * All concrete application topics this channel can affect, including topics
+	 * served only by other workers. A provider can fetch the current list after
+	 * LISTEN resumes. Without it, the bridge remembers up to 8192 topics it saw.
+	 */
+	gapTopics?: readonly string[] | (() => readonly string[] | Promise<readonly string[]>);
+
 	/** Reconnect on connection loss. @default true */
 	autoReconnect?: boolean;
 
