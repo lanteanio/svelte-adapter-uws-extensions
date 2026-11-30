@@ -10,7 +10,7 @@ const record = (over = {}) => ({ webhookId: 'hook', topic: 'room', event: 'event
 describe('postgres dead-letter capture keys', () => {
 	let client, other, stores = [];
 	const open = (options = {}, on = client) => { const store = createDeadLetter(on, { table, cleanupInterval: 0, ...options }); stores.push(store); return store; };
-	const column = async (id, name) => (await client.query(`SELECT ${name} FROM ${table} WHERE svti_dead_letter_id = $1`, [id])).rows[0]?.[name];
+	const column = async (id, name) => (await client.query(`SELECT ${name} FROM ${table} WHERE ${table}_id = $1`, [id])).rows[0]?.[name];
 	beforeAll(() => {
 		client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
 		other = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
@@ -64,7 +64,7 @@ describe('postgres dead-letter capture keys', () => {
 		expect(await store.get(replacement)).toBeNull();
 		expect(await store.add(record({ key: 'k1', data: { author: 'u2' } }))).not.toBe(replacement);
 		const old = await store.add(record({ key: 'k2', data: { author: 'u2' } }));
-		await client.query(`UPDATE ${table} SET failed_at = failed_at - 3600000 WHERE svti_dead_letter_id = $1`, [old]);
+		await client.query(`UPDATE ${table} SET failed_at = failed_at - 3600000 WHERE ${table}_id = $1`, [old]);
 		expect(await store.add(record({ key: 'k2', data: { author: 'u2' } }))).not.toBe(old);
 		for (const key of ['k3', 'k4', 'k5']) await store.add(record({ key, data: { author: 'u2' } }));
 		expect(await store.count()).toBeLessThanOrEqual(2);

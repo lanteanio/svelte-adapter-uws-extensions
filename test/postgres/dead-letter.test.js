@@ -782,7 +782,7 @@ describe('postgres dead-letter keyed writes', () => {
 			return query(sql, values);
 		};
 		await expect(store.add(rec({ key: 'absent' }))).rejects.toThrow('database unavailable');
-		expect(breaker.state).toBe('degraded');
+		expect(breaker.state).toBe('broken');
 	});
 
 	it.each(['retention', 'write'])('settles a hanging %s at the write deadline', async phase => {

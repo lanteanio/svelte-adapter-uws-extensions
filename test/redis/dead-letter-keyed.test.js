@@ -155,12 +155,21 @@ describe('redis dead-letter keyed captures', () => {
 			timers: { set: (cb, ms) => { if (ms === 5000) fire = cb; return 1; }, clear: () => {} }
 		});
 		const store = createDeadLetter(client, { forgetUserId: byAuthor });
-		client.redis.time = () => new Promise(() => {});
+		const reached = Promise.withResolvers();
+		const clockReply = Promise.withResolvers();
+		const define = client.redis.defineCommand.bind(client.redis);
+		client.redis.defineCommand = (name, spec) => {
+			if (!spec.lua.startsWith('-- DLQ_FENCE_CLOCK')) return define(name, spec);
+			client.redis[name] = () => { reached.resolve(); return clockReply.promise; };
+		};
 		const pending = store.add(rec({ key: 'k1' }));
-		await Promise.resolve();
+		await reached.promise;
+		clockMs += 5000;
 		expect(typeof fire).toBe('function');
 		fire();
 		await expect(pending).rejects.toMatchObject({ name: 'TimeoutError', code: 'OPERATION_TIMEOUT' });
+		clockReply.resolve([clockMs, null, null]);
+		await new Promise(resolve => setImmediate(resolve));
 		expect(await store.count()).toBe(0);
 	});
 });
