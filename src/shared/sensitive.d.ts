@@ -79,6 +79,9 @@ export const STRIP_MAX_NODES: number;
  * - **Query-string passwords** (`postgres://host/db?password=hunter2`).
  *   Case-insensitive match on decoded `password` / `pass` / `pwd` keys;
  *   the value runs to the next `&` or `#`, or to the end of the string.
+ * - **Redis addresses without a scheme.** Protocol-relative and bare hosts
+ *   support userinfo and query passwords. An absolute Unix socket path
+ *   uses query options directly, so only an ampersand ends its password.
  * - **Every URL in the string.** Whole messages and whole stack traces are
  *   valid input and routinely carry the DSN more than once. The scan does
  *   not stop at whitespace or punctuation, since pg and ioredis accept both

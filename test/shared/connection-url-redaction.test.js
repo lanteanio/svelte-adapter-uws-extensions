@@ -33,12 +33,42 @@ function acceptedPasswords(protocol, query) {
 const corpus = ['postgres', 'redis'].flatMap(protocol =>
 	[false, true].flatMap(query => acceptedPasswords(protocol, query)));
 
+const redisAddresses = [
+	['//user:credential[tail@[::1]:6379/2', '//user:***@[::1]:6379/2', 'credential[tail'],
+	['user:credential @tail@localhost:6379', 'user:***@localhost:6379', 'credential @tail'],
+	['user: credential suffix@host', 'user:***@host', ' credential suffix'],
+	[':credential@localhost', ':***@localhost', 'credential'],
+	['//host:6379/2?password=credential suffix&db=2', '//host:6379/2?password=***&db=2', 'credential suffix'],
+	['cache:6379?db=2&%70assword=credential suffix#fragment', 'cache:6379?db=2&%70assword=***#fragment', 'credential suffix'],
+	['cache?password=credential&db=2', 'cache?password=***&db=2', 'credential'],
+	['[::1]:6379?password=credential&db=2', '[::1]:6379?password=***&db=2', 'credential'],
+	['/run/redis.sock?db=2&password=credential#suffix&x=1', '/run/redis.sock?db=2&password=***&x=1', 'credential#suffix'],
+	['/tmp/with space/redis.sock?db=2&password=credential#suffix', '/tmp/with space/redis.sock?db=2&password=***', 'credential#suffix'],
+	['/tmp/socket?db=example?arg=1#data&password=credential#suffix', '/tmp/socket?db=example?arg=1#data&password=***', 'credential#suffix'],
+	['/tmp/a#b?first=x#y&pass%77ord=credential suffix', '/tmp/a#b?first=x#y&pass%77ord=***', 'credential suffix']
+];
+for (const [dsn] of redisAddresses) corpus.push({ dsn });
+
 afterEach(() => {
 	setOperationalEventSink(null);
 	vi.restoreAllMocks();
 });
 
 describe('connection password delimiters', () => {
+	it('recognizes the network addresses and socket query strings the Redis driver accepts', () => {
+		for (const [dsn, expected, password] of redisAddresses) {
+			const driver = new Redis(dsn, { lazyConnect: true });
+			try { expect(driver.options.password).toBe(password); }
+			finally { driver.disconnect(); }
+			expect(redactConnectionUrl('connection failed ' + dsn)).toBe('connection failed ' + expected);
+			expect(JSON.parse(redactConnectionUrl(JSON.stringify({ dsn, status: 'failed' })))).toEqual({ dsn: expected, status: 'failed' });
+		}
+		for (const other of ['connection failed; please email ops@example.org', 'retry localhost:6379 after 2 seconds',
+			'could not read /run/redis.sock', 'password=public label', 'how? password=an example', 'retry? pass=disabled']) {
+			expect(redactConnectionUrl(other)).toBe(other);
+		}
+	});
+
 	it('removes every printable delimiter accepted by each driver', () => {
 		for (const protocol of ['postgres', 'redis']) {
 			for (const query of [false, true]) {

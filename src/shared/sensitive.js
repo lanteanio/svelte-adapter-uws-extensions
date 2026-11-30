@@ -237,7 +237,7 @@ export function redactConnectionUrl(url) {
 		}
 		scan = chars.join('');
 	}
-	if (!scan.includes('://')) return url;
+	if (!scan.includes('@') && !scan.includes('?')) return url;
 
 	// Collect ranges on the original scan before removing anything. A query
 	// password can contain another apparent URL, whose own password must also
@@ -256,25 +256,77 @@ export function redactConnectionUrl(url) {
 		else ranges.push([start, end]);
 	}
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
+	let token = 0, lastColon = -1, lastQuestion = -1;
+	let socketPath = false, socketQuery = false, socketField = -1, nextAmp = -1;
+	let authorityEnd = -1, lastAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
-		if (char === ':' && scan[i + 1] === '/' && scan[i + 2] === '/') {
-			active = true;
-			// A scheme inside a query value cannot end the enclosing query.
-			// Its own first ? can also introduce an embedded URL's query.
-			pendingQuery = true;
-			fragment = false;
-			field = -1;
-			let colon = -1, at = -1;
-			for (let j = i + 3; j < scan.length; j++) {
-				const part = scan[j];
-				if (part === '/' || part === '?' || part === '#') break;
-				if (part === ':' && colon === -1) colon = j;
-				if (part === '@') at = j;
+		const scheme = char === ':' && scan.startsWith('//', i + 1);
+		const relative = char === '/' && scan[i + 1] === '/' && (i === token || scan[i - 1] === '[');
+		if (char === '/' && i === token && !relative) socketPath = true;
+		// ioredis also accepts user:password@host without a scheme. An
+		// address can begin at a token boundary inside a driver message.
+		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
+			? scan.slice(token, i) : null;
+		const bare = name !== null && /^[^:/?#@\s]*$/.test(name);
+		if (char === ':') lastColon = i;
+		if (scheme || relative || bare) {
+			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
+			// Several apparent starts can share an authority in free text.
+			// Locate its last @ once, even for a long string of such starts.
+			if (start >= authorityEnd) {
+				authorityEnd = start;
+				lastAt = -1;
+				while (authorityEnd < scan.length && !'/#?'.includes(scan[authorityEnd])) {
+					if (scan[authorityEnd] === '@') lastAt = authorityEnd;
+					authorityEnd++;
+				}
 			}
-			if (colon !== -1 && at > colon + 1) hide(colon + 1, at);
-			continue;
+			if (scheme || relative || (lastAt >= start && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
+				if (bare) hide(i + 1, lastAt);
+				else if (lastAt >= start) {
+					const colon = scan.slice(start, lastAt).indexOf(':');
+					if (colon !== -1) hide(start + colon + 1, lastAt);
+				}
+				active = true;
+				pendingQuery = true;
+				fragment = false;
+				field = -1;
+				if (scheme || relative) socketPath = false;
+			}
+		}
+
+		if (char === '?') {
+			// A bare host, a host with a port or path, and an absolute Unix
+			// socket path can all introduce Redis query options. Check the
+			// address immediately before ?, leaving standalone prose alone.
+			const address = lastQuestion < token ? scan.slice(token, i) : '';
+			if (socketPath) {
+				socketQuery = true;
+				socketField = i + 1;
+				socketPath = false;
+			}
+			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d+)?(?:\/[^?#]*)?$/i.test(address)) {
+				active = true;
+				pendingQuery = true;
+				fragment = false;
+			}
+			lastQuestion = i;
+		}
+		if (/[\s('"=,;{<>|]/.test(char)) token = i + 1;
+		// Socket options are parsed with URLSearchParams directly. Only
+		// the first ? and subsequent & delimit fields, and # is data.
+		if (socketQuery && char === '&') socketField = i + 1;
+		else if (socketField !== -1 && char === '=') {
+			if (isPasswordParameter(scan.slice(socketField, i))) {
+				if (nextAmp <= i) {
+					nextAmp = scan.indexOf('&', i + 1);
+					if (nextAmp === -1) nextAmp = scan.length;
+				}
+				hide(i + 1, nextAmp);
+			}
+			socketField = -1;
 		}
 		if (!active) continue;
 		if (char === '#') { fragment = true; query = false; pendingQuery = false; field = -1; }

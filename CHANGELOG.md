@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Connection diagnostics redact credentials in Redis addresses without a scheme, including Unix socket query options.
+
 - PostgreSQL dead-letter `summary()` reads its total, per-topic counts and failure-time bounds from one snapshot. They stay consistent when records are added, deleted or expire during the call.
 - The test platform's `authorizeWireSubscribe()` returns the active policy. After a call with `'strict'`, subsequent calls on that mock return `'strict'` until `reset()`.
 
