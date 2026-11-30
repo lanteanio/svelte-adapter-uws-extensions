@@ -13,6 +13,7 @@ The supported server floor is PostgreSQL 16. The repository integration lane run
 | `postgres` | 16 | Ordinary PostgreSQL connection/pool access. |
 | `postgres/replay` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
 | `postgres/dead-letter` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
+| `postgres/forget-jobs` | 16 | Row locks, transaction advisory locks and serial sequence access; deployment migrations or schema creation for automatic initialization. |
 | `postgres/alarm-store` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
 | `postgres/idempotency` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
 | `postgres/tasks` | 16 | Table/index access and `SKIP LOCKED`; run the complete versioned migration before disabling automatic migration. |
@@ -321,7 +322,7 @@ const jobs = createJobQueue(runtime, { autoMigrate: false });
 await postgresReadiness(runtime, [jobs]);
 ```
 
-`store` is one of `replay`, `idempotency`, `jobs`, `tasks`, `dead-letter` or
+`store` is one of `replay`, `idempotency`, `jobs`, `tasks`, `forget-jobs`, `dead-letter` or
 `alarm-store`; `table` defaults to the documented store table. Keep the same
 table names and `search_path` in deployment and runtime. Grant the runtime role
 schema USAGE and required table DML, plus USAGE or UPDATE on serial sequences;

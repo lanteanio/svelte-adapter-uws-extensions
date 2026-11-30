@@ -69,7 +69,7 @@ export interface PgClient {
  */
 export function createPgClient(options: PgClientOptions): PgClient;
 
-export type PostgresStore = 'replay' | 'idempotency' | 'jobs' | 'tasks' | 'dead-letter' | 'alarm-store';
+export type PostgresStore = 'replay' | 'idempotency' | 'jobs' | 'tasks' | 'dead-letter' | 'alarm-store' | 'forget-jobs';
 export interface PostgresSchemaOptions {
 	store: PostgresStore;
 	/** Defaults to the corresponding store factory's table name. */

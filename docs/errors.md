@@ -481,7 +481,7 @@ the stable ID tag on the line):
 - **Automatic recovery:** None for the removed job; pending and failed work is retained.
 - **Next action:** Reconcile the opaque job reference with the erasure request log, finish any remaining erasure work and increase capacity or resolve exhausted jobs before they accumulate.
 - **Runtime help:** `docs/errors.md#extensions-err-forget-job-evicted`
-- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js)
+- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js), [src/postgres/forget-jobs.js](../src/postgres/forget-jobs.js)
 
 <a id="extensions-err-forget-job-maintenance"></a>
 ## `EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE`
@@ -493,7 +493,7 @@ the stable ID tag on the line):
 - **Automatic recovery:** The next operation or periodic maintenance pass retries bounded pruning while the store is open.
 - **Next action:** Check backend connectivity, grants, script permissions and lock contention. Restore access and confirm maintenance succeeds before relying on the physical collection bound.
 - **Runtime help:** `docs/errors.md#extensions-err-forget-job-maintenance`
-- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js)
+- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js), [src/postgres/forget-jobs.js](../src/postgres/forget-jobs.js)
 
 <a id="extensions-err-clock-skew-sample"></a>
 ## `EXTENSIONS-ERR-CLOCK-SKEW-SAMPLE`

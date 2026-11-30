@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
-const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms' };
+const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs' };
 const text = (name, required = false) => [name, 'text', required];
 const timestamp = (name, required = false, fallback) => [name, 'timestamp with time zone', required, fallback];
 const json = (name) => [name, 'jsonb', false];
@@ -41,6 +41,19 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 		main.primary = [primary]; main.additions = ['request_id', 'traceparent', 'tracestate', 'user_id'];
 		main.indexes = [index('user', ['user_id']), index('running_fence', ['fence_expires_at'], "status = 'running'"), index('terminal_updated', ['updated_at'], "status IN ('committed', 'failed')")];
 		main.checks = [check('status', "status = 'pending' OR status = 'running' OR status = 'committed' OR status = 'failed'"), check('attempts', 'attempts >= 0')];
+	} else if (store === 'forget-jobs') {
+		main.columns = [text('job_key', true), text('id', true), ['sequence', 'bigint', true, 'serial'], ['created_order', 'bigint', true],
+			text('user_id_hash'), text('tenant_id'), text('user_id'), text('cascade'), ['shared','text',false,"'[]'::text"], text('status',true),
+			['attempts','bigint',true,'1'], ['created_at','bigint',true], ['updated_at','bigint',true], ['completed_at','bigint',false], ['retry_at','double precision',false],
+			['rows_affected','double precision',true,'0'], text('error'), ['cancel_requested','boolean',true,'false'], text('cancelled_run_id'), text('lease_run_id'), ['lease_until','double precision',true,'0']];
+		main.primary = ['job_key'];
+		main.indexes = [index('created',['created_at','created_order']), index('status_created',['status','created_at','created_order']),
+			index('pending_due',['lease_until','created_at','created_order'], "status = 'pending'"), index('failed_due',['retry_at','created_at','created_order'], "status = 'failed'"),
+			index('cancelled',['lease_until'], 'cancel_requested'), index('terminal',['updated_at','sequence'], "status IN ('completed','abandoned')")];
+		main.checks = [check('status', "status IN ('pending','failed','exhausted','completed','abandoned')"), check('attempts','attempts >= 1'),
+			check('released', "lease_run_id IS NOT NULL OR lease_until = 0"), check('cancelled_run', "cancelled_run_id IS NULL OR status = 'abandoned'"),
+			check('cancel_privacy', 'cancel_requested = false OR (user_id IS NULL AND user_id_hash IS NULL AND cascade IS NULL)'),
+			check('terminal_privacy', "(status = 'pending' OR status = 'failed' OR status = 'exhausted') OR (user_id IS NULL AND user_id_hash IS NULL AND cascade IS NULL AND shared IS NULL AND lease_run_id IS NULL AND lease_until = 0)"), check('open_steps', "status = 'completed' OR status = 'abandoned' OR shared IS NOT NULL")];
 	} else if (store === 'dead-letter') {
 		main.columns = [[primary, 'bigint', true, 'serial'], text('webhook_id'), text('topic', true), text('event'), json('data'), integer('attempts'), text('error'), ['failed_at', 'bigint', true], text('user_id')];
 		main.primary = [primary]; main.additions = ['user_id'];

@@ -282,6 +282,14 @@
 			"status": "Supported API"
 		},
 		{
+			"path": "./postgres/forget-jobs",
+			"goal": "Persist erasure intents and resume shared steps",
+			"backend": "Postgres",
+			"heading": "Right to erasure (`live.forget` durable layer)",
+			"prerequisites": "Postgres 16+ and migrated erasure job tables",
+			"status": "Supported API"
+		},
+		{
 			"path": "./postgres/idempotency",
 			"goal": "Cache completed operation results",
 			"backend": "Postgres",

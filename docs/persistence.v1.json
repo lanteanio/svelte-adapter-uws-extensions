@@ -307,6 +307,63 @@
 				]
 			],
 			"restoreGroup": "postgres-alarms"
+		},
+		{
+			"id": "forget-jobs",
+			"table": "svti_forget_jobs",
+			"columns": {
+				"job_key": "text",
+				"id": "text",
+				"sequence": "bigint",
+				"created_order": "bigint",
+				"user_id_hash": "text",
+				"tenant_id": "text",
+				"user_id": "text",
+				"cascade": "text",
+				"shared": "text",
+				"status": "text",
+				"attempts": "bigint",
+				"created_at": "bigint",
+				"updated_at": "bigint",
+				"completed_at": "bigint",
+				"retry_at": "double precision",
+				"rows_affected": "double precision",
+				"error": "text",
+				"cancel_requested": "boolean",
+				"cancelled_run_id": "text",
+				"lease_run_id": "text",
+				"lease_until": "double precision"
+			},
+			"indexColumns": [
+				[
+					"job_key"
+				],
+				[
+					"created_at",
+					"created_order"
+				],
+				[
+					"status",
+					"created_at",
+					"created_order"
+				],
+				[
+					"lease_until",
+					"created_at",
+					"created_order"
+				],
+				[
+					"retry_at",
+					"created_at",
+					"created_order"
+				],
+				[
+					"updated_at",
+					"sequence"
+				]
+			],
+			"serialColumn": "sequence",
+			"restoreGroup": "postgres-forget-jobs"
 		}
 	],
 	"redis": [

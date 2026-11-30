@@ -366,7 +366,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		consequence: 'That exhausted job can no longer be resumed from this collection. The new intent remains durable.',
 		automaticRecovery: 'None for the removed job; pending and failed work is retained.',
 		nextAction: 'Reconcile the opaque job reference with the erasure request log, finish any remaining erasure work and increase capacity or resolve exhausted jobs before they accumulate.',
-		sources: ['src/redis/forget-jobs.js'], anchor: 'extensions-err-forget-job-evicted'
+		sources: ['src/redis/forget-jobs.js', 'src/postgres/forget-jobs.js'], anchor: 'extensions-err-forget-job-evicted'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE,
@@ -376,7 +376,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		consequence: 'Expired terminal metadata can remain physically stored. Reads still apply logical retention and active erasure work remains available.',
 		automaticRecovery: 'The next operation or periodic maintenance pass retries bounded pruning while the store is open.',
 		nextAction: 'Check backend connectivity, grants, script permissions and lock contention. Restore access and confirm maintenance succeeds before relying on the physical collection bound.',
-		sources: ['src/redis/forget-jobs.js'], anchor: 'extensions-err-forget-job-maintenance'
+		sources: ['src/redis/forget-jobs.js', 'src/postgres/forget-jobs.js'], anchor: 'extensions-err-forget-job-maintenance'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.CLOCK_SKEW_SAMPLE,

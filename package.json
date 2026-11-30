@@ -85,6 +85,10 @@
 			"types": "./src/postgres/replay.d.ts",
 			"default": "./src/postgres/replay.js"
 		},
+		"./postgres/forget-jobs": {
+			"types": "./src/postgres/forget-jobs.d.ts",
+			"default": "./src/postgres/forget-jobs.js"
+		},
 		"./postgres/dead-letter": {
 			"types": "./src/postgres/dead-letter.d.ts",
 			"default": "./src/postgres/dead-letter.js"

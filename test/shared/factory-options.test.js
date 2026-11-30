@@ -48,6 +48,7 @@ import { createTaskRunner } from '../../src/postgres/tasks.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { createDeadLetter as createPgDeadLetter } from '../../src/postgres/dead-letter.js';
+import { createForgetJobStore as createPgForgetJobStore } from '../../src/postgres/forget-jobs.js';
 import { postgresMigrations, migrate, validateSchema } from '../../src/postgres/migrations.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { createDegradationPolicy } from '../../src/shared/degradation.js';
@@ -334,6 +335,9 @@ const cases = [
 	['createDeadLetter', (o) => createPgDeadLetter(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['TTLms', 'ttlMs'],
 		[[{ autoMigrate: 1 }, 'postgres dead-letter: autoMigrate must be true or false']],
 		[{ breaker: null }, { metrics: null }]],
+	['createForgetJobStore', (o) => createPgForgetJobStore(pg, { autoMigrate: false, ...o }), ['automigrate', 'autoMigrate'],
+		[[{ autoMigrate: 'false' }, 'postgres forget jobs: autoMigrate must be true or false']],
+		[{ max: null }, { max: 1 }]],
 	['postgresMigrations', (o) => postgresMigrations({ store: 'jobs', ...o }), ['tabel', 'table'], [], [{}]],
 	['createCircuitBreaker', (o) => createCircuitBreaker(o), ['resettimeout', 'resetTimeout'],
 		[[{ resetTimeout: MAX + 1 }, overflow('circuit breaker: resetTimeout')], [{ onStateChange: 'log' }, 'circuit breaker: onStateChange must be a function']],

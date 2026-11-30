@@ -120,6 +120,20 @@
 				"version 4: attempt BIGINT NOT NULL DEFAULT 1 on schedules; svti_alarms_executions retains claimed and failed attempts keyed by (topic, generation), with a byte-order (COLLATE \"C\") topic index for paging"
 			],
 			"rollbackLimit": "Stop topic-only writers before generation migration. Retain alarm rows, generation authority, retained executions and ledger together; reconcile pending alarms, retained executions and effects before changing schedulers."
+		},
+		{
+			"subpath": "postgres/forget-jobs",
+			"tables": [
+				"svti_forget_jobs"
+			],
+			"initialization": "first store operation or ready()",
+			"ready": true,
+			"changeClass": "new store",
+			"additions": [
+				"version 1: durable erasure intent, JSON-text identities, server-clock lease, insertion and settlement sequence, retry and cancellation state; indexes for creation, due work, cancellations and terminal retention",
+				"version 2: status, released lease, cancellation ownership and privacy constraints"
+			],
+			"rollbackLimit": "Stop erasure workers and preserve intents, cancellation ownership, sequence and migration ledger together. Reconcile erasures and external steps before resuming restored work."
 		}
 	],
 	"ledger": {

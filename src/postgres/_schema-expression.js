@@ -3,7 +3,7 @@ export function schemaExpression(source) {
 	if (source == null) return 'none';
 	const input = String(source);
 	const tokens = [];
-	const lexer = /\s+|::(?:text|bigint|integer|character varying)(?:\[\])?|>=|<=|<>|!=|=|>|<|\(|\)|\[|\]|,|'(?:''|[^'])*'|[a-zA-Z_][a-zA-Z0-9_]*|\d+/gy;
+	const lexer = /\s+|::(?:text|bigint|integer|character varying|double precision)(?:\[\])?|>=|<=|<>|!=|=|>|<|\(|\)|\[|\]|,|'(?:''|[^'])*'|[a-zA-Z_][a-zA-Z0-9_]*|\d+/gy;
 	let offset = 0, match;
 	while (offset < input.length) {
 		lexer.lastIndex = offset; match = lexer.exec(input);
