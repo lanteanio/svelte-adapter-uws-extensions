@@ -50,9 +50,11 @@ jobs:
         run: npm run verify:valkey-cluster
       - name: Record the runtime and server images
         if: always()
+        env:
+          TIER: ${{ matrix.tier }}
         run: |
           {
-            echo "### ${{ matrix.tier }} on Node $(node --version)"
+            echo "### $TIER on Node $(node --version)"
             echo
             echo '```'
             # The content digest of every image the tier ran, read from the
