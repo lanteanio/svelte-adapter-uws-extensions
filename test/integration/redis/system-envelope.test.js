@@ -17,8 +17,8 @@ describe('health controls through Redis and the native WebSocket transport', () 
 		const channel = 'inttest-health-envelope:' + randomUUID();
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const degradationPolicy = createDegradationPolicy({
-			mitigation: ['local', { custom: 'degraded' }],
-			recovery: ['local', { custom: 'recovered' }]
+			mitigation: { source: 'local', custom: 'degraded' },
+			recovery: { source: 'local', custom: 'recovered' }
 		});
 		const bus = createPubSubBus(client, { channel, breaker, degradationPolicy });
 		let readyResolve, readyReject;
@@ -49,21 +49,21 @@ describe('health controls through Redis and the native WebSocket transport', () 
 
 			breaker.failure(new Error('synthetic backend fault'));
 			await expect.poll(() => frames.some(frame => frame.event === 'degraded'), { timeout: 5000 }).toBe(true);
-			expect(frames.find(frame => frame.event === 'degraded').data.mitigation).toEqual(['local', { custom: 'degraded' }]);
+			expect(frames.find(frame => frame.event === 'degraded').data.mitigation).toEqual({ source: 'local', custom: 'degraded' });
 			// success() only recovers a probing breaker; reset() is a public transition.
 			breaker.reset();
 			await expect.poll(() => frames.some(frame => frame.event === 'recovered'), { timeout: 5000 }).toBe(true);
-			expect(frames.find(frame => frame.event === 'recovered').data.recovery).toEqual(['local', { custom: 'recovered' }]);
+			expect(frames.find(frame => frame.event === 'recovered').data.recovery).toEqual({ source: 'local', custom: 'recovered' });
 			// Shape checks do not authenticate a publisher with valid Redis access.
 			await publish({ topic: '__realtime', event: 'degraded', data: { at: 2, mitigation: { messageKey: 'service.unavailable' } } });
 			await publish({ topic: '__realtime', event: 'recovered', data: { at: 3, recovery: { refetch: false } } });
 			await expect.poll(() => frames.some(frame => frame.event === 'recovered' && frame.data?.at === 3), { timeout: 5000 }).toBe(true);
 			expect(frames.some(frame => frame.event === 'degraded' && frame.data?.at === 2)).toBe(true);
-			await publish({ topic: '__realtime', event: 'degraded', data: { at: 4, mitigation: ['peer', { custom: 'degraded' }] } });
-			await publish({ topic: '__realtime', event: 'recovered', data: { at: 5, recovery: ['peer', { custom: 'recovered' }] } });
+			await publish({ topic: '__realtime', event: 'degraded', data: { at: 4, mitigation: { source: 'peer', custom: 'degraded' } } });
+			await publish({ topic: '__realtime', event: 'recovered', data: { at: 5, recovery: { source: 'peer', custom: 'recovered' } } });
 			await expect.poll(() => frames.some(frame => frame.event === 'recovered' && frame.data?.at === 5), { timeout: 5000 }).toBe(true);
-			expect(frames.find(frame => frame.event === 'degraded' && frame.data?.at === 4).data.mitigation).toEqual(['peer', { custom: 'degraded' }]);
-			expect(frames.find(frame => frame.event === 'recovered' && frame.data?.at === 5).data.recovery).toEqual(['peer', { custom: 'recovered' }]);
+			expect(frames.find(frame => frame.event === 'degraded' && frame.data?.at === 4).data.mitigation).toEqual({ source: 'peer', custom: 'degraded' });
+			expect(frames.find(frame => frame.event === 'recovered' && frame.data?.at === 5).data.recovery).toEqual({ source: 'peer', custom: 'recovered' });
 		} finally {
 			await bus.deactivate();
 			breaker.destroy();

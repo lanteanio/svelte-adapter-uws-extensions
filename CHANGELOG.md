@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Degradation policies and Redis health controls require a record for non-null mitigation and recovery details. Replace array details with named fields.
+
 - Redis leader `key` and `instanceId`, and cluster clock `leaderKey`, must be strings. Numeric identifiers require explicit conversion.
 
 - **`createCompositeRateLimit` keys a custom `keyBy` result as `createRateLimit` does.** A dimension's result was turned into a string, so plain objects shared the bucket `[object Object]` while arrays and objects with a custom string representation used that representation as their key and `undefined` and `null` were metered with the callers keyed by the strings `'undefined'` and `'null'`. A number is still keyed by its string form. `undefined` and `null` now share one no-key bucket per dimension, apart from those strings: after the upgrade such callers start once with a full allowance, an earlier ban on them no longer applies, the old buckets expire on their own, and `reset`, `ban` and `unban` with the key `'undefined'` or `'null'` address only callers whose `keyBy` returns that string. An object, an array, a function or a symbol is refused: `consume()` and `peek()` reject with `redis composite ratelimit: dimension '<name>' keyBy must return a string (or a number) - got an object.`, before any dimension is counted and whether or not the local floor is enabled. Return one string per caller, joining the parts yourself.

@@ -10,6 +10,8 @@ export function invalidHealthEvents() {
 		['negative timestamp', 'degraded', { at: -1 }],
 		['unknown data field', 'recovered', { at: 1, custom: true }],
 		['wrong detail field', 'degraded', { at: 1, recovery: {} }],
+		['array mitigation', 'degraded', { at: 1, mitigation: [] }],
+		['array recovery', 'recovered', { at: 1, recovery: [{ refetch: true }] }],
 		['primitive mitigation', 'degraded', { at: 1, mitigation: 'invalid' }],
 		['primitive recovery', 'recovered', { at: 1, recovery: 0 }],
 		['wrong streams', 'degraded', { at: 1, mitigation: { streams: [1] } }],

@@ -33,7 +33,7 @@ function validateMessageParams(params, label) {
  */
 export function validatePolicyEnvelope(env, label) {
 	if (env == null) return null;
-	if (typeof env !== 'object') throw new Error('degradation policy: ' + label + ' must be an object or null');
+	if (typeof env !== 'object' || Array.isArray(env)) throw new Error('degradation policy: ' + label + ' must be an object or null');
 	if (env.streams !== undefined && (!Array.isArray(env.streams) || !env.streams.every((s) => typeof s === 'string'))) throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings');
 	if (env.rpcs !== undefined && (!Array.isArray(env.rpcs) || !env.rpcs.every((s) => typeof s === 'string'))) throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings');
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
@@ -70,8 +70,6 @@ export function isHealthEvent(event, data) {
 	if (Object.keys(data).some(key => key !== 'at' && key !== detail)) return false;
 	const value = data[detail];
 	try {
-		// Accept every container the policy factory accepts, arrays included;
-		// the surrounding health data was shape-checked above.
 		validatePolicyEnvelope(value, detail);
 		return true;
 	} catch {

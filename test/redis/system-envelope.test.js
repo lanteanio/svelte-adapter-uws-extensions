@@ -19,8 +19,7 @@ const shapes = {
 
 const policyContainers = [
 	['object', () => ({ custom: 'kept', streams: ['application'] })],
-	['null-prototype object', () => Object.assign(Object.create(null), { custom: 'kept', messageKey: 'service.status' })],
-	['array', () => ['custom', { kept: true }]]
+	['null-prototype object', () => Object.assign(Object.create(null), { custom: 'kept', messageKey: 'service.status' })]
 ];
 
 for (const kind of ['pubsub', 'sharded']) {
@@ -180,14 +179,9 @@ for (const kind of ['pubsub', 'sharded']) {
 }
 
 describe('pubsub owner control topic', () => {
-	it('retains known-field policy bounds on array containers before serialization', () => {
+	it('rejects array policy details before serialization', () => {
 		for (const field of ['mitigation', 'recovery']) {
-			for (const invalid of [
-				{ bannerCopy: 'x'.repeat(2049) }, { streams: [1] }, { retryAfterMs: -1 },
-				{ messageKey: 'x'.repeat(129) }, { messageParams: { x: 'x'.repeat(1025) } }, { refetch: 'yes' }
-			]) {
-				expect(() => createDegradationPolicy({ [field]: Object.assign([], invalid) })).toThrow();
-			}
+			expect(() => createDegradationPolicy({ [field]: [] })).toThrow(field + ' must be an object or null');
 		}
 	});
 
