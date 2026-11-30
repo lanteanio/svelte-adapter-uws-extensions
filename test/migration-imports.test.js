@@ -7,7 +7,6 @@ import {
 	it
 } from 'vitest';
 import {
-	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -17,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { npmCli } from './helpers/npm-cli.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -47,25 +47,8 @@ function run(command, args, cwd = root) {
 	return result;
 }
 
-/**
- * The npm CLI to pack with: the one running this script under npm, else the
- * one installed next to this node binary, so a run from an editor or a bare
- * `vitest` packs the same way `npm test` does.
- */
-function npmCli() {
-	if (process.env.npm_execpath && /npm-cli\.js$/.test(process.env.npm_execpath)) return process.env.npm_execpath;
-	const bin = dirname(process.execPath);
-	return [
-		join(bin, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-		join(bin, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-	].find((path) => existsSync(path)) ?? null;
-}
-
 beforeAll(() => {
-	const npm = npmCli();
-	if (npm === null) {
-		throw new Error('migration import pack test: no npm CLI found next to ' + process.execPath + '; run it through npm test');
-	}
+	const npm = npmCli('migration import pack test');
 	workDir = mkdtempSync(join(tmpdir(), 'extensions-migration-imports-'));
 	const packed = run(
 		process.execPath,

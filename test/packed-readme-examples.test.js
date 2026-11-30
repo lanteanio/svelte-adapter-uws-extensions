@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { inventoryMarkdown } from '../scripts/check-doc-code.js';
+import { npmCli } from './helpers/npm-cli.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
@@ -27,8 +28,8 @@ describe('packed README examples', () => {
 
 	beforeAll(() => {
 		temp = mkdtempSync(join(tmpdir(), 'extensions-readme-'));
-		const npmCli = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
-		const packed = JSON.parse(execFileSync(process.execPath, [npmCli, 'pack', '--json', '--ignore-scripts', '--pack-destination', temp], {
+		const npm = npmCli('packed README examples test');
+		const packed = JSON.parse(execFileSync(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', temp], {
 			cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true
 		}));
 		consumer = join(temp, 'consumer');

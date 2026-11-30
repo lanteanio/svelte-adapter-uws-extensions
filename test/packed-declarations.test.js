@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import ts from 'typescript';
+import { npmCli } from './helpers/npm-cli.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -19,9 +20,7 @@ it('resolves its boot-banner version and typechecks consumers from the packed pa
 	mkdirSync(workRoot, { recursive: true });
 	const work = mkdtempSync(join(workRoot, 'declarations-'));
 	try {
-		const npm = process.env.npm_execpath?.endsWith('npm-cli.js')
-			? process.env.npm_execpath
-			: join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+		const npm = npmCli('packed declarations test');
 		const packed = JSON.parse(run(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', work], root));
 		const installed = join(work, 'node_modules/svelte-adapter-uws-extensions');
 		mkdirSync(installed, { recursive: true });
