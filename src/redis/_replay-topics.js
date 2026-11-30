@@ -82,6 +82,51 @@ local function freshEpoch(epochKey, drawn)
 end
 `;
 
+/**
+ * The generation of a topic with no seq space: a token in
+ * `replay:vacant:{topic}` that the topic's next seq space adopts as its
+ * epoch, so a cursor read while the topic was empty stays current across its
+ * first publish. `create` draws the token when there is none (a draw that
+ * differs from any epoch left behind, as FRESH_EPOCH draws) and refreshes its
+ * TTL; without `create` an absent token answers false, so a read named by a
+ * client never adds a key. Needs FRESH_EPOCH in the same script.
+ */
+export const VACANT_EPOCH = `
+local function vacantEpoch(epochKey, vacantKey, drawn, ttl, create)
+  local token = redis.call('get', vacantKey)
+  if token then
+    if create then redis.call('expire', vacantKey, ttl) end
+    return token
+  end
+  if not create then return false end
+  token = freshEpoch(epochKey, drawn)
+  redis.call('set', vacantKey, token, 'EX', ttl)
+  return token
+end
+`;
+
+/** How long a vacant token lives without a read refreshing it, when the store has no `ttl`. */
+export const VACANT_TTL_SECONDS = 86_400;
+
+/**
+ * A topic's current generation, shared by both Redis buffers: the epoch of its
+ * seq space ('0' for a seq space stored before epochs existed), or its vacant
+ * token when it has none. ARGV[3] '1' draws and stores an absent token; '0'
+ * answers '' for it instead.
+ *
+ * KEYS[1] = seq, KEYS[2] = epoch, KEYS[3] = vacant token
+ * ARGV[1] = drawn epoch, ARGV[2] = vacant token TTL seconds, ARGV[3] = '1' to create
+ */
+export const EPOCH_SCRIPT = `
+-- REPLAY_EPOCH_V1
+${FRESH_EPOCH}
+${VACANT_EPOCH}
+if redis.call('exists', KEYS[1]) == 1 then
+  return redis.call('get', KEYS[2]) or '0'
+end
+return vacantEpoch(KEYS[2], KEYS[3], ARGV[1], tonumber(ARGV[2]), ARGV[3] == '1') or ''
+`;
+
 /** Server time in ms, read by every script that stamps a use. */
 const NOW_MS = `
 local serverTime = redis.call('time')
@@ -178,7 +223,7 @@ return reply
  * already expired).
  *
  * KEYS[1] = seq, KEYS[2] = sorted-set buffer, KEYS[3] = stream buffer,
- * KEYS[4] = epoch, KEYS[5] = use stamp
+ * KEYS[4] = epoch, KEYS[5] = use stamp, KEYS[6] = vacant token
  * ARGV[1] = registry score the candidate was read with
  */
 const EVICT_SCRIPT = `
@@ -191,7 +236,7 @@ local used = tonumber(redis.call('get', KEYS[5]) or '0') or 0
 if used > seen then
   return {1, used}
 end
-return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5])}
+return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6])}
 `;
 
 /**
@@ -337,9 +382,12 @@ return redis.call('zcard', KEYS[2])
  * Reset a topic's seq space under a new epoch: the buffer is dropped, the
  * counter restarts at 0 (kept, so the next publish continues under this epoch
  * instead of drawing another) and the epoch and use stamp are set. Returns the
- * epoch stored, which differs from the one it replaces.
+ * epoch stored, which differs from the one it replaces. A topic with no seq
+ * space has nothing to reset: it takes its vacant token as the epoch, so a
+ * cursor read while it was empty stays current.
  *
- * KEYS[1] = seq, KEYS[2] = buffer, KEYS[3] = epoch, KEYS[4] = use stamp
+ * KEYS[1] = seq, KEYS[2] = buffer, KEYS[3] = epoch, KEYS[4] = use stamp,
+ * KEYS[5] = vacant token
  * ARGV[1] = drawn epoch (1 .. 2^32 - 1), ARGV[2] = ttl seconds (0 = none)
  */
 const CLEAR_TOPIC_SCRIPT = `
@@ -350,8 +398,9 @@ if ttl == nil or tonumber(ARGV[1]) == nil then
 end
 ${NOW_MS}
 ${FRESH_EPOCH}
-local epoch = freshEpoch(KEYS[3], ARGV[1])
-redis.call('unlink', KEYS[2])
+local epoch = redis.call('exists', KEYS[1]) == 0 and redis.call('get', KEYS[5]) or false
+if not epoch then epoch = freshEpoch(KEYS[3], ARGV[1]) end
+redis.call('unlink', KEYS[2], KEYS[5])
 redis.call('set', KEYS[1], '0')
 redis.call('set', KEYS[3], epoch)
 redis.call('set', KEYS[4], nowMs)
@@ -408,7 +457,8 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		buf: (topic) => client.key('replay:buf:{' + topic + '}'),
 		streambuf: (topic) => client.key('replay:streambuf:{' + topic + '}'),
 		epoch: (topic) => client.key('replay:epoch:{' + topic + '}'),
-		used: (topic) => client.key('replay:used:{' + topic + '}')
+		used: (topic) => client.key('replay:used:{' + topic + '}'),
+		vacant: (topic) => client.key('replay:vacant:{' + topic + '}')
 	};
 
 	// An epoch for a new seq space: random, 1 .. 2^32 - 1 (0 is the baseline
@@ -484,7 +534,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			if (candidates.length === 0) return;
 			const name = evalCachedName(redis, EVICT_SCRIPT);
 			const results = await execMultiSlot(redis, candidates.map(([t, score]) =>
-				[name, 5, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), score]));
+				[name, 6, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t), score]));
 			const settle = [];
 			let moved = false;
 			for (let i = 0; i < candidates.length; i++) {
@@ -567,8 +617,8 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 */
 	async function clearTopic(topic, bufKey, ttl) {
 		await reserve(topic);
-		return Number(await withBreaker(b, () => evalCached(redis, CLEAR_TOPIC_SCRIPT, 4,
-			keys.seq(topic), bufKey, keys.epoch(topic), keys.used(topic), drawEpoch(), ttl)));
+		return Number(await withBreaker(b, () => evalCached(redis, CLEAR_TOPIC_SCRIPT, 5,
+			keys.seq(topic), bufKey, keys.epoch(topic), keys.used(topic), keys.vacant(topic), drawEpoch(), ttl)));
 	}
 
 	return {

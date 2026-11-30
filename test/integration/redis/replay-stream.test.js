@@ -1,3 +1,4 @@
+import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/replay-stream against a real Redis 7 server.
@@ -32,6 +33,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 	let client;
 	let platform;
 	let replay;
+	replayGenerationCases(() => ({ replay, platform }));
 
 	beforeAll(() => {
 		client = createBackendClient({

@@ -110,7 +110,16 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 			`ALTER TABLE ${sequenceTable.name} ADD COLUMN IF NOT EXISTS ${columnSql(lastUsed)}`,
 			`DO $migration$ BEGIN LOCK TABLE ${sequenceTable.name} IN SHARE ROW EXCLUSIVE MODE; UPDATE ${sequenceTable.name} s SET last_used_at = COALESCE((SELECT r.created_at FROM ${table} r WHERE r.topic = s.topic ORDER BY r.seq DESC LIMIT 1), to_timestamp(0)); END $migration$`
 		]);
-		schema.checkpoints[3] = schema.tables;
+		schema.checkpoints[3] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns] }));
+		const vacant = timestamp('vacant_until');
+		const expiry = index('vacant_expiry', ['vacant_until'], 'vacant_until IS NOT NULL');
+		sequenceTable.columns = [...sequenceTable.columns, vacant];
+		sequenceTable.indexes = [...sequenceTable.indexes, expiry];
+		versions.push([
+			`ALTER TABLE ${sequenceTable.name} ADD COLUMN IF NOT EXISTS ${columnSql(vacant)}`,
+			indexSql(sequenceTable.name, expiry)
+		]);
+		schema.checkpoints[4] = schema.tables;
 	}
 	if (store === 'jobs') {
 		// Version 3: per-claim ownership. Every claim writes a fresh token and

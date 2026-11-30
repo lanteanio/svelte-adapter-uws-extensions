@@ -186,7 +186,7 @@ export interface ReplayGap {
 /**
  * Hook function compatible with `hooks.ws.resume` from `svelte-adapter-uws`.
  * For each topic in `lastSeenSeqs` it compares the client's presented epoch
- * (`lastSeenEpochs`, threaded by the adapter; absent is the baseline 0) to the
+ * (`lastSeenEpochs`, threaded by the adapter; absent skips the comparison) to the
  * topic's stored epoch: on a match it gap-fills via the underlying `replay()`
  * pipeline, on a mismatch it skips gap-fill and emits a `rehydrate` marker on
  * `__replay:{topic}` so the client re-reads a reset seq space from scratch.
@@ -260,6 +260,12 @@ export interface RedisReplayBuffer {
 
 	/** Get all buffered messages after a given sequence number. */
 	since(topic: string, since: number): Promise<BufferedMessage[]>;
+	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;
+
+	/** Read events and their sequence generation from a single store snapshot. */
+	read(topic: string, sinceSeq: number, epoch?: number | null): Promise<{
+		events: BufferedMessage[]; seq: number; epoch: number; complete: boolean;
+	}>;
 
 	/**
 	 * Send buffered messages to a single connection. Sends each missed
@@ -290,7 +296,7 @@ export interface RedisReplayBuffer {
 	 *
 	 * @param reqId - Optional correlation ID for disambiguating concurrent replays.
 	 */
-	replay(ws: any, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number): Promise<number | undefined>;
+	replay(ws: any, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number, epoch?: number | null): Promise<number | undefined>;
 
 	/** Clear all replay buffers. */
 	clear(): Promise<void>;

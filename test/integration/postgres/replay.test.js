@@ -1,3 +1,4 @@
+import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 /**
  * Integration tests for postgres/replay against a real Postgres 16 server.
@@ -19,6 +20,7 @@ describe('postgres replay (integration)', () => {
 	let client;
 	let platform;
 	let replay;
+	replayGenerationCases(() => ({ replay, platform }));
 	const TABLE = 'svti_replay_inttest';
 
 	beforeAll(() => {
@@ -482,7 +484,7 @@ describe('postgres replay (integration)', () => {
 
 	describe('per-topic epoch against real Postgres', () => {
 		it('starts at baseline 0 and draws a random epoch on the first publish of a topic', async () => {
-			expect(await replay.currentEpoch('chat')).toBe(0);
+			expect(await replay.currentEpoch('chat')).toBeGreaterThan(0);
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			const epoch = await replay.currentEpoch('chat');
 			expect(Number.isInteger(epoch) && epoch >= 1 && epoch <= 4294967295).toBe(true);
@@ -626,8 +628,8 @@ describe('postgres replay (integration)', () => {
 		it('version 3 applies over version 2 rows, which count toward the cap', async () => {
 			await replay.ready();
 			// Return the table to its version 2 shape with a legacy topic at epoch 41.
-			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at`);
-			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version = 3', [TABLE]);
+			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until`);
+			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version >= 3', [TABLE]);
 			await client.query(`INSERT INTO ${TABLE}_seq (topic, seq, epoch) VALUES ('room', 50, 41)`);
 
 			const r = createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0, maxTopics: 1 });
@@ -701,8 +703,8 @@ describe('postgres replay (integration)', () => {
 
 		it('version 3 starts each existing topic at its newest event', async () => {
 			await replay.ready();
-			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at`);
-			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version = 3', [TABLE]);
+			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until`);
+			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version >= 3', [TABLE]);
 			for (const [topic, age] of [['alpha', '3 hours'], ['beta', '1 hour'], ['gamma', '2 hours']]) {
 				await client.query(`INSERT INTO ${TABLE}_seq (topic, seq, epoch) VALUES ($1, 1, 1)`, [topic]);
 				await client.query(`INSERT INTO ${TABLE} (topic, seq, event, created_at) VALUES ($1, 1, 'e', now() - $2::interval)`, [topic, age]);
@@ -727,7 +729,7 @@ describe('postgres replay (integration)', () => {
 			const before = await replay.currentEpoch('chat');
 			await replay.clear();
 			expect((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n).toBe(0);
-			expect(await replay.currentEpoch('chat')).toBe(0);
+			expect(await replay.currentEpoch('chat')).toBeGreaterThan(0);
 			await replay.publish(platform, 'chat', 'msg', { id: 2 });
 			expect(await replay.currentEpoch('chat')).not.toBe(before);
 		});

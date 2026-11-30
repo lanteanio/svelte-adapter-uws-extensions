@@ -1,3 +1,4 @@
+import { replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -11,6 +12,7 @@ describe('redis replay', () => {
 	let client;
 	let platform;
 	let replay;
+	replayGenerationCases(() => ({ replay, platform }));
 
 	beforeEach(() => {
 		client = mockRedisClient('test:');
@@ -780,8 +782,8 @@ describe('redis replay', () => {
 	});
 
 	describe('per-topic epoch', () => {
-		it('starts a never-published topic at the baseline epoch', async () => {
-			expect(await replay.currentEpoch('chat')).toBe(0);
+		it('allocates a stable generation for a never-published topic', async () => {
+			expect(await replay.currentEpoch('chat')).toBeGreaterThan(0);
 		});
 
 		it('bumps the epoch on the first publish of a fresh topic', async () => {
@@ -1047,8 +1049,8 @@ describe('redis replay', () => {
 
 			// The seq space and its metadata are gone ...
 			expect(await replay.seq('chat')).toBe(0);
-			expect(await replay.currentEpoch('chat')).toBe(0);
-			expect(await replay.currentEpoch('todos')).toBe(0);
+			expect(await replay.currentEpoch('chat')).toBeGreaterThan(0);
+			expect(await replay.currentEpoch('todos')).toBeGreaterThan(0);
 			// ... and a republished topic draws a new random epoch, so a
 			// straddling client mismatches and rehydrates.
 			await replay.publish(platform, 'chat', 'created', { id: 2 });

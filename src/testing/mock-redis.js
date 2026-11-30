@@ -1291,6 +1291,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					return evalRateLimit(args);
 				}
 				// Replay topic registry and seed state (see redis/_replay-topics.js)
+				if (script.includes('REPLAY_EPOCH_V1')) return evalReplayEpoch(args);
+				if (script.includes('REPLAY_READ_V1')) return evalReplayRead(args);
+				if (script.includes('REPLAY_STREAM_READ_V1')) return evalReplayStreamRead(args);
 				if (script.includes('REPLAY_TOPIC_RESERVE')) return evalReplayTopicReserve(args);
 				if (script.includes('REPLAY_TOPIC_CANDIDATES')) return evalReplayTopicCandidates(args);
 				if (script.includes('REPLAY_TOPIC_EVICT')) return evalReplayTopicEvict(args);
@@ -2211,12 +2214,20 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		// a missing seq key is a fresh seq space, which needs a reserved
 		// drawn epoch (0 = none passed). Returns false when the script must
 		// answer -1 without writing.
-		function replayFreshSpace(seqKey, bufKey, epochKey, drawn) {
+		function replayFreshSpace(seqKey, bufKey, epochKey, drawn, vacantKey = null) {
 			pruneExpiredString(seqKey);
 			if (store.has(seqKey)) return true;
 			if (drawn === 0) return false;
 			r.del(bufKey);
-			store.set(epochKey, replayFreshEpoch(epochKey, drawn));
+			// A new seq space adopts the topic's vacant generation (VACANT_EPOCH).
+			if (vacantKey !== null) pruneExpiredString(vacantKey);
+			const adopted = vacantKey === null ? undefined : store.get(vacantKey);
+			if (adopted !== undefined) {
+				r.del(vacantKey);
+				store.set(epochKey, adopted);
+			} else {
+				store.set(epochKey, replayFreshEpoch(epochKey, drawn));
+			}
 			return true;
 		}
 
@@ -2225,6 +2236,61 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		function replayFreshEpoch(epochKey, drawn) {
 			pruneExpiredString(epochKey);
 			return store.get(epochKey) === String(drawn) ? String((Number(drawn) % 4294967295) + 1) : String(drawn);
+		}
+
+		// The vacant token of a topic with no seq space (VACANT_EPOCH): read, or
+		// drawn and stored with its TTL when `create` is set; false otherwise.
+		function replayVacantEpoch(epochKey, vacantKey, drawn, ttlSeconds, create) {
+			pruneExpiredString(vacantKey);
+			const token = store.get(vacantKey);
+			if (token !== undefined) {
+				if (create) stringExpiry.set(vacantKey, serverNowMs() + Number(ttlSeconds) * 1000);
+				return token;
+			}
+			if (!create) return false;
+			const fresh = replayFreshEpoch(epochKey, drawn);
+			store.set(vacantKey, fresh);
+			stringExpiry.set(vacantKey, serverNowMs() + Number(ttlSeconds) * 1000);
+			return fresh;
+		}
+
+		// The current generation of a topic (seq space epoch or vacant token),
+		// shared by EPOCH_SCRIPT and the read scripts.
+		function replayCurrent(seqKey, epochKey, vacantKey, drawn, ttlSeconds, create) {
+			pruneExpiredString(seqKey);
+			if (store.has(seqKey)) {
+				pruneExpiredString(epochKey);
+				return { live: true, seq: store.get(seqKey), current: store.get(epochKey) ?? '0' };
+			}
+			const token = replayVacantEpoch(epochKey, vacantKey, drawn, ttlSeconds, create);
+			return { live: false, seq: '0', current: token === false ? '' : token };
+		}
+
+		// args layout: [seqKey, epochKey, vacantKey, drawn, ttl, create]
+		function evalReplayEpoch(args) {
+			return replayCurrent(args[0], args[1], args[2], args[3], args[4], String(args[5]) === '1').current;
+		}
+
+		// args layout: [seqKey, bufKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create]
+		function evalReplayRead(args) {
+			const [seqKey, bufKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create] = args;
+			const { live, seq, current } = replayCurrent(seqKey, epochKey, vacantKey, drawn, ttl, String(create) === '1');
+			if (String(presented) !== '' && String(presented) !== current) return [seq, current, 1, []];
+			if (!live) return [seq, current, 0, []];
+			const from = Number(sinceSeq) + 1;
+			const set = sortedSets.get(bufKey) || [];
+			return [seq, current, 0, set.filter((e) => e.score >= from).map((e) => e.member)];
+		}
+
+		// args layout: [seqKey, streamKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create]
+		function evalReplayStreamRead(args) {
+			const [seqKey, streamKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create] = args;
+			const { live, seq, current } = replayCurrent(seqKey, epochKey, vacantKey, drawn, ttl, String(create) === '1');
+			if (String(presented) !== '' && String(presented) !== current) return [seq, current, 1, []];
+			if (!live) return [seq, current, 0, []];
+			const after = Number(sinceSeq);
+			const entries = (streams.get(streamKey) || []).filter((e) => Number(String(e.id).split('-')[0]) > after);
+			return [seq, current, 0, entries.map((e) => [e.id, e.fields.flat()])];
 		}
 
 		// Sorted-set helpers for the replay registry: unique members, ordered by
@@ -2340,18 +2406,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			return over > 0 ? zsetLowest(args[0], over, String(args[3])) : [];
 		}
 
-		// args layout: [seqKey, bufKey, streamKey, epochKey, usedKey, score]
+		// args layout: [seqKey, bufKey, streamKey, epochKey, usedKey, vacantKey, score]
 		function evalReplayTopicEvict(args) {
-			const seen = Number(args[5]);
-			pruneExpiredString(args[4]);
-			const used = Number(store.get(args[4]) || '0') || 0;
+			const keys = args.slice(0, args.length - 1);
+			const seen = Number(args[args.length - 1]);
+			pruneExpiredString(keys[4]);
+			const used = Number(store.get(keys[4]) || '0') || 0;
 			if (used > seen) return [1, used];
 			let removed = 0;
-			for (const key of args.slice(0, 5)) {
+			for (const key of keys) {
 				pruneExpiredString(key);
 				if (store.has(key) || sortedSets.has(key) || hashes.has(key) || streams.has(key)) removed++;
 			}
-			r.del(args[0], args[1], args[2], args[3], args[4]);
+			r.del(...keys);
 			return [0, removed];
 		}
 
@@ -2376,12 +2443,16 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			return removed;
 		}
 
-		// args layout: [seqKey, bufKey, epochKey, usedKey, drawn epoch, ttl]
+		// args layout: [seqKey, bufKey, epochKey, usedKey, vacantKey, drawn epoch, ttl]
 		function evalReplayClearTopic(args) {
-			const [seqKey, bufKey, epochKey, usedKey, drawn] = args;
+			const [seqKey, bufKey, epochKey, usedKey, vacantKey, drawn] = args;
 			const usedAt = evalTimeNowMs();
-			const epoch = replayFreshEpoch(epochKey, drawn);
-			r.del(bufKey);
+			pruneExpiredString(seqKey);
+			pruneExpiredString(vacantKey);
+			// A topic with no seq space takes its vacant token as the epoch.
+			const adopted = store.has(seqKey) ? undefined : store.get(vacantKey);
+			const epoch = adopted !== undefined ? adopted : replayFreshEpoch(epochKey, drawn);
+			r.del(bufKey, vacantKey);
 			store.set(seqKey, '0');
 			stringExpiry.delete(seqKey);
 			store.set(epochKey, epoch);
@@ -2399,14 +2470,16 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const bufKey = args[2];
 			const epochKey = args[3];
 			const usedKey = args[4];
-			const requestId = args[5];
-			const maxSize = Number(args[6]);
-			const idmpTtl = Number(args[8]);
-			const event = args[9];
-			const dataJson = args[10];
-			const hexpire = String(args[11]) === '1';
+			const vacantKey = numKeys > 5 ? args[5] : null;
+			const argv = args.slice(numKeys);
+			const requestId = argv[0];
+			const maxSize = Number(argv[1]);
+			const idmpTtl = Number(argv[3]);
+			const event = argv[4];
+			const dataJson = argv[5];
+			const hexpire = String(argv[6]) === '1';
 			const usedAt = evalTimeNowMs();
-			const generation = Number(args[12]);
+			const generation = Number(argv[7]);
 
 			// Match the real server: a per-field-expired dedup entry is gone before
 			// the HGET, so it reads as a fresh publish.
@@ -2436,7 +2509,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 			}
 
-			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation)) return [-1, 0];
+			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation, vacantKey)) return [-1, 0];
 			if (!live) curEpoch = Number(store.get(epochKey));
 
 			const seq = parseInt(store.get(seqKey) || '0', 10) + 1;
@@ -2476,13 +2549,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const bufKey = args[1];
 			const epochKey = args[2];
 			const usedKey = args[3];
-			const maxSize = Number(args[4]);
-			const event = args[6];
-			const dataJson = args[7];
+			const vacantKey = numKeys > 4 ? args[4] : null;
+			const argv = args.slice(numKeys);
+			const maxSize = Number(argv[0]);
+			const event = argv[2];
+			const dataJson = argv[3];
 			const usedAt = evalTimeNowMs();
-			const generation = Number(args[8]);
+			const generation = Number(argv[4]);
 
-			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation)) return -1;
+			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation, vacantKey)) return -1;
 			const seq = parseInt(store.get(seqKey) || '0', 10) + 1;
 			store.set(seqKey, String(seq));
 
@@ -2510,13 +2585,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const bufKey = args[1];
 			const epochKey = args[2];
 			const usedKey = args[3];
-			const event = args[4];
-			const dataJson = args[5];
-			const maxSize = Number(args[6]);
+			const vacantKey = numKeys > 4 ? args[4] : null;
+			const argv = args.slice(numKeys);
+			const event = argv[0];
+			const dataJson = argv[1];
+			const maxSize = Number(argv[2]);
 			const usedAt = evalTimeNowMs();
-			const generation = Number(args[8]);
+			const generation = Number(argv[4]);
 
-			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation)) return -1;
+			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation, vacantKey)) return -1;
 			const seq = parseInt(store.get(seqKey) || '0', 10) + 1;
 			store.set(seqKey, String(seq));
 

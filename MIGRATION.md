@@ -362,7 +362,7 @@ refused acquire leaves every instance a non-owner, reported as
 rate limits for a Redis user whose key and channel patterns were written for 0.5.
 
 **Why.** Hash-tagged keys change the per-entity key strings, and 0.6 adds key
-families: `replay:epoch:{<topic>}`, `replay:used:{<topic>}`,
+families: `replay:vacant:{<topic>}`, `replay:epoch:{<topic>}`, `replay:used:{<topic>}`,
 `replay:seed:{replay-topics}` and `replay:topics:{replay-topics}`;
 `presence:pending:{<topic>}`, the private
 identity generations and committed-identity fence that every join writes
@@ -372,6 +372,8 @@ prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 `v1:ratelimit-tenant:`, `v1:ratelimits-tenant:` and `v1:ratelimitg-tenant:` for
 `budget: 'tenant'` rate limits; and `v1:ratelimit-control:emergency` for the
 emergency scale.
+
+PostgreSQL replay migration 4 stores expiring vacant generations on the topic row. Redis replay ACLs also need the vacant key family above. Stop earlier writers before switching to writers that adopt vacant generations. A client carrying the old empty-topic epoch of 0 rehydrates once.
 
 **Action.** Grant the families your deployment uses. Key patterns sit under the
 client `keyPrefix`; where a factory has its own `keyPrefix` option, its default

@@ -644,7 +644,7 @@ export async function load() {
 export async function message(ws, { data, platform }) {
   const msg = JSON.parse(Buffer.from(data).toString());
   if (msg.type === 'replay') {
-    await replay.replay(ws, msg.topic, msg.since, platform, msg.reqId);
+    await replay.replay(ws, msg.topic, msg.since, platform, msg.reqId, msg.epoch);
     return;
   }
 }

@@ -273,7 +273,7 @@ export function parseReplayOptions(prefix, options) {
  *
  * @param {{
  *   currentEpochs: (topics: string[]) => Promise<Map<string, number>>,
- *   replay: (ws: any, topic: string, sinceSeq: number, platform: any, reqId?: any, preAuthorized?: symbol) => Promise<number | undefined>,
+ *   replay: (ws: any, topic: string, sinceSeq: number, platform: any, reqId?: any, epoch?: number, preAuthorized?: symbol) => Promise<number | undefined>,
  *   onTruncate?: () => void
  * }} store
  * @returns {(ws: any, ctx: any) => Promise<Record<string, number> | undefined>}
@@ -383,7 +383,10 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 					continue;
 				}
 			}
-			fills.push(replay(ws, topic, seq, ctx.platform, ctx.reqId, RESUME_PREAUTHORIZED));
+			// The presented epoch goes along, so the store checks it again in the
+			// same read as the entries: a reset between the compare above and that
+			// read answers truncated rather than the new numbering.
+			fills.push(replay(ws, topic, seq, ctx.platform, ctx.reqId, want === null ? undefined : want, RESUME_PREAUTHORIZED));
 			fillTopics.push(topic);
 		}
 		const results = await Promise.all(fills);

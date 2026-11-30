@@ -1,3 +1,4 @@
+import { replayGenerationCases } from '../../helpers/replay-generations.js';
 /**
  * Integration tests for redis/replay against a real Redis 7 server.
  *
@@ -19,6 +20,7 @@ describeIntegration('redis replay (integration)', () => {
 	let client;
 	let platform;
 	let replay;
+	replayGenerationCases(() => ({ replay, platform }));
 
 	beforeAll(() => {
 		client = createBackendClient({
@@ -406,7 +408,7 @@ describeIntegration('redis replay (integration)', () => {
 
 				expect(await r.seq('a')).toBe(2);
 				expect(await r.seq('b')).toBe(0);
-				expect(await r.currentEpoch('b')).toBe(0);
+				expect(await r.currentEpoch('b')).toBeGreaterThan(0);
 				expect(await client.redis.zcard(client.key('replay:topics:{replay-topics}'))).toBe(2);
 
 				await r.publish(platform, 'b', 'created', { id: 2 });

@@ -61,7 +61,7 @@ describe('postgres replay maxTopics and generations', () => {
 		for (let i = 0; i <= 100; i++) await publishAt(replay, clock + 1000, 'room-' + i);
 		expect(await replay.seq('room-0')).toBe(0);
 		expect(await replay.since('room-0', 0)).toEqual([]);
-		expect(await replay.currentEpoch('room-0')).toBe(0);
+		expect(await replay.currentEpoch('room-0')).toBeGreaterThan(0);
 		for (const i of [1, 50, 100]) expect(await replay.seq('room-' + i)).toBe(1);
 	});
 
@@ -99,7 +99,7 @@ describe('postgres replay maxTopics and generations', () => {
 		const hook = replay.resumeHook();
 		platform.reset();
 		await hook(mockWs({}), { lastSeenSeqs: { room: 3 }, lastSeenEpochs: { room: 0 }, platform });
-		expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'truncated')).toBe(true);
+		expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
 
 		await publishAt(replay, 3000, 'room', 2);
 		const recreated = await replay.currentEpoch('room');
@@ -223,7 +223,7 @@ describe('postgres replay maxTopics and generations', () => {
 			// idle was last published 69 s ago with a 60 s ttl.
 			clock = 70_000;
 			await tick.cb();
-			expect(await replay.currentEpoch('idle')).toBe(0);
+			expect(await replay.currentEpoch('idle')).toBeGreaterThan(0);
 			expect(await replay.seq('idle')).toBe(0);
 			expect(await replay.seq('warm')).toBe(1);
 

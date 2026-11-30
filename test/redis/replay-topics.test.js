@@ -55,7 +55,7 @@ for (const backend of BACKENDS) {
 			for (let i = 0; i <= 100; i++) await publishAt(replay, clock + 1000, 'room-' + i);
 			expect(await replay.seq('room-0')).toBe(0);
 			expect(await replay.since('room-0', 0)).toEqual([]);
-			expect(await replay.currentEpoch('room-0')).toBe(0);
+			expect(await replay.currentEpoch('room-0')).toBeGreaterThan(0);
 			for (const i of [1, 50, 100]) expect(await replay.seq('room-' + i)).toBe(1);
 			expect(await client.redis.zcard(registryKey())).toBe(100);
 		});
@@ -233,12 +233,11 @@ for (const backend of BACKENDS) {
 			const evictedEpoch = await replay.currentEpoch('room');
 			await publishAt(replay, 2000, 'other');
 
-			// Evicted and not yet recreated: a client that only knows the
-			// baseline epoch matches 0, so the counter of 0 must truncate it.
+			// A client holding the old baseline cannot resume an evicted generation.
 			const hook = replay.resumeHook();
 			platform.reset();
 			await hook(mockWs({}), { lastSeenSeqs: { room: 3 }, lastSeenEpochs: { room: 0 }, platform });
-			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'truncated')).toBe(true);
+			expect(platform.sent.some((s) => s.topic === '__replay:room' && s.event === 'rehydrate')).toBe(true);
 
 			await publishAt(replay, 3000, 'room', 2);
 			const recreated = await replay.currentEpoch('room');
@@ -413,7 +412,7 @@ for (const backend of BACKENDS) {
 			await publishAt(replay, 4000, 'c');
 			expect(await replay.currentEpoch('a')).toBeGreaterThan(0);
 			expect(await replay.seq('b')).toBe(0);
-			expect(await replay.currentEpoch('b')).toBe(0);
+			expect(await replay.currentEpoch('b')).toBeGreaterThan(0);
 		});
 	});
 }

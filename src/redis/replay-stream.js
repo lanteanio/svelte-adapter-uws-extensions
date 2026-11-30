@@ -25,7 +25,7 @@ import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topic
 import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
+import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
@@ -96,6 +96,7 @@ local seqKey = KEYS[2]
 local bufKey = KEYS[3]
 local epochKey = KEYS[4]
 local usedKey = KEYS[5]
+local vacantKey = KEYS[6]
 local requestId = ARGV[1]
 local maxSize = tonumber(ARGV[2])
 local ttl = tonumber(ARGV[3])
@@ -141,7 +142,8 @@ if not live then
     return {-1, 0}
   end
   redis.call('unlink', bufKey)
-  epochText = freshEpoch(epochKey, ARGV[8])
+  epochText = redis.call('get', vacantKey) or freshEpoch(epochKey, ARGV[8])
+  redis.call('unlink', vacantKey)
   redis.call('set', epochKey, epochText)
 end
 local seq = redis.call('incr', seqKey)
@@ -204,6 +206,7 @@ local seqKey = KEYS[1]
 local bufKey = KEYS[2]
 local epochKey = KEYS[3]
 local usedKey = KEYS[4]
+local vacantKey = KEYS[5]
 local maxSize = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local event = ARGV[3]
@@ -218,7 +221,15 @@ if redis.call('exists', seqKey) == 0 then
     return -1
   end
   redis.call('unlink', bufKey)
-  redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
+  -- The new seq space adopts the topic's vacant generation, so a cursor read
+  -- while it was empty stays current.
+  local adopted = redis.call('get', vacantKey)
+  if adopted then
+    redis.call('unlink', vacantKey)
+    redis.call('set', epochKey, adopted)
+  else
+    redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
+  end
 end
 local seq = redis.call('incr', seqKey)
 local id = seq .. '-0'
@@ -235,6 +246,17 @@ end
 
 return seq
 `;
+
+/**
+ * An epoch-aware read, as the sorted-set buffer's READ_SCRIPT: the seq counter,
+ * the topic's current generation and the entries after ARGV[1] in one call.
+ *
+ * KEYS[1] = seq, KEYS[2] = stream, KEYS[3] = epoch, KEYS[4] = vacant token
+ * ARGV[1] = sinceSeq, ARGV[2] = presented epoch ('' for none), ARGV[3] = drawn
+ * epoch, ARGV[4] = vacant token TTL seconds, ARGV[5] = '1' to create
+ * Returns {seq, epoch, stale (0|1), entries}.
+ */
+
 
 function fieldsToObject(arr) {
 	const obj = {};
@@ -359,6 +381,10 @@ export function createStreamReplay(client, options = {}) {
 		return client.key('replay:used:{' + topic + '}');
 	}
 
+	function vacantKey(topic) {
+		return client.key('replay:vacant:{' + topic + '}');
+	}
+
 	// Last epoch this process observed for a topic, so the synchronous
 	// subscribe-ack carrier can read a recent value without awaiting Redis.
 	// Bounded with least-recently-used eviction: authorized resume topics and
@@ -395,32 +421,18 @@ export function createStreamReplay(client, options = {}) {
 		return results[0][1];
 	}
 
-	async function currentEpoch(topic) {
-		const val = await withBreaker(b, () => redis.get(epochKey(topic)));
-		const epoch = val ? parseInt(val, 10) : 0;
-		epochCache.set(topic, epoch);
-		return epoch;
-	}
+	const { currentEpoch, currentEpochs, readGeneration } = createReplayReads({
+		redis, topics, epochCache, ttl, b, bufKey, readStamped, stream: true
+	});
 
-	// Batched epoch read for the resume hook: one pipeline round trip on
-	// standalone, per-node fan-out on Cluster (each epoch key is single-slot;
-	// the BATCH may cross slots, which is exactly what execMultiSlot handles).
-	async function currentEpochs(topics) {
-		const res = await withBreaker(b, async () => {
-			const results = await execMultiSlot(redis, topics.map((t) => ['get', epochKey(t)]));
-			const error = firstCommandError(results);
-			if (error) throw error;
-			return results;
-		});
-		const out = new Map();
-		for (let i = 0; i < topics.length; i++) {
-			const [err, val] = res[i];
-			if (err) throw err;
-			const epoch = val ? parseInt(val, 10) : 0;
-			epochCache.set(topics[i], epoch);
-			out.set(topics[i], epoch);
+	function decodeMembers(topic, raw) {
+		const events = [];
+		for (const [id, flat] of raw) {
+			const decoded = decodeStreamFields(fieldsToObject(flat), seqFromId(id), topic);
+			if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
+			events.push(decoded);
 		}
-		return out;
+		return events;
 	}
 
 	// Latch so the storage-fallback degradation warns ONCE per tracker, not per
@@ -480,7 +492,7 @@ export function createStreamReplay(client, options = {}) {
 					// A duplicate writes the seq counter back unchanged, so the
 					// WAIT behind it confirms the entry the dedup cache answers
 					// rather than nothing.
-					const keys = [ik, sk, bk, ek, uk];
+					const keys = [ik, sk, bk, ek, uk, vacantKey(topic)];
 					replication = await writer.run(b, IDMP_PUBLISH_SCRIPT, keys,
 						[requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '1'], wroteIdempotent);
 					result = replication.reply;
@@ -492,7 +504,7 @@ export function createStreamReplay(client, options = {}) {
 					}
 				} else {
 					result = await withBreaker(b, () =>
-						evalCached(redis, IDMP_PUBLISH_SCRIPT, 5, ik, sk, bk, ek, uk,
+						evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
 							requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '0')
 					);
 					// A fresh seq space answers -1 without writing; register the
@@ -501,7 +513,7 @@ export function createStreamReplay(client, options = {}) {
 						await topics.reserve(topic);
 						const epoch = topics.drawEpoch();
 						result = await withBreaker(b, () =>
-							evalCached(redis, IDMP_PUBLISH_SCRIPT, 5, ik, sk, bk, ek, uk,
+							evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
 								requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', epoch, '0')
 						);
 					}
@@ -562,22 +574,22 @@ export function createStreamReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk], [maxSize, ttl, event, payload, 0], wroteSeq);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0], wroteSeq);
 					seq = Number(replication.reply);
 					if (seq === -1) {
 						await topics.reserve(topic);
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk], [maxSize, ttl, event, payload, topics.drawEpoch()], wroteSeq);
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch()], wroteSeq);
 						seq = Number(replication.reply);
 					}
 				} else {
 					seq = Number(await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, maxSize, ttl, event, payload, 0)
+						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0)
 					));
 					if (seq === -1) {
 						await topics.reserve(topic);
 						const epoch = topics.drawEpoch();
 						seq = Number(await withBreaker(b, () =>
-							evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, maxSize, ttl, event, payload, epoch)
+							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch)
 						));
 					}
 				}
@@ -673,29 +685,39 @@ export function createStreamReplay(client, options = {}) {
 			return { truncated: false, missingFrom: null };
 		},
 
-		async since(topic, since) {
+		async since(topic, since, epoch) {
 			// Reject malformed since values defensively. Negative since
-			// fell through to `'-'` (XRANGE from start of stream) and
-			// returned the entire buffer - a data-leak vector for buggy
-			// host code that forwards client input unchecked. Authorization is handled upstream in
-			// replay() via checkSubscribe; since() is a direct caller
-			// API and needs its own gate.
+			// would expand `since + 1` to <= 0 and ZRANGEBYSCORE would
+			// return every entry in the buffer. Authorization is handled
+			// upstream (checkSubscribe gate) for the replay() entrypoint
+			// but since() is a direct caller API; this gate protects
+			// against buggy host code that forwards client input
+			// unchecked.
 			if (!Number.isInteger(since) || since < 0) return [];
-			const startId = `(${since}-0`;
-			const entries = await withBreaker(b, () => readStamped(topic, 'xrange', bufKey(topic), startId, '+'));
-			const result = [];
-			for (const [id, flat] of entries) {
-				// Versioned read: seq from the stream id, topic from the per-topic
-				// key; an unknown version or a required-field miss is dropped as a
-				// corruption (reads as a resume gap) and counted.
-				const decoded = decodeStreamFields(fieldsToObject(flat), seqFromId(id), topic);
-				if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
-				result.push(decoded);
+			// A cursor from another generation points into a sequence that no
+			// longer exists: null is the gap answer, checked in the same read.
+			if (epoch !== undefined && epoch !== null) {
+				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
+				return read.stale ? null : decodeMembers(topic, read.raw);
 			}
-			return result;
+			const raw = await withBreaker(b, () => readStamped(topic, 'xrange', bufKey(topic), '(' + since + '-0', '+'));
+			return decodeMembers(topic, raw);
 		},
 
-		async replay(ws, topic, sinceSeq, platform, reqId, preAuthorized) {
+		async read(topic, sinceSeq, epoch) {
+			// One read answers the run, the counter and the generation together.
+			// Every early answer is incomplete; with a generation the run is
+			// complete when the buffer holds every seq after the cursor.
+			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
+			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true));
+			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
+			if (!valid || sinceSeq > read.seq || read.stale) return answer;
+			answer.events = decodeMembers(topic, read.raw);
+			answer.complete = epoch !== undefined && epoch !== null && !replayHasHole(answer.events, sinceSeq, read.seq);
+			return answer;
+		},
+
+		async replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			// The resume hook has just run this exact gate for this exact
 			// topic. Re-running it would invoke the APP's subscribe hook a
 			// second time per resumed topic - doubling its authorization load
@@ -724,33 +746,46 @@ export function createStreamReplay(client, options = {}) {
 			// increments it and adds its entry in one script, so every seq the
 			// counter reports is already visible to the range read that follows,
 			// and an in-flight publish cannot pass for a missing entry.
-			let entries, seqRaw;
+			let missedRaw, seqRaw;
+			let stale = false;
 			try {
-				const startId = `(${sinceSeq}-0`;
-				// A pipeline carries only the scripts defined before it was created.
-				const touch = topics.readStampDue(topic) ? topics.touchCommand() : null;
-				const pipe = redis.pipeline();
-				pipe.get(seqKey(topic));
-				pipe.xrange(bufKey(topic), startId, '+');
-				// The use stamp rides the same round trip (see readStamped).
-				if (touch) pipe[touch](2, seqKey(topic), usedKey(topic));
-				const results = await pipe.exec();
-				if (results[0][0]) throw results[0][0];
-				if (results[1][0]) throw results[1][0];
-				seqRaw = results[0][1];
-				entries = results[1][1];
+				if (epoch !== undefined && epoch !== null) {
+					// A cursor with a generation is checked in the same read as the
+					// entries. The topic is named by a client, so a missing vacant
+					// token is not created: the cursor then reads as stale.
+					const read = await readGeneration(topic, sinceSeq, epoch, false);
+					stale = read.stale;
+					seqRaw = String(read.seq);
+					missedRaw = read.raw;
+				} else {
+					// A pipeline carries only the scripts defined before it was created.
+					const touch = topics.readStampDue(topic) ? topics.touchCommand() : null;
+					const pipe = redis.pipeline();
+					pipe.get(seqKey(topic));
+					pipe.xrange(bufKey(topic), '(' + sinceSeq + '-0', '+');
+					// The use stamp rides the same round trip (see readStamped).
+					if (touch) pipe[touch](2, seqKey(topic), usedKey(topic));
+					const results = await pipe.exec();
+					if (results[0][0]) throw results[0][0];
+					if (results[1][0]) throw results[1][0];
+					seqRaw = results[0][1];
+					missedRaw = results[1][1];
+				}
 			} catch (err) {
 				b?.failure(err);
 				throw err;
 			}
-
-			const missed = [];
-			for (const [id, flat] of entries) {
-				const decoded = decodeStreamFields(fieldsToObject(flat), seqFromId(id), topic);
-				if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
-				missed.push(decoded);
+			if (stale) {
+				// The cursor belongs to a sequence that restarted since it was
+				// read: replaying the new one from its offset would splice a
+				// foreign history onto the client's view, so report the gap.
+				b?.success();
+				mTruncations?.inc({ topic: mt(topic) });
+				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
+				return undefined;
 			}
 
+			const missed = decodeMembers(topic, missedRaw);
 			const currentSeq = seqRaw ? parseInt(seqRaw, 10) : 0;
 			const truncated = replayHasHole(missed, sinceSeq, currentSeq);
 			b?.success();
@@ -879,13 +914,13 @@ export function createStreamReplay(client, options = {}) {
 		resumeHook() {
 			return createResumeHook({
 				currentEpochs,
-				// Forwards `reqId` and `preAuthorized` too. A 4-arity forwarder
+				// Forwards `reqId`, `epoch` and `preAuthorized` too. A 4-arity forwarder
 				// drops the flag, and `replay()` then re-runs the app's subscribe
 				// hook for every topic the hook just authorized - once more per
 				// topic, and from inside Promise.all, so with no concurrency
 				// bound at all.
-				replay: (ws, topic, seq, platform, reqId, preAuthorized) =>
-					tracker.replay(ws, topic, seq, platform, reqId, preAuthorized),
+				replay: (ws, topic, seq, platform, reqId, epoch, preAuthorized) =>
+					tracker.replay(ws, topic, seq, platform, reqId, epoch, preAuthorized),
 				onTruncate: () => mResumeTopicOverflows?.inc()
 			});
 		}

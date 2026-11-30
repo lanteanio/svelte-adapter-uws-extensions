@@ -1,3 +1,4 @@
+import { replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -10,6 +11,7 @@ describe('postgres replay', () => {
 	let client;
 	let platform;
 	let replay;
+	replayGenerationCases(() => ({ replay, platform }));
 
 	beforeEach(() => {
 		client = mockPgClient();
@@ -550,8 +552,8 @@ describe('postgres replay', () => {
 			}
 		});
 
-		it('starts a never-published topic at the baseline epoch', async () => {
-			expect(await replay.currentEpoch('chat')).toBe(0);
+		it('allocates a stable generation for a never-published topic', async () => {
+			expect(await replay.currentEpoch('chat')).toBeGreaterThan(0);
 		});
 
 		it('bumps the epoch on the first publish of a fresh topic', async () => {

@@ -446,6 +446,11 @@
 					"template": "replay:epoch:{<topic>}"
 				},
 				{
+					"id": "vacant-epoch",
+					"type": "string",
+					"template": "replay:vacant:{<topic>}"
+				},
+				{
 					"id": "last-use",
 					"type": "string",
 					"template": "replay:used:{<topic>}"
