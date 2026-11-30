@@ -419,16 +419,69 @@ export function createRedisIo({
 		return client.key('cursor:{' + topic + '}');
 	}
 
+	// Cluster broadcasts each PUBLISH to every node. Consecutive same-topic
+	// moves in one turn can share the existing ordered BULK wire shape; peers
+	// already process its entries exactly like consecutive UPDATEs.
+	const maxMoveChars = Math.floor(Math.min(64 * 1024, validator?.maxBytes ?? 64 * 1024) / 3);
+	let pendingMoves = null;
+	let moveFlushQueued = false;
+
+	function publishCluster(topic, message, count) {
+		function failed(error) {
+			for (let i = 0; i < count; i++) {
+				inputDropped('redis_failure', 'relay_send');
+				b?.failure(error);
+			}
+		}
+		try {
+			redis.sendCommand(new TopicPublish(channel, message, driverPrefix + hashKey(topic)))
+				.then(() => { if (b) for (let i = 0; i < count; i++) b.success(); }, failed);
+		} catch (error) { failed(error); }
+	}
+
+	function flushClusterMoves() {
+		const batch = pendingMoves;
+		if (!batch) return;
+		pendingMoves = null;
+		const { topic, header, moves } = batch;
+		const message = moves.length === 1
+			? header + ',"event":"update","payload":' + moves[0] + '}'
+			: header + ',"event":"bulk","payload":[' + moves.join(',') + ']}';
+		publishCluster(topic, message, moves.length);
+	}
+
+	function queueClusterMove(topic, json) {
+		if (pendingMoves && (pendingMoves.topic !== topic || pendingMoves.chars + json.length + 1 > maxMoveChars)) flushClusterMoves();
+		if (!pendingMoves) {
+			const header = JSON.stringify({ instanceId, topic }).slice(0, -1);
+			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [] };
+		}
+		pendingMoves.moves.push(json);
+		pendingMoves.chars += json.length + 1;
+		if (pendingMoves.moves.length >= 64 || pendingMoves.chars >= maxMoveChars) flushClusterMoves();
+		else if (!moveFlushQueued) {
+			moveFlushQueued = true;
+			queueMicrotask(() => { moveFlushQueued = false; flushClusterMoves(); });
+		}
+	}
+
 	function relay(topic, event, payload) {
+		const move = clustered && event === EVENTS.UPDATE && typeof payload?.key === 'string';
 		let msg;
-		try { msg = JSON.stringify({ instanceId, topic, event, payload }); } catch { inputDropped('serialization_failed', 'relay_send'); return; }
+		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload }); }
+		catch { inputDropped('serialization_failed', 'relay_send'); return; }
 		const publish = () => {
 			if (disposed) return;
 			try { b?.guard(); } catch { inputDropped('breaker_open', 'relay_send'); return; }
-			const sent = clustered
-				? redis.sendCommand(new TopicPublish(channel, msg, driverPrefix + hashKey(topic)))
-				: redis.publish(channel, msg);
-			sent.then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
+			if (clustered) {
+				if (move) queueClusterMove(topic, msg);
+				else {
+					flushClusterMoves();
+					publishCluster(topic, msg, 1);
+				}
+			} else {
+				redis.publish(channel, msg).then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
+			}
 		};
 		if (subscriberReady) subscriberReady.then(publish);
 		else publish();
@@ -487,6 +540,10 @@ export function createRedisIo({
 	 * undo the erasure (other instances age the entry out).
 	 */
 	async function removeKeysBatch(topics, key, notifyLocal = false) {
+		if (clustered) {
+			if (subscriberReady) await subscriberReady;
+			flushClusterMoves();
+		}
 		const commands = [];
 		for (const t of topics) {
 			const ownerKey = hashKey(t);
@@ -519,6 +576,7 @@ export function createRedisIo({
 
 	/** Terminal teardown (tracker destroy()): stop timers, quit the subscriber. */
 	function dispose() {
+		flushClusterMoves();
 		disposed = true;
 		sweepTopics.stop();
 		writeSnapshots.stop();

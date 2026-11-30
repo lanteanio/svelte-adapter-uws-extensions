@@ -57,6 +57,45 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	}
 });
 
+it('packs consecutive Cluster moves in order and flushes before a different event', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [];
+	const seen = [], success = vi.fn();
+	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+	io = createRedisIo({ client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), b: { guard() {}, success } });
+	const payload = { key: 'same', data: { x: 0 } };
+	for (let x = 0; x < 67; x++) {
+		payload.data.x = x;
+		io.relay('room', 'update', payload);
+	}
+	io.relay('room', 'remove', { key: 'same' });
+	io.relay('room', 'update', { key: 'new' });
+	await flush();
+	expect(seen.map(e => e.event)).toEqual(['bulk', 'bulk', 'remove', 'update']);
+	expect(seen[0].payload).toHaveLength(64);
+	expect([...seen[0].payload, ...seen[1].payload].map(e => e.data.x)).toEqual(Array.from({ length: 67 }, (_, x) => x));
+	expect(success).toHaveBeenCalledTimes(69);
+});
+
+it('keeps coalesced Cluster messages within the byte cap and counts each failed logical move', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [];
+	const seen = [], dropped = vi.fn(), failure = vi.fn();
+	redis.sendCommand = async command => { seen.push(command.args[1]); throw new Error('offline'); };
+	io = createRedisIo({ client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), validator: { maxBytes: 1200 }, inputDropped: dropped, b: { guard() {}, failure } });
+	for (let i = 0; i < 10; i++) io.relay('room', 'update', { key: 'same', data: '\u754c'.repeat(70) });
+	await flush();
+	expect(seen.length).toBeGreaterThan(1);
+	expect(seen.length).toBeLessThan(10);
+	expect(seen.every(s => Buffer.byteLength(s) <= 1200)).toBe(true);
+	expect(dropped.mock.calls).toEqual(Array(10).fill(['redis_failure', 'relay_send']));
+	expect(failure).toHaveBeenCalledTimes(10);
+});
+
 it('bounds cleanup pipelines and coalesces overlapping ticks until a sweep settles', async () => {
 	const { waiting, batches } = setup(new Set(Array.from({ length: 600 }, (_, i) => 'topic' + i)));
 	io.startCleanupTimer();
