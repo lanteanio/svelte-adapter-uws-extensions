@@ -239,7 +239,7 @@ export interface TaskRetryPolicy {
  * otherwise block the event loop.
  */
 export interface TaskWorkerOption {
-	/** URL or absolute path to the worker file. Default-export the handler. */
+	/** A file: URL or its file:// href. Default-export the handler from that file. */
 	path: URL | string;
 	/** Internally bounded to size + 256 admitted jobs and 8 MiB of input reservations (or maxPayloadBytes if larger); queued execution expires after 30 seconds. */
 	pool?: {

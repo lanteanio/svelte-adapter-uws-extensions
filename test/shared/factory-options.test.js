@@ -337,6 +337,11 @@ const cases = [
 		[{ mapTopic: null }]]
 ];
 
+it('recognizes the tenant-qualified erasure extractor in task runner options', () => {
+	keep(createTaskRunner(pg, { autoMigrate: false, recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0, forgetIdentity: () => null }));
+	expect(unknownWarnings()).toEqual([]);
+});
+
 describe.each(cases)('%s', (factory, build, [typo, suggestion], invalid, valid) => {
 	it('warns once, with a did-you-mean, for a near-miss key and still constructs', () => {
 		const before = unknownWarnings().length;

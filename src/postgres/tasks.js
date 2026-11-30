@@ -241,6 +241,7 @@ const validateOptions = defineOptions({
 	maxPayloadBytes: option.known,
 	serializeErrorCause: option.boolean,
 	forgetUserId: option.known,
+	forgetIdentity: option.known,
 	onStateChange: option.known,
 	platform: option.collaborator,
 	breaker: option.collaborator,
