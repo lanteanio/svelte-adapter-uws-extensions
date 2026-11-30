@@ -407,6 +407,7 @@ export function createForgetStore(stores, options) {
 			const presenceTopics = new Set();
 			const cursorTopics = new Set();
 			const failures = [];
+			const unreadableCounts = new Set();
 			// Failed PURGE UNITS (a store, or one cluster leg with any per-room
 			// failure), for the "N of M" message; distinct from `failures`, which
 			// lists every underlying reason (a leg can carry several).
@@ -446,7 +447,7 @@ export function createForgetStore(stores, options) {
 				let removed;
 				if (r.status === 'rejected') {
 					try { removed = /** @type {any} */ (r.reason)?.removed; }
-					catch { /* An unreadable optional count cannot discard the erasure results. */ }
+					catch { unreadableCounts.add(r.reason); }
 				}
 				if (Number.isSafeInteger(removed) && removed > 0) {
 					const name = entries[i][0];
@@ -461,7 +462,7 @@ export function createForgetStore(stores, options) {
 					' store(s) failed to purge; the erasure is incomplete and must be retried'
 				);
 				// A store's own rejection may still name the command it answers.
-				/** @type {any} */ (err).failures = failures.map(withoutCommandData);
+				/** @type {any} */ (err).failures = failures.map(failure => withoutCommandData(failure, unreadableCounts.has(failure) ? 'removed' : undefined));
 				/** @type {any} */ (err).partialCounts = counts;
 				// Successions the eviction ALREADY committed before a sibling room
 				// failed: the durable state is authoritative for them, so the

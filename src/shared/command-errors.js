@@ -335,7 +335,7 @@ function readField(value, key, descriptor) {
  * Uninspected containers are summarized rather than returned by reference.
  *
  * @param {any} value
- * @param {{ copies: Map<object, any>, remaining: number, changed: boolean }} state
+ * @param {{ copies: Map<object, any>, remaining: number, changed: boolean, unreadable?: string }} state
  * @param {number} depth
  * @returns {any}
  */
@@ -371,7 +371,12 @@ function cleanValue(value, state, depth) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (!descriptor) continue;
 		const field = readField(value, key, descriptor);
-		if (field === null) { state.changed = true; continue; }
+		if (field === null) {
+			// The coordinator already tried this optional count and it threw.
+			// It has no exposed value; keep the original safe error's identity.
+			if (!(depth === 0 && key === state.unreadable && !descriptor.enumerable)) state.changed = true;
+			continue;
+		}
 		const current = field.value;
 		let next;
 		if (key === 'command' && isCommandRecord(current)) {
@@ -406,12 +411,13 @@ function cleanValue(value, state, depth) {
  *
  * @template T
  * @param {T} error
+ * @param {string} [unreadable] - verified unreadable non-enumerable own accessor
  * @returns {T}
  */
-export function withoutCommandData(error) {
+export function withoutCommandData(error, unreadable) {
 	if (!isError(error)) return error;
 	try {
-		const state = { copies: new Map(), remaining: MAX_FIELDS, changed: false };
+		const state = { copies: new Map(), remaining: MAX_FIELDS, changed: false, unreadable };
 		const copy = cleanValue(error, state, 0);
 		return state.changed ? copy : error;
 	} catch {
