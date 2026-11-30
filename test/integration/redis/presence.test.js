@@ -91,6 +91,22 @@ describeIntegration('redis presence (integration)', () => {
 		return t;
 	}
 
+	it('stores two anonymous identities across factories and removes them independently', async () => {
+		const first = makeTracker();
+		const second = makeTracker();
+		const peer = mockPlatform();
+		const a = mockWs({ name: 'first' });
+		const b = mockWs({ name: 'second' });
+		await first.join(a, 'anonymous', platform);
+		await second.join(b, 'anonymous', peer);
+		expect(await first.count('anonymous')).toBe(2);
+		expect(await client.redis.hlen(topicHashKey('anonymous'))).toBe(2);
+		await first.leave(a, platform, 'anonymous');
+		expect(await second.count('anonymous')).toBe(1);
+		await second.leave(b, peer, 'anonymous');
+		expect(await first.count('anonymous')).toBe(0);
+	});
+
 	function topicHashKey(topic) {
 		return client.key('presence:topic:{' + topic + '}');
 	}

@@ -210,6 +210,8 @@ export function createPresence(client, options = {}) {
 	// reported once; a heartbeat with no failure clears it.
 	let heartbeatPublishReported = false;
 	let staleCleanedTotal = 0;
+	// Public anonymous keys get their own factory scope, independent of the relay identity.
+	const connectionKeyPrefix = '__conn:' + randomBytes(16).toString('hex') + ':';
 	let connCounter = 0;
 
 	function resolveKey(data) {
@@ -223,7 +225,7 @@ export function createPresence(client, options = {}) {
 			// adapter's presence plugin does.
 			if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') return key;
 		}
-		return '__conn:' + (++connCounter);
+		return connectionKeyPrefix + (++connCounter);
 	}
 
 	// Local reverse index (topic, key) -> ws connections; reads the shared wsTopics map.
@@ -1654,7 +1656,6 @@ export function createPresence(client, options = {}) {
 			syncObservers.clear();
 			syncCounts.clear();
 			disposeDiffBuffer();
-			connCounter = 0;
 			spHeld.clear();
 			spActive = false;
 		},

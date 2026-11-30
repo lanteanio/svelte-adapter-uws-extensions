@@ -1292,8 +1292,27 @@ describe('redis presence', () => {
 			expect(await local.count('room')).toBe(2);
 			expect(
 				[...client._hashes.get(client.key('presence:topic:{room}')).keys()]
-			).toEqual(['__conn:1', '__conn:2']);
+			).toEqual([expect.stringMatching(/^__conn:[a-f0-9]{32}:1$/), expect.stringMatching(/^__conn:[a-f0-9]{32}:2$/)]);
 			local.destroy();
+		});
+
+		it('keeps anonymous memberships distinct across factories sharing one store', async () => {
+			const first = createPresence(client, {});
+			const second = createPresence(client, {});
+			const a = mockWs({ name: 'first' });
+			const b = mockWs({ name: 'second' });
+			try {
+				await first.join(a, 'room', platform);
+				await second.join(b, 'room', platform);
+				expect(await first.count('room')).toBe(2);
+				await first.leave(a, platform, 'room');
+				expect(await second.count('room')).toBe(1);
+				await second.leave(b, platform, 'room');
+				expect(await second.count('room')).toBe(0);
+			} finally {
+				first.destroy();
+				second.destroy();
+			}
 		});
 
 		it('drops a private default key instead of persisting it as the roster key', async () => {
@@ -1309,7 +1328,7 @@ describe('redis presence', () => {
 			warn.mockRestore();
 
 			expect(warnings).toBe(1);
-			expect(storedKey).toBe('__conn:1');
+			expect(storedKey).toMatch(/^__conn:[a-f0-9]{32}:1$/);
 			expect(JSON.parse(storedValue).data).toEqual({});
 		});
 
