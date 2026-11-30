@@ -3,6 +3,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 
@@ -105,9 +106,12 @@ describe('cap advisories are registered diagnostics', () => {
 			const aggregator = createPublishRateAggregator(client, { metrics });
 			await aggregator.activate(mockPlatform());
 			try {
+				let receivedAt = 0;
+				setRuntimeEnv({ clock: { monotonic: () => receivedAt } });
 				const lines = await warnings(async () => {
-					const hourAgo = Date.now() - 3_600_000;
-					for (let i = 0; i < 3; i++) slice(client, 'stale-' + i, hourAgo);
+					for (let i = 0; i < 3; i++) slice(client, 'stale-' + i, Date.now());
+					await settle();
+					receivedAt += 3_600_000;
 					for (let i = 0; i < 3; i++) slice(client, 'fresh-' + i, Date.now());
 					await settle();
 				});
@@ -115,6 +119,7 @@ describe('cap advisories are registered diagnostics', () => {
 				registeredRecord(lines[0], EXTENSIONS_ERROR_IDS.PUBLISH_RATE_REMOTE_CAP);
 				expect(metrics.serialize()).toMatch(/cluster_publish_rate_remote_evicted_total 3/);
 			} finally {
+				resetRuntimeEnv();
 				await aggregator.deactivate?.();
 			}
 		});
