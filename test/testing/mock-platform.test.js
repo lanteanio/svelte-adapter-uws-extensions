@@ -409,6 +409,24 @@ describe('bus.wrap relayCoalesced and an unpaired surrogate', () => {
 });
 
 describe('mockPlatform wire members recording through publish', () => {
+	it.each(['publish', 'publishWire'])('validates a separate call from inside a %s spy', method => {
+		const p = mockPlatform();
+		const record = p.publish;
+		const original = p[method];
+		p[method] = (...args) => {
+			const nested = [...args];
+			nested[2] = 10n;
+			expect(() => original(...nested)).toThrow(TypeError);
+			expect(() => record('other', 'event', 10n)).toThrow(TypeError);
+			return original(...args);
+		};
+		let serialized = 0;
+		const data = { toJSON() { serialized++; return 1; } };
+		p.publishWireBatch('room', 'move', [{ data }], null);
+		expect(serialized).toBe(1);
+		expect(p.published).toHaveLength(1);
+	});
+
 	it('hand a spy on publish the four arguments the adapter publish takes, and serialize each value once', () => {
 		const p = mockPlatform();
 		const record = p.publish;

@@ -63,23 +63,25 @@ export function mockPlatform() {
 	const epochs = new Map();
 	const gameSequences = new Map();
 	let strictWireSubscribe = false;
-	// Set by a member that already took the value's JSON form while it records
-	// through `publish`, so a value's `toJSON` runs once per call, as on the
-	// adapter. Kept here rather than passed as an argument: `publish` is a
-	// public member a test may spy on, and it sees the four arguments the
-	// adapter's `publish` takes.
-	let serializedByCaller = false;
+	// Each wire call forwards its verified value with a fresh options object.
+	// A spy may make other calls before forwarding the original arguments.
+	const serializedValues = new WeakMap();
+	function takeSerialized(options, data) {
+		if (!serializedValues.has(options) || !Object.is(serializedValues.get(options), data)) return false;
+		serializedValues.delete(options);
+		return true;
+	}
 	/**
 	 * Record through `publish` a value the caller has already serialized.
 	 *
 	 * @param {string} topic @param {string} event @param {unknown} data @param {object} options
 	 */
 	function publishSerialized(topic, event, data, options) {
-		serializedByCaller = true;
+		serializedValues.set(options, data);
 		try {
 			return p.publish(topic, event, data, options);
 		} finally {
-			serializedByCaller = false;
+			serializedValues.delete(options);
 		}
 	}
 	const p = {
@@ -284,8 +286,7 @@ export function mockPlatform() {
 		// before anything is recorded, so a test against the mock meets the
 		// error production would throw.
 		publish(topic, event, data, options) {
-			const serialized = serializedByCaller;
-			serializedByCaller = false;
+			const serialized = takeSerialized(options, data);
 			assertNames(topic, event);
 			if (!serialized) assertJsonData(data);
 			p.published.push({ topic, event, data, options });
@@ -314,8 +315,7 @@ export function mockPlatform() {
 		},
 		// Binary methods record their logical JSON fallback; no native encoder runs here.
 		publishWire(topic, event, data, wire, options) {
-			const serialized = serializedByCaller;
-			serializedByCaller = false;
+			const serialized = takeSerialized(options, data);
 			assertEnvelopeNames(topic, event);
 			if (!serialized) assertJsonData(data);
 			const { compress, ...otherOptions } = options ?? {};
@@ -335,11 +335,11 @@ export function mockPlatform() {
 				const local = { ...options };
 				if (entry.seq !== undefined) local.seq = entry.seq;
 				if (entry.excludeWs != null) local.excludeWs = entry.excludeWs;
-				serializedByCaller = true;
+				serializedValues.set(local, datas[i]);
 				try {
 					delivered = p.publishWire(topic, event, datas[i], wire, local) || delivered;
 				} finally {
-					serializedByCaller = false;
+					serializedValues.delete(local);
 				}
 			}
 			return delivered;
