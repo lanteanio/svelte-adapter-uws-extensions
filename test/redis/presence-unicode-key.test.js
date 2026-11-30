@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
+import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createReservedFieldWarner } from '../../src/redis/presence/field-policy.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 
@@ -64,6 +65,44 @@ async function snapshot(server) {
 	const state = await client.waitFor((m) => m.topic === TOPIC && m.event === 'state');
 	return { client, state: state.data };
 }
+
+describeUWS('wire subscription to a Redis presence tap', () => {
+	it('refuses the tap at the cap and admits it after a slot opens', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const tracker = createPresence(mockRedisClient('presence-cap:'), {});
+		let socket;
+		let first = true;
+		const verdicts = [];
+		const server = await createTestServer({
+			allowSystemTopicSubscribe: true,
+			handler: {
+				async subscribe(ws, topic, context) {
+					if (topic !== TOPIC) return topic === ROOM ? null : 'FORBIDDEN';
+					socket = ws;
+					if (first) {
+						first = false;
+						const subscriptions = ws.getUserData()[WS_SUBSCRIPTIONS];
+						for (let i = 0; subscriptions.size < 65536; i++) subscriptions.add('cap:' + i);
+					}
+					const answer = await tracker.hooks.subscribe(ws, topic, context);
+					verdicts.push(answer);
+					return answer;
+				},
+				close: tracker.hooks.close
+			}
+		});
+		cleanups.push(() => tracker.destroy(), () => server.close());
+		const client = await connect(server.wsUrl);
+		client.send({ type: 'subscribe', topic: TOPIC, ref: 1 });
+		expect(await client.waitFor(frame => frame.ref === 1)).toMatchObject({ type: 'subscribe-denied', reason: 'RATE_LIMITED' });
+		expect(verdicts).toEqual(['RATE_LIMITED']);
+		expect(socket.isSubscribed(TOPIC)).toBe(false);
+		socket.getUserData()[WS_SUBSCRIPTIONS].delete('cap:0');
+		client.send({ type: 'subscribe', topic: TOPIC, ref: 2 });
+		expect(await client.waitFor(frame => frame.ref === 2)).toMatchObject({ type: 'subscribed' });
+		expect(socket.isSubscribed(TOPIC)).toBe(true);
+	});
+});
 
 describeUWS('Redis presence identity names over WebSocket', () => {
 	it.each([
