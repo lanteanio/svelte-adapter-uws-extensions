@@ -6,7 +6,7 @@
  * spliced into thrown error messages so the caller is identifiable.
  *
  * `ReplicationTimeoutError` is what a replicated publish throws when fewer
- * than `minReplicas` replicas acknowledged it (see replay-replication.js).
+ * than `minReplicas` replicas acknowledged it (see replicated-writer.js).
  *
  * @module svelte-adapter-uws-extensions/shared/replay-helpers
  */

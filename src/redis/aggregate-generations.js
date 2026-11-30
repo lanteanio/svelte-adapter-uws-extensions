@@ -30,11 +30,11 @@
  */
 
 import { evalCached } from '../shared/eval-cached.js';
-import { setTimer } from '../shared/runtime.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { defineOptions, option } from '../shared/options.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { createReplicatedWriter } from '../shared/replicated-writer.js';
 
 /** The largest unsigned 128-bit integer; issuance refuses past it. */
 const MAX_SEQUENCE = '340282366920938463463374607431768211455';
@@ -182,20 +182,6 @@ function scriptFailure(err) {
 	return err;
 }
 
-/** A redirect or a transient Cluster state: the slot moved or is moving. */
-function isRedirect(err) {
-	const message = err && typeof err.message === 'string' ? err.message : '';
-	return /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/.test(message);
-}
-
-/** Refresh a Cluster client's slot map; wait briefly first for a slot still moving. */
-async function refreshSlots(cluster, err) {
-	if (!/^MOVED\b/.test(err.message)) await new Promise((resolve) => setTimer(resolve, 100));
-	if (typeof cluster.refreshSlotsCache === 'function') {
-		await new Promise((resolve) => cluster.refreshSlotsCache(() => resolve()));
-	}
-}
-
 /**
  * @typedef {Object} AggregateGenerationStoreOptions
  * @property {string} namespace - The store namespace: 1-128 ASCII letters,
@@ -254,13 +240,6 @@ export function createAggregateGenerationStore(client, options) {
 	if (onCluster && slot !== keySlot(outerPrefix + marksKey)) {
 		throw new Error('aggregate generation store: the key prefix contains an empty or unmatched hash tag, which splits the namespace across Cluster slots; use a prefix without braces or with a complete, non-empty {tag}');
 	}
-	// Cluster node connections take their command deadline from the Cluster's
-	// node options, which the store cannot change; a deadline no longer than
-	// the WAIT timeout would cut every confirmation short.
-	const nodeTimeout = onCluster ? redis.options?.redisOptions?.commandTimeout : undefined;
-	if (replicated && typeof nodeTimeout === 'number' && nodeTimeout <= replicationTimeoutMs) {
-		throw new Error(`aggregate generation store: replicationTimeoutMs (${replicationTimeoutMs}) must be shorter than the Cluster node commandTimeout (${nodeTimeout})`);
-	}
 	const replicatedFlag = replicated ? '1' : '0';
 
 	/** @param {string} sequence */
@@ -273,29 +252,19 @@ export function createAggregateGenerationStore(client, options) {
 		}
 	}
 
-	// Under `replicated` every operation is one pipeline on the store's own
-	// client: the script, then WAIT. The pipeline carries the namespace key, so
-	// the client sends both to the key's master over one connection and WAIT
-	// counts exactly that write. A redirect refreshes the slot map and retries
-	// once. A WAIT holds up only this store's connection, and on a standalone
-	// server its command deadline leaves room for the WAIT timeout.
-	/** @type {any} */
-	let own = null;
-	let connectionFailing = false;
-
-	function ownConnection() {
-		if (own === null || own.status === 'end') {
-			const conn = client.duplicate({ commandTimeout: replicationTimeoutMs + 5000 });
-			conn.on('error', (error) => {
-				if (connectionFailing) return;
-				connectionFailing = true;
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.AGGREGATE_GENERATION_CONNECTION, { error });
-			});
-			conn.on('ready', () => { connectionFailing = false; });
-			own = conn;
-		}
-		return own;
-	}
+	// Under `replicated` every operation goes out in a pipeline on a connection
+	// of the store's own, through the writer the replay buffers use: the script,
+	// then WAIT (operations started in one turn share the pipeline). The pipeline carries the namespace key, so the client sends
+	// both to the key's master over one connection and WAIT counts exactly
+	// that write (see shared/replicated-writer.js for redirects, NOSCRIPT and
+	// the connection's deadlines).
+	const writer = replicated
+		? createReplicatedWriter(client, {
+			minReplicas,
+			timeoutMs: replicationTimeoutMs,
+			onConnectionError: (error) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.AGGREGATE_GENERATION_CONNECTION, { error })
+		})
+		: null;
 
 	/**
 	 * Run one store script. Under `replicated`, with WAIT behind it in one
@@ -306,37 +275,26 @@ export function createAggregateGenerationStore(client, options) {
 	 * @param {(reply: any) => boolean} wrote
 	 */
 	async function run(script, keys, args, wrote) {
-		if (!replicated) {
+		if (writer === null) {
 			try {
 				return await evalCached(redis, script, keys.length, ...keys, ...args);
 			} catch (err) {
 				throw scriptFailure(err);
 			}
 		}
-		const conn = ownConnection();
-		for (let attempt = 0; ; attempt++) {
-			// A plain EVAL, not the cached EVALSHA: the client resends a script
-			// that answered NOSCRIPT outside the pipeline, after the WAIT.
-			const results = await conn.pipeline().eval(script, keys.length, ...keys, ...args).wait(minReplicas, replicationTimeoutMs).exec();
-			const [scriptError, reply] = results[0];
-			if (scriptError) {
-				// A Cluster client follows no redirect inside a pipeline and does
-				// not refresh its slot map on its own: refresh it and retry once.
-				if (attempt === 0 && onCluster && isRedirect(scriptError)) {
-					await refreshSlots(conn, scriptError);
-					continue;
-				}
-				throw scriptFailure(scriptError);
-			}
-			if (wrote(reply)) {
-				const [waitError, acknowledged] = results[1];
-				if (waitError) throw waitError;
-				if (Number(acknowledged) < minReplicas) {
-					throw storeError('REPLICATION', `the write reached ${acknowledged} of ${minReplicas} replicas within ${replicationTimeoutMs} ms`);
-				}
-			}
-			return reply;
+		let outcome;
+		try {
+			outcome = await writer.run(undefined, script, keys, args, wrote);
+		} catch (err) {
+			throw scriptFailure(err);
 		}
+		if (outcome.wrote) {
+			if (outcome.waitError) throw outcome.waitError;
+			if (!(outcome.ack >= minReplicas)) {
+				throw storeError('REPLICATION', `the write reached ${outcome.ack} of ${minReplicas} replicas within ${replicationTimeoutMs} ms`);
+			}
+		}
+		return outcome.reply;
 	}
 
 	return {

@@ -171,29 +171,82 @@ describe('createAggregateGenerationStore', () => {
 			return cluster;
 		}
 
-		it('refuses a WAIT timeout the node command deadline would cut short', () => {
-			expect(() => createAggregateGenerationStore(clusterClient(1000), { namespace: 'ns', durability: 'replicated', replicationTimeoutMs: 1000 }))
-				.toThrow(/must be shorter than the Cluster node commandTimeout/);
-			expect(() => createAggregateGenerationStore(clusterClient(5000), { namespace: 'ns', durability: 'replicated', replicationTimeoutMs: 1000 })).not.toThrow();
+		it('opens a Cluster duplicate with node deadlines of its own, also over a short node commandTimeout', async () => {
+			const cluster = clusterClient(1000);
+			const calls = [];
+			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
+			cluster.redis.duplicate = (...args) => { calls.push(args); return duplicate(); };
+			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated', replicationTimeoutMs: 1000 });
+
+			expect((await durable.issueErasure()).sequence).toBe('1');
+			expect(calls).toHaveLength(1);
+			expect(calls[0][1].redisOptions).toEqual({ commandTimeout: 6000, autoResendUnfulfilledCommands: false });
 		});
 
-		it('refreshes the slot map and retries once after a redirect, sending a plain EVAL with WAIT behind it', async () => {
+		it('refreshes the slot map after a redirect and sends the script again with WAIT behind it', async () => {
 			const cluster = clusterClient(5000);
 			let conn;
-			const duplicate = cluster.duplicate.bind(cluster);
-			vi.spyOn(cluster, 'duplicate').mockImplementation((...args) => {
-				conn = duplicate(...args);
+			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
+			cluster.redis.duplicate = () => {
+				conn = duplicate();
 				conn.wait = async () => 1;
 				conn.refreshSlotsCache = vi.fn((done) => done());
 				const run = conn.eval.bind(conn);
 				conn.eval = vi.fn().mockRejectedValueOnce(new Error('MOVED 1234 127.0.0.1:7001')).mockImplementation(run);
 				return conn;
-			});
+			};
 			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated' });
 			expect((await durable.issueErasure()).sequence).toBe('1');
 			expect(conn.refreshSlotsCache).toHaveBeenCalledOnce();
 			expect(conn.eval).toHaveBeenCalledTimes(2);
 			expect(conn.eval.mock.calls[1][0]).toContain('-- AGGREGATE_ISSUE_V1');
+		});
+
+		it('keeps sending through more than one redirect in a row', async () => {
+			const cluster = clusterClient(5000);
+			let conn;
+			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
+			cluster.redis.duplicate = () => {
+				conn = duplicate();
+				conn.wait = async () => 1;
+				conn.refreshSlotsCache = vi.fn((done) => done());
+				const run = conn.eval.bind(conn);
+				conn.eval = vi.fn()
+					.mockRejectedValueOnce(new Error('MOVED 1234 127.0.0.1:7001'))
+					.mockRejectedValueOnce(new Error('MOVED 1234 127.0.0.1:7002'))
+					.mockImplementation(run);
+				return conn;
+			};
+			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated' });
+			expect((await durable.issueErasure()).sequence).toBe('1');
+			expect(conn.eval).toHaveBeenCalledTimes(3);
+		});
+
+		it('follows an ASK to the importing node, with WAIT on that node connection', async () => {
+			// The source keeps answering ASK while the slot migrates; only the
+			// node it names runs the script.
+			const cluster = clusterClient(5000);
+			const opened = [];
+			let target;
+			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
+			cluster.redis.duplicate = () => {
+				const conn = duplicate();
+				conn.wait = async () => 1;
+				conn.eval = vi.fn().mockRejectedValue(new Error('ASK 1234 10.0.0.9:6379'));
+				conn.nodes = () => [{
+					duplicate: (options) => {
+						opened.push(options);
+						target = duplicate();
+						target.wait = vi.fn(async () => 1);
+						return target;
+					}
+				}];
+				return conn;
+			};
+			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated' });
+			expect((await durable.issueErasure()).sequence).toBe('1');
+			expect(opened).toEqual([{ host: '10.0.0.9', port: 6379, keyPrefix: '' }]);
+			expect(target.wait).toHaveBeenCalledOnce();
 		});
 	});
 
@@ -239,6 +292,19 @@ describe('createAggregateGenerationStore', () => {
 			acknowledge = 1;
 			waits.length = 0;
 			expect(await durable.advanceGeneration('output', token)).toEqual(token);
+			expect(waits).toHaveLength(1);
+		});
+
+		it('settles each operation of one turn on its own and confirms them with one WAIT', async () => {
+			await durable.issueErasure();
+			waits.length = 0;
+			const [refused, issued] = await Promise.allSettled([
+				durable.advanceGeneration('output', { namespace: 'durable', sequence: '99' }),
+				durable.issueErasure()
+			]);
+			expect(refused.status).toBe('rejected');
+			expect(refused.reason.code).toBe('UNISSUED');
+			expect(issued.value).toEqual({ namespace: 'durable', sequence: '2' });
 			expect(waits).toHaveLength(1);
 		});
 

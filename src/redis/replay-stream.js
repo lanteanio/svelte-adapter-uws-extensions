@@ -23,7 +23,7 @@ import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
-import { createReplicatedWriter } from '../shared/replay-replication.js';
+import { createReplicatedWriter } from '../shared/replicated-writer.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
@@ -326,7 +326,7 @@ export function createStreamReplay(client, options = {}) {
 		? m?.counter('replay_storage_fallbacks_total', 'Publishes that fell back to local fanout when storage failed', ['topic'])
 		: null;
 	// Under `replicated` each write goes out with its WAIT in one pipeline on a
-	// connection of the store's own (see shared/replay-replication.js).
+	// connection of the store's own (see shared/replicated-writer.js).
 	const writer = replicated
 		? createReplicatedWriter(client, { minReplicas, timeoutMs: replicationTimeoutMs })
 		: null;
@@ -471,7 +471,7 @@ export function createStreamReplay(client, options = {}) {
 			const hexOk = await hexpireProbe.ready();
 
 			let result;
-			/** @type {import('../shared/replay-replication.js').ReplicatedOutcome | null} */
+			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
 				if (writer) {
@@ -551,7 +551,7 @@ export function createStreamReplay(client, options = {}) {
 			}
 
 			let seq;
-			/** @type {import('../shared/replay-replication.js').ReplicatedOutcome | null} */
+			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
 				// One round trip for a topic that already has a seq space. A

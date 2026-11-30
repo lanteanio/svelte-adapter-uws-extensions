@@ -1,5 +1,7 @@
 /**
- * Replicated writes for the Redis replay stores (`durability: 'replicated'`).
+ * Writes confirmed with WAIT, for the Redis stores that offer
+ * `durability: 'replicated'`: the replay buffers (sorted-set and stream) and
+ * the aggregate generation store.
  *
  * WAIT counts only the writes made before it on the connection it runs on,
  * and on a Redis Cluster a keyless WAIT goes to whichever node the client
@@ -14,7 +16,7 @@
  * out join the next one for the same node, so a burst pays one WAIT per node
  * per round trip instead of one per write; nothing waits for a window to fill.
  *
- * @module svelte-adapter-uws-extensions/shared/replay-replication
+ * @module svelte-adapter-uws-extensions/shared/replicated-writer
  */
 import { createHash } from 'node:crypto';
 import { isCluster, keySlot } from './cluster.js';
@@ -56,6 +58,11 @@ function digest(script) {
 	return sha;
 }
 
+/** The default report of a connection error: the Redis client's own. */
+function reportClientError(error) {
+	emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error });
+}
+
 /** @param {any} err */
 function messageOf(err) {
 	return err && typeof err.message === 'string' ? err.message : '';
@@ -82,14 +89,14 @@ function messageOf(err) {
  */
 
 /**
- * Create the replicated writer of one replay store.
+ * Create the replicated writer of one store.
  *
  * @param {import('../redis/index.js').RedisClient} client
- * @param {{ minReplicas: number, timeoutMs: number, connectionErrorId?: string }} options -
- *   `connectionErrorId` is the registered failure a connection error of the
- *   writer's own connections is reported as
+ * @param {{ minReplicas: number, timeoutMs: number, onConnectionError?: (error: any) => void }} options -
+ *   `onConnectionError` reports an error of the writer's own connections,
+ *   once per failure streak
  */
-export function createReplicatedWriter(client, { minReplicas, timeoutMs, connectionErrorId = EXTENSIONS_ERROR_IDS.REDIS_CLIENT }) {
+export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConnectionError = reportClientError }) {
 	const shared = client.redis;
 	const onCluster = isCluster(shared);
 	const maxAttempts = onCluster && Number.isInteger(shared.options?.maxRedirections) && shared.options.maxRedirections > 0
@@ -119,7 +126,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, connect
 	function reportConnectionError(error) {
 		if (connectionFailing) return;
 		connectionFailing = true;
-		emitRegisteredFailure(connectionErrorId, { error });
+		onConnectionError(error);
 	}
 
 	function closeAskConnections() {
