@@ -465,12 +465,49 @@ export function createRedisIo({
 		}
 	}
 
+	// Only relays waiting for the local subscriber are parked here. A writable
+	// master can erase a cursor while that subscriber is still connecting.
+	const parkedByTopic = new Map();
+
+	function discardParked(topic, key) {
+		const parked = parkedByTopic.get(topic);
+		if (!parked) return;
+		for (const entry of parked) {
+			if (entry.event === EVENTS.BULK) {
+				const message = JSON.parse(entry.message);
+				if (!Array.isArray(message.payload)) continue;
+				const remaining = message.payload.filter(move => move?.key !== key);
+				if (remaining.length === message.payload.length) continue;
+				if (remaining.length) {
+					message.payload = remaining;
+					entry.message = JSON.stringify(message);
+					continue;
+				}
+			} else if (entry.key !== key) continue;
+			entry.message = null;
+			parked.delete(entry);
+		}
+		if (!parked.size) parkedByTopic.delete(topic);
+	}
+
+	function parkRelay(ready, topic, event, key, message, publish) {
+		let parked = parkedByTopic.get(topic);
+		if (!parked) parkedByTopic.set(topic, parked = new Set());
+		const entry = { event, key, message };
+		parked.add(entry);
+		ready.then(() => {
+			if (!parked.delete(entry)) return;
+			if (!parked.size) parkedByTopic.delete(topic);
+			publish(entry.message);
+		});
+	}
+
 	function relay(topic, event, payload) {
 		const move = clustered && event === EVENTS.UPDATE && typeof payload?.key === 'string';
 		let msg;
 		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload }); }
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
-		const publish = () => {
+		const publish = (msg) => {
 			if (disposed) return;
 			try { b?.guard(); } catch { inputDropped('breaker_open', 'relay_send'); return; }
 			if (clustered) {
@@ -483,8 +520,9 @@ export function createRedisIo({
 				redis.publish(channel, msg).then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
 			}
 		};
-		if (subscriberReady) subscriberReady.then(publish);
-		else publish();
+		if (subscriberReady && clustered) parkRelay(subscriberReady, topic, event, payload?.key, msg, publish);
+		else if (subscriberReady) subscriberReady.then(() => publish(msg));
+		else publish(msg);
 	}
 
 	async function broadcastRemove(topic, key, platform) {
@@ -540,12 +578,10 @@ export function createRedisIo({
 	 * undo the erasure (other instances age the entry out).
 	 */
 	async function removeKeysBatch(topics, key, notifyLocal = false) {
-		if (clustered) {
-			if (subscriberReady) await subscriberReady;
-			flushClusterMoves();
-		}
+		if (clustered) flushClusterMoves();
 		const commands = [];
 		for (const t of topics) {
+			if (clustered) discardParked(t, key);
 			const ownerKey = hashKey(t);
 			const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });
 			commands.push(['hdel', ownerKey, key]);
@@ -577,6 +613,11 @@ export function createRedisIo({
 	/** Terminal teardown (tracker destroy()): stop timers, quit the subscriber. */
 	function dispose() {
 		flushClusterMoves();
+		for (const parked of parkedByTopic.values()) {
+			for (const entry of parked) entry.message = null;
+			parked.clear();
+		}
+		parkedByTopic.clear();
 		disposed = true;
 		sweepTopics.stop();
 		writeSnapshots.stop();

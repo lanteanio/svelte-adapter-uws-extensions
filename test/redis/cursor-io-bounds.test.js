@@ -57,6 +57,44 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	}
 });
 
+it('erases on the writable Cluster master while subscribe is parked and keeps later and unrelated moves', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [];
+	const subscription = Promise.withResolvers();
+	const subscriber = client.duplicate();
+	subscriber.subscribe = () => subscription.promise;
+	client.duplicate = () => subscriber;
+	const seen = [];
+	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+	redis.eval = async (_script, keys, ownerKey, target, msg) => { seen.push(JSON.parse(msg)); };
+	io = createRedisIo({ client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false });
+	const ready = io.ensureSubscriber({});
+	io.relay('room', 'join', { key: 'gone' });
+	io.relay('room', 'update', { key: 'gone', data: 'old' });
+	io.relay('room', 'bulk', [{ key: 'same-room' }, { key: 'gone' }, { key: 'another' }]);
+	io.relay('room', 'bulk', [{ key: 'gone' }]);
+	io.relay('elsewhere', 'update', { key: 'gone', data: 'other room' });
+	await redis.hset(io.hashKey('room'), 'gone', 'stored');
+	let removed;
+	const erase = io.removeKeysBatch(['room'], 'gone').then(result => { removed = result; });
+	try {
+		await flush();
+		expect(removed).toBe(true);
+		expect(await redis.hget(io.hashKey('room'), 'gone')).toBeNull();
+		expect(seen.map(e => e.event)).toEqual(['remove']);
+		io.relay('room', 'update', { key: 'gone', data: 'new' });
+	} finally { subscription.resolve(1); await ready; await erase; }
+	await flush();
+	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
+		['room', 'remove', { key: 'gone' }],
+		['room', 'bulk', [{ key: 'same-room' }, { key: 'another' }]],
+		['elsewhere', 'update', { key: 'gone', data: 'other room' }],
+		['room', 'update', { key: 'gone', data: 'new' }]
+	]);
+});
+
 it('packs consecutive Cluster moves in order and flushes before a different event', async () => {
 	const client = mockRedisClient('test:');
 	const { redis } = client;
