@@ -330,7 +330,9 @@ function readField(value, key, descriptor) {
 /**
  * Copy the bounded tree of errors, arrays and ordinary detail objects. A
  * single map keeps shared references and cycles, and a single property
- * budget bounds work across the whole report. Uninspected data is omitted.
+ * budget bounds the number of fields inspected and projected across the report.
+ * Enumerating own keys first can allocate proportional to the width of one object.
+ * Uninspected containers are summarized rather than returned by reference.
  *
  * @param {any} value
  * @param {{ copies: Map<object, any>, remaining: number, changed: boolean }} state
@@ -343,7 +345,12 @@ function cleanValue(value, state, depth) {
 	const error = isError(value);
 	const array = Array.isArray(value);
 	const prototype = Object.getPrototypeOf(value);
-	if (!error && !array && prototype !== null && prototype !== Object.prototype) return value;
+	if (!error && !array && prototype !== null && prototype !== Object.prototype) {
+		// Map, Set and class instances can carry errors in internal slots or
+		// custom inspection hooks. Without a verified projection, omit them.
+		state.changed = true;
+		return OMITTED;
+	}
 	if (depth > MAX_DEPTH || state.remaining <= 0 || (array && value.length > MAX_FIELDS)) {
 		state.changed = true;
 		return error ? new Error('error details omitted') : OMITTED;

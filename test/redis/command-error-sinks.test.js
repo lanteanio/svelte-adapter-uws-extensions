@@ -142,7 +142,7 @@ describe('onError callbacks', () => {
 		quietConsole();
 		const client = mockRedisClient('sink-leader-details:');
 		const refused = authRefusal();
-		const details = { originalError: refused };
+		const details = { originalError: refused, byNode: new Map([['node', refused]]), retries: new Set([refused]) };
 		details.retry = [details];
 		const outer = Object.assign(new Error('Redis operation failed'), { failures: [{ details }] });
 		const errors = [];
@@ -153,6 +153,8 @@ describe('onError callbacks', () => {
 		const observed = delivered.failures[0].details;
 		expect(observed.originalError.command).toEqual({ name: 'auth' });
 		expect(observed.retry[0]).toBe(observed);
+		expect(observed.byNode).toBe('<redacted>');
+		expect(observed.retries).toBe('<redacted>');
 		expect(inspect(delivered, { depth: null })).not.toContain(PASSWORD);
 		expect(refused.command.args).toContain(PASSWORD);
 	});
