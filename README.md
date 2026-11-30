@@ -1333,7 +1333,7 @@ export async function message(ws, { data, platform }) {
 | `points` | *required* | Tokens available per interval |
 | `interval` | *required* | Refill interval in ms |
 | `blockDuration` | `0` | Auto-ban duration in ms (0 = no ban) |
-| `keyBy` / `tenant` / `budget` | `'ip'` / adapter attribution / `'principal'` | Principal key, optional tenant resolver, and allowance scope (`'principal'` or `'tenant'`). Tenant mode requires an id and ignores `keyBy`; [scope and administration](docs/tenancy.md#one-allowance-per-tenant). |
+| `keyBy` / `tenant` / `budget` | `'ip'` / adapter attribution / `'principal'` | Principal key, optional tenant resolver, and allowance scope (`'principal'` or `'tenant'`). Tenant mode requires an id and ignores `keyBy`; [scope and administration](docs/tenancy.md#one-allowance-per-tenant). A `keyBy: 'connection'` bucket belongs to the process that owns the socket: no other instance, worker or limiter shares its allowance or ban, and `reset` / `ban` / `unban` do not address it. |
 | `refill` | `'window'` | Refill algorithm: `'window'` (fixed-window counter), `'sliding'` (sliding-window-counter), or `'gcra'` (leaky-bucket / GCRA). See [Refill modes](#refill-modes). |
 | `localFloorOnStorageFailure` | `false` | Degraded mode for `consume()`: decide on an in-process token bucket while Redis is unreachable (or the breaker is open) instead of rejecting the promise. `true` reuses `points`/`interval`; `{ points?, interval? }` sets a tighter per-instance budget. The floor mirrors the selected `refill` mode. |
 

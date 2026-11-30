@@ -209,3 +209,54 @@ describe('composite ratelimit floor report', () => {
 		}
 	});
 });
+
+describe('composite ratelimit connection keys', () => {
+	const CONN_DIMS = {
+		conn: { points: 3, interval: 60000, blockDuration: 30000, keyBy: 'connection' },
+		wide: { points: 1000, interval: 60000, keyBy: () => 'shared' }
+	};
+
+	it('two limiters on one store never share a connection bucket or its ban', async () => {
+		// Each limiter numbers its connections from 1, as two instances, two
+		// workers or two limiters of one process do.
+		const client = mockRedisClient('test-conn:');
+		const first = createCompositeRateLimit(client, { dimensions: CONN_DIMS });
+		const second = createCompositeRateLimit(client, { dimensions: CONN_DIMS });
+		const exhausted = mockWs();
+		const unrelated = mockWs();
+
+		for (let i = 0; i < 3; i++) expect((await first.consume(exhausted)).allowed).toBe(true);
+		expect(await first.consume(exhausted)).toMatchObject({ allowed: false, tripped: 'conn', resetMs: 30000 });
+
+		// The first connection of the other limiter has spent nothing on its
+		// own dimension and must not inherit the ban; the shared dimension
+		// still counts every admitted call.
+		expect((await second.peek(unrelated)).allowed).toBe(true);
+		expect(await second.consume(unrelated)).toMatchObject({
+			allowed: true, tripped: null, remaining: { conn: 2, wide: 996 }
+		});
+		expect((await first.peek(exhausted)).tripped).toBe('conn');
+
+		const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:'));
+		expect(buckets).toHaveLength(2);
+		for (const bucket of buckets) {
+			expect(bucket).toMatch(/^test-conn:v1:ratelimitc:\{t:\}:conn\0__conn:[0-9a-f]{16}:1$/);
+		}
+	});
+
+	it('one connection keeps one key across every connection-keyed dimension', async () => {
+		const client = mockRedisClient('test-conn:');
+		const composite = createCompositeRateLimit(client, {
+			dimensions: {
+				burst: { points: 5, interval: 1000, keyBy: 'connection' },
+				sustained: { points: 50, interval: 60000, keyBy: 'connection' }
+			}
+		});
+		await composite.consume(mockWs());
+		await composite.consume(mockWs());
+		const suffixes = [...client._hashes.keys()].map((k) => k.slice(k.indexOf('\0') + 1));
+		expect(new Set(suffixes).size).toBe(2);
+		expect(suffixes.filter((s) => s.endsWith(':1'))).toHaveLength(2);
+		expect(suffixes.filter((s) => s.endsWith(':2'))).toHaveLength(2);
+	});
+});

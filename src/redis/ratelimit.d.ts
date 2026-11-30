@@ -39,6 +39,15 @@ export interface RedisRateLimitOptions {
 	 * an explicit keyBy. The limiter logs a one-shot warning the first time it denies on a
 	 * loopback/private key while ADDRESS_HEADER is unset.
 	 *
+	 * In 'connection' mode each WebSocket object gets its own bucket, as in the in-memory limiter,
+	 * and the bucket is scoped to the process that owns the socket. Its Redis key carries an
+	 * identity drawn once per `createRateLimit` call, so a connection never shares an allowance or
+	 * a `blockDuration` ban with a connection of another instance, another worker or another
+	 * limiter, whatever number each of them gave it. The key is internal: `reset`, `ban` and
+	 * `unban` take a key the app names and do not address a connection bucket, `clear()` removes
+	 * connection buckets with the rest, and the bucket of a closed connection or an exited process
+	 * expires on its own.
+	 *
 	 * A function's result is keyed as the in-memory limiter keys it: a number by its string
 	 * form, so `42` and `'42'` share a bucket, and `undefined` and `null` in one no-key bucket
 	 * kept apart from the strings `'undefined'` and `'null'`. An object, function or symbol
@@ -183,6 +192,11 @@ export interface CompositeDimension {
 	 * Key extraction for this dimension. REQUIRED: each dimension must count
 	 * along its own axis (account, endpoint, action, ...), so there is no
 	 * shared default to silently collapse the composite into one budget.
+	 *
+	 * A `'connection'` bucket is scoped to the process that owns the socket,
+	 * as in `createRateLimit`: its key carries an identity drawn once per
+	 * `createCompositeRateLimit` call, so it is never shared with a
+	 * connection of another instance, worker or limiter.
 	 */
 	keyBy: 'ip' | 'connection' | ((ws: any) => string);
 }

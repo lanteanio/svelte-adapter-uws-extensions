@@ -8,7 +8,9 @@
  * test/redis/ratelimit.test.js stays as-is; this file is additive.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
-import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createBackendClient, resetBackendKeys, countBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
 import { createUpgradeBucket } from '../../../src/redis/upgrade-bucket.js';
@@ -16,6 +18,24 @@ import { ratelimitIdentityContract } from '../../helpers/ratelimit-identity-cont
 
 function fakeWs(userData = {}) {
 	return { getUserData: () => userData };
+}
+
+const CONNECTION_FIXTURE = fileURLToPath(new URL('../fixtures/ratelimit-connection.mjs', import.meta.url));
+
+/** Run one process with its own limiters and resolve the verdicts it printed. */
+function runConnectionProcess(prefix, role) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [CONNECTION_FIXTURE, prefix, role], {
+			env: process.env, stdio: ['ignore', 'pipe', 'inherit']
+		});
+		let out = '';
+		child.stdout.on('data', (chunk) => { out += chunk; });
+		child.once('error', reject);
+		child.once('exit', (code) => {
+			if (code !== 0) return reject(new Error('child exited with ' + code));
+			try { resolve(JSON.parse(out.trim().split('\n').pop())); } catch (err) { reject(err); }
+		});
+	});
 }
 
 describe('redis ratelimit (integration)', () => {
@@ -259,6 +279,29 @@ describe('redis ratelimit (integration)', () => {
 			await limiter.consume(a, 2);
 			expect((await limiter.consume(b)).allowed).toBe(false);
 			expect((await limiter.consume(c)).allowed).toBe(true);
+		});
+	});
+
+	describe('connection buckets across processes', () => {
+		it('the first connection of a second process does not inherit the ban of the first', async () => {
+			const first = await runConnectionProcess(client.keyPrefix, 'exhaust');
+			expect(first.single.map((v) => v.allowed)).toEqual([true, true, true, false]);
+			expect(first.single[3].resetMs).toBe(30_000);
+			expect(first.composite.map((v) => v.allowed)).toEqual([true, true, true, false]);
+			expect(first.composite[3].tripped).toBe('conn');
+
+			// A fresh process numbers its first connection 1 as well. It has
+			// spent nothing, so both limiters admit it with a full allowance.
+			const second = await runConnectionProcess(client.keyPrefix, 'first-call');
+			expect(second.single).toHaveLength(1);
+			expect(second.single[0]).toMatchObject({ allowed: true, remaining: 2 });
+			expect(second.composite[0]).toMatchObject({
+				allowed: true, tripped: null, remaining: { conn: 2, wide: 996 }
+			});
+
+			// Two buckets per limiter in Redis, one per process.
+			expect(await countBackendKeys(client, client.key('v2:ratelimit:*__conn:*'))).toBe(2);
+			expect(await countBackendKeys(client, client.key('v1:ratelimitc:*__conn:*'))).toBe(2);
 		});
 	});
 

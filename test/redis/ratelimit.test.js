@@ -331,6 +331,87 @@ describe('redis ratelimit', () => {
 			expect((await rl.consume(ws2)).allowed).toBe(true);
 		});
 
+		for (const refill of ['window', 'sliding', 'gcra']) {
+			it(`connection mode (${refill}): two limiters on one store never share a bucket or a ban`, async () => {
+				// Each limiter numbers its connections from 1, as two instances,
+				// two workers or two limiters of one process do.
+				const options = { points: 3, interval: 60000, blockDuration: 30000, keyBy: 'connection', refill };
+				const first = createRateLimit(client, options);
+				const second = createRateLimit(client, options);
+				const exhausted = mockWs({});
+				const unrelated = mockWs({});
+
+				for (let i = 0; i < 3; i++) expect((await first.consume(exhausted)).allowed).toBe(true);
+				expect(await first.consume(exhausted)).toMatchObject({ allowed: false, remaining: 0, resetMs: 30000 });
+
+				// The first connection of the other limiter has spent nothing and
+				// must not inherit the ban.
+				expect((await second.peek(unrelated)).allowed).toBe(true);
+				expect((await second.consume(unrelated)).allowed).toBe(true);
+				expect((await first.peek(exhausted)).allowed).toBe(false);
+
+				const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:'));
+				expect(buckets).toHaveLength(2);
+				for (const bucket of buckets) expect(bucket).toMatch(/\[null,"__conn:[0-9a-f]{16}:1"\]$/);
+			});
+		}
+
+		it('connection mode: the bucket follows the tenant the resolver answers', async () => {
+			const rl = createRateLimit(client, {
+				points: 2, interval: 60000, keyBy: 'connection',
+				tenant: (ws) => ws.getUserData().org
+			});
+			const data = { org: 'acme' };
+			const ws = mockWs(data);
+
+			await rl.consume(ws, 2);
+			expect((await rl.consume(ws)).allowed).toBe(false);
+			data.org = 'globex';
+			expect((await rl.peek(ws)).allowed).toBe(true);
+			expect((await rl.consume(ws)).remaining).toBe(1);
+			data.org = 'acme';
+			expect((await rl.peek(ws)).allowed).toBe(false);
+			expect((await rl.consume(ws)).allowed).toBe(false);
+			data.org = null;
+			expect((await rl.consume(ws)).remaining).toBe(1);
+
+			const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:')).sort();
+			expect(buckets).toHaveLength(3);
+			expect(buckets.map((k) => k.slice(k.indexOf('[')).replace(/[0-9a-f]{16}/, 'id'))).toEqual([
+				'["acme","__conn:id:1"]', '["globex","__conn:id:1"]', '[null,"__conn:id:1"]'
+			]);
+		});
+
+		it('connection mode: a refused tenant id rejects each call and stores nothing', async () => {
+			const rl = createRateLimit(client, {
+				points: 2, interval: 60000, keyBy: 'connection',
+				tenant: (ws) => ws.getUserData().org
+			});
+			const data = { org: 'bad\0id' };
+			const ws = mockWs(data);
+			await expect(rl.consume(ws)).rejects.toThrow('tenant id must not contain a NUL byte');
+			await expect(rl.peek(ws)).rejects.toThrow('tenant id must not contain a NUL byte');
+			expect([...client._hashes.keys()].filter((k) => k.includes('__conn:'))).toEqual([]);
+			data.org = 'acme';
+			expect((await rl.consume(ws)).remaining).toBe(1);
+		});
+
+		it('connection mode: clear() removes connection buckets, and a tenant clear only that tenant\'s', async () => {
+			const rl = createRateLimit(client, {
+				points: 1, interval: 60000, keyBy: 'connection',
+				tenant: (ws) => ws.getUserData().org
+			});
+			const acme = mockWs({ org: 'acme' });
+			const globex = mockWs({ org: 'globex' });
+			await rl.consume(acme);
+			await rl.consume(globex);
+			await rl.clear('acme');
+			expect((await rl.peek(acme)).allowed).toBe(true);
+			expect((await rl.peek(globex)).allowed).toBe(false);
+			await rl.clear();
+			expect((await rl.peek(globex)).allowed).toBe(true);
+		});
+
 		it('custom function: uses return value as key', async () => {
 			const rl = createRateLimit(client, {
 				points: 3,

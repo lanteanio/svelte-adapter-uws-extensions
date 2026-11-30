@@ -16,7 +16,7 @@ import { scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { wallEpoch, randomBytes } from '../shared/runtime.js';
 import {
 	CONSUME_SCRIPT,
 	PEEK_SCRIPT,
@@ -376,6 +376,9 @@ return 1
  *   global bucket. Set ADDRESS_HEADER (and XFF_DEPTH) so the real client IP is resolved, or pass
  *   an explicit keyBy. The limiter logs a one-shot warning the first time it denies on a
  *   loopback/private key while ADDRESS_HEADER is unset (the signature of that collapse).
+ *   In 'connection' mode each WebSocket object gets its own bucket, scoped to the process that
+ *   owns the socket: the key carries an identity drawn once per limiter, so a connection never
+ *   shares an allowance or a ban with a connection of another instance, worker or limiter.
  * @property {(ws: any) => (string | null | undefined)} [tenant] - Optional per-connection
  *   tenant resolver. When set, the bucket key is scoped by the returned tenant id, so two
  *   tenants sharing an IP / connection / custom key get independent buckets and a tenant's
@@ -550,9 +553,25 @@ export function createRateLimit(client, options) {
 		? m?.counter('ratelimit_storage_fallbacks_total', 'Rate-limit verdicts decided by the in-process floor while the store was unreachable')
 		: undefined;
 
-	// Per-connection keying uses a WeakMap to avoid leaks
-	const wsKeys = new WeakMap();
+	// Per-connection keying uses a WeakMap to avoid leaks. The counter starts
+	// at 0 in every limiter and every process, so the synthetic key also
+	// carries an identity drawn once for this limiter: connection N here and
+	// connection N of another instance, worker or limiter on the same Redis
+	// are different buckets, and a ban on one never lands on the other.
+	const connMode = budget === 'principal' && keyBy === 'connection';
+	const connKeyPrefix = connMode ? '__conn:' + randomBytes(8).toString('hex') + ':' : '';
+	/** @type {WeakMap<object, { key: string, tenantId: any, bucket: string }>} */
+	const connections = new WeakMap();
 	let connCounter = 0;
+
+	function connectionOf(ws) {
+		let conn = connections.get(ws);
+		if (conn === undefined) {
+			conn = { key: connKeyPrefix + (++connCounter), tenantId: undefined, bucket: '' };
+			connections.set(ws, conn);
+		}
+		return conn;
+	}
 
 	// One-shot proxy-collapse diagnostic. In the default 'ip' mode the bucket key
 	// is the resolved remote address; behind an address-rewriting proxy with no
@@ -594,14 +613,6 @@ export function createRateLimit(client, options) {
 			const k = keyBy(ws);
 			return typeof k === 'string' ? k : customKeyString(k);
 		}
-		if (keyBy === 'connection') {
-			let k = wsKeys.get(ws);
-			if (!k) {
-				k = '__conn:' + (++connCounter);
-				wsKeys.set(ws, k);
-			}
-			return k;
-		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		if (ud) {
 			return String(ud.remoteAddress || ud.ip || ud.address || 'unknown');
@@ -628,16 +639,35 @@ export function createRateLimit(client, options) {
 		return client.key(bucketPrefix + JSON.stringify([tenantId ?? null, key]));
 	}
 
+	// A connection's synthetic key never changes and its tenant rarely does, so
+	// its Redis key is built once and reused while the tenant answer stays the
+	// same, instead of being serialized on every call.
+	function connectionBucketKey(conn, tenantId) {
+		if (conn.bucket === '' || conn.tenantId !== tenantId) {
+			conn.bucket = bucketKey(conn.key, tenantId);
+			conn.tenantId = tenantId;
+		}
+		return conn.bucket;
+	}
+
 	return {
 		async consume(ws, cost = 1) {
 			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
 				throw new Error('redis ratelimit: cost must be a positive integer');
 			}
-			const key = budget === 'tenant' ? '' : resolveKey(ws);
-			const tenantId = resolveTenant(ws);
 			// Resolved before the try so a tenant-id validation throw surfaces
 			// to the caller and can never be mistaken for a storage failure.
-			const bk = bucketKey(key, tenantId);
+			let key, tenantId, bk;
+			if (connMode) {
+				const conn = connectionOf(ws);
+				key = conn.key;
+				tenantId = resolveTenant(ws);
+				bk = connectionBucketKey(conn, tenantId);
+			} else {
+				key = budget === 'tenant' ? '' : resolveKey(ws);
+				tenantId = resolveTenant(ws);
+				bk = bucketKey(key, tenantId);
+			}
 
 			let verdict;
 			try {
@@ -683,9 +713,9 @@ export function createRateLimit(client, options) {
 			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
 				throw new Error('redis ratelimit: cost must be a positive integer');
 			}
-			const key = budget === 'tenant' ? '' : resolveKey(ws);
-			const tenantId = resolveTenant(ws);
-			const bk = bucketKey(key, tenantId);
+			const bk = connMode
+				? connectionBucketKey(connectionOf(ws), resolveTenant(ws))
+				: bucketKey(budget === 'tenant' ? '' : resolveKey(ws), resolveTenant(ws));
 			try {
 				const result = await withBreaker(b, () =>
 					evalCached(redis, mode.peek, 1, bk, points, interval, cost, blockDuration, emergencyScale.current())

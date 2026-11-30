@@ -35,7 +35,7 @@
 import { scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { wallEpoch, randomBytes } from '../shared/runtime.js';
 import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency-scale.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -273,7 +273,8 @@ return out
  * @property {'ip' | 'connection' | ((ws: any) => string)} keyBy - Key extraction for this
  *   dimension. REQUIRED per dimension: the whole point of a composite check is that each
  *   dimension counts along a different axis, so an accidental shared default would silently
- *   collapse the feature into one budget checked N times.
+ *   collapse the feature into one budget checked N times. A 'connection' bucket is scoped to
+ *   the process that owns the socket: its key carries an identity drawn once per limiter.
  */
 
 /**
@@ -374,15 +375,22 @@ export function createCompositeRateLimit(client, options) {
 	const emergencyScale = createEmergencyScaleReader(client, options.emergency);
 
 	// Per-connection keying (dimension keyBy 'connection') shares one counter
-	// across dimensions so the same ws maps to one stable synthetic key.
+	// across dimensions so the same ws maps to one stable synthetic key. The
+	// counter starts at 0 in every limiter and every process, so the key also
+	// carries an identity drawn once for this limiter: connection N here and
+	// connection N of another instance, worker or limiter on the same Redis
+	// are different buckets, and a ban on one never lands on the other.
 	const wsKeys = new WeakMap();
+	const connKeyPrefix = dimList.some((d) => d.keyBy === 'connection')
+		? '__conn:' + randomBytes(8).toString('hex') + ':'
+		: '';
 	let connCounter = 0;
 	function resolveDimKey(keyBy, ws) {
 		if (typeof keyBy === 'function') return String(keyBy(ws));
 		if (keyBy === 'connection') {
 			let k = wsKeys.get(ws);
 			if (!k) {
-				k = '__conn:' + (++connCounter);
+				k = connKeyPrefix + (++connCounter);
 				wsKeys.set(ws, k);
 			}
 			return k;
