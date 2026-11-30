@@ -12,7 +12,6 @@ const policyPath = resolve(root, 'docs/releasing.md');
 const CHECKOUT = 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
 const SETUP_NODE = 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
 const UPLOAD_ARTIFACT = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
-const DOWNLOAD_ARTIFACT = 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093';
 const ARTIFACT_NAME = 'npm-candidate-${{ github.run_attempt }}';
 
 function keys(value) {
@@ -31,56 +30,86 @@ function normalized(value) {
 	return typeof value === 'string' ? value.replace(/\r\n/g, '\n').replace(/\n$/, '') : '';
 }
 
-// The one mutable script between verification and publication, so a single
-// interior edit (an added download, an extra Copy-Item over the tarball) is an
-// artifact swap. Substring checks cannot see an ADDED line; only whole-body
+// The script that produces the candidate. It runs before any dependency is
+// installed and its outputs are what the later jobs compare against, so a
+// single interior edit (an added download, an extra Copy-Item over the
+// tarball, another integrity written to the output) changes what is
+// published. Substring checks cannot see an ADDED line; only whole-body
 // equality closes that class.
 const PACK_RUN = [
 	"$ErrorActionPreference = 'Stop'",
 	'New-Item -ItemType Directory -Force release-artifacts | Out-Null',
-	'$packJson = npm pack --json --pack-destination release-artifacts',
+	'$packJson = npm pack --ignore-scripts --json --pack-destination release-artifacts',
 	"if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }",
 	'$records = @($packJson | ConvertFrom-Json)',
 	"if ($records.Count -ne 1) { throw 'npm pack did not return exactly one artifact' }",
 	'$filename = [IO.Path]::GetFileName([string]$records[0].filename)',
-	"if ($filename -notmatch '^[a-z0-9._-]+\\.tgz$') { throw 'npm pack returned an unsafe artifact name' }",
+	"if ($filename -cnotmatch '^[a-z0-9._-]+\\.tgz$') { throw 'npm pack returned an unsafe artifact name' }",
 	"$tarball = 'release-artifacts/' + $filename",
 	"if (-not (Test-Path -LiteralPath $tarball -PathType Leaf)) { throw 'retained tarball is missing' }",
-	'$sha256 = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLowerInvariant()',
+	'$integrity = [string]$records[0].integrity',
+	"if ($integrity -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw 'npm pack reported no sha512 integrity' }",
 	"'tarball=' + $tarball >> $env:GITHUB_OUTPUT",
 	"'filename=' + $filename >> $env:GITHUB_OUTPUT",
-	"'sha256=' + $sha256 >> $env:GITHUB_OUTPUT"
+	"'integrity=' + $integrity >> $env:GITHUB_OUTPUT"
 ].join('\n');
 
-// The transfer between the two jobs is the one place the verified bytes leave
-// this workflow's control. download-artifact's own digest check reports a
-// mismatch as a warning and lets the job continue, so only an explicit
-// comparison can stop a publication. Whole-body equality again: an added line
-// here could overwrite the tarball after the comparison and before the publish.
-const DIGEST_RUN = [
+// The comparison a checkout must pass to count as the candidate: in `verify`
+// after the suite ran, and in `publish` straight before npm publishes that
+// checkout. The integrity arrives through the environment and is validated
+// here, and the comparison is case-sensitive because an SRI string is base64.
+// Whole-body equality again: an added line could change the tree after the
+// comparison and before the publish.
+const INTEGRITY_RUN = [
 	"$ErrorActionPreference = 'Stop'",
-	"$expected = '${{ needs.verify.outputs.sha256 }}'",
-	"if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'the verify job produced no usable digest' }",
-	"$filename = '${{ needs.verify.outputs.filename }}'",
-	"if ($filename -notmatch '^[a-z0-9._-]+\\.tgz$') { throw 'refusing an unsafe artifact name' }",
-	"$tarball = 'release-artifacts/' + $filename",
-	"if (-not (Test-Path -LiteralPath $tarball -PathType Leaf)) { throw 'downloaded tarball is missing' }",
-	'$actual = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLowerInvariant()',
-	"if ($actual -ne $expected) { throw 'downloaded tarball is not the verified artifact' }",
-	"'verified digest ' + $actual"
+	'$expected = $env:CANDIDATE_INTEGRITY',
+	"if ($expected -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw 'the pack job produced no usable integrity' }",
+	'$packJson = npm pack --dry-run --ignore-scripts --json',
+	"if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }",
+	'$records = @($packJson | ConvertFrom-Json)',
+	"if ($records.Count -ne 1) { throw 'npm pack did not describe exactly one artifact' }",
+	'$actual = [string]$records[0].integrity',
+	"if ($actual -cne $expected) { throw 'this checkout does not pack to the candidate bytes' }",
+	"'candidate integrity ' + $actual"
 ].join('\n');
+
+// A job output reaches a script through `env:`, never as an expression pasted
+// into its text, and this is the only environment those two steps may carry.
+const CANDIDATE_INTEGRITY_ENV = { CANDIDATE_INTEGRITY: '${{ needs.pack.outputs.integrity }}' };
+
+const SETUP_NODE_STEP = { name: 'Set up pinned Node and npm registry', uses: SETUP_NODE, with: { 'node-version': '24.13.1', 'registry-url': 'https://registry.npmjs.org' } };
 
 // Each entry is the COMPLETE step: its key inventory is closed to exactly the
 // keys named here. A step-level `if:` skips the verifier, `continue-on-error:`
-// makes its refusal advisory, `env:` (NODE_OPTIONS, npm_config_registry)
-// preloads code into an exact-matched command, and `shell:` replaces the
-// interpreter with an arbitrary command template - none of which touch a name,
-// an order, or a body. Only `Pack retained artifact` may carry `id`/`shell`,
-// and only `Refuse to publish anything but the verified bytes` may carry
-// `shell` - both need pwsh, and neither may acquire anything else.
+// makes its refusal advisory, another `env:` entry (NODE_OPTIONS,
+// npm_config_registry) preloads code into an exact-matched command, and
+// `shell:` replaces the interpreter with an arbitrary command template - none
+// of which touch a name, an order, or a body. Only the pwsh steps carry
+// `shell`, only `Pack the candidate` carries `id`, and `env:` appears only
+// where a step output or job output has to reach a script.
+const PACK_STEPS = [
+	{ name: 'Check out immutable tag', uses: CHECKOUT, with: { ref: '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': false } },
+	SETUP_NODE_STEP,
+	// npm is the only code that runs in this job before the pack: no
+	// dependency is installed here, so no lifecycle script has touched the
+	// tree whose bytes become the candidate.
+	{ name: 'Install pinned npm', run: 'npm install --global npm@11.8.0' },
+	{ name: 'Pack the candidate', id: 'pack', shell: 'pwsh', run: PACK_RUN },
+	{
+		name: 'Compare the packed files with the tagged tree',
+		env: { CANDIDATE_TARBALL: '${{ steps.pack.outputs.tarball }}' },
+		run: 'node scripts/check-packed-tree.js "$CANDIDATE_TARBALL"'
+	},
+	{
+		name: 'Retain the candidate',
+		uses: UPLOAD_ARTIFACT,
+		with: { name: ARTIFACT_NAME, path: '${{ steps.pack.outputs.tarball }}', 'if-no-files-found': 'error', 'retention-days': 90 }
+	}
+];
+
 const VERIFY_STEPS = [
 	{ name: 'Check out immutable tag', uses: CHECKOUT, with: { ref: '${{ github.sha }}', 'fetch-depth': 0, 'persist-credentials': false } },
-	{ name: 'Set up pinned Node and npm registry', uses: SETUP_NODE, with: { 'node-version': '24.13.1', 'registry-url': 'https://registry.npmjs.org' } },
+	SETUP_NODE_STEP,
 	{ name: 'Install pinned npm', run: 'npm install --global npm@11.8.0' },
 	{ name: 'Install locked root dependencies', run: 'npm ci' },
 	// The verifier imports installed dependencies at module load, so it must
@@ -89,21 +118,17 @@ const VERIFY_STEPS = [
 	{ name: 'Verify tag, package, and source identity', run: 'node scripts/prepare-release.js' },
 	{ name: 'Run the complete release verification contract', run: 'npm run verify:release' },
 	{ name: 'Hold the publication version to its series', run: 'node scripts/check-compatibility.js --release' },
-	{ name: 'Pack retained artifact', id: 'pack', shell: 'pwsh', run: PACK_RUN },
-	{
-		name: 'Retain exact publication artifact',
-		uses: UPLOAD_ARTIFACT,
-		with: { name: ARTIFACT_NAME, path: '${{ steps.pack.outputs.tarball }}', 'if-no-files-found': 'error', 'retention-days': 90 }
-	}
+	{ name: 'Confirm the verified tree packs to the candidate bytes', shell: 'pwsh', env: CANDIDATE_INTEGRITY_ENV, run: INTEGRITY_RUN }
 ];
 
 const PUBLISH_STEPS = [
 	{ name: 'Check out immutable tag', uses: CHECKOUT, with: { ref: '${{ github.sha }}', 'fetch-depth': 1, 'persist-credentials': false } },
-	{ name: 'Set up pinned Node and npm registry', uses: SETUP_NODE, with: { 'node-version': '24.13.1', 'registry-url': 'https://registry.npmjs.org' } },
+	SETUP_NODE_STEP,
 	{ name: 'Install OIDC-capable npm', run: 'npm install --global npm@11.8.0' },
-	{ name: 'Download the retained publication artifact', uses: DOWNLOAD_ARTIFACT, with: { name: ARTIFACT_NAME, path: 'release-artifacts' } },
-	{ name: 'Refuse to publish anything but the verified bytes', shell: 'pwsh', run: DIGEST_RUN },
-	{ name: 'Publish exact tarball to quarantine with trusted OIDC', run: 'npm publish "release-artifacts/${{ needs.verify.outputs.filename }}" --tag candidate --provenance --ignore-scripts' }
+	{ name: 'Refuse to publish anything but the candidate bytes', shell: 'pwsh', env: CANDIDATE_INTEGRITY_ENV, run: INTEGRITY_RUN },
+	// The checkout itself is published, with scripts disabled: npm records
+	// the registry gitHead for a directory and not for a tarball file.
+	{ name: 'Publish the tagged tree to quarantine with trusted OIDC', run: 'npm publish --tag candidate --provenance --ignore-scripts' }
 ];
 
 // The closed inventory of package scripts, pinned to their exact bodies.
@@ -224,43 +249,55 @@ export function validateReleaseWorkflow(source, pkg, policy) {
 		errors.push('release workflow must not have a branch or manual-dispatch path');
 	}
 	if (!same(workflow.permissions, { contents: 'read' })) errors.push('workflow default permission must be contents read');
-	if (!same(Object.keys(workflow.jobs || {}), ['verify', 'publish'])) {
-		errors.push('release workflow must have exactly the verify and publish jobs, in that order');
+	if (!same(Object.keys(workflow.jobs || {}), ['pack', 'verify', 'publish'])) {
+		errors.push('release workflow must have exactly the pack, verify and publish jobs, in that order');
 	}
+	const pack = workflow.jobs?.pack, verify = workflow.jobs?.verify, publish = workflow.jobs?.publish;
+	if (!pack || !verify || !publish) return errors;
+
+	// The candidate is packed in its own job, from a fresh checkout, before
+	// any dependency is installed. Its integrity is an output, not a file
+	// beside the tarball: an output is written by this job and read by the
+	// later ones through the run context, so it does not travel inside the
+	// artifact it identifies and no later job can rewrite it.
+	if (!sameKeys(pack, ['name', 'runs-on', 'timeout-minutes', 'permissions', 'outputs', 'steps'])) {
+		errors.push('pack job key inventory is not exact: ' + keys(pack).join(', '));
+	}
+	if (pack['runs-on'] !== 'ubuntu-latest') errors.push('pack job must use a GitHub-hosted runner');
+	if (!same(pack.permissions, { contents: 'read' })) {
+		errors.push('pack job permissions must be exactly contents read - it must never hold a publication identity');
+	}
+	if (!same(pack.outputs, {
+		filename: '${{ steps.pack.outputs.filename }}',
+		integrity: '${{ steps.pack.outputs.integrity }}'
+	})) {
+		errors.push('pack job must publish exactly the packed filename and its integrity as outputs');
+	}
+	checkSteps(errors, 'pack job', pack, PACK_STEPS);
 
 	// `id-token: write` is a JOB-scoped grant. Splitting the workflow is what
 	// keeps the publication identity away from `npm ci` and the suite, where
 	// any third-party lifecycle script would otherwise be able to mint an OIDC
 	// token and publish. The split is only real while `verify` cannot mint one
 	// and `publish` never installs a dependency tree.
-	const verify = workflow.jobs?.verify;
-	if (!verify) return errors;
-	if (!sameKeys(verify, ['name', 'runs-on', 'timeout-minutes', 'permissions', 'outputs', 'steps'])) {
+	if (!sameKeys(verify, ['name', 'needs', 'runs-on', 'timeout-minutes', 'permissions', 'steps'])) {
 		errors.push('verify job key inventory is not exact: ' + keys(verify).join(', '));
 	}
 	if (verify['runs-on'] !== 'ubuntu-latest') errors.push('verify job must use a GitHub-hosted runner');
+	if (verify.needs !== 'pack' && !same(verify.needs, ['pack'])) {
+		errors.push('verify job must depend on the pack job');
+	}
 	if (!same(verify.permissions, { contents: 'read' })) {
 		errors.push('verify job permissions must be exactly contents read - it must never hold a publication identity');
 	}
-	// The digest is an output, not a file beside the tarball: an output is
-	// written by the verify job and read by the publish job through the run
-	// context, so it does not travel inside the artifact it authenticates.
-	if (!same(verify.outputs, {
-		filename: '${{ steps.pack.outputs.filename }}',
-		sha256: '${{ steps.pack.outputs.sha256 }}'
-	})) {
-		errors.push('verify job must publish exactly the packed filename and its digest as outputs');
-	}
 	checkSteps(errors, 'verify job', verify, VERIFY_STEPS);
 
-	const publish = workflow.jobs?.publish;
-	if (!publish) return errors;
 	if (!sameKeys(publish, ['name', 'needs', 'runs-on', 'timeout-minutes', 'environment', 'permissions', 'steps'])) {
 		errors.push('publish job key inventory is not exact: ' + keys(publish).join(', '));
 	}
 	if (publish['runs-on'] !== 'ubuntu-latest') errors.push('trusted publishing must use a GitHub-hosted runner');
-	if (publish.needs !== 'verify' && !same(publish.needs, ['verify'])) {
-		errors.push('publish job must depend on the verify job');
+	if (!same(publish.needs, ['pack', 'verify'])) {
+		errors.push('publish job must depend on the pack and verify jobs');
 	}
 	if (publish.environment !== 'npm-release') errors.push('publish job must use the protected npm-release environment');
 	if (!same(publish.permissions, { contents: 'read', 'id-token': 'write' })) {
@@ -268,21 +305,28 @@ export function validateReleaseWorkflow(source, pkg, policy) {
 	}
 	checkSteps(errors, 'publish job', publish, PUBLISH_STEPS);
 
-	const actionRefs = [...verify.steps, ...publish.steps].filter((step) => step?.uses).map((step) => step.uses);
-	if (actionRefs.length !== 6 || actionRefs.some((ref) => !/@[0-9a-f]{40}$/.test(ref))) {
-		errors.push('release workflow must use exactly six fully pinned actions');
+	const steps = [pack, verify, publish].flatMap((job) => (Array.isArray(job.steps) ? job.steps : []));
+	const actionRefs = steps.filter((step) => step?.uses).map((step) => step.uses);
+	if (actionRefs.length !== 7 || actionRefs.some((ref) => !/@[0-9a-f]{40}$/.test(ref))) {
+		errors.push('release workflow must use exactly seven fully pinned actions');
 	}
-	if (source.includes('NODE_AUTH_TOKEN') || source.includes('secrets.') ||
-		/\bnpm\s+publish\s+(?:\.|--)/.test(source)) {
-		errors.push('release workflow must not contain token fallback or source-directory publication');
+	if (source.includes('NODE_AUTH_TOKEN') || source.includes('secrets.')) {
+		errors.push('release workflow must not contain a token fallback');
 	}
-	// npm pack runs prepack, prepare, and postpack around tarball creation -
-	// AFTER every explicit verification step in the verify job - and npm run
-	// implicitly executes the pre<name> and post<name> companions of every
-	// script it runs, so ANY unexpected script name can put code inside the
-	// window between the last check and the bytes that are hashed: a
+	// One publication, and only of the checkout the comparison just passed: a
+	// path or tarball argument would publish other bytes than the ones compared.
+	const publications = steps.filter((step) => typeof step?.run === 'string' && /\bnpm\s+publish\b/.test(step.run));
+	if (publications.length !== 1 || /\bnpm\s+publish\s+[^-\s]/.test(publications[0].run)) {
+		errors.push('release workflow must publish once, and only the checked-out tree');
+	}
+	// A local npm publish runs prepublishOnly, prepack, prepare and postpack
+	// around tarball creation - prepublishOnly ends with the candidate
+	// comparison, the others would run AFTER it - and npm run implicitly
+	// executes the pre<name> and post<name> companions of every script it
+	// runs, so ANY unexpected script name can put code inside the window
+	// between the last check and the bytes that are published: a
 	// postprepublishOnly lands exactly there, and postpack can swap the
-	// finished tarball on disk before the hash step reads it. That namespace
+	// finished tarball on disk before npm uploads it. That namespace
 	// cannot be enumerated by a blocklist, so the scripts object is a closed
 	// inventory like every other level of this file: a name outside the list
 	// does not exist yet, and adding one is a deliberate review of where npm

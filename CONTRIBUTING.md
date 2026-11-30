@@ -72,7 +72,7 @@ The table below is generated from `package.json` and `.github/workflows/`.
 the workflow, run `node scripts/check-contributor-map.js --write` and inspect the diff.
 
 <!-- verification-inventory:start -->
-Hosted jobs: `dependencies`, `external-links`, `backend`, `verify`, `publish`, `suite`, `onboarding`.
+Hosted jobs: `dependencies`, `external-links`, `backend`, `pack`, `verify`, `publish`, `suite`, `onboarding`.
 
 | Command | Script expansion | Coverage |
 |---|---|---|
