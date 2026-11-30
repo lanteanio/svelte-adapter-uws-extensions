@@ -64,10 +64,9 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
-import { randomUUID } from 'node:crypto';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -522,7 +521,7 @@ export function createDeadLetter(client, options = {}) {
 				// Server clock (TIME), never the caller's, so add()'s server-clock
 				// comparison is skew-immune.
 				const fence = tombstoneKey(tenantId || null, userId);
-				await evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation', forgetTombstoneMs, randomUUID());
+				await evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation', forgetTombstoneMs, randomUuid());
 
 				const all = await redis.hgetall(recsKey);
 				if (!all) return 0;
