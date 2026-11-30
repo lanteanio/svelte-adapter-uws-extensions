@@ -55,7 +55,8 @@ describe('cursor room membership', () => {
 		// socket holds none and every cursor frame it sends is dropped by a
 		// bare `return`: no throw, no metric, cursors simply stop working until
 		// the tab is reloaded.
-		await cursors.hooks.subscribe(member, '__cursor:board', { platform });
+		expect(await cursors.hooks.subscribe(member, '__cursor:board', { platform })).toBeUndefined();
+		expect(member.isSubscribed('__cursor:board')).toBe(true);
 		cursors.hooks.message(member, { data: { type: 'cursor-snapshot', topic: 'board' }, platform });
 		await sleep(20);
 

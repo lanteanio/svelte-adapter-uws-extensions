@@ -200,17 +200,20 @@ export interface RedisCursorTracker {
 	 * subscriber set and no client ever sees a cursor frame.
 	 *
 	 * Authorization runs FIRST: nothing is subscribed, granted or emitted
-	 * when the platform refuses the topic. The membership `attach` grants is
-	 * also what gates the inbound `cursor` / `cursor-viewport` frames in
-	 * `hooks.message`, so a socket that never attached cannot write into the
-	 * room.
+	 * when the platform refuses the topic. The live `__cursor:` subscription
+	 * `attach` installs is also what gates the inbound `cursor` /
+	 * `cursor-viewport` frames in `hooks.message`, so a socket that never
+	 * attached, or whose subscription `detach` or `platform.unsubscribe` of
+	 * the room withdrew, cannot write into the room.
 	 *
 	 * @throws {TypeError} before authorizing, when `topic` is not a string,
 	 *   is empty or longer than `maxTopicLength`, starts with `__`, or
 	 *   contains a double quote, a backslash or a control character.
 	 * @throws {SubscribeDeniedError} (`err.code === 'SUBSCRIBE_DENIED'`, with
 	 *   `err.reason` carrying the platform's denial reason) if
-	 *   `platform.checkSubscribe` refuses `topic`.
+	 *   `platform.checkSubscribe` refuses `topic`, and with `'FORBIDDEN'` if
+	 *   the socket held `topic` when authorization began and no longer holds
+	 *   it when authorization resolves.
 	 * @throws {WsClosedError} (`err.code === 'WS_CLOSED'`) if the websocket
 	 *   has already closed by the time the underlying `ws.subscribe` runs.
 	 *   No state to roll back (the throw fires before `snapshot()` could
@@ -228,10 +231,12 @@ export interface RedisCursorTracker {
 	attach(ws: any, topic: string, platform: Platform): Promise<void>;
 
 	/**
-	 * Stop this connection from receiving cursor updates for `topic`. Safe
-	 * to call on a closed connection. uWS releases subscriptions on
-	 * disconnect automatically, so `detach` is only needed when a
-	 * still-connected user leaves a room.
+	 * Stop this connection from receiving cursor updates for `topic`, and end
+	 * its right to send `cursor` / `cursor-viewport` frames for it. A roster
+	 * read still in flight for the room sends nothing more. Safe to call on a
+	 * closed connection. uWS releases subscriptions on disconnect
+	 * automatically, so `detach` is only needed when a still-connected user
+	 * leaves a room.
 	 */
 	detach(ws: any, topic: string, platform: Platform): void;
 

@@ -231,9 +231,10 @@ describe('cursor relay recovery', () => {
 		expect(platform.published.map(frame => frame.event)).toEqual(['join', 'update']);
 	});
 
-	it('recovers a watcher subscribed through the connection registry without granting observer membership', async () => {
+	it('recovers a watcher holding a server-installed tap and stops once the tap is withdrawn', async () => {
 		const { cursor, client, platform, reconnect } = setup();
-		const watcher = mockWs({ id: 'watcher', [WS_SUBSCRIPTIONS]: new Set(['__cursor:board']) });
+		const watcher = mockWs({ id: 'watcher' });
+		platform.subscribe(watcher, '__cursor:board');
 		await cursor.snapshot(watcher, 'board', platform);
 		await client.redis.hset(client.key('cursor:{board}'), 'peer:1', peerRow());
 		platform.reset();
@@ -241,11 +242,33 @@ describe('cursor relay recovery', () => {
 		await flush();
 		expect(platform.sent.map(frame => frame.event)).toEqual(['catalog', 'bulk']);
 		expect(platform.sent[0].data).toEqual([{ key: 'peer:1', user: { id: 'peer' } }]);
-		watcher.getUserData()[WS_SUBSCRIPTIONS].clear();
+		platform.unsubscribe(watcher, '__cursor:board');
 		platform.reset();
 		reconnect();
 		await flush();
 		expect(platform.sent).toEqual([]);
+	});
+
+	// The catch-up read after a relay gap carries the room's whole roster and
+	// every position. A socket whose room was withdrawn without this tracker
+	// hearing of it must not get it.
+	it.each([
+		['the platform unsubscribes the tap', (platform, ws) => platform.unsubscribe(ws, '__cursor:board')],
+		['the tap is released natively', (platform, ws) => ws.unsubscribe('__cursor:board')]
+	])('sends no catch-up to an attached socket after %s', async (_label, withdraw) => {
+		const { cursor, client, platform, reconnect } = setup();
+		const watcher = mockWs({ id: 'watcher' });
+		const other = mockWs({ id: 'other' });
+		await cursor.attach(watcher, 'board', platform);
+		await cursor.attach(other, 'board', platform);
+		await client.redis.hset(client.key('cursor:{board}'), 'peer:1', peerRow());
+		withdraw(platform, watcher);
+		platform.reset();
+		reconnect();
+		await flush();
+		expect(platform.sent.filter(frame => frame.ws === watcher)).toEqual([]);
+		expect(platform.sent.filter(frame => frame.ws === other).map(frame => frame.event)).toEqual(['catalog', 'bulk']);
+		expect(watcher.getUserData()[WS_SUBSCRIPTIONS].has('__cursor:board')).toBe(false);
 	});
 
 	it('recovers every watched topic once for multiple watchers without clock frames', async () => {

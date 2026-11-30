@@ -2796,7 +2796,8 @@ describe('redis cursor: the subscribe hook while its relay opens', () => {
 		try {
 			const subscribing = watcher.hooks.subscribe(ws, '__cursor:canvas', { platform: watcherPlatform });
 			setTimeout(() => ws.close(), 10);
-			expect(await subscribing).toBeUndefined();
+			// As the adapter's plugin answers a closed socket on this lane.
+			expect(await subscribing).toBe('FORBIDDEN');
 			expect(watcherPlatform.sent.filter((f) => f.ws === ws)).toEqual([]);
 			// No membership was granted, so a cursor frame from it is refused.
 			watcher.hooks.message(ws, { data: { type: 'cursor', topic: 'canvas', data: { x: 1 } }, platform: watcherPlatform });
