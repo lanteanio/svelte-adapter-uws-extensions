@@ -1469,12 +1469,19 @@ user identity there and audit the application's erasure fan-out. Stores whose
 identity is not topic-derived must also be checked against their own contract.
 
 The Redis dead-letter forget tombstone follows the same scope. It is written
-at `dlq:purged:<tenantId or ~>/<userId>` and checked against the tenant of
-the captured record's topic. Tombstones under the earlier
-`dlq:purged:<userId>` key are still honored until they expire. During a
-rolling upgrade, an instance still on an earlier version reads only the
-earlier key, so a purge run by an upgraded instance does not drop that
-instance's late captures; finish the rollout before relying on it.
+at `dlq:tombstone:v2:{dlq}:<JSON [tenantId or null, userId]>` and checked
+against the tenant of the captured record's topic. The JSON tuple gives every
+(tenant, user) pair its own key, so purging `user` in tenant `one` no longer
+drops an untenanted capture of user `one/user`, and user ids that differ only
+in lone surrogates no longer share a tombstone. Tombstones of the earlier
+`dlq:purged:` layout are not read, because a bare `dlq:purged:<userId>` key
+cannot tell an untenanted user from a tenant's, and none are written.
+Upgrade as a cutover: stop delivery and erasure work on the old processes,
+let deliveries already running finish their retries and captures, stop the old
+processes, then start the new ones. Otherwise a purge on one version does not
+drop a late capture on the other, and the erased payload is captured again.
+The old tombstones expire on their own TTL; stored records are untouched.
+Rolling back to an earlier release needs the same stop-then-start order.
 
 ### Postgres dead-letter schema version 3 and erasure fences
 

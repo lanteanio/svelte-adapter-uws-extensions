@@ -50,8 +50,9 @@
  * evicts it.
  *
  * Right-to-erasure completeness: `purgeUser` writes a forget tombstone for the
- * purged (tenant scope, user) pair (`{prefix}dlq:purged:<tenant or ~>/<user>` =
- * server time at purge, `forgetTombstoneMs` PX, default 10 min) BEFORE it
+ * purged (tenant, user) pair (`{prefix}dlq:tombstone:v2:{dlq}:<JSON
+ * [tenant or null, user]>` = server time at purge, `forgetTombstoneMs` PX,
+ * default 10 min) BEFORE it
  * deletes the user's records, and `add` drops a record of that user in that
  * scope whose delivery was in flight when that purge ran - otherwise a
  * long-running delivery that fails AFTER a `live.forget` would resurrect the
@@ -66,7 +67,7 @@
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow } from '../shared/runtime.js';
-import { topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
+import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, option } from '../shared/options.js';
@@ -263,8 +264,7 @@ export function createDeadLetter(client, options = {}) {
 	if (ttlMs === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED)) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED);
 	}
-	// The forget tombstone window: how long `{prefix}dlq:purged:<user>` lives
-	// (its PX). A single delivery whose total retry duration outlives this
+	// The forget tombstone window: how long a user's tombstone lives (its PX). A single delivery whose total retry duration outlives this
 	// resurrects the erased payload once the tombstone expires - the documented
 	// residual. An operator whose max retry budget exceeds the 10-minute default
 	// sizes this above it so no in-flight delivery can outlast the tombstone.
@@ -284,21 +284,28 @@ export function createDeadLetter(client, options = {}) {
 	const orderKey = client.key('dlq:order:{dlq}');
 	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}')];
 
-	// Forget tombstone for one (tenant scope, user) pair. The purge deletes only
+	// Forget tombstone for one (tenant, user) pair. The purge deletes only
 	// records whose topic is inside its tenant scope, so the tombstone carries
-	// the same scope and `add` looks it up with the scope of the record's own
+	// the same tenant and `add` looks it up with the tenant of the record's own
 	// topic: purging a user in one tenant never drops another tenant's capture
-	// for the same userId. `~` names the untenanted scope; purgeUser refuses a
-	// tenant id holding `~` or `/`, so `<scope>/<user>` is unambiguous. Not
-	// hash-tagged into the {dlq} slot: it is only ever read or written on its own.
-	function purgedKey(scope, userId) {
-		return client.key('dlq:purged:' + scope + '/' + userId);
+	// for the same userId. The untenanted scope is JSON null, which no tenant
+	// id can spell. The pair is a JSON array, so each pair has a key of its own
+	// whatever the user id holds: a slash cannot make a tenant's user and an
+	// untenanted user meet, and lone surrogates are escaped instead of
+	// collapsing to U+FFFD on the way to Redis. The `{dlq}` hash tag keeps it
+	// in the collection's slot. Keys of the earlier `dlq:purged:` layout are
+	// not read: a bare `dlq:purged:<user>` key could not tell an untenanted
+	// user from a tenant's.
+	function tombstoneKey(tenant, userId) {
+		return client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify([tenant, userId]));
 	}
-	// Tombstones written before tombstones were scoped are keyed by the bare
-	// userId. `add` still honors them so a purge that ran on an earlier version
-	// keeps dropping late captures until its tombstone expires.
-	function legacyPurgedKey(userId) {
-		return client.key('dlq:purged:' + userId);
+	// The tenant a record's tombstone names: the tenant id of an
+	// `@t/<tenant>/` topic, null for an untenanted topic, undefined for a
+	// malformed tenant topic, which no purge reaches.
+	function tombstoneTenant(topic) {
+		const scope = topicTenantScope(topic);
+		if (scope === null) return undefined;
+		return topic.startsWith(TENANT_TOPIC_NS) ? scope : null;
 	}
 	async function serverTime() {
 		const t = await redis.time();
@@ -361,14 +368,9 @@ export function createDeadLetter(client, options = {}) {
 			if (forgetUserId) {
 				let uid;
 				try { uid = forgetUserId(rec); } catch { uid = undefined; }
-				const scope = topicTenantScope(rec.topic);
-				if (typeof uid === 'string' && uid.length > 0 && scope !== null) {
-					// Separate GETs: the two keys may live on different Cluster slots.
-					const [scoped, legacy] = await withBreaker(b, () => Promise.all([
-						redis.get(purgedKey(scope, uid)),
-						redis.get(legacyPurgedKey(uid))
-					]));
-					const tomb = scoped == null ? legacy : legacy == null ? scoped : String(Math.max(Number(scoped), Number(legacy)));
+				const tenant = tombstoneTenant(rec.topic);
+				if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) {
+					const tomb = await withBreaker(b, () => redis.get(tombstoneKey(tenant, uid)));
 					if (tomb != null) {
 						const purgeTime = Number(tomb);
 						const elapsed =
@@ -499,9 +501,10 @@ export function createDeadLetter(client, options = {}) {
 		 * @returns {Promise<number>} records removed
 		 */
 		async purgeUser(tenantId, userId) {
-			// The tombstone key joins scope and user with `/` and names the
-			// untenanted scope `~`, so a tenant id holding either character would
-			// write a tombstone that `add` never looks up.
+			// A tenant scope ends at the first `/` of an `@t/<tenant>/` topic, so a
+			// tenant id holding `/` names no topic and its tombstone would never be
+			// looked up. `~` stays refused with it: other stores name the
+			// untenanted scope `~`.
 			if (tenantId != null && tenantId !== '' && (typeof tenantId !== 'string' || /[/~]/.test(tenantId))) {
 				throw new TypeError('redis dead-letter: purgeUser tenant id must be null or a string without "/" or "~"');
 			}
@@ -516,7 +519,7 @@ export function createDeadLetter(client, options = {}) {
 				// Server clock (TIME), never the caller's, so add()'s server-clock
 				// comparison is skew-immune.
 				const serverNow = await serverTime();
-				await redis.set(purgedKey(tenantId || '~', userId), String(serverNow), 'PX', forgetTombstoneMs);
+				await redis.set(tombstoneKey(tenantId || null, userId), String(serverNow), 'PX', forgetTombstoneMs);
 
 				const all = await redis.hgetall(recsKey);
 				if (!all) return 0;

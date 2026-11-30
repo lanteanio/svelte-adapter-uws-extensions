@@ -392,12 +392,7 @@
 				{
 					"id": "erasure",
 					"type": "string",
-					"template": "dlq:purged:<scope>/<user>"
-				},
-				{
-					"id": "erasure-legacy",
-					"type": "string",
-					"template": "dlq:purged:<user>"
+					"template": "dlq:tombstone:v2:{dlq}:<identity>"
 				}
 			],
 			"notes": "Preserve erasure tombstones and reconcile erasures completed after the backup before retrying captured deliveries."

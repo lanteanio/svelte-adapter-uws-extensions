@@ -123,7 +123,7 @@ describe('redis dead-letter (integration)', () => {
 		expect(dropped).toBeNull();
 		expect(await dlq.count()).toBe(0);
 		// The tombstone key carries a real PX countdown.
-		const pttl = await client.redis.pttl(client.key('dlq:purged:~/u1'));
+		const pttl = await client.redis.pttl(client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify([null, 'u1'])));
 		expect(pttl).toBeGreaterThan(0);
 		expect(pttl).toBeLessThanOrEqual(60_000);
 	});
@@ -136,7 +136,7 @@ describe('redis dead-letter (integration)', () => {
 		// the drop-check finds nothing and the raced delivery is re-inserted. This
 		// is the parity residual - a delivery outliving the window resurrects.
 		await waitRedisMs(client, 400);
-		expect(await client.redis.pttl(client.key('dlq:purged:~/u1'))).toBe(-2); // gone
+		expect(await client.redis.pttl(client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify([null, 'u1'])))).toBe(-2); // gone
 		const resurrected = await dlq.add(rec({ data: { author: 'u1', body: 'PII' }, failedAt: await redisNowMs(client), startedAt }));
 		expect(resurrected).not.toBeNull();
 		expect(await dlq.count()).toBe(1);
@@ -146,7 +146,7 @@ describe('redis dead-letter (integration)', () => {
 		const dlq = createDeadLetter(client, { forgetUserId: byAuthor, forgetTombstoneMs: 60_000 });
 		const startedAt = monotonicNow();
 		await dlq.purgeUser('acme', 'u1');
-		expect(await client.redis.pttl(client.key('dlq:purged:acme/u1'))).toBeGreaterThan(0);
+		expect(await client.redis.pttl(client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify(['acme', 'u1'])))).toBeGreaterThan(0);
 		const failedAt = await redisNowMs(client);
 		expect(await dlq.add(rec({ topic: '@t/acme/orders', data: { author: 'u1', body: 'PII' }, failedAt, startedAt }))).toBeNull();
 		expect(await dlq.add(rec({ topic: '@t/globex/orders', data: { author: 'u1', body: 'kept' }, failedAt, startedAt }))).not.toBeNull();

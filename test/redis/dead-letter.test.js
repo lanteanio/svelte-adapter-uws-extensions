@@ -334,8 +334,8 @@ describe('redis dead-letter forget tombstone (right-to-erasure completeness)', (
 		}
 		// Nothing was written or removed by the refused calls.
 		expect(await s.count()).toBe(1);
-		for (const scope of ['a/b', '~', 'a~b', '7']) {
-			expect(await client.redis.exists(client.key('dlq:purged:' + scope + '/u1'))).toBe(0);
+		for (const scope of ['a/b', '~', 'a~b', '7', 7]) {
+			expect(await client.redis.exists(client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify([scope, 'u1'])))).toBe(0);
 		}
 		expect(await s.purgeUser('a', 'u1')).toBe(1);
 		expect(await createDeadLetter(client).purgeUser('a/b', 'u1').catch((e) => e)).toBeInstanceOf(TypeError);
@@ -486,15 +486,17 @@ describe('redis dead-letter forget tombstone (right-to-erasure completeness)', (
 		expect(await s.add(drec({ topic: '@t/acme/orders', failedAt: clockMs, startedAt }))).not.toBeNull();
 	});
 
-	it('honors a tombstone written under the unscoped key', async () => {
+	it('reads no tombstone of the earlier dlq:purged: layout', async () => {
 		const s = createDeadLetter(client, { forgetUserId: byAuthor });
 		const startedAt = monotonicNow();
 		clockMs += 5_000;
-		await client.redis.set(client.key('dlq:purged:u1'), String(clockMs), 'PX', DEFAULT_WINDOW);
+		for (const key of ['dlq:purged:u1', 'dlq:purged:~/u1', 'dlq:purged:acme/u1']) {
+			await client.redis.set(client.key(key), String(clockMs), 'PX', DEFAULT_WINDOW);
+		}
 		clockMs += 5_000;
-		expect(await s.add(drec({ topic: '@t/acme/orders', failedAt: clockMs, startedAt }))).toBeNull();
-		expect(await s.add(drec({ topic: 'orders', failedAt: clockMs, startedAt }))).toBeNull();
-		expect(await s.count()).toBe(0);
+		expect(await s.add(drec({ topic: '@t/acme/orders', failedAt: clockMs, startedAt }))).not.toBeNull();
+		expect(await s.add(drec({ topic: 'orders', failedAt: clockMs, startedAt }))).not.toBeNull();
+		expect(await s.count()).toBe(2);
 	});
 
 	it('hides expired records from every read before the next add evicts them', async () => {
