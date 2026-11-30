@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,8 @@ import { runDependencyAudit, validateDependencyAudit } from '../scripts/check-de
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const auditText = readFileSync(join(root, 'test/fixtures/dependency-audit.json'), 'utf8');
-const lockText = readFileSync(join(root, 'package-lock.json'), 'utf8');
+// The captured report and its exception apply to this historical dependency graph.
+const lockText = gunzipSync(readFileSync(join(root, 'test/fixtures/dependency-audit.lock.json.gz'))).toString('utf8');
 const now = Date.parse('2026-11-02T00:00:00Z');
 const input = () => ({ auditText, lockText, registryText: '"4.3.1"', auditStatus: 1, registryStatus: 0, now });
 const cleanReport = {
