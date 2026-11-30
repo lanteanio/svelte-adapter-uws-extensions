@@ -18,6 +18,7 @@ import { assert } from '../shared/assert.js';
 import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { createRelayQueue } from './_relay-queue.js';
+import { createRelayCodecs } from './_relay-codec.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
@@ -184,9 +185,10 @@ export function createPubSubBus(client, options = {}) {
 	// `shared: true` stateless codec relays its logical event over the bus; a
 	// receiving instance re-derives the codec from this map and re-runs its own
 	// native cohort split locally (the codec object never crosses the bus, only
-	// the capability token). Populated by the wrap's registerWireCodec.
-	/** @type {Map<string, any>} */
-	const wireCodecs = new Map();
+	// the capability token). Populated by the wrap's registerWireCodec. A
+	// stateless codec is handed to the platform contained: a failing encode
+	// sends the frame as JSON and is reported (see _relay-codec.js).
+	const wireCodecs = createRelayCodecs(attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_CODEC_FAILED, { attributes }));
 
 	/** @type {import('ioredis').Redis | null} */
 	let subscriber = null;
@@ -415,8 +417,9 @@ export function createPubSubBus(client, options = {}) {
 				return;
 			}
 			mReceived?.inc();
-			const codec = wireCodecs.get(parsed.capability);
+			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && typeof platform.publishWire === 'function') {
+				wireCodecs.receiving(platform, parsed.topic);
 				platform.publishWire(parsed.topic, parsed.event, parsed.data, codec,
 					receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined));
 			} else {
@@ -1053,7 +1056,7 @@ export function createPubSubBus(client, options = {}) {
 				// binary (an unregistered instance degrades a shared relay to JSON,
 				// which is still a correct delivery). Version-gated like publishWire.
 				registerWireCodec: typeof platform.registerWireCodec === 'function' ? (wire) => {
-					if (wire && typeof wire.capability === 'string') wireCodecs.set(wire.capability, wire);
+					if (wire && typeof wire.capability === 'string') wireCodecs.register(wire);
 					platform.registerWireCodec(wire);
 				} : undefined,
 				get connections() { return platform.connections; },
@@ -1208,6 +1211,7 @@ export function createPubSubBus(client, options = {}) {
 				unsubscribeBreaker = null;
 			}
 			relayQueue.clear();
+			wireCodecs.reset();
 			// An activation in flight settles as cancelled, and a later activate()
 			// starts its own.
 			const pending = attempt;

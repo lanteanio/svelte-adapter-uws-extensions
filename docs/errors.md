@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 85 diagnostic events. Each is one canonical line
+- 87 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -101,6 +101,8 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst) | `redis.pubsub.relay-batch.burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay-batch.burst severity=warn] The Redis relay queue refused a new envelope at its retained entry or byte bound.` |
 | [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused) | `redis.pubsub.system-channel.refused` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.system-channel.refused severity=warn] A connection was not subscribed to the bus's systemChannel, so it gets no degraded or recovered events.` |
 | [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst) | `redis.sharded-pubsub.relay-batch.channel-burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.relay-batch.channel-burst severity=warn] The sharded Redis relay queue refused a new envelope at its retained entry or byte bound.` |
+| [EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED](#extensions-err-pubsub-relay-codec-failed) | `redis.pubsub.relay.codec.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay.codec.failed severity=error] A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.` |
+| [EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED](#extensions-err-sharded-relay-codec-failed) | `redis.sharded-pubsub.relay.codec.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.relay.codec.failed severity=error] A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.` |
 | [EXTENSIONS-ERR-REDIS-DUPLICATES](#extensions-err-redis-duplicates) | `redis.client.duplicates.excessive` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.duplicates.excessive severity=warn] One Redis client has spawned more duplicate connections than a process should need.` |
 | [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback) | `redis.smooth.relay-owner.unresolved` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay-owner.unresolved severity=warn] The smooth relay channel owner could not be resolved; publishes are pinned to a fallback master.` |
 | [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing) | `redis.smooth.epoch.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.epoch.missing severity=error] A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.` |
@@ -133,7 +135,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 85 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 87 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -200,6 +202,8 @@ Indexed events:
 - `redis.pubsub.relay-batch.burst` - [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst)
 - `redis.pubsub.system-channel.refused` - [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused)
 - `redis.sharded-pubsub.relay-batch.channel-burst` - [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst)
+- `redis.pubsub.relay.codec.failed` - [EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED](#extensions-err-pubsub-relay-codec-failed)
+- `redis.sharded-pubsub.relay.codec.failed` - [EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED](#extensions-err-sharded-relay-codec-failed)
 - `redis.client.duplicates.excessive` - [EXTENSIONS-ERR-REDIS-DUPLICATES](#extensions-err-redis-duplicates)
 - `redis.smooth.relay-owner.unresolved` - [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback)
 - `redis.smooth.epoch.missing` - [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing)
@@ -1116,6 +1120,30 @@ the stable ID tag on the line):
 - **Next action:** Reduce publish pressure or envelope sizes, inspect Redis latency and the relay queue metrics, and reconcile missed events from durable application state.
 - **Operator shortlink:** `https://svti.me/sharded-bus-burst`
 - **Runtime help:** `docs/errors.md#extensions-err-sharded-relay-burst`
+- **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
+
+<a id="extensions-err-pubsub-relay-codec-failed"></a>
+## `EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED`
+
+- **Code/event:** `redis.pubsub.relay.codec.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay.codec.failed severity=error] A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.`
+- **Cause:** A shared publishWire relayed by another instance named a codec registered on this one, and re-encoding it here for this instance's binary-capable subscribers threw or returned something other than a Uint8Array, null or undefined. The publishing instance may never have called the codec for that value, because it had no capable subscriber of its own.
+- **Consequence:** The frame still reaches every subscriber on this instance: all of them receive its JSON envelope, and the next frame is encoded again. Nothing is thrown into the subscriber, so the bus keeps receiving. Reported once per codec and failure kind per minute; a later event with a repeated count above zero summarizes the rest of that minute: repeated counts the relayed frames whose encode failed and were not reported on their own, and its connections attribute is null.
+- **Automatic recovery:** Yes, from the next frame the codec encodes.
+- **Next action:** Read the failure attribute (encode-threw or invalid-payload) and the capability attribute, which names the codec; connections counts the local subscribers of the frame's topic that advertise the capability, or is null when the platform cannot list them. Make the codec total over every value the application publishes with it, or decline a value it cannot encode by returning null. The codec's error message is not reported because it can echo the payload; reproduce with the same value in a test.
+- **Runtime help:** `docs/errors.md#extensions-err-pubsub-relay-codec-failed`
+- **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
+
+<a id="extensions-err-sharded-relay-codec-failed"></a>
+## `EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED`
+
+- **Code/event:** `redis.sharded-pubsub.relay.codec.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.relay.codec.failed severity=error] A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.`
+- **Cause:** A shared publishWire relayed by another instance named a codec registered on this one, and re-encoding it here for this instance's binary-capable subscribers threw or returned something other than a Uint8Array, null or undefined. The publishing instance may never have called the codec for that value, because it had no capable subscriber of its own.
+- **Consequence:** The frame still reaches every subscriber on this instance: all of them receive its JSON envelope, and the next frame is encoded again. Nothing is thrown into the subscriber, so the bus keeps receiving. Reported once per codec and failure kind per minute; a later event with a repeated count above zero summarizes the rest of that minute: repeated counts the relayed frames whose encode failed and were not reported on their own, and its connections attribute is null.
+- **Automatic recovery:** Yes, from the next frame the codec encodes.
+- **Next action:** Read the failure attribute (encode-threw or invalid-payload) and the capability attribute, which names the codec; connections counts the local subscribers of the frame's topic that advertise the capability, or is null when the platform cannot list them. Make the codec total over every value the application publishes with it, or decline a value it cannot encode by returning null. The codec's error message is not reported because it can echo the payload; reproduce with the same value in a test.
+- **Runtime help:** `docs/errors.md#extensions-err-sharded-relay-codec-failed`
 - **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
 
 <a id="extensions-err-redis-duplicates"></a>

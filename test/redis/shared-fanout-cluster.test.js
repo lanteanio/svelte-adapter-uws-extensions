@@ -55,6 +55,16 @@ function statefulCodec() {
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
+// The receive path hands the platform a stand-in for a stateless codec: every
+// field reads through to the registered codec, and encode calls it.
+function expectRegisteredCodec(handed, codec) {
+	expect(Object.getPrototypeOf(handed)).toBe(codec);
+	expect(handed.capability).toBe(codec.capability);
+	expect(handed.schemaVersion).toBe(codec.schemaVersion);
+	expect(handed.shared).toBe(true);
+	expect(handed.encode('snapshot', { tick: 1 })).toEqual(codec.encode('snapshot', { tick: 1 }));
+}
+
 describe('pubsub bus: shared binary fan-out relay', () => {
 	describe('send side', () => {
 		it('a shared publishWire fans out locally AND relays the logical event over the bus', async () => {
@@ -187,7 +197,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			expect(platform.publishedWire[0].topic).toBe('world');
 			expect(platform.publishedWire[0].event).toBe('snapshot');
 			expect(platform.publishedWire[0].data).toEqual({ tick: 9 });
-			expect(platform.publishedWire[0].wire).toBe(codec);
+			expectRegisteredCodec(platform.publishedWire[0].wire, codec);
 			expect(platform.publishedWire[0].options).toEqual({ relay: false });
 			// NOT the JSON publish path.
 			expect(platform.published.filter((p) => p.event === 'snapshot')).toHaveLength(0);
@@ -207,6 +217,23 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 
 			expect(platform.publishedWire).toHaveLength(1);
 			expect(platform.publishedWire[0].options).toEqual({ relay: false, compress: true });
+		});
+
+		it('hands a stateful codec named by a wire envelope to the platform as registered', async () => {
+			const client = mockRedisClient();
+			const platform = wirePlatform();
+			const bus = createPubSubBus(client);
+			const codec = { ...statefulCodec(), state: { onAttach: () => ({}), onDetach: () => {} } };
+			bus.wrap(platform).registerWireCodec(codec);
+			await bus.activate(platform);
+
+			await client.redis.publish('uws:pubsub', JSON.stringify({
+				instanceId: 'other-instance', wire: true, capability: 'test.stateful:1',
+				topic: 'room', event: 'update', data: { x: 1 }
+			}));
+
+			expect(platform.publishedWire).toHaveLength(1);
+			expect(platform.publishedWire[0].wire).toBe(codec);
 		});
 
 		it('falls back to a JSON publish when the codec is not registered on this instance', async () => {
@@ -291,7 +318,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			// B received the relay and re-ran publishWire with its own registered codec.
 			expect(platformB.publishedWire).toHaveLength(1);
 			expect(platformB.publishedWire[0].topic).toBe('world');
-			expect(platformB.publishedWire[0].wire).toBe(codec);
+			expectRegisteredCodec(platformB.publishedWire[0].wire, codec);
 			expect(platformB.publishedWire[0].options).toEqual({ relay: false });
 			expect(platformB.published.filter((p) => p.event === 'snapshot')).toHaveLength(0);
 		});
@@ -320,7 +347,7 @@ describe('sharded bus: shared binary fan-out relay', () => {
 		expect(platformA.publishedWire).toHaveLength(1);
 		expect(platformB.publishedWire).toHaveLength(1);
 		expect(platformB.publishedWire[0].topic).toBe('world:1');
-		expect(platformB.publishedWire[0].wire).toBe(codec);
+		expectRegisteredCodec(platformB.publishedWire[0].wire, codec);
 		expect(platformB.publishedWire[0].options).toEqual({ relay: false });
 
 		await busA.deactivate();

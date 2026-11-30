@@ -36,6 +36,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import { createRelayQueue } from './_relay-queue.js';
+import { createRelayCodecs } from './_relay-codec.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -230,8 +231,9 @@ export function createShardedBus(client, options = {}) {
 	// channel; a receiving instance re-derives the codec from this map and
 	// re-runs its own native cohort split locally (only the capability token
 	// crosses the bus, never the codec). Populated by the wrap's registerWireCodec.
-	/** @type {Map<string, any>} */
-	const wireCodecs = new Map();
+	// A stateless codec is handed to the platform contained: a failing encode
+	// sends the frame as JSON and is reported (see _relay-codec.js).
+	const wireCodecs = createRelayCodecs(attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RELAY_CODEC_FAILED, { attributes }));
 
 	// Sharded subscriber connections. Standalone: one duplicate. Cluster: one
 	// subscriber connection per master, with each channel ssubscribed on the
@@ -447,8 +449,9 @@ export function createShardedBus(client, options = {}) {
 				return;
 			}
 			mReceived?.inc({ topic: mt(parsed.topic) });
-			const codec = wireCodecs.get(parsed.capability);
+			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && typeof platform.publishWire === 'function') {
+				wireCodecs.receiving(platform, parsed.topic);
 				platform.publishWire(parsed.topic, parsed.event, parsed.data, codec,
 					receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined));
 			} else {
@@ -1275,6 +1278,7 @@ export function createShardedBus(client, options = {}) {
 		stopDashboard?.();
 		stopDashboard = null;
 		relayQueue.clear();
+		wireCodecs.reset();
 		const pending = attempt;
 		attempt = null;
 		activation = null;
@@ -1802,7 +1806,7 @@ export function createShardedBus(client, options = {}) {
 				// (an unregistered instance degrades a shared relay to JSON, which is
 				// still a correct delivery). Version-gated like publishWire.
 				registerWireCodec: typeof platform.registerWireCodec === 'function' ? (wire) => {
-					if (wire && typeof wire.capability === 'string') wireCodecs.set(wire.capability, wire);
+					if (wire && typeof wire.capability === 'string') wireCodecs.register(wire);
 					platform.registerWireCodec(wire);
 				} : undefined,
 				get connections() { return platform.connections; },

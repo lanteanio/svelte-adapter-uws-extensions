@@ -1,0 +1,247 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
+
+// A relayed shared publishWire is re-encoded on the receiving instance. These
+// tests receive it on the adapter's real test server, with one ws client that
+// advertises the codec's capability and one that does not, and a peer bus on
+// the same Redis as the publisher.
+
+let uWS;
+try { uWS = (await import('uWebSockets.js')).default; } catch { uWS = null; }
+if (!uWS && process.env.REQUIRE_UWS === '1') throw new Error('uWebSockets.js is required');
+const describeUWS = uWS ? describe : describe.skip;
+
+const CAPABILITY = 'test.shared:1';
+const TOPIC = 'world';
+
+const cleanups = [];
+afterEach(async () => {
+	try {
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	} finally {
+		resetRuntimeEnv();
+	}
+});
+
+function sharedCodec(encode) {
+	return { capability: CAPABILITY, schemaVersion: 1, shared: true, encode };
+}
+
+const buses = {
+	pubsub: {
+		create: (redis) => createPubSubBus(redis),
+		follow: async () => {},
+		id: EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_CODEC_FAILED,
+		event: 'redis.pubsub.relay.codec.failed'
+	},
+	sharded: {
+		create: (redis) => createShardedBus(redis),
+		follow: (bus) => bus.follow(TOPIC),
+		id: EXTENSIONS_ERROR_IDS.SHARDED_RELAY_CODEC_FAILED,
+		event: 'redis.sharded-pubsub.relay.codec.failed'
+	}
+};
+
+async function connect(url, caps) {
+	const { WebSocket } = await import('ws');
+	const ws = new WebSocket(url);
+	const json = [];
+	const binary = [];
+	ws.on('message', (raw, isBinary) => {
+		if (isBinary) { binary.push(new Uint8Array(raw)); return; }
+		try { json.push(JSON.parse(raw.toString())); } catch { /* not JSON */ }
+	});
+	await new Promise((resolve, reject) => {
+		ws.once('open', resolve);
+		ws.once('error', reject);
+	});
+	cleanups.push(() => ws.terminate());
+	// The server handles frames in order, so the subscribe ack also says the
+	// capabilities are recorded.
+	if (caps) ws.send(JSON.stringify({ type: 'hello', caps }));
+	ws.send(JSON.stringify({ type: 'subscribe', topic: TOPIC, ref: 1 }));
+	await expect.poll(() => json.find((m) => m.ref === 1), { timeout: 3000 }).toMatchObject({ type: 'subscribed' });
+	return {
+		json,
+		binary,
+		events: () => json.filter((m) => m.topic === TOPIC && typeof m.event === 'string')
+	};
+}
+
+/**
+ * One receiving instance (the test server with `codec` registered through its
+ * bus) and one publishing peer on the same Redis.
+ */
+async function cluster(kind, codec) {
+	const { createTestServer } = await import('svelte-adapter-uws/testing');
+	const redis = mockRedisClient(kind + '-codec:');
+	const server = await createTestServer({ handler: {} });
+	const receiver = buses[kind].create(redis);
+	receiver.wrap(server.platform).registerWireCodec(codec);
+	await receiver.activate(server.platform);
+	await buses[kind].follow(receiver);
+
+	const peer = buses[kind].create(redis);
+	const peerPlatform = mockPlatform();
+	await peer.activate(peerPlatform);
+	// The publisher's own codec encodes; only the receiver's is under test.
+	const published = sharedCodec(() => new Uint8Array([1]));
+	const send = (data, options) => peer.wrap(peerPlatform).publishWire(TOPIC, 'snapshot', data, published, options);
+
+	const diagnostics = captureRegistered();
+	cleanups.push(async () => {
+		diagnostics.stop();
+		await receiver.deactivate();
+		await peer.deactivate();
+		await server.close();
+	});
+	const capable = await connect(server.wsUrl, [CAPABILITY]);
+	const plain = await connect(server.wsUrl, null);
+	const reports = () => diagnostics.records.filter((r) => r.event === buses[kind].event);
+	return { server, receiver, send, capable, plain, reports, diagnostics };
+}
+
+for (const kind of Object.keys(buses)) {
+	describeUWS(`${kind} bus: a relayed shared codec that fails to encode`, () => {
+		it('a codec that encodes sends the binary frame to the capable client and JSON to the other', async () => {
+			const c = await cluster(kind, sharedCodec(() => new Uint8Array([7, 7, 7])));
+			c.send({ tick: 1 });
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.capable.binary.length, { timeout: 3000 }).toBe(1);
+			expect(c.capable.binary[0][0]).toBe(0x03);
+			expect(Array.from(c.capable.binary[0].slice(-3))).toEqual([7, 7, 7]);
+			expect(c.capable.events()).toEqual([]);
+			expect(c.reports()).toEqual([]);
+		});
+
+		it('a throwing codec still delivers the JSON envelope to every subscriber, with the carried seq', async () => {
+			const c = await cluster(kind, sharedCodec((event, data) => {
+				throw new Error('cannot encode tick ' + data.tick + ' for user-a');
+			}));
+			c.send({ tick: 41 }, { seq: 9 });
+			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
+			for (const client of [c.capable, c.plain]) {
+				expect(client.events()).toEqual([{ topic: TOPIC, event: 'snapshot', data: { tick: 41 }, seq: 9 }]);
+				expect(client.binary).toEqual([]);
+			}
+
+			const reports = c.reports();
+			expect(reports).toHaveLength(1);
+			expect(c.diagnostics.ids()).toContain(buses[kind].id);
+			expect(reports[0]).toMatchObject({ severity: 'error', dataClass: 'operational' });
+			expect(reports[0].attributes).toEqual({ failure: 'encode-threw', capability: CAPABILITY, connections: 1, repeated: 0 });
+			// Neither the codec's error text nor the topic is reported.
+			const text = JSON.stringify(reports[0]);
+			expect(text).not.toContain('user-a');
+			expect(text).not.toContain('cannot encode');
+			expect(text).not.toContain(TOPIC);
+		});
+
+		it('a codec returning something other than a Uint8Array, null or undefined delivers JSON', async () => {
+			const c = await cluster(kind, sharedCodec(() => 'not bytes'));
+			c.send({ tick: 2 });
+			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
+			expect(c.capable.events()[0]).toMatchObject({ event: 'snapshot', data: { tick: 2 } });
+			expect(c.capable.binary).toEqual([]);
+			expect(c.reports().map((r) => r.attributes)).toEqual([
+				{ failure: 'invalid-payload', capability: CAPABILITY, connections: 1, repeated: 0 }
+			]);
+		});
+
+		it('the next frame is encoded again once the codec can', async () => {
+			let broken = true;
+			const c = await cluster(kind, sharedCodec(() => {
+				if (broken) throw new Error('not yet');
+				return new Uint8Array([5]);
+			}));
+			c.send({ tick: 1 });
+			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
+			broken = false;
+			c.send({ tick: 2 });
+			await expect.poll(() => c.capable.binary.length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(2);
+			expect(c.capable.events()).toHaveLength(1);
+			// A failure on a topic whose subscribers already receive binary
+			// frames reaches them as JSON too.
+			broken = true;
+			c.send({ tick: 3 });
+			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(2);
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(3);
+			expect(c.capable.binary).toHaveLength(1);
+		});
+
+		it('reports once per codec and failure kind per minute, then one counted summary', async () => {
+			// The report interval's clock and timer; every other timer stays native.
+			let monotonic = 1_000_000;
+			const summaries = [];
+			setRuntimeEnv({
+				clock: { monotonic: () => monotonic },
+				timers: {
+					set: (cb, ms, ...args) => {
+						if (ms !== 60_000) return setTimeout(cb, ms, ...args);
+						const handle = { cb, cleared: false, unref() {} };
+						summaries.push(handle);
+						return handle;
+					},
+					clear: (handle) => {
+						if (handle && typeof handle.cb === 'function') handle.cleared = true;
+						else clearTimeout(handle);
+					}
+				}
+			});
+			let mode = 'throw';
+			const c = await cluster(kind, sharedCodec(() => {
+				if (mode === 'throw') throw new Error('no');
+				return 12;
+			}));
+			const delivered = async (count) => expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(count);
+
+			for (let i = 0; i < 5; i++) c.send({ tick: i });
+			await delivered(5);
+			expect(c.capable.events()).toHaveLength(5);
+			expect(c.reports().map((r) => r.attributes)).toEqual([
+				{ failure: 'encode-threw', capability: CAPABILITY, connections: 1, repeated: 0 }
+			]);
+
+			// The other failure kind has its own interval.
+			mode = 'invalid';
+			monotonic += 1000;
+			c.send({ tick: 5 });
+			c.send({ tick: 6 });
+			await delivered(7);
+			expect(c.reports().map((r) => r.attributes.failure)).toEqual(['encode-threw', 'invalid-payload']);
+			expect(summaries).toHaveLength(2);
+
+			// The first interval ends: its four unreported frames in one event.
+			monotonic += 59_000;
+			summaries[0].cb();
+			expect(c.reports()).toHaveLength(3);
+			expect(c.reports()[2].attributes).toEqual({ failure: 'encode-threw', capability: CAPABILITY, connections: null, repeated: 4 });
+
+			// A failure after the interval is reported at once and opens a new one.
+			mode = 'throw';
+			c.send({ tick: 7 });
+			await delivered(8);
+			expect(c.reports()).toHaveLength(4);
+			expect(c.reports()[3].attributes).toEqual({ failure: 'encode-threw', capability: CAPABILITY, connections: 1, repeated: 0 });
+
+			// An interval with nothing more to count ends silently.
+			monotonic += 60_000;
+			summaries[2].cb();
+			expect(c.reports()).toHaveLength(4);
+
+			// deactivate() cancels the pending summary of the invalid-payload interval.
+			expect(summaries[1].cleared).toBe(false);
+			await c.receiver.deactivate();
+			expect(summaries[1].cleared).toBe(true);
+		});
+	});
+}

@@ -101,6 +101,8 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBSUB_RELAY_BURST: 'EXTENSIONS-ERR-PUBSUB-RELAY-BURST',
 	PUBSUB_SYSTEM_CHANNEL_REFUSED: 'EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED',
 	SHARDED_RELAY_BURST: 'EXTENSIONS-ERR-SHARDED-RELAY-BURST',
+	PUBSUB_RELAY_CODEC_FAILED: 'EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED',
+	SHARDED_RELAY_CODEC_FAILED: 'EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED',
 	REDIS_DUPLICATES: 'EXTENSIONS-ERR-REDIS-DUPLICATES',
 	SMOOTH_OWNER_FALLBACK: 'EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK',
 	SMOOTH_EPOCH_MISSING: 'EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING',
@@ -895,6 +897,26 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Admission resumes as bounded chunks settle and retained capacity is released; the report re-arms once every retained envelope has settled and the queue is empty, and a minute has passed since the previous report.',
 		nextAction: 'Reduce publish pressure or envelope sizes, inspect Redis latency and the relay queue metrics, and reconcile missed events from durable application state.',
 		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-relay-burst', link: 'https://svti.me/sharded-bus-burst'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_CODEC_FAILED,
+		event: 'redis.pubsub.relay.codec.failed', component: 'runtime.redis.pubsub', severity: 'error',
+		problemPrefix: 'A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.',
+		cause: 'A shared publishWire relayed by another instance named a codec registered on this one, and re-encoding it here for this instance\'s binary-capable subscribers threw or returned something other than a Uint8Array, null or undefined. The publishing instance may never have called the codec for that value, because it had no capable subscriber of its own.',
+		consequence: 'The frame still reaches every subscriber on this instance: all of them receive its JSON envelope, and the next frame is encoded again. Nothing is thrown into the subscriber, so the bus keeps receiving. Reported once per codec and failure kind per minute; a later event with a repeated count above zero summarizes the rest of that minute: repeated counts the relayed frames whose encode failed and were not reported on their own, and its connections attribute is null.',
+		automaticRecovery: 'Yes, from the next frame the codec encodes.',
+		nextAction: 'Read the failure attribute (encode-threw or invalid-payload) and the capability attribute, which names the codec; connections counts the local subscribers of the frame\'s topic that advertise the capability, or is null when the platform cannot list them. Make the codec total over every value the application publishes with it, or decline a value it cannot encode by returning null. The codec\'s error message is not reported because it can echo the payload; reproduce with the same value in a test.',
+		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-relay-codec-failed'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SHARDED_RELAY_CODEC_FAILED,
+		event: 'redis.sharded-pubsub.relay.codec.failed', component: 'runtime.redis.sharded-pubsub', severity: 'error',
+		problemPrefix: 'A relayed wire codec failed to encode on this instance; its subscribers received that frame as JSON.',
+		cause: 'A shared publishWire relayed by another instance named a codec registered on this one, and re-encoding it here for this instance\'s binary-capable subscribers threw or returned something other than a Uint8Array, null or undefined. The publishing instance may never have called the codec for that value, because it had no capable subscriber of its own.',
+		consequence: 'The frame still reaches every subscriber on this instance: all of them receive its JSON envelope, and the next frame is encoded again. Nothing is thrown into the subscriber, so the bus keeps receiving. Reported once per codec and failure kind per minute; a later event with a repeated count above zero summarizes the rest of that minute: repeated counts the relayed frames whose encode failed and were not reported on their own, and its connections attribute is null.',
+		automaticRecovery: 'Yes, from the next frame the codec encodes.',
+		nextAction: 'Read the failure attribute (encode-threw or invalid-payload) and the capability attribute, which names the codec; connections counts the local subscribers of the frame\'s topic that advertise the capability, or is null when the platform cannot list them. Make the codec total over every value the application publishes with it, or decline a value it cannot encode by returning null. The codec\'s error message is not reported because it can echo the payload; reproduce with the same value in a test.',
+		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-relay-codec-failed'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_DUPLICATES,
