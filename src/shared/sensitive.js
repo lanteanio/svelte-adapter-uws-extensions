@@ -204,19 +204,22 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
  *   per string so unrelated fields and formatting are retained.
  *
  * @param {unknown} url
+ * @param {PropertyKey} [propertyName] The field carrying this text, when known.
  * @returns {string}
  */
-export function redactConnectionUrl(url) {
+export function redactConnectionUrl(url, propertyName) {
 	if (typeof url !== 'string' || url.length === 0) return String(url);
 	// Decode valid JSON strings before looking for schemes, including schemes
 	// whose slashes are escaped. Preserve all other fields and formatting.
 	if (/^\s*[\[{\"]/.test(url)) {
 		try {
 			JSON.parse(url);
-			return url.replace(/"(?:[^"\\]|\\.)*"/g, token => {
-				const value = JSON.parse(token);
-				const safe = redactConnectionUrl(value);
-				return safe === value ? token : JSON.stringify(safe);
+			let property;
+			return url.replace(/("(?:[^"\\]|\\.)*")(\s*:)?/g, (token, quoted, colon) => {
+				const value = JSON.parse(quoted);
+				const safe = redactConnectionUrl(value, colon ? undefined : property);
+				property = colon ? value : undefined;
+				return safe === value ? token : JSON.stringify(safe) + (colon ?? '');
 			});
 		} catch { /* free text: use conservative credential boundaries */ }
 	}
@@ -255,6 +258,8 @@ export function redactConnectionUrl(url) {
 		if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
 		else ranges.push([start, end]);
 	}
+	const addressField = typeof propertyName === 'string' &&
+		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, lastColon = -1, lastQuestion = -1;
 	let socketPath = false, socketQuery = false, socketField = -1, nextAmp = -1;
@@ -292,7 +297,7 @@ export function redactConnectionUrl(url) {
 			// or a mailbox in prose. Keep it when the credential-shaped word
 			// is later in the message. An empty or leading-space password in
 			// the address itself is still handled at its own colon.
-			const label = bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
+			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				/\s/.test(scan[start] ?? '') && wordBeforeAt > start &&
 				(separateAddress || (mailHost && /\S/.test(scan.slice(start, wordBeforeAt))));
 			if (scheme || relative || (lastAt >= start && !label && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {

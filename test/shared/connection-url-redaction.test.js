@@ -211,6 +211,20 @@ describe('connection password delimiters', () => {
 		}
 	});
 
+	it('treats a known connection field as an address even when the username resembles a log label', () => {
+		const dsn = 'Error: credential suffix@cache.example';
+		const safe = 'Error:***@cache.example';
+		const driver = new Redis(dsn, { lazyConnect: true });
+		try { expect(driver.options.password).toBe(' credential suffix'); }
+		finally { driver.disconnect(); }
+		const fields = { dsn, url: dsn, connectionString: dsn, redisUrl: dsn, address: dsn };
+		const text = JSON.stringify({ nested: fields, message: 'Error: connecting to ops@example.org' }, null, 2);
+		expect(JSON.parse(redactConnectionUrl(text))).toEqual({ nested: Object.fromEntries(Object.keys(fields).map(k => [k, safe])), message: 'Error: connecting to ops@example.org' });
+		const cause = Object.assign(new Error('connection refused'), fields);
+		const copy = new ReplayStorageError('read', cause).cause;
+		for (const key of Object.keys(fields)) expect(copy[key]).toBe(safe);
+	});
+
 	it('cleans driver input even when the replay cause message and stack are already safe', () => {
 		const cause = Object.assign(new Error('connection refused'), { address: 'cache:?password=credential&db=2' });
 		const copy = new ReplayStorageError('read', cause).cause;

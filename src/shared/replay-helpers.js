@@ -115,7 +115,7 @@ function redactCause(cause) {
 		if (!desc) continue;
 		if ('value' in desc && typeof desc.value === 'string') {
 			const value = k === 'input' && cause.code === 'ERR_INVALID_URL'
-				? '[redacted: unparsable url]' : redactConnectionUrl(desc.value);
+				? '[redacted: unparsable url]' : redactConnectionUrl(desc.value, k);
 			if (value !== desc.value) {
 				desc = { ...desc, value };
 				changed = true;
