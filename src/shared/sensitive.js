@@ -258,7 +258,8 @@ export function redactConnectionUrl(url) {
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, lastColon = -1, lastQuestion = -1;
 	let socketPath = false, socketQuery = false, socketField = -1, nextAmp = -1;
-	let authorityEnd = -1, lastAt = -1;
+	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
+	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
@@ -269,7 +270,7 @@ export function redactConnectionUrl(url) {
 		// address can begin at a token boundary inside a driver message.
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
 			? scan.slice(token, i) : null;
-		const bare = name !== null && /^[^:/?#@\s]*$/.test(name);
+		const bare = name !== null && /^[^:/?#\s]*$/.test(name);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -282,8 +283,19 @@ export function redactConnectionUrl(url) {
 					if (scan[authorityEnd] === '@') lastAt = authorityEnd;
 					authorityEnd++;
 				}
+				wordBeforeAt = lastAt;
+				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
+				separateAddress = scan.slice(wordBeforeAt, lastAt).includes(':');
+				mailHost = lastAt >= start && /^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
 			}
-			if (scheme || relative || (lastAt >= start && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
+			// A conventional diagnostic label may precede a separate address
+			// or a mailbox in prose. Keep it when the credential-shaped word
+			// is later in the message. An empty or leading-space password in
+			// the address itself is still handled at its own colon.
+			const label = bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
+				/\s/.test(scan[start] ?? '') && wordBeforeAt > start &&
+				(separateAddress || (mailHost && /\S/.test(scan.slice(start, wordBeforeAt))));
+			if (scheme || relative || (lastAt >= start && !label && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
 					const colon = scan.slice(start, lastAt).indexOf(':');
@@ -307,7 +319,7 @@ export function redactConnectionUrl(url) {
 				socketField = i + 1;
 				socketPath = false;
 			}
-			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d+)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;

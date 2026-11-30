@@ -97,15 +97,10 @@ function redactCause(cause) {
 	// keep when it is actually hiding a credential.
 	const msg = typeof cause.message === 'string' ? cause.message : '';
 	const stk = typeof cause.stack === 'string' ? cause.stack : '';
-	if (redactConnectionUrl(msg) === msg && redactConnectionUrl(stk) === stk) return cause;
-	const safe = Object.create(Object.getPrototypeOf(cause));
-	// `message` and `stack` are re-defined below with their original hidden
-	// shape. Plain assignment would make them own ENUMERABLE properties, so
-	// an app that does `JSON.stringify(err)` into an error response would
-	// start shipping the whole server stack trace to the client - an
-	// information disclosure introduced by the redactor itself. Skipping
-	// them in the copy loop also keeps a FROZEN cause from carrying over a
-	// non-configurable descriptor that the redefine would then throw on.
+	const safeMessage = redactConnectionUrl(msg);
+	const safeStack = redactConnectionUrl(stk);
+	let changed = safeMessage !== msg || safeStack !== stk;
+	const properties = [];
 	const redefined = new Set();
 	if (typeof cause.message === 'string') redefined.add('message');
 	if (typeof cause.stack === 'string') redefined.add('stack');
@@ -119,12 +114,22 @@ function redactCause(cause) {
 		}
 		if (!desc) continue;
 		if ('value' in desc && typeof desc.value === 'string') {
-			desc = { ...desc, value: redactConnectionUrl(desc.value) };
+			const value = k === 'input' && cause.code === 'ERR_INVALID_URL'
+				? '[redacted: unparsable url]' : redactConnectionUrl(desc.value);
+			if (value !== desc.value) {
+				desc = { ...desc, value };
+				changed = true;
+			}
 		}
+		properties.push([k, desc]);
+	}
+	if (!changed) return cause;
+	const safe = Object.create(Object.getPrototypeOf(cause));
+	for (const [k, desc] of properties) {
 		try { Object.defineProperty(safe, k, desc); } catch { /* never lose the cause over one property */ }
 	}
-	if (typeof cause.message === 'string') defineHidden(safe, 'message', redactConnectionUrl(cause.message));
-	if (typeof cause.stack === 'string') defineHidden(safe, 'stack', redactConnectionUrl(cause.stack));
+	if (typeof cause.message === 'string') defineHidden(safe, 'message', safeMessage);
+	if (typeof cause.stack === 'string') defineHidden(safe, 'stack', safeStack);
 	return safe;
 }
 

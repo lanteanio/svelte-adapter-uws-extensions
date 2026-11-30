@@ -36,10 +36,13 @@ const corpus = ['postgres', 'redis'].flatMap(protocol =>
 const redisAddresses = [
 	['//user:credential[tail@[::1]:6379/2', '//user:***@[::1]:6379/2', 'credential[tail'],
 	['user:credential @tail@localhost:6379', 'user:***@localhost:6379', 'credential @tail'],
+	['Error: credential@cache.example', 'Error:***@cache.example', ' credential'],
 	['user: credential suffix@host', 'user:***@host', ' credential suffix'],
 	[':credential@localhost', ':***@localhost', 'credential'],
 	['//host:6379/2?password=credential suffix&db=2', '//host:6379/2?password=***&db=2', 'credential suffix'],
 	['cache:6379?db=2&%70assword=credential suffix#fragment', 'cache:6379?db=2&%70assword=***#fragment', 'credential suffix'],
+	['cache:?password=credential&db=2', 'cache:?password=***&db=2', 'credential'],
+	['user@group:credential@cache', 'user@group:***@cache', 'credential'],
 	['cache?password=credential&db=2', 'cache?password=***&db=2', 'credential'],
 	['[::1]:6379?password=credential&db=2', '[::1]:6379?password=***&db=2', 'credential'],
 	['/run/redis.sock?db=2&password=credential#suffix&x=1', '/run/redis.sock?db=2&password=***&x=1', 'credential#suffix'],
@@ -191,6 +194,32 @@ describe('connection password delimiters', () => {
 			await postgres.end();
 			await redis.quit();
 		}
+	});
+
+	it('retains the text before an address or an email in registered connection diagnostics', async () => {
+		const redis = createRedisClient({ options: { lazyConnect: true }, autoShutdown: false });
+		const messages = [];
+		const stop = setOperationalEventSink(record => { messages.push(record.attributes.error.message); });
+		try {
+			const ordinary = 'retry failed: operation was routed to ops@example.org';
+			redis.redis.emit('error', new Error(ordinary));
+			redis.redis.emit('error', new Error('Error: connecting to user:credential@cache'));
+			expect(messages).toEqual([ordinary, 'Error: connecting to user:***@cache']);
+		} finally {
+			stop();
+			await redis.quit();
+		}
+	});
+
+	it('cleans driver input even when the replay cause message and stack are already safe', () => {
+		const cause = Object.assign(new Error('connection refused'), { address: 'cache:?password=credential&db=2' });
+		const copy = new ReplayStorageError('read', cause).cause;
+		expect(copy.address).toBe('cache:?password=***&db=2');
+		expect(cause.address).toContain('credential');
+		const invalid = Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL', input: 'redis://app:credential#suffix@host' });
+		expect(inspect(new ReplayStorageError('read', invalid), { depth: 4 })).not.toContain('credential');
+		const clean = Object.assign(new Error('connection refused'), { address: 'cache:6379' });
+		expect(new ReplayStorageError('read', clean).cause).toBe(clean);
 	});
 
 	it('cleans returned query and checkout errors and replay causes', async () => {

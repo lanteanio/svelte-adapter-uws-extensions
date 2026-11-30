@@ -82,6 +82,9 @@ export const STRIP_MAX_NODES: number;
  * - **Redis addresses without a scheme.** Protocol-relative and bare hosts
  *   support userinfo and query passwords. An absolute Unix socket path
  *   uses query options directly, so only an ampersand ends its password.
+ *   In free text, a conventional error label followed by prose and a
+ *   separate mailbox or address is kept. An explicit scheme disambiguates
+ *   a username and password that would otherwise read as that prose.
  * - **Every URL in the string.** Whole messages and whole stack traces are
  *   valid input and routinely carry the DSN more than once. The scan does
  *   not stop at whitespace or punctuation, since pg and ioredis accept both
