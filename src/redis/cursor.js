@@ -188,6 +188,36 @@ const validateOptions = defineOptions({
 });
 
 /**
+ * Whether every value the depth walk would visit in `data` is a primitive, so
+ * it cannot nest past one level and the walk has nothing to find. Reads
+ * exactly what `exceedsDepth` reads: an array by index up to its length,
+ * anything else by `Object.keys`. A read that throws answers false, and the
+ * walk then decides.
+ * @param {unknown} data - a non-null value
+ * @returns {boolean}
+ */
+function isShallow(data) {
+	if (typeof data !== 'object') return true;
+	const node = /** @type {any} */ (data);
+	try {
+		if (Array.isArray(node)) {
+			for (let i = 0; i < node.length; i++) {
+				const value = node[i];
+				if (value !== null && typeof value === 'object') return false;
+			}
+		} else {
+			for (const key of Object.keys(node)) {
+				const value = node[key];
+				if (value !== null && typeof value === 'object') return false;
+			}
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Create a Redis-backed cursor tracker.
  *
  * @param {import('./index.js').RedisClient} client
@@ -860,8 +890,11 @@ export function createCursor(client, options = {}) {
 			if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength) { inputDropped('invalid_envelope', 'update'); return; }
 			if (data !== undefined && data !== null) {
 				try {
-					if (Buffer.byteLength(JSON.stringify(data)) > maxDataBytes) { inputDropped('data_limit', 'update'); return; }
-					if (exceedsDepth(data, MAX_PROJECTION_DEPTH)) { inputDropped('data_limit', 'update'); return; }
+					// A UTF-16 code unit encodes to at most three UTF-8 bytes, so a
+					// short payload is within the cap without being measured.
+					const json = JSON.stringify(data);
+					if (json.length * 3 > maxDataBytes && Buffer.byteLength(json) > maxDataBytes) { inputDropped('data_limit', 'update'); return; }
+					if (!isShallow(data) && exceedsDepth(data, MAX_PROJECTION_DEPTH)) { inputDropped('data_limit', 'update'); return; }
 				} catch { inputDropped('serialization_failed', 'update'); return; }
 			}
 			if (!topics.has(topic) && !isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');

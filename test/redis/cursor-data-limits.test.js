@@ -36,4 +36,24 @@ describe('cursor data limits', () => {
 		expect(tracker.stats().activeTopicsTotal).toBe(0);
 		expect(await tracker.list('board')).toEqual([]);
 	});
+	it('judges depth on flat values, arrays and nested values alike', async () => {
+		const { tracker, platform, ws } = setup();
+		let deep = 1; for (let i = 0; i < 70; i++) deep = [deep];
+		let nested = 1; for (let i = 0; i < 62; i++) nested = { n: nested };
+		let reads = 0;
+		const flaky = { get x() { if (++reads > 1) throw new Error('second read'); return 1; } };
+		const accepted = [{ x: 1, y: 2, label: 'a' }, [1, 2, 3], { x: 1, n: nested }];
+		for (const data of [...accepted, { x: 1, n: deep }, [1, deep], flaky]) tracker.update(ws, 'board', data, platform);
+		expect(platform.published.filter((frame) => frame.event === 'update').map((frame) => frame.data.data)).toEqual(accepted);
+	});
+	it('walks an array by index, as the depth limit does, whatever its own keys say', async () => {
+		const { tracker, platform, ws } = setup();
+		let deep = 1; for (let i = 0; i < 70; i++) deep = [deep];
+		const hidden = [0];
+		Object.defineProperty(hidden, 0, { value: deep, enumerable: false });
+		const proxied = new Proxy([deep], { ownKeys: () => ['length'] });
+		for (const data of [hidden, proxied]) tracker.update(ws, 'board', data, platform);
+		expect(platform.published).toHaveLength(0);
+		expect(tracker.stats().activeTopicsTotal).toBe(0);
+	});
 });
