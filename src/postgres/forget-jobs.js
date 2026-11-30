@@ -144,7 +144,7 @@ export function createForgetJobStore(client, options = {}) {
 		maintaining = true;
 		// An external pool can ignore the abort signal and keep its checkout
 		// pending. Release the latch only when the checkout and transaction settle.
-		call(async tx => prune(tx, await databaseNow(tx)), { released() { maintaining = false; } })
+		call(async tx => prune(tx, await databaseNow(tx)), { background: true, released() { maintaining = false; } })
 			.catch(() => { if (!stopped) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE); });
 	};
 	let timer;

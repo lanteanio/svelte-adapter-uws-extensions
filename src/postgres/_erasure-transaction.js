@@ -17,7 +17,7 @@ export async function erasureTransaction(client, ready, operation, options = {})
 		async connect() {
 			check();
 			const connection = typeof client.connect === 'function'
-				? await client.connect({ signal: controller.signal }) : await client.pool.connect();
+				? await client.connect(options.background ? undefined : { signal: controller.signal }) : await client.pool.connect();
 			try { check(); } catch (error) { connection.release(); throw error; }
 			return {
 				query(input, values) {

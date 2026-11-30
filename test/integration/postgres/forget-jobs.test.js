@@ -191,12 +191,13 @@ it('holds one maintenance checkout across repeated ticks after its caller deadli
 	const releaseCheckout = Promise.withResolvers();
 	const entered = Promise.withResolvers();
 	let checkouts = 0, releases = 0;
-	const wrapped = { pool: { async connect() {
+	const externalPool = { on() {}, removeListener() {}, query: (...args) => client.query(...args), async connect() {
 		checkouts++;
 		entered.resolve();
 		await releaseCheckout.promise;
-		return { release() { releases++; } };
-	} } };
+		return { query: async () => ({ rows: [] }), on() {}, removeListener() {}, release() { releases++; } };
+	} };
+	const wrapped = createPgClient({ pool: externalPool, autoShutdown: false });
 	create({ autoMigrate: false }, wrapped);
 	tick();
 	await entered.promise;
