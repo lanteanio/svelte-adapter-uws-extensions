@@ -198,10 +198,10 @@ export function createShardedBus(client, options = {}) {
 		readyListener = null;
 		if (healthPlatform !== null && hints !== null && !hints.live) attachTo(healthPlatform);
 	}
-	function relayedOk() {
+	function relayedOk(submitted) {
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
-		gapNotices.relayed();
+		gapNotices.relayed(submitted);
 	}
 	function stopReadyListener() {
 		if (readyListener !== null) client.redis.removeListener?.('ready', readyListener);
@@ -666,11 +666,12 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	function flushRelay(batch) {
+		const submitted = gapNotices.generation;
 		if (b) {
 			try { b.guard(); } catch {
 				hints?.lostOutbound();
 				if (relayMetrics) relayMetrics.dropped('breaker_open', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
-				for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics);
+				for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
 				return;
 			}
 		}
@@ -690,7 +691,7 @@ export function createShardedBus(client, options = {}) {
 				relayMetrics.settled(started, commands.length, commands.length, messages);
 			}
 			b?.failure(err);
-			for (let i = 0; i < commandTopics.length; i++) gapNotices.lostOutbound(commandTopics[i]);
+			for (let i = 0; i < commandTopics.length; i++) gapNotices.lostOutbound(commandTopics[i], submitted);
 		};
 		try {
 			return execMultiSlot(client.redis, commands).then((results) => {
@@ -699,7 +700,7 @@ export function createShardedBus(client, options = {}) {
 					const topics = commandTopics[c];
 					if (results[c] && results[c][0]) {
 						failedEnvelopes++; failedMessages += topics.length;
-						gapNotices.lostOutbound(topics);
+						gapNotices.lostOutbound(topics, submitted);
 						continue;
 					}
 					for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
@@ -711,7 +712,7 @@ export function createShardedBus(client, options = {}) {
 					b?.failure(err);
 				} else {
 					b?.success();
-					relayedOk();
+					relayedOk(submitted);
 				}
 			}).catch(failed);
 		} catch (err) { failed(err); }

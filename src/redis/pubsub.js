@@ -266,10 +266,10 @@ export function createPubSubBus(client, options = {}) {
 		readyListener = null;
 		if (healthPlatform !== null && hints !== null && !hints.live) attachTo(healthPlatform);
 	}
-	function relayedOk() {
+	function relayedOk(submitted) {
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
-		gapNotices.relayed();
+		gapNotices.relayed(submitted);
 	}
 	function stopReadyListener() {
 		if (readyListener !== null) client.redis.removeListener?.('ready', readyListener);
@@ -349,8 +349,8 @@ export function createPubSubBus(client, options = {}) {
 			if (!relayQueue.push(msg, 1, undefined, topic)) gapNotices.lostOutbound(topic);
 		}
 	});
-	function lostEntries(batch) {
-		for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics);
+	function lostEntries(batch, submitted) {
+		for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
 	}
 
 	// UTF-8 uses at most three bytes per UTF-16 code unit. Short strings
@@ -586,7 +586,7 @@ export function createPubSubBus(client, options = {}) {
 	// relayed or refused outright; a local delivery that throws takes its
 	// relay back.
 	function admitBatch(msg, count, entries) {
-		const entry = relayQueue.admitOne(msg, count, undefined, entries);
+		const entry = relayQueue.admitOne(msg, count, undefined, entries.map(message => message.topic));
 		if (entry === null) {
 			mBatchRejected?.inc({ reason: 'queue_full' });
 			throw operationError('RELAY_QUEUE_FULL', 'pubsub bus: relay queue is full; the batched publish was not delivered', RangeError);
@@ -638,13 +638,14 @@ export function createPubSubBus(client, options = {}) {
 	}
 
 	function flushRelay(batch) {
+		const submitted = gapNotices.generation;
 		let totalMessages = 0;
 		for (let i = 0; i < batch.length; i++) totalMessages += batch[i].count;
 		if (b) {
 			try { b.guard(); } catch {
 				hints?.lostOutbound();
 				relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
-				lostEntries(batch);
+				lostEntries(batch, submitted);
 				return;
 			}
 		}
@@ -653,7 +654,7 @@ export function createPubSubBus(client, options = {}) {
 			hints?.lostOutbound();
 			relayMetrics?.settled(started, batch.length, batch.length, totalMessages);
 			b?.failure(err);
-			lostEntries(batch);
+			lostEntries(batch, submitted);
 		};
 		try {
 			const redis = relayPublisher();
@@ -663,7 +664,7 @@ export function createPubSubBus(client, options = {}) {
 					mRelayed?.inc(totalMessages);
 					relayMetrics?.settled(started, 1, 0, 0);
 					b?.success();
-					relayedOk();
+					relayedOk(submitted);
 				}).catch(failed);
 			}
 			const pipe = redis.pipeline();
@@ -675,7 +676,7 @@ export function createPubSubBus(client, options = {}) {
 					mRelayed?.inc(totalMessages);
 					relayMetrics?.settled(started, batch.length, 0, 0);
 					b?.success();
-					relayedOk();
+					relayedOk(submitted);
 					return;
 				}
 				let relayed = 0, failedEnvelopes = 0;
@@ -683,7 +684,7 @@ export function createPubSubBus(client, options = {}) {
 					if (!results[i][0]) relayed += batch[i].count;
 					else {
 						failedEnvelopes++;
-						gapNotices.lostOutbound(batch[i].topics);
+						gapNotices.lostOutbound(batch[i].topics, submitted);
 					}
 				}
 				hints?.lostOutbound();

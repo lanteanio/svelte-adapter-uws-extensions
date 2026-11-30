@@ -400,6 +400,32 @@ describe('gap notices', () => {
 	});
 });
 
+describe('gap relay lifecycle', () => {
+	fakeTime();
+	it.each([['pubsub', createPubSubBus, 'publish'], ['sharded', createShardedBus, 'spublish']])(
+		'%s ignores a late relay failure after deactivation and reactivation', async (_name, factory, command) => {
+			const client = mockRedisClient(), platform = mockPlatform();
+			const bus = factory(client);
+			await bus.activate(platform);
+			const pending = Promise.withResolvers();
+			const send = vi.spyOn(client.redis, command).mockImplementationOnce(() => pending.promise);
+			try {
+				bus.wrap(platform).publish('old-topic', 'changed', 1);
+				await vi.advanceTimersByTimeAsync(5);
+				expect(send).toHaveBeenCalledTimes(1);
+				await bus.deactivate();
+				await bus.activate(platform);
+				pending.reject(new Error('old checkout lost'));
+				await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+				expect(send).toHaveBeenCalledTimes(1);
+			} finally {
+				send.mockRestore();
+				await bus.deactivate();
+			}
+		}
+	);
+});
+
 describe('pubsub bus gap notices', () => {
 	fakeTime();
 	let client;

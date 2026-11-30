@@ -217,6 +217,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	}
 
 	return {
+		get generation() { return generation; },
 		/** The subscriber lost its channels and is restoring them. */
 		restoreStarted() {
 			restoring = true;
@@ -247,8 +248,10 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		/**
 		 * Relays for these topics did not reach Redis.
 		 * @param {string | ReadonlyArray<string | { topic?: unknown }> | null | undefined} topics
+		 * @param {number} [submitted] Generation that issued the Redis command.
 		 */
-		lostOutbound(topics) {
+		lostOutbound(topics, submitted = generation) {
+			if (submitted !== generation) return;
 			if (typeof topics === 'string') {
 				if (isApplicationTopic(topics) && lost.size < GAP_MAX_LOST_TOPICS) lost.add(topics);
 			} else if (Array.isArray(topics)) {
@@ -264,8 +267,8 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			relayTimer?.unref?.();
 		},
 		/** A relay reached Redis; with nothing left to send, the next loss waits the first delay again. */
-		relayed() {
-			if (lost.size === 0 && relayTimer === null) relayWait = 0;
+		relayed(submitted = generation) {
+			if (submitted === generation && lost.size === 0 && relayTimer === null) relayWait = 0;
 		},
 		/** The bus is deactivating: drop what is pending and every timer. */
 		stop() {
