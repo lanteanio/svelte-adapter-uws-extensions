@@ -116,6 +116,7 @@ const VERIFY_STEPS = [
 	// run AFTER npm ci - an earlier order killed every tag push with
 	// ERR_MODULE_NOT_FOUND before any check could refuse.
 	{ name: 'Verify tag, package, and source identity', run: 'node scripts/prepare-release.js' },
+	{ name: 'Reconcile release notes and the public npm registry', run: 'node scripts/check-release-ledger.js --registry' },
 	{ name: 'Run the complete release verification contract', run: 'npm run verify:release' },
 	{ name: 'Hold the publication version to its series', run: 'node scripts/check-compatibility.js --release' },
 	{ name: 'Confirm the verified tree packs to the candidate bytes', shell: 'pwsh', env: CANDIDATE_INTEGRITY_ENV, run: INTEGRITY_RUN }

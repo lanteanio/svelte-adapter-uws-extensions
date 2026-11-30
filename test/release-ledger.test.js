@@ -139,9 +139,24 @@ describe('release ledger against the registry', () => {
 		expect(changed(identity => { identity.shasum = 'f'.repeat(40); })).toEqual([sample.Version + ' is recorded with npm shasum ' + sample['npm shasum'] + ', the registry has ' + 'f'.repeat(40)]);
 		expect(changed(identity => { identity.published = '2020-01-01T00:00:00.000Z'; })).toEqual([sample.Version + ' is recorded with Published UTC ' + sample['Published UTC'] + ', the registry has 2020-01-01T00:00:00.000Z']);
 		expect(changed(identity => { identity.gitHead = 'e'.repeat(40); })).toEqual([sample.Version + ' is recorded with Git head ' + sample['Git head'] + ', the registry has ' + 'e'.repeat(40)]);
-		// The registry records no gitHead for a tarball publication; the row's
-		// commit then has nothing to be compared with.
-		expect(changed(identity => { identity.gitHead = null; })).toEqual([]);
+		expect(changed(identity => { identity.gitHead = null; })).toEqual([sample.Version + ' is recorded with Git head ' + sample['Git head'] + ', the registry has null']);
+	});
+	it('accepts a missing gitHead only for the historical rebuilt tarball', () => {
+		const registry = registryOf(rows);
+		const stable = registry.get('0.5.11');
+		stable.gitHead = null;
+		expect(registryDifferences(rows, registry)).toEqual([]);
+		stable.integrity = registry.get(sample.Version).integrity;
+		expect(registryDifferences(rows, registry).some(issue => issue.includes('Git head'))).toBe(true);
+	});
+	it('requires the publication candidate to have active release notes and the canonical registry source', () => {
+		const version = '9.9.9';
+		const check = text => validateReleaseLedger(manifest, text, baseline, version, { publishing: true });
+		expect(() => check(changelog)).toThrow('active changelog heading');
+		const withHeading = changelog + '\n## [9.9.9] - 2026-11-30\n\n';
+		expect(() => check(withHeading + SUPERSEDED_MARKER)).toThrow('active changelog heading');
+		expect(() => check(withHeading + 'Changes.')).not.toThrow();
+		expect(() => validate(manifest, changelog, { ...baseline, source: 'https://registry.example' })).toThrow('registry source');
 	});
 	it('names a recorded identity the registry does not hold', () => {
 		const registry = registryOf(rows);
