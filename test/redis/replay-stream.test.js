@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createReplay, ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError } from '../../src/redis/replay.js';
+import { stubReplicatedConnections } from '../helpers/replicated-connections.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -599,13 +600,14 @@ describe('redis replay (stream backend)', () => {
 
 	describe('replicated durability', () => {
 		it('throws ReplicationTimeoutError when ack < minReplicas', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				storage: 'stream',
 				durability: 'replicated',
 				minReplicas: 2,
 				replicationTimeoutMs: 100
 			});
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
 				.rejects.toBeInstanceOf(ReplicationTimeoutError);
@@ -613,16 +615,32 @@ describe('redis replay (stream backend)', () => {
 		});
 
 		it('publishes through when enough replicas ack', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				storage: 'stream',
 				durability: 'replicated',
 				minReplicas: 1,
 				replicationTimeoutMs: 100
 			});
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 			expect(platform.published).toHaveLength(1);
+		});
+
+		it('sends each write with its WAIT in one pipeline on a connection of its own', async () => {
+			const conns = stubReplicatedConnections(client);
+			let sharedWaits = 0;
+			client.redis.wait = async (n) => { sharedWaits++; return Number(n); };
+			const r = createReplay(client, { storage: 'stream', durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 100 });
+
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+			await r.publish(platform, 'chat', 'created', { id: 2 });
+
+			expect(sharedWaits).toBe(0);
+			expect(conns.connections).toHaveLength(1);
+			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
+			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1 }, { seq: 2 }]);
 		});
 	});
 
@@ -751,44 +769,110 @@ describe('redis replay (stream backend)', () => {
 			expect(msgs[0].data).toEqual({ seq: 1, event: 'created', data: { id: 1 } });
 		});
 
-		it('runs WAIT only on fresh writes when durability is on', async () => {
+		it('confirms a duplicate with the WAIT of its own pipeline when durability is on', async () => {
+			// The entry a retry is answered with may have been written by another
+			// instance, or by this one before its WAIT failed: the retry is told
+			// it published only once replicas hold it.
+			const conns = stubReplicatedConnections(client);
 			const replicated = createReplay(client, {
 				storage: 'stream',
 				durability: 'replicated',
 				minReplicas: 1,
 				replicationTimeoutMs: 100
 			});
-			let waitCalls = 0;
-			const origWait = client.redis.wait;
-			client.redis.wait = async (n) => { waitCalls++; return Number(n); };
+			const ids = { producerId: 'p1', requestId: 'r1' };
 
-			await replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, {
-				producerId: 'p1', requestId: 'r1'
-			});
-			expect(waitCalls).toBe(1);
+			await replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids);
+			const before = conns.calls.length;
+			const retry = await replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids);
 
-			await replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, {
-				producerId: 'p1', requestId: 'r1'
-			});
-			expect(waitCalls).toBe(1); // no second WAIT on duplicate
-
-			client.redis.wait = origWait;
+			expect(retry).toEqual({ seq: 1, isDuplicate: true });
+			expect(conns.calls.length).toBe(before + 1);
+			expect(conns.pipelines.at(-1)).toEqual(['evalsha', 'wait']);
 		});
 
-		it('throws ReplicationTimeoutError when ack < min on a fresh write', async () => {
+		it('refuses a duplicate whose entry replicas have not confirmed', async () => {
+			const conns = stubReplicatedConnections(client);
 			const replicated = createReplay(client, {
 				storage: 'stream',
 				durability: 'replicated',
 				minReplicas: 2,
 				replicationTimeoutMs: 100
 			});
-			client.redis._waitAcks = 1;
+			const ids = { producerId: 'p1', requestId: 'r1' };
+			conns.acks = 1;
+
+			await expect(replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids))
+				.rejects.toBeInstanceOf(ReplicationTimeoutError);
+			await expect(replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids))
+				.rejects.toBeInstanceOf(ReplicationTimeoutError);
+			conns.acks = 2;
+			expect(await replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids)).toEqual({ seq: 1, isDuplicate: true });
+			expect(await replicated.seq('chat')).toBe(1);
+			expect(platform.published).toHaveLength(0);
+		});
+
+		it('counts a stored entry and a cache answer even when their confirmation is refused', async () => {
+			const conns = stubReplicatedConnections(client);
+			const { createMetrics } = await import('../../src/prometheus/index.js');
+			const metrics = createMetrics();
+			const replicated = createReplay(client, {
+				storage: 'stream',
+				durability: 'replicated',
+				minReplicas: 2,
+				replicationTimeoutMs: 100,
+				metrics
+			});
+			const ids = { producerId: 'p1', requestId: 'r1' };
+			conns.acks = 1;
+
+			await expect(replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids)).rejects.toBeInstanceOf(ReplicationTimeoutError);
+			await expect(replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, ids)).rejects.toBeInstanceOf(ReplicationTimeoutError);
+
+			const out = metrics.serialize();
+			expect(out).toMatch(/replay_idmp_writes_total\{topic="all"\} 1/);
+			expect(out).toMatch(/replay_publishes_total\{topic="all"\} 1/);
+			expect(out).toMatch(/replay_idmp_hits_total\{topic="all"\} 1/);
+			expect(out).toMatch(/replay_replication_timeouts_total 2/);
+		});
+
+		it('on a Redis Cluster refuses an idempotent publish whose keys span slots alone', async () => {
+			// A producerId with braces moves the dedup key to another slot. The
+			// server refuses such a script; the client would refuse the whole
+			// pipeline the write shares with others.
+			client.redis.nodes = () => [];
+			const replicated = createReplay(client, {
+				storage: 'stream',
+				durability: 'replicated',
+				minReplicas: 1,
+				replicationTimeoutMs: 100
+			});
+
+			const [bad, good] = await Promise.allSettled([
+				replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, { producerId: 'p{elsewhere}', requestId: 'r1' }),
+				replicated.publishIdempotent(platform, 'chat', 'msg', { id: 2 }, { producerId: 'p2', requestId: 'r2' })
+			]);
+
+			expect(bad.status).toBe('rejected');
+			expect(bad.reason).toBeInstanceOf(ReplayStorageError);
+			expect(bad.reason.message).toContain('CROSSSLOT');
+			expect(good.status).toBe('fulfilled');
+			expect(good.value).toEqual({ seq: 1, isDuplicate: false });
+		});
+
+		it('throws ReplicationTimeoutError when ack < min on a fresh write', async () => {
+			const conns = stubReplicatedConnections(client);
+			const replicated = createReplay(client, {
+				storage: 'stream',
+				durability: 'replicated',
+				minReplicas: 2,
+				replicationTimeoutMs: 100
+			});
+			conns.acks = 1;
 
 			await expect(replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, {
 				producerId: 'p1', requestId: 'r1'
 			})).rejects.toBeInstanceOf(ReplicationTimeoutError);
-
-			client.redis._waitAcks = undefined;
 		});
 
 		it('exposes Prometheus counters for hits and writes', async () => {

@@ -3,6 +3,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createReplay, ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError } from '../../src/redis/replay.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { stubReplicatedConnections } from '../helpers/replicated-connections.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
 
@@ -1103,24 +1104,154 @@ describe('redis replay', () => {
 			})).toThrow('non-negative integer');
 		});
 
-		it('does not call WAIT when durability is unset', async () => {
-			let waitCalls = 0;
-			const origWait = client.redis.wait;
-			client.redis.wait = async (n) => { waitCalls++; return Number(n); };
+		it('opens no connection and runs no WAIT when durability is unset', async () => {
+			const conns = stubReplicatedConnections(client);
+			let sharedWaits = 0;
+			client.redis.wait = async (n) => { sharedWaits++; return Number(n); };
 
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
-			expect(waitCalls).toBe(0);
 
-			client.redis.wait = origWait;
+			expect(sharedWaits).toBe(0);
+			expect(conns.connections).toHaveLength(0);
+		});
+
+		it('sends each write with its WAIT in one pipeline on a connection of its own', async () => {
+			// WAIT counts only the writes before it on its own connection, and on
+			// a Redis Cluster a separate keyless WAIT can land on a node that took
+			// none of them. Write and WAIT therefore travel together.
+			const conns = stubReplicatedConnections(client);
+			let sharedWaits = 0;
+			client.redis.wait = async (n) => { sharedWaits++; return Number(n); };
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 500 });
+
+			await r.publish(platform, 'chat', 'created', { id: 1 }); // fresh topic: a probe, then the write
+			await r.publish(platform, 'chat', 'created', { id: 2 });
+
+			expect(sharedWaits).toBe(0);
+			expect(conns.connections).toHaveLength(1);
+			expect(conns.connections[0].overrides.commandTimeout).toBeGreaterThan(500);
+			// The first send of the script carries its text; later ones its digest.
+			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
+			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1 }, { seq: 2 }]);
+		});
+
+		it('gives its connection deadlines beyond the WAIT timeout and no command resend after a reconnect', async () => {
+			const conns = stubReplicatedConnections(client);
+			client.redis.options = { socketTimeout: 5000 };
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 800 });
+
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+
+			// A WAIT resent alone after a reconnect would count no write at all.
+			expect(conns.connections[0].overrides).toEqual({
+				commandTimeout: 5800,
+				socketTimeout: 5800,
+				autoResendUnfulfilledCommands: false
+			});
+		});
+
+		it('on a Redis Cluster duplicates the Cluster with node options of its own', async () => {
+			// A Cluster's node connections take their options from redisOptions,
+			// which a duplicate made through the client wrapper inherits unchanged.
+			const calls = [];
+			const duplicate = client.redis.duplicate.bind(client.redis);
+			client.redis.nodes = () => [];
+			client.redis.options = { redisOptions: { password: 'x', commandTimeout: 500, socketTimeout: 500 } };
+			client.redis.duplicate = (...args) => { calls.push(args); return duplicate(); };
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 800 });
+
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+
+			expect(calls).toHaveLength(1);
+			expect(calls[0][1].redisOptions).toEqual({
+				password: 'x', commandTimeout: 5800, socketTimeout: 5800, autoResendUnfulfilledCommands: false
+			});
+		});
+
+		it('on a Redis Cluster sends a write redirected with ASK, and its WAIT, to the named node', async () => {
+			// The node may own no slot yet, so it is reached through a connection
+			// opened for its address, never through the client's node list.
+			const base = client.redis.duplicate.bind(client.redis);
+			client.duplicate = (overrides) => base(overrides);
+			const conns = stubReplicatedConnections(client);
+			const opened = [];
+			client.redis.nodes = () => [];
+			client.redis.options = { natMap: { '10.0.0.9:6379': { host: '127.0.0.1', port: 7009 } } };
+			client.redis.duplicate = () => {
+				const conn = client.duplicate();
+				const template = { duplicate: (options) => { opened.push(options); return client.duplicate(); } };
+				conn.nodes = () => [template];
+				conn.options = client.redis.options;
+				return conn;
+			};
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 100 });
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+			const own = conns.connections[0].conn;
+			const evalsha = own.evalsha;
+			own.evalsha = async () => { own.evalsha = evalsha; throw new Error('ASK 1234 10.0.0.9:6379'); };
+			conns.pipelines.length = 0;
+
+			await r.publish(platform, 'chat', 'created', { id: 2 });
+
+			expect(opened).toEqual([{ host: '127.0.0.1', port: 7009, keyPrefix: '' }]);
+			// The refused send, then ASKING, the write and WAIT on the node's connection.
+			expect(conns.pipelines).toEqual([['evalsha', 'wait'], ['asking', 'evalsha', 'wait']]);
+			expect(await r.seq('chat')).toBe(2);
+		});
+
+		it('settles every queued write when its connection cannot be opened again', async () => {
+			const conns = stubReplicatedConnections(client);
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 100 });
+			await r.publish(platform, 'chat', 'created', { id: 0 });
+			const releases = [];
+			conns.impl = () => new Promise((res) => releases.push(() => res(1)));
+
+			const a = r.publish(platform, 'chat', 'created', { id: 'a' });
+			while (releases.length < 1) await new Promise((res) => setTimeout(res, 0));
+			const b = r.publish(platform, 'chat', 'created', { id: 'b' });
+			const c = r.publish(platform, 'chat', 'created', { id: 'c' });
+			await new Promise((res) => setTimeout(res, 10));
+			// The client shuts down while b and c wait behind a's WAIT.
+			conns.connections[0].conn.status = 'end';
+			client.duplicate = () => { throw new Error('redis: client is shut down'); };
+			releases[0]();
+
+			await a;
+			await expect(b).rejects.toThrow('client is shut down');
+			await expect(c).rejects.toThrow('client is shut down');
+		});
+
+		it('resends a script refused with NOSCRIPT as text ahead of a new WAIT, and ignores the WAIT behind the refusal', async () => {
+			const conns = stubReplicatedConnections(client);
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 500 });
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+			const conn = conns.connections[0].conn;
+			const evalsha = conn.evalsha;
+			conn.evalsha = async () => {
+				conn.evalsha = evalsha;
+				throw new Error('NOSCRIPT No matching script. Please use EVAL.');
+			};
+			// The WAIT behind the refused write answers 0; the one behind the resend 1.
+			const acks = [0, 1];
+			conns.impl = () => Promise.resolve(acks.shift());
+			conns.pipelines.length = 0;
+			platform.reset();
+
+			await r.publish(platform, 'chat', 'created', { id: 2 });
+
+			expect(conns.pipelines).toEqual([['evalsha', 'wait'], ['eval', 'wait']]);
+			expect(platform.published).toHaveLength(1);
+			expect(await r.seq('chat')).toBe(2);
 		});
 
 		it('publishes and broadcasts when enough replicas ack', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				durability: 'replicated',
 				minReplicas: 2,
 				replicationTimeoutMs: 500
 			});
-			client.redis._waitAcks = 2;
+			conns.acks = 2;
 
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
@@ -1134,12 +1265,13 @@ describe('redis replay', () => {
 		});
 
 		it('throws ReplicationTimeoutError and skips broadcast when ack < minReplicas', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				durability: 'replicated',
 				minReplicas: 2,
 				replicationTimeoutMs: 500
 			});
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
 				.rejects.toBeInstanceOf(ReplicationTimeoutError);
@@ -1147,12 +1279,13 @@ describe('redis replay', () => {
 		});
 
 		it('exposes ack/minReplicas/timeoutMs on the error', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				durability: 'replicated',
 				minReplicas: 3,
 				replicationTimeoutMs: 250
 			});
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 
 			let caught;
 			try {
@@ -1168,120 +1301,136 @@ describe('redis replay', () => {
 		});
 
 		it('persists the data even when replication times out', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				durability: 'replicated',
 				minReplicas: 2,
 				replicationTimeoutMs: 100
 			});
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 
 			await r.publish(platform, 'chat', 'created', { id: 1 }).catch(() => {});
 
-			// The eval ran before WAIT, so the buffer has the entry.
-			// Other instances doing replay() will see it; only the
-			// local broadcast was suppressed.
+			// The write ran ahead of the WAIT, so the buffer has the entry.
+			// Other instances doing replay() will see it; only the local
+			// broadcast was suppressed.
 			expect(await r.seq('chat')).toBe(1);
 			const since = await r.since('chat', 0);
 			expect(since).toHaveLength(1);
 			expect(since[0].data).toEqual({ id: 1 });
 		});
 
-		it('counts a breaker failure when WAIT itself errors', async () => {
+		it('reports a failed WAIT to the breaker once, as a failure', async () => {
+			const conns = stubReplicatedConnections(client);
 			const breaker = createCircuitBreaker({ failureThreshold: 5 });
+			const reports = [];
+			const { success, failure } = breaker;
+			breaker.success = (...a) => { reports.push('success'); return success(...a); };
+			breaker.failure = (...a) => { reports.push('failure'); return failure(...a); };
 			const r = createReplay(client, {
 				durability: 'replicated',
 				minReplicas: 1,
 				replicationTimeoutMs: 100,
 				breaker
 			});
-			client.redis._waitError = new Error('connection lost');
+			await r.publish(platform, 'chat', 'created', { id: 0 });
+			reports.length = 0;
+			conns.error = new Error('connection lost');
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
 				.rejects.toThrow('connection lost');
+			expect(reports).toEqual(['failure']);
 			expect(breaker.failures).toBe(1);
-
-			client.redis._waitError = undefined;
+			expect(await r.seq('chat')).toBe(2);
 			breaker.destroy();
 		});
 
-		it('coalesces a concurrent publish burst onto shared WAIT round trips', async () => {
-			const releases = [];
-			let waitCalls = 0;
-			const origWait = client.redis.wait;
-			client.redis.wait = (n, t) => {
-				waitCalls++;
-				return new Promise((res) => releases.push(() => res(2)));
-			};
-			const r = createReplay(client, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 500 });
+		it('a failed WAIT never takes the local fanout fallback for storage failures', async () => {
+			const conns = stubReplicatedConnections(client);
+			const r = createReplay(client, {
+				durability: 'replicated',
+				minReplicas: 1,
+				replicationTimeoutMs: 100,
+				localFanoutOnStorageFailure: true
+			});
+			conns.error = new Error('connection lost');
 
-			const burst = Promise.all(
-				Array.from({ length: 8 }, (_, i) => r.publish(platform, 'chat', 'created', { id: i }))
-			);
-			// Let every publish complete its write and reach the WAIT stage: the
-			// first opens window 1; the other seven arrive while it is in flight
-			// and share window 2.
+			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
+				.rejects.toThrow('connection lost');
+			expect(platform.published).toHaveLength(0);
+		});
+
+		it('sends the writes of one turn in one pipeline and the writes arriving meanwhile in the next', async () => {
+			const conns = stubReplicatedConnections(client);
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 500 });
+			await r.publish(platform, 'chat', 'created', { id: 'warm' });
+			const releases = [];
+			conns.impl = () => new Promise((res) => releases.push(() => res(2)));
+			conns.pipelines.length = 0;
+			platform.reset();
+
+			const first = Promise.all(Array.from({ length: 8 }, (_, i) => r.publish(platform, 'chat', 'created', { id: i })));
 			while (releases.length < 1) await new Promise((res) => setTimeout(res, 0));
+			const second = Promise.all(Array.from({ length: 4 }, (_, i) => r.publish(platform, 'chat', 'created', { id: 8 + i })));
 			await new Promise((res) => setTimeout(res, 10));
 			releases[0]();
 			while (releases.length < 2) await new Promise((res) => setTimeout(res, 0));
 			releases[1]();
-			await burst;
+			await Promise.all([first, second]);
 
-			expect(waitCalls).toBe(2); // not 8
-			expect(platform.published).toHaveLength(8);
-			client.redis.wait = origWait;
+			// One WAIT per round trip, not one per write.
+			expect(conns.pipelines).toEqual([[...Array(8).fill('evalsha'), 'wait'], [...Array(4).fill('evalsha'), 'wait']]);
+			expect(platform.published).toHaveLength(12);
 		});
 
-		it('a publish arriving mid-WAIT settles with the NEXT window, never the in-flight one', async () => {
-			const releases = [];
-			const origWait = client.redis.wait;
-			client.redis.wait = () => new Promise((res) => releases.push(() => res(2)));
+		it('a publish arriving mid-WAIT settles with the NEXT pipeline, never the in-flight one', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 500 });
+			await r.publish(platform, 'chat', 'created', { id: 'warm' });
+			const releases = [];
+			conns.impl = () => new Promise((res) => releases.push(() => res(2)));
 
 			let aDone = false;
 			let bDone = false;
 			const a = r.publish(platform, 'chat', 'created', { id: 'a' }).then(() => { aDone = true; });
 			while (releases.length < 1) await new Promise((res) => setTimeout(res, 0));
-			// A's WAIT is in flight; B's write may land after that WAIT sampled
-			// the replication offset, so B must not be settled by it.
+			// A's WAIT is in flight and counts only the writes ahead of it.
 			const bp = r.publish(platform, 'chat', 'created', { id: 'b' }).then(() => { bDone = true; });
 			await new Promise((res) => setTimeout(res, 10));
 			releases[0]();
 			await a;
 			expect(aDone).toBe(true);
-			expect(bDone).toBe(false); // still awaiting window 2
+			expect(bDone).toBe(false); // still awaiting its own WAIT
 			while (releases.length < 2) await new Promise((res) => setTimeout(res, 0));
 			releases[1]();
 			await bp;
 			expect(bDone).toBe(true);
-			client.redis.wait = origWait;
 		});
 
-		it('an under-acked window rejects EVERY waiter in it with ReplicationTimeoutError', async () => {
-			const releases = [];
-			const origWait = client.redis.wait;
-			client.redis.wait = () => new Promise((res) => releases.push((ack) => res(ack)));
+		it('an under-acked WAIT rejects EVERY write in its pipeline with ReplicationTimeoutError', async () => {
+			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 500 });
+			await r.publish(platform, 'chat', 'created', { id: 'warm' });
+			const releases = [];
+			conns.impl = () => new Promise((res) => releases.push((ack) => res(ack)));
 
 			const a = r.publish(platform, 'chat', 'created', { id: 'a' });
 			while (releases.length < 1) await new Promise((res) => setTimeout(res, 0));
-			// b and c share window 2.
+			// b and c share the next pipeline.
 			const bp = r.publish(platform, 'chat', 'created', { id: 'b' });
 			const cp = r.publish(platform, 'chat', 'created', { id: 'c' });
 			await new Promise((res) => setTimeout(res, 10));
-			releases[0](2); // window 1 acks fine
+			releases[0](2);
 			await a;
 			while (releases.length < 2) await new Promise((res) => setTimeout(res, 0));
-			releases[1](1); // window 2 under-acked
+			releases[1](1);
 			await expect(bp).rejects.toBeInstanceOf(ReplicationTimeoutError);
 			await expect(cp).rejects.toBeInstanceOf(ReplicationTimeoutError);
-			client.redis.wait = origWait;
 		});
 
-		it('distinct (minReplicas, timeout) configs never share a window', async () => {
-			const seen = [];
-			const origWait = client.redis.wait;
-			client.redis.wait = (n, t) => { seen.push([Number(n), Number(t)]); return Promise.resolve(5); };
+		it('stores with different (minReplicas, timeout) never share a WAIT', async () => {
+			const conns = stubReplicatedConnections(client);
+			conns.acks = 5;
 			const strict = createReplay(client, { durability: 'replicated', minReplicas: 3, replicationTimeoutMs: 250 });
 			const lax = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 900 });
 
@@ -1289,16 +1438,15 @@ describe('redis replay', () => {
 				strict.publish(platform, 'chat', 'created', { id: 1 }),
 				lax.publish(platform, 'todos', 'created', { id: 2 })
 			]);
-			expect(seen).toContainEqual([3, 250]);
-			expect(seen).toContainEqual([1, 900]);
-			// No call may carry a mixed pair.
-			for (const [n, t] of seen) {
+			expect(conns.calls).toContainEqual([3, 250]);
+			expect(conns.calls).toContainEqual([1, 900]);
+			for (const [n, t] of conns.calls) {
 				expect([[3, 250], [1, 900]]).toContainEqual([n, t]);
 			}
-			client.redis.wait = origWait;
 		});
 
 		it('does NOT count a breaker failure when WAIT times out (just acks < min)', async () => {
+			const conns = stubReplicatedConnections(client);
 			const breaker = createCircuitBreaker({ failureThreshold: 5 });
 			const r = createReplay(client, {
 				durability: 'replicated',
@@ -1306,7 +1454,7 @@ describe('redis replay', () => {
 				replicationTimeoutMs: 100,
 				breaker
 			});
-			client.redis._waitAcks = 0;
+			conns.acks = 0;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
 				.rejects.toBeInstanceOf(ReplicationTimeoutError);
@@ -1318,6 +1466,7 @@ describe('redis replay', () => {
 		});
 
 		it('exposes Prometheus counters for replication outcomes', async () => {
+			const conns = stubReplicatedConnections(client);
 			const { createMetrics } = await import('../../src/prometheus/index.js');
 			const metrics = createMetrics();
 			const r = createReplay(client, {
@@ -1327,15 +1476,15 @@ describe('redis replay', () => {
 				metrics
 			});
 
-			client.redis._waitAcks = 1;
+			conns.acks = 1;
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
-			client.redis._waitAcks = 0;
+			conns.acks = 0;
 			await r.publish(platform, 'chat', 'created', { id: 2 }).catch(() => {});
 
 			const out = metrics.serialize();
-			expect(out).toMatch(/replay_replications_total \d+/);
-			expect(out).toMatch(/replay_replication_timeouts_total \d+/);
+			expect(out).toMatch(/replay_replications_total 1/);
+			expect(out).toMatch(/replay_replication_timeouts_total 1/);
 		});
 	});
 

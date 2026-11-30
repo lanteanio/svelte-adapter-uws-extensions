@@ -1,0 +1,427 @@
+/**
+ * Replicated writes for the Redis replay stores (`durability: 'replicated'`).
+ *
+ * WAIT counts only the writes made before it on the connection it runs on,
+ * and on a Redis Cluster a keyless WAIT goes to whichever node the client
+ * picks. So a write and the WAIT that confirms it go out in ONE pipeline on
+ * the store's own connection: the pipeline carries the write's keys, the
+ * client sends all of it to the master of those keys over one connection, and
+ * the WAIT at its end counts exactly the writes in front of it. A WAIT that
+ * waits on a lagging replica holds up only this connection, never the client
+ * the rest of the store shares.
+ *
+ * The writes of one turn share a pipeline, and writes that arrive while it is
+ * out join the next one for the same node, so a burst pays one WAIT per node
+ * per round trip instead of one per write; nothing waits for a window to fill.
+ *
+ * @module svelte-adapter-uws-extensions/shared/replay-replication
+ */
+import { createHash } from 'node:crypto';
+import { isCluster, keySlot } from './cluster.js';
+import { setTimer, microtask } from './runtime.js';
+import { MAX_REDIS_PIPELINE_COMMANDS } from './caps.js';
+import { ConnectionError } from './errors.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { emitRegisteredFailure } from './diagnostic.js';
+import { ReplicationTimeoutError } from './replay-helpers.js';
+
+/** A redirect or a transient Cluster state: the script did not run. */
+const REDIRECT = /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/;
+
+/** Sends of one write through redirects, as many as the Cluster client allows by default. */
+const DEFAULT_MAX_REDIRECTIONS = 16;
+
+/** Pause before resending a write whose slot is still moving. */
+const MOVING_SLOT_RETRY_MS = 100;
+
+/** How much longer than the WAIT timeout the own connection waits for a reply. */
+const WAIT_DEADLINE_MARGIN_MS = 5000;
+
+/** Writes in one pipeline; the WAIT behind them takes the last place. */
+const MAX_WRITES_PER_PIPELINE = MAX_REDIS_PIPELINE_COMMANDS - 1;
+
+/** The refusal ioredis gives, before writing anything, for a pipeline split across nodes. */
+const SPLIT_PIPELINE = 'All keys in the pipeline should belong to the same slots allocation group';
+
+/** @type {Map<string, string>} script -> SHA1 digest */
+const digests = new Map();
+
+/** @param {string} script */
+function digest(script) {
+	let sha = digests.get(script);
+	if (sha === undefined) {
+		sha = createHash('sha1').update(script).digest('hex');
+		digests.set(script, sha);
+	}
+	return sha;
+}
+
+/** @param {any} err */
+function messageOf(err) {
+	return err && typeof err.message === 'string' ? err.message : '';
+}
+
+/**
+ * @typedef {Object} ReplicatedOutcome
+ * @property {any} reply - The script's reply.
+ * @property {number} ack - The replica count the WAIT behind the write answered.
+ * @property {any} waitError - The WAIT's failure, or null.
+ * @property {boolean} wrote - Whether the script wrote, so the WAIT covers it.
+ */
+
+/**
+ * @typedef {Object} PendingWrite
+ * @property {string} script
+ * @property {string[]} keys
+ * @property {Array<string | number>} args
+ * @property {boolean} body - Send the script text (EVAL) rather than its digest.
+ * @property {number} attempts - Sends that came back redirected.
+ * @property {string | null} ask - The node an ASK redirect named, for the next send.
+ * @property {(outcome: { reply: any, ack: number, waitError: any }) => void} resolve
+ * @property {(err: any) => void} reject
+ */
+
+/**
+ * Create the replicated writer of one replay store.
+ *
+ * @param {import('../redis/index.js').RedisClient} client
+ * @param {{ minReplicas: number, timeoutMs: number, connectionErrorId?: string }} options -
+ *   `connectionErrorId` is the registered failure a connection error of the
+ *   writer's own connections is reported as
+ */
+export function createReplicatedWriter(client, { minReplicas, timeoutMs, connectionErrorId = EXTENSIONS_ERROR_IDS.REDIS_CLIENT }) {
+	const shared = client.redis;
+	const onCluster = isCluster(shared);
+	const maxAttempts = onCluster && Number.isInteger(shared.options?.maxRedirections) && shared.options.maxRedirections > 0
+		? shared.options.maxRedirections
+		: DEFAULT_MAX_REDIRECTIONS;
+
+	// The own connection waits for a WAIT reply longer than the WAIT itself
+	// can take, also when the socket is idle for the whole of it, and never
+	// resends a command on its own after a reconnect: a WAIT resent without
+	// the writes in front of it would count nothing, or answer for the wrong
+	// command.
+	const deadline = timeoutMs + WAIT_DEADLINE_MARGIN_MS;
+	/** @type {Record<string, unknown>} */
+	const connectionOptions = { commandTimeout: deadline, autoResendUnfulfilledCommands: false };
+	const socketTimeout = onCluster ? shared.options?.redisOptions?.socketTimeout : shared.options?.socketTimeout;
+	if (typeof socketTimeout === 'number' && socketTimeout > 0 && socketTimeout < deadline) connectionOptions.socketTimeout = deadline;
+
+	/** @type {any} */
+	let own = null;
+	let connectionFailing = false;
+	/** @type {Map<string, any>} host:port -> connection for ASK redirects to that node */
+	const askConnections = new Map();
+
+	// One report per failure streak; without a listener ioredis prints its
+	// own unindexed line with the connection error unredacted.
+	/** @param {any} error */
+	function reportConnectionError(error) {
+		if (connectionFailing) return;
+		connectionFailing = true;
+		emitRegisteredFailure(connectionErrorId, { error });
+	}
+
+	function closeAskConnections() {
+		for (const conn of askConnections.values()) {
+			if (conn.status !== 'end') conn.disconnect();
+		}
+		askConnections.clear();
+	}
+
+	// A Cluster's node connections take their options from its `redisOptions`,
+	// which a duplicate made through the client wrapper inherits unchanged, so
+	// the writer duplicates the Cluster itself with node options of its own and
+	// closes that connection when the client it came from ends.
+	if (onCluster && typeof shared.once === 'function') {
+		shared.once('end', () => {
+			const conn = own;
+			if (conn !== null && conn.status !== 'end') conn.disconnect();
+			closeAskConnections();
+		});
+	}
+
+	function connection() {
+		if (own === null || own.status === 'end') {
+			let conn;
+			if (onCluster) {
+				if (shared.status === 'end') throw new ConnectionError('redis', 'client is shut down');
+				closeAskConnections();
+				conn = shared.duplicate([], { redisOptions: { ...shared.options?.redisOptions, ...connectionOptions } });
+			} else {
+				conn = client.duplicate(connectionOptions);
+			}
+			conn.on('error', reportConnectionError);
+			conn.on('ready', () => { connectionFailing = false; });
+			own = conn;
+		}
+		return own;
+	}
+
+	// Scripts this writer has sent as text at least once. A first send goes as
+	// EVAL, later ones as EVALSHA; a node that answers NOSCRIPT (a Cluster
+	// master that has not seen the script, a failover, SCRIPT FLUSH) gets the
+	// text in the next pipeline. Never ioredis's own resend: it goes out after
+	// the WAIT, which would then not cover the write.
+	/** @type {Set<string>} */
+	const sent = new Set();
+
+	/** @type {Map<string, { busy: boolean, queue: PendingWrite[] }>} */
+	const groups = new Map();
+
+	/** The key prefix the Cluster client adds, which its node connections may not. */
+	function clusterPrefix(conn) {
+		return typeof conn.options?.keyPrefix === 'string' ? conn.options.keyPrefix : '';
+	}
+
+	/**
+	 * The node a key's pipeline goes to: the owner allocation the client's
+	 * slot map names, or the slot itself while the map does not name one.
+	 * @param {any} conn
+	 * @param {string} key
+	 */
+	function groupOf(conn, key) {
+		if (!onCluster) return '';
+		const slot = keySlot(clusterPrefix(conn) + key);
+		const owners = Array.isArray(conn.slots) ? conn.slots[slot] : undefined;
+		return Array.isArray(owners) && owners.length > 0 ? owners.join(';') : 'slot:' + slot;
+	}
+
+	/**
+	 * @param {PendingWrite} write
+	 * @param {boolean} [first] - queue ahead of the writes waiting already
+	 */
+	function enqueue(write, first = false) {
+		let id;
+		try {
+			id = write.ask !== null ? 'ask:' + write.ask : groupOf(connection(), write.keys[0]);
+		} catch (err) {
+			write.reject(err);
+			return;
+		}
+		let group = groups.get(id);
+		if (!group) {
+			group = { busy: false, queue: [] };
+			groups.set(id, group);
+		}
+		if (first) group.queue.unshift(write);
+		else group.queue.push(write);
+		if (!group.busy) {
+			// Start at the end of the turn, so the writes of one turn share
+			// the first pipeline instead of the first going out alone.
+			group.busy = true;
+			microtask(() => drain(id, group));
+		}
+	}
+
+	/**
+	 * @param {string} id
+	 * @param {{ busy: boolean, queue: PendingWrite[] }} group
+	 */
+	async function drain(id, group) {
+		try {
+			while (group.queue.length > 0) {
+				const batch = id.startsWith('ask:') ? group.queue.splice(0, 1) : group.queue.splice(0, MAX_WRITES_PER_PIPELINE);
+				await flush(batch);
+			}
+		} catch (err) {
+			// flush settles its own batch; anything still queued here is
+			// settled the same way rather than left waiting forever.
+			for (const write of group.queue.splice(0)) write.reject(err);
+		} finally {
+			group.busy = false;
+			if (group.queue.length === 0 && groups.get(id) === group) groups.delete(id);
+		}
+	}
+
+	/**
+	 * The connection to the node an ASK redirect names, and the key prefix to
+	 * add, or null while the Cluster client knows no node to copy options from.
+	 * The node may own no slot yet (a master being added), so it need not be
+	 * in the client's node list: the connection is a copy of one of the
+	 * client's node connections with the redirect's address and no key prefix
+	 * of its own, opened once per address and closed with the store's
+	 * connection.
+	 * @param {any} conn
+	 * @param {string} address - host:port as the redirect named it
+	 */
+	function askTarget(conn, address) {
+		const natMap = conn.options?.natMap;
+		const mapped = typeof natMap === 'function' ? natMap(address) : (natMap && typeof natMap === 'object' ? natMap[address] : null);
+		const split = address.lastIndexOf(':');
+		const host = mapped ? mapped.host : address.slice(0, split);
+		const port = Number(mapped ? mapped.port : address.slice(split + 1));
+		if (!host || !Number.isInteger(port)) return null;
+		const key = host + ':' + port;
+		let node = askConnections.get(key);
+		if (node === undefined || node.status === 'end') {
+			const template = typeof conn.nodes === 'function' ? conn.nodes('master')[0] : undefined;
+			if (!template || typeof template.duplicate !== 'function') return null;
+			node = template.duplicate({ host, port, keyPrefix: '' });
+			node.on('error', reportConnectionError);
+			node.on('ready', () => { connectionFailing = false; });
+			askConnections.set(key, node);
+		}
+		return { node, prefix: clusterPrefix(conn) };
+	}
+
+	/**
+	 * Send one pipeline: the writes, then the WAIT. Settles every write of the
+	 * batch, now or by queueing it again; never throws.
+	 * @param {PendingWrite[]} batch
+	 */
+	async function flush(batch) {
+		let results;
+		let conn;
+		try {
+			conn = connection();
+			let pipe;
+			let prefix = '';
+			const ask = batch[0].ask;
+			if (ask !== null) {
+				// A slot being imported: the importing node answers only a
+				// command right behind ASKING, on its own connection, and the
+				// WAIT follows on that same connection.
+				const target = askTarget(conn, ask);
+				batch[0].ask = null;
+				if (target === null) {
+					await refreshSlots(conn, null);
+					enqueue(batch[0], true);
+					return;
+				}
+				pipe = target.node.pipeline();
+				pipe.asking();
+				prefix = target.prefix;
+			} else {
+				pipe = conn.pipeline();
+			}
+			for (const write of batch) {
+				const keys = prefix === '' ? write.keys : write.keys.map((k) => prefix + k);
+				if (write.body) pipe.eval(write.script, keys.length, ...keys, ...write.args);
+				else pipe.evalsha(digest(write.script), keys.length, ...keys, ...write.args);
+			}
+			pipe.wait(minReplicas, timeoutMs);
+			results = await pipe.exec();
+			if (ask !== null) results = results.slice(1);
+		} catch (err) {
+			// The slot map moved between grouping and sending; nothing was
+			// written, so group each write again on the new map.
+			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
+				for (let i = batch.length - 1; i >= 0; i--) enqueue(batch[i], true);
+				return;
+			}
+			for (const write of batch) write.reject(err);
+			return;
+		}
+		const waitReply = results[batch.length];
+		const waitError = waitReply ? waitReply[0] : new Error('the pipeline returned no WAIT reply');
+		const ack = waitReply && !waitReply[0] ? Number(waitReply[1]) : 0;
+		/** @type {PendingWrite[]} */
+		const again = [];
+		let moved = null;
+		for (let i = 0; i < batch.length; i++) {
+			const write = batch[i];
+			const [err, reply] = results[i] ?? [new Error('the pipeline returned no reply for a write'), undefined];
+			if (!err) {
+				sent.add(write.script);
+				write.resolve({ reply, ack, waitError: waitError ?? null });
+				continue;
+			}
+			const message = messageOf(err);
+			if (!write.body && message.startsWith('NOSCRIPT')) {
+				write.body = true;
+				again.push(write);
+				continue;
+			}
+			if (onCluster && REDIRECT.test(message) && ++write.attempts < maxAttempts) {
+				if (message.startsWith('ASK ')) write.ask = message.split(' ')[2] ?? null;
+				else moved = moved ?? err;
+				again.push(write);
+				continue;
+			}
+			write.reject(err);
+		}
+		if (moved !== null) {
+			try {
+				await refreshSlots(conn, moved);
+			} catch {
+				// A failed refresh leaves the old map; the resend redirects again.
+			}
+		}
+		for (let i = again.length - 1; i >= 0; i--) enqueue(again[i], true);
+	}
+
+	return {
+		/**
+		 * Run one store script with a WAIT behind it, and report it to the
+		 * breaker once: a script that did not answer, or a WAIT that failed
+		 * behind a write, is a failure, anything else a success. Rejects with
+		 * the script's failure; resolves the reply and the WAIT outcome for
+		 * {@link confirm}.
+		 *
+		 * @param {import('./breaker.js').CircuitBreaker | undefined} b
+		 * @param {string} script
+		 * @param {string[]} keys - one slot, as a Lua script on a Cluster needs
+		 * @param {Array<string | number>} args
+		 * @param {(reply: any) => boolean} wrote - whether a reply means the script wrote
+		 * @returns {Promise<ReplicatedOutcome>}
+		 */
+		async run(b, script, keys, args, wrote) {
+			b?.guard();
+			let outcome;
+			try {
+				// Keys on more than one slot are refused for this write alone,
+				// as the server would refuse the script, rather than letting the
+				// client refuse the whole pipeline it would share.
+				if (onCluster && keys.length > 1) {
+					const prefix = clusterPrefix(shared);
+					const slot = keySlot(prefix + keys[0]);
+					for (let i = 1; i < keys.length; i++) {
+						if (keySlot(prefix + keys[i]) !== slot) throw new Error("CROSSSLOT Keys in request don't hash to the same slot");
+					}
+				}
+				outcome = await new Promise((resolve, reject) => {
+					enqueue({ script, keys, args, body: !sent.has(script), attempts: 0, ask: null, resolve, reject });
+				});
+			} catch (err) {
+				b?.failure(err);
+				throw err;
+			}
+			const didWrite = wrote(outcome.reply);
+			if (didWrite && outcome.waitError) b?.failure(outcome.waitError);
+			else b?.success();
+			return { reply: outcome.reply, ack: outcome.ack, waitError: outcome.waitError, wrote: didWrite };
+		},
+
+		/**
+		 * Throw unless the WAIT behind the write confirmed it: the WAIT's own
+		 * failure as it is, fewer than `minReplicas` acknowledgements as
+		 * `ReplicationTimeoutError`.
+		 *
+		 * @param {ReplicatedOutcome} outcome
+		 * @param {{ inc(): void } | null | undefined} mReplications
+		 * @param {{ inc(): void } | null | undefined} mReplicationTimeouts
+		 */
+		confirm(outcome, mReplications, mReplicationTimeouts) {
+			if (outcome.waitError) throw outcome.waitError;
+			if (!(outcome.ack >= minReplicas)) {
+				mReplicationTimeouts?.inc();
+				throw new ReplicationTimeoutError(outcome.ack, minReplicas, timeoutMs);
+			}
+			mReplications?.inc();
+		}
+	};
+}
+
+/**
+ * Refresh a Cluster client's slot map; wait briefly first unless the slot has
+ * moved for good (MOVED).
+ * @param {any} cluster
+ * @param {any} err - the redirect, or null for a node this client has no connection to yet
+ */
+async function refreshSlots(cluster, err) {
+	if (!/^MOVED\b/.test(messageOf(err))) await new Promise((resolve) => setTimer(resolve, MOVING_SLOT_RETRY_MS));
+	if (typeof cluster.refreshSlotsCache === 'function') {
+		await new Promise((resolve) => cluster.refreshSlotsCache(() => resolve(undefined)));
+	}
+}

@@ -31,7 +31,8 @@ import { createLruMap } from '../shared/lru-map.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
-import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, awaitReplicationGrouped, createResumeHook } from '../shared/replay-helpers.js';
+import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
+import { createReplicatedWriter } from '../shared/replay-replication.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
@@ -43,15 +44,18 @@ import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
+
+/** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
+const wroteSeq = (reply) => Number(reply) !== -1;
 export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
  * @typedef {Object} RedisReplayOptions
  * @property {number} [size=1000] - Max messages per topic
  * @property {number} [ttl=0] - TTL in seconds for replay keys (0 = no expiry)
- * @property {'replicated'} [durability] - Opt into per-publish replication signalling. After the write, runs `WAIT minReplicas replicationTimeoutMs`; throws `ReplicationTimeoutError` and skips the local broadcast when fewer than `minReplicas` replicas ack.
+ * @property {'replicated'} [durability] - Opt into per-publish replication signalling. Each write goes out with `WAIT minReplicas replicationTimeoutMs` behind it in one pipeline on a connection of the store's own; throws `ReplicationTimeoutError` and skips the local broadcast when fewer than `minReplicas` replicas ack.
  * @property {number} [minReplicas=1] - Minimum replicas that must ack before publish is considered durable. Required when `durability: 'replicated'`.
- * @property {number} [replicationTimeoutMs=1000] - Per-publish replication timeout in milliseconds. `0` disables the Redis WAIT timeout; client command and socket deadlines still apply (5000 ms by default).
+ * @property {number} [replicationTimeoutMs=1000] - Per-publish replication timeout in milliseconds. `0` disables the Redis WAIT timeout; the replication connection still gives up `replicationTimeoutMs` plus 5000 ms after a write.
  * @property {number} [maxDataBytes=262144] - Positive-integer byte cap on one JSON-encoded payload, shared by sorted-set and stream storage.
  * @property {number} [maxTopics=100] - Max topics holding replay state in this key prefix, across every instance sharing it. Creating a topic past the cap evicts the least recently used topic (publishes, clearTopic and reads count as use)'s buffer, counter and epoch.
  */
@@ -214,6 +218,11 @@ export function createReplay(client, options = {}) {
 	const mStorageFallbacks = localFanoutOnStorageFailure
 		? m?.counter('replay_storage_fallbacks_total', 'Publishes that fell back to local fanout when storage failed', ['topic'])
 		: null;
+	// Under `replicated` each write goes out with its WAIT in one pipeline on a
+	// connection of the store's own (see shared/replay-replication.js).
+	const writer = replicated
+		? createReplicatedWriter(client, { minReplicas, timeoutMs: replicationTimeoutMs })
+		: null;
 
 	function seqKey(topic) {
 		return client.key('replay:seq:{' + topic + '}');
@@ -357,20 +366,32 @@ export function createReplay(client, options = {}) {
 			}
 
 			let seq;
+			/** @type {import('../shared/replay-replication.js').ReplicatedOutcome | null} */
+			let replication = null;
 			try {
 				// One round trip for a topic that already has a seq space. A
 				// fresh one answers -1 without writing; the topic is then
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
-				seq = Number(await withBreaker(b, () =>
-					evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, event, payload, maxSize, ttl, 0)
-				));
-				if (seq === -1) {
-					await topics.reserve(topic);
-					const epoch = topics.drawEpoch();
+				if (writer) {
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk], [event, payload, maxSize, ttl, 0], wroteSeq);
+					seq = Number(replication.reply);
+					if (seq === -1) {
+						await topics.reserve(topic);
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk], [event, payload, maxSize, ttl, topics.drawEpoch()], wroteSeq);
+						seq = Number(replication.reply);
+					}
+				} else {
 					seq = Number(await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, event, payload, maxSize, ttl, epoch)
+						evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, event, payload, maxSize, ttl, 0)
 					));
+					if (seq === -1) {
+						await topics.reserve(topic);
+						const epoch = topics.drawEpoch();
+						seq = Number(await withBreaker(b, () =>
+							evalCached(redis, PUBLISH_SCRIPT, 4, sk, bk, ek, uk, event, payload, maxSize, ttl, epoch)
+						));
+					}
 				}
 			} catch (err) {
 				if (localFanoutOnStorageFailure) {
@@ -390,9 +411,10 @@ export function createReplay(client, options = {}) {
 			}
 			mPublishes?.inc({ topic: mt(topic) });
 
-			if (replicated) {
-				await awaitReplicationGrouped(redis, minReplicas, replicationTimeoutMs, b, mReplications, mReplicationTimeouts);
-			}
+			// The WAIT behind the write that stored the entry; its failure is
+			// thrown as it is, outside the storage fallback above, because the
+			// entry is stored and only its replication is unconfirmed.
+			if (replication !== null) writer.confirm(replication, mReplications, mReplicationTimeouts);
 
 			// Thread the authoritative buffer seq (the Lua INCR result) onto the live
 			// frame so a resuming client gap-fills against the SAME seq space the

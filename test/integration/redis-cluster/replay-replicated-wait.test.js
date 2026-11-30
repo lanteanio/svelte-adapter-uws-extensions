@@ -1,0 +1,222 @@
+/**
+ * `durability: 'replicated'` on a Redis Cluster confirms each publish with a
+ * WAIT on the master that took the write.
+ *
+ * WAIT counts only the writes made before it on its own connection, and a
+ * keyless WAIT sent to some other node answers with that node's replica count
+ * at once. Two checks pin that the confirmation comes from the right node:
+ * every master that takes a replicated write runs exactly one WAIT for it and
+ * no other master runs any, and while one master's replica cannot acknowledge
+ * (CLIENT PAUSE WRITE on the replica holds back the replication stream it
+ * applies), publishes to that master are refused and a publish to another
+ * master is confirmed.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { clusterClient } from '../helpers/cluster-client.js';
+import { createReplay, ReplicationTimeoutError } from '../../../src/redis/replay.js';
+import { keySlot } from '../../../src/shared/cluster.js';
+import { scanAndUnlink } from '../../../src/shared/redis-scan.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+
+const prefix = 'inttest-replicated-wait:';
+const TIMEOUT_MS = 400;
+const PAUSE_MS = 4000;
+
+function clusterReplayClient(cluster) {
+	const duplicates = [];
+	return {
+		redis: cluster,
+		keyPrefix: prefix,
+		key: (k) => prefix + k,
+		duplicate: (o) => {
+			const conn = clusterClient(o);
+			duplicates.push(conn);
+			return conn;
+		},
+		async quit() {
+			for (const conn of duplicates) await conn.quit().catch(() => conn.disconnect());
+			await cluster.quit().catch(() => cluster.disconnect());
+		}
+	};
+}
+
+/** @param {any} node */
+async function waitCalls(node) {
+	const info = await node.info('commandstats');
+	return Number(info.match(/cmdstat_wait:calls=(\d+)/)?.[1] ?? 0);
+}
+
+/** Resolve once `replica` has applied everything its master has sent. */
+async function caughtUp(master, timeoutMs = 10000) {
+	const start = Date.now();
+	while (Date.now() - start < timeoutMs) {
+		const info = await master.info('replication');
+		const sent = Number(info.match(/master_repl_offset:(\d+)/)?.[1] ?? -1);
+		const acked = [...info.matchAll(/slave\d+:[^\r\n]*offset=(\d+)/g)].map((m) => Number(m[1]));
+		if (acked.length > 0 && acked.every((o) => o >= sent)) return;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	throw new Error('replica did not catch up');
+}
+
+describe.each([
+	['sorted-set', {}],
+	['stream', { storage: 'stream' }]
+])('replicated durability on a Redis Cluster (%s)', (name, storage) => {
+	/** @type {import('ioredis').Cluster} */
+	let ctrl;
+	let client;
+	let platform;
+	let replay;
+	/** @type {Array<{ id: string, node: any, replica: any, topic: string }>} */
+	let masters;
+	/** @type {Map<string, { host: string, port: number }>} node id -> cluster-internal address */
+	let addrById;
+
+	beforeAll(async () => {
+		ctrl = clusterClient();
+		await ctrl.cluster('INFO');
+		const byId = new Map();
+		for (const node of ctrl.nodes('all')) byId.set(await node.cluster('MYID'), node);
+		const slots = await ctrl.cluster('SLOTS');
+		addrById = new Map(slots.map((e) => [e[2][2], { host: e[2][0], port: Number(e[2][1]) }]));
+		masters = [];
+		for (const entry of slots) {
+			const id = entry[2][2];
+			if (masters.some((m) => m.id === id)) continue;
+			const owns = (slot) => slots.some((e) => e[2][2] === id && slot >= e[0] && slot <= e[1]);
+			let topic = null;
+			for (let i = 0; topic === null; i++) {
+				// The keys carry the topic as their hash tag, so the topic picks the slot.
+				if (owns(keySlot(name + '-' + i))) topic = name + '-' + i;
+			}
+			masters.push({ id, node: byId.get(id), replica: byId.get(entry[3]?.[2]), topic });
+		}
+		expect(masters.length).toBeGreaterThan(1);
+		for (const m of masters) expect(m.replica).toBeTruthy();
+
+		await scanAndUnlink(ctrl, prefix + '*');
+		client = clusterReplayClient(clusterClient());
+		platform = mockPlatform();
+		replay = createReplay(client, { ...storage, durability: 'replicated', minReplicas: 1, replicationTimeoutMs: TIMEOUT_MS });
+		// Create every topic's seq space and load the scripts on every master,
+		// so each publish below is one write with one WAIT behind it.
+		for (const m of masters) {
+			await replay.publish(platform, m.topic, 'created', { warm: 1 });
+			await replay.publish(platform, m.topic, 'created', { warm: 2 });
+		}
+	});
+
+	afterAll(async () => {
+		for (const m of masters ?? []) await m.replica?.call('CLIENT', 'UNPAUSE').catch(() => {});
+		if (ctrl) await scanAndUnlink(ctrl, prefix + '*').catch(() => {});
+		if (client) await client.quit();
+		if (ctrl) await ctrl.quit().catch(() => ctrl.disconnect());
+	});
+
+	it('runs the WAIT for each write on the master that took it, and on no other master', async () => {
+		for (const target of masters) {
+			for (let round = 0; round < 3; round++) {
+				const before = await Promise.all(masters.map((m) => waitCalls(m.node)));
+				await replay.publish(platform, target.topic, 'created', { round });
+				const after = await Promise.all(masters.map((m) => waitCalls(m.node)));
+				for (let i = 0; i < masters.length; i++) {
+					expect(after[i] - before[i], `WAIT calls on ${masters[i] === target ? 'the writing' : 'another'} master`)
+						.toBe(masters[i] === target ? 1 : 0);
+				}
+			}
+		}
+	});
+
+	it('refuses a write whose master has no acknowledging replica, and confirms one on another master', async () => {
+		const [stalled, healthy] = masters;
+		await caughtUp(stalled.node);
+		await stalled.replica.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'WRITE');
+		const refused = [];
+		let confirmed;
+		try {
+			for (let i = 0; i < 3; i++) {
+				refused.push(await replay.publish(platform, stalled.topic, 'created', { i }).then(() => null, (err) => err));
+			}
+			confirmed = await replay.publish(platform, healthy.topic, 'created', { ok: true }).then(() => 'confirmed', (err) => err);
+		} finally {
+			await stalled.replica.call('CLIENT', 'UNPAUSE');
+		}
+		for (const err of refused) {
+			expect(err).toBeInstanceOf(ReplicationTimeoutError);
+			expect(err.ack).toBe(0);
+		}
+		expect(confirmed).toBe('confirmed');
+		// The refused writes are stored on the master all the same.
+		await caughtUp(stalled.node);
+		const stored = await replay.since(stalled.topic, 0);
+		expect(stored.slice(-3).map((e) => e.data)).toEqual([{ i: 0 }, { i: 1 }, { i: 2 }]);
+	}, 30000);
+
+	if (name === 'stream') {
+		it('confirms a retry from another connection only once replicas hold the stored entry', async () => {
+			// The second store's connection has written nothing yet, so a WAIT on
+			// it alone would answer at once. The retry writes the seq counter back
+			// unchanged first, and the WAIT behind that write waits for the replica.
+			const [m] = masters;
+			const ids = { producerId: 'producer-a', requestId: 'write-back' };
+			const options = { ...storage, durability: 'replicated', minReplicas: 1, replicationTimeoutMs: TIMEOUT_MS };
+			const first = createReplay(client, options);
+			const stored = await first.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids);
+			const second = createReplay(client, options);
+			await caughtUp(m.node);
+			await m.replica.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'WRITE');
+			let refused;
+			try {
+				refused = await second.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids).then(() => null, (err) => err);
+			} finally {
+				await m.replica.call('CLIENT', 'UNPAUSE');
+			}
+			expect(refused).toBeInstanceOf(ReplicationTimeoutError);
+			await caughtUp(m.node);
+			expect(await second.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids)).toEqual({ seq: stored.seq, isDuplicate: true });
+		}, 30000);
+
+		it('refuses an idempotent publish whose keys span slots alone, and sends the others', async () => {
+			const [m] = masters;
+			const [bad, good] = await Promise.allSettled([
+				replay.publishIdempotent(platform, m.topic, 'created', { n: 1 }, { producerId: 'p{elsewhere}', requestId: 'cross' }),
+				replay.publishIdempotent(platform, m.topic, 'created', { n: 2 }, { producerId: 'p', requestId: 'same' })
+			]);
+			expect(bad.status).toBe('rejected');
+			expect(bad.reason.message).toContain('CROSSSLOT');
+			expect(good.status).toBe('fulfilled');
+			expect(good.value.isDuplicate).toBe(false);
+		});
+	}
+
+	if (name === 'sorted-set') {
+		// Last in this block: it moves the topic's slot to another master for good.
+		it('follows an ASK redirect while the topic slot moves to another master', async () => {
+			const [src, dst] = masters;
+			const slot = keySlot(src.topic);
+			const target = addrById.get(dst.id);
+			await dst.node.cluster('SETSLOT', slot, 'IMPORTING', src.id);
+			await src.node.cluster('SETSLOT', slot, 'MIGRATING', dst.id);
+			let published;
+			let before;
+			try {
+				const keys = await src.node.cluster('GETKEYSINSLOT', slot, 1000);
+				expect(keys.length).toBeGreaterThan(0);
+				// Every key of the topic has moved: the source answers ASK.
+				await src.node.migrate(target.host, target.port, '', 0, 5000, 'REPLACE', 'KEYS', ...keys);
+				before = await waitCalls(dst.node);
+				published = await replay.publish(platform, src.topic, 'created', { asked: true }).then(() => 'confirmed', (err) => err);
+			} finally {
+				// The destination first, then the source, then the rest.
+				for (const m of [dst, src, ...masters.filter((x) => x !== dst && x !== src)]) {
+					await m.node.cluster('SETSLOT', slot, 'NODE', dst.id).catch(() => {});
+				}
+			}
+			expect(published).toBe('confirmed');
+			expect(await waitCalls(dst.node) - before).toBeGreaterThanOrEqual(1);
+			const stored = await replay.since(src.topic, 0);
+			expect(stored[stored.length - 1].data).toEqual({ asked: true });
+		}, 30000);
+	}
+});

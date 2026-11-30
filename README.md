@@ -703,7 +703,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
 | `minReplicas` | `1` | Minimum replicas that must ack (only with `durability: 'replicated'`). |
-| `replicationTimeoutMs` | `1000` | Per-publish replication timeout in ms. `0` disables the Redis WAIT timeout; configured client command/socket deadlines still apply. |
+| `replicationTimeoutMs` | `1000` | Per-publish replication timeout in ms. `0` disables the Redis WAIT timeout; the store's replication connection still gives up `replicationTimeoutMs` plus 5 seconds after a write. |
 
 #### Stream backend
 
@@ -779,7 +779,7 @@ This pairs with the durable task runner (`postgres/tasks`): a task that publishe
 
 #### Replicated durability
 
-For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. After the write to the master, `publish()` runs `WAIT minReplicas replicationTimeoutMs`. If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
+For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](docs/replay-durability.md)). If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
 
 ```js
 import { createReplay, ReplicationTimeoutError } from 'svelte-adapter-uws-extensions/redis/replay';
@@ -801,7 +801,7 @@ try {
 }
 ```
 
-The data is in the buffer on the master regardless of the WAIT outcome - other instances doing `replay()` will still see it. Only the local broadcast is suppressed when the durability signal fails. WAIT command-level errors (network/protocol) bubble up as the original error and DO count as a circuit-breaker failure; an under-acked timeout is a separate signal layer and does NOT trip the breaker.
+The data is in the buffer on the master regardless of the WAIT outcome - other instances doing `replay()` will still see it. Only the local broadcast is suppressed when the durability signal fails. WAIT command-level errors (network/protocol) bubble up as the original error and DO count as a circuit-breaker failure; an under-acked timeout is a separate signal layer and does NOT trip the breaker. A `publishIdempotent` retry answered from the dedup cache is confirmed the same way and throws `ReplicationTimeoutError` until replicas hold the entry.
 
 #### API
 

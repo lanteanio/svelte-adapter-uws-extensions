@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
 import { evaluateAlarmGeneration } from './_alarm-generation.js';
@@ -173,6 +174,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	const functionLibraries = new Map(); // libname -> code
 	const registeredFunctions = new Map(); // funcName -> (keys, args) => unknown
 	const evalShapedCommands = new Set(); // defineCommand names: (numKeys, ...keys, ...argv)
+	const scriptDigests = new Map(); // script -> SHA1, the server script cache EVAL fills
+	const scriptsByDigest = new Map(); // SHA1 -> script, what EVALSHA runs
 
 	// The server clock for this double. Reads the EXACT wall-clock seam
 	// (`wallEpoch`), not the ~1Hz-cached `now()`: a Redis server's clock is
@@ -1042,7 +1045,20 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// body never yields the microtask queue mid-execution. No concurrent
 			// command can observe a half-applied script. Keep every evaluator
 			// synchronous; introducing an `await` inside one would break this.
+			// EVALSHA runs a script this keyspace has seen through EVAL; any
+			// other digest answers NOSCRIPT, as an empty server script cache does.
+			async evalsha(sha, numKeys, ...args) {
+				const script = scriptsByDigest.get(String(sha).toLowerCase());
+				if (script === undefined) throw new Error('NOSCRIPT No matching script. Please use EVAL.');
+				return r.eval(script, numKeys, ...args);
+			},
+
 			async eval(script, numKeys, ...args) {
+				if (!scriptDigests.has(script)) {
+					const sha = createHash('sha1').update(script).digest('hex');
+					scriptDigests.set(script, sha);
+					scriptsByDigest.set(sha, script);
+				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
 				// Registry event routed by the user's row key; the key only

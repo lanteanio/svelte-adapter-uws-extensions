@@ -1137,6 +1137,25 @@ deactivation and standalone client closure before closing that pool; wrapper
 end remains a no-op. Use direct or session-pooled PostgreSQL connections for
 LISTEN/advisory locks. See [session budgets and shutdown](docs/postgres-support.md#notification-sessions-and-shutdown).
 
+### Idempotent replay retries are confirmed under `replicated`
+
+**Symptom.** With `durability: 'replicated'`, a `publishIdempotent` retry
+that the dedup cache answers throws `ReplicationTimeoutError` while the
+replicas lag, where it resolved `{ seq, isDuplicate: true }` before.
+
+**Why.** The retry was reported as published without any replication check,
+so a producer retrying after a `ReplicationTimeoutError` was told it succeeded
+although no replica held the entry. The retry now writes the topic's seq
+counter back unchanged and confirms that write with `WAIT`, which confirms the
+stored entry too.
+
+**Action.** Treat `ReplicationTimeoutError` from a retry like the first one:
+retry again later or fail the request. Nothing is published twice; the entry
+and its seq stay as stored. The retry runs `INCRBY` (by 0) on the seq key, so a
+Redis ACL user restricted by command needs `+incrby`. Each store created with
+`durability: 'replicated'` also opens one Redis connection of its own; count it
+against `maxclients`.
+
 ### Replay answers only held topics under the wire-subscribe gate
 
 **Symptom.** With `authorizeWireSubscribe` armed, a direct `replay()` call (a

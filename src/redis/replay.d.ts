@@ -19,10 +19,13 @@ export interface RedisReplayOptions {
 	/** TTL in seconds for replay keys (0 = no expiry). Every key of a topic, its epoch included, expires after `ttl` seconds without a publish. @default 0 */
 	ttl?: number;
 	/**
-	 * Opt into per-publish replication signalling. After the write,
-	 * runs `WAIT minReplicas replicationTimeoutMs`; throws
-	 * `ReplicationTimeoutError` and skips the local broadcast when
-	 * fewer than `minReplicas` replicas ack within the timeout.
+	 * Opt into per-publish replication signalling. Each write goes out with
+	 * `WAIT minReplicas replicationTimeoutMs` behind it, in one pipeline on a
+	 * connection of the store's own, so the WAIT runs on the master that took
+	 * the write (on a Redis Cluster too); throws `ReplicationTimeoutError` and
+	 * skips the local broadcast when fewer than `minReplicas` replicas ack
+	 * within the timeout. A `publishIdempotent` retry answered from the dedup
+	 * cache is confirmed the same way.
 	 * Use for loss-sensitive flows where the caller wants a
 	 * "replicated" signal before declaring success.
 	 */
@@ -35,8 +38,8 @@ export interface RedisReplayOptions {
 	minReplicas?: number;
 	/**
 	 * Per-publish replication timeout in milliseconds. `0` disables only the
-	 * Redis WAIT timeout; client command and socket deadlines still apply
-	 * (5000 ms by default). Only consulted when
+	 * Redis WAIT timeout; the store's replication connection still gives up
+	 * `replicationTimeoutMs` plus 5000 ms after a write. Only consulted when
 	 * `durability: 'replicated'`.
 	 * @default 1000
 	 */
@@ -116,10 +119,10 @@ export interface PublishIdempotentResult {
 }
 
 /**
- * Thrown by `publish()` when `durability: 'replicated'` is set and
- * the Redis WAIT command reports fewer replicas than `minReplicas`
- * within `replicationTimeoutMs`. Carries the actual ack count for
- * caller introspection.
+ * Thrown by `publish()` and `publishIdempotent()` when
+ * `durability: 'replicated'` is set and the Redis WAIT behind the write
+ * reports fewer replicas than `minReplicas` within `replicationTimeoutMs`.
+ * Carries the actual ack count for caller introspection.
  */
 export class ReplicationTimeoutError extends Error {
 	readonly code: 'REPLICATION_TIMEOUT';
