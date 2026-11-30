@@ -2713,11 +2713,11 @@ await sessions.delete(token);
 
 #### Storage shape
 
-Each session is one Redis string at `{prefix}sess:{token}` containing the JSON-encoded data, with a TTL of `ttlMs`. Single round-trip for every operation: `SET key json PX ttl` to write, `GET key` plus `PEXPIRE key ttl` to read with sliding refresh, `PEXPIRE` to touch, `UNLINK` to delete. JSON blob keeps the whole record atomic on replace; partial-field updates are not a feature - callers do `set(token, { ...await get(token), changed: 'value' })` for that.
+Each session is one Redis string at `{prefix}sess:{token}` containing the JSON-encoded data, with a TTL of `ttl`. Single round-trip for every operation: `SET key json PX ttl` to write, `GET key` plus `PEXPIRE key ttl` to read with sliding refresh, `PEXPIRE` to touch, `UNLINK` to delete. JSON blob keeps the whole record atomic on replace; partial-field updates are not a feature - callers do `set(token, { ...await get(token), changed: 'value' })` for that.
 
 #### Sliding TTL
 
-Every `set` resets the TTL to `ttlMs`. By default `get` and `touch` also extend the TTL on a hit (the adapter's bundled `Session` plugin does the same). Disable read-time refresh via `refreshOnGet: false` for read-only flows where reads should not act as liveness signals.
+Every `set` resets the TTL to `ttl`. By default `get` and `touch` also extend the TTL on a hit (the adapter's bundled `Session` plugin does the same). Disable read-time refresh via `refreshOnGet: false` for read-only flows where reads should not act as liveness signals.
 
 `touch(token)` and `delete(token)` return `true` if the entry was present and the operation succeeded, `false` if the entry was missing or already expired. `get(token)` returns `null` for missing, expired, or corrupt (non-JSON) entries; the corrupt-entry path is treated as a miss so the next `set` cleanly overwrites. Raw `get`, `set`, `touch` and `delete` reject a token that is not a non-empty string, is longer than 4096 UTF-16 code units (`String.length`, not UTF-8 bytes) or starts with the reserved `byuser:` or `identity:` prefix, before any Redis command. `withHooks` treats an oversized token from `identify` as anonymous without touching Redis, under either `onLoadError` policy.
 
@@ -2731,7 +2731,7 @@ Every `set` resets the TTL to `ttlMs`. By default `get` and `touch` also extend 
 | `ttl` | `86_400_000` (24h) | Sliding TTL window in milliseconds, the adapter's `createSession` option: any positive number, a fraction rounded up to a whole millisecond. `ttlMs` is the same option under this store's earlier name, in whole milliseconds; setting both throws unless they give the same lifetime. |
 | `refreshOnGet` | `true` | Whether `get(token)` extends the TTL on a hit. |
 | `identify` | - | `(ctx) => token` for the lifecycle layer below: extract the token from the WS upgrade context (a cookie). Absent or falsy => anonymous connection. |
-| `maxAgeMs` | - | Absolute session lifetime (ms), independent of the sliding `ttlMs`. A session older than this loads as anonymous (forces re-auth regardless of activity). Off by default. |
+| `maxAgeMs` | - | Absolute session lifetime (ms), independent of the sliding `ttl`. A session older than this loads as anonymous (forces re-auth regardless of activity). Off by default. |
 | `onLoadError` | `'reject'` | What `withHooks` does when the store is unreachable at connect (or `identify` throws): `'reject'` fails closed (refuse the upgrade), `'anonymous'` fails open. An unknown/expired token is never an error - always a clean anonymous connection. |
 | `breaker` | - | Optional circuit breaker for the Redis ops. |
 | `metrics` | - | Optional Prometheus metrics registry. |

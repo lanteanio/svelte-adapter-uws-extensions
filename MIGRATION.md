@@ -74,6 +74,10 @@ for the catalog contract, migration limits and role setup.
 
 ## 1. Fails at startup
 
+### Redis session option validation
+
+`createDistributedSession` now reads the adapter's `ttl` option in milliseconds. Use a positive finite number. Redis rounds a fractional lifetime up to a whole millisecond. If you also supply the older `ttlMs`, both must resolve to the same lifetime. A supplied `maxEntries` must be a positive integer. It sets an in-memory limit in the adapter. The distributed store accepts the value with an advisory and relies on Redis expiry for retention.
+
 These fail at install, at import, or from a factory, so they fail on the
 deploy rather than in production traffic. Fix them before you ship.
 
@@ -1217,6 +1221,10 @@ name outside printable ASCII needs `allowNonAsciiTopics`, as a wire subscribe
 to it does.
 
 ## 4. Silent behaviour changes to audit
+
+### Redis sessions honor a configured `ttl`
+
+Earlier versions ignored `ttl`. If you supplied it alone, sessions used the default sliding lifetime of 24 hours. Before upgrading, check the configured value in milliseconds. To keep the earlier lifetime, remove the option or set it to `86_400_000`.
 
 ### Redis groups cap members at 1,000,000 and refuse before `onJoin`
 
