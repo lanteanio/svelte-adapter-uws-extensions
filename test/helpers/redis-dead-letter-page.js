@@ -89,6 +89,29 @@ export function redisPageCases(connections) {
 		expect(ids(await a.page())).toEqual(['3']);
 	});
 
+	it('preserves the full ordered Redis double scores accepted by legacy writers', async () => {
+		const [client, other] = connections();
+		const a = createDeadLetter(client), b = createDeadLetter(other);
+		const values = [-Number.MAX_VALUE, -2.75, -2.25, -1, -Number.MIN_VALUE, 0, Number.MIN_VALUE, 1.25, 1.75, Number.MAX_VALUE];
+		for (const [offset, at] of values.entries()) {
+			const id = String(20 - offset); // IDs deliberately oppose the failure-time order.
+			await client.redis.hset(key(client, 'recs'), id, JSON.stringify(capture('legacy', at, id)));
+			await client.redis.zadd(key(client, 'order'), at, id);
+		}
+		await client.redis.set(key(client, 'seq'), 20);
+		await a.ready();
+		for (const topic of [undefined, 'legacy']) {
+			let next = null;
+			const result = [];
+			do {
+				const page = await b.page({ topic, limit: 1, after: next });
+				result.push(...page.records.map(row => row.failedAt));
+				next = page.next;
+			} while (next !== null);
+			expect(result).toEqual(values.toReversed());
+		}
+	});
+
 	it('updates both order indexes on eviction, erasure and retention', async () => {
 		const [client] = connections();
 		const store = createDeadLetter(client, { max: 2, forgetUserId: row => row.data });
