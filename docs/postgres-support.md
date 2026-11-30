@@ -6,7 +6,7 @@ For replacing credentials, draining pools and preserving emergency access, see
 For workload plans, statement I/O and maintenance measurements, see
 [PostgreSQL query and maintenance evidence](./postgres-plans.md).
 
-The supported server floor is PostgreSQL 16. The local integration baseline is PostgreSQL 16; the [CI support matrix](./ci-support.md) runs the full database suites on PostgreSQL 16, 17 and 18, and verifies the refusal contract on upstream-supported 14 and 15. Use a current minor release and consult the [PostgreSQL support policy](https://www.postgresql.org/support/versioning/). Qualify provider-specific behavior with the same affected integration suites before deployment.
+The supported server floor and the local integration baseline are PostgreSQL 16. The [CI support matrix](./ci-support.md) lists the upstream-supported majors that run the full database suites and the older majors that exercise the refusal contract. Use a current minor release and consult the [PostgreSQL support policy](https://www.postgresql.org/support/versioning/). Qualify provider-specific behavior with the same affected integration suites before deployment.
 
 | Import suffix | Server floor | Additional requirement |
 | --- | --- | --- |
