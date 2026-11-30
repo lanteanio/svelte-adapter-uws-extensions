@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
@@ -493,7 +494,7 @@ describe('group event channel', () => {
 });
 
 describe('publish-rate aggregation bus', () => {
-	it('clamps a far-future publisher ts so a forged entry cannot pin itself', async () => {
+	it('expires a report by receipt time even with a far-future publisher timestamp', async () => {
 		const client = mockRedisClient('pr1:');
 		const platform = mockPlatform();
 		platform.pressure = { topPublishers: [] };
@@ -539,7 +540,10 @@ describe('publish-rate aggregation bus', () => {
 		await agg.deactivate();
 	});
 
-	it('evicts a stale entry to admit a real sibling once the table is full', async () => {
+	it('evicts a stale entry to admit a real sibling once the table is full', async ({ onTestFinished }) => {
+		let receiptTime = 0;
+		setRuntimeEnv({ clock: { monotonic: () => receiptTime } });
+		onTestFinished(resetRuntimeEnv);
 		const client = mockRedisClient('pr4:');
 		const platform = mockPlatform();
 		platform.pressure = { topPublishers: [] };
@@ -552,7 +556,9 @@ describe('publish-rate aggregation bus', () => {
 		// every newcomer here would let a cold table filled by forged ids lock
 		// the real fleet out permanently. Nothing reads the aggregate during
 		// the fill, so the stale entries are not pruned out from under it.
-		await fillTrackingBound(client, now - 70_000);
+		await fillTrackingBound(client, now);
+		await vi.waitFor(() => expect(agg.rateOf('noise')).toBe(MAX_AGGREGATOR_REMOTE_INSTANCES));
+		receiptTime += 70_000;
 		await publishSlice(client, 'real', now, 'real-hot', 500);
 		await sleep(20);
 

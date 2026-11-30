@@ -193,10 +193,8 @@ export function createPublishRateAggregator(client, options = {}) {
 	}
 
 	function pruneStale() {
-		// Exact wall clock (not the 1Hz-cached `now`): the slice `ts` is stamped on
-		// another instance and compared here, so it must be wall-clock (monotonic is
-		// per-process and meaningless across instances) AND precise enough to honor a
-		// sub-second staleAfter - the cached clock quantizes the delta to ~1s.
+		// Receipt and expiry use this process's monotonic clock, including for
+		// sub-second windows. Sender clocks may differ across replicas.
 		const nowTs = monotonicNow();
 		for (const [id, entry] of remoteSlices) {
 			if (nowTs - entry.receivedAt > staleAfter) {
