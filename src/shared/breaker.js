@@ -1,4 +1,4 @@
-import { probeCancellation } from './breaker-admission.js';
+import { noCancellation } from './breaker-admission.js';
 import { breakerStates } from './breaker-observation.js';
 /**
  * Circuit breaker for svelte-adapter-uws-extensions.
@@ -51,7 +51,7 @@ export class CircuitBrokenError extends Error {
  * @property {number} failures - Default key's consecutive failure count
  * @property {(key?: string) => ('healthy' | 'broken' | 'probing')} stateOf - State for a given key
  * @property {(key?: string) => number} failuresOf - Failure count for a given key
- * @property {(key?: string) => void} guard - Throws CircuitBrokenError if that key is broken
+ * @property {(key?: string) => (() => void)} guard - Returns a release function for a call without a verdict. Throws CircuitBrokenError if the key is broken
  * @property {(key?: string) => void} success - Record a successful operation for a key
  * @property {(err?: any, key?: string) => void} failure - Record a failed operation for a key
  * @property {(key?: string) => void} reset - Force a key back to healthy
@@ -186,10 +186,16 @@ export function createCircuitBreaker(options = {}) {
 
 		guard(key) {
 			const s = stateFor(key);
-			if (s.state === 'healthy') return;
+			if (s.state === 'healthy') return noCancellation;
 			if (s.state === 'probing' && s.probeBudget > 0) {
 				s.probeBudget--;
-				return;
+				const generation = s.generation;
+				let released = false;
+				return () => {
+					if (released) return;
+					released = true;
+					if (s.generation === generation && states.get(key || '') === s) s.probeBudget++;
+				};
 			}
 			throw new CircuitBrokenError();
 		},
@@ -245,25 +251,14 @@ export function createCircuitBreaker(options = {}) {
 
 		destroy() {
 			for (const s of states.values()) {
+				s.generation++;
 				clearTimer(s.resetTimer);
 				s.resetTimer = null;
 			}
 		}
 	};
 	breakerStates.set(breaker, states);
-	probeCancellation.set(breaker, (key) => {
-		const state = stateFor(key);
-		if (state.state !== 'probing') return undefined;
-		const generation = state.generation;
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			if (stateFor(key) === state && state.state === 'probing' && state.generation === generation) {
-				state.probeBudget = Math.min(probeConcurrency, state.probeBudget + 1);
-			}
-		};
-	});
+
 	return breaker;
 
 }

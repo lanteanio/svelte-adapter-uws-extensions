@@ -4006,7 +4006,7 @@ Failures from any extension contribute to the same breaker. When one trips it, a
 | `breaker.state` | `'healthy'`, `'broken'`, or `'probing'` |
 | `breaker.isHealthy` | `true` only when state is `'healthy'` |
 | `breaker.failures` | Current consecutive failure count |
-| `breaker.guard()` | Throws `CircuitBrokenError` if the circuit is broken |
+| `breaker.guard(key?)` | Throws `CircuitBrokenError` when admission is refused. An admitted call returns a release function. Call it when the operation supplies no backend verdict. It returns one probe slot only in its original probing window and is safe to call again or after destroy. |
 | `breaker.success()` | Record a successful operation |
 | `breaker.failure()` | Record a failed operation |
 | `breaker.reset()` | Force back to healthy |

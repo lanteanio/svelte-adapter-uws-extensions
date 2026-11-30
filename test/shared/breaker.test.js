@@ -788,7 +788,7 @@ describe('circuit breaker', () => {
 describe('cancelled breaker admissions', () => {
 	it('keeps healthy and absent breakers usable when work is cancelled', () => {
 		const breaker = createCircuitBreaker();
-		const cancel = guardBreaker(breaker);
+		const cancel = breaker.guard();
 		cancel();
 		cancel();
 		expect(breaker.state).toBe('healthy');
@@ -802,7 +802,7 @@ describe('cancelled breaker admissions', () => {
 		try {
 			breaker.failure(new Error('offline'));
 			await new Promise((resolve) => setTimeout(resolve, 5));
-			const cancel = guardBreaker(breaker);
+			const cancel = breaker.guard();
 			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
 			cancel();
 			expect(breaker.state).toBe('probing');
@@ -815,12 +815,33 @@ describe('cancelled breaker admissions', () => {
 		}
 	});
 
+	it('releases only the issuing key and tolerates duplicate and post-destroy calls', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		try {
+			breaker.failure(new Error('offline'), 'a');
+			breaker.failure(new Error('offline'), 'b');
+			await new Promise(resolve => setTimeout(resolve, 5));
+			const releaseA = breaker.guard('a');
+			const releaseB = breaker.guard('b');
+			releaseA();
+			releaseA();
+			expect(() => breaker.guard('b')).toThrow(CircuitBrokenError);
+			breaker.guard('a');
+			expect(() => breaker.guard('a')).toThrow(CircuitBrokenError);
+			breaker.destroy();
+			expect(() => releaseB()).not.toThrow();
+			expect(() => breaker.guard('b')).toThrow(CircuitBrokenError);
+		} finally {
+			breaker.destroy();
+		}
+	});
+
 	it('cannot release a probe from a later generation', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
 		try {
 			breaker.failure(new Error('offline'));
 			await new Promise((resolve) => setTimeout(resolve, 5));
-			const cancel = guardBreaker(breaker);
+			const cancel = breaker.guard();
 			breaker.failure(new Error('still offline'));
 			await new Promise((resolve) => setTimeout(resolve, 5));
 			breaker.guard();

@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The circuit breaker returns a release function from `guard(key?)` so a caller can hand back a probe when an operation ends without a backend verdict.
+
 - The Redis test double runs presence, session coverage, dead-letter, replay topic, idempotency ownership and lease scripts through an optional Lua interpreter. Install `fengari@0.1.5` as a development dependency to exercise script mutations and Redis Functions against the mock keyspace.
 - The Redis and PostgreSQL `createForgetJobStore` factories persist erasure jobs with server-clock leases, cancellation, retry and expiry across worker restarts.
 - **The Redis and Postgres dead-letter stores accept capture keys (`keyedAdd: true`).** `add({ ..., key })` with a key of 1 to 256 characters stores one record per webhook, tenant scope and key: while that record is retained, a repeat returns its id without writing or comparing content, so svelte-realtime can repeat a capture whose outcome it did not learn. Records expose `key` (`null` for an unkeyed add). The erasure tombstone is checked before the key, and a key is released with its record by `remove`, eviction, expiry, `purgeUser` and `clear`. Concurrent identical captures settle on one record: in Redis the tombstone check, expiry, receipt lookup and insert are one script; in Postgres a unique index on the receipt identity decides. `add` settles within five seconds and rejects with a `TimeoutError` when the backend has not answered by then. A Redis capture takes one round trip when `forgetUserId` is unset or returns no user.
