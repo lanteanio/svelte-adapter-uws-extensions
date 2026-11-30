@@ -82,9 +82,18 @@ function cleanMessage(message) {
  * @param {string} cleaned
  */
 function cleanStack(stack, message, cleaned) {
-	const at = message.length > 0 ? stack.indexOf(message) : -1;
-	const swapped = at === -1 ? stack : stack.slice(0, at) + cleaned + stack.slice(at + message.length);
-	return redactConnectionUrl(swapped);
+	const prefix = /^[^:\r\n]+: /.exec(stack)?.[0] ?? '';
+	const header = stack.slice(prefix.length);
+	if (header === message || header.startsWith(message + '\n')) {
+		return redactConnectionUrl(prefix + cleaned + header.slice(message.length));
+	}
+	// The driver can replace its message after V8 materializes its stack.
+	// Redis arguments may span lines and resemble frames, so discard the
+	// stale echo together with its entire unknown continuation.
+	if (UNKNOWN_COMMAND_ARGS.test(header) || UNMATCHED_REPLY.test(header)) {
+		return redactConnectionUrl(prefix + cleaned);
+	}
+	return redactConnectionUrl(stack);
 }
 
 /**
@@ -99,7 +108,8 @@ function isCommandRecord(value) {
 
 /** @param {any} record */
 function commandName(record) {
-	return typeof record.name === 'string' ? { name: record.name } : undefined;
+	const name = Object.getOwnPropertyDescriptor(record, 'name')?.value;
+	return typeof name === 'string' ? { name } : undefined;
 }
 
 /**
@@ -108,7 +118,7 @@ function commandName(record) {
  * the server or the driver repeated.
  *
  * Only for an error nothing else holds yet. A value that is not an object is
- * returned as it is, and so is an error that cannot be written to.
+ * returned as it is. An immutable error is replaced with the cleaned copy.
  *
  * @template T
  * @param {T} error
@@ -116,21 +126,17 @@ function commandName(record) {
  */
 export function stripCommandData(error) {
 	if (error === null || typeof error !== 'object') return error;
-	const target = /** @type {any} */ (error);
+	const safe = withoutCommandData(error);
+	if (safe === error) return error;
 	try {
-		if (isCommandRecord(target.command)) target.command = commandName(target.command);
-		if (isParserError(target)) target.buffer = PARSER_BYTES;
-		const message = target.message;
-		if (typeof message === 'string') {
-			const cleaned = cleanMessage(message);
-			if (cleaned !== message) {
-				const stack = target.stack;
-				target.message = cleaned;
-				if (typeof stack === 'string') target.stack = cleanStack(stack, message, cleaned);
-			}
+		// The driver keeps references to this error. Replace its own report
+		// before it rejects the other commands queued behind the first one.
+		for (const key of Reflect.ownKeys(error)) {
+			if (!Object.hasOwn(safe, key) && !Reflect.deleteProperty(error, key)) return safe;
 		}
-	} catch { /* frozen or hostile: left as produced */ }
-	return error;
+		Object.defineProperties(error, Object.getOwnPropertyDescriptors(safe));
+		return error;
+	} catch { return safe; }
 }
 
 /** What a parser error's `buffer` reads once the reply bytes are removed. */
@@ -150,7 +156,12 @@ const CLEANED = Symbol.for('svti.redis.commandDataOutOfErrors');
  * @param {any} value
  */
 function isParserError(value) {
-	try { return value.name === 'ParserError' && 'buffer' in value; } catch { return false; }
+	if (!Object.hasOwn(value, 'buffer')) return false;
+	for (let current = value; current !== null; current = Object.getPrototypeOf(current)) {
+		const name = Object.getOwnPropertyDescriptor(current, 'name');
+		if (name?.value === 'ParserError' || Object.getOwnPropertyDescriptor(current, 'constructor')?.value?.name === 'ParserError') return true;
+	}
+	return false;
 }
 
 /**
@@ -201,9 +212,8 @@ export function keepCommandDataOutOfErrors(redis) {
 	const recover = redis.recoverFromFatalError;
 	if (typeof recover === 'function') {
 		redis.recoverFromFatalError = function (commandError, error, options) {
-			stripCommandData(commandError);
-			if (error !== commandError) stripCommandData(error);
-			return recover.call(this, commandError, error, options);
+			const safe = stripCommandData(commandError);
+			return recover.call(this, safe, error === commandError ? safe : stripCommandData(error), options);
 		};
 	}
 	const handle = redis?.handleReconnection;
@@ -303,106 +313,77 @@ function isError(value) {
 	try { return value instanceof Error || utilTypes.isNativeError(value); } catch { return false; }
 }
 
+// Application-provided error details can be cyclic, very wide or sparse.
+const MAX_FIELDS = 512;
+const OMITTED = '<redacted>';
+const nativeStackGetter = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
+
+/** Read data fields and V8's native stack without calling custom accessors. */
+function readField(value, key, descriptor) {
+	if ('value' in descriptor) return { value: descriptor.value };
+	if (key === 'stack' && descriptor.get && descriptor.get === nativeStackGetter) {
+		return { value: descriptor.get.call(value) };
+	}
+	return null;
+}
+
 /**
- * Whether an error, or an error it holds (`cause`, an AggregateError's
- * `errors`, ioredis's `previousErrors` and `lastNodeError`, or any other own
- * property), has something {@link withoutCommandData} removes.
+ * Copy the bounded tree of errors, arrays and ordinary detail objects. A
+ * single map keeps shared references and cycles, and a single property
+ * budget bounds work across the whole report. Uninspected data is omitted.
  *
- * @param {any} error
- * @param {Set<object>} visited
+ * @param {any} value
+ * @param {{ copies: Map<object, any>, remaining: number, changed: boolean }} state
  * @param {number} depth
- * @returns {boolean}
+ * @returns {any}
  */
-function carriesCommandData(error, visited, depth) {
-	if (visited.has(error)) return false;
-	visited.add(error);
-	// Past the bound nothing is verified, so the rest is treated as carrying.
-	if (depth > MAX_DEPTH) return true;
-	let keys;
-	try { keys = Reflect.ownKeys(error); } catch { return true; }
-	if (isParserError(error) && error.buffer !== PARSER_BYTES) return true;
+function cleanValue(value, state, depth) {
+	if (value === null || typeof value !== 'object') return value;
+	if (state.copies.has(value)) return state.copies.get(value);
+	const error = isError(value);
+	const array = Array.isArray(value);
+	const prototype = Object.getPrototypeOf(value);
+	if (!error && !array && prototype !== null && prototype !== Object.prototype) return value;
+	if (depth > MAX_DEPTH || state.remaining <= 0 || (array && value.length > MAX_FIELDS)) {
+		state.changed = true;
+		return error ? new Error('error details omitted') : OMITTED;
+	}
+	const keys = Reflect.ownKeys(value);
+	if (keys.length > state.remaining) {
+		state.changed = true;
+		return error ? new Error('error details omitted') : OMITTED;
+	}
+	state.remaining -= keys.length;
+	const copy = error ? Object.setPrototypeOf(new Error(), prototype) : array ? [] : Object.create(prototype);
+	state.copies.set(value, copy);
+	const messageField = error && Object.getOwnPropertyDescriptor(value, 'message');
+	const message = messageField && 'value' in messageField && typeof messageField.value === 'string' ? messageField.value : '';
+	const cleaned = error ? cleanMessage(message) : '';
+	const parser = error && isParserError(value);
 	for (const key of keys) {
-		// The stack is not read here: producing it is the expensive part of an
-		// error, and it repeats the message, which is checked.
-		if (key === 'stack') continue;
-		let value;
-		try { value = error[key]; } catch { continue; }
-		if (key === 'command') {
-			if (isCommandRecord(value)) return true;
-		} else if (key === 'message') {
-			if (typeof value === 'string' && cleanMessage(value) !== value) return true;
-		} else if (isError(value)) {
-			if (carriesCommandData(value, visited, depth + 1)) return true;
-		} else if (Array.isArray(value)) {
-			for (const item of value) {
-				if (isError(item) && carriesCommandData(item, visited, depth + 1)) return true;
-			}
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (!descriptor) continue;
+		const field = readField(value, key, descriptor);
+		if (field === null) { state.changed = true; continue; }
+		const current = field.value;
+		let next;
+		if (key === 'command' && isCommandRecord(current)) {
+			next = commandName(current);
+			state.changed = true;
+		} else if (error && key === 'buffer' && parser) {
+			next = PARSER_BYTES;
+			if (next !== current) state.changed = true;
+		} else if (error && key === 'message' && typeof current === 'string') {
+			next = cleaned;
+			if (next !== current) state.changed = true;
+		} else if (error && key === 'stack' && typeof current === 'string') {
+			next = cleanStack(current, message, cleaned);
+			if (next !== current) state.changed = true;
+		} else {
+			next = cleanValue(current, state, depth + 1);
 		}
-	}
-	return false;
-}
-
-/**
- * @param {any} value - an own property value of an error being copied
- * @param {Map<object, Error>} copies
- * @param {number} depth
- */
-function copyNested(value, copies, depth) {
-	if (isError(value)) return copyError(value, copies, depth);
-	if (Array.isArray(value) && value.some(isError)) {
-		return value.map((item) => (isError(item) ? copyError(item, copies, depth) : item));
-	}
-	return value;
-}
-
-/**
- * A real Error of the same class as `error` with the same name, code, stack
- * and own properties, minus the command arguments, with the message and stack
- * cleaned and every nested error copied the same way.
- *
- * @param {any} error
- * @param {Map<object, Error>} copies - one copy per original, so a cycle or a
- *   shared member resolves to the same copy
- * @param {number} depth
- * @returns {Error}
- */
-function copyError(error, copies, depth) {
-	const known = copies.get(error);
-	if (known !== undefined) return known;
-	let message;
-	try { message = error.message; } catch { message = undefined; }
-	const cleaned = typeof message === 'string' ? cleanMessage(message) : undefined;
-	const copy = cleaned === undefined ? new Error() : new Error(cleaned);
-	copies.set(error, copy);
-	if (depth > MAX_DEPTH) {
-		// The name is all that is kept of what lies past the bound.
-		try { if (typeof error.name === 'string') copy.name = error.name; } catch { /* default name */ }
-		return copy;
-	}
-	try { Object.setPrototypeOf(copy, Object.getPrototypeOf(error)); } catch { /* stays a plain Error */ }
-	let stack;
-	try { stack = error.stack; } catch { stack = undefined; }
-	if (typeof stack === 'string') {
-		Object.defineProperty(copy, 'stack', {
-			value: typeof message === 'string' ? cleanStack(stack, message, /** @type {string} */ (cleaned)) : redactConnectionUrl(stack),
-			writable: true, enumerable: false, configurable: true
-		});
-	}
-	let keys;
-	try { keys = Reflect.ownKeys(error); } catch { keys = []; }
-	const parserError = isParserError(error);
-	for (const key of keys) {
-		if (key === 'message' || key === 'stack') continue;
-		let enumerable;
-		let value;
-		try {
-			enumerable = Object.getOwnPropertyDescriptor(error, key)?.enumerable === true;
-			value = error[key];
-		} catch { continue; }
-		if (key === 'command' && isCommandRecord(value)) value = commandName(value);
-		else if (key === 'buffer' && parserError) value = PARSER_BYTES;
-		else value = copyNested(value, copies, depth + 1);
-		try { Object.defineProperty(copy, key, { value, writable: true, enumerable, configurable: true }); } catch { /* one property less */ }
+		if (array && key === 'length') copy.length = next;
+		else Object.defineProperty(copy, key, { value: next, enumerable: descriptor.enumerable, writable: true, configurable: true });
 	}
 	return copy;
 }
@@ -423,13 +404,11 @@ function copyError(error, copies, depth) {
 export function withoutCommandData(error) {
 	if (!isError(error)) return error;
 	try {
-		if (!carriesCommandData(error, new Set(), 0)) return error;
-		return /** @type {any} */ (copyError(error, new Map(), 0));
+		const state = { copies: new Map(), remaining: MAX_FIELDS, changed: false };
+		const copy = cleanValue(error, state, 0);
+		return state.changed ? copy : error;
 	} catch {
-		// Unreadable beyond repair: the name and nothing else.
-		const summary = new Error('error could not be inspected');
-		try { if (typeof (/** @type {any} */ (error)).name === 'string') summary.name = (/** @type {any} */ (error)).name; } catch { /* default name */ }
-		return /** @type {any} */ (summary);
+		return /** @type {any} */ (new Error('error could not be inspected'));
 	}
 }
 

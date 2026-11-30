@@ -52,7 +52,9 @@ export function countRedisIO(client) {
 				return (...args) => { count(name); const result = value.apply(target, args); return result === target ? proxy : result; };
 			}
 		});
+		// The driver may return a duplicate already wrapped by this meter.
 		wrappers.set(redis, proxy);
+		wrappers.set(proxy, proxy);
 		return proxy;
 	}
 	return {

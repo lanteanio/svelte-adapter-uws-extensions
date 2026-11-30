@@ -180,6 +180,19 @@ describe('withoutCommandData', () => {
 		expect(withoutCommandData(dsn).message).toBe('connect failed for redis://app:***@cache.internal:6379/0');
 	});
 
+	it('omits uninspected detail and leaves custom detail accessors untouched', () => {
+		let reads = 0;
+		const details = Object.create(null);
+		Object.defineProperty(details, 'lookup', { enumerable: true, get() { reads++; return authRefusal(); } });
+		details.attempts = Array.from({ length: 600 }, authRefusal);
+		const original = new Error('storage failed', { cause: details });
+		const error = withoutCommandData(original);
+		expect(reads).toBe(0);
+		expect(error.cause.attempts).toBe('<redacted>');
+		expect(Object.hasOwn(error.cause, 'lookup')).toBe(false);
+		expectClean(error);
+	});
+
 	it('survives an error whose properties throw when read', () => {
 		const hostile = authRefusal();
 		Object.defineProperty(hostile, 'detail', { enumerable: true, get() { throw new Error(PASSWORD); } });
@@ -221,6 +234,14 @@ describe('stripCommandData', () => {
 		expect(error.message).toBe("ERR unknown command 'SPUBLISH', with args beginning with: <redacted>");
 		expect(error.stack.startsWith("ReplyError: ERR unknown command 'SPUBLISH', with args beginning with: <redacted>\n")).toBe(true);
 		expectClean(error);
+	});
+
+	it('cleans a stale materialized queue-error stack before delivering a driver error', () => {
+		const error = new Error('Command queue state error. If you can reproduce this, please report it. Last reply: message,' + TOKEN);
+		expect(error.stack).toContain(TOKEN);
+		error.message = 'connection reset';
+		expect(stripCommandData(error)).toBe(error);
+		expect(error.stack).toBe('Error: connection reset');
 	});
 
 	it('leaves alone what it cannot or need not change', () => {

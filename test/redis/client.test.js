@@ -54,9 +54,10 @@ describe('createRedisClient', () => {
 
 	it('duplicate() creates a new connection', () => {
 		const client = createRedisClient();
+		const duplicate = vi.spyOn(client.redis, 'duplicate');
 		const dup = client.duplicate();
 		expect(dup).toBeDefined();
-		expect(client.redis.duplicate).toHaveBeenCalled();
+		expect(duplicate).toHaveBeenCalledOnce();
 	});
 
 	it('quit() calls quit on all connections', async () => {
@@ -78,12 +79,13 @@ describe('createRedisClient', () => {
 		const client = createRedisClient({ autoShutdown: false });
 		let finish;
 		client.redis.quit.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+		const duplicate = vi.spyOn(client.redis, 'duplicate');
 		const quitting = client.quit();
 		expect(() => client.duplicate()).toThrow(/shut down/);
 		finish();
 		await quitting;
 		expect(() => client.duplicate()).toThrow(/shut down/);
-		expect(client.redis.duplicate).not.toHaveBeenCalled();
+		expect(duplicate).not.toHaveBeenCalled();
 	});
 
 	it('a transient close does not untrack a duplicate - it still quits at shutdown', async () => {

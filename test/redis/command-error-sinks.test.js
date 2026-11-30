@@ -138,6 +138,25 @@ describe('onError callbacks', () => {
 		expect(printed()).not.toContain(PASSWORD);
 	});
 
+	it('createLeader removes arguments inside cyclic failure details before calling onError', async () => {
+		quietConsole();
+		const client = mockRedisClient('sink-leader-details:');
+		const refused = authRefusal();
+		const details = { originalError: refused };
+		details.retry = [details];
+		const outer = Object.assign(new Error('Redis operation failed'), { failures: [{ details }] });
+		const errors = [];
+		client.redis.get = async () => { throw outer; };
+		const leader = track(createLeader(client, { leaseMs: 600, renewMs: 50, onError: (error) => errors.push(error) }), 'stop');
+		await leader.currentLeader();
+		const delivered = errors.at(-1);
+		const observed = delivered.failures[0].details;
+		expect(observed.originalError.command).toEqual({ name: 'auth' });
+		expect(observed.retry[0]).toBe(observed);
+		expect(inspect(delivered, { depth: null })).not.toContain(PASSWORD);
+		expect(refused.command.args).toContain(PASSWORD);
+	});
+
 	it('createClusterClock: a failed Redis round and a failed leader offset write', async () => {
 		quietConsole();
 		const refused = authRefusal();
@@ -257,6 +276,25 @@ describe('causes', () => {
 		expect(error.cause.message).toBe(refused.message);
 		expect(error.cause.command).toEqual({ name: 'evalsha' });
 		expectHandedOn(error, refused);
+	});
+
+	it('ReplayStorageError removes a materialized stale command echo inside a structured cause', async () => {
+		quietConsole();
+		const client = mockRedisClient('sink-replay-stale:');
+		const replay = track(createReplay(client, {}));
+		const refused = new ReplyError(`ERR unknown command 'EVALSHA', with args beginning with: '${TOKEN}'`);
+		const oldStack = refused.stack;
+		refused.message = 'storage command failed';
+		const outer = new Error('transaction failed', { cause: { attempts: [{ originalError: refused }] } });
+		client.redis.eval = async () => { throw outer; };
+		const error = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 }).catch((e) => e);
+		expect(error.name).toBe('ReplayStorageError');
+		const reported = error.cause.cause.attempts[0].originalError;
+		expect(reported).toBeInstanceOf(ReplyError);
+		expect(reported.message).toBe(refused.message);
+		expect(reported.stack).not.toContain(TOKEN);
+		expect(inspect(error, { depth: null })).not.toContain(TOKEN);
+		expect(oldStack).toContain(TOKEN);
 	});
 
 	it('ReplayStorageError does not repeat an argument echo in its own message', async () => {
