@@ -77,8 +77,11 @@ describe('input-drop diagnostics against Redis', () => {
 				else await client.redis.xadd(key(secret), '2-0', 'event', 'change', 'data', secret);
 			}
 			await client.redis.set(key('wrongtype'), secret);
-			expect(await tracker.purgeUser(null, secret)).toBe(1);
-			expect(await tracker.purgeUser(null, secret)).toBe(0);
+			for (const removed of [1, 0]) {
+				const purge = tracker.purgeUser(null, secret);
+				if (cursor) await expect(purge).resolves.toBe(removed);
+				else await expect(purge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed });
+			}
 			for (const reason of ['corrupt_entry', 'read_failed']) expect(metrics.serialize()).toContain(prefix + '_input_dropped_total{reason="' + reason + '",stage="erase"} 2');
 			expect(drops()).toHaveLength(2);
 			expect(JSON.stringify(drops())).not.toContain(secret);

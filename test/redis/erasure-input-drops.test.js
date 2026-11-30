@@ -1,3 +1,4 @@
+import { createForgetStore } from '../../src/shared/forget-store.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReplay, migrateReplayToStream } from '../../src/redis/replay.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -43,7 +44,11 @@ for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure 
 			const { client, tracker, seed, count } = setup(kind);
 			await seed();
 			const failure = vi.spyOn(client.redis, method).mockRejectedValue(privateError());
-			for (let i = 0; i < 2; i++) expect(await tracker.purgeUser(null, secret)).toBe(0);
+			for (let i = 0; i < 2; i++) {
+				const purge = tracker.purgeUser(null, secret);
+				if (kind === 'cursor') await expect(purge).resolves.toBe(0);
+				else await expect(purge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			}
 			expect(count(reason)).toBe(2);
 			expect(drops()).toHaveLength(1);
 			expect(drops()[0].attributes).toEqual({ reason, stage: 'erase' });
@@ -59,8 +64,11 @@ for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure 
 		expect(await tracker.purgeUser(null, 'someone-else')).toBe(0);
 		expect(drops()).toHaveLength(0);
 		await corrupt();
-		expect(await tracker.purgeUser(null, secret)).toBe(1);
-		expect(await tracker.purgeUser(null, secret)).toBe(0);
+		for (const removed of [1, 0]) {
+			const purge = tracker.purgeUser(null, secret);
+			if (kind === 'cursor') await expect(purge).resolves.toBe(removed);
+			else await expect(purge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed });
+		}
 		expect(count('corrupt_entry')).toBe(2);
 		expect(drops()).toHaveLength(1);
 		expect(JSON.stringify(drops())).not.toContain(secret);
@@ -69,11 +77,33 @@ for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure 
 for (const storage of ['sortedset', 'stream']) it(storage + ' reports a throwing erasure extractor', async () => {
 	const { tracker, seed, count } = setup(storage, { forgetUserId() { throw privateError(); } });
 	await seed();
-	for (let i = 0; i < 2; i++) expect(await tracker.purgeUser(null, secret)).toBe(0);
+	for (let i = 0; i < 2; i++) await expect(tracker.purgeUser(null, secret)).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
 	expect(count('extractor_failed')).toBe(2);
 	expect(drops()).toHaveLength(1);
 	expect(JSON.stringify(drops())).not.toContain(secret);
 });
+for (const storage of ['sortedset', 'stream']) it(storage + ' reports committed replay removals to the erasure coordinator and permits retry', async () => {
+	let rejectExtraction = true;
+	const { tracker, seed } = setup(storage, {
+		forgetUserId(entry) {
+			if (rejectExtraction && entry.topic === 'retry') throw privateError();
+			return entry.data.user;
+		}
+	});
+	await seed('done');
+	await seed('retry');
+	await seed('@t/other/room');
+	const store = createForgetStore({ replay: tracker });
+	await expect(store.purgeUser(null, secret)).rejects.toMatchObject({
+		code: 'ERASURE_INCOMPLETE', rowsAffected: { replay: 1 },
+		failures: [expect.objectContaining({ code: 'ERASURE_INCOMPLETE', removed: 1 })]
+	});
+	rejectExtraction = false;
+	await expect(store.purgeUser(null, secret)).resolves.toEqual({ replay: 1 });
+	await expect(store.purgeUser(null, secret)).resolves.toEqual({ replay: 0 });
+	await expect(store.purgeUser('other', secret)).resolves.toEqual({ replay: 1 });
+});
+
 it('cursor reports malformed members of an otherwise valid bulk relay', async () => {
 	const { client, tracker, metrics } = setup('cursor');
 	const platform = mockPlatform();

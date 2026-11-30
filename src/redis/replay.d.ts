@@ -301,7 +301,8 @@ export interface RedisReplayBuffer {
 	/**
 	 * Right-to-erasure: drop a user's buffered events from every topic (needs
 	 * `forgetUserId`). The resulting seq holes read as truncation on resume (a
-	 * full rehydrate). A no-op without the extractor.
+	 * full rehydrate). A no-op without the extractor. Rejects with ERASURE_INCOMPLETE
+	 * and a confirmed deletion count in removed when erasure must be retried.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 

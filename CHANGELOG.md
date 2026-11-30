@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Redis replay erasure rejects with `ERASURE_INCOMPLETE` when a buffer cannot be scanned, read, decoded or erased, or the identity extractor fails. The error carries the number of confirmed deletions in `removed` for retries.
+
 - Degradation policies and Redis health controls require a record for non-null mitigation and recovery details. Replace array details with named fields.
 
 - Redis leader `key` and `instanceId`, and cluster clock `leaderKey`, must be strings. Numeric identifiers require explicit conversion.

@@ -22,7 +22,7 @@
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
+import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter } from '../shared/replicated-writer.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -818,8 +818,9 @@ export function createStreamReplay(client, options = {}) {
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			const prefix = client.key('replay:streambuf:{');
 			let keys;
-			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); return 0; }
+			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); throw incompleteReplayErasure(0); }
 			let n = 0;
+			let incomplete = false;
 			for (const bk of keys) {
 				const topic = bk.startsWith(prefix) && bk.endsWith('}') ? bk.slice(prefix.length, bk.length - 1) : '';
 				// Same tenant rule as the sorted-set backend and both dead-letter
@@ -829,19 +830,20 @@ export function createStreamReplay(client, options = {}) {
 				// says it is fixed.
 				if (!topicInTenant(tenantId, topic)) continue;
 				let entries;
-				try { entries = await redis.xrange(bk, '-', '+'); } catch { inputDropped('read_failed', 'erase'); continue; }
+				try { entries = await redis.xrange(bk, '-', '+'); } catch { incomplete = true; inputDropped('read_failed', 'erase'); continue; }
 				const toDel = [];
 				for (const [id, flat] of entries) {
 					const decoded = decodeStreamFields(fieldsToObject(flat), seqFromId(id), topic);
-					if (decoded === null) { inputDropped('corrupt_entry', 'erase'); continue; }
+					if (decoded === null) { incomplete = true; inputDropped('corrupt_entry', 'erase'); continue; }
 					let uid;
-					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { inputDropped('extractor_failed', 'erase'); continue; }
+					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { incomplete = true; inputDropped('extractor_failed', 'erase'); continue; }
 					if (uid === userId) toDel.push(id);
 				}
 				if (toDel.length > 0) {
-					try { await redis.xdel(bk, ...toDel); n += toDel.length; } catch { inputDropped('delete_failed', 'erase'); }
+					try { n += await redis.xdel(bk, ...toDel); } catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
 				}
 			}
+			if (incomplete) throw incompleteReplayErasure(n);
 			return n;
 		},
 

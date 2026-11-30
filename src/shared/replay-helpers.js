@@ -10,6 +10,7 @@
  *
  * @module svelte-adapter-uws-extensions/shared/replay-helpers
  */
+import { operationError } from './errors.js';
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
@@ -17,6 +18,16 @@ import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
 import { now } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
+
+/** An erasure that could not inspect or remove every in-scope entry.
+ * @param {number} removed Confirmed deletions, including work before a later failure.
+ */
+export function incompleteReplayErasure(removed) {
+	return Object.assign(operationError('ERASURE_INCOMPLETE', 'redis replay: purgeUser could not confirm complete erasure'), {
+		erasureIncomplete: true,
+		removed
+	});
+}
 
 /** In-flight authorization checks per resume frame. */
 const RESUME_AUTH_CONCURRENCY = 32;

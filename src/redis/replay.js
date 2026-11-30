@@ -31,7 +31,7 @@ import { createLruMap } from '../shared/lru-map.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
-import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
+import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter } from '../shared/replicated-writer.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -635,8 +635,9 @@ export function createReplay(client, options = {}) {
 		async purgeUser(tenantId, userId) {
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			let keys;
-			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); return 0; }
+			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); throw incompleteReplayErasure(0); }
 			let n = 0;
+			let incomplete = false;
 			for (const bk of keys) {
 				const topic = topicFromBufKey(bk);
 				// Same tenant rule as the room-owner and presence-roster legs of
@@ -644,19 +645,20 @@ export function createReplay(client, options = {}) {
 				// other tenant's buffered events for the same user id.
 				if (!topicInTenant(tenantId, topic)) continue;
 				let members;
-				try { members = await redis.zrange(bk, 0, -1); } catch { inputDropped('read_failed', 'erase'); continue; }
+				try { members = await redis.zrange(bk, 0, -1); } catch { incomplete = true; inputDropped('read_failed', 'erase'); continue; }
 				const toRemove = [];
 				for (const member of members) {
 					const decoded = decodeSortedSetMember(member, topic);
-					if (decoded === null) { inputDropped('corrupt_entry', 'erase'); continue; }
+					if (decoded === null) { incomplete = true; inputDropped('corrupt_entry', 'erase'); continue; }
 					let uid;
-					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { inputDropped('extractor_failed', 'erase'); continue; }
+					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { incomplete = true; inputDropped('extractor_failed', 'erase'); continue; }
 					if (uid === userId) toRemove.push(member);
 				}
 				if (toRemove.length > 0) {
-					try { await redis.zrem(bk, ...toRemove); n += toRemove.length; } catch { inputDropped('delete_failed', 'erase'); }
+					try { n += await redis.zrem(bk, ...toRemove); } catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
 				}
 			}
+			if (incomplete) throw incompleteReplayErasure(n);
 			return n;
 		},
 
