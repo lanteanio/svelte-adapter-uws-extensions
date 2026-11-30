@@ -11,8 +11,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Two questions reach `platform.checkSubscribe`, and they are not the same one:
 //
-//   "may this connection BE GRANTED this topic?"  - attach, join, resume
-//   "may this connection SEE this topic?"         - sync, snapshot
+//   "may this connection BE GRANTED this topic?"  - attach, join, resume hook
+//   "may this connection SEE this topic?"         - sync, snapshot, replay
 //
 // The second is the OBSERVER lane, marked with `{ requireGrant: true }`. It
 // exists because in a pure-grant deployment - wire-subscribe authorization
@@ -71,11 +71,9 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		cursors.destroy();
 	});
 
-	it('the replay gate does NOT, because resume runs before the grant lands', async () => {
-		// This is the one that reads like an observer lane and is not. Resume
-		// runs INSIDE the subscribe handshake: the adapter gates the topic,
-		// then calls the resume hook, then calls ws.subscribe. Requiring a
-		// grant here would deny every legitimate resume, not close a hole.
+	it('a direct replay() asks the observer question', async () => {
+		// A client `replay` frame names its topic, and the answer is the
+		// topic's whole buffer.
 		const platform = mockPlatform();
 		const store = createReplay(mockRedisClient('ol5:'), { cleanupInterval: 0 });
 		await store.publish(platform, 'room', 'msg', { n: 1 });
@@ -84,8 +82,24 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		await store.replay(mockWs({ id: 'alice' }), 'room', 0, platform);
 		await sleep(10);
 
-		expect(laneOf(platform, 'room').length).toBeGreaterThan(0);
-		for (const opts of laneOf(platform, 'room')) expect(opts?.requireGrant).not.toBe(true);
+		expect(laneOf(platform, 'room')).toEqual([OBSERVER_LANE]);
+		store.destroy?.();
+	});
+
+	it('the resume hook does NOT, because the adapter gates each topic before calling it', async () => {
+		// The adapter gates a recover-on-subscribe itself and filters a
+		// `resume` frame to granted topics under the grant gate. Asking the
+		// observer question here would refuse a plugin-owned topic recovered
+		// on subscribe, which is not a confirmed grant until its hook settles.
+		const platform = mockPlatform();
+		const store = createReplay(mockRedisClient('ol7:'));
+		await store.publish(platform, 'room', 'msg', { n: 1 });
+		platform.reset();
+
+		await store.resumeHook()(mockWs({ id: 'alice' }), { lastSeenSeqs: { room: 0 }, platform });
+
+		// One check per topic: replay() gets the trust token and does not gate again.
+		expect(laneOf(platform, 'room')).toEqual([undefined]);
 		store.destroy?.();
 	});
 

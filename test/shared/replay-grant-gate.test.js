@@ -1,0 +1,275 @@
+// A client `replay` frame names its topic, so the replay gate must answer
+// "may this connection read what it holds?" and not "may it be granted this?".
+// Driven through the REAL adapter message loop (svelte-adapter-uws/testing):
+// a real uWebSockets.js server, a real WS client, the README's message-hook
+// wiring, and each replay store's own resume hook. History is published
+// before the client connects, so every `msg` frame the client sees came out
+// of the buffer.
+import { describe, it, expect, afterEach } from 'vitest';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { mockPgClient } from '../helpers/mock-pg.js';
+import { createReplay as createRedisReplay } from '../../src/redis/replay.js';
+import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
+import { registerPluginOwnedPrefix, markSideEffectHooks, trackedSubscribe } from 'svelte-adapter-uws/subscriptions';
+
+let uWS;
+try {
+	uWS = (await import('uWebSockets.js')).default;
+} catch {
+	uWS = null;
+}
+const describeUWS = uWS ? describe : describe.skip;
+
+const SECRET = 'tenant-b:orders';
+const GRANTED = 'tenant-a:orders';
+
+/** @type {Array<() => Promise<void> | void>} */
+const cleanups = [];
+
+afterEach(async () => {
+	for (const fn of cleanups.splice(0).reverse()) {
+		try { await fn(); } catch { /* already closed */ }
+	}
+});
+
+const STORES = [
+	{ name: 'redis sorted-set', make: () => createRedisReplay(mockRedisClient('rgg:'), { size: 100 }) },
+	{ name: 'redis stream', make: () => createRedisReplay(mockRedisClient('rgg:'), { size: 100, storage: 'stream' }) },
+	{ name: 'postgres', make: () => createPgReplay(mockPgClient(), { size: 100, cleanupInterval: 0 }) }
+];
+
+// A plugin-owned namespace whose subscribe hook admits the topic itself, as
+// the groups plugin does for `__group:`. The adapter lets a recover-on-subscribe
+// for it through the armed gate while that hook settles.
+const OWNED = '__rgg-owned:';
+registerPluginOwnedPrefix(OWNED);
+const ownedHooks = markSideEffectHooks({
+	async subscribe(ws, topic) {
+		if (!topic.startsWith(OWNED)) return undefined;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		trackedSubscribe(ws, topic);
+		return undefined;
+	}
+}, ['subscribe']);
+
+async function connect(url) {
+	const { WebSocket } = await import('ws');
+	const ws = new WebSocket(url);
+	const frames = [];
+	const waiters = [];
+	ws.on('message', (raw, isBinary) => {
+		if (isBinary) return;
+		let m;
+		try { m = JSON.parse(raw.toString()); } catch { return; }
+		frames.push(m);
+		for (const w of waiters.slice()) {
+			if (w.pred(m)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(m); }
+		}
+	});
+	await new Promise((resolve, reject) => {
+		ws.once('open', resolve);
+		ws.once('error', reject);
+	});
+	cleanups.push(() => ws.close());
+	return {
+		frames,
+		send: (frame) => ws.send(JSON.stringify(frame)),
+		waitFor(pred, timeoutMs = 3000) {
+			const hit = frames.find(pred);
+			if (hit) return Promise.resolve(hit);
+			return new Promise((resolve, reject) => {
+				const w = { pred, resolve };
+				waiters.push(w);
+				setTimeout(() => {
+					const i = waiters.indexOf(w);
+					if (i >= 0) { waiters.splice(i, 1); reject(new Error('waitFor timeout')); }
+				}, timeoutMs);
+			});
+		}
+	};
+}
+
+const replayFrames = (frames, topic) => frames.filter((f) => f.topic === '__replay:' + topic);
+const msgs = (frames, topic) => replayFrames(frames, topic).filter((f) => f.event === 'msg');
+const settled = (topic, reqId) => (f) =>
+	f.topic === '__replay:' + topic && (f.event === 'end' || f.event === 'denied') && f.data?.reqId === reqId;
+
+/**
+ * @param {any} store
+ * @param {{ authorizeWireSubscribe?: boolean | 'strict', subscribe?: Function, allowNonAsciiTopics?: boolean }} posture
+ * @param {{ topics?: string[], grants?: string[] }} [extra] - further topics to
+ *   give three buffered events, and further topics to grant on open
+ */
+async function start(store, posture, { topics = [], grants = [] } = {}) {
+	const { createTestServer } = await import('svelte-adapter-uws/testing');
+	const handler = {
+		// The connection is granted GRANTED (and `grants`) server-side and nothing else.
+		open(ws, { platform }) {
+			for (const topic of [GRANTED, ...grants]) platform.subscribe(ws, topic);
+		},
+		async message(ws, { data, platform }) {
+			const msg = JSON.parse(Buffer.from(data).toString());
+			if (msg.type === 'replay') {
+				await store.replay(ws, msg.topic, msg.since, platform, msg.reqId);
+			}
+		},
+		resume: store.resumeHook()
+	};
+	if (posture.subscribe) handler.subscribe = posture.subscribe;
+	const server = await createTestServer({
+		handler,
+		authorizeWireSubscribe: posture.authorizeWireSubscribe,
+		allowNonAsciiTopics: posture.allowNonAsciiTopics
+	});
+	cleanups.push(() => server.close());
+	cleanups.push(() => store.destroy?.());
+	for (const topic of [SECRET, GRANTED, ...topics]) {
+		for (let i = 1; i <= 3; i++) await store.publish(server.platform, topic, 'created', { order: i, topic });
+	}
+	return server;
+}
+
+const ARMED = [
+	{ name: 'legacy gate, no app hook', posture: { authorizeWireSubscribe: true } },
+	{ name: 'strict gate, no app hook', posture: { authorizeWireSubscribe: 'strict' } },
+	{ name: 'strict gate, permissive app hook', posture: { authorizeWireSubscribe: 'strict', subscribe: () => true } }
+];
+
+describeUWS('replay reads only what the connection holds under the wire-subscribe gate', () => {
+	for (const backend of STORES) {
+		describe(backend.name, () => {
+			for (const { name, posture } of ARMED) {
+				it(`${name}: a replay frame for an ungranted topic is denied and reads nothing`, async () => {
+					const server = await start(backend.make(), posture);
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'replay', topic: SECRET, since: 0, reqId: 7 });
+					const answer = await c.waitFor(settled(SECRET, 7));
+
+					expect(answer.event).toBe('denied');
+					expect(answer.data.code).toBe('FORBIDDEN');
+					expect(msgs(c.frames, SECRET)).toHaveLength(0);
+				});
+
+				it(`${name}: a replay frame for the granted topic still reads its history`, async () => {
+					const server = await start(backend.make(), posture);
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'replay', topic: GRANTED, since: 0, reqId: 8 });
+					const answer = await c.waitFor(settled(GRANTED, 8));
+
+					expect(answer.event).toBe('end');
+					expect(msgs(c.frames, GRANTED).map((f) => f.data.data.order)).toEqual([1, 2, 3]);
+				});
+
+				it(`${name}: recover-on-subscribe of the granted topic still gap-fills`, async () => {
+					const server = await start(backend.make(), posture);
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'subscribe', topic: GRANTED, ref: 1, recover: { offset: 0 } });
+					await c.waitFor((f) => f.type === 'subscribed' && f.topic === GRANTED);
+
+					expect(replayFrames(c.frames, GRANTED).some((f) => f.event === 'denied')).toBe(false);
+					expect(msgs(c.frames, GRANTED).map((f) => f.data.data.order)).toEqual([1, 2, 3]);
+				});
+
+				it(`${name}: a resume frame gap-fills the granted topic and nothing else`, async () => {
+					const server = await start(backend.make(), posture);
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'resume', sessionId: 's-1', lastSeenSeqs: { [GRANTED]: 0, [SECRET]: 0 } });
+					await c.waitFor((f) => f.type === 'resumed');
+
+					expect(msgs(c.frames, GRANTED).map((f) => f.data.data.order)).toEqual([1, 2, 3]);
+					expect(msgs(c.frames, SECRET)).toHaveLength(0);
+				});
+
+				it(`${name}: subscribe-batch recover of the granted topic still gap-fills`, async () => {
+					const server = await start(backend.make(), posture);
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'subscribe-batch', topics: [GRANTED], ref: 2, recover: { [GRANTED]: { offset: 1 } } });
+					await c.waitFor((f) => f.type === 'subscribed' && f.topic === GRANTED);
+
+					expect(replayFrames(c.frames, GRANTED).some((f) => f.event === 'denied')).toBe(false);
+					expect(msgs(c.frames, GRANTED).map((f) => f.data.data.order)).toEqual([2, 3]);
+				});
+			}
+
+			for (const arming of [true, 'strict']) {
+				it(`${arming === true ? 'legacy' : 'strict'} gate: recover-on-subscribe of a plugin-owned topic gap-fills while its hook settles`, async () => {
+					const topic = OWNED + 'room';
+					const batchTopic = OWNED + 'room-2';
+					const server = await start(backend.make(), { authorizeWireSubscribe: arming, subscribe: ownedHooks.subscribe }, { topics: [topic, batchTopic] });
+					const c = await connect(server.wsUrl);
+
+					c.send({ type: 'subscribe', topic, ref: 1, recover: { offset: 0 } });
+					await c.waitFor((f) => f.type === 'subscribed' && f.topic === topic);
+					c.send({ type: 'subscribe-batch', topics: [batchTopic], ref: 2, recover: { [batchTopic]: { offset: 0 } } });
+					await c.waitFor((f) => f.type === 'subscribed' && f.topic === batchTopic);
+
+					for (const t of [topic, batchTopic]) {
+						expect(replayFrames(c.frames, t).some((f) => f.event === 'denied')).toBe(false);
+						expect(msgs(c.frames, t).map((f) => f.data.data.order)).toEqual([1, 2, 3]);
+					}
+				});
+			}
+
+			it('gate off: a resume frame gap-fills a server-granted topic outside the wire alphabet', async () => {
+				const topic = 'chat:caf' + String.fromCharCode(0xe9);
+				const server = await start(backend.make(), {}, { topics: [topic], grants: [topic] });
+				const c = await connect(server.wsUrl);
+
+				c.send({ type: 'resume', sessionId: 's-2', lastSeenSeqs: { [topic]: 0 } });
+				await c.waitFor((f) => f.type === 'resumed');
+
+				expect(msgs(c.frames, topic).map((f) => f.data.data.order)).toEqual([1, 2, 3]);
+			});
+
+			it('a replay frame holds its topic name to the wire alphabet', async () => {
+				const topic = 'chat:caf' + String.fromCharCode(0xe9);
+				const strict = await start(backend.make(), {}, { topics: [topic], grants: [topic] });
+				const c = await connect(strict.wsUrl);
+				c.send({ type: 'replay', topic, since: 0, reqId: 4 });
+				const refused = await c.waitFor(settled(topic, 4));
+
+				const open = await start(backend.make(), { allowNonAsciiTopics: true }, { topics: [topic], grants: [topic] });
+				const d = await connect(open.wsUrl);
+				d.send({ type: 'replay', topic, since: 0, reqId: 5 });
+				const served = await d.waitFor(settled(topic, 5));
+
+				expect(refused.event).toBe('denied');
+				expect(refused.data.code).toBe('INVALID_TOPIC');
+				expect(served.event).toBe('end');
+				expect(msgs(d.frames, topic)).toHaveLength(3);
+			});
+
+			it('legacy gate with an app subscribe hook: the hook decides', async () => {
+				const posture = { authorizeWireSubscribe: true, subscribe: (ws, topic) => !topic.startsWith('tenant-b:') };
+				const server = await start(backend.make(), posture);
+				const c = await connect(server.wsUrl);
+
+				c.send({ type: 'replay', topic: SECRET, since: 0, reqId: 1 });
+				c.send({ type: 'replay', topic: 'tenant-c:orders', since: 0, reqId: 2 });
+				const denied = await c.waitFor(settled(SECRET, 1));
+				const allowed = await c.waitFor(settled('tenant-c:orders', 2));
+
+				// The app hook refuses tenant-b and allows an ungranted tenant-c
+				// topic: in legacy mode the app owns the decision.
+				expect(denied.event).toBe('denied');
+				expect(allowed.event).toBe('end');
+			});
+
+			it('gate off: replay stays open to every topic, as the contract states', async () => {
+				const server = await start(backend.make(), {});
+				const c = await connect(server.wsUrl);
+
+				c.send({ type: 'replay', topic: SECRET, since: 0, reqId: 3 });
+				const answer = await c.waitFor(settled(SECRET, 3));
+
+				expect(answer.event).toBe('end');
+				expect(msgs(c.frames, SECRET)).toHaveLength(3);
+			});
+		});
+	}
+});

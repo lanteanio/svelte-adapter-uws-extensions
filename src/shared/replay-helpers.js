@@ -12,7 +12,7 @@
  */
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
-import { checkReplayAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
+import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
 import { now } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
@@ -369,7 +369,7 @@ async function _drainWaitWindows(redis, minReplicas, timeoutMs, g) {
  * }} store
  * @returns {(ws: any, ctx: any) => Promise<Record<string, number> | undefined>}
  */
-export function createResumeHook({ currentEpochs, replay, authorize = checkReplayAccess, onTruncate }) {
+export function createResumeHook({ currentEpochs, replay, authorize = checkResumeAccess, onTruncate }) {
 	// Per-hook, NOT module-global. A module-level latch is shared by every
 	// store in the process and by every test file that touches one, which made
 	// the report both order-dependent and permanently silenced after whoever
@@ -425,10 +425,11 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkRepla
 		// topic they are asked about - so a spray of forged names evicted the
 		// real topics' memoized epochs, and the next `subscribed` ack carried
 		// epoch 0 for a topic whose real epoch had climbed, sending healthy
-		// clients into a full rehydrate instead of a gap-fill. The store's
-		// own per-topic check still runs inside replay(); it passes for
-		// everything that got through here, so the client sees one denial per
-		// denied topic, not two.
+		// clients into a full rehydrate instead of a gap-fill. replay() is
+		// then called with the trust token and does not gate again, so the
+		// client sees one denial per denied topic, not two. The gate here is
+		// the plain check, not the observer lane a direct replay() asks: see
+		// checkResumeAccess for why.
 		// Bounded concurrency, not a serial loop: these checks are per-topic
 		// independent, and `platform.checkSubscribe` runs the app's subscribe
 		// hook, which is commonly DB-backed. Serially at MAX_RESUME_TOPICS a

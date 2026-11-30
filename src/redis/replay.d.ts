@@ -262,6 +262,12 @@ export interface RedisReplayBuffer {
 	 * Send buffered messages to a single connection. Sends each missed
 	 * message on `__replay:{topic}`, then an end marker.
 	 *
+	 * Reads only after `platform.checkSubscribe(ws, topic, { requireGrant: true })`
+	 * allows: with wire-subscribe authorization armed, that requires the
+	 * connection to hold the topic, unless an app `subscribe` hook decides in
+	 * legacy mode. A denial, or a platform that cannot answer, sends `denied`
+	 * on `__replay:{topic}` and reads nothing.
+	 *
 	 * If the buffer no longer holds every seq from `sinceSeq + 1` through
 	 * the seq counter (trimmed past `sinceSeq`, emptied, or missing an entry
 	 * stored corrupt or removed in the middle or at the newest end), a
@@ -320,6 +326,10 @@ export interface RedisReplayBuffer {
 	 * Returns a hook function for `hooks.ws.resume`. Iterates over the
 	 * client's per-topic `lastSeenSeqs` and gap-fills via `replay()`,
 	 * which already detects + emits truncation per topic.
+	 * Each topic is authorized once with the plain
+	 * `platform.checkSubscribe(ws, topic)`: the adapter has already gated the
+	 * topics it hands the hook, so the observer-lane check of a direct
+	 * `replay()` is not repeated here.
 	 *
 	 * @example
 	 * ```js

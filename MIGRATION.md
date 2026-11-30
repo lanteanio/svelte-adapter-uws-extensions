@@ -1137,6 +1137,32 @@ deactivation and standalone client closure before closing that pool; wrapper
 end remains a no-op. Use direct or session-pooled PostgreSQL connections for
 LISTEN/advisory locks. See [session budgets and shutdown](docs/postgres-support.md#notification-sessions-and-shutdown).
 
+### Replay answers only held topics under the wire-subscribe gate
+
+**Symptom.** With `authorizeWireSubscribe` armed, a direct `replay()` call (a
+client `replay` frame your message hook forwards, or a server-side call) sends
+`denied` on `__replay:{topic}` instead of history.
+
+**Why.** A direct `replay()` on all three replay stores authorizes with
+`platform.checkSubscribe(ws, topic, { requireGrant: true })`, the observer-lane
+check `presence.sync` and `cursor.snapshot` use. Under the armed gate it passes
+only for a topic the connection holds, unless an app `subscribe` hook decides
+in legacy mode. The plain check allowed every topic when no app hook was
+exported, so a client could read any topic's buffer by naming it. The check
+also holds the topic name to the wire alphabet, with the gate off as well.
+`resumeHook()` keeps the plain check: the adapter gates every topic it hands
+the hook.
+
+**Action.** Grant the topic with `platform.subscribe(ws, topic)` before calling
+`replay()` for it from server code. Recovery through `resumeHook()` (a wire
+subscribe with a recovery offset, or a `resume` frame after reconnecting)
+needs no change. A hand-written resume hook that calls `replay()` gets the
+observer-lane check, which under the armed gate refuses a plugin-owned topic
+such as `__group:<name>` recovered on subscribe until that subscribe has
+landed; serve such topics through `resumeHook()`. A `replay` frame for a topic
+name outside printable ASCII needs `allowNonAsciiTopics`, as a wire subscribe
+to it does.
+
 ## 4. Silent behaviour changes to audit
 
 ### Redis groups cap members at 1,000,000 and refuse before `onJoin`

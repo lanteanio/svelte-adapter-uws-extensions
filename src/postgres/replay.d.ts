@@ -187,6 +187,12 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * Send buffered messages to a single connection. Sends each missed
 	 * message on `__replay:{topic}`, then an end marker.
 	 *
+	 * Reads only after `platform.checkSubscribe(ws, topic, { requireGrant: true })`
+	 * allows: with wire-subscribe authorization armed, that requires the
+	 * connection to hold the topic, unless an app `subscribe` hook decides in
+	 * legacy mode. A denial, or a platform that cannot answer, sends `denied`
+	 * on `__replay:{topic}` and reads nothing.
+	 *
 	 * If any seq between `sinceSeq` and the seq counter is missing (a trimmed
 	 * head, a row removed in the middle of the range or at its newest end, or
 	 * an empty buffer), a `truncated` event is sent before the messages and
@@ -247,6 +253,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * Returns a hook function for `hooks.ws.resume`. Iterates over the
 	 * client's per-topic `lastSeenSeqs` and gap-fills via `replay()`,
 	 * which already detects + emits truncation per topic.
+	 * Each topic is authorized once with the plain
+	 * `platform.checkSubscribe(ws, topic)`: the adapter has already gated the
+	 * topics it hands the hook, so the observer-lane check of a direct
+	 * `replay()` is not repeated here.
 	 *
 	 * @example
 	 * ```js
