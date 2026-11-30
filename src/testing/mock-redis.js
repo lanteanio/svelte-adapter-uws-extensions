@@ -2899,7 +2899,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				// By score, then by member, as Redis orders a sorted set.
 				set.sort((x, y) => (x.score < y.score ? -1 : x.score > y.score ? 1 : x.member < y.member ? -1 : x.member > y.member ? 1 : 0));
 				for (const key of [tokensKey, fullKey]) {
-					if (Number(ttl) > 0) collectionExpiry.set(key, serverNowMs() + Number(ttl));
+					if (Number(ttl) > 0 && !h.has('')) collectionExpiry.set(key, serverNowMs() + Number(ttl));
 					else collectionExpiry.delete(key);
 				}
 				return allowed;
@@ -2915,9 +2915,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return String(tokens);
 			}
 			if (script.includes('-- WEBHOOK_ADMISSION_RESET_V1')) {
-				const [tokensKey, fullKey, all, destination] = a;
+				const [tokensKey, fullKey, all, destination, capacity] = a;
 				const h = hashes.get(tokensKey);
 				const set = sortedSets.get(fullKey);
+				if (all !== '1' && destination === '') {
+					if (h?.has('')) {
+						h.set('', capacity + ' 0');
+						const entries = set?.filter((e) => e.member !== '') ?? [];
+						entries.unshift({ member: '', score: 0 });
+						sortedSets.set(fullKey, entries);
+					}
+					return 1;
+				}
 				if (all !== '1') {
 					h?.delete(destination);
 					const at = set ? set.findIndex((e) => e.member === destination) : -1;

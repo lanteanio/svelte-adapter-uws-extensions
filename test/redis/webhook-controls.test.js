@@ -336,6 +336,29 @@ describe('webhook controls against the adapter in-process controls', () => {
 		expect(await takes(build(client, opts), steps)).toEqual([true, false, true]);
 	});
 
+	it.each([
+		['createWebhookAdmission', createWebhookAdmission],
+		['createRetryBudget', createRetryBudget]
+	])('%s keeps its unnamed slot until a reset of all keys', async (name, build) => {
+		const options = { capacity: 1, refillPerSec: 10, maxKeys: 1 };
+		const run = async (control) => {
+			clock.t = START;
+			const results = [await control.take()];
+			clock.t += 2000;
+			results.push(await control.take('idle'));
+			await control.reset('');
+			results.push(await control.tokensFor(''), await control.take('a'));
+			clock.t += 2000;
+			results.push(await control.take('b'), await control.take());
+			await control.reset();
+			results.push(await control.take('c'));
+			return results;
+		};
+		const expected = await run(inProcess[name](options));
+		expect(expected).toEqual([true, false, 1, false, false, true, true]);
+		expect(await run(build(client, options))).toEqual(expected);
+	});
+
 	it('createRetryBudget spends a fractional capacity as the adapter does', async () => {
 		for (const capacity of [0.5, 1, 2.5]) {
 			const spend = async (budget) => [await budget.take('k'), await budget.take('k'), await budget.take('k'), await budget.take('k')];

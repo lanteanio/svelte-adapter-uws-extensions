@@ -88,7 +88,8 @@ export class WebhookCircuitOpenError extends Error {
 // `<tokens> <refilledAtMs>`; the sorted set scores it by the millisecond its
 // bucket is full again (`+inf` without a refill). A bucket that is full holds
 // nothing down, so it is the one entry a new key may replace at the `maxKeys`
-// cap, and once every bucket is full the two keys may expire as a whole.
+// cap. Named-only buckets may expire as a whole once full. An unnamed bucket
+// keeps its slot until reset() clears the control.
 //
 // KEYS[1] = tokens hash, KEYS[2] = full-at sorted set
 // ARGV[1] = capacity, ARGV[2] = refillPerSec, ARGV[3] = maxKeys,
@@ -165,7 +166,7 @@ elseif refillPerSec > 0 then
 else
   redis.call('ZADD', fullKey, '+inf', destination)
 end
-if ttlMs > 0 then
+if ttlMs > 0 and destination ~= '' and redis.call('HEXISTS', tokensKey, '') == 0 then
   redis.call('PEXPIRE', tokensKey, ARGV[4])
   redis.call('PEXPIRE', fullKey, ARGV[4])
 else
@@ -212,15 +213,20 @@ return string.format('%.17g', tokens)
 `;
 
 // Hand one destination its full allowance back, or every destination's.
-// Removing a bucket is the same as refilling it: the next take recreates it
-// full.
+// A named bucket can be reclaimed as soon as it is full. The unnamed bucket
+// stays reserved, even when full.
 //
 // KEYS[1] = tokens hash, KEYS[2] = full-at sorted set
-// ARGV[1] = '1' for every destination, '0' for the one in ARGV[2]
+// ARGV[1] = '1' for every destination, '0' for the one in ARGV[2]; ARGV[3] = capacity
 const ADMISSION_RESET_SCRIPT = `
 -- WEBHOOK_ADMISSION_RESET_V1
 if ARGV[1] == '1' then
   redis.call('DEL', KEYS[1], KEYS[2])
+elseif ARGV[2] == '' then
+  if redis.call('HEXISTS', KEYS[1], '') == 1 then
+    redis.call('HSET', KEYS[1], '', ARGV[3] .. ' 0')
+    redis.call('ZADD', KEYS[2], 0, '')
+  end
 else
   redis.call('HDEL', KEYS[1], ARGV[2])
   redis.call('ZREM', KEYS[2], ARGV[2])
@@ -297,7 +303,7 @@ function createSharedBuckets(client, label, options, base) {
 	const tokensKey = client.key(base + ':tokens');
 	const fullKey = client.key(base + ':full');
 	// An empty bucket is full again after capacity / refillPerSec seconds, so
-	// that long after the last take no key holds anything and the keys can go.
+	// that long after the last take a named-only table can expire.
 	// A span Redis cannot take as an expiry is left without one.
 	const refillMs = refillPerSec > 0 ? Math.ceil(capacity / refillPerSec * 1000) : 0;
 	const ttlMs = Number.isSafeInteger(refillMs) ? refillMs : 0;
@@ -323,7 +329,7 @@ function createSharedBuckets(client, label, options, base) {
 			const all = key === undefined;
 			await withBreaker(b, () => evalCached(
 				redis, ADMISSION_RESET_SCRIPT, 2, tokensKey, fullKey,
-				all ? '1' : '0', all ? '' : String(key ?? '')
+				all ? '1' : '0', all ? '' : String(key ?? ''), capacity
 			));
 		}
 	};

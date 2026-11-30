@@ -221,12 +221,34 @@ describe('redis webhook controls (integration)', () => {
 			expect(await client.redis.hkeys(tokens())).toEqual(['']);
 		});
 
+		it('retains the unnamed slot after reset and after every bucket refills', async () => {
+			const options = { capacity: 1, refillPerSec: 10, maxKeys: 1 };
+			const local = buildInProcess(options);
+			const shared = build(client, options);
+			for (const control of [local, shared]) expect(await control.take()).toBe(true);
+			await waitUntilServerMs(await redisNowMs(client) + 200);
+			for (const control of [local, shared]) {
+				expect(await control.take('idle')).toBe(false);
+				await control.reset('');
+				expect(await control.tokensFor('')).toBe(1);
+				expect(await control.take('first')).toBe(false);
+			}
+			await waitUntilServerMs(await redisNowMs(client) + 200);
+			for (const control of [local, shared]) {
+				expect(await control.take('second')).toBe(false);
+				expect(await control.take()).toBe(true);
+				await control.reset();
+				expect(await control.take('third')).toBe(true);
+			}
+		});
+
 		it('reclaims a named bucket when the unnamed bucket refilled first', async () => {
 			const bucket = build(client, { capacity: 10, refillPerSec: 1, maxKeys: 2 });
 			expect(await bucket.take()).toBe(true);
 			const [, unnamedAt] = await stored('');
 			await waitUntilServerMs(unnamedAt + 1);
 			expect(await bucket.take('a')).toBe(true);
+			expect(await client.redis.pttl(tokens())).toBe(-1);
 			const [, namedAt] = await stored('a');
 			await waitUntilServerMs(namedAt + 1001);
 			expect(await bucket.take('b')).toBe(true);

@@ -5,7 +5,9 @@
  * `createWebhookBreaker`, with their options and members, implementing the
  * interfaces the adapter's `deliverWebhook` consumes as `hooks.admission`,
  * `hooks.budget` and `hooks.breaker`. Where the adapter's controls answer at
- * once, these answer asynchronously.
+ * once, these answer asynchronously. In either token bucket, take() reserves
+ * the unnamed slot until reset() clears all keys. reset('') replenishes its
+ * allowance and preserves its slot. Named-only buckets expire when fully refilled.
  *
  * @module svelte-adapter-uws-extensions/redis/webhook-controls
  */

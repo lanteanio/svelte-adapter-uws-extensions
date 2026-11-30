@@ -4611,7 +4611,7 @@ Pass the gate as `hooks.admission` to `deliverWebhook`, and the budget and break
 Authorize registrations and validate destination URLs first. Delivery admits and retries when Redis cannot answer.
 See the [asynchronous methods](./src/redis/webhook-controls.d.ts).
 
-Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff.
+Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff. A no-argument `take()` reserves the unnamed slot until `reset()` clears the control. `reset('')` refills that slot. Named-only controls expire after full refill.
 
 ## Bus envelope validation
 
