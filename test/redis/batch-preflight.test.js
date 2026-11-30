@@ -63,7 +63,9 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 				const messages = [1, 2].map(n => ({ topic: 'a', event: 'x', data: { toJSON() { serializations++; return n; } }, options: { seq: n, jitterMs: 10 } }));
 				s.wrapped.publishBatched(messages, { compress: true });
 				await flush();
-				expect(serializations).toBe(2);
+				// Once per message by the bus, whose preflight bytes are the relayed
+				// ones, and once by the platform for its own local frame.
+				expect(serializations).toBe(4);
 				expect(s.source.published).toHaveLength(2);
 				expect(s.remote.published.map(m => m.data)).toEqual([1, 2]);
 				const envelope = JSON.parse(s.sent[0][1]);

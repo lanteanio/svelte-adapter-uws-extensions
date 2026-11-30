@@ -1,3 +1,4 @@
+import { isNativeError } from 'node:util/types';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { assertEnvelopeName } from '../shared/frame-topic.js';
@@ -13,8 +14,8 @@ const DELIVERY_OPTION_KEYS = new Set(['maxPendingBytes', 'timeoutMs']);
 const MAX_TIMER_MS = 2147483647;
 
 /**
- * Refuse a topic and event the adapter's platform could not put into a frame,
- * with its errors: both are checked for type before either for content.
+ * Refuse a topic and event as the adapter's `publish` does: both are checked
+ * for type before either for content.
  * @param {unknown} topic
  * @param {unknown} event
  */
@@ -22,6 +23,33 @@ function assertNames(topic, event) {
 	if (typeof topic !== 'string' || typeof event !== 'string') throw new TypeError('Topic/event names must be strings.');
 	assertEnvelopeName(topic);
 	assertEnvelopeName(event);
+}
+
+/**
+ * Refuse a topic and event as the adapter refuses them while it builds an
+ * envelope, which is every member but `publish`: the topic completely, then
+ * the event.
+ * @param {unknown} topic
+ * @param {unknown} event
+ */
+function assertEnvelopeNames(topic, event) {
+	assertEnvelopeName(topic);
+	assertEnvelopeName(event);
+}
+
+/**
+ * Refuse a value the adapter cannot serialize into an envelope, with its
+ * errors. `JSON.stringify` throws for a BigInt, a cycle or a throwing
+ * `toJSON`, and that error reaches the caller as it is. For a function, a
+ * symbol or a `toJSON` that returns undefined it returns undefined instead,
+ * which the adapter refuses with a TypeError of its own. `undefined` is sent
+ * as `null`.
+ * @param {unknown} data
+ */
+function assertJsonData(data) {
+	if (typeof JSON.stringify(data ?? null) !== 'string') {
+		throw new TypeError('message data has no JSON form (a function or a symbol cannot be sent)');
+	}
 }
 
 /**
@@ -34,6 +62,25 @@ export function mockPlatform() {
 	const grants = new WeakMap();
 	const epochs = new Map();
 	const gameSequences = new Map();
+	// Set by a member that already took the value's JSON form while it records
+	// through `publish`, so a value's `toJSON` runs once per call, as on the
+	// adapter. Kept here rather than passed as an argument: `publish` is a
+	// public member a test may spy on, and it sees the four arguments the
+	// adapter's `publish` takes.
+	let serializedByCaller = false;
+	/**
+	 * Record through `publish` a value the caller has already serialized.
+	 *
+	 * @param {string} topic @param {string} event @param {unknown} data @param {object} options
+	 */
+	function publishSerialized(topic, event, data, options) {
+		serializedByCaller = true;
+		try {
+			return p.publish(topic, event, data, options);
+		} finally {
+			serializedByCaller = false;
+		}
+	}
 	const p = {
 		published: [],
 		publishedBatches: [],
@@ -185,9 +232,15 @@ export function mockPlatform() {
 			try { ws.getUserData(); } catch { return null; }
 			return grants.get(ws) ?? null;
 		},
+		// The names and the value are refused before the seq is taken. The
+		// sender's input id is serialized after it, as on the adapter, so an id
+		// `JSON.stringify` throws on refuses the call with that seq spent.
 		publishGame(senderWs, topic, event, data, id) {
+			assertEnvelopeNames(topic, event);
+			assertJsonData(data);
 			const seq = (gameSequences.get(topic) ?? 0) + 1;
 			gameSequences.set(topic, seq);
+			if (id != null) JSON.stringify(id);
 			let delivered = 0;
 			p.forEachSubscriber(topic, ws => {
 				if (ws !== senderWs) {
@@ -226,18 +279,26 @@ export function mockPlatform() {
 		// the same pattern now / monotonic / random use. Default returns a
 		// fixed stamp shape so the parity surface stays populated.
 		hlc: () => ({ wall: 0, logical: 0, nodeId: 'mock' }),
-		// Names are refused as the adapter's platform refuses them, so a test
-		// against the mock meets the error production would throw.
+		// Names and values are refused as the adapter's platform refuses them,
+		// before anything is recorded, so a test against the mock meets the
+		// error production would throw.
 		publish(topic, event, data, options) {
+			const serialized = serializedByCaller;
+			serializedByCaller = false;
 			assertNames(topic, event);
+			if (!serialized) assertJsonData(data);
 			p.published.push({ topic, event, data, options });
 			return true;
 		},
 		publishBatched(messages, options) {
 			// The entries the adapter would send, after a later value replaced
-			// an earlier one under the same coalesce key, are all checked before
-			// the call is recorded, so a refused batch leaves no partial record.
-			for (const m of collapseByCoalesceKey(messages)) assertNames(m.topic, m.event);
+			// an earlier one under the same coalesce key, are all checked, each
+			// entry's names and then its value, before the call is recorded, so a
+			// refused batch leaves no partial record.
+			for (const m of collapseByCoalesceKey(messages)) {
+				assertEnvelopeNames(m.topic, m.event);
+				assertJsonData(m.data);
+			}
 			p.publishedBatches.push({ messages, options });
 			for (let i = 0; i < messages.length; i++) {
 				const m = messages[i];
@@ -252,19 +313,33 @@ export function mockPlatform() {
 		},
 		// Binary methods record their logical JSON fallback; no native encoder runs here.
 		publishWire(topic, event, data, wire, options) {
+			const serialized = serializedByCaller;
+			serializedByCaller = false;
+			assertEnvelopeNames(topic, event);
+			if (!serialized) assertJsonData(data);
 			const { compress, ...otherOptions } = options ?? {};
-			return p.publish(topic, event, data, { ...otherOptions, compress: compress === true });
+			return publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
 		},
 		// An empty batch returns before any name is checked, as on the adapter.
+		// Every entry's value is read and serialized before the first is
+		// recorded, so a batch with one refused value records none.
 		publishWireBatch(topic, event, entries, wire, options) {
 			if (!Array.isArray(entries) || entries.length === 0) return false;
-			assertNames(topic, event);
+			assertEnvelopeNames(topic, event);
+			const datas = entries.map((entry) => entry.data);
+			for (const data of datas) assertJsonData(data);
 			let delivered = false;
-			for (const entry of entries) {
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
 				const local = { ...options };
 				if (entry.seq !== undefined) local.seq = entry.seq;
 				if (entry.excludeWs != null) local.excludeWs = entry.excludeWs;
-				delivered = p.publishWire(topic, event, entry.data, wire, local) || delivered;
+				serializedByCaller = true;
+				try {
+					delivered = p.publishWire(topic, event, datas[i], wire, local) || delivered;
+				} finally {
+					serializedByCaller = false;
+				}
 			}
 			return delivered;
 		},
@@ -272,9 +347,11 @@ export function mockPlatform() {
 			const { compress, ...otherOptions } = options ?? {};
 			return p.send(ws, topic, event, data, { ...otherOptions, compress: compress === true });
 		},
+		// Entries are sent one by one, as the adapter sends them to a connection
+		// without the codec: the entries ahead of a refused value are recorded.
 		sendWireBatch(ws, topic, event, entries, wire, options) {
 			if (!Array.isArray(entries) || entries.length === 0) return 1;
-			assertNames(topic, event);
+			assertEnvelopeNames(topic, event);
 			let result = 1;
 			for (const entry of entries) result = p.sendWire(ws, topic, event, entry.data, wire, options);
 			return result;
@@ -282,18 +359,30 @@ export function mockPlatform() {
 		registerWireCodec() {},
 		requestTopic() { return Promise.resolve([]); },
 		send(ws, topic, event, data, options) {
-			assertNames(topic, event);
+			assertEnvelopeNames(topic, event);
+			assertJsonData(data);
 			p.sent.push({ ws, topic, event, data, options });
 			return 1;
 		},
+		// The mock has no backpressure, so the value is serialized by the call
+		// that set it, and the adapter throws to that caller: the error
+		// `JSON.stringify` threw, or its own TypeError for anything else.
 		sendCoalesced(ws, payload) {
-			assertNames(payload?.topic, payload?.event);
+			assertEnvelopeNames(payload?.topic, payload?.event);
+			let json;
+			let failure;
+			try { json = JSON.stringify(payload.data ?? null); }
+			catch (err) { failure = err; }
+			if (typeof json !== 'string') {
+				throw isNativeError(failure) ? failure : new TypeError('sendCoalesced data has no JSON form');
+			}
 			p.sentCoalesced.push({ ws, ...payload });
 			return 1;
 		},
 		// As the adapter's test platform: the names are checked in every mode,
 		// the key is recorded as the string the relay carries, and with no
-		// simulated cluster nothing reaches a sibling, so the call reports false.
+		// simulated cluster nothing reaches a sibling, so the value is never
+		// serialized and the call reports false.
 		relayCoalesced(topic, event, data, coalesceKey) {
 			assertEnvelopeName(topic);
 			assertEnvelopeName(event);
@@ -325,15 +414,24 @@ export function mockPlatform() {
 		// plain field, so a test can reassign it to stand for another process,
 		// or delete it to stand for an adapter without one.
 		processId: '00000000-0000-4000-8000-' + (++mockProcesses).toString(16).padStart(12, '0'),
+		// The adapter builds the request frame inside the promise it returns
+		// and carries the event as a JSON string value, not as a name. So a value
+		// `JSON.stringify` throws on rejects the call instead of throwing from
+		// it, a function or a symbol is left out of the frame without a refusal,
+		// and no event is refused for its characters.
 		request(ws, event, data, options) {
+			try { JSON.stringify({ event, data: data ?? null }); }
+			catch (err) { return Promise.reject(err); }
 			p.requested.push({ ws, event, data, options });
 			return Promise.resolve(undefined);
 		},
 		batch(messages) {
 			return messages.map((m) => p.publish(m.topic, m.event, m.data, m.options));
 		},
+		// The envelope is built, and so refused, before the filter is asked.
 		sendTo(filter, topic, event, data) {
-			assertNames(topic, event);
+			assertEnvelopeNames(topic, event);
+			assertJsonData(data);
 			return 0;
 		},
 		subscribers(topic) {

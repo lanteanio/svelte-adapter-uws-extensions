@@ -167,6 +167,14 @@ export interface MockPlatform extends Omit<Platform, keyof MockPlatformState>, M
 
 /**
  * Create an in-memory Platform mock that records all publish/send calls.
+ *
+ * The publish and send members refuse what the adapter's platforms refuse,
+ * with the same errors and before anything is recorded: a topic or event name
+ * that cannot be framed, and a value with no JSON form (a BigInt, a cycle, a
+ * function, a symbol, a `toJSON` that throws or returns undefined).
+ * `publishBatched` and `publishWireBatch` record none of a batch with one
+ * refused entry; `batch` and `sendWireBatch` record the entries ahead of it.
+ * `request` rejects for a value `JSON.stringify` throws on.
  */
 export function mockPlatform(): MockPlatform;
 
