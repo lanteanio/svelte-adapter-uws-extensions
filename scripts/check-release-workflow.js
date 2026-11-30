@@ -88,7 +88,7 @@ const VERIFY_STEPS = [
 	// ERR_MODULE_NOT_FOUND before any check could refuse.
 	{ name: 'Verify tag, package, and source identity', run: 'node scripts/prepare-release.js' },
 	{ name: 'Run the complete release verification contract', run: 'npm run verify:release' },
-	{ name: 'Run the publication lifecycle gate', run: 'npm run prepublishOnly' },
+	{ name: 'Hold the publication version to its series', run: 'node scripts/check-compatibility.js --release' },
 	{ name: 'Pack retained artifact', id: 'pack', shell: 'pwsh', run: PACK_RUN },
 	{
 		name: 'Retain exact publication artifact',
@@ -161,7 +161,8 @@ const EXPECTED_SCRIPTS = {
 	"preflight": "svelte-adapter-uws-preflight",
 	"check:lockfile": "node scripts/check-lockfile.js",
 	"verify:dependencies": "npm run check:lockfile && npm ls --all && node scripts/check-dependency-audit.js",
-	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check",
+	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check && node scripts/verify-candidate.js",
+	"verify:candidate": "node scripts/verify-candidate.js",
 	"verify:release": "npm run verify:dependencies && npm run verify:pr && npm run test:integration",
 	"check:publish": "publint && attw --pack . --profile esm-only",
 	"preflight:postgres": "node scripts/check-postgres-support.js",

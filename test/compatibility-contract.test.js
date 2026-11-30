@@ -53,7 +53,7 @@ describe('installed adapter compatibility declaration', () => {
 		expect(identical(replaceBlocks(migration, renderMigrationBlocks(pkg)), migration), 'MIGRATION.md compatibility blocks are stale').toBe(true);
 		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-compatibility.js');
 		expect(pkg.scripts.pretest).toBe('npm run check');
-		expect(pkg.scripts.prepublishOnly).toBe('node scripts/check-compatibility.js --release && npm run check');
+		expect(pkg.scripts.prepublishOnly.split(' && ').slice(0, 2)).toEqual(['node scripts/check-compatibility.js --release', 'npm run check']);
 	});
 
 	it('reads only the columns it names, whatever else the file carries', () => {

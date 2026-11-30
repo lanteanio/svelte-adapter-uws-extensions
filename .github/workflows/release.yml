@@ -61,8 +61,8 @@ jobs:
       - name: Run the complete release verification contract
         run: npm run verify:release
 
-      - name: Run the publication lifecycle gate
-        run: npm run prepublishOnly
+      - name: Hold the publication version to its series
+        run: node scripts/check-compatibility.js --release
 
       - name: Pack retained artifact
         id: pack

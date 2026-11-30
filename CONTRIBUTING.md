@@ -81,6 +81,7 @@ Hosted jobs: `dependencies`, `external-links`, `backend`, `verify`, `publish`, `
 | `npm run gate:cross-repo` | `node scripts/cross-repo-gate.js` | Local |
 | `npm run oracle:real-cluster` | `node scripts/real-cluster-oracle.js` | Local |
 | `npm run smoke` | `node scripts/smoke.js` | Hosted |
+| `npm run verify:candidate` | `node scripts/verify-candidate.js` | Local |
 | `npm run verify:cluster` | `test:integration:cluster`, `test:integration:cluster-mirror` | Hosted |
 | `npm run verify:dependencies` | `check:lockfile` | Hosted |
 | `npm run verify:docs` | `check:documentation`, `check:links`, `check:format`, `check:contributor-map` | Local |
