@@ -3,6 +3,20 @@ import { createForgetStore } from '../../src/shared/forget-store.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 
 describe('composed erasure failure isolation', () => {
+	it.each([false, true])('preserves ordinary count records for every store name (partial failure: %s)', async partial => {
+		const failure = Object.assign(new Error('interrupted'), { removed: 3 });
+		const stores = {
+			['__proto__']: { purgeUser() { if (partial) throw failure; return 3; } },
+			constructor: { purgeUser() { return 5; } },
+			toString: { purgeUser() { return 0; } }
+		};
+		const result = await createForgetStore(stores).purgeUser(null, 'member').catch(error => error);
+		if (partial) expect(result.failures).toEqual([failure]);
+		const counts = partial ? result.partialCounts : result;
+		expect(Object.getPrototypeOf(counts)).toBe(Object.prototype);
+		expect(Object.entries(counts).sort()).toEqual([['__proto__', 3], ['constructor', 5], ['toString', 0]]);
+	});
+
 	it.each(['synchronous', 'asynchronous'])('collects every result after a %s store failure', async mode => {
 		const calls = [], cascade = { crdt: ['notes'] };
 		const failure = Object.assign(new Error('store unavailable'), { removed: 3 });

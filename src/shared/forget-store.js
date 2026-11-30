@@ -399,7 +399,7 @@ export function createForgetStore(stores, options) {
 			}
 			const settled = await Promise.allSettled(jobs);
 			/** @type {Record<string, number>} */
-			const counts = {};
+			const totals = Object.create(null);
 			/** @type {ForgetOwnerSuccession[]} */
 			const ownerSuccessions = [];
 			const presenceTopics = new Set();
@@ -418,7 +418,7 @@ export function createForgetStore(stores, options) {
 					// leg's name still contributes rather than being overwritten.
 					const total = typeof n === 'number' && n > 0 ? n
 						: (n && typeof n === 'object' ? Object.values(n).reduce((a, v) => a + (typeof v === 'number' && v > 0 ? v : 0), 0) : 0);
-					counts[name] = (counts[name] || 0) + total;
+					totals[name] = (totals[name] || 0) + total;
 					if (/** @type {any} */ (r.value).successions) {
 						ownerSuccessions.push(.../** @type {any} */ (r.value).successions);
 					}
@@ -448,9 +448,11 @@ export function createForgetStore(stores, options) {
 				}
 				if (Number.isSafeInteger(removed) && removed > 0) {
 					const name = entries[i][0];
-					counts[name] = (counts[name] || 0) + removed;
+					totals[name] = (totals[name] || 0) + removed;
 				}
 			}
+			// Spread defines own data properties for every store name, including __proto__.
+			const counts = { ...totals };
 			if (failures.length) {
 				const err = operationError('ERASURE_INCOMPLETE',
 					'createForgetStore: ' + failedUnits + ' of ' + (entries.length + (redis ? 2 : 0)) +
