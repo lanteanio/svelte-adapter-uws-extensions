@@ -4,6 +4,7 @@
 // in ratelimit-emergency.test.js; this file focuses on peek.)
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { inspect } from 'node:util';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createCompositeRateLimit } from '../../src/redis/ratelimit.js';
 import { createMetrics } from '../../src/prometheus/index.js';
@@ -258,5 +259,87 @@ describe('composite ratelimit connection keys', () => {
 		expect(new Set(suffixes).size).toBe(2);
 		expect(suffixes.filter((s) => s.endsWith(':1'))).toHaveLength(2);
 		expect(suffixes.filter((s) => s.endsWith(':2'))).toHaveLength(2);
+	});
+});
+
+describe('composite ratelimit keyBy results', () => {
+	const dims = (keyBy) => ({
+		account: { points: 2, interval: 60000, keyBy },
+		ip: { points: 100, interval: 60000, keyBy: 'ip' }
+	});
+	/** The key part of every bucket of one dimension, as stored. */
+	const stored = (client, dimension) => [...client._hashes.keys()]
+		.filter((k) => k.includes(':' + dimension + '\0'))
+		.map((k) => k.slice(k.indexOf('\0') + 1));
+
+	it('keys a number by its string form, so 42 and the string share a bucket', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims((ws) => ws.getUserData().user) });
+		expect((await composite.consume(mockWs({ user: 42, ip: '1.1.1.1' }))).remaining.account).toBe(1);
+		expect((await composite.consume(mockWs({ user: '42', ip: '1.1.1.2' }))).remaining.account).toBe(0);
+		expect(stored(client, 'account')).toEqual(['42']);
+	});
+
+	it('puts undefined and null in one no-key bucket, apart from the strings of those names', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims((ws) => ws.getUserData().user) });
+		expect((await composite.consume(mockWs({ user: undefined, ip: '1.1.1.1' }))).remaining.account).toBe(1);
+		expect((await composite.consume(mockWs({ user: null, ip: '1.1.1.2' }))).remaining.account).toBe(0);
+		// The allowance of callers without a key is spent; peek sees the same bucket.
+		expect(await composite.consume(mockWs({ ip: '1.1.1.3' }))).toMatchObject({ allowed: false, tripped: 'account' });
+		expect(await composite.peek(mockWs({ user: null, ip: '1.1.1.3' }))).toMatchObject({ allowed: false, tripped: 'account' });
+		// A caller keyed by the string has an allowance of its own.
+		expect((await composite.consume(mockWs({ user: 'undefined', ip: '1.1.1.4' }))).remaining.account).toBe(1);
+		expect((await composite.consume(mockWs({ user: 'null', ip: '1.1.1.5' }))).remaining.account).toBe(1);
+		expect(stored(client, 'account').sort()).toEqual(['\0no-key', 'null', 'undefined']);
+	});
+
+	it('keeps the no-key bucket of one tenant apart from another tenant\'s', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, {
+			dimensions: dims((ws) => ws.getUserData().user),
+			tenant: (ws) => ws.getUserData().org
+		});
+		await composite.consume(mockWs({ org: 'acme', ip: '1.1.1.1' }), 2);
+		expect((await composite.peek(mockWs({ org: 'acme', ip: '1.1.1.1' }))).allowed).toBe(false);
+		expect((await composite.peek(mockWs({ org: 'globex', ip: '1.1.1.1' }))).allowed).toBe(true);
+	});
+
+	it.each([
+		['an object', { id: 'u1' }, 'an object'],
+		['an array', ['u1'], 'an array'],
+		['a function', () => 'u1', 'a function'],
+		['a symbol', Symbol('u1'), 'a symbol']
+	])('refuses %s on consume and peek, naming the dimension and the kind of result', async (_label, key, kind) => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims(() => key) });
+		const message = "redis composite ratelimit: dimension 'account' keyBy must return a string (or a number) - got " + kind +
+			'. Join the parts into one string yourself, e.g. `${user}:${ip}`.';
+		await expect(composite.consume(mockWs({ ip: '1.1.1.1' }))).rejects.toThrow(message);
+		await expect(composite.peek(mockWs({ ip: '1.1.1.1' }))).rejects.toThrow(message);
+		// The refusal comes before the store: no dimension counted the call.
+		expect([...client._hashes.keys()]).toHaveLength(0);
+	});
+
+	it('names a refused result by its kind, so user data never reaches the error', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims((ws) => ws.getUserData()) });
+		const error = await composite.consume(mockWs({ userId: 'user-7', sessionToken: 'canary-session-0451' })).catch((e) => e);
+		expect(error).toBeInstanceOf(Error);
+		expect(error.message).toContain('- got an object.');
+		expect(inspect(error, { depth: 6 })).not.toMatch(/canary-session-0451|user-7/);
+	});
+
+	it('a refused result rejects with the local floor on and is not reported as a store failure', async () => {
+		const client = mockRedisClient('test-key:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims(() => ({})), localFloorOnStorageFailure: true });
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			await expect(composite.consume(mockWs({ ip: '1.1.1.1' }))).rejects.toThrow("dimension 'account' keyBy must return a string (or a number)");
+			await expect(composite.peek(mockWs({ ip: '1.1.1.1' }))).rejects.toThrow("dimension 'account' keyBy must return a string (or a number)");
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });

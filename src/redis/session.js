@@ -197,7 +197,8 @@ const validateOptions = defineOptions({
 	label: 'session',
 	types: 'DistributedSessionOptions in redis/session.d.ts'
 }, {
-	keyPrefix: option.known,
+	// Joined into every key: a number or an object would be used as its string form.
+	keyPrefix: option.string,
 	// Sent to Redis as PX / PEXPIRE.
 	ttlMs: wholeExpiry(),
 	// The adapter's session options, judged by the factory.
@@ -237,7 +238,7 @@ export function createDistributedSession(client, options = {}) {
 	if (!client || !client.redis) {
 		throw new Error('session: client (from createRedisClient) is required');
 	}
-	const keyPrefix = options.keyPrefix !== undefined ? String(options.keyPrefix) : DEFAULT_KEY_PREFIX;
+	const keyPrefix = options.keyPrefix !== undefined ? options.keyPrefix : DEFAULT_KEY_PREFIX;
 	// `ttl` is the adapter's session option and `ttlMs` this store's earlier
 	// name for it. A configuration shared with the in-memory store may carry
 	// both: they are accepted when they give the same lifetime, and two

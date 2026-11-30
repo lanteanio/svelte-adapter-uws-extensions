@@ -195,7 +195,10 @@ cursor and group lifetimes). Separately, a `console.warn` starting
 than what it said: a string flag read as its opposite (`autoMigrate: 'false'`
 still migrated), a string or zero lease fell back to the default, an interval
 above 2147483647 ms made Node fire the timer every millisecond, and a
-fractional Redis lifetime failed every write that set it. The
+fractional Redis lifetime failed every write that set it. A `keyPrefix` that
+is not a string was used as its string form by the lock, the session store,
+the connection registry and the topic broadcast, so `keyPrefix: 5` wrote keys
+under `5` and an object under `[object Object]`. The
 [changelog](CHANGELOG.md) lists every option. `undefined` and `null` are
 "not set", and a falsy `breaker` or `metrics` is still none. Options the
 adapter's in-memory presence, cursor, groups and rate-limit plugins also read
@@ -1221,6 +1224,28 @@ such as `__group:<name>` recovered on subscribe until that subscribe has
 landed; serve such topics through `resumeHook()`. A `replay` frame for a topic
 name outside printable ASCII needs `allowNonAsciiTopics`, as a wire subscribe
 to it does.
+
+### Composite rate limits refuse a `keyBy` result that names no caller
+
+**Symptom.** `consume()` and `peek()` of a `createCompositeRateLimit` reject
+with `redis composite ratelimit: dimension '<name>' keyBy must return a string
+(or a number) - got an object.` when that dimension's `keyBy` returns an
+object, an array, a function or a symbol. Callers for whom a `keyBy` returns
+`undefined` or `null` start once with a full allowance, and an earlier ban on
+them no longer applies.
+
+**Why.** The result was turned into a string, so every object shared the
+bucket `[object Object]`, one allowance for all of those callers, and
+`undefined` and `null` were metered together with the callers keyed by the
+strings `'undefined'` and `'null'`. A result is now keyed as `createRateLimit`
+keys it: a number by its string form, and `undefined` and `null` in one no-key
+bucket per dimension, apart from those two strings. The buckets they used
+before are not read again and expire on their own.
+
+**Action.** Return one string per caller from every dimension's `keyBy`,
+joining the parts yourself (`${tenant}:${user}`). `reset`, `ban` and `unban`
+called with the key `'undefined'` or `'null'` address the callers whose
+`keyBy` returns that string, so stop using them for callers without a key.
 
 ## 4. Silent behaviour changes to audit
 

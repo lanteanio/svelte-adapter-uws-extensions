@@ -40,6 +40,7 @@ import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { defineOptions, option } from '../shared/options.js';
+import { customKeyString } from './_ratelimit-key.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
 // moves to a fresh key space and old keys age out via TTL.
@@ -270,11 +271,14 @@ return out
  * @property {number} points - Budget per interval for this dimension. Positive integer.
  * @property {number} interval - Refill interval in milliseconds. Positive.
  * @property {number} [blockDuration=0] - Auto-ban duration (ms) when this dimension trips. 0 = no ban.
- * @property {'ip' | 'connection' | ((ws: any) => string)} keyBy - Key extraction for this
- *   dimension. REQUIRED per dimension: the whole point of a composite check is that each
- *   dimension counts along a different axis, so an accidental shared default would silently
- *   collapse the feature into one budget checked N times. A 'connection' bucket is scoped to
- *   the process that owns the socket: its key carries an identity drawn once per limiter.
+ * @property {'ip' | 'connection' | ((ws: any) => string | number | null | undefined)} keyBy - Key
+ *   extraction for this dimension. REQUIRED per dimension: the whole point of a composite check
+ *   is that each dimension counts along a different axis, so an accidental shared default would
+ *   silently collapse the feature into one budget checked N times. A 'connection' bucket is
+ *   scoped to the process that owns the socket: its key carries an identity drawn once per
+ *   limiter. A function's result is keyed as createRateLimit keys it: a number by its string
+ *   form, undefined and null in one no-key bucket of the dimension, and an object, function or
+ *   symbol makes consume() and peek() reject.
  */
 
 /**
@@ -329,7 +333,7 @@ export function createCompositeRateLimit(client, options) {
 	if (names.length > 8) {
 		throw new Error('redis composite ratelimit: at most 8 dimensions are supported per check');
 	}
-	/** @type {Array<{ name: string, points: number, interval: number, blockDuration: number, keyBy: any }>} */
+	/** @type {Array<{ name: string, points: number, interval: number, blockDuration: number, keyBy: any, keySurface: string }>} */
 	const dimList = [];
 	for (const name of names) {
 		if (!DIM_NAME_RE.test(name)) {
@@ -352,7 +356,11 @@ export function createCompositeRateLimit(client, options) {
 		if (d.keyBy !== 'ip' && d.keyBy !== 'connection' && typeof d.keyBy !== 'function') {
 			throw new Error(`redis composite ratelimit: dimension '${name}' keyBy is required ('ip', 'connection', or a function) - each dimension must count along its own axis`);
 		}
-		dimList.push({ name, points: d.points, interval: d.interval, blockDuration, keyBy: d.keyBy });
+		dimList.push({
+			name, points: d.points, interval: d.interval, blockDuration, keyBy: d.keyBy,
+			// How a refused keyBy result names this dimension.
+			keySurface: "redis composite ratelimit: dimension '" + name + "' keyBy"
+		});
 	}
 	const tenant = options.tenant;
 	if (tenant !== undefined && typeof tenant !== 'function') {
@@ -385,8 +393,15 @@ export function createCompositeRateLimit(client, options) {
 		? '__conn:' + randomBytes(8).toString('hex') + ':'
 		: '';
 	let connCounter = 0;
-	function resolveDimKey(keyBy, ws) {
-		if (typeof keyBy === 'function') return String(keyBy(ws));
+	function resolveDimKey(d, ws) {
+		const keyBy = d.keyBy;
+		if (typeof keyBy === 'function') {
+			// Keyed as the single-dimension limiter keys a custom result: a
+			// number by its string form, undefined and null in one no-key
+			// bucket of the dimension, an object, function or symbol refused.
+			const k = keyBy(ws);
+			return typeof k === 'string' ? k : customKeyString(k, d.keySurface);
+		}
 		if (keyBy === 'connection') {
 			let k = wsKeys.get(ws);
 			if (!k) {
@@ -549,7 +564,7 @@ export function createCompositeRateLimit(client, options) {
 				throw new Error('redis composite ratelimit: cost must be a positive integer');
 			}
 			const tenantId = tenant ? tenant(ws) : null;
-			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d.keyBy, ws)));
+			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d, ws)));
 
 			let verdict;
 			try {
@@ -601,7 +616,7 @@ export function createCompositeRateLimit(client, options) {
 				throw new Error('redis composite ratelimit: cost must be a positive integer');
 			}
 			const tenantId = tenant ? tenant(ws) : null;
-			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d.keyBy, ws)));
+			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d, ws)));
 			try {
 				const argv = [dimList.length, cost, emergencyScale.current()];
 				for (const d of dimList) argv.push(d.points, d.interval, d.blockDuration);

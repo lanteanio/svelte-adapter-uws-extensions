@@ -88,7 +88,8 @@ const validateOptions = defineOptions({
 	label: 'lock',
 	types: 'DistributedLockOptions in redis/lock.d.ts'
 }, {
-	keyPrefix: option.known,
+	// Joined into every key: a number or an object would be used as its string form.
+	keyPrefix: option.string,
 	// Sent to Redis as PX / PEXPIRE.
 	defaultTtlMs: wholeExpiry(),
 	// The retry sleep is this plus up to 25% jitter.
@@ -127,7 +128,7 @@ export function createDistributedLock(client, options = {}) {
 	if (!client || !client.redis) {
 		throw new Error('lock: client (from createRedisClient) is required');
 	}
-	const keyPrefix = options.keyPrefix !== undefined ? String(options.keyPrefix) : DEFAULT_KEY_PREFIX;
+	const keyPrefix = options.keyPrefix !== undefined ? options.keyPrefix : DEFAULT_KEY_PREFIX;
 	const defaultTtlMs = options.defaultTtlMs ?? DEFAULT_TTL_MS;
 	if (!Number.isFinite(defaultTtlMs) || defaultTtlMs < 1) {
 		throw new Error('lock: defaultTtlMs must be a positive number (ms)');

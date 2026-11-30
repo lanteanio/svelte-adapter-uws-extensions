@@ -186,15 +186,22 @@ const cases = [
 		],
 		[{ meta: null }, { onJoin: null }, { breaker: null }, { metrics: null }, { memberTtl: 1.5 }, { meta: {} }, { meta: Object.create(null) }]],
 	['createDistributedSession', (o) => createDistributedSession(redis, o), ['ttlms', 'ttlMs'],
-		[[{ ttlMs: 1500.5 }, whole('session: ttlMs')], [{ refreshOnGet: 'no' }, 'session: refreshOnGet must be true or false']],
-		[{ breaker: null }, { metrics: null }, { refreshOnGet: false }, { onLoadError: null }]],
+		[
+			[{ ttlMs: 1500.5 }, whole('session: ttlMs')],
+			[{ refreshOnGet: 'no' }, 'session: refreshOnGet must be true or false'],
+			[{ keyPrefix: 5 }, 'session: keyPrefix must be a string - got 5 (number).'],
+			[{ keyPrefix: { ns: 'app' } }, 'session: keyPrefix must be a string - got {"ns":"app"} (object).']
+		],
+		[{ breaker: null }, { metrics: null }, { refreshOnGet: false }, { onLoadError: null }, { keyPrefix: null }, { keyPrefix: 'app-sess:' }]],
 	['createConnectionRegistry', (o) => createConnectionRegistry(redis, { identify: () => null, ...o }), ['heartbaet', 'heartbeat'],
 		[
 			[{ ttl: 1.5 }, whole('registry: ttl')],
 			[{ heartbeat: MAX + 1 }, overflow('registry: heartbeat')],
-			[{ requestTimeoutMs: MAX + 1 }, overflow('registry: requestTimeoutMs')]
+			[{ requestTimeoutMs: MAX + 1 }, overflow('registry: requestTimeoutMs')],
+			[{ keyPrefix: 5 }, 'registry: keyPrefix must be a string - got 5 (number).'],
+			[{ keyPrefix: ['app:'] }, 'registry: keyPrefix must be a string - got ["app:"] (object).']
 		],
-		[{ breaker: null }, { metrics: null }, { keyPrefix: null }]],
+		[{ breaker: null }, { metrics: null }, { keyPrefix: null }, { keyPrefix: 'app:' }]],
 	['createLeader', (o) => createLeader(redis, o), ['leasems', 'leaseMs'],
 		[
 			[{ leaseMs: 30000.5 }, whole('leader: leaseMs')],
@@ -207,9 +214,11 @@ const cases = [
 			[{ defaultTtlMs: 1500.5 }, whole('lock: defaultTtlMs')],
 			[{ retryDelayMs: Math.floor(MAX / 1.25) + 1 }, overflow('lock: retryDelayMs')],
 			[{ heartbeatMs: MAX + 1 }, overflow('lock: heartbeatMs')],
-			[{ defaultTtlMs: 3 * MAX + 3 }, overflow('lock: defaultTtlMs')]
+			[{ defaultTtlMs: 3 * MAX + 3 }, overflow('lock: defaultTtlMs')],
+			[{ keyPrefix: 5 }, 'lock: keyPrefix must be a string - got 5 (number).'],
+			[{ keyPrefix: { ns: 'app' } }, 'lock: keyPrefix must be a string - got {"ns":"app"} (object).']
 		],
-		[{ breaker: null }, { metrics: null }, { defaultTtlMs: 3 * MAX + 3, heartbeatMs: 1000 }]],
+		[{ breaker: null }, { metrics: null }, { defaultTtlMs: 3 * MAX + 3, heartbeatMs: 1000 }, { keyPrefix: 'app-lock:' }]],
 	['createClockSkewSampler', (o) => createClockSkewSampler(redis, { immediate: false, ...o }), ['interval', 'intervalMs'],
 		[[{ intervalMs: MAX + 1 }, overflow('clock-skew: intervalMs')], [{ immediate: 'no' }, 'clock-skew: immediate must be true or false']],
 		[{ breaker: null }, { metrics: null }, { intervalMs: MAX }]],
@@ -258,9 +267,10 @@ const cases = [
 			[{ heartbeat: MAX + 1 }, overflow('topic-broadcast: heartbeat')],
 			[{ requestTimeoutMs: MAX + 1 }, overflow('topic-broadcast: requestTimeoutMs')],
 			[{ presenceTtlMs: -1 }, 'topic-broadcast: presenceTtlMs must be a number > 0'],
-			[{ onError: 'log' }, 'topic-broadcast: onError must be a function']
+			[{ onError: 'log' }, 'topic-broadcast: onError must be a function'],
+			[{ keyPrefix: 7 }, 'topic-broadcast: keyPrefix must be a string - got 7 (number).']
 		],
-		[{ heartbeat: 2500.5 }, { heartbeat: null }, { breaker: null }, { metrics: null }, { keyPrefix: null }]],
+		[{ heartbeat: 2500.5 }, { heartbeat: null }, { breaker: null }, { metrics: null }, { keyPrefix: null }, { keyPrefix: 'app:' }]],
 	['createRedisFence', (o) => createRedisFence(redis, o), ['keyprefix', 'keyPrefix'], [], [{}]],
 	['createFunctionLibrary', (o) => createFunctionLibrary(redis, '#!lua name=test', o), ['breakr', 'breaker'],
 		[[{ metrics: 1 }, 'redis functions: metrics must be an object (or omitted)']],

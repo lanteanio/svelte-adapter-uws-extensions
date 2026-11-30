@@ -28,7 +28,8 @@ import {
 import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency-scale.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { defineOptions, describeValue, option } from '../shared/options.js';
+import { defineOptions, option } from '../shared/options.js';
+import { customKeyString } from './_ratelimit-key.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
 export { createCompositeRateLimit } from './composite-ratelimit.js';
@@ -36,31 +37,6 @@ export { createCompositeRateLimit } from './composite-ratelimit.js';
 // Upper bound on in-process floor buckets so a keyed flood during an outage
 // cannot exhaust memory; least-recently-touched entries are evicted first.
 const FLOOR_MAX_ENTRIES = 10000;
-
-/**
- * The one bucket every `undefined` or `null` keyBy result shares - a caller
- * with no key, such as an anonymous user keyed by user id. Kept apart from the
- * strings `'undefined'` and `'null'`, which are ordinary keys.
- */
-const NO_KEY_BUCKET = '\0no-key';
-
-/**
- * The bucket key for a custom keyBy result that is not a string, as the
- * adapter's in-memory limiter keys it. A number, bigint or boolean is keyed by
- * its string form, so `42` and `'42'` share a bucket; `undefined` and `null`
- * share one bucket of their own. An object, a function or a symbol is refused:
- * its string form would put every such caller in one shared bucket.
- * @param {unknown} key
- * @returns {string}
- */
-function customKeyString(key) {
-	if (key === undefined || key === null) return NO_KEY_BUCKET;
-	if (typeof key !== 'object' && typeof key !== 'function' && typeof key !== 'symbol') return String(key);
-	throw new Error(
-		`redis ratelimit: keyBy must return a string (or a number) - got ${describeValue(key)} (${typeof key}). ` +
-		'Join the parts into one string yourself, e.g. `${user}:${ip}`.'
-	);
-}
 
 /**
  * @typedef {Object} FloorBucket

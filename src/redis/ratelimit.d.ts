@@ -197,8 +197,15 @@ export interface CompositeDimension {
 	 * as in `createRateLimit`: its key carries an identity drawn once per
 	 * `createCompositeRateLimit` call, so it is never shared with a
 	 * connection of another instance, worker or limiter.
+	 *
+	 * A function's result is keyed as `createRateLimit` keys it: a number by
+	 * its string form, so `42` and `'42'` share a bucket, and `undefined` and
+	 * `null` in one no-key bucket of the dimension, kept apart from the
+	 * strings `'undefined'` and `'null'`. An object, function or symbol result
+	 * makes `consume()` and `peek()` reject; join the parts into one string
+	 * yourself.
 	 */
-	keyBy: 'ip' | 'connection' | ((ws: any) => string);
+	keyBy: 'ip' | 'connection' | ((ws: any) => string | number | null | undefined);
 }
 
 export interface CompositeConsumeResult {

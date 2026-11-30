@@ -96,7 +96,8 @@ const validateOptions = defineOptions({
 	label: 'topic-broadcast',
 	types: 'TopicBroadcastOptions in redis/topic-broadcast.d.ts'
 }, {
-	keyPrefix: option.known,
+	// Joined into the channel and the presence key: a number or an object would be used as its string form.
+	keyPrefix: option.string,
 	// Both pace a timer: the presence refresh and the per-request deadline.
 	heartbeat: interval({ min: 0, exclusiveMin: true }),
 	requestTimeoutMs: interval({ min: 0, exclusiveMin: true }),
@@ -138,7 +139,7 @@ export function createTopicBroadcast(client, options = {}) {
 	// Stacks on the client's own keyPrefix (mirrors the connection registry) so
 	// two logical coordinators sharing one ioredis client can keep separate
 	// channels + presence sets.
-	const keyPrefix = options.keyPrefix == null ? '' : String(options.keyPrefix);
+	const keyPrefix = options.keyPrefix ?? '';
 	const channel = client.key(keyPrefix + 'topic-broadcast:events');
 	// Hash-tagged so ZADD / ZRANGEBYSCORE stay on one slot on a Cluster client.
 	const presenceKey = client.key(keyPrefix + '{topic-broadcast}:instances');

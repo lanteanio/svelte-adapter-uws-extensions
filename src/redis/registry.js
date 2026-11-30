@@ -182,7 +182,8 @@ const validateOptions = defineOptions({
 	identify: option.known,
 	attributes: option.known,
 	sessionIdentify: option.known,
-	keyPrefix: option.known,
+	// Joined into every key and channel: a number or an object would be used as its string form.
+	keyPrefix: option.string,
 	// Sent to Redis EXPIRE in seconds.
 	ttl: wholeExpiry({ unit: 'seconds' }),
 	heartbeat: timerCeiling(),
@@ -251,7 +252,7 @@ export function createConnectionRegistry(client, options) {
 	if (sessionIdentify !== undefined && typeof sessionIdentify !== 'function') {
 		throw new Error('registry: sessionIdentify must be a function returning a string sessionId or null');
 	}
-	const keyPrefix = options.keyPrefix == null ? '' : String(options.keyPrefix);
+	const keyPrefix = options.keyPrefix ?? '';
 	const ttl = options.ttl ?? DEFAULT_TTL_SEC;
 	if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl < 1) {
 		throw new Error('registry: ttl must be a positive number (seconds)');
