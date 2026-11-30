@@ -13,6 +13,7 @@ import { mockWs } from '../helpers/mock-ws.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
+import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 
 function diffsOf(platform) {
@@ -699,6 +700,22 @@ describe('redis presence', () => {
 
 			expect(statesOf(platform)).toHaveLength(1);
 			expect(await presence.count('room')).toBe(1); // observer not added
+		});
+
+		it('returns RATE_LIMITED and rolls back a refused observer at the subscription cap', async () => {
+			const observer = mockWs({ id: 'observer' });
+			const subscriptions = observer.getUserData()[WS_SUBSCRIPTIONS];
+			for (let i = subscriptions.size; subscriptions.size < 65536; i++) subscriptions.add('cap:' + i);
+			const subscribe = () => presence.hooks.subscribe(observer, '__presence:room', { platform });
+
+			expect(await subscribe()).toBe('RATE_LIMITED');
+			expect(observer.isSubscribed('__presence:room')).toBe(false);
+			expect(statesOf(platform)).toHaveLength(0);
+
+			subscriptions.clear();
+			expect(await subscribe()).toBeUndefined();
+			expect(observer.isSubscribed('__presence:room')).toBe(true);
+			expect(statesOf(platform)).toHaveLength(1);
 		});
 
 		it('close routes through leaveAll', async () => {

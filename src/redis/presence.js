@@ -1033,25 +1033,29 @@ export function createPresence(client, options = {}) {
 		}
 		settlePending();
 
+		let denial;
 		try {
-			if (!addWsSubscription(ws, presenceTopic)) throw operationError('SUBSCRIBE_DENIED', 'presence subscription refused');
-			emitTo(ws, presenceTopic, 'state', state, platform);
-		} catch {
-			const topics = syncObservers.get(ws);
-			if (topics && topics.has(topic)) {
-				topics.delete(topic);
-				if (topics.size === 0) syncObservers.delete(ws);
-				const count = (syncCounts.get(topic) || 1) - 1;
-				if (count <= 0) {
-					syncCounts.delete(topic);
-					if (!channelHeld(topic)) {
-						await unsubscribeFromTopic(topic);
-					}
-				} else {
-					syncCounts.set(topic, count);
+			if (addWsSubscription(ws, presenceTopic)) {
+				emitTo(ws, presenceTopic, 'state', state, platform);
+				return;
+			}
+			denial = 'RATE_LIMITED';
+		} catch { /* The socket closed while joining or receiving its roster. */ }
+		const observed = syncObservers.get(ws);
+		if (observed?.has(topic)) {
+			observed.delete(topic);
+			if (observed.size === 0) syncObservers.delete(ws);
+			const count = (syncCounts.get(topic) || 1) - 1;
+			if (count <= 0) {
+				syncCounts.delete(topic);
+				if (!channelHeld(topic)) {
+					await unsubscribeFromTopic(topic);
 				}
+			} else {
+				syncCounts.set(topic, count);
 			}
 		}
+		return denial;
 	}
 
 	/** @type {RedisPresenceTracker} */
