@@ -73,6 +73,7 @@ Operations reject with an `Error` whose `code` is:
 | `CAPACITY` | A new topic, while the namespace holds `maxTopics` marks. |
 | `EXHAUSTED` | The sequence reached 2^128-1. |
 | `CORRUPT` | A stored Redis value is not a canonical sequence. |
+| `REDIS_REPLICATION_CAPACITY` | The replicated writer refused the operation before execution because it reached its pending-write or byte budget. The caller can retry. |
 | `REPLICATION` | `durability: 'replicated'` and fewer than `minReplicas` replicas acknowledged the write. |
 
 Backend failures reject with the underlying client error. svelte-realtime keeps an aggregate closed after a failed advance until the same or a newer token is retried successfully, and reports `FORGET_INCOMPLETE` to the caller.

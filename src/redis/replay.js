@@ -33,7 +33,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
-import { createReplicatedWriter } from '../shared/replicated-writer.js';
+import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
@@ -396,6 +396,7 @@ export function createReplay(client, options = {}) {
 					}
 				}
 			} catch (err) {
+				if (err?.code === REPLICATION_CAPACITY) throw err;
 				if (localFanoutOnStorageFailure) {
 					mStorageFallbacks?.inc({ topic: mt(topic) });
 					if (!warnedStorageFallback) {

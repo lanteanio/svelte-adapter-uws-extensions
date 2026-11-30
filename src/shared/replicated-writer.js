@@ -21,8 +21,9 @@
 import { createHash } from 'node:crypto';
 import { isCluster, keySlot } from './cluster.js';
 import { setTimer, microtask } from './runtime.js';
-import { MAX_REDIS_PIPELINE_COMMANDS } from './caps.js';
-import { ConnectionError } from './errors.js';
+import { MAX_REDIS_PIPELINE_COMMANDS, MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
+import { ConnectionError, operationError } from './errors.js';
+import { guardBreaker } from './breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
@@ -42,6 +43,23 @@ const WAIT_DEADLINE_MARGIN_MS = 5000;
 
 /** Writes in one pipeline; the WAIT behind them takes the last place. */
 const MAX_WRITES_PER_PIPELINE = MAX_REDIS_PIPELINE_COMMANDS - 1;
+
+// One owner may retain two full batches. The store-wide budget remains in
+// force while requests are in a pipeline, waiting to send, or redirected.
+const MAX_WRITES_PER_OWNER = 2 * MAX_WRITES_PER_PIPELINE;
+const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
+export const REPLICATION_CAPACITY = 'REDIS_REPLICATION_CAPACITY';
+
+function capacityError() {
+	return operationError(REPLICATION_CAPACITY, 'redis: replicated write capacity exceeded', RangeError);
+}
+
+/** @param {Array<string | number>} parts */
+function argumentBytes(parts) {
+	let bytes = 0;
+	for (const part of parts) bytes += typeof part === 'string' ? Buffer.byteLength(part) : 8;
+	return bytes;
+}
 
 /** The refusal ioredis gives, before writing anything, for a pipeline split across nodes. */
 const SPLIT_PIPELINE = 'All keys in the pipeline should belong to the same slots allocation group';
@@ -79,6 +97,7 @@ function messageOf(err) {
 
 /**
  * @typedef {Object} PendingWrite
+ * @property {{ retained: number } | null} owner - Current owner's admission, also held in flight.
  * @property {string} script
  * @property {string[]} keys
  * @property {Array<string | number>} args
@@ -112,7 +131,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	// command.
 	const deadline = timeoutMs + WAIT_DEADLINE_MARGIN_MS;
 	/** @type {Record<string, unknown>} */
-	const connectionOptions = { commandTimeout: deadline, autoResendUnfulfilledCommands: false };
+	const connectionOptions = { commandTimeout: deadline, autoResendUnfulfilledCommands: false, reconnectOnError: null };
 	const socketTimeout = onCluster ? shared.options?.redisOptions?.socketTimeout : shared.options?.socketTimeout;
 	if (typeof socketTimeout === 'number' && socketTimeout > 0 && socketTimeout < deadline) connectionOptions.socketTimeout = deadline;
 
@@ -156,7 +175,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (onCluster) {
 				if (shared.status === 'end') throw new ConnectionError('redis', 'client is shut down');
 				closeAskConnections();
-				conn = shared.duplicate([], { redisOptions: { ...shared.options?.redisOptions, ...connectionOptions } });
+				// A Cluster pipeline has its own lost-connection retry in
+				// addition to the node's resend setting. A missing reply
+				// cannot establish whether a non-idempotent script executed.
+				conn = shared.duplicate([], { retryDelayOnFailover: 0, redisOptions: { ...shared.options?.redisOptions, ...connectionOptions } });
 			} else {
 				conn = client.duplicate(connectionOptions);
 			}
@@ -177,8 +199,9 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	/** @type {Set<string>} */
 	const sent = new Set();
 
-	/** @type {Map<string, { busy: boolean, queue: PendingWrite[] }>} */
+	/** @type {Map<string, { busy: boolean, retained: number, queue: PendingWrite[] }>} */
 	const groups = new Map();
+	let outstanding = 0, retainedBytes = 0;
 
 	/** The key prefix the Cluster client adds, which its node connections may not. */
 	function clusterPrefix(conn) {
@@ -212,8 +235,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		}
 		let group = groups.get(id);
 		if (!group) {
-			group = { busy: false, queue: [] };
+			group = { busy: false, retained: 0, queue: [] };
 			groups.set(id, group);
+		}
+		if (group !== write.owner) {
+			if (group.retained >= MAX_WRITES_PER_OWNER) {
+				write.reject(capacityError());
+				return;
+			}
+			if (write.owner) write.owner.retained--;
+			group.retained++;
+			write.owner = group;
 		}
 		if (first) group.queue.unshift(write);
 		else group.queue.push(write);
@@ -227,18 +259,18 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	/**
 	 * @param {string} id
-	 * @param {{ busy: boolean, queue: PendingWrite[] }} group
+	 * @param {{ busy: boolean, retained: number, queue: PendingWrite[] }} group
 	 */
 	async function drain(id, group) {
 		try {
 			while (group.queue.length > 0) {
 				const batch = id.startsWith('ask:') ? group.queue.splice(0, 1) : group.queue.splice(0, MAX_WRITES_PER_PIPELINE);
-				await flush(batch);
+				try {
+					await flush(batch);
+				} catch (err) {
+					for (const write of batch) write.reject(err);
+				}
 			}
-		} catch (err) {
-			// flush settles its own batch; anything still queued here is
-			// settled the same way rather than left waiting forever.
-			for (const write of group.queue.splice(0)) write.reject(err);
 		} finally {
 			group.busy = false;
 			if (group.queue.length === 0 && groups.get(id) === group) groups.delete(id);
@@ -314,12 +346,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 			pipe.wait(minReplicas, timeoutMs);
 			results = await pipe.exec();
+			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
 			if (ask !== null) results = results.slice(1);
 		} catch (err) {
 			// The slot map moved between grouping and sending; nothing was
 			// written, so group each write again on the new map.
 			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
-				for (let i = batch.length - 1; i >= 0; i--) enqueue(batch[i], true);
+				for (let i = batch.length - 1; i >= 0; i--) {
+					const write = batch[i];
+					if (++write.attempts < maxAttempts) enqueue(write, true);
+					else write.reject(err);
+				}
 				return;
 			}
 			for (const write of batch) write.reject(err);
@@ -379,8 +416,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		 * @returns {Promise<ReplicatedOutcome>}
 		 */
 		async run(b, script, keys, args, wrote) {
-			b?.guard();
-			let outcome;
+			const cancelProbe = guardBreaker(b);
+			const bytes = argumentBytes(keys) + argumentBytes(args);
+			// Preserve an individually valid large write on an idle store, but it
+			// cannot accumulate any backlog. Scripts are shared module constants.
+			if (outstanding >= MAX_REDIS_QUEUED_COMMANDS || (outstanding > 0 && retainedBytes + bytes > MAX_RETAINED_BYTES)) {
+				cancelProbe();
+				throw capacityError();
+			}
+			outstanding++;
+			retainedBytes += bytes;
+			let write, outcome;
 			try {
 				// Keys on more than one slot are refused for this write alone,
 				// as the server would refuse the script, rather than letting the
@@ -393,11 +439,17 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					}
 				}
 				outcome = await new Promise((resolve, reject) => {
-					enqueue({ script, keys, args, body: !sent.has(script), attempts: 0, ask: null, resolve, reject });
+					write = { script, keys, args, body: !sent.has(script), attempts: 0, ask: null, owner: null, resolve, reject };
+					enqueue(write);
 				});
 			} catch (err) {
-				b?.failure(err);
+				if (err?.code === REPLICATION_CAPACITY) cancelProbe();
+				else b?.failure(err);
 				throw withoutCommandData(err);
+			} finally {
+				if (write?.owner) write.owner.retained--;
+				outstanding--;
+				retainedBytes -= bytes;
 			}
 			const didWrite = wrote(outcome.reply);
 			if (didWrite && outcome.waitError) b?.failure(outcome.waitError);

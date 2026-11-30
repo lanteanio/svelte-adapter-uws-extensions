@@ -1104,6 +1104,66 @@ describe('redis replay', () => {
 			})).toThrow('non-negative integer');
 		});
 
+		it.each(['sortedset', 'stream'])('bounds admitted %s publishes while a writer is awaiting WAIT', async (storage) => {
+			const waits = stubReplicatedConnections(client);
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const store = createReplay(client, {
+				storage, durability: 'replicated', localFanoutOnStorageFailure: true, breaker
+			});
+			const send = (n) => store.publish(platform, 'chat', 'change', n);
+			await send(-1);
+			const entered = Promise.withResolvers();
+			const hold = Promise.withResolvers();
+			waits.impl = () => { entered.resolve(); return hold.promise; };
+			const first = send(0);
+			await entered.promise;
+			const admitted = Array.from({ length: 509 }, (_, i) => send(i + 1));
+			const refused = send(510).then(() => null, (err) => err);
+			const overloaded = [refused];
+			if (storage === 'stream') {
+				overloaded.push(store.publishIdempotent(platform, 'chat', 'change', 511, {
+					producerId: 'owner', requestId: 'saturated'
+				}).then(() => null, (err) => err));
+			}
+			let errors;
+			try {
+				errors = await Promise.race([Promise.all(overloaded), new Promise((resolve) => setImmediate(() => resolve([])))]);
+				expect(platform.published).toHaveLength(1);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				waits.impl = null;
+				hold.resolve(1);
+				await Promise.all([first, ...admitted, ...overloaded]);
+			}
+			expect(errors).toHaveLength(overloaded.length);
+			for (const err of errors) expect(err).toMatchObject({ name: 'RangeError', code: 'REDIS_REPLICATION_CAPACITY' });
+			await send(512);
+			expect(await store.seq('chat')).toBe(512);
+			expect(platform.published).toHaveLength(512);
+			breaker.destroy();
+		});
+
+		it('counts serialized bytes in flight and releases the budget after a failed WAIT', async () => {
+			const waits = stubReplicatedConnections(client);
+			const store = createReplay(client, { durability: 'replicated', maxDataBytes: 12 * 1024 * 1024 });
+			await store.publish(platform, 'chat', 'change', 'warm');
+			const entered = Promise.withResolvers();
+			const hold = Promise.withResolvers();
+			waits.impl = () => { entered.resolve(); return hold.promise; };
+			// A single request exceeding the shared backlog budget still fits on an idle writer.
+			const big = store.publish(platform, 'chat', 'change', 'a'.repeat(9 * 1024 * 1024)).catch((err) => err);
+			await entered.promise;
+			const next = store.publish(platform, 'chat', 'change', 'later').catch((err) => err);
+			const immediate = await Promise.race([next, new Promise((resolve) => setImmediate(() => resolve(null)))]);
+			waits.impl = null;
+			hold.reject(new Error('WAIT reply lost'));
+			expect(await big).toBeInstanceOf(Error);
+			await next;
+			expect(immediate).toMatchObject({ code: 'REDIS_REPLICATION_CAPACITY' });
+			await store.publish(platform, 'chat', 'change', 'resumed');
+			expect(await store.seq('chat')).toBe(3);
+		});
+
 		it('opens no connection and runs no WAIT when durability is unset', async () => {
 			const conns = stubReplicatedConnections(client);
 			let sharedWaits = 0;
@@ -1146,7 +1206,8 @@ describe('redis replay', () => {
 			expect(conns.connections[0].overrides).toEqual({
 				commandTimeout: 5800,
 				socketTimeout: 5800,
-				autoResendUnfulfilledCommands: false
+				autoResendUnfulfilledCommands: false,
+				reconnectOnError: null
 			});
 		});
 
@@ -1163,8 +1224,9 @@ describe('redis replay', () => {
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
 			expect(calls).toHaveLength(1);
+			expect(calls[0][1].retryDelayOnFailover).toBe(0);
 			expect(calls[0][1].redisOptions).toEqual({
-				password: 'x', commandTimeout: 5800, socketTimeout: 5800, autoResendUnfulfilledCommands: false
+				password: 'x', commandTimeout: 5800, socketTimeout: 5800, autoResendUnfulfilledCommands: false, reconnectOnError: null
 			});
 		});
 

@@ -75,10 +75,18 @@ describe.each([
 
 	beforeAll(async () => {
 		ctrl = clusterClient();
-		await ctrl.cluster('INFO');
-		const byId = new Map();
-		for (const node of ctrl.nodes('all')) byId.set(await node.cluster('MYID'), node);
-		const slots = await ctrl.cluster('SLOTS');
+		// A fresh Cluster can accept traffic before every replica appears in
+		// CLUSTER SLOTS and ioredis's node pool. WAIT tests require both views.
+		const deadline = Date.now() + 15000;
+		let slots, byId;
+		do {
+			slots = await ctrl.cluster('SLOTS');
+			await new Promise((resolve) => ctrl.refreshSlotsCache(resolve));
+			byId = new Map();
+			for (const node of ctrl.nodes('all')) byId.set(await node.cluster('MYID'), node);
+			if (slots.length && slots.every((s) => s[3] && byId.has(s[2][2]) && byId.has(s[3][2]))) break;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		} while (Date.now() < deadline);
 		addrById = new Map(slots.map((e) => [e[2][2], { host: e[2][0], port: Number(e[2][1]) }]));
 		masters = [];
 		for (const entry of slots) {
@@ -125,6 +133,51 @@ describe.each([
 						.toBe(masters[i] === target ? 1 : 0);
 				}
 			}
+		}
+	});
+
+	it('does not repeat a non-idempotent publish when its successful pipeline replies are lost', async () => {
+		const cluster = clusterClient();
+		const probe = clusterReplayClient(cluster);
+		const duplicate = cluster.duplicate.bind(cluster);
+		let dropping = false;
+		const lost = [];
+		// Let Redis execute both commands. Replace only the first two replies at
+		// the input of ioredis's real Pipeline.fillResult, which decides whether
+		// to resend the pipeline on failover. A retry sees the real server reply.
+		cluster.duplicate = (...args) => {
+			const owned = duplicate(...args);
+			const pipeline = owned.pipeline.bind(owned);
+			owned.pipeline = (...parts) => {
+				const pipe = pipeline(...parts);
+				const fill = pipe.fillResult.bind(pipe);
+				pipe.fillResult = (reply, position) => {
+					if (dropping && !reply[0]) {
+						lost.push(pipe._queue[position].name);
+						if (lost.length === 2) dropping = false;
+						return fill([new Error('Connection is closed.')], position);
+					}
+					return fill(reply, position);
+				};
+				return pipe;
+			};
+			return owned;
+		};
+		try {
+			const store = createReplay(probe, { ...storage, durability: 'replicated', minReplicas: 1, replicationTimeoutMs: TIMEOUT_MS });
+			const topic = name + '-lost-reply';
+			const local = mockPlatform();
+			await store.publish(local, topic, 'event', { warm: true });
+			const before = await store.seq(topic);
+			dropping = true;
+			const result = await store.publish(local, topic, 'event', { applied: true }).then(() => null, (err) => err);
+			expect(lost).toEqual(['evalsha', 'wait']);
+			expect(await store.seq(topic)).toBe(before + 1);
+			expect((await store.since(topic, before)).map((item) => item.data)).toEqual([{ applied: true }]);
+			expect(result?.message).toContain('Connection is closed.');
+			expect(local.published).toHaveLength(1);
+		} finally {
+			await probe.quit();
 		}
 	});
 

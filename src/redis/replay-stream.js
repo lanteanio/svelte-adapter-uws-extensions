@@ -24,7 +24,7 @@ import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
-import { createReplicatedWriter } from '../shared/replicated-writer.js';
+import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
@@ -507,6 +507,7 @@ export function createStreamReplay(client, options = {}) {
 					}
 				}
 			} catch (err) {
+				if (err?.code === REPLICATION_CAPACITY) throw err;
 				throw new ReplayStorageError('publishIdempotent', err);
 			}
 			const isDuplicate = Number(result[0]) === 1;
@@ -581,6 +582,7 @@ export function createStreamReplay(client, options = {}) {
 					}
 				}
 			} catch (err) {
+				if (err?.code === REPLICATION_CAPACITY) throw err;
 				if (localFanoutOnStorageFailure) {
 					mStorageFallbacks?.inc({ topic: mt(topic) });
 					if (!warnedStorageFallback) {

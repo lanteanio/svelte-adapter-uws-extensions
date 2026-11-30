@@ -23,9 +23,12 @@
 | At least `minReplicas` replicas acknowledged | resolves | yes, with the stored seq | success | `replay_replications_total` |
 | Fewer replicas acknowledged within `replicationTimeoutMs` | throws `ReplicationTimeoutError` (`ack`, `minReplicas`, `timeoutMs`) | no | success | `replay_replication_timeouts_total` |
 | The `WAIT` itself failed (connection lost, command deadline) | throws the `WAIT` error as it is | no | one failure | - |
+| The writer reached its local capacity | throws a `RangeError` with code `REDIS_REPLICATION_CAPACITY` | no, including with local fallback enabled | unchanged | - |
 | The script failed | throws `ReplayStorageError`, or falls back to local fanout under `localFanoutOnStorageFailure` | only on that fallback | one failure | - |
 
 In the first three rows the entry is stored on the master: other instances replay it, and only the local broadcast is held back. That is why a failed `WAIT` never takes the `localFanoutOnStorageFailure` fallback, which exists for writes that did not reach storage.
+
+A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic pipeline replay on failover. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
 
 ## Idempotent publish
 
@@ -34,3 +37,5 @@ A `publishIdempotent` retry that the dedup cache answers wrote nothing, so a `WA
 ## Cost and operations
 
 - One more Redis connection per store created with `durability: 'replicated'` (one per master on a Cluster). Count it against `maxclients`. A Redis ACL user restricted by command needs `EVAL`, `EVALSHA` and `WAIT`, `INCRBY` for the idempotent retry above, and on a Cluster `ASKING` for writes to a slot being migrated.
+
+- Per store, up to 510 queued and in-flight writes can target one owner and up to 4,096 can target all owners combined. Their keys and serialized arguments share an 8 MiB budget. An individually valid larger write can proceed alone on an idle store. Capacity returns when a write settles. A capacity refusal occurs before the publish script writes the entry, so the caller can retry it.

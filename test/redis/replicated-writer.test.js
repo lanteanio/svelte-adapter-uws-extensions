@@ -1,0 +1,74 @@
+﻿import { describe, expect, it } from 'vitest';
+import { keySlot } from '../../src/shared/cluster.js';
+import { createReplicatedWriter } from '../../src/shared/replicated-writer.js';
+
+function routedWriter(exec, maxRedirections = 3) {
+	const keys = Array.from({ length: 10 }, (_, i) => 'replicated-' + i);
+	const slots = [];
+	for (const key of keys) slots[keySlot(key)] = ['master-' + key];
+	const owned = {
+		status: 'ready', slots, on() {},
+		pipeline() {
+			const batch = [];
+			return {
+				eval(_script, _count, key) { batch.push(key); },
+				evalsha(_sha, _count, key) { batch.push(key); },
+				wait() {},
+				exec() { return exec(batch); }
+			};
+		}
+	};
+	const redis = { status: 'ready', options: { maxRedirections }, nodes: () => [], duplicate: () => owned };
+	const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
+	return { keys, run: (key) => writer.run(undefined, 'return 1', [key], [], () => true) };
+}
+
+const replies = (batch) => [...batch.map(() => [null, 1]), [null, 1]];
+
+describe('replicated writer admission across cluster owners', () => {
+	it('leaves other owners available and counts pending writes across the store', async () => {
+		const gate = Promise.withResolvers();
+		let blocking = true;
+		const { keys, run } = routedWriter(async (batch) => {
+			if (blocking && batch[0] !== keys[9]) await gate.promise;
+			return replies(batch);
+		});
+		const admitted = [];
+		// Saturation of one owner leaves room for a different master.
+		for (let i = 0; i < 510; i++) admitted.push(run(keys[0]));
+		const atOwner = run(keys[0]).catch((err) => err);
+		expect((await run(keys[9])).reply).toBe(1);
+		// Fill the remaining 3,586 global reservations over eight masters, all
+		// below their owner cap. Even a free master now reaches the store cap.
+		for (let i = 0; i < 3586; i++) admitted.push(run(keys[1 + i % 8]));
+		const atStore = run(keys[9]).catch((err) => err);
+		const observed = await Promise.race([
+			Promise.all([atOwner, atStore]), new Promise((resolve) => setImmediate(() => resolve([])))
+		]);
+		blocking = false;
+		gate.resolve();
+		await Promise.all([...admitted, atOwner, atStore]);
+		expect(observed).toHaveLength(2);
+		for (const err of observed) expect(err).toMatchObject({ name: 'RangeError', code: 'REDIS_REPLICATION_CAPACITY' });
+		expect((await run(keys[0])).reply).toBe(1);
+	});
+
+	it('settles every write when a pipeline returns no replies or is repeatedly refused before sending', async () => {
+		let mode = 'split';
+		let flushes = 0;
+		const { keys, run } = routedWriter(async (batch) => {
+			flushes++;
+			if (mode === 'split') throw new Error('All keys in the pipeline should belong to the same slots allocation group');
+			if (mode === 'empty') return null;
+			return replies(batch);
+		});
+		const split = await Promise.allSettled([run(keys[0]), run(keys[0])]);
+		expect(split.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+		expect(flushes).toBe(3);
+		mode = 'empty';
+		await expect(run(keys[0])).rejects.toThrow('no replies');
+		mode = 'ok';
+		expect((await run(keys[0])).reply).toBe(1);
+	});
+});
+
