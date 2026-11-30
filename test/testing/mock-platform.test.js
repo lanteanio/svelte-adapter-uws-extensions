@@ -263,6 +263,24 @@ describe('mockPlatform and the adapter test platform contract', () => {
 	});
 });
 
+describe('mockPlatform.authorizeWireSubscribe', () => {
+	it('keeps strict wire subscription authorization armed on this platform', () => {
+		const p = mockPlatform();
+		expect(() => p.authorizeWireSubscribe(null)).toThrow(TypeError);
+		expect(p.wireSubscribeAuthorized).toBe(false);
+		expect(p.authorizeWireSubscribe()).toBe('legacy');
+		expect(p.wireSubscribeAuthorized).toBe(true);
+		expect(p.authorizeWireSubscribe('strict')).toBe('strict');
+		expect(() => p.authorizeWireSubscribe('other')).toThrow(TypeError);
+		expect(p.authorizeWireSubscribe('legacy')).toBe('strict');
+		expect(p.authorizeWireSubscribe()).toBe('strict');
+		expect(mockPlatform().authorizeWireSubscribe()).toBe('legacy');
+		p.reset();
+		expect(p.wireSubscribeAuthorized).toBe(false);
+		expect(p.authorizeWireSubscribe()).toBe('legacy');
+	});
+});
+
 describe('mockPlatform.processId', () => {
 	it('is a UUID, stable, and distinct per mock', () => {
 		const a = mockPlatform();

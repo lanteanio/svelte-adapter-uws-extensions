@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The test platform's `authorizeWireSubscribe()` returns the active policy. After a call with `'strict'`, subsequent calls on that mock return `'strict'` until `reset()`.
+
 - **`redis/registry` no longer loads the adapter's testing entry.** The connection registry read the adapter's session id slot through a symbol imported from `svelte-adapter-uws/testing`, so every process that loaded the registry also resolved the adapter's test server and its module graph. It now reads the id with `connectionSessionId` from `svelte-adapter-uws/connection`, which imports nothing. Only `svelte-adapter-uws-extensions/testing` and `svelte-adapter-uws-extensions/sim` load the testing entry.
 - The README's per-tenant LISTEN channel example is a name `createNotifyBridge` accepts. It showed a dash and a colon, which the bridge refuses at construction.
 - Composed erasure reports numeric counts for stores named `__proto__`, `constructor`, or any other object property, including counts committed before a store failed.

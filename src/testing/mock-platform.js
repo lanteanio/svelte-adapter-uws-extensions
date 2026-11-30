@@ -62,6 +62,7 @@ export function mockPlatform() {
 	const grants = new WeakMap();
 	const epochs = new Map();
 	const gameSequences = new Map();
+	let strictWireSubscribe = false;
 	// Set by a member that already took the value's JSON form while it records
 	// through `publish`, so a value's `toJSON` runs once per call, as on the
 	// adapter. Kept here rather than passed as an argument: `publish` is a
@@ -470,8 +471,14 @@ export function mockPlatform() {
 			p.checkedSubscribe.push({ ws, topic, options });
 			return p.checkSubscribeDenial;
 		},
-		authorizeWireSubscribe() {
+		/** @param {'legacy' | 'strict'} [mode] */
+		authorizeWireSubscribe(mode = 'legacy') {
+			if (mode !== 'legacy' && mode !== 'strict') {
+				throw new TypeError("authorizeWireSubscribe mode must be 'legacy' or 'strict'");
+			}
 			p.wireSubscribeAuthorized = true;
+			if (mode === 'strict') strictWireSubscribe = true;
+			return strictWireSubscribe ? 'strict' : 'legacy';
 		},
 		// The adapter's scoped helpers: options forwarded, counters default to 1,
 		// each returns the publish result.
@@ -511,6 +518,7 @@ export function mockPlatform() {
 			p.unsubscribed.length = 0;
 			p.checkedSubscribe.length = 0;
 			p.wireSubscribeAuthorized = false;
+			strictWireSubscribe = false;
 		}
 	};
 	return p;
