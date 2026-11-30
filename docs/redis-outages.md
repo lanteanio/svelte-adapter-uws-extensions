@@ -258,3 +258,64 @@ forget store's `failures` too), and the rejections of the session store,
 `registry.request()` and the replicated writes of replay buffers and the
 aggregate generation store. When something had to be removed the caller
 receives a copy of the same class, and the original error otherwise.
+
+## Gap notices after lost pub/sub delivery
+
+Both buses also raise the adapter's reserved `__realtime.gap` event (section
+4.1 of its PROTOCOL.md) on each application topic whose subscribers may have
+missed frames. The notice is an ordinary envelope on the topic itself,
+`{ topic, event: '__realtime.gap', data: { source, reason }, j }`, without a
+`seq`. A svelte-realtime stream on that topic drops its resume offsets and
+loads its state again on its own, at a random moment inside the `j` window; a
+client that does not implement the event ignores it. `source` is
+`redis-pubsub` or `redis-sharded-pubsub`. A bus needs neither a `breaker` nor a
+`systemChannel` for it, and the `recovered` events above are unchanged.
+
+- **This instance missed frames** (`reason: 'reconnected'`): its subscriber
+  connection dropped and restored its channels, or activation failed before it
+  succeeded. One second after delivery is back, the instance publishes the
+  notice to its own subscribers only (`relay: false`, `seq: false`), 256
+  topics per timer turn. The pub/sub bus carries every topic on one channel,
+  so it notifies every application topic a local connection holds; the
+  platform does not list its topics, so the bus reads them from the
+  connections through `platform.sendTo` with a filter that matches none, and
+  on a platform without `sendTo` it raises no notice. The sharded bus notifies
+  the topics it follows that have local subscribers: all of them after its
+  standalone subscriber reconnected, and on a Cluster the ones on the shard
+  channels it had to subscribe again. The `j` window is 1 ms per local
+  subscriber of the topic, up to 2 seconds. Losses that arrive during the
+  second merge into the same round, and two rounds are at least ten seconds
+  apart, so a subscriber that keeps reconnecting, or any number of instances
+  reporting one topic, makes each client reload it at most once in ten
+  seconds. A notice the platform refuses (`publish`
+  returns `false`, as under an egress ceiling) is offered again after 1, 2, 4
+  and 8 seconds, unless a newer loss starts the next round first.
+- **This instance's relay did not reach Redis** (`reason: 'relay-dropped'`):
+  the relay queue or the envelope bound refused the envelope, the breaker was
+  open, or the publish failed. Its own subscribers were served, so it
+  publishes nothing locally. It remembers the topics and, one second after
+  the first loss, relays one notice per topic to the other instances and
+  workers. Each of them then owes that topic a notice and publishes it in its
+  own next round, as above: to its own subscribers of the topic only, once
+  per round however many instances named it, with the `j` window sized to
+  its own subscribers, and it relays nothing in turn. An instance on an
+  earlier release delivers the relayed notice as it arrives, with a 2 second
+  window. A notice Redis does not take waits twice as long before the next
+  attempt, up to 30 seconds, until it goes out. On a bus with a breaker that
+  never opened, a notice that goes out is also the successful relay the
+  `recovered` request above waits for. The set is bounded so that a
+  long outage cannot grow it: it holds 8192 topics between two attempts, as
+  many as the relay queue holds envelopes, and a drop on a further topic is
+  counted in the relay drop metrics only. A receiving instance holds as many
+  named topics for one round; named more, it notifies every topic it
+  delivers that has local subscribers. A `publishBatched` call the queue
+  refuses throws before local delivery and loses nothing, so it raises none.
+
+A `__`-prefixed topic never gets a notice: its consumer is a plugin that
+re-establishes its own state. The notice is ephemeral, as the adapter defines
+it: a client that was disconnected while it went out loads fresh state when
+it reconnects, or validates its resume offsets against the replay store. A
+`__realtime.gap` event with another `source`, such as one an application or a
+database bridge publishes through the wrapped platform, is relayed and
+delivered like any other event. Whoever can publish on the bus channel can
+send either kind; a notice makes clients reload and grants nothing.

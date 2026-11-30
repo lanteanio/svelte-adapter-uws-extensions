@@ -40,6 +40,8 @@ for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createS
 		const a = factory(client, { ...options, breaker: breakerA });
 		const b = factory(admin, { ...options, breaker: breakerB });
 		const platformA = mockPlatform(), platformB = mockPlatform();
+		// B has two local subscribers of the topic.
+		platformB.subscribers = (topic) => (topic === 'room' ? 2 : 0);
 		try {
 			await a.activate(platformA);
 			await b.activate(platformB);
@@ -74,6 +76,16 @@ for (const [name, factory] of [['pub/sub', createPubSubBus], ['sharded', createS
 				expect(refetches(platformA).length).toBeGreaterThan(0);
 				expect(refetches(platformB)).toHaveLength(1);
 			}, { timeout: 30000, interval: 100 });
+			// The topic A could not relay gets a gap notice on B, where its
+			// subscribers missed the message; A retries it with a backoff.
+			await vi.waitFor(() => {
+				expect(platformB.published.filter((f) => f.event === '__realtime.gap')).toEqual([{
+					topic: 'room',
+					event: '__realtime.gap',
+					data: { source: name === 'sharded' ? 'redis-sharded-pubsub' : 'redis-pubsub', reason: 'relay-dropped' },
+					options: { relay: false, seq: false, jitterMs: 2 }
+				}]);
+			}, { timeout: 20000, interval: 100 });
 
 			// Both sides lost the other's message during the partition.
 			expect(data(platformA, 'room')).not.toContain('from-b');

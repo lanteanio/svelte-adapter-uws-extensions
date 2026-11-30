@@ -37,6 +37,7 @@ import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
+import { createGapNotices, GAP_EVENT } from './_gap-notices.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -81,6 +82,9 @@ const HEALTH_TOPIC = '__realtime';
 
 // How an activation step's race against deactivate() ended.
 const CANCELLED = Symbol('cancelled');
+
+// What a gap notice of this bus names as its source.
+const GAP_SOURCE = 'redis-sharded-pubsub';
 
 /**
  * @typedef {Object} ShardedBusOptions
@@ -197,6 +201,7 @@ export function createShardedBus(client, options = {}) {
 	function relayedOk() {
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
+		gapNotices.relayed();
 	}
 	function stopReadyListener() {
 		if (readyListener !== null) client.redis.removeListener?.('ready', readyListener);
@@ -356,6 +361,50 @@ export function createShardedBus(client, options = {}) {
 		},
 		overflow: attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RELAY_BURST, { attributes })
 	});
+
+	// Which followed topics missed frames: all of them after the standalone
+	// subscriber reconnected or an activation that had failed, otherwise the
+	// ones on the shard channels a reconciliation had to subscribe again.
+	let gapEverywhere = false;
+	/** @type {Set<string>} */
+	const gapChannels = new Set();
+	// The affected topics this instance follows and has subscribers for, each
+	// with its local subscriber count; with `everything`, every followed topic
+	// that has subscribers. Read once per round of notices.
+	function localTopics(platform, everything) {
+		const everywhere = gapEverywhere || everything;
+		gapEverywhere = false;
+		const channels = new Set(gapChannels);
+		gapChannels.clear();
+		/** @type {Map<string, number>} */
+		const held = new Map();
+		if (typeof platform.subscribers !== 'function') return held;
+		for (const topic of followCounts.keys()) {
+			if (topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) continue;
+			if (!everywhere && !channels.has(channelFor(topic))) continue;
+			const count = platform.subscribers(topic) | 0;
+			if (count > 0) held.set(topic, count);
+		}
+		return held;
+	}
+
+	// Gap notices (see _gap-notices.js): the adapter's `__realtime.gap` event
+	// on each application topic whose subscribers may have missed frames. A
+	// notice for the other instances goes straight to the relay queue, on the
+	// topic's own shard channel: it is not delivered here, and it does not end
+	// an oversized streak.
+	const gapNotices = createGapNotices({
+		source: GAP_SOURCE,
+		platform: () => activePlatform,
+		localTopics,
+		relay: (topic, data, jitterMs) => {
+			const msg = JSON.stringify({ instanceId, topic, event: GAP_EVENT, data, s: false, j: jitterMs });
+			// Every peer would drop a notice over the envelope bound unread.
+			if (!validator.acceptRaw(msg)) return;
+			if (!relayQueue.push(msg, 1, channelFor(topic), [topic])) gapNotices.lostOutbound(topic);
+		}
+	});
+
 	// UTF-8 uses at most three bytes per UTF-16 code unit. Short strings
 	// fit without another scan of the common small-message path.
 	const safeEnvelopeChars = Math.floor(validator.maxBytes / 3);
@@ -369,10 +418,13 @@ export function createShardedBus(client, options = {}) {
 					attributes: { maxEnvelopeBytes: validator.maxBytes }
 				});
 			}
+			gapNotices.lostOutbound(topics);
 			return false;
 		}
 		envelopeOversized = false;
-		return relayQueue.push(msg, topics.length, channel, topics);
+		if (relayQueue.push(msg, topics.length, channel, topics)) return true;
+		gapNotices.lostOutbound(topics);
+		return false;
 	}
 
 	// Relay one envelope on its shard channel from inside a producer operation,
@@ -491,6 +543,13 @@ export function createShardedBus(client, options = {}) {
 				return;
 			}
 			mReceived?.inc({ topic: mt(parsed.topic) });
+			// A peer bus's gap notice: the topic is owed a notice here, which
+			// goes out in this instance's next round, merged with every other
+			// report for it. A notice from any other source is delivered as is.
+			if (parsed.event === GAP_EVENT && parsed.data?.source === GAP_SOURCE) {
+				gapNotices.peerLost(parsed.topic);
+				return;
+			}
 			// Re-apply the de-herd window (`j`) and the origin's seq choice (`s`);
 			// `relay: false` stops the re-relay.
 			platform.publish(parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress));
@@ -611,6 +670,7 @@ export function createShardedBus(client, options = {}) {
 			try { b.guard(); } catch {
 				hints?.lostOutbound();
 				if (relayMetrics) relayMetrics.dropped('breaker_open', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
+				for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics);
 				return;
 			}
 		}
@@ -630,6 +690,7 @@ export function createShardedBus(client, options = {}) {
 				relayMetrics.settled(started, commands.length, commands.length, messages);
 			}
 			b?.failure(err);
+			for (let i = 0; i < commandTopics.length; i++) gapNotices.lostOutbound(commandTopics[i]);
 		};
 		try {
 			return execMultiSlot(client.redis, commands).then((results) => {
@@ -638,6 +699,7 @@ export function createShardedBus(client, options = {}) {
 					const topics = commandTopics[c];
 					if (results[c] && results[c][0]) {
 						failedEnvelopes++; failedMessages += topics.length;
+						gapNotices.lostOutbound(topics);
 						continue;
 					}
 					for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
@@ -950,7 +1012,11 @@ export function createShardedBus(client, options = {}) {
 		}
 		// What peers published on a moved channel until it is subscribed again
 		// never arrives.
-		if (moved.length > 0) hints?.restoreStarted();
+		if (moved.length > 0) {
+			hints?.restoreStarted();
+			for (const channel of moved) gapChannels.add(channel);
+			gapNotices.restoreStarted();
+		}
 		// Re-subscribe the moved channels in parallel for fast recovery; the
 		// topology was refreshed above, so none resolves a stale owner. One
 		// failure does not abort the rest.
@@ -1001,6 +1067,7 @@ export function createShardedBus(client, options = {}) {
 				if (complete) {
 					reconcileRetryMs = 0;
 					hints?.restoreEnded();
+					gapNotices.restoreEnded();
 					return;
 				}
 				if (!subReady) return;
@@ -1061,10 +1128,17 @@ export function createShardedBus(client, options = {}) {
 			sub.on('smessage', (ch, message) => {
 				if (subStandalone === sub) handleSMessage(ch, message);
 			});
-			if (healthSource) {
-				sub.on(SUBSCRIBER_RESTORING, () => { if (subStandalone === sub) hints?.restoreStarted(); });
-				sub.on(SUBSCRIBER_RESTORED, () => { if (subStandalone === sub) hints?.restoreEnded(); });
-			}
+			sub.on(SUBSCRIBER_RESTORING, () => {
+				if (subStandalone !== sub) return;
+				hints?.restoreStarted();
+				gapEverywhere = true;
+				gapNotices.restoreStarted();
+			});
+			sub.on(SUBSCRIBER_RESTORED, () => {
+				if (subStandalone !== sub) return;
+				hints?.restoreEnded();
+				gapNotices.restoreEnded();
+			});
 		}
 		subReady = true;
 	}
@@ -1235,6 +1309,8 @@ export function createShardedBus(client, options = {}) {
 		if (activationFailed) {
 			activationFailed = false;
 			hints?.lostInbound();
+			gapEverywhere = true;
+			gapNotices.lostInbound();
 		}
 		b?.success();
 		// The breaker's `recovered` frame carries the hint if it recovered here.
@@ -1279,6 +1355,9 @@ export function createShardedBus(client, options = {}) {
 		stopDashboard = null;
 		relayQueue.clear();
 		wireCodecs.reset();
+		gapNotices.stop();
+		gapEverywhere = false;
+		gapChannels.clear();
 		const pending = attempt;
 		attempt = null;
 		activation = null;

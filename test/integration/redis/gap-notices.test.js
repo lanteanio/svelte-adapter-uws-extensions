@@ -1,0 +1,105 @@
+/**
+ * Gap notices after a real subscriber reconnect, against a real Redis server
+ * and, with INTEGRATION_BACKEND=cluster, a real Redis Cluster, for the pub/sub
+ * bus and the sharded bus.
+ *
+ * A bus delivers to the adapter's test server, where a real WebSocket client
+ * holds a topic. Killing the bus's subscriber connection on the server loses
+ * whatever peers publish until the bus has subscribed again; the client must
+ * then receive the adapter's `__realtime.gap` event on its topic, and
+ * delivery must work again afterwards.
+ */
+import { afterEach, expect, it } from 'vitest';
+import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
+import { createPubSubBus } from '../../../src/redis/pubsub.js';
+import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+
+const cleanups = [];
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) {
+		try { await cleanup(); } catch { /* the rest still has to close */ }
+	}
+});
+
+for (const [name, factory, source] of [
+	['pub/sub', createPubSubBus, 'redis-pubsub'],
+	['sharded', createShardedBus, 'redis-sharded-pubsub']
+]) {
+	it(`${name} bus gives a subscribed client the gap notice after its subscriber connection was killed`, async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { WebSocket } = await import('ws');
+
+		const admin = createBackendClient();
+		cleanups.push(() => admin.quit());
+		await admin.redis.ping();
+		const servers = () => (isClusterBackend() ? admin.redis.nodes('all') : [admin.redis]);
+		/** The connections in subscriber mode on every server, keyed per server. */
+		const subscriberConnections = async () => {
+			const found = [];
+			const nodes = servers();
+			for (let n = 0; n < nodes.length; n++) {
+				const rows = String(await nodes[n].call('CLIENT', 'LIST', 'TYPE', 'pubsub')).trim().split('\n');
+				for (const row of rows) {
+					const id = /^id=(\d+)/.exec(row);
+					if (id) found.push({ server: nodes[n], id: id[1], key: n + ':' + id[1] });
+				}
+			}
+			return found;
+		};
+
+		const channel = 'inttest-gap:' + name.replace('/', '') + ':' + Date.now();
+		const options = { channel, channelPrefix: channel + ':' };
+		const client = createBackendClient();
+		cleanups.push(() => client.quit());
+		const bus = factory(client, options);
+		// The sharded bus follows what a client subscribes to through its hooks.
+		const handler = name === 'sharded'
+			? {
+				subscribe: (ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx),
+				unsubscribe: bus.hooks.unsubscribe,
+				close: bus.hooks.close
+			}
+			: {};
+		const before = new Set((await subscriberConnections()).map((c) => c.key));
+		const server = await createTestServer({ handler });
+		cleanups.push(() => server.close());
+		await bus.activate(server.platform);
+		cleanups.push(() => bus.deactivate());
+
+		const ws = new WebSocket(server.wsUrl);
+		const frames = [];
+		ws.on('message', (raw, isBinary) => {
+			if (isBinary) return;
+			try { frames.push(JSON.parse(raw.toString())); } catch { /* not JSON */ }
+		});
+		await new Promise((resolve, reject) => {
+			ws.once('open', resolve);
+			ws.once('error', reject);
+		});
+		cleanups.push(() => ws.terminate());
+		ws.send(JSON.stringify({ type: 'subscribe', topic: 'room', ref: 1 }));
+		await expect.poll(() => frames.find((m) => m.ref === 1), { timeout: 10000 }).toMatchObject({ type: 'subscribed' });
+
+		// A peer on its own connection, publishing only.
+		const peerClient = createBackendClient();
+		cleanups.push(() => peerClient.quit());
+		const peer = factory(peerClient, options).wrap(mockPlatform());
+		peer.publish('room', 'event', 'before');
+		await expect.poll(() => frames.some((m) => m.topic === 'room' && m.data === 'before'), { timeout: 10000 }).toBe(true);
+		expect(frames.filter((m) => m.event === '__realtime.gap')).toHaveLength(0);
+
+		// Kill the bus's subscriber connection on the server.
+		const mine = (await subscriberConnections()).filter((c) => !before.has(c.key));
+		expect(mine.length).toBeGreaterThan(0);
+		for (const { server: node, id } of mine) await node.call('CLIENT', 'KILL', 'ID', id);
+
+		await expect.poll(() => frames.find((m) => m.topic === 'room' && m.event === '__realtime.gap'), { timeout: 30000, interval: 100 }).toBeDefined();
+		const notice = frames.find((m) => m.event === '__realtime.gap');
+		expect(notice).toEqual({ topic: 'room', event: '__realtime.gap', data: { source, reason: 'reconnected' }, j: 1 });
+
+		// Delivery is back: the notice went out after the channel was restored.
+		peer.publish('room', 'event', 'after');
+		await expect.poll(() => frames.some((m) => m.topic === 'room' && m.data === 'after'), { timeout: 10000 }).toBe(true);
+	}, 90000);
+}

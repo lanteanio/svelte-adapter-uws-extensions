@@ -55,7 +55,9 @@ for (const [name, factory, prefix] of [
 		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0'));
 		wrapped.publish(topics[0], 'event', 'recovered');
 		await vi.waitFor(() => expect(remote.published.at(-1).data).toBe('recovered'));
-		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8193'));
+		// The accepted envelopes, the one after them, and a second after the
+		// first refusal one gap notice for each of the four topics it hit.
+		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8197'), { timeout: 10000 });
 	} finally {
 		diagnostic.mockRestore();
 		await bus.deactivate(); await peer.deactivate();

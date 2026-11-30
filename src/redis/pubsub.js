@@ -19,6 +19,7 @@ import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
+import { createGapNotices, GAP_EVENT } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
@@ -36,7 +37,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { addWsSubscription } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS } from '../shared/delivery-hints.js';
@@ -48,6 +49,9 @@ const CANCELLED = Symbol('cancelled');
 // The retry of a failed activation backs off between these.
 const ACTIVATE_RETRY_MIN_MS = 1000;
 const ACTIVATE_RETRY_MAX_MS = 30000;
+
+// What a gap notice of this bus names as its source.
+const GAP_SOURCE = 'redis-pubsub';
 
 /**
  * @typedef {Object} PubSubBusOptions
@@ -265,6 +269,7 @@ export function createPubSubBus(client, options = {}) {
 	function relayedOk() {
 		if (hints !== null && !hints.live) reattach();
 		hints?.relayed();
+		gapNotices.relayed();
 	}
 	function stopReadyListener() {
 		if (readyListener !== null) client.redis.removeListener?.('ready', readyListener);
@@ -304,11 +309,57 @@ export function createPubSubBus(client, options = {}) {
 		},
 		overflow: attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_BURST, { attributes })
 	});
+
+	// The application topics this instance's connections hold, each with the
+	// number of connections holding it. The platform does not list its topics,
+	// so this reads every local connection's subscription registry: sendTo()
+	// runs its filter over each connection before it sends anything, and a
+	// filter that matches none sends nothing.
+	function localTopics(platform) {
+		/** @type {Map<string, number>} */
+		const held = new Map();
+		if (typeof platform.sendTo !== 'function') return held;
+		platform.sendTo((userData) => {
+			const topics = userData?.[WS_SUBSCRIPTIONS];
+			if (topics instanceof Set) {
+				for (const topic of topics) {
+					// Only a topic this bus delivers can have missed a frame.
+					if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
+						held.set(topic, (held.get(topic) || 0) + 1);
+					}
+				}
+			}
+			return false;
+		}, GAP_SOURCE, GAP_EVENT, null);
+		return held;
+	}
+
+	// Gap notices (see _gap-notices.js): the adapter's `__realtime.gap` event
+	// on each application topic whose subscribers may have missed frames. A
+	// notice for the other instances goes straight to the relay queue: it is
+	// not delivered here, and it does not end an oversized streak.
+	const gapNotices = createGapNotices({
+		source: GAP_SOURCE,
+		platform: () => activePlatform,
+		localTopics,
+		relay: (topic, data, jitterMs) => {
+			const msg = JSON.stringify({ instanceId, topic, event: GAP_EVENT, data, s: false, j: jitterMs });
+			// Every peer would drop a notice over the envelope bound unread.
+			if (!validator.acceptRaw(msg)) return;
+			if (!relayQueue.push(msg, 1, undefined, topic)) gapNotices.lostOutbound(topic);
+		}
+	});
+	function lostEntries(batch) {
+		for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics);
+	}
+
 	// UTF-8 uses at most three bytes per UTF-16 code unit. Short strings
 	// fit without another scan of the common small-message path.
 	const safeEnvelopeChars = Math.floor(validator.maxBytes / 3);
 	let envelopeOversized = false;
-	function scheduleRelay(msg, count, checked = false) {
+	// `topics` names what the envelope carries, for the gap notice owed when
+	// it does not reach Redis: a topic, or the entries of a batch.
+	function scheduleRelay(msg, count, topics, checked = false) {
 		if (!checked && msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) {
 			relayMetrics?.dropped('envelope_oversized', 1, count);
 			if (!envelopeOversized) {
@@ -317,11 +368,14 @@ export function createPubSubBus(client, options = {}) {
 					attributes: { maxEnvelopeBytes: validator.maxBytes }
 				});
 			}
+			gapNotices.lostOutbound(topics);
 			return false;
 		}
 		envelopeOversized = false;
 		assert(count >= 1, 'pubsub.relay-batch.count-positive', { count });
-		return relayQueue.push(msg, count);
+		if (relayQueue.push(msg, count, undefined, topics)) return true;
+		gapNotices.lostOutbound(topics);
+		return false;
 	}
 
 	// Relay one envelope from inside a producer operation, carrying its trace
@@ -333,12 +387,12 @@ export function createPubSubBus(client, options = {}) {
 	let traceOmissionReported = false;
 	function relayTraced(env, count, traceContext, dataJson) {
 		if (traceContext === null) {
-			return scheduleRelay(stringifyRelayEnvelope(env, dataJson), count);
+			return scheduleRelay(stringifyRelayEnvelope(env, dataJson), count, env.topic);
 		}
 		injectTraceContext(env, traceContext);
 		const traced = stringifyRelayEnvelope(env, dataJson);
 		if (validator.acceptRaw(traced)) {
-			return scheduleRelay(traced, count);
+			return scheduleRelay(traced, count, env.topic);
 		}
 		delete env.traceparent;
 		delete env.tracestate;
@@ -349,7 +403,7 @@ export function createPubSubBus(client, options = {}) {
 				attributes: { maxEnvelopeBytes: validator.maxBytes }
 			});
 		}
-		return scheduleRelay(plain, count);
+		return scheduleRelay(plain, count, env.topic);
 	}
 
 	// Only a bus with a breaker publishes degraded / recovered, so only there
@@ -459,6 +513,13 @@ export function createPubSubBus(client, options = {}) {
 				return;
 			}
 			mReceived?.inc();
+			// A peer bus's gap notice: the topic is owed a notice here, which
+			// goes out in this instance's next round, merged with every other
+			// report for it. A notice from any other source is delivered as is.
+			if (parsed.event === GAP_EVENT && parsed.data?.source === GAP_SOURCE) {
+				gapNotices.peerLost(parsed.topic);
+				return;
+			}
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
 			// choice (carried as `s`) so this node's subscribers stagger AND dedup
 			// against the origin's seq space; `relay: false` stops the re-relay.
@@ -524,8 +585,8 @@ export function createPubSubBus(client, options = {}) {
 	// delivery, so a publishBatched call is either delivered locally and
 	// relayed or refused outright; a local delivery that throws takes its
 	// relay back.
-	function admitBatch(msg, count) {
-		const entry = relayQueue.admitOne(msg, count);
+	function admitBatch(msg, count, entries) {
+		const entry = relayQueue.admitOne(msg, count, undefined, entries);
 		if (entry === null) {
 			mBatchRejected?.inc({ reason: 'queue_full' });
 			throw operationError('RELAY_QUEUE_FULL', 'pubsub bus: relay queue is full; the batched publish was not delivered', RangeError);
@@ -583,6 +644,7 @@ export function createPubSubBus(client, options = {}) {
 			try { b.guard(); } catch {
 				hints?.lostOutbound();
 				relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
+				lostEntries(batch);
 				return;
 			}
 		}
@@ -591,6 +653,7 @@ export function createPubSubBus(client, options = {}) {
 			hints?.lostOutbound();
 			relayMetrics?.settled(started, batch.length, batch.length, totalMessages);
 			b?.failure(err);
+			lostEntries(batch);
 		};
 		try {
 			const redis = relayPublisher();
@@ -618,7 +681,10 @@ export function createPubSubBus(client, options = {}) {
 				let relayed = 0, failedEnvelopes = 0;
 				for (let i = 0; i < batch.length; i++) {
 					if (!results[i][0]) relayed += batch[i].count;
-					else failedEnvelopes++;
+					else {
+						failedEnvelopes++;
+						gapNotices.lostOutbound(batch[i].topics);
+					}
 				}
 				hints?.lostOutbound();
 				if (relayed > 0) mRelayed?.inc(relayed);
@@ -747,10 +813,16 @@ export function createPubSubBus(client, options = {}) {
 		sub.on('message', (ch, message) => receive(sub, ch, message));
 		// A reconnect drops the subscription without an 'end': whatever peers
 		// published until the channel is restored never arrives.
-		if (healthSource) {
-			sub.on(SUBSCRIBER_RESTORING, () => { if (subscriber === sub) hints?.restoreStarted(); });
-			sub.on(SUBSCRIBER_RESTORED, () => { if (subscriber === sub) hints?.restoreEnded(); });
-		}
+		sub.on(SUBSCRIBER_RESTORING, () => {
+			if (subscriber !== sub) return;
+			hints?.restoreStarted();
+			gapNotices.restoreStarted();
+		});
+		sub.on(SUBSCRIBER_RESTORED, () => {
+			if (subscriber !== sub) return;
+			hints?.restoreEnded();
+			gapNotices.restoreEnded();
+		});
 
 		let outcome;
 		try {
@@ -777,7 +849,10 @@ export function createPubSubBus(client, options = {}) {
 		activation = null;
 		// Connections served while activation kept failing missed what peers
 		// published meanwhile.
-		if (activateFailing) hints?.lostInbound();
+		if (activateFailing) {
+			hints?.lostInbound();
+			gapNotices.lostInbound();
+		}
 		activateFailing = false;
 		stopRetry();
 		retryMs = 0;
@@ -893,7 +968,7 @@ export function createPubSubBus(client, options = {}) {
 					if (relayable === null) return platform.publishBatched(messages, options);
 					if (relayable.length === 0) return platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options);
 					const msg = prepareBatch(relayable, options, traceContext);
-					const admitted = admitBatch(msg, relayable.length);
+					const admitted = admitBatch(msg, relayable.length, relayable);
 					try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
 					catch (err) { relayQueue.withdraw(admitted, 1); throw err; }
 				});
@@ -921,7 +996,7 @@ export function createPubSubBus(client, options = {}) {
 				for (let i = 0; i < messages.length; i++) {
 					const m = messages[i];
 					if (!m.options || m.options.relay !== false) {
-						scheduleRelay(JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), 1);
+						scheduleRelay(JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic);
 					}
 				}
 				return results;
@@ -945,7 +1020,7 @@ export function createPubSubBus(client, options = {}) {
 				const env = batchEnvelope(relayable, options);
 				const msg = encodeBatch(env);
 				if (msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) oversizedBatch(env, null);
-				const admitted = admitBatch(msg, relayable.length);
+				const admitted = admitBatch(msg, relayable.length, relayable);
 				try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
 				catch (err) { relayQueue.withdraw(admitted, 1); throw err; }
 			};
@@ -998,7 +1073,7 @@ export function createPubSubBus(client, options = {}) {
 					const s = options ? carriedSeq(options.seq) : undefined;
 					if (s !== undefined) /** @type {any} */ (env).s = s;
 					if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
-					scheduleRelay(JSON.stringify(env), 1);
+					scheduleRelay(JSON.stringify(env), 1, topic);
 
 					return result;
 				},
@@ -1013,7 +1088,7 @@ export function createPubSubBus(client, options = {}) {
 				// instance never double-delivers.
 				relayCoalesced(topic, event, data, coalesceKey) {
 					const prepared = prepareCoalescedEnvelope(instanceId, topic, event, data, coalesceKey);
-					return scheduleRelay(stringifyRelayEnvelope(prepared.env, prepared.json), 1);
+					return scheduleRelay(stringifyRelayEnvelope(prepared.env, prepared.json), 1, topic);
 				},
 				sendCoalesced: typeof platform.sendCoalesced === 'function' ? platform.sendCoalesced.bind(platform) : undefined,
 				request: typeof platform.request === 'function' ? platform.request.bind(platform) : undefined,
@@ -1043,7 +1118,7 @@ export function createPubSubBus(client, options = {}) {
 					// excludeWs is NOT carried: the excluded socket is local to this
 					// origin instance; other instances have no such socket and fan out
 					// fully (the adapter relays on its excludeWs walk path too).
-					scheduleRelay(JSON.stringify(wireEnvelope(topic, event, data, wire, options)), 1);
+					scheduleRelay(JSON.stringify(wireEnvelope(topic, event, data, wire, options)), 1, topic);
 					return result;
 				} : undefined,
 				sendWire: typeof platform.sendWire === 'function' ? platform.sendWire.bind(platform) : undefined,
@@ -1212,6 +1287,7 @@ export function createPubSubBus(client, options = {}) {
 			}
 			relayQueue.clear();
 			wireCodecs.reset();
+			gapNotices.stop();
 			// An activation in flight settles as cancelled, and a later activate()
 			// starts its own.
 			const pending = attempt;
