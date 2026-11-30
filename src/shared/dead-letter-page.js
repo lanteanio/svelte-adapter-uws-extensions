@@ -30,10 +30,11 @@ export function decodeBoundary(after, store, topic) {
 		const value = JSON.parse(Buffer.from(after, 'base64url').toString('utf8'));
 		if (!Array.isArray(value) || value.length !== 5) throw Error();
 		const [version, namespace, filter, failedAt, id] = value;
-		const decimal = /^(0|[1-9][0-9]{0,18})$/;
+		const timestamp = /^(0|-?[1-9][0-9]{0,18})$/;
+		const positiveId = /^[1-9][0-9]{0,18}$/;
 		if (version !== 1 || namespace !== store || filter !== topicIdentity(topic)
-			|| typeof failedAt !== 'string' || !decimal.test(failedAt) || BigInt(failedAt) > 9223372036854775807n
-			|| typeof id !== 'string' || !decimal.test(id) || id === '0' || BigInt(id) > 9223372036854775807n
+			|| typeof failedAt !== 'string' || !timestamp.test(failedAt) || BigInt(failedAt) < -9223372036854775808n || BigInt(failedAt) > 9223372036854775807n
+			|| typeof id !== 'string' || !positiveId.test(id) || BigInt(id) > 9223372036854775807n
 			|| encodeBoundary(store, topic, failedAt, id) !== after) throw Error();
 		return { failedAt, id };
 	} catch {

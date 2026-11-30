@@ -39,6 +39,24 @@ it('seeks exactly by failure time and bigint id through ties, deletions and back
 	await expect(b.page({ after: first.next })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 });
 
+it('continues past negative failure times retained from earlier writers', async () => {
+	await a.clear();
+	const { rows } = await client.query(`INSERT INTO ${table} (topic, failed_at, data_bytes)
+		VALUES ('legacy', '-9223372036854775808'::bigint, 0), ('legacy', -2, 0), ('legacy', -1, 0)
+		RETURNING ${table}_id AS id, failed_at`);
+	const expected = rows.toSorted((left, right) => BigInt(left.failed_at) > BigInt(right.failed_at) ? -1 : 1).map(row => String(row.id));
+	for (const topic of [undefined, 'legacy']) {
+		let next = null;
+		const traversed = [];
+		do {
+			const page = await a.page({ topic, after: next, limit: 1 });
+			traversed.push(...page.records.map(row => row.id));
+			next = page.next;
+		} while (next !== null);
+		expect(traversed).toEqual(expected);
+	}
+});
+
 it('loads only budgeted data, returning legacy and oversize payloads alone', async () => {
 	await a.clear();
 	const older = await a.add(record('t', 10, 0));
