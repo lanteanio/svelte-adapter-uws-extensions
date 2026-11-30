@@ -68,6 +68,51 @@ describe('redis distributed session (integration)', () => {
 		});
 	});
 
+	describe('ttl, the adapter option', () => {
+		it('sends a fractional ttl as the next whole millisecond', async () => {
+			const sessions = createDistributedSession(client, { ttl: 20_000.5 });
+			await sessions.set('tok-ttl', { userId: 1 });
+			const pttl = await client.redis.pttl(client.key('sess:tok-ttl'));
+			expect(pttl).toBeGreaterThan(0);
+			expect(pttl).toBeLessThanOrEqual(20_001);
+			expect(await sessions.touch('tok-ttl')).toBe(true);
+			expect(await sessions.get('tok-ttl')).toEqual({ userId: 1 });
+		});
+
+		it.each([
+			['a plain store', {}],
+			['a store with an erasure index', { forgetUserId: (data) => data.userId }]
+		])('writes, slides and indexes a session whose ttl is the largest number: %s', async (_name, options) => {
+			const century = 100 * 365 * 24 * 60 * 60 * 1000;
+			const sessions = createDistributedSession(client, { ttl: Number.MAX_VALUE, ...options });
+			await sessions.set('tok-max', { userId: 'u-max' });
+			expect(await sessions.get('tok-max')).toEqual({ userId: 'u-max' });
+			expect(await sessions.touch('tok-max')).toBe(true);
+			const pttl = await client.redis.pttl(client.key('sess:tok-max'));
+			expect(pttl).toBeGreaterThan(century - 60_000);
+			expect(pttl).toBeLessThanOrEqual(century);
+		});
+
+		// PX refuses 1e300, which ioredis sends as "1e+300". The erasure
+		// index's HPEXPIRE refuses an absolute expiry past 2^46 - 1 ms, and
+		// Number.MAX_SAFE_INTEGER ms from now is past it.
+		it.each([
+			['a plain store', 1e300, {}],
+			['a plain store', Number.MAX_SAFE_INTEGER, {}],
+			['a store with an erasure index', 1e300, { forgetUserId: (data) => data.userId }],
+			['a store with an erasure index', Number.MAX_SAFE_INTEGER, { forgetUserId: (data) => data.userId }]
+		])('writes, slides and indexes a session whose ttlMs is past a century: %s, ttlMs %s', async (_name, ttlMs, options) => {
+			const century = 100 * 365 * 24 * 60 * 60 * 1000;
+			const sessions = createDistributedSession(client, { ttlMs, ...options });
+			await sessions.set('tok-max-ms', { userId: 'u-max-ms' });
+			expect(await sessions.get('tok-max-ms')).toEqual({ userId: 'u-max-ms' });
+			expect(await sessions.touch('tok-max-ms')).toBe(true);
+			const pttl = await client.redis.pttl(client.key('sess:tok-max-ms'));
+			expect(pttl).toBeGreaterThan(century - 60_000);
+			expect(pttl).toBeLessThanOrEqual(century);
+		});
+	});
+
 	describe('sliding TTL', () => {
 		it('get refreshes the PEXPIRE while the entry is alive (default)', async () => {
 			const sessions = createDistributedSession(client, { ttlMs: 600 });

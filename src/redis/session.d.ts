@@ -24,12 +24,33 @@ export interface DistributedSessionOptions<T = unknown> {
 	keyPrefix?: string;
 
 	/**
-	 * Time to live in milliseconds. Each `set` refreshes to `ttlMs`. By
-	 * default `get` and `touch` also refresh (sliding window). Default
-	 * 24 hours.
+	 * Time to live in milliseconds, with the unit and meaning of `ttl` on the
+	 * adapter's `createSession`: each `set` refreshes to it, and by default
+	 * `get` and `touch` do too (sliding window). Any positive number: Redis
+	 * takes whole milliseconds, so a fraction is rounded up, and a lifetime
+	 * past a century is held to one. The in-memory store requires it; this one
+	 * defaults to 24 hours.
 	 * @default 86400000
 	 */
+	ttl?: number;
+
+	/**
+	 * `ttl` under this store's earlier name, in whole milliseconds; a lifetime
+	 * past a century is held to one. Setting both throws unless they give the
+	 * same lifetime.
+	 */
 	ttlMs?: number;
+
+	/**
+	 * Accepted from a configuration written for the adapter's in-memory
+	 * `createSession`, and not applied. There it bounds the map of one process
+	 * by evicting its oldest entries; this store keeps no sessions in the
+	 * process, and evicting from Redis by count would end sessions other
+	 * instances are serving. Setting it prints one advisory per process, and
+	 * a value the adapter refuses throws here too. Bound sessions with `ttl`
+	 * and `maxAgeMs`, and Redis memory with its `maxmemory` policy.
+	 */
+	maxEntries?: number;
 
 	/**
 	 * Whether `get(token)` extends the TTL on a hit. Set to `false` for
@@ -274,9 +295,13 @@ export interface DistributedSession<T = unknown> {
 }
 
 /**
- * Create a Redis-backed session store with sliding TTL. Mirrors the
- * shape of the adapter's bundled `createSession` plugin
- * (`svelte-adapter-uws/plugins/session`) but cluster-wide.
+ * Create a Redis-backed session store with sliding TTL: the cluster-wide
+ * counterpart of the adapter's bundled `createSession` plugin
+ * (`svelte-adapter-uws/plugins/session`). It shares that plugin's `get` /
+ * `set` / `delete` / `touch` / `clear` and its `ttl` option. It differs in
+ * that every method returns a promise, `ttl` is optional, there is no
+ * `size()`, and `maxEntries` is not applied; and it adds the lifecycle and
+ * erasure members of {@link DistributedSession}.
  *
  * Pairs with `createConnectionRegistry`: when both are wired,
  * `session` provides the durable per-user state and `registry`

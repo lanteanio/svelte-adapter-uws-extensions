@@ -2728,7 +2728,7 @@ Every `set` resets the TTL to `ttlMs`. By default `get` and `touch` also extend 
 | Option | Default | Description |
 |---|---|---|
 | `keyPrefix` | `'sess:'` | Prefix prepended (after the client `keyPrefix`) to every session key. |
-| `ttlMs` | `86_400_000` (24h) | Sliding TTL window in milliseconds. |
+| `ttl` | `86_400_000` (24h) | Sliding TTL window in milliseconds, the adapter's `createSession` option: any positive number, a fraction rounded up to a whole millisecond. `ttlMs` is the same option under this store's earlier name, in whole milliseconds; setting both throws unless they give the same lifetime. |
 | `refreshOnGet` | `true` | Whether `get(token)` extends the TTL on a hit. |
 | `identify` | - | `(ctx) => token` for the lifecycle layer below: extract the token from the WS upgrade context (a cookie). Absent or falsy => anonymous connection. |
 | `maxAgeMs` | - | Absolute session lifetime (ms), independent of the sliding `ttlMs`. A session older than this loads as anonymous (forces re-auth regardless of activity). Off by default. |
@@ -2773,7 +2773,7 @@ if (s) s.lastSeen = Date.now();   // persisted once, on disconnect
 
 #### Pairing with the bundled Session plugin
 
-The stores share `get` / `set` / `delete` / `touch` / `clear` names and sliding-TTL semantics. Redis-backed storage methods return promises and require `await`; the bundled plugin is synchronous and additionally exposes `size()`, which the distributed store omits. The distributed store also provides `purgeUser`, `create`, `withHooks`, and `of` for erasure and connection lifecycle integration. The in-memory TTL option is `ttl`; Redis uses `ttlMs`, both in milliseconds. Review these differences when replacing a process-local session store with Redis.
+The stores share `get` / `set` / `delete` / `touch` / `clear` names and sliding-TTL semantics. Redis-backed storage methods return promises and require `await`; the bundled plugin is synchronous and additionally exposes `size()`, which the distributed store omits. The distributed store also provides `purgeUser`, `create`, `withHooks`, and `of` for erasure and connection lifecycle integration. The TTL option is `ttl` in both, in milliseconds; it is required in memory and defaults to 24 hours here, and `ttlMs` remains as its earlier Redis name. `maxEntries` bounds the in-memory plugin's map of one process and is not applied by the Redis store, which says so once when it is set. Review these differences when replacing a process-local session store with Redis.
 
 #### Pairing with the connection registry
 

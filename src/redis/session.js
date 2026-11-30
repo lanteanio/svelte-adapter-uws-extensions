@@ -171,7 +171,9 @@ const MAX_TOKEN_LENGTH = 4096;
 /**
  * @typedef {Object} DistributedSessionOptions
  * @property {string} [keyPrefix='sess:'] - Prefix prepended (after the client `keyPrefix`) to every session key.
- * @property {number} [ttlMs=86400000] - Time to live in milliseconds. Each `set` refreshes to `ttlMs`. By default `get` and `touch` also refresh (sliding window). Default 24 hours.
+ * @property {number} [ttl=86400000] - Time to live in milliseconds, with the unit and meaning of the adapter's `createSession({ ttl })`: each `set` refreshes to it, and by default `get` and `touch` do too (sliding window). Any positive number; Redis takes whole milliseconds, so a fraction is rounded up, and a lifetime past a century is held to one. Default 24 hours.
+ * @property {number} [ttlMs] - The same option under this store's earlier name, in whole milliseconds; a lifetime past a century is held to one. Setting both throws unless they give the same lifetime.
+ * @property {number} [maxEntries] - Accepted from a configuration written for the adapter's in-memory store, and not applied: it bounds one process's map there, and nothing is kept in the process here. Setting it prints one advisory.
  * @property {boolean} [refreshOnGet=true] - Whether `get(token)` extends the TTL on a hit. Set to `false` for read-only flows where reads should not act as liveness signals.
  * @property {(ctx: any) => (string | null | undefined)} [identify] - Extract the session token from the WS upgrade context (e.g. a cookie). Required for `withHooks`/`of`; absent or falsy => anonymous connection.
  * @property {number} [maxAgeMs] - Absolute session lifetime in ms (independent of the sliding `ttlMs`). A session older than this is treated as expired on load. Off by default.
@@ -182,6 +184,13 @@ const MAX_TOKEN_LENGTH = 4096;
 
 const DEFAULT_KEY_PREFIX = 'sess:';
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+// The longest lifetime handed to Redis, a century. Every window derived from
+// it (1.5 times it, or it plus a minute) stays inside what PX and PEXPIRE take
+// and inside the 48-bit expiry of a hash field.
+const MAX_TTL_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
+/** The maxEntries advisory is printed once per process. */
+let maxEntriesAdvised = false;
 
 const validateOptions = defineOptions({
 	factory: 'createDistributedSession',
@@ -191,6 +200,9 @@ const validateOptions = defineOptions({
 	keyPrefix: option.known,
 	// Sent to Redis as PX / PEXPIRE.
 	ttlMs: wholeExpiry(),
+	// The adapter's session options, judged by the factory.
+	ttl: option.known,
+	maxEntries: option.known,
 	refreshOnGet: option.boolean,
 	identify: option.known,
 	maxAgeMs: option.known,
@@ -211,7 +223,7 @@ const validateOptions = defineOptions({
  * import { createDistributedSession } from 'svelte-adapter-uws-extensions/redis/session';
  *
  * const sessions = createDistributedSession(redis, {
- *   ttlMs: 30 * 60 * 1000  // 30 minutes
+ *   ttl: 30 * 60 * 1000  // 30 minutes
  * });
  *
  * await sessions.set('token-abc', { userId: 42, role: 'admin' });
@@ -226,9 +238,51 @@ export function createDistributedSession(client, options = {}) {
 		throw new Error('session: client (from createRedisClient) is required');
 	}
 	const keyPrefix = options.keyPrefix !== undefined ? String(options.keyPrefix) : DEFAULT_KEY_PREFIX;
-	const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-	if (!Number.isFinite(ttlMs) || ttlMs < 1) {
-		throw new Error('session: ttlMs must be a positive number (ms)');
+	// `ttl` is the adapter's session option and `ttlMs` this store's earlier
+	// name for it. A configuration shared with the in-memory store may carry
+	// both: they are accepted when they give the same lifetime, and two
+	// different lifetimes are refused, not ranked, so neither is dropped
+	// without a word. Past a century PX would refuse the lifetime and every
+	// write would fail, so either name is held to one.
+	let fromTtl;
+	if (options.ttl !== undefined) {
+		const ttl = options.ttl;
+		if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) {
+			throw new Error('session: ttl must be a positive finite number');
+		}
+		// The adapter takes any positive number; Redis takes a whole number of
+		// milliseconds, so a session lives at least as long as asked.
+		fromTtl = Math.min(Math.ceil(ttl), MAX_TTL_MS);
+	}
+	let fromTtlMs;
+	if (options.ttlMs !== undefined) {
+		const whole = options.ttlMs;
+		if (!Number.isFinite(whole) || whole < 1) {
+			throw new Error('session: ttlMs must be a positive number (ms)');
+		}
+		fromTtlMs = Math.min(whole, MAX_TTL_MS);
+	}
+	if (fromTtl !== undefined && fromTtlMs !== undefined && fromTtl !== fromTtlMs) {
+		throw new Error('session: ttl and ttlMs are one option under two names and give different lifetimes - set only one of them');
+	}
+	const ttlMs = fromTtl ?? fromTtlMs ?? DEFAULT_TTL_MS;
+	// The adapter's in-memory store evicts past `maxEntries` to bound its own
+	// map. This store holds no sessions in the process and cannot count or
+	// evict the ones in Redis without an index of every token, so the option is
+	// checked as the adapter checks it and then named as not applied.
+	if (options.maxEntries !== undefined) {
+		if (!Number.isInteger(options.maxEntries) || options.maxEntries <= 0) {
+			throw new Error('session: maxEntries must be a positive integer');
+		}
+		if (!maxEntriesAdvised) {
+			maxEntriesAdvised = true;
+			console.warn(
+				'[extensions] createDistributedSession: maxEntries is an option of the in-memory session store ' +
+				'(createSession in svelte-adapter-uws/plugins/session), where it bounds the map of one process, and ' +
+				'has no effect on this store. Sessions stay in Redis until they expire: bound them with ttl and ' +
+				'maxAgeMs, and bound Redis memory with its maxmemory policy.'
+			);
+		}
 	}
 	const refreshOnGet = options.refreshOnGet !== false;
 
