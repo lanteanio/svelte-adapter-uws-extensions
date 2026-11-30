@@ -1,5 +1,5 @@
 /** Durable erasure jobs with server-clock leases and cancellation fences. */
-import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -56,7 +56,13 @@ export function createForgetJobStore(client, options = {}) {
 	let destroyed = false, maintaining = false;
 	async function run(operation, request = {}) {
 		if (destroyed) throw new Error('forget job store: destroyed');
-		const reply = JSON.parse(await evalCached(redis, FORGET_JOBS_SCRIPT, keys.length, ...keys, operation, JSON.stringify(request), max));
+		let raw;
+		try {
+			raw = await evalCached(redis, FORGET_JOBS_SCRIPT, keys.length, ...keys, operation, JSON.stringify(request), max);
+		} catch (error) {
+			rethrowWithoutCommandData(error);
+		}
+		const reply = JSON.parse(raw);
 		for (const reference of array(reply.evicted)) {
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_EVICTED, { attributes: { job: decode(reference) } });
 		}
