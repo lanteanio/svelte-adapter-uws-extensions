@@ -75,13 +75,13 @@ it('executes a loaded library against the same keyspace and preserves it when re
 
 // Capture scripts through the same registration/evaluation paths as the stores.
 function capture(client) {
-	const bodies = [];
+	const calls = [];
 	const evalScript = client.redis.eval;
-	client.redis.eval = (source, ...args) => { bodies.push(source); return evalScript(source, ...args); };
+	client.redis.eval = (source, ...args) => { calls.push([source, ...args]); return evalScript(source, ...args); };
 	return marker => {
-		const body = bodies.find(source => source.includes('-- ' + marker));
-		expect(body, marker).toBeTypeOf('string');
-		return body;
+		const call = calls.find(([source]) => source.includes('-- ' + marker));
+		expect(call, marker).toBeDefined();
+		return call;
 	};
 }
 
@@ -89,21 +89,20 @@ it('executes the dead-letter capture and removal bodies', async () => {
 	const client = mockRedisClient();
 	const script = capture(client);
 	const store = createDeadLetter(client, { ttlMs: 10000 });
-	const id = await store.add({ webhookId: 'w', topic: 'room', failedAt: Date.now() });
+	const id = await store.add({ webhookId: 'w', topic: 'room' });
 	await store.remove(id);
-	const add = script('DLQ_ADD');
-	const drop = script('DLQ_DROP');
+	const [add, ...addArgs] = script('DLQ_ADD');
+	const [drop, ...dropArgs] = script('DLQ_DROP');
+	const recordsKey = addArgs[2]; // KEYS[2], after numKeys and the sequence key
 	for (const mutant of [false, true]) {
 		const { redis } = mockRedisClient();
-		const keys = ['seq', 'records', 'order', 'tenant', 'tenant-order', 'size', 'rank'];
-		const changed = add.replace("redis.call('INCR', KEYS[1])", "if true then return {'skipped', 0} end");
-		expect(await redis.eval(mutant ? changed : add, 7, ...keys, '{}', '10', 'team', '5', '0', '0')).toEqual([mutant ? 'skipped' : '1', 0]);
-		expect(await redis.hlen('records')).toBe(mutant ? 0 : 1);
-		await redis.eval(add, 7, ...keys, '{}', '11', 'team', '5', '0', '0');
-		const victim = await redis.get('seq');
+		const changed = add.replace("redis.call('INCR', KEYS[1])", "if true then return {'skipped', 0, 0} end");
+		expect(await redis.eval(mutant ? changed : add, ...addArgs)).toEqual(mutant ? ['skipped', 0, 0] : ['1', 0, 1]);
+		expect(await redis.hlen(recordsKey)).toBe(mutant ? 0 : 1);
+		const [victim] = await redis.eval(add, ...addArgs);
 		const changedDrop = drop.replace('removed = removed + drop(ARGV[i])', 'removed = removed + 0');
-		expect(await redis.eval(mutant ? changedDrop : drop, 7, ...keys, '0', victim)).toBe(mutant ? 0 : 1);
-		expect(await redis.hexists('records', victim)).toBe(mutant ? 1 : 0);
+		expect(await redis.eval(mutant ? changedDrop : drop, ...dropArgs.slice(0, -1), victim)).toBe(mutant ? 0 : 1);
+		expect(await redis.hexists(recordsKey, victim)).toBe(mutant ? 1 : 0);
 	}
 });
 
@@ -114,7 +113,7 @@ it('executes the session adoption guard that protects a replacement record', asy
 	await legacy.set('session', { tenantId: 'tenant', userId: 'user' });
 	const qualified = createDistributedSession(client, { forgetIdentity: value => value });
 	await qualified.touch('session');
-	const adopt = script('SESSION_ADOPT_RECORD');
+	const [adopt] = script('SESSION_ADOPT_RECORD');
 	for (const mutant of [false, true]) {
 		const { redis } = mockRedisClient();
 		await redis.set('record', 'replacement');
@@ -131,9 +130,9 @@ it('executes registry reserve, guarded eviction and orphan probe from the produc
 	await client.redis.set(topics.keys.seq('prior'), '1');
 	await topics.reserve('first');
 	await topics.reserve('second');
-	const reserve = script('REPLAY_TOPIC_RESERVE');
-	const evict = script('REPLAY_TOPIC_EVICT');
-	const probe = script('REPLAY_SEED_PROBE');
+	const [reserve] = script('REPLAY_TOPIC_RESERVE');
+	const [evict] = script('REPLAY_TOPIC_EVICT');
+	const [probe] = script('REPLAY_SEED_PROBE');
 	for (const mutant of [false, true]) {
 		const { redis } = mockRedisClient();
 		const changedReserve = reserve.replace("redis.call('zadd', registryKey, nowMs, topic)", "redis.call('zadd', registryKey, nowMs, 'other')");
