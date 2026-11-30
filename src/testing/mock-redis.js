@@ -1073,11 +1073,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes('-- DLQ_DROP')) return evalDeadLetter(numKeys, args, false);
 
 				if (script.includes('RATELIMIT_LEGACY_UNLINK')) {
-					const [key, intent] = args;
+					const [key] = args;
 					pruneExpiredString(key);
-					const isString = store.has(key);
-					if (!isString && !hashes.has(key) && !sortedSets.has(key) && !streams.has(key)) return 0;
-					return isString === (intent === 'factor') ? r.del(key) : 0;
+					return store.has(key) ? r.del(key) : 0;
 				}
 				if (script.includes('IDEM_OWNERSHIP')) return evalIdempotencyOwnership(args);
 				if (script.includes('IDEM_ERASE_OWNER')) return evalIdempotencyErase(args, false);
