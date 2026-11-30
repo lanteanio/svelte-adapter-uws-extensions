@@ -752,7 +752,7 @@ export function createCrdtCluster(client, options = {}) {
 				} else if (parsed.b.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
 					// A peer holding a different state cannot be given this one.
 					cannotSync(topic, round.unpushable);
-				} else if (answersRound && parsed.b.length > 0 && typeof parsed.i === 'string' && !round.replied.has(parsed.i)) {
+				} else if (answersRound && round.mark === undefined && parsed.b.length > 0 && typeof parsed.i === 'string' && !round.replied.has(parsed.i)) {
 					// The peer sent its state because our digests differed. It may
 					// have missed our edits too, even a PUBLISH Redis accepted while
 					// both subscribers were offline. Return the merged state only
