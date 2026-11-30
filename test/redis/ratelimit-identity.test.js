@@ -1,11 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
 import { ratelimitIdentityContract } from '../helpers/ratelimit-identity-contract.js';
 
 let client;
 beforeEach(() => { client = mockRedisClient('identity:'); });
 ratelimitIdentityContract(() => client);
+
+it('validates an erasure tenant before consulting the backend breaker', async () => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	const limiter = createRateLimit(client, { points: 2, interval: 60000, breaker });
+	await expect(limiter.purgeUser('', 'user')).rejects.toThrow('tenant id must not be empty');
+	expect(breaker.stateOf()).toBe('healthy');
+	breaker.failure(new Error('store unavailable'));
+	expect(breaker.stateOf()).toBe('broken');
+	await expect(limiter.purgeUser('', 'user')).rejects.toThrow('tenant id must not be empty');
+});
 
 const socket = (tenantId, key) => ({ getUserData: () => ({ tenantId, key }) });
 for (const refill of ['window', 'sliding', 'gcra']) {

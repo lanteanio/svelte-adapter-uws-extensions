@@ -724,7 +724,8 @@ export function createRateLimit(client, options) {
 			// must not restore the allowance for every other principal.
 			if (budget === 'tenant') return 0;
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			const removed = await withBreaker(b, () => redis.del(bucketKey(userId, tenantId)));
+			const bk = bucketKey(userId, tenantId);
+			const removed = await withBreaker(b, () => redis.del(bk));
 			return typeof removed === 'number' && removed > 0 ? removed : 0;
 		},
 
