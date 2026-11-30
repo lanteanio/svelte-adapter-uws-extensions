@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: test
     ports:
-      - "${INTEGRATION_POSTGRES_HOST_PORT:-55432}:5432"
+      - "127.0.0.1:${INTEGRATION_POSTGRES_HOST_PORT:-55432}:5432"
     volumes:
       - ./pgbouncer/init.sql:/docker-entrypoint-initdb.d/timeout.sql:ro
     tmpfs:
@@ -22,7 +22,7 @@ services:
     entrypoint: ["/usr/bin/pgbouncer"]
     command: ["/etc/pgbouncer/pgbouncer.ini"]
     ports:
-      - "${INTEGRATION_PGBOUNCER_SESSION_PORT:-55433}:6432"
+      - "127.0.0.1:${INTEGRATION_PGBOUNCER_SESSION_PORT:-55433}:6432"
     volumes:
       - ./pgbouncer/session.ini:/etc/pgbouncer/pgbouncer.ini:ro
       - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
@@ -34,7 +34,7 @@ services:
     entrypoint: ["/usr/bin/pgbouncer"]
     command: ["/etc/pgbouncer/pgbouncer.ini"]
     ports:
-      - "${INTEGRATION_PGBOUNCER_TRANSACTION_PORT:-55434}:6432"
+      - "127.0.0.1:${INTEGRATION_PGBOUNCER_TRANSACTION_PORT:-55434}:6432"
     volumes:
       - ./pgbouncer/transaction.ini:/etc/pgbouncer/pgbouncer.ini:ro
       - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro

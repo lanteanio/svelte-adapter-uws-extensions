@@ -19,7 +19,7 @@ const VALKEY_HOST_PORT = Number(process.env.INTEGRATION_VALKEY_HOST_PORT) || 563
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	? `${process.env.INTEGRATION_COMPOSE_PROJECT}-valkey`
 	: `svelte-adapter-uws-ext-valkey-${VALKEY_HOST_PORT}`;
-const REDIS_URL = `redis://localhost:${VALKEY_HOST_PORT}`;
+const REDIS_URL = `redis://127.0.0.1:${VALKEY_HOST_PORT}`;
 
 function compose(args) {
 	const result = spawnSync(

@@ -20,7 +20,7 @@ export const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	|| (POSTGRES_HOST_PORT === 55432
 		? 'svelte-adapter-uws-ext-int-postgres'
 		: `svelte-adapter-uws-ext-int-postgres-${POSTGRES_HOST_PORT}`);
-const POSTGRES_URL = `postgres://test:test@localhost:${POSTGRES_HOST_PORT}/test`;
+const POSTGRES_URL = `postgres://test:test@127.0.0.1:${POSTGRES_HOST_PORT}/test`;
 
 function compose(args) {
 	const result = spawnSync('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {

@@ -75,7 +75,7 @@ function compose(args) {
 
 async function waitForClusterReady() {
 	const { default: Redis } = await import('ioredis');
-	const probeUrl = `redis://localhost:${NODE_PORTS[0]}`;
+	const probeUrl = `redis://127.0.0.1:${NODE_PORTS[0]}`;
 	const deadlineMs = Date.now() + 60_000;
 	let lastErr = null;
 	while (Date.now() < deadlineMs) {

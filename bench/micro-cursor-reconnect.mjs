@@ -62,12 +62,12 @@ async function timeIt(label, fn, iters) {
 }
 
 async function main() {
-	const redis = new Redis({ host: 'localhost', port: PORT, lazyConnect: true });
+	const redis = new Redis({ host: '127.0.0.1', port: PORT, lazyConnect: true });
 	try {
 		await redis.connect();
 		await redis.ping();
 	} catch (err) {
-		console.error(`Cannot connect to Redis at localhost:${PORT}.`);
+		console.error(`Cannot connect to Redis at 127.0.0.1:${PORT}.`);
 		console.error('Spin up the integration stack first:');
 		console.error('  docker compose -f test/integration/docker-compose.yml up -d --wait');
 		console.error('Original error:', err.message);
@@ -79,7 +79,7 @@ async function main() {
 	// repeat with auto-pipelining on. ioredis exposes this on the constructor.
 	for (const autoPipelining of [false, true]) {
 		const r = new Redis({
-			host: 'localhost', port: PORT,
+			host: '127.0.0.1', port: PORT,
 			enableAutoPipelining: autoPipelining,
 			lazyConnect: true
 		});

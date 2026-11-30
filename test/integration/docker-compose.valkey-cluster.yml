@@ -17,7 +17,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE:-57100}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE:-57100}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.10
@@ -34,7 +34,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_NODE_1_PORT:-57101}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_1_PORT:-57101}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.11
@@ -51,7 +51,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_NODE_2_PORT:-57102}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_2_PORT:-57102}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.12
@@ -68,7 +68,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_NODE_3_PORT:-57103}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_3_PORT:-57103}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.13
@@ -85,7 +85,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_NODE_4_PORT:-57104}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_4_PORT:-57104}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.14
@@ -102,7 +102,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_VALKEY_CLUSTER_NODE_5_PORT:-57105}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_5_PORT:-57105}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.15

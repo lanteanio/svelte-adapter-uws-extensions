@@ -19,7 +19,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE:-57000}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE:-57000}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.10
@@ -36,7 +36,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_NODE_1_PORT:-57001}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_1_PORT:-57001}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.11
@@ -53,7 +53,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_NODE_2_PORT:-57002}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_2_PORT:-57002}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.12
@@ -70,7 +70,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_NODE_3_PORT:-57003}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_3_PORT:-57003}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.13
@@ -87,7 +87,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_NODE_4_PORT:-57004}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_4_PORT:-57004}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.14
@@ -104,7 +104,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "${INTEGRATION_REDIS_CLUSTER_NODE_5_PORT:-57005}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_5_PORT:-57005}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.15

@@ -19,10 +19,10 @@
  *
  * Usage:
  *   docker compose -f test/integration/docker-compose.yml up -d --wait
- *   BENCH_REDIS_URL=redis://localhost:56379 node bench/02-presence-leave-mass-disconnect.mjs
+ *   BENCH_REDIS_URL=redis://127.0.0.1:56379 node bench/02-presence-leave-mass-disconnect.mjs
  *
  * Environment:
- *   BENCH_REDIS_URL    redis URL (default: integration stack at localhost:56379)
+ *   BENCH_REDIS_URL    redis URL (default: integration stack at 127.0.0.1:56379)
  *   BENCH_N            users to mass-disconnect per profile (default: 1000)
  *   BENCH_PROFILES     comma-separated noise sizes (default: 1000,10000,100000)
  *
@@ -33,7 +33,7 @@
 import { performance } from 'node:perf_hooks';
 import Redis from 'ioredis';
 
-const URL = process.env.BENCH_REDIS_URL || process.env.INTEGRATION_REDIS_URL || 'redis://localhost:56379';
+const URL = process.env.BENCH_REDIS_URL || process.env.INTEGRATION_REDIS_URL || 'redis://127.0.0.1:56379';
 const N = parseInt(process.env.BENCH_N || '1000', 10);
 const PROFILES = (process.env.BENCH_PROFILES || '1000,10000,100000')
 	.split(',')

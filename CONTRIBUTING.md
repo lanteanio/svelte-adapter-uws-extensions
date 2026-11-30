@@ -207,6 +207,15 @@ pools use 55433 and 55434 in front of their own Postgres on the Postgres port.
 Check for conflicts with other stacks before starting cluster tests. Do not stop
 another project's stack.
 
+The stacks are loopback-only: every Compose file publishes its ports on
+127.0.0.1, and the setups and helpers connect through 127.0.0.1, so a stack is
+not reachable from another machine, also on a host with a public address.
+Docker publishes a mapping without a host address on every interface and past a
+host firewall such as ufw, so `npm run check` refuses a Compose file that
+publishes a port without a loopback host address
+(`scripts/check-compose-ports.js`). Write every new mapping as
+`"127.0.0.1:<host port>:<container port>"`.
+
 For an isolated standalone run, choose both a free port and a unique project:
 
 ```powershell

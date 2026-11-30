@@ -26,7 +26,7 @@ async function ready(url) {
 	throw last;
 }
 export default async function setup() {
-	const url = port => 'postgres://test:test@localhost:' + port + '/test';
+	const url = port => 'postgres://test:test@127.0.0.1:' + port + '/test';
 	process.env.INTEGRATION_POSTGRES_URL = url(postgres);
 	process.env.INTEGRATION_PGBOUNCER_SESSION_URL = url(session);
 	process.env.INTEGRATION_PGBOUNCER_TRANSACTION_URL = url(transaction);

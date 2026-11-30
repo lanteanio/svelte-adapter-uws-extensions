@@ -16,7 +16,7 @@ const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	|| (REDIS_HOST_PORT === 56379
 		? 'svelte-adapter-uws-ext-int-redis'
 		: `svelte-adapter-uws-ext-int-redis-${REDIS_HOST_PORT}`);
-const REDIS_URL = `redis://localhost:${REDIS_HOST_PORT}`;
+const REDIS_URL = `redis://127.0.0.1:${REDIS_HOST_PORT}`;
 
 function compose(args) {
 	const result = spawnSync('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {
