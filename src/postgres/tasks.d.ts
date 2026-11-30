@@ -14,10 +14,9 @@ export type TaskTracePlatform = TracePlatform;
 export type TaskStatus = 'pending' | 'running' | 'committed' | 'failed';
 
 /**
- * Serialised error stored on failed task rows. JSON-safe; pass through
- * directly to a UI / dashboard without further normalisation. Reconstruct
- * a live `Error` instance with `Object.assign(new Error(e.message), e)` if
- * needed.
+ * Stored task error. The default list view returns the name, message, scalar
+ * code and boolean status flags. The operator view (`includeStack: true`)
+ * also exposes the stored stack and any saved cause.
  */
 export interface TaskError {
 	name: string;
