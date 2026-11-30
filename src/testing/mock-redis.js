@@ -611,10 +611,23 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const set = sortedSets.get(key);
 				return set ? set.length : 0;
 			},
-			async zscan(key, cursor, _count, count = 10) {
+			async zscan(key, cursor, ...args) {
+				let count = 10, pattern = '*';
+				for (let i = 0; i < args.length; i += 2) {
+					const option = String(args[i]).toUpperCase();
+					if (args[i + 1] === undefined) throw new Error('ERR syntax error');
+					if (option === 'MATCH') pattern = String(args[i + 1]);
+					else if (option === 'COUNT') {
+						count = Number(args[i + 1]);
+						if (!Number.isSafeInteger(count) || count < 1) throw new Error('ERR syntax error');
+					} else throw new Error('ERR syntax error');
+				}
+				const start = Number(cursor);
+				if (!Number.isSafeInteger(start) || start < 0) throw new Error('ERR invalid cursor');
 				const values = sortedSets.get(key) ?? [];
-				const start = Number(cursor), end = start + Number(count);
-				return [end >= values.length ? '0' : String(end), values.slice(start, end).flatMap(e => [String(e.member), String(e.score)])];
+				const end = start + count;
+				const page = values.slice(start, end).filter(e => globMatch(pattern, String(e.member)));
+				return [end >= values.length ? '0' : String(end), page.flatMap(e => [String(e.member), String(e.score)])];
 			},
 			zscore(key, member) {
 				const entry = sortedSets.get(key)?.find((e) => String(e.member) === String(member));
