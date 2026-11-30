@@ -131,7 +131,9 @@ export class WsClosedError extends Error {
 	 * @param {string} topic
 	 */
 	constructor(operation, topic) {
-		super(`${operation}: websocket closed during async gap (topic="${topic}"); rolled back`);
+		super(operation === 'cursor.attach'
+			? `${operation}: websocket closed before the subscription landed (topic="${topic}")`
+			: `${operation}: websocket closed during async gap (topic="${topic}"); rolled back`);
 		this.name = 'WsClosedError';
 		this.code = 'WS_CLOSED';
 		Object.defineProperty(this, WS_CLOSED_BRAND, { value: true });

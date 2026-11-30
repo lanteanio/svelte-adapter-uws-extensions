@@ -57,7 +57,7 @@ import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/e
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { addWsSubscription, removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
-import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
+import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { EVENTS } from './cursor/events.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
 import { exceedsDepth, MAX_PROJECTION_DEPTH } from '../shared/sensitive-names.js';
@@ -344,6 +344,8 @@ export function createCursor(client, options = {}) {
 	const wsState = new Map();
 	const topicMembers = new Map();
 	const snapshotWaiters = new Map();
+	const pendingSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
+	const legacyAdmissions = new WeakMap();
 	/**
 	 * The tap channel name of every watched room, kept for as long as the
 	 * room has an entry in `topicMembers`. The frame gate asks the native
@@ -768,6 +770,52 @@ export function createCursor(client, options = {}) {
 		return verdict || null;
 	}
 
+	function socketClosed(ws) {
+		try {
+			ws.getUserData();
+			ws.getBufferedAmount?.();
+			return false;
+		} catch { return true; }
+	}
+
+	async function admitTap(ws, topic, platform, options) {
+		const tap = '__cursor:' + topic;
+		if (socketClosed(ws)) return 'WS_CLOSED';
+		const held = holdsRoom(ws, topic) === true;
+		let denial = null;
+		let entered = false;
+		async function land({ cancelled, install }) {
+			entered = true;
+			denial = await authorizeTopic(ws, topic, platform, options);
+			if (denial || cancelled() || (held && holdsRoom(ws, topic) === false)) return false;
+			if (install()) return true;
+			denial = socketClosed(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
+			return false;
+		}
+		if (typeof pendingSubscribe === 'function') {
+			const { allowed, live } = await pendingSubscribe(ws, tap, land);
+			if (allowed && live) return null;
+			if (socketClosed(ws)) return 'WS_CLOSED';
+			return entered ? denial ?? 'FORBIDDEN' : 'RATE_LIMITED';
+		}
+		// The older peer exposes tracked membership. Its tracker-driven
+		// detach and close still revoke an outstanding authorization.
+		let topics = legacyAdmissions.get(ws);
+		if (!topics) legacyAdmissions.set(ws, topics = new Map());
+		let group = topics.get(topic);
+		if (!group) topics.set(topic, group = { waiting: 0 });
+		group.waiting++;
+		const cancelled = () => legacyAdmissions.get(ws) !== topics || topics.get(topic) !== group;
+		try {
+			const allowed = await land({ cancelled, install: () => addWsSubscription(ws, tap) });
+			if (allowed && !cancelled()) return null;
+			return socketClosed(ws) ? 'WS_CLOSED' : denial ?? 'FORBIDDEN';
+		} finally {
+			if (--group.waiting === 0 && topics.get(topic) === group) topics.delete(topic);
+			if (topics.size === 0 && legacyAdmissions.get(ws) === topics) legacyAdmissions.delete(ws);
+		}
+	}
+
 	/**
 	 * Record that this connection was granted `topic`, downstream of
 	 * `authorizeTopic` only. The grant keeps the connection's identity and
@@ -810,7 +858,7 @@ export function createCursor(client, options = {}) {
 			if (state?.member.has(topic) || topicMembers.get(topic)?.has(ws) || (state && subViewport.get(state.key)?.has(topic))) {
 				withdrawMembership(ws, topic);
 			}
-			if (hasWsSubscription(ws, '__cursor:' + topic)) releaseSubscription(ws, '__cursor:' + topic);
+			if (hasWsSubscription(ws, '__cursor:' + topic)) subscriptions.releaseSubscription(ws, '__cursor:' + topic);
 			return false;
 		}
 		if (wsState.get(ws)?.member.has(topic)) return true;
@@ -996,26 +1044,12 @@ export function createCursor(client, options = {}) {
 			// __cursor:{topic} (receiving every broadcast) and holding the
 			// membership the frame gate checks, so the denial would withhold
 			// only the snapshot.
-			const heldRoom = holdsRoom(ws, topic) === true;
-			const denial = await authorizeTopic(ws, topic, platform);
-			if (denial) throw new SubscribeDeniedError('cursor.attach', topic, denial);
-			// The room was withdrawn while authorization ran (see holdsRoom).
-			if (heldRoom && holdsRoom(ws, topic) === false) throw new SubscribeDeniedError('cursor.attach', topic, 'FORBIDDEN');
-			// The tracked helper subscribes natively and charges the adapter's
-			// registry, cap, codec cohort and counter. Its false result preserves
-			// the throw-WsClosedError contract instead of platform.subscribe's
-			// ambiguous null result.
-			try {
-				if (!addWsSubscription(ws, '__cursor:' + topic)) throw operationError('SUBSCRIBE_DENIED', 'cursor subscription refused');
-			} catch {
-				// No state to roll back (the throw fires before snapshot()
-				// could allocate this connection's identity). Throw so the
-				// caller can distinguish a no-op-and-rollback from a successful attach;
-				// without this the RPC metric reports `status=ok` for
-				// connections that never received cursor frames.
+			const denial = await admitTap(ws, topic, platform);
+			if (denial === 'WS_CLOSED') {
 				mAttachesAborted?.inc({ topic: mt(topic), reason: 'ws_closed' });
 				throw new WsClosedError('cursor.attach', topic);
 			}
+			if (denial) throw new SubscribeDeniedError('cursor.attach', topic, denial);
 			grantMembership(ws, topic);
 			// A connection that only watches still needs the other instances'
 			// cursors, which arrive on the Redis relay: open it here, not only on
@@ -1029,8 +1063,9 @@ export function createCursor(client, options = {}) {
 		},
 
 		detach(ws, topic, platform) {
+			legacyAdmissions.get(ws)?.delete(topic);
 			try {
-				platform.unsubscribe(ws, '__cursor:' + topic);
+				platform?.unsubscribe?.(ws, '__cursor:' + topic);
 			} catch { /* closed, or a platform that cannot unsubscribe */ }
 			// The tap is the frame authority, so it must be gone whatever the
 			// platform call did: release it directly as well. Idempotent after
@@ -1200,6 +1235,7 @@ export function createCursor(client, options = {}) {
 			if (topic === undefined) {
 				// A roster read still in flight must not reach a socket that is
 				// gone, nor allocate an identity for it afterwards.
+				legacyAdmissions.delete(ws);
 				supersedeSnapshots(ws);
 				// Interest must not survive a closed connection, even if another
 				// path already dropped its idle per-socket record.
@@ -1624,29 +1660,8 @@ export function createCursor(client, options = {}) {
 					// it takes the observer lane as snapshot() does and as the
 					// adapter's in-memory plugin does: with the grant gate armed,
 					// the connection must already hold the room itself.
-					const heldRoom = holdsRoom(ws, realTopic) === true;
-					const denial = await authorizeTopic(ws, realTopic, platform, OBSERVER_LANE);
-					// RETURN the denial reason - the adapter treats anything
-					// that is not `false` or a string as ALLOW, so a bare
-					// `return` here would withhold the snapshot while still
-					// subscribing the socket to the broadcast channel, which
-					// is the larger half of what the gate exists to prevent.
-					if (denial) return denial;
-					// A socket that closed during the authorization gets nothing,
-					// nor does one whose room was withdrawn meanwhile (see
-					// holdsRoom).
-					try { ws.getBufferedAmount(); } catch { return 'FORBIDDEN'; }
-					if (heldRoom && holdsRoom(ws, realTopic) === false) return 'FORBIDDEN';
-					// The tap is installed here, as the adapter's in-memory plugin
-					// installs it, rather than left to the adapter after this hook
-					// returns: the roster read below is then bound to the live tap,
-					// so a revocation after it is installed stops the read, and a
-					// frame the client sends meanwhile meets the tap it needs.
-					if (!addWsSubscription(ws, '__cursor:' + realTopic)) {
-						// A refused tracked subscribe is a closed socket or the cap.
-						try { ws.getBufferedAmount(); } catch { return 'FORBIDDEN'; }
-						return 'RATE_LIMITED';
-					}
+					const denial = await admitTap(ws, realTopic, platform, OBSERVER_LANE);
+					if (denial) return denial === 'WS_CLOSED' ? 'FORBIDDEN' : denial;
 					grantMembership(ws, realTopic);
 					// As in attach(): a watcher needs the Redis relay open.
 					await emitSnapshot(ws, realTopic, platform, ensureSubscriber(platform), () => isMember(ws, realTopic));

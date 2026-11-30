@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis cursor attach participates in the adapter pending-subscription lifecycle when available. It rejects a full subscription registry with `SubscribeDeniedError` and reason `RATE_LIMITED`. A platform-free detach also withdraws a pending attach.
+
 - On Redis and Valkey Cluster, cursor moves for one topic now enter through the same master in publication order. A stalled subscriber does not delay a cursor erasure.
 
 - A wire subscription to a Redis presence roster now returns `RATE_LIMITED` when the connection has reached its subscription cap.

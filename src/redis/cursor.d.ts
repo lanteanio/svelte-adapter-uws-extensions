@@ -213,20 +213,10 @@ export interface RedisCursorTracker {
 	 *   `err.reason` carrying the platform's denial reason) if
 	 *   `platform.checkSubscribe` refuses `topic`, and with `'FORBIDDEN'` if
 	 *   the socket held `topic` when authorization began and no longer holds
-	 *   it when authorization resolves.
-	 * @throws {WsClosedError} (`err.code === 'WS_CLOSED'`) if the websocket
-	 *   has already closed by the time the underlying `ws.subscribe` runs.
-	 *   No state to roll back (the throw fires before `snapshot()` could
-	 *   allocate the connection's identity); callers do not need to
-	 *   compensate. The follow-up `snapshot()` call is skipped
-	 *   when this throws. Snapshot-send failures on an already-subscribed
-	 *   connection are NOT thrown - cursor frames are self-recovering via
-	 *   the next bulk tick. Note: this module uses the uWS-native
-	 *   `ws.subscribe` for `__cursor:*` topics (mirroring presence's
-	 *   `__presence:*` path), not `platform.subscribe` - as of adapter 0.5.5
-	 *   `platform.subscribe` swallows closed-ws throws and returns the same
-	 *   sentinel on success and on close, which would silently break this
-	 *   throw contract.
+	 *   it when authorization resolves. Cancelling a pending tap also refuses
+	 *   it with 'FORBIDDEN'. A full subscription registry returns 'RATE_LIMITED'.
+	 * @throws {WsClosedError} if the socket closes before the subscription lands.
+	 *   Subscription refusal sends no snapshot and allocates no cursor identity.
 	 */
 	attach(ws: any, topic: string, platform: Platform): Promise<void>;
 
@@ -236,9 +226,10 @@ export interface RedisCursorTracker {
 	 * read still in flight for the room sends nothing more. Safe to call on a
 	 * closed connection. uWS releases subscriptions on disconnect
 	 * automatically, so `detach` is only needed when a still-connected user
-	 * leaves a room.
+	 * leaves a room. May be called while attach awaits authorization. Omitting
+	 * the platform still withdraws the tracked subscription.
 	 */
-	detach(ws: any, topic: string, platform: Platform): void;
+	detach(ws: any, topic: string, platform?: Platform): void;
 
 	/**
 	 * Broadcast a cursor position update. Throttled per user per topic.

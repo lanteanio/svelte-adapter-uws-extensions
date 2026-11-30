@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
@@ -288,6 +289,18 @@ describe('roster reads stop with the room', () => {
 		expect(platform.sent).toHaveLength(0);
 	});
 
+	it('rejects explicit attach at capacity and admits the socket after a slot opens', async () => {
+		const { cursor, ws, platform } = setup();
+		const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+		for (let i = 0; subs.size < 65536; i++) subs.add('t' + i);
+		await expect(cursor.attach(ws, 'board', platform)).rejects.toMatchObject({ name: 'SubscribeDeniedError', reason: 'RATE_LIMITED' });
+		expect(ws.isSubscribed('__cursor:board')).toBe(false);
+		expect(platform.sent).toEqual([]);
+		subs.delete('t0');
+		await cursor.attach(ws, 'board', platform);
+		expect(ws.isSubscribed('__cursor:board')).toBe(true);
+	});
+
 	it('sends nothing more from a subscribe-hook read the socket was detached from', async () => {
 		const { cursor, client, platform, ws } = setup();
 		await seed(client);
@@ -323,6 +336,36 @@ const authorizationPaths = [
 ];
 
 describe('a room withdrawn while its authorization is parked', () => {
+	it('keeps the later attach when a platform-free detach cancels its predecessor', async () => {
+		const { cursor, ws, platform } = setup();
+		const auth = parkAuthorization(platform);
+		const first = settle(cursor.attach(ws, 'board', platform));
+		await auth.entered;
+		cursor.detach(ws, 'board');
+		await cursor.attach(ws, 'board', platform);
+		const frames = platform.sent.length;
+		auth.release();
+		expect(await first).toEqual({ error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'FORBIDDEN' }) });
+		expect(ws.isSubscribed('__cursor:board')).toBe(true);
+		expect(platform.sent).toHaveLength(frames);
+	});
+
+	it('reports the adapter close error when the socket closes during authorization', async () => {
+		const { cursor, ws, platform } = setup();
+		const auth = parkAuthorization(platform);
+		const pending = settle(cursor.attach(ws, 'board', platform));
+		await auth.entered;
+		ws.close();
+		cursor.hooks.close(ws, { platform });
+		auth.release();
+		expect(await pending).toEqual({ error: expect.objectContaining({
+			name: 'WsClosedError',
+			code: 'WS_CLOSED',
+			message: 'cursor.attach: websocket closed before the subscription landed (topic="board")'
+		}) });
+		expect(platform.sent).toEqual([]);
+	});
+
 	it.each(authorizationPaths)('%s installs nothing for a socket that held the room when it began', async (_label, start, refused) => {
 		const { cursor, client, platform, ws } = setup();
 		await seed(client);
@@ -434,6 +477,18 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 		expect(c.ws.isSubscribed('__cursor:board')).toBe(false);
 		// Answered after anything the attach could have sent.
 		expect(await c.subscribe('board')).toMatchObject({ type: 'subscribed' });
+		expect(c.tapFrames()).toEqual([]);
+	});
+
+	it.skipIf(typeof Reflect.get(subscriptions, 'pendingSubscribe') !== 'function')('cancels a pending attach through the public platform unsubscribe', async () => {
+		const c = await serve();
+		const auth = c.parkRoom();
+		const pending = settle(c.cursor.attach(c.ws, 'board', c.server.platform));
+		await auth.entered;
+		c.server.platform.unsubscribe(c.ws, '__cursor:board');
+		auth.release();
+		expect(await pending).toEqual({ error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'FORBIDDEN' }) });
+		expect(c.ws.isSubscribed('__cursor:board')).toBe(false);
 		expect(c.tapFrames()).toEqual([]);
 	});
 
