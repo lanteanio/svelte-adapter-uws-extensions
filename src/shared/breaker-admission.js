@@ -2,6 +2,7 @@
 export const noCancellation = () => {};
 
 export function guardBreaker(b, key) {
-	const release = b?.guard(key);
+	if (!b) return noCancellation;
+	const release = b.guard(key);
 	return typeof release === 'function' ? release : noCancellation;
 }

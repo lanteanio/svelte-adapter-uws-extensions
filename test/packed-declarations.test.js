@@ -69,7 +69,7 @@ import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pu
 import type { Platform } from 'svelte-adapter-uws';
 import { mockPlatform } from 'svelte-adapter-uws-extensions/testing';
 import { createMetrics, wireBreakerMetrics } from 'svelte-adapter-uws-extensions/prometheus';
-import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
+import { createCircuitBreaker, type CircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 import { createDegradationPolicy, type DegradationNotice } from 'svelte-adapter-uws-extensions/degradation';
 const notice: DegradationNotice = { messageKey: 'orders.unavailable', messageParams: { service: 'Redis', retry: 30, transient: true, detail: null }, bannerCopy: 'Saving orders is unavailable.' };
 createDegradationPolicy({ mitigation: { ...notice, rpcs: ['orders/create'] }, recovery: notice });
@@ -77,7 +77,11 @@ createDegradationPolicy({ mitigation: { ...notice, rpcs: ['orders/create'] }, re
 createDegradationPolicy({ mitigation: { messageParams: { nested: {} } } });
 // @ts-expect-error Notice keys are strings.
 createDegradationPolicy({ recovery: { messageKey: 5 } });
-const stopBreakerMetrics: () => void = wireBreakerMetrics(createCircuitBreaker(), createMetrics());
+const builtInBreaker = createCircuitBreaker();
+const releaseProbe: () => void = builtInBreaker.guard('tenant');
+releaseProbe();
+const legacyBreaker: CircuitBreaker = { ...builtInBreaker, guard: () => 1 };
+const stopBreakerMetrics: () => void = wireBreakerMetrics(legacyBreaker, createMetrics());
 stopBreakerMetrics();
 // @ts-expect-error A breaker cannot be replaced by an arbitrary object.
 wireBreakerMetrics({}, createMetrics());

@@ -794,6 +794,8 @@ describe('cancelled breaker admissions', () => {
 		expect(breaker.state).toBe('healthy');
 		expect(() => breaker.guard()).not.toThrow();
 		expect(() => guardBreaker(undefined)()).not.toThrow();
+		expect(() => guardBreaker(false)()).not.toThrow();
+		expect(() => guardBreaker({ guard: () => 1 })()).not.toThrow();
 		breaker.destroy();
 	});
 

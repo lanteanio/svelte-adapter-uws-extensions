@@ -34,7 +34,7 @@ export interface CircuitBreaker {
 	/** Failure count for a given key (default `''`). */
 	failuresOf(key?: string): number;
 	/** Throws CircuitBrokenError if the circuit for `key` (default `''`) is broken. */
-	guard(key?: string): void | (() => void);
+	guard(key?: string): unknown;
 	/** Record a successful operation for `key`. May transition to healthy. */
 	success(key?: string): void;
 	/** Record a failed operation for `key`. May transition to broken. */
@@ -60,10 +60,7 @@ export interface CircuitBreaker {
  */
 export function withBreaker<T>(breaker: CircuitBreaker | null | undefined, fn: () => Promise<T>, key?: string): Promise<T>;
 
-/**
- * Create a circuit breaker.
- */
-/** A built-in breaker always provides an idempotent release for the admitted call. */
+/** Create a breaker whose guard always returns an idempotent release for an admitted call. */
 export function createCircuitBreaker(options?: CircuitBreakerOptions): Omit<CircuitBreaker, 'guard'> & {
 	guard(key?: string): () => void;
 };
