@@ -730,6 +730,81 @@ describe('postgres dead-letter count repair', () => {
 	});
 });
 
+describe('postgres dead-letter keyed writes', () => {
+	let client, store, breaker;
+	beforeEach(() => {
+		client = fakePg();
+		breaker = createCircuitBreaker({ failureThreshold: 1 });
+		store = createDeadLetter(client, { autoMigrate: false, cleanupInterval: 0, max: 1, breaker });
+	});
+	afterEach(() => { store.destroy(); breaker.destroy(); });
+
+	it('returns a retained receipt even if the repeat cannot be serialized', async () => {
+		const id = await store.add(rec({ key: 'held' }));
+		expect((await store.get(id)).key).toBe('held');
+		expect(await store.add(rec({ key: 'held', data: 1n }))).toBe(id);
+		await expect(store.add(rec({ key: 'absent', data: 1n }))).rejects.toThrow(TypeError);
+		expect(breaker.state).toBe('healthy');
+	});
+
+	it('retries the insert when the holder disappears before it can be read', async () => {
+		const id = await store.add(rec({ key: 'changing' }));
+		const query = client.query.bind(client);
+		client.query = (sql, values) => {
+			if (sql.startsWith('SELECT svti_dead_letter_id, capture_identity')) client._rows().splice(0);
+			return query(sql, values);
+		};
+		const replacement = await store.add(rec({ key: 'changing' }));
+		expect(replacement).not.toBe(id);
+		expect((await store.get(replacement)).key).toBe('changing');
+		expect(breaker.state).toBe('healthy');
+	});
+
+	it('bounds retries on a changing key without counting the contention as a database failure', async () => {
+		const query = client.query.bind(client);
+		let inserts = 0;
+		client.query = (sql, values) => {
+			if (sql.includes('ON CONFLICT (capture_hash)')) {
+				inserts++;
+				return { rows: [], rowCount: 0 };
+			}
+			return query(sql, values);
+		};
+		await expect(store.add(rec({ key: 'changing' }))).rejects.toThrow('3 attempts');
+		expect(inserts).toBe(3);
+		expect(breaker.state).toBe('healthy');
+	});
+
+	it('counts a database failure in a keyed insert against the breaker', async () => {
+		const query = client.query.bind(client);
+		client.query = (sql, values) => {
+			if (sql.includes('ON CONFLICT (capture_hash)')) throw new Error('database unavailable');
+			return query(sql, values);
+		};
+		await expect(store.add(rec({ key: 'absent' }))).rejects.toThrow('database unavailable');
+		expect(breaker.state).toBe('degraded');
+	});
+
+	it.each(['retention', 'write'])('settles a hanging %s at the write deadline', async phase => {
+		vi.useFakeTimers();
+		const query = client.query.bind(client);
+		let reached = false;
+		client.query = (sql, values) => {
+			const match = phase === 'retention' ? sql.includes('SELECT scope, records,') : sql.includes('ON CONFLICT (capture_hash)');
+			if (!match) return query(sql, values);
+			reached = true;
+			return new Promise(() => {});
+		};
+		const pending = store.add(rec({ key: 'bounded' }));
+		const result = phase === 'retention'
+			? expect(pending).resolves.toBe('1')
+			: expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(reached).toBe(true);
+		await result;
+	});
+});
+
 describe('postgres dead-letter erasure fences', () => {
 	let client, store, clockMs;
 	const byAuthor = record => record.data?.author;
@@ -761,6 +836,16 @@ describe('postgres dead-letter erasure fences', () => {
 		const newDelivery = await store.add(fencedRecord({ topic: '@t/acme/orders', startedAt: newStart }));
 		expect(newDelivery).not.toBeNull();
 		expect((await store.list()).map(r => r.id).sort()).toEqual([otherTenant, newDelivery].sort());
+	});
+
+	it('checks the fence before refusing an unserializable unkeyed capture', async () => {
+		const startedAt = monotonicNow();
+		clockMs += 1000;
+		await store.purgeUser(null, 'u1');
+		clockMs += 1000;
+		const payload = { data: { author: 'u1', n: 1n } };
+		expect(await store.add(fencedRecord({ ...payload, startedAt }))).toBeNull();
+		await expect(store.add(fencedRecord(payload))).rejects.toThrow(TypeError);
 	});
 
 	it('writes the tombstone and deletes records in one locked transaction', async () => {

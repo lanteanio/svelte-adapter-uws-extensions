@@ -53,6 +53,22 @@ describe('redis dead-letter keyed captures on a real server', () => {
 		expect(await store.add(rec({ key: 'shared', data: { author: 'u2' } }))).toBe(keeper);
 	});
 
+	it('keeps retention on the rank after a keyed repeat or serialization refusal expires another record', async () => {
+		const store = createDeadLetter(client, { ttlMs: 60000 });
+		const old = await store.add(rec());
+		const holder = await store.add(rec({ key: 'held' }));
+		await client.redis.zadd(k('order'), 'XX', 1, old);
+		expect(await store.add(rec({ key: 'held' }))).toBe(holder);
+		expect(await store.get(old)).toBeNull();
+		expect(await client.redis.pttl(k('tenant-rank'))).toBeGreaterThan(0);
+
+		const old2 = await store.add(rec());
+		await client.redis.zadd(k('order'), 'XX', 1, old2);
+		await expect(store.add(rec({ key: 'absent', data: { n: 1n } }))).rejects.toThrow(TypeError);
+		expect(await store.get(old2)).toBeNull();
+		expect(await client.redis.pttl(k('tenant-rank'))).toBeGreaterThan(0);
+	});
+
 	it('records the byte length of the data JSON and stores failedAt on the server clock', async () => {
 		const store = createDeadLetter(client);
 		const id = await store.add(rec({ data: { text: '\u00e9' }, failedAt: Date.now() + 3_600_000 }));

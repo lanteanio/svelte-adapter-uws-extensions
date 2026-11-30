@@ -19,9 +19,12 @@
  *     error      TEXT,
  *     failed_at  BIGINT NOT NULL,
  *     user_id    TEXT,
- *     scope      TEXT   NOT NULL DEFAULT ''
+ *     scope      TEXT   NOT NULL DEFAULT '',
+ *     capture_key TEXT, capture_identity TEXT, capture_hash TEXT,
+ *     data_bytes BIGINT
  *   )
  *   + index on (topic), (failed_at), (user_id) and (scope, svti_dead_letter_id)
+ *   + unique index on (capture_hash) WHERE capture_hash IS NOT NULL
  *
  *   svti_dead_letter_scopes (
  *     scope   TEXT   PRIMARY KEY,
@@ -86,6 +89,10 @@ import { withTransaction } from '../shared/pg-tx.js';
 // in-memory store's window; a delivery whose retries outlast it is the
 // residual every backend shares.
 const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
+
+// Rounds of insert-or-read a keyed capture makes before it rejects, when the
+// row holding its key keeps disappearing between the conflict and the read.
+const KEYED_ROUNDS = 3;
 
 // Every statement that adds or deletes records runs at read committed,
 // whatever the server or role default. Captures and purges read fences and
@@ -357,7 +364,25 @@ export function createDeadLetter(client, options = {}) {
 		return JSON.stringify([snap.webhookId, tenant, snap.key]);
 	}
 
-	async function capture(snap, assertOpen) {
+	// Take the erasure lock, then report whether a purge fences this delivery.
+	async function fenceHolds(tx, snap, scope, userId) {
+		const dbNow = await lockErasure(tx, scope, userId);
+		const fenced = await tx.query(
+			`SELECT 1 FROM ${purgeTable}
+			  WHERE scope = $1 AND user_id = $2 AND purged_at >= $3::bigint AND purged_at >= $4::bigint - ${FORGET_TOMBSTONE_MS}`,
+			[scope, userId, deliveryStart(snap, dbNow), dbNow]
+		);
+		return fenced.rows.length > 0;
+	}
+
+	// What a capture transaction resolves: a stored or receipt row, nothing
+	// (fenced), or an `error` that is the capture's own and not a database
+	// failure. The error is thrown only after the breaker saw the transaction
+	// succeed, so an unserializable payload or a key that changed hands never
+	// counts against the database.
+	const DROPPED = Object.freeze({ row: null, added: false });
+
+	async function capture(snap, assertOpen, commit) {
 		await ensureTable();
 		assertOpen();
 		// The caller's stamp is display data; the database clamps it to
@@ -380,11 +405,16 @@ export function createDeadLetter(client, options = {}) {
 		// data_bytes is the UTF-8 length of the data JSON text this store writes.
 		let data, serializationError;
 		try { data = JSON.stringify(snap.data ?? null); } catch (error) { serializationError = error; }
-		if (serializationError !== undefined && snap.key === null) throw serializationError;
+		// No fence can apply and no receipt can answer: an unserializable
+		// unkeyed capture fails here, as it does in the Redis store.
+		if (serializationError !== undefined && snap.key === null && scope === null) throw serializationError;
 		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? ''];
 		const dataBytes = data === undefined ? 0 : Buffer.byteLength(data);
 		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
 			if (snap.key !== null) return keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen);
+			// The fence still decides first: a capture it drops resolves null
+			// whatever its payload, any other fails with the serialization error.
+			if (serializationError !== undefined) return (await fenceHolds(tx, snap, scope, userId)) ? DROPPED : { error: serializationError };
 			if (scope === null) {
 				return { row: (await tx.query(
 					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
@@ -412,16 +442,20 @@ export function createDeadLetter(client, options = {}) {
 				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
 			)).rows[0], added: true };
 		}, READ_COMMITTED_TX));
+		if (res.error !== undefined) throw res.error;
 		// No row: a purge ran while this delivery was in flight.
 		if (!res.row) return null;
+		const id = String(res.row[pkCol]);
 		if (res.added) {
-			// The row is committed. Retention trims are best-effort from here:
-			// cleanup failure must not reject an acknowledged capture and cause a
-			// duplicate retry.
-			await cleanup.run().catch(() => { /* capture already persisted */ });
+			// The row is committed, so the id is the answer from here, also when
+			// the retention pass below outlasts the add's deadline. The pass is
+			// best-effort: its failure must not reject an acknowledged capture and
+			// cause a duplicate retry.
+			commit(id);
 			mAdded?.inc({ topic: mt(snap.topic) });
+			await cleanup.run().catch(() => { /* capture already persisted */ });
 		}
-		return String(res.row[pkCol]);
+		return id;
 	}
 
 	// A keyed capture, in one transaction: the erasure fence first (so a repeat
@@ -429,42 +463,38 @@ export function createDeadLetter(client, options = {}) {
 	// the key goes (a key lives exactly as long as its record), then the
 	// insert, which the unique receipt index turns into a no-op for a key some
 	// committed row holds; that row is then the receipt. Concurrent identical
-	// captures wait on each other in the index and settle on one row.
+	// captures wait on each other in the index and settle on one row. Each
+	// statement reads committed rows afresh, so a holder removed between the
+	// conflict and the read (removed, erased or trimmed) lets the next round
+	// insert; KEYED_ROUNDS bounds a key that keeps changing hands.
 	async function keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen) {
-		if (scope !== null) {
-			const dbNow = await lockErasure(tx, scope, userId);
-			const fenced = await tx.query(
-				`SELECT 1 FROM ${purgeTable}
-				  WHERE scope = $1 AND user_id = $2 AND purged_at >= $3::bigint AND purged_at >= $4::bigint - ${FORGET_TOMBSTONE_MS}`,
-				[scope, userId, deliveryStart(snap, dbNow), dbNow]
-			);
-			if (fenced.rows.length > 0) return { row: null, added: false };
-		}
+		if (scope !== null && await fenceHolds(tx, snap, scope, userId)) return DROPPED;
 		const identity = receiptIdentity(snap);
 		const digest = createHash('sha256').update(identity).digest('hex');
 		if (ttlMs > 0) await tx.query(`DELETE FROM ${table} WHERE capture_hash = $1 AND NOT (${liveRows})`, [digest]);
-		assertOpen();
-		if (serializationError === undefined) {
-			const inserted = await tx.query(
-				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash)
-				 VALUES ($1, $2, $3, $4, $5, $6,
-				         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-				         $8, $9, $10, $11, $12, $13)
-				 ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING
-				 RETURNING ${pkCol}`,
-				[...values, dataBytes, JSON.stringify(snap.key), identity, digest]
-			);
-			if (inserted.rows.length > 0) return { row: inserted.rows[0], added: true };
+		for (let round = 0; round < KEYED_ROUNDS; round++) {
+			assertOpen();
+			if (serializationError === undefined) {
+				const inserted = await tx.query(
+					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash)
+					 VALUES ($1, $2, $3, $4, $5, $6,
+					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+					         $8, $9, $10, $11, $12, $13)
+					 ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING
+					 RETURNING ${pkCol}`,
+					[...values, dataBytes, JSON.stringify(snap.key), identity, digest]
+				);
+				if (inserted.rows.length > 0) return { row: inserted.rows[0], added: true };
+			}
+			const holder = (await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest])).rows[0];
+			if (holder) {
+				if (holder.capture_identity !== identity) return { error: new Error('postgres dead-letter: capture identity digest collision') };
+				return { row: holder, added: false };
+			}
+			// Nothing to insert and nothing to answer with.
+			if (serializationError !== undefined) return { error: serializationError };
 		}
-		const holder = (await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest])).rows[0];
-		if (!holder) {
-			if (serializationError !== undefined) throw serializationError;
-			// The holder went between the conflict and this read (removed,
-			// erased or trimmed): the add rejects and the capture's retry inserts.
-			throw new Error('postgres dead-letter: the record holding this capture key was removed during the add');
-		}
-		if (holder.capture_identity !== identity) throw new Error('postgres dead-letter: capture identity digest collision');
-		return { row: holder, added: false };
+		return { error: new Error(`postgres dead-letter: the record holding this capture key was removed during each of ${KEYED_ROUNDS} attempts; repeat the add`) };
 	}
 
 	return {
@@ -495,7 +525,7 @@ export function createDeadLetter(client, options = {}) {
 				webhookId: rec.webhookId, topic: rec.topic, event: rec.event, data: rec.data,
 				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt, key
 			};
-			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen) => capture(snap, assertOpen));
+			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen, commit) => capture(snap, assertOpen, commit));
 		},
 
 		/** @param {string} id */

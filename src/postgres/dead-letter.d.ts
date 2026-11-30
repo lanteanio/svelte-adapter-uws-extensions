@@ -60,7 +60,8 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
 	readonly keyedAdd: true;
 	/**
-	 * Returns the committed row ID even if later retention cleanup fails, the
+	 * Returns the committed row ID even if retention cleanup fails or outlasts
+	 * the five-second deadline, the
 	 * ID of the retained row already holding `key` for this webhook and tenant
 	 * (the repeat's content is not compared), or null when `purgeUser` erased
 	 * the record's user after its delivery started (within the 10-minute

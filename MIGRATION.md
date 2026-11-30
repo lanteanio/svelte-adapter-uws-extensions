@@ -1596,7 +1596,7 @@ list `dead-letter-erasure` (and the reverse), or validation fails with
 
 ### Dead-letter capture keys: Postgres schema version 5 and new Redis keys
 
-Only for Postgres tables migrated outside the package, with `autoMigrate: false`.
+Applies to Redis and Postgres deployments upgrading a dead-letter store.
 
 **Symptom.** `column "data_bytes" of relation "svti_dead_letter" does not
 exist` from every capture, and a rejected `ready()`.
@@ -1607,10 +1607,12 @@ every capture records the size of its data. Version 5 adds the nullable
 check that the three capture columns are set together, and a unique partial
 index on `capture_hash`.
 
-**Action.** Run `migrate(client, { store: 'dead-letter' })` before deploying.
-Existing rows keep NULL in all four columns. An earlier release neither writes
-nor reads keys, so stop it before svelte-realtime starts passing keys, or a
-repeat it handles stores a second record. On Redis the store adds
+**Action.** Stop all earlier writers before deploying the new store. On Redis an
+earlier `clear()` can reset record IDs while leaving receipts that refer to them.
+On Postgres an earlier writer leaves `data_bytes` unset. Existing rows keep NULL
+in all four columns. With `autoMigrate: false`, `ready()` validates the schema
+read-only, so run `migrate(client, { store: 'dead-letter' })` before deploying.
+On Redis the store adds
 `dlq:capture:{dlq}`, `dlq:capture-owner:{dlq}` and `dlq:bytes:{dlq}`, which the
 `dlq:*` ACL pattern already covers; restore them together with the other
 `{dlq}` keys.

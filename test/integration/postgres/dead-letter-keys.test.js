@@ -58,9 +58,11 @@ describe('postgres dead-letter capture keys', () => {
 		const store = open({ forgetUserId: byAuthor, max: 2, ttlMs: 60000 });
 		const removed = await store.add(record({ key: 'k1' }));
 		expect(await store.remove(removed)).toBe(true);
-		expect(await store.add(record({ key: 'k1' }))).not.toBe(removed);
+		const replacement = await store.add(record({ key: 'k1' }));
+		expect(replacement).not.toBe(removed);
 		await store.purgeUser(null, 'u1');
-		expect(await store.add(record({ key: 'k1', data: { author: 'u2' } }))).not.toBe(removed);
+		expect(await store.get(replacement)).toBeNull();
+		expect(await store.add(record({ key: 'k1', data: { author: 'u2' } }))).not.toBe(replacement);
 		const old = await store.add(record({ key: 'k2', data: { author: 'u2' } }));
 		await client.query(`UPDATE ${table} SET failed_at = failed_at - 3600000 WHERE svti_dead_letter_id = $1`, [old]);
 		expect(await store.add(record({ key: 'k2', data: { author: 'u2' } }))).not.toBe(old);

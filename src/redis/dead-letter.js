@@ -21,6 +21,10 @@
  *     `<999999999999999 - count, 15 digits>/<oldest id, 20 digits>/<scope>`, so
  *     the lowest member is the largest scope, ties to the oldest record
  *
+ *   - `{prefix}dlq:capture:{dlq}`       - HASH capture identity -> retained record id
+ *   - `{prefix}dlq:capture-owner:{dlq}` - HASH record id -> capture identity
+ *   - `{prefix}dlq:bytes:{dlq}`         - HASH record id -> stored data JSON byte length
+ *
  * The literal `{dlq}` braces are a Redis Cluster hash tag, so every key shares
  * one slot and each mutation is one Lua script over all of them: a record can
  * never exist in one structure and not another (ZCARD of the order set stays
@@ -176,6 +180,11 @@ if KEYS[11] then
 	if (generation and generation ~= ARGV[10]) or (tomb and tonumber(tomb) >= tonumber(ARGV[7])) then return { '', 0, 0 } end
 end
 local ttl = tonumber(ARGV[5])
+-- Dropping an expired record can remove and recreate the last rank entry.
+-- On a return without an insert, restore the recreated key's retention.
+local function rearm_rank()
+	if ttl > 0 and redis.call('PTTL', KEYS[7]) == -1 then redis.call('PEXPIRE', KEYS[7], ttl) end
+end
 -- A key is held exactly as long as its record, so an expired holder goes
 -- before the lookup.
 if ttl > 0 and ARGV[6] ~= '' then
@@ -184,12 +193,18 @@ end
 if ARGV[6] ~= '' then
 	local holder = redis.call('HGET', KEYS[8], ARGV[6])
 	if holder then
-		if redis.call('HEXISTS', KEYS[2], holder) == 1 then return { holder, 0, 2 } end
+		if redis.call('HEXISTS', KEYS[2], holder) == 1 then
+			rearm_rank()
+			return { holder, 0, 2 }
+		end
 		redis.call('HDEL', KEYS[8], ARGV[6])
 		redis.call('HDEL', KEYS[9], holder)
 	end
 end
-if ARGV[8] == '1' then return { '', 0, -1 } end
+if ARGV[8] == '1' then
+	rearm_rank()
+	return { '', 0, -1 }
+end
 local records = redis.call('ZCARD', KEYS[3])
 if redis.call('HLEN', KEYS[10]) > records or redis.call('HLEN', KEYS[9]) > records then
 	-- A byte length or receipt left behind by a record that is gone.
