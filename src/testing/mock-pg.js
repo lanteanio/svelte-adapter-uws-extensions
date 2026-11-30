@@ -1065,8 +1065,8 @@ export function mockPgClient(options = {}) {
 		//   DELETE FROM svti_jobs j WHERE <owned>
 		//   UPDATE svti_jobs j SET claimed_at = NULL, claimed_until = NULL, claim_token = NULL WHERE <owned>
 		//   UPDATE svti_jobs j SET claimed_until = j.claimed_until + ... WHERE <owned>
-		// The sorted distinct-id statement uses width_bucket; repeated ids
-		// use the id and token from the same unnest row.
+		// The bulk statements use width_bucket to select the token or list
+		// of tokens submitted for the matching id.
 		if (/^(?:DELETE FROM|UPDATE) \w+ j\b/.test(sql)) {
 			const bulk = sql.includes('$1::bigint[]');
 			const array = value => Array.isArray(value) ? value : value.slice(1, -1).split(',');
@@ -1076,11 +1076,14 @@ export function mockPgClient(options = {}) {
 			if (/j\.svti_jobs_id = \$1::bigint\b/.test(sql)) predicates.push(row => BigInt(row.id) === ids[0]);
 			if (/j\.claim_token = \$2::uuid\b/.test(sql)) predicates.push(row => row.claim_token === tokens[0]);
 			if (sql.includes('j.svti_jobs_id = ANY($1::bigint[])')) predicates.push(row => ids.includes(BigInt(row.id)));
-			if (sql.includes('j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]')) {
-				predicates.push(row => tokens[ids.findLastIndex(id => id <= BigInt(row.id))] === row.claim_token);
-			}
-			if (sql.includes('(j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))')) {
-				predicates.push(row => ids.some((id, i) => id === BigInt(row.id) && tokens[i] === row.claim_token));
+			const singleToken = sql.includes('j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]');
+			const tokenList = sql.includes("j.claim_token::text = ANY(string_to_array(($2::text[])[width_bucket(j.svti_jobs_id, $1::bigint[])], '|'))");
+			if (singleToken || tokenList) {
+				predicates.push(row => {
+					const id = BigInt(row.id);
+					const slot = tokens[ids.findLastIndex(bound => bound <= id)];
+					return tokenList ? slot?.split('|').includes(row.claim_token) : slot === row.claim_token;
+				});
 			}
 			if (sql.includes('j.claimed_at IS NOT NULL')) predicates.push(row => row.claimed_at !== null);
 			const out = [];

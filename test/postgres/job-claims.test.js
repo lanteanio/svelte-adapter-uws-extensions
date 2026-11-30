@@ -109,7 +109,7 @@ describe('job claim ownership', () => {
 			for (const jobs of queues) for (const method of ['complete', 'fail', 'extend']) for (const batchSize of [1, 2, 3]) {
 				for (let i = 0; i < batchSize; i++) await jobs.enqueue('work', i);
 				const claims = await jobs.claim('work', { batchSize });
-				const input = batchSize === 3 ? [...claims, claims[0]] : claims;
+				const input = batchSize === 3 ? [...claims, { id: claims[0].id, claimToken: claims[1].claimToken }] : claims;
 				expect(await jobs[method](input, 1000)).toBe(batchSize);
 			}
 			for (const name of texts.keys()) expect(Buffer.byteLength(name), name).toBeLessThanOrEqual(63);
@@ -188,7 +188,7 @@ describe('job claim ownership', () => {
 	it.each(shapes)('the mock applies the remaining ownership predicates for %s with %s input', async (method, shape) => {
 		await queue.enqueue('work', 1);
 		await queue.enqueue('work', 2);
-		const [current, other] = await queue.claim('work', { batchSize: 2 });
+		const [other, current] = await queue.claim('work', { batchSize: 2 });
 		const wrong = { id: other.id, claimToken: current.claimToken };
 		const input = shape === 'bulk' ? [wrong, wrong] : wrong;
 		const beforeOther = { ...client._getJobRows().get(Number(other.id)) };
@@ -198,8 +198,7 @@ describe('job claim ownership', () => {
 			['j.svti_jobs_id = ANY($1::bigint[]) AND ', '']
 		);
 		try {
-			// The repeated-id statement still checks membership in the pairs.
-			expect(await unsafe[method](input, 1000)).toBe(shape === 'bulk' ? 0 : 1);
+			expect(await unsafe[method](input, 1000)).toBe(1);
 			expect(client._getJobRows().get(Number(other.id))).toEqual(beforeOther);
 		} finally { unsafe.destroy(); }
 	});
@@ -210,7 +209,7 @@ describe('job claim ownership', () => {
 		const wrong = { id: current.id, claimToken: '00000000-0000-4000-8000-000000000001' };
 		const input = shape === 'bulk' ? [wrong, wrong] : wrong;
 		expect(await queue[method](input, 1000)).toBe(0);
-		const unsafe = queueRewriting([' AND j.claim_token = $2::uuid', ''], [' AND ((j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))) IS TRUE', '']);
+		const unsafe = queueRewriting([' AND j.claim_token = $2::uuid', ''], [' AND j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]', '']);
 		try { expect(await unsafe[method](input, 1000)).toBe(1); }
 		finally { unsafe.destroy(); }
 	});

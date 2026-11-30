@@ -51,7 +51,8 @@ describe('PostgreSQL job claim scan bounds', () => {
 		} }, { table: TABLE, autoMigrate: false });
 		try {
 			await transactional.ready();
-			for (const method of ['extend', 'fail', 'complete']) for (const input of [claims, [...claims, claims[0]]]) {
+			const mixed = [...claims, { id: claims[0].id, claimToken: claims[1].claimToken }];
+			for (const method of ['extend', 'fail', 'complete']) for (const input of [claims, mixed]) {
 				await tx.query('BEGIN');
 				try {
 					await tx.query('SAVEPOINT before_ack');

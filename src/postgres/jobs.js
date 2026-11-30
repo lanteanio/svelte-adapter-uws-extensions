@@ -185,8 +185,8 @@ export function createJobQueue(client, options = {}) {
 	// matches and changes nothing. Expiry alone does not revoke it; it only
 	// lets another claim replace it. The id array gives Postgres an indexed
 	// lookup. For distinct sorted ids, width_bucket finds the exact slot
-	// once the id predicate matches. An id supplied more than once can have
-	// several tokens, so that statement tests membership in the zipped pairs.
+	// once the id predicate matches. Several tokens for one id share that
+	// slot, separated by a pipe, which cannot occur in a canonical UUID.
 	// The claimed_at predicate also lets the planner use the partial
 	// visibility index, which holds only claimed rows. An extension counts
 	// from the moment the statement reads the row when the deadline already
@@ -205,7 +205,7 @@ export function createJobQueue(client, options = {}) {
 	const ownership = {
 		'1': 'j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL AND j.claim_token = $2::uuid',
 		s: indexed + 'j.claim_token = ($2::uuid[])[width_bucket(j.svti_jobs_id, $1::bigint[])]',
-		z: indexed + '((j.svti_jobs_id, j.claim_token) IN (SELECT * FROM unnest($1::bigint[], $2::uuid[]))) IS TRUE'
+		m: indexed + "j.claim_token::text = ANY(string_to_array(($2::text[])[width_bucket(j.svti_jobs_id, $1::bigint[])], '|'))"
 	};
 	function acknowledgement(method, shape) {
 		const owned = ownership[shape];
@@ -223,7 +223,7 @@ export function createJobQueue(client, options = {}) {
 	}
 	const acknowledgements = {};
 	for (const method of ['complete', 'fail', 'extend']) {
-		acknowledgements[method] = Object.fromEntries(['1', 's', 'z'].map(shape => [shape, acknowledgement(method, shape)]));
+		acknowledgements[method] = Object.fromEntries(['1', 's', 'm'].map(shape => [shape, acknowledgement(method, shape)]));
 	}
 	function acknowledge(method, claims, additionalMs) {
 		let shape = '1';
@@ -231,11 +231,20 @@ export function createJobQueue(client, options = {}) {
 		if (claims.length === 1) {
 			values = [claims[0].id, claims[0].token];
 		} else {
-			const repeated = claims.some((claim, i) => i > 0 && claim.id === claims[i - 1].id);
-			shape = repeated ? 'z' : 's';
-			// Decimal ids and canonical UUIDs need no array escaping.
-			values = ['{' + claims.map(claim => claim.id).join(',') + '}',
-				'{' + claims.map(claim => claim.token).join(',') + '}'];
+			shape = 's';
+			const ids = [], tokens = [];
+			for (const { id, token } of claims) {
+				const last = ids.length - 1;
+				if (id !== ids[last]) {
+					ids.push(id);
+					tokens.push(token);
+				} else if (tokens[last] !== token) {
+					tokens[last] += '|' + token;
+					shape = 'm';
+				}
+			}
+			// Decimal ids, canonical UUIDs and the separator need no array escaping.
+			values = ['{' + ids.join(',') + '}', '{' + tokens.join(',') + '}'];
 		}
 		if (method === 'extend') values.push(String(additionalMs));
 		const statement = acknowledgements[method][shape];
