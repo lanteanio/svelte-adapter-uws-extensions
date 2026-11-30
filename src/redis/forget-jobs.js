@@ -1,4 +1,5 @@
 /** Durable erasure jobs with server-clock leases and cancellation fences. */
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -44,6 +45,7 @@ function publicJob(job) {
  * @param {{ max?: number }} [options]
  */
 export function createForgetJobStore(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const max = Number.isInteger(options?.max) && options.max > 0 ? options.max : 10000;
 	const redis = client.redis;
