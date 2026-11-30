@@ -78,6 +78,20 @@ describe('redis dead-letter keyed captures on a real server', () => {
 		expect(stored.data).toEqual({ text: '\u00e9' });
 	});
 
+	it('preserves an undefined serialization failure and omits data without JSON text', async () => {
+		const store = createDeadLetter(client);
+		const bad = { toJSON() { throw undefined; } };
+		await expect(store.add(rec({ data: bad }))).rejects.toBeUndefined();
+		await expect(store.add(rec({ data: bad, key: 'absent' }))).rejects.toBeUndefined();
+		const holder = await store.add(rec({ key: 'held' }));
+		expect(await store.add(rec({ data: bad, key: 'held' }))).toBe(holder);
+		for (const data of [undefined, Symbol('no JSON'), () => {}, { toJSON() {} }]) {
+			const id = await store.add(rec({ data }));
+			expect(await client.redis.hget(k('bytes'), id)).toBe('0');
+			expect(JSON.parse(await client.redis.hget(k('recs'), id))).not.toHaveProperty('data');
+		}
+	});
+
 	it('releases keys and byte lengths on eviction and clear', async () => {
 		const store = createDeadLetter(client, { max: 2 });
 		const first = await store.add(rec({ key: 'k1' }));

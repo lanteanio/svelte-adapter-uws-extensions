@@ -490,13 +490,14 @@ export function createDeadLetter(client, options = {}) {
 		let record, serializationError;
 		try { record = recordPrefix(snap); } catch (error) { serializationError = error; }
 		// Nothing to look up or drop: an unserializable unkeyed capture fails here.
-		if (serializationError !== undefined && snap.key === null && tombstone === null) throw serializationError;
+		if (record === undefined && snap.key === null && tombstone === null) throw serializationError;
 		// Floor to integer ms, matching the Postgres backend's
 		// LEAST(NULLIF(floor($7), 0), now): a fractional sub-1ms stamp floors to
 		// 0 and becomes the server time on both backends.
 		const failedAt = typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
 			? Math.floor(snap.failedAt)
 			: 0;
+		assertOpen();
 		const scriptKeys = tombstone === null ? keys : [...keys, tombstone, tombstone + ':generation'];
 		const [id, evicted, outcome] = await withBreaker(b, () => evalCached(
 			redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,

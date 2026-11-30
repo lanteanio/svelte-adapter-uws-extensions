@@ -404,17 +404,19 @@ export function createDeadLetter(client, options = {}) {
 		const scope = userId === null ? null : tenantScope;
 		// data_bytes is the UTF-8 length of the data JSON text this store writes.
 		let data, serializationError;
-		try { data = JSON.stringify(snap.data ?? null); } catch (error) { serializationError = error; }
+		try { data = JSON.stringify(snap.data) ?? 'null'; } catch (error) { serializationError = { error }; }
 		// No fence can apply and no receipt can answer: an unserializable
 		// unkeyed capture fails here, as it does in the Redis store.
-		if (serializationError !== undefined && snap.key === null && scope === null) throw serializationError;
+		if (serializationError && snap.key === null && scope === null) throw serializationError.error;
 		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? ''];
-		const dataBytes = data === undefined ? 0 : Buffer.byteLength(data);
+		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
 		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
+			// Pool checkout and BEGIN can both wait past the caller's deadline.
+			assertOpen();
 			if (snap.key !== null) return keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen);
 			// The fence still decides first: a capture it drops resolves null
 			// whatever its payload, any other fails with the serialization error.
-			if (serializationError !== undefined) return (await fenceHolds(tx, snap, scope, userId)) ? DROPPED : { error: serializationError };
+			if (serializationError) return (await fenceHolds(tx, snap, scope, userId)) ? DROPPED : serializationError;
 			if (scope === null) {
 				return { row: (await tx.query(
 					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
@@ -442,7 +444,7 @@ export function createDeadLetter(client, options = {}) {
 				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
 			)).rows[0], added: true };
 		}, READ_COMMITTED_TX));
-		if (res.error !== undefined) throw res.error;
+		if (Object.hasOwn(res, 'error')) throw res.error;
 		// No row: a purge ran while this delivery was in flight.
 		if (!res.row) return null;
 		const id = String(res.row[pkCol]);
@@ -471,10 +473,13 @@ export function createDeadLetter(client, options = {}) {
 		if (scope !== null && await fenceHolds(tx, snap, scope, userId)) return DROPPED;
 		const identity = receiptIdentity(snap);
 		const digest = createHash('sha256').update(identity).digest('hex');
-		if (ttlMs > 0) await tx.query(`DELETE FROM ${table} WHERE capture_hash = $1 AND NOT (${liveRows})`, [digest]);
+		if (ttlMs > 0) {
+			assertOpen();
+			await tx.query(`DELETE FROM ${table} WHERE capture_hash = $1 AND NOT (${liveRows})`, [digest]);
+		}
 		for (let round = 0; round < KEYED_ROUNDS; round++) {
 			assertOpen();
-			if (serializationError === undefined) {
+			if (!serializationError) {
 				const inserted = await tx.query(
 					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash)
 					 VALUES ($1, $2, $3, $4, $5, $6,
@@ -492,7 +497,7 @@ export function createDeadLetter(client, options = {}) {
 				return { row: holder, added: false };
 			}
 			// Nothing to insert and nothing to answer with.
-			if (serializationError !== undefined) return { error: serializationError };
+			if (serializationError) return serializationError;
 		}
 		return { error: new Error(`postgres dead-letter: the record holding this capture key was removed during each of ${KEYED_ROUNDS} attempts; repeat the add`) };
 	}

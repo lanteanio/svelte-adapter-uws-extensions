@@ -747,6 +747,56 @@ describe('postgres dead-letter keyed writes', () => {
 		expect(breaker.state).toBe('healthy');
 	});
 
+	it('preserves a thrown undefined and charges JSON null consistently when data produces no text', async () => {
+		const bad = { toJSON() { throw undefined; } };
+		await expect(store.add(rec({ data: bad }))).rejects.toBeUndefined();
+		await expect(store.add(rec({ key: 'absent', data: bad }))).rejects.toBeUndefined();
+		const holder = await store.add(rec({ key: 'held' }));
+		expect(await store.add(rec({ key: 'held', data: bad }))).toBe(holder);
+		for (const data of [undefined, Symbol('no JSON'), () => {}, { toJSON() {} }]) {
+			const id = await store.add(rec({ data }));
+			expect((await store.get(id)).data).toBeNull();
+			expect(client._rows().find(row => String(row.svti_dead_letter_id) === id).data_bytes).toBe(4);
+		}
+		expect(breaker.state).toBe('healthy');
+	});
+
+	it.each(['pool checkout', 'unkeyed erasure lock', 'keyed fence read'])('starts no mutation after an expired %s', async wait => {
+		vi.useFakeTimers();
+		let now = 100000;
+		setRuntimeEnv({ clock: { now: () => now, monotonic: () => now, wallEpoch: () => now } });
+		const entered = Promise.withResolvers(), resume = Promise.withResolvers(), released = Promise.withResolvers();
+		const writes = [];
+		const query = client.query.bind(client);
+		client.connect = async () => {
+			if (wait === 'pool checkout') { entered.resolve(); await resume.promise; }
+			return {
+				async query(input, values) {
+					const sql = input.text ?? input;
+					if ((wait === 'unkeyed erasure lock' && sql.includes('pg_advisory_xact_lock'))
+						|| (wait === 'keyed fence read' && sql.startsWith('SELECT 1 FROM svti_dead_letter_purges'))) {
+						entered.resolve(); await resume.promise;
+					}
+					if (/^(INSERT|DELETE|UPDATE)/.test(sql.trim())) writes.push(sql);
+					return query(sql, input.values ?? values);
+				},
+				release() { released.resolve(); }
+			};
+		};
+		store.destroy();
+		store = createDeadLetter(client, { autoMigrate: false, cleanupInterval: 0, ttlMs: 60000,
+			forgetUserId: wait === 'pool checkout' ? undefined : () => 'user' });
+		const pending = store.add(rec({ key: wait === 'keyed fence read' ? 'key' : null }));
+		const rejected = expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+		await entered.promise;
+		now += 5001;
+		await vi.advanceTimersByTimeAsync(5000);
+		await rejected;
+		resume.resolve();
+		await released.promise;
+		expect(writes).toEqual([]);
+	});
+
 	it('retries the insert when the holder disappears before it can be read', async () => {
 		const id = await store.add(rec({ key: 'changing' }));
 		const query = client.query.bind(client);

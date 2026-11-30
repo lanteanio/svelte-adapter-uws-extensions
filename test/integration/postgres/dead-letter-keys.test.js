@@ -83,7 +83,7 @@ describe('postgres dead-letter capture keys', () => {
 
 	it('writes the byte length of the data JSON with every new row', async () => {
 		const store = open();
-		const cases = [[{ text: '\u00e9' }, 13], [null, 4], [undefined, 4]];
+		const cases = [[{ text: '\u00e9' }, 13], [null, 4], [undefined, 4], [() => {}, 4], [{ toJSON() {} }, 4]];
 		for (const [data, bytes] of cases) {
 			const id = await store.add(record({ data, key: null }));
 			expect(Number(await column(id, 'data_bytes'))).toBe(bytes);
