@@ -95,7 +95,7 @@ for (const storage of ['sortedset', 'stream']) it(storage + ' reports committed 
 	await seed('@t/other/room');
 	const store = createForgetStore({ replay: tracker });
 	await expect(store.purgeUser(null, secret)).rejects.toMatchObject({
-		code: 'ERASURE_INCOMPLETE', rowsAffected: { replay: 1 },
+		code: 'ERASURE_INCOMPLETE', partialCounts: { replay: 1 },
 		failures: [expect.objectContaining({ code: 'ERASURE_INCOMPLETE', removed: 1 })]
 	});
 	rejectExtraction = false;
