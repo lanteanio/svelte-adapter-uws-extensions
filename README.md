@@ -494,7 +494,7 @@ export const { subscribe, unsubscribe, close } = bus.hooks;
 // await bus.unfollow('chat:room-7');
 ```
 
-Activate in `init`, which the adapter runs once at startup, so an activation failure fails startup. In the WebSocket `open` hook, the adapter closes every connection with 1011 for as long as activation fails, and the sharded bus does not retry on its own. `bus.hooks` is the recommended subscription path - it tracks per-`ws` subscription state and refcounts so the bus only `SSUBSCRIBE`s on the first follower per channel and `SUNSUBSCRIBE`s on the last one out.
+Activate in `init`, which the adapter runs once at startup, so an activation failure fails startup. In the WebSocket `open` hook, the adapter closes every connection with 1011 for as long as activation fails, and the sharded bus does not retry on its own. `bus.hooks` is the recommended subscription path - it tracks per-`ws` subscription state and refcounts so the bus only `SSUBSCRIBE`s on the first follower per channel and `SUNSUBSCRIBE`s on the last one out. The exported `subscribe` and `subscribeBatch` follow a channel and never decide a topic. Both are marked as plugin side effects, so they do not disarm an armed `authorizeWireSubscribe` server-grant gate: with the gate armed, a client subscribe to an application topic the server did not grant is refused before the hook runs, and a `resume` frame is served only for topics the connection holds. The hooks run, and follow the channel, for the topics the server grants with `platform.subscribe`. A wrapper function such as `(ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx)` is app code: the gate steps aside for it, and that function then decides every topic.
 
 #### Bulk follow (`followBatch`, `bus.hooks.subscribeBatch`)
 

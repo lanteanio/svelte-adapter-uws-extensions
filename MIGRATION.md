@@ -1386,6 +1386,14 @@ a subscribe to any application topic the server did not grant. An app that
 relied on the plugin hook to let every topic through grants topics server-side
 or exports its own `subscribe` function.
 
+The sharded bus's `hooks.subscribe` and `hooks.subscribeBatch` are marked the
+same way. With the gate armed (non-strict) and these hooks exported as-is, a
+client subscribe to a topic the server did not grant is answered
+`subscribe-denied` with `FORBIDDEN`, and a `resume` frame returns replay only
+for topics the connection holds. Grant topics with `platform.subscribe`, or
+export your own `subscribe` function that decides and then calls
+`bus.hooks.subscribe`.
+
 Groups keep working under the armed gate: `__group:` is a plugin-owned
 namespace, so a client subscribe to `__group:<name>` reaches the groups hook
 (without `allowSystemTopicSubscribe`) and lands when `join()` admitted the

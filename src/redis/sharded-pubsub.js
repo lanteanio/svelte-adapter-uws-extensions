@@ -51,6 +51,7 @@ import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBE
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
+import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
 
 // A node.ssubscribe() / sunsubscribe() aimed at a master that does not own the
 // channel's slot never resolves - the command hangs instead of returning a MOVED
@@ -93,7 +94,7 @@ const CANCELLED = Symbol('cancelled');
  * @property {() => Promise<void>} deactivate
  * @property {(topic: string) => Promise<void>} follow
  * @property {(topic: string) => Promise<void>} unfollow
- * @property {{ subscribe: Function, unsubscribe: Function, close: Function }} hooks
+ * @property {{ subscribe: Function, subscribeBatch: Function, unsubscribe: Function, close: Function }} hooks
  */
 
 const validateOptions = defineOptions({
@@ -1939,7 +1940,12 @@ export function createShardedBus(client, options = {}) {
 			// Trust it as the cluster total.
 			return subscribersAggregator.subscribersOf(topic);
 		},
-		hooks: {
+		// subscribe and subscribeBatch follow a shard channel and never decide a
+		// topic: they resolve undefined or reject when Redis refuses the
+		// follow. Marked as side effects so that exporting them does not make
+		// the adapter believe the app took over the topic decision and disarm
+		// the server-grant gate for every application topic.
+		hooks: markSideEffectHooks({
 			async subscribe(ws, topic) {
 				if (topic.startsWith('__') || closedSockets.has(ws)) return;
 				let topics = wsFollows.get(ws);
@@ -2015,7 +2021,7 @@ export function createShardedBus(client, options = {}) {
 				for (const t of topics.keys()) pending.push(unfollow(t));
 				await Promise.all(pending);
 			}
-		}
+		}, ['subscribe', 'subscribeBatch'])
 	};
 	return bus;
 }
