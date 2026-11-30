@@ -244,8 +244,11 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			// pubsub connections on the nodes neither count nor get killed.
 			const name = 'inttest-crdt-restore-' + process.pid + '-' + Date.now();
 			const named = namedDuplicates(client, name);
-			const a = createDocInstance(named, backend, { persistLeaseMs: 900 });
-			const b = createDocInstance(named, backend, { persistLeaseMs: 900 });
+			// A scheduled persist could initiate another sync and hide a missed
+			// reconnect repair. Keep both held replicas independent of storage.
+			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+			const a = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
+			const b = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
 			docs.push(a, b);
 			await a.join(TOPIC);
 			await b.join(TOPIC);
@@ -255,8 +258,12 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			await waitFor(async () => (subs = await namedPubsubClients(client, name)).length === 2, 10000);
 			const killed = await Promise.all(subs.map(({ server, id }) => server.call('CLIENT', 'KILL', 'ID', id)));
 			expect(killed.reduce((total, count) => total + Number(count), 0)).toBe(2);
-			a.edit(TOPIC, 'u1', 1); // published while both subscribers reconnect
-			await waitFor(() => 'u1' in b.items(TOPIC), 10000);
+			a.edit(TOPIC, 'u1', 1);
+			b.edit(TOPIC, 'u2', 2);
+			await waitFor(() => 'u1' in b.items(TOPIC) && 'u2' in a.items(TOPIC), 10000);
+			expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+			expect(b.items(TOPIC)).toEqual(a.items(TOPIC));
+			expect(backend.writes).toEqual([]);
 		});
 
 		it('moves no document bytes when a fresh lease finds the replicas converged', async () => {

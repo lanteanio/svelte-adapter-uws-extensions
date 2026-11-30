@@ -318,6 +318,31 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		await until(() => 'u1' in b.items(TOPIC));
 	});
 
+	it('repairs both replicas when the first restored subscriber cannot reach the other', async () => {
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = instance({}, quiet);
+		const b = instance({}, quiet);
+		await a.join(TOPIC);
+		await b.join(TOPIC);
+		await settle();
+		await deaf(a, async () => {
+			await deaf(b, async () => {
+				a.edit(TOPIC, 'u1', 1);
+				b.edit(TOPIC, 'u2', 2);
+				await settle();
+			});
+			b.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+			await settle();
+			expect(a.items(TOPIC)).toEqual({ u1: 1 });
+			expect(b.items(TOPIC)).toEqual({ u2: 2 });
+		});
+		a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+		await settle();
+		expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+		expect(b.items(TOPIC)).toEqual(a.items(TOPIC));
+		expect(backend.writes).toEqual([]);
+	});
+
 	it('keeps a replica holding edits the peers lack loaded until the relay delivered them', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const a = instance({ breaker });
