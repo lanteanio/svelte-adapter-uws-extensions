@@ -6,7 +6,7 @@ import { clientSpecs } from '../scripts/ci-clients.js';
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const verify = parse(read('.github/workflows/verify.yml'));
 const integration = parse(read('.github/workflows/integration.yml'));
-const date = new Date('2026-11-01T12:00:00Z');
+const date = new Date(support.reviewedOn + 'T12:00:00Z');
 const copy = value => structuredClone(value);
 
 describe('supported CI combinations', () => {
@@ -36,7 +36,7 @@ describe('supported CI combinations', () => {
 	});
 
 	it('refuses stale dates, EOL legs, image substitution and an absent Node major', () => {
-		expect(validateSupport(support, pkg, new Date('2026-11-11T00:00:00Z'))).toContain('support table is stale or has invalid review dates');
+		expect(validateSupport(support, pkg, new Date(Date.parse(support.reviewBy + 'T00:00:00Z') + 86400000))).toContain('support table is stale or has invalid review dates');
 		const eol = copy(support); eol.services.postgres.lines[0].eol = '2026-10-31';
 		expect(validateSupport(eol, pkg, date).some(error => error.includes('is EOL'))).toBe(true);
 		const unpinned = copy(support); unpinned.services.redis.lines[0].image = 'redis:latest';

@@ -1,7 +1,7 @@
 {
 	"schemaVersion": 1,
-	"reviewedOn": "2026-11-01",
-	"reviewBy": "2026-11-10",
+	"reviewedOn": "2026-11-30",
+	"reviewBy": "2026-12-29",
 	"baselineNode": "24.13.1",
 	"node": {
 		"source": "https://raw.githubusercontent.com/nodejs/Release/main/schedule.json",
@@ -29,42 +29,47 @@
 				{
 					"line": "6.2",
 					"eol": "2027-04-01",
-					"image": "redis:6.2.24-alpine@sha256:63d5174750e285bc3069c4519c53c8b6de6ebe70715140a6c9d21d6f04b77319"
+					"image": "redis:6.2.24-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881"
 				},
 				{
 					"line": "7.2",
 					"eol": "2029-12-01",
-					"image": "redis:7.2.17-alpine@sha256:2c933526722b4126a61d5c170f766dc159adf97682f0b1cbbc27b1666ba96d84"
+					"image": "redis:7.2.17-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335"
 				},
 				{
 					"line": "7.4",
 					"eol": "2029-12-01",
-					"image": "redis:7.4.12-alpine@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f"
+					"image": "redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
 				},
 				{
 					"line": "8.2",
 					"eol": "2030-09-01",
-					"image": "redis:8.2.11-alpine@sha256:489a769e0a54dc245896132a15c72d2bc7296719954da99398f43a3877e5f8eb"
+					"image": "redis:8.2.11-alpine@sha256:da23c2478319ceb4903857d77a2fd7aa5137d9e9d4c8165dafbacedac6403e95"
 				},
 				{
 					"line": "8.4",
 					"eol": null,
-					"image": "redis:8.4.8-alpine@sha256:3e393dc9c57e628ebd5e0fc0bc4524f83632b6b873503d619e856af9322d4ef7"
+					"image": "redis:8.4.8-alpine@sha256:ff72f74e4f471df79ed920aa8bbc35efe72ff8a1f8acdc50aad5dbb9b14a4034"
 				},
 				{
 					"line": "8.6",
 					"eol": null,
-					"image": "redis:8.6.8-alpine@sha256:f4ed7d6732f9a5dcc6b64e2b347860b9f329334bfd4839a672f78cd981a8bba6"
+					"image": "redis:8.6.8-alpine@sha256:91c71f9ea78fa3fe268ff832a985c48e592244f707993773f8b3e1b244ac1137"
 				},
 				{
 					"line": "8.8",
-					"eol": null,
-					"image": "redis:8.8.4-alpine@sha256:ab669f1420eaa05360a417b24f3bd210c9272e2c79a4bb35d3e50b4bfd50dbee"
+					"eol": "2027-01-29",
+					"image": "redis:8.8.4-alpine@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5"
 				},
 				{
 					"line": "8.10",
 					"eol": null,
-					"image": "redis:8.10.3-alpine@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537"
+					"image": "redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
+				},
+				{
+					"line": "8.12",
+					"eol": null,
+					"image": "redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483"
 				}
 			]
 		},
@@ -74,27 +79,32 @@
 				{
 					"line": "7.2",
 					"eol": "2029-04-16",
-					"image": "valkey/valkey:7.2.15-alpine@sha256:f8c1a646f4b31ae4dc3980ff06723a20b533ea1123b9796d450d78ed53ad6d3e"
+					"image": "valkey/valkey:7.2.16-alpine@sha256:3056ae42eccb4cf4ef5e5a403a68f6dbd8038774456086c152961bb79a467c6d"
 				},
 				{
 					"line": "8.0",
 					"eol": "2027-09-15",
-					"image": "valkey/valkey:8.0.12-alpine@sha256:19f0b3d350f5e6de618086d79ecdc9c474ab159bebb16ed95a92e4211562fee5"
+					"image": "valkey/valkey:8.0.13-alpine@sha256:86d8804cfd5a637f120c950eb0069862ece5d9d00a80e30bb00a11adc9ebd2cd"
 				},
 				{
 					"line": "8.1",
 					"eol": "2030-03-31",
-					"image": "valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a"
+					"image": "valkey/valkey:8.1.12-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc"
 				},
 				{
 					"line": "9.0",
 					"eol": "2028-10-21",
-					"image": "valkey/valkey:9.0.7-alpine@sha256:2d04268dfa26ab31cfa3fdc538866e76438b2d00e41db41b8cb86d780ac5a416"
+					"image": "valkey/valkey:9.0.8-alpine@sha256:139d21c97b1a956e42e29b1e4ede4752a6ff52d1a0db9ef0ff4954a570f23976"
 				},
 				{
 					"line": "9.1",
 					"eol": "2031-05-19",
-					"image": "valkey/valkey:9.1.3-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b"
+					"image": "valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0"
+				},
+				{
+					"line": "9.2",
+					"eol": "2031-11-19",
+					"image": "valkey/valkey:9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742"
 				}
 			]
 		},
@@ -102,29 +112,29 @@
 			"source": "https://www.postgresql.org/support/versioning/",
 			"lines": [
 				{
-					"line": "14",
-					"eol": "2026-11-12",
-					"image": "postgres:14.24-alpine@sha256:862ffc2556a2db763f0439c8323490000cd01975d2798a845e4a8dd3a905862f"
-				},
-				{
 					"line": "15",
 					"eol": "2027-11-11",
-					"image": "postgres:15.19-alpine@sha256:54e0dd8e8cddcdbb9156c2486eed5a43eccb7214d7c6828097d41ce049fb3984"
+					"image": "postgres:15.20-alpine@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875"
 				},
 				{
 					"line": "16",
 					"eol": "2028-11-09",
-					"image": "postgres:16.15-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab"
+					"image": "postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
 				},
 				{
 					"line": "17",
 					"eol": "2029-11-08",
-					"image": "postgres:17.11-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b"
+					"image": "postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
 				},
 				{
 					"line": "18",
 					"eol": "2030-11-14",
-					"image": "postgres:18.6-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5"
+					"image": "postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+				},
+				{
+					"line": "19",
+					"eol": "2031-11-19",
+					"image": "postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f"
 				}
 			]
 		},

@@ -3,12 +3,11 @@
 [Package overview](../README.md)
 
 <!-- ci-coverage:start -->
-Review: 2026-11-01; due: 2026-11-10. Pinned Node: 24.13.1. Pull-request service jobs: 21; scheduled service jobs: 189.
+Review: 2026-11-30; due: 2026-12-29. Pinned Node: 24.13.1. Pull-request service jobs: 24; scheduled service jobs: 216.
 <!-- ci-coverage:end -->
 
 The dated table in [test/support-matrix.json](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/support-matrix.json)
-generates the workflow matrices. Last checked 2026-11-01; review due
-2026-11-10. Update upstream support status, dates and image digests together.
+generates the workflow matrices. The review window appears above. Update upstream support status, dates and image digests together.
 The check fails after the review deadline, on an EOL line, or when a required
 workflow lane is missing. Unknown upstream EOL dates stay unknown; they are
 bounded by the same review deadline.
@@ -53,10 +52,10 @@ documented feature floor, alongside real rejection and fallback tests:
   verifies that sharded pub/sub and function libraries refuse activation.
 - Presence requires Redis 7.4+ or Valkey 9.0+. Older lines verify its refusal
   before creating records, plus whole-key session and replay-dedup TTL fallback.
-- PostgreSQL 14/15 verify the real server-version refusal; the package requires
-  PostgreSQL 16+. PostgreSQL 16/17/18 run the full database suite.
+- PostgreSQL 15 verifies the real server-version refusal; the package requires
+  PostgreSQL 16+. PostgreSQL 16/17/18/19 run the full database suite.
 - PgBouncer runs session and transaction pool tests against each of PostgreSQL
-  16/17/18. Its current stable release is recorded below.
+  16/17/18/19. Its current stable release is recorded below.
 
 Every service image is pinned by content digest in the support table. Compose
 accepts INTEGRATION_REDIS_IMAGE, INTEGRATION_VALKEY_IMAGE,
@@ -72,18 +71,20 @@ local images stay pinned separately so a local baseline is reproducible.
 | redis | 8.2 | 2030-09-01 |
 | redis | 8.4 | Not announced |
 | redis | 8.6 | Not announced |
-| redis | 8.8 | Not announced |
+| redis | 8.8 | 2027-01-29 |
 | redis | 8.10 | Not announced |
+| redis | 8.12 | Not announced |
 | valkey | 7.2 | 2029-04-16 |
 | valkey | 8.0 | 2027-09-15 |
 | valkey | 8.1 | 2030-03-31 |
 | valkey | 9.0 | 2028-10-21 |
 | valkey | 9.1 | 2031-05-19 |
-| postgres | 14 | 2026-11-12 |
+| valkey | 9.2 | 2031-11-19 |
 | postgres | 15 | 2027-11-11 |
 | postgres | 16 | 2028-11-09 |
 | postgres | 17 | 2029-11-08 |
 | postgres | 18 | 2030-11-14 |
+| postgres | 19 | 2031-11-19 |
 | pgbouncer | 1.26 | Not announced |
 <!-- ci-servers:end -->
 
@@ -94,11 +95,13 @@ Sources: [Redis security support](https://github.com/redis/redis/security),
 [PgBouncer releases](https://www.pgbouncer.org/changelog.html). Redis 8.0 is excluded
 because the security policy marks that branch unsupported; the security support
 inventory takes precedence over its later lifecycle date. Redis 6.2 is explicitly
-listed with extended security support. Redis's newest lines
+listed with extended security support. The community security policy still lists
+Redis 8.4 and 8.6 as supported after their vendor lifecycle windows. Their
+community end dates are unannounced. Redis's newest lines
 have EOL listed as TBD. PgBouncer publishes a current stable release without a
 calendar support schedule; its entry is rechecked at every table review.
 
-The nightly cross-product has 189 jobs and a concurrency limit of 12. Pull
-requests use 21 service jobs; cluster and mirror suites run sequentially inside
+The nightly cross-product has 216 jobs and a concurrency limit of 12. Pull
+requests use 24 service jobs; cluster and mirror suites run sequentially inside
 each Redis/Valkey job. Each job has an isolated Compose stack. No backend service
 is shared between GitHub runners.

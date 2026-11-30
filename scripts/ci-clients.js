@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
@@ -31,7 +32,13 @@ function main() {
 	const specs = clientSpecs(profile, support, pkg, published);
 	console.log('Client profile ' + profile + ': ' + specs.join(' '));
 	if (process.argv.includes('--install')) {
-		console.log(npm(['install', '--no-save', '--package-lock=false', '--no-audit', '--no-fund', ...specs]));
+		// The profile varies the drivers and adapter. Keep the adapter's Kit peer
+		// on the locked version so installing a profile cannot change its TS peer.
+		const lockUrl = new URL('../package-lock.json', import.meta.url);
+		const originalLock = readFileSync(lockUrl, 'utf8');
+		const kitVersion = JSON.parse(originalLock).packages['node_modules/@sveltejs/kit'].version;
+		console.log(npm(['install', '--no-save', '--no-audit', '--no-fund', ...specs, '@sveltejs/kit@' + kitVersion]));
+		if (readFileSync(lockUrl, 'utf8') !== originalLock) throw new Error('The CI client profile changed package-lock.json');
 	}
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
