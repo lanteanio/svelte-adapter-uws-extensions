@@ -214,7 +214,7 @@ describe('postgres jobs (integration)', () => {
 		it('extend pushes the deadline so a job inside its window is not re-claimed', async () => {
 			await queue.enqueue('ext', { id: 1 });
 			const [job] = await queue.claim('ext', { visibilityTimeoutMs: 200 });
-			await queue.extend(job.id, 5000);
+			await queue.extend(job, 5000);
 
 			// Let the ORIGINAL 200ms visibility pass on Postgres's OWN clock
 			// (now()) so the claim below would reclaim the row if extend had
@@ -224,9 +224,9 @@ describe('postgres jobs (integration)', () => {
 			expect(second).toEqual([]);
 		});
 
-		it('extend on an unclaimed row is a no-op (claimed_at IS NOT NULL guard)', async () => {
+		it('extend on an unclaimed row without a current ownership token is a no-op', async () => {
 			const id = await queue.enqueue('noextend', { id: 1 });
-			await queue.extend(id, 5000);
+			await expect(queue.extend({ id, claimToken: '00000000-0000-4000-8000-000000000001' }, 5000)).resolves.toBe(0);
 			expect(await queue.pending('noextend')).toBe(1);
 		});
 	});
@@ -235,7 +235,7 @@ describe('postgres jobs (integration)', () => {
 		it('complete removes the row entirely', async () => {
 			const id = await queue.enqueue('done', { id: 1 });
 			const [job] = await queue.claim('done');
-			await queue.complete(job.id);
+			await queue.complete(job);
 
 			const rows = await client.query(
 				`SELECT svti_jobs_id FROM ${TABLE} WHERE svti_jobs_id = $1`, [id]
@@ -249,19 +249,19 @@ describe('postgres jobs (integration)', () => {
 			const c1 = await queue.claim('retry');
 			expect(c1[0].attempts).toBe(1);
 
-			await queue.fail(c1[0].id);
+			await queue.fail(c1[0]);
 
 			const c2 = await queue.claim('retry');
 			expect(c2).toHaveLength(1);
 			expect(c2[0].attempts).toBe(2);
 		});
 
-		it('complete on an array of ids deletes all of them', async () => {
+		it('complete on an array of claims deletes all of them', async () => {
 			await queue.enqueue('bulk', { id: 1 });
 			await queue.enqueue('bulk', { id: 2 });
 			const claimed = await queue.claim('bulk', { batchSize: 2 });
 
-			await queue.complete(claimed.map((j) => j.id));
+			await queue.complete(claimed);
 			expect(await queue.pending('bulk')).toBe(0);
 		});
 	});

@@ -265,7 +265,7 @@ server for every store.
 | --- | --- | --- | --- |
 | Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), and sequence `last_used_at`. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
-| Jobs | Adds nullable trace columns, nonnegative attempts and consistent claim timestamps. | First store operation or `ready()`. | Await `queue.ready()`. |
+| Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
 | Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, and the `<table>_receipts` table for `enqueueOnce()` receipts. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
@@ -370,7 +370,9 @@ version 3 adds the
 pending-created index. Dead-letter version 3 adds the tenant/user erasure-fence
 table and its expiry index. Alarm-store version 3 adds
 [ordered generation authority](./alarm-generations.md) and version 4 adds retained
-executions; idempotency and jobs remain at version 2. Idempotency states are
+executions. Jobs version 3 adds `claim_token UUID`, gives each row claimed at
+that moment a token no worker holds, and checks that a row has a token exactly
+while it is claimed; idempotency remains at version 2. Idempotency states are
 `pending`/`committed`; task states are `pending`/`running`/`committed`/`failed`.
 Jobs and tasks require nonnegative attempts. Job claim timestamps must both be
 null or both present with expiry at or after claim time. Replay's unique

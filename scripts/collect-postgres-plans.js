@@ -39,8 +39,8 @@ async function seed(client, rows) {
 	await client.query(`INSERT INTO plan_replay(topic,seq,event,data,created_at)
 		SELECT CASE WHEN i % 10 = 0 THEN 'cold-'||(i%100) ELSE 'hot' END,i,'event',jsonb_build_object('value',i),now()-interval '1 second'*(i%7200) FROM generate_series(1,$1::int) i`, [rows]);
 	await client.query('INSERT INTO plan_replay_seq(topic,seq) SELECT topic,max(seq) FROM plan_replay GROUP BY topic ON CONFLICT(topic) DO UPDATE SET seq=excluded.seq');
-	await client.query(`INSERT INTO plan_jobs(queue,payload,claimed_at,claimed_until,created_at)
-		SELECT CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE WHEN i%3=0 THEN now()-interval '2 minutes' END,CASE WHEN i%3=0 THEN now()-interval '1 minute' END,now()-interval '1 second'*i FROM generate_series(1,$1::int) i`, [rows]);
+	await client.query(`INSERT INTO plan_jobs(queue,payload,claimed_at,claimed_until,claim_token,created_at)
+		SELECT CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE WHEN i%3=0 THEN now()-interval '2 minutes' END,CASE WHEN i%3=0 THEN now()-interval '1 minute' END,CASE WHEN i%3=0 THEN gen_random_uuid() END,now()-interval '1 second'*i FROM generate_series(1,$1::int) i`, [rows]);
 	await client.query(`INSERT INTO plan_tasks(svti_tasks_id,name,input,status,fence,fence_expires_at,updated_at)
 		SELECT md5('task-'||i)::uuid,CASE WHEN i%20=0 THEN 'cold' ELSE 'hot' END,jsonb_build_object('value',i),CASE (i/20)%4 WHEN 0 THEN 'running' WHEN 1 THEN 'pending' WHEN 2 THEN 'committed' ELSE 'failed' END,md5('fence-'||i)::uuid,now()-interval '1 minute',now()-interval '1 hour' FROM generate_series(1,$1::int) i`, [rows]);
 	await client.query(`INSERT INTO plan_idempotency(svti_idempotency_key,status,result,expires_at)
@@ -146,9 +146,9 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		await capture('jobs.enqueue', () => jobs.enqueue('hot', { value: 1 }));
 		const claimed = await capture('jobs.claim.hot', () => jobs.claim('hot', { batchSize: 25 }));
 		await capture('jobs.claim.cold', () => jobs.claim('cold', { batchSize: 25 }));
-		await capture('jobs.extend', () => jobs.extend(claimed.map(row => row.id), 1000));
-		await capture('jobs.fail', () => jobs.fail(claimed[0].id));
-		await capture('jobs.complete', () => jobs.complete(claimed[1].id));
+		await capture('jobs.extend', () => jobs.extend(claimed, 1000));
+		await capture('jobs.fail', () => jobs.fail(claimed[0]));
+		await capture('jobs.complete', () => jobs.complete(claimed[1]));
 		await capture('jobs.pending', () => jobs.pending('cold'));
 		tasks.register('hot', async () => ({ ok: true }));
 		await capture('tasks.run', () => tasks.run('hot', { input: { value: 1 } }));

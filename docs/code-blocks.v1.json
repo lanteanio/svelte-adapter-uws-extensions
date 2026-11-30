@@ -775,7 +775,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "6161d0c3c525a0c2d010dad8534a3aeff4d82802ccc9f4ecc7f98a330eae48aa",
+			"fingerprint": "7d49b20c16210d98d64925fabdc0dc6b6e9a3d9cc529b5feeab1d68b7074faf2",
 			"occurrence": 1,
 			"language": "js",
 			"line": 2028,
@@ -786,7 +786,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "b24b0423c081ed69ee489cb0a9165404a733e0df3f5bba67aaf3b7d6674d20dc",
+			"fingerprint": "6e885eef1d6c64930be4ef91366b203e92a0244a236311c0679195225f47e78d",
 			"occurrence": 1,
 			"language": "sql",
 			"line": 2060,

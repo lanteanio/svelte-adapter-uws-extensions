@@ -2021,7 +2021,7 @@ either value; explicit `traceContext: null` suppresses Platform fallback.
 The values surface as `job.requestId` and `job.traceContext` when
 claimed, so a worker can correlate logs and continue the distributed trace.
 
-`enqueue()` returns the row id verbatim from `pg`, which serialises `BIGINT`/`BIGSERIAL` columns as **strings** by default to avoid precision loss past `Number.MAX_SAFE_INTEGER`. Pass it through to `claim()`/`complete()`/`fail()`/`extend()` as-is. If you want a JS number for logging or comparison, coerce explicitly with `Number(id)` (safe up to 2^53 - still ~9 quadrillion rows of headroom).
+`enqueue()` returns the row id verbatim from `pg`, which serialises `BIGINT`/`BIGSERIAL` columns as **strings** by default to avoid precision loss past `Number.MAX_SAFE_INTEGER`. Keep it as-is for correlation; if you want a JS number for logging or comparison, coerce explicitly with `Number(id)` (safe up to 2^53 - still ~9 quadrillion rows of headroom).
 
 #### Consumer (worker loop)
 
@@ -2037,13 +2037,13 @@ async function workerLoop() {
     for (const job of batch) {
       try {
         await sendEmail(job.payload);
-        await jobs.complete(job.id);
+        await jobs.complete(job);
       } catch (err) {
         if (job.attempts >= 5) {
-          await jobs.complete(job.id);  // give up after 5 tries
+          await jobs.complete(job);  // give up after 5 tries
           await logToDeadLetter(job, err);
         } else {
-          await jobs.fail(job.id);  // release for retry
+          await jobs.fail(job);  // release for retry
         }
       }
     }
@@ -2051,7 +2051,7 @@ async function workerLoop() {
 }
 ```
 
-For long-running jobs that need more visibility headroom, call `jobs.extend(id, additionalMs)` periodically while processing.
+Every claim writes a new opaque `claimToken` on the row, and `complete`, `fail` and `extend` take the claimed job (or `{ id, claimToken }`, or an array of them) and act only on rows whose current token matches. A worker whose visibility timeout ran out and whose job another worker claimed since therefore changes nothing: each method resolves the number of rows it changed, and `0` means the job was completed, released or claimed again. Expiry alone does not revoke a token; until another claim replaces it, the late worker can still complete or release its job. A bulk call changes a listed job only when it carries that job's current token. A bare id throws. For long-running jobs that need more visibility headroom, call `jobs.extend(job, additionalMs)` periodically while processing. A job it extends is held until at least `additionalMs` past the moment the statement read its row; a longer wait on another transaction's row lock can leave that deadline already past when the call resolves. When it resolves `0`, stop work that depends on holding the job. The token fences queue rows only: a handler can run again after its claim expired, so key external side effects on the stable `job.id`, never on the token, which changes on every claim.
 
 #### Schema
 
@@ -2067,6 +2067,7 @@ CREATE TABLE IF NOT EXISTS svti_jobs (
   tracestate    TEXT,
   claimed_at    TIMESTAMPTZ,
   claimed_until TIMESTAMPTZ,
+  claim_token   UUID,                       -- written by every claim; version 3
   attempts      INTEGER     NOT NULL DEFAULT 0,
   created_at    TIMESTAMPTZ DEFAULT now()
 );
@@ -2076,10 +2077,9 @@ CREATE INDEX IF NOT EXISTS idx_svti_jobs_visibility
     ON svti_jobs (claimed_until) WHERE claimed_at IS NOT NULL;
 ```
 
-Existing deployments forward-migrate the `request_id`, `traceparent`,
-and `tracestate` columns via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
+Existing deployments forward-migrate the `request_id`, `traceparent`, and `tracestate` columns via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
 on first use; bounded DDL can fail on busy tables. Rows created by older releases
-claim with `traceContext: null`.
+claim with `traceContext: null`. Version 3 adds `claim_token`; stop workers of an earlier release before it applies, because they acknowledge by id ([migration guide](MIGRATION.md#job-queue-acknowledgements-take-claim-handles)).
 
 With `autoMigrate: false`, run `migrate(client, { store: 'jobs' })` with the
 deployment role before deploying this reader. Its claim/list queries select the
@@ -2101,10 +2101,10 @@ enough. `postgresMigrations({ store: 'jobs' })` lists the exact SQL; see
 | Method | Description |
 |---|---|
 | `enqueue(queue, payload, opts?)` | Insert a job; returns the job id. Opts: `{ requestId?, traceContext?, platform? }` - the Platform's request and trace context are captured automatically |
-| `claim(queue, opts?)` | `SELECT ... FOR UPDATE SKIP LOCKED` claim; opts: `{ batchSize?, visibilityTimeoutMs? }`. `batchSize` is capped at 1000, the same per-call id limit `complete` / `fail` / `extend` enforce - a larger claim could never be finished, so the batch would only expire and be redelivered. Each returned job carries `id, queue, payload, requestId, traceContext, attempts, created_at` |
-| `complete(idOrIds)` | Delete the job(s) on success |
-| `fail(idOrIds)` | Release the claim for retry |
-| `extend(idOrIds, ms)` | Push back the visibility deadline |
+| `claim(queue, opts?)` | `SELECT ... FOR UPDATE SKIP LOCKED` claim; opts: `{ batchSize?, visibilityTimeoutMs? }`. `batchSize` is capped at 1000, the same per-call claim limit `complete` / `fail` / `extend` enforce - a larger claim could never be finished, so the batch would only expire and be redelivered. Each returned job carries `id, claimToken, queue, payload, requestId, traceContext, attempts, created_at` |
+| `complete(claimOrClaims)` | Delete the job(s) on success; resolves the number deleted |
+| `fail(claimOrClaims)` | Release the claim for retry; resolves the number released |
+| `extend(claimOrClaims, ms)` | Move the visibility deadline `ms` past the later of the deadline and now; resolves the number extended |
 | `pending(queue?)` | Count of unclaimed jobs |
 | `clear(queue?)` | Delete all jobs (useful for tests) |
 

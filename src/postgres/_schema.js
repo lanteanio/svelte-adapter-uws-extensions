@@ -86,6 +86,24 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 		]);
 		schema.checkpoints[3] = schema.tables;
 	}
+	if (store === 'jobs') {
+		// Version 3: per-claim ownership. Every claim writes a fresh token and
+		// complete, fail and extend require it. A row already claimed when the
+		// migration runs gets a token no worker holds, so it keeps its deadline
+		// and is claimed again after it expires. The backfill and the check run
+		// under one lock, so a claim written without a token cannot slip between
+		// them. ADD CONSTRAINT needs ACCESS EXCLUSIVE, so the block takes it
+		// first instead of upgrading a weaker lock behind other sessions.
+		const ownership = check('claim_token', '(claimed_at IS NULL AND claim_token IS NULL) OR (claimed_at IS NOT NULL AND claim_token IS NOT NULL)');
+		main.columns = [...main.columns, ['claim_token', 'uuid', false]];
+		main.checks = [...main.checks, ownership];
+		versions.push([
+			`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS claim_token UUID`,
+			`DO $migration$ BEGIN LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE; UPDATE ${table} SET claim_token = gen_random_uuid() WHERE claimed_at IS NOT NULL AND claim_token IS NULL; BEGIN ALTER TABLE ${table} ADD CONSTRAINT ${ownership.name} CHECK (${ownership.expression}) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END; END $migration$`,
+			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${ownership.name}`
+		]);
+		schema.checkpoints[3] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+	}
 	if (store === 'tasks') {
 		const pending = index('pending_created', ['created_at'], "status = 'pending'");
 		main.indexes.push(pending);

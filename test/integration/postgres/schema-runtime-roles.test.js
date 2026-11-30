@@ -87,12 +87,17 @@ it('runs all six stores and maintenance using a real non-owner login with only d
 
 	const jobId = await jobs.enqueue('work', { kept: true });
 	expect(await jobs.pending('work')).toBe(1);
-	expect(await jobs.claim('work')).toMatchObject([{ id: jobId, attempts: 1 }]);
-	await jobs.extend(jobId, 1000); await jobs.fail(jobId);
-	expect(await jobs.claim('work')).toMatchObject([{ id: jobId, attempts: 2 }]);
+	const [firstJobClaim] = await jobs.claim('work');
+	expect(firstJobClaim).toMatchObject({ id: jobId, attempts: 1 });
+	expect(await jobs.extend(firstJobClaim, 1000)).toBe(1);
+	expect(await jobs.fail(firstJobClaim)).toBe(1);
+	const [secondJobClaim] = await jobs.claim('work');
+	expect(secondJobClaim).toMatchObject({ id: jobId, attempts: 2 });
 	await runtime.query("UPDATE svti_jobs SET claimed_at = now() - interval '2 minutes', claimed_until = now() - interval '1 minute'");
-	expect(await jobs.claim('work')).toMatchObject([{ id: jobId, attempts: 3 }]);
-	await jobs.complete(jobId);
+	const [lastJobClaim] = await jobs.claim('work');
+	expect(lastJobClaim).toMatchObject({ id: jobId, attempts: 3 });
+	expect(await jobs.complete(secondJobClaim)).toBe(0);
+	expect(await jobs.complete(lastJobClaim)).toBe(1);
 	expect(await jobs.pending('work')).toBe(0);
 
 	tasks.register('work', async context => context.input);

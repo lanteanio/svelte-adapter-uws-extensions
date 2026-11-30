@@ -51,14 +51,16 @@
 			],
 			"initialization": "first store operation or ready()",
 			"ready": true,
-			"changeClass": "additive nullable columns",
+			"changeClass": "additive nullable columns and claim ownership constraint",
 			"additions": [
 				"traceparent TEXT",
 				"tracestate TEXT",
 				"CHECK attempts >= 0",
-				"CHECK claim timestamps are both null or both present with claimed_until >= claimed_at"
+				"CHECK claim timestamps are both null or both present with claimed_until >= claimed_at",
+				"version 3: claim_token UUID; rows claimed at migration time receive a token no worker holds and keep their payloads, attempts and deadlines",
+				"version 3: chk_svti_jobs_claim_token CHECK claim_token is present exactly while the row is claimed"
 			],
-			"rollbackLimit": "Retain nullable columns; old rows and column-only readers are rehearsed. Drain workers before changing binaries."
+			"rollbackLimit": "Stop workers that acknowledge by id before version 3 applies: they cannot name a claim, so they can still complete a successor claim, and the ownership check refuses their releases. Keep claim rows and the ledger through a rollback and restore an earlier package and schema together."
 		},
 		{
 			"subpath": "postgres/tasks",
@@ -139,7 +141,7 @@
 			4,
 			5
 		],
-		"version3Stores": ["postgres/replay", "postgres/tasks", "postgres/dead-letter", "postgres/alarm-store"],
+		"version3Stores": ["postgres/replay", "postgres/jobs", "postgres/tasks", "postgres/dead-letter", "postgres/alarm-store"],
 		"version4Stores": ["postgres/tasks", "postgres/dead-letter", "postgres/alarm-store"],
 		"version5Stores": ["postgres/tasks"],
 		"checksum": "sha256",

@@ -23,7 +23,17 @@ export interface JobQueueOptions {
 	breaker?: CircuitBreaker;
 }
 
-export interface Job {
+/**
+ * Ownership of one claimed job: the id and the token its claim wrote. A job
+ * returned by `claim()` is one; pass it to `complete`, `fail` and `extend`.
+ */
+export interface JobClaim {
+	id: JobIdInput;
+	/** Opaque token of this claim. Every claim of the row writes a new one. */
+	claimToken: string;
+}
+
+export interface Job extends JobClaim {
 	id: string | number;
 	queue: string;
 	payload: unknown;
@@ -41,7 +51,7 @@ export interface Job {
 
 export interface ClaimOptions {
 	/**
-	 * Max number of jobs to return. Bounded at 1000 - the same limit
+	 * Max number of jobs to return. Bounded at 1000 - the same handle limit
 	 * `complete` / `fail` / `extend` enforce, so a larger batch could only
 	 * expire and be redelivered. Values above it throw.
 	 * @default 1
@@ -83,22 +93,36 @@ export interface JobQueue extends PostgresStoreReadiness {
 	/**
 	 * Atomically claim up to `batchSize` jobs from the named queue
 	 * via `SELECT ... FOR UPDATE SKIP LOCKED`. Increments `attempts`
-	 * on each claimed row. Concurrent claimers see disjoint subsets.
+	 * and writes a new `claimToken` on each claimed row. Concurrent
+	 * claimers see disjoint subsets.
 	 */
 	claim(queue: string, opts?: ClaimOptions): Promise<Job[]>;
 
-	/** Delete the claimed job(s). Use after successful processing. */
-	complete(idOrIds: JobIdInput | JobIdInput[]): Promise<void>;
+	/**
+	 * Delete the claimed job(s). Use after successful processing.
+	 * Resolves the number of rows deleted: a handle whose job was
+	 * released or claimed again since changes nothing. Bare ids throw.
+	 */
+	complete(claimOrClaims: JobClaim | JobClaim[]): Promise<number>;
 
 	/**
 	 * Release the claim so another worker can re-claim. Use after a
 	 * recoverable processing failure when the caller wants the job
-	 * to retry.
+	 * to retry. Resolves the number of rows released; a handle whose
+	 * job was released or claimed again since changes nothing.
 	 */
-	fail(idOrIds: JobIdInput | JobIdInput[]): Promise<void>;
+	fail(claimOrClaims: JobClaim | JobClaim[]): Promise<number>;
 
-	/** Extend the visibility deadline for jobs that need more time. */
-	extend(idOrIds: JobIdInput | JobIdInput[], additionalMs: number): Promise<void>;
+	/**
+	 * Give jobs that need more time a visibility deadline `additionalMs`
+	 * past the later of their current deadline and the time the statement
+	 * reads the row. Resolves the number of claims extended, each live as
+	 * of that read; a statement that waited longer than `additionalMs` for
+	 * another transaction's row lock can resolve with the new deadline
+	 * already past. `0` means the job was completed, released or claimed
+	 * again since this claim, so work that depends on holding it should stop.
+	 */
+	extend(claimOrClaims: JobClaim | JobClaim[], additionalMs: number): Promise<number>;
 
 	/** Count of pending (unclaimed) jobs in `queue`, or across all queues if omitted. */
 	pending(queue?: string): Promise<number>;

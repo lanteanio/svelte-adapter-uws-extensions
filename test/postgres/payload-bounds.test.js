@@ -536,6 +536,7 @@ describe('unserialisable task result', () => {
 });
 
 describe('jobs id validation', () => {
+	const claim = id => ({ id, claimToken: '00000000-0000-4000-8000-000000000001' });
 	it('bounds the array length', async () => {
 		const jobs = createJobQueue(mockPgClient(), {});
 		await expect(jobs.complete(Array.from({ length: 1001 }, (_, i) => i + 1))).rejects.toThrow('at most');
@@ -548,7 +549,7 @@ describe('jobs id validation', () => {
 		// Number-based guard passes them through and pg still aborts the
 		// whole statement with a raw 22P02.
 		for (const bad of ['0x10', '0b101', '1e3', '12.0', true, [5], 'abc', -1, 0, null]) {
-			await expect(jobs.complete([1, bad])).rejects.toThrow('positive integers');
+			await expect(jobs.complete([claim(1), claim(bad)])).rejects.toThrow('positive integers');
 		}
 		jobs.destroy?.();
 	});
@@ -558,10 +559,10 @@ describe('jobs id validation', () => {
 		// Digits-only and non-zero, so the shape guard passes it; only the
 		// MAX_BIGINT comparison keeps it out of the statement. 2^63 itself
 		// is one past the largest bigint Postgres accepts.
-		await expect(jobs.complete(['9223372036854775808'])).rejects.toThrow('positive integers');
-		await expect(jobs.complete(['9999999999999999999'])).rejects.toThrow('positive integers');
+		await expect(jobs.complete([claim('9223372036854775808')])).rejects.toThrow('positive integers');
+		await expect(jobs.complete([claim('9999999999999999999')])).rejects.toThrow('positive integers');
 		// The boundary value itself is legal and must keep working.
-		await expect(jobs.complete(['9223372036854775807'])).resolves.toBeUndefined();
+		await expect(jobs.complete([claim('9223372036854775807')])).resolves.toBe(0);
 		jobs.destroy?.();
 	});
 
@@ -569,8 +570,8 @@ describe('jobs id validation', () => {
 		const jobs = createJobQueue(mockPgClient(), {});
 		// Number.isSafeInteger caps at 2^53 while the column runs to 2^63,
 		// so a safe-integer guard rejects real ids straight out of pending().
-		await expect(jobs.complete(['9007199254740993'])).resolves.toBeUndefined();
-		await expect(jobs.complete([1, 2, '3'])).resolves.toBeUndefined();
+		await expect(jobs.complete([claim('9007199254740993')])).resolves.toBe(0);
+		await expect(jobs.complete([claim(1), claim(2), claim('3')])).resolves.toBe(0);
 		jobs.destroy?.();
 	});
 
@@ -578,16 +579,16 @@ describe('jobs id validation', () => {
 		const jobs = createJobQueue(mockPgClient(), {});
 		const unsafe = Number.MAX_SAFE_INTEGER + 1;
 		expect(Number.isSafeInteger(unsafe)).toBe(false);
-		await expect(jobs.complete(unsafe)).rejects.toThrow('safe integers');
-		await expect(jobs.complete(String(unsafe))).resolves.toBeUndefined();
-		await expect(jobs.complete(BigInt(unsafe))).resolves.toBeUndefined();
+		await expect(jobs.complete(claim(unsafe))).rejects.toThrow('safe integers');
+		await expect(jobs.complete(claim(String(unsafe)))).resolves.toBe(0);
+		await expect(jobs.complete(claim(BigInt(unsafe)))).resolves.toBe(0);
 		jobs.destroy?.();
 	});
 
 	it('keeps invalid bigint diagnostics inside the job-id error contract', async () => {
 		const jobs = createJobQueue(mockPgClient(), {});
 		for (const bad of [0n, -1n, 9223372036854775808n]) {
-			await expect(jobs.complete(bad)).rejects.toThrow('positive integers');
+			await expect(jobs.complete(claim(bad))).rejects.toThrow('positive integers');
 		}
 		jobs.destroy?.();
 	});

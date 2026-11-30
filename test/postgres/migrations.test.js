@@ -17,6 +17,15 @@ describe('PostgreSQL migration contracts', () => {
 		};
 		for (const [store, checksums] of Object.entries(expected)) expect(postgresMigrations({ store }).slice(0, 2).map(entry => entry.checksum)).toEqual(checksums);
 	});
+	it('adds claim ownership to jobs as version 3 without changing earlier versions', () => {
+		const versions = postgresMigrations({ store: 'jobs' });
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3]);
+		expect(versions[2].statements).toEqual([
+			'ALTER TABLE svti_jobs ADD COLUMN IF NOT EXISTS claim_token UUID',
+			'DO $migration$ BEGIN LOCK TABLE svti_jobs IN ACCESS EXCLUSIVE MODE; UPDATE svti_jobs SET claim_token = gen_random_uuid() WHERE claimed_at IS NOT NULL AND claim_token IS NULL; BEGIN ALTER TABLE svti_jobs ADD CONSTRAINT chk_svti_jobs_claim_token CHECK ((claimed_at IS NULL AND claim_token IS NULL) OR (claimed_at IS NOT NULL AND claim_token IS NOT NULL)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END; END $migration$',
+			'ALTER TABLE svti_jobs VALIDATE CONSTRAINT chk_svti_jobs_claim_token'
+		]);
+	});
 	it('adds retained alarm executions as version 4 without changing the generation migration', () => {
 		const versions = postgresMigrations({ store: 'alarm-store' });
 		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4]);
@@ -103,7 +112,7 @@ describe('PostgreSQL migration contracts', () => {
 		const copy = postgresMigrations({ store: 'jobs' });
 		copy[0].statements.length = 0;
 		expect(postgresMigrations({ store: 'jobs' })).toEqual(original);
-		expect(original.map(entry => entry.version)).toEqual([1, 2]);
+		expect(original.map(entry => entry.version)).toEqual([1, 2, 3]);
 		expect(original.every(entry => /^[0-9a-f]{64}$/.test(entry.checksum))).toBe(true);
 	});
 	it('uses one initialization flight and exposes a retryable failure', async () => {

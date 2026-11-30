@@ -863,7 +863,7 @@ export function mockPgClient(options = {}) {
 
 		// Task reclaim: stuck-row sweep with CTE + gen_random_uuid(). Same
 		// SKIP LOCKED row-lock model as claim-pending above.
-		if (sql.includes('WITH claimed') && sql.includes('gen_random_uuid()')) {
+		if (sql.includes('WITH claimed') && sql.includes('gen_random_uuid()') && sql.includes('svti_tasks_id')) {
 			const names = sql.includes('name = ANY($3::text[])') ? new Set(values[2]) : null;
 			const limit = Number(values[0]);
 			const ttlSec = Number(values[1]);
@@ -1013,16 +1013,17 @@ export function mockPgClient(options = {}) {
 				tracestate: values[4] ?? null,
 				claimed_at: null,
 				claimed_until: null,
+				claim_token: null,
 				attempts: 0,
 				created_at: new Date(now()) // determinism-allow: created_at is the seam clock (now()) as a Date
 			});
 			return { rows: [{ id }], rowCount: 1 };
 		}
 
-		// Job claim: WITH claimed AS (SELECT svti_jobs_id FROM svti_jobs WHERE queue=$1 AND (claimed_at IS NULL OR claimed_until < now()) ...) UPDATE ... RETURNING ...
+		// Job claim: WITH claimed AS (SELECT svti_jobs_id FROM svti_jobs WHERE queue=$1 AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < now())) ...) UPDATE ... claim_token = gen_random_uuid() ... RETURNING ...
 		// Models FOR UPDATE SKIP LOCKED: a row another connection currently
 		// holds is skipped, so two concurrent claimers get disjoint rows.
-		if (sql.includes('WITH claimed') && sql.includes('claimed_at IS NULL OR claimed_until')) {
+		if (sql.includes('WITH claimed') && sql.includes('svti_jobs_id') && sql.includes('claimed_at IS NULL OR')) {
 			const queue = values[0];
 			const limit = Number(values[1]);
 			const visibilityMs = Number(values[2]);
@@ -1042,8 +1043,10 @@ export function mockPgClient(options = {}) {
 				row.claimed_at = ts;
 				row.claimed_until = ts + visibilityMs;
 				row.attempts += 1;
+				if (sql.includes('claim_token = gen_random_uuid()')) row.claim_token = randomUuid();
 				out.push({
 					id: row.id,
+					claim_token: row.claim_token,
 					queue: row.queue,
 					payload: row.payload,
 					request_id: row.request_id ?? null,
@@ -1057,61 +1060,41 @@ export function mockPgClient(options = {}) {
 			return { rows: out, rowCount: out.length };
 		}
 
-		// Job complete: DELETE FROM svti_jobs WHERE svti_jobs_id = ANY($1::bigint[]) RETURNING queue
-		if (
-			sql.startsWith('DELETE FROM') &&
-			sql.includes('svti_jobs_id = ANY($1::bigint[])') &&
-			sql.includes('RETURNING queue')
-		) {
-			const ids = values[0];
+		// Job complete / fail / extend by claim handle (alias j is used by no
+		// other store):
+		//   DELETE FROM svti_jobs j WHERE <owned>
+		//   UPDATE svti_jobs j SET claimed_at = NULL, claimed_until = NULL, claim_token = NULL WHERE <owned>
+		//   UPDATE svti_jobs j SET claimed_until = j.claimed_until + ... WHERE <owned>
+		// <owned> is `j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL
+		// AND j.claim_token = $2::uuid` for one handle, or the same with
+		// `= ANY($1::bigint[])` and `= ANY($2::uuid[])` for several. Each
+		// predicate is applied only when the statement has it, so a test that
+		// strips one from the SQL sees the double change the rows the real
+		// database would. A row changes at most once per statement.
+		if (/^(?:DELETE FROM|UPDATE) \w+ j\b/.test(sql)) {
+			const ids = Array.isArray(values[0]) ? values[0].map(Number) : [Number(values[0])];
+			const tokens = (Array.isArray(values[1]) ? values[1] : [values[1]]).map(token => String(token).toLowerCase());
+			const predicates = [];
+			if (/j\.svti_jobs_id = \$1::bigint\b/.test(sql)) predicates.push(row => row.id === ids[0]);
+			if (/j\.claim_token = \$2::uuid\b/.test(sql)) predicates.push(row => row.claim_token === tokens[0]);
+			if (sql.includes('j.svti_jobs_id = ANY($1::bigint[])')) predicates.push(row => ids.includes(row.id));
+			if (sql.includes('j.claim_token = ANY($2::uuid[])')) predicates.push(row => tokens.includes(row.claim_token));
+			if (sql.includes('j.claimed_at IS NOT NULL')) predicates.push(row => row.claimed_at !== null);
 			const out = [];
-			for (const id of ids) {
-				const row = jobRows.get(Number(id));
-				if (row) {
-					out.push({ queue: row.queue });
-					jobRows.delete(Number(id));
-				}
-			}
-			return { rows: out, rowCount: out.length };
-		}
-
-		// Job fail: UPDATE svti_jobs SET claimed_at = NULL, claimed_until = NULL WHERE svti_jobs_id = ANY($1::bigint[]) RETURNING queue
-		if (
-			sql.startsWith('UPDATE') &&
-			sql.includes('claimed_at = NULL') &&
-			sql.includes('claimed_until = NULL') &&
-			sql.includes('RETURNING queue')
-		) {
-			const ids = values[0];
-			const out = [];
-			for (const id of ids) {
-				const row = jobRows.get(Number(id));
-				if (row) {
+			for (const row of [...jobRows.values()]) {
+				if (!predicates.every(holds => holds(row))) continue;
+				out.push({ queue: row.queue });
+				if (sql.startsWith('DELETE FROM')) jobRows.delete(row.id);
+				else if (sql.includes('SET claimed_at = NULL')) {
 					row.claimed_at = null;
 					row.claimed_until = null;
-					out.push({ queue: row.queue });
+					row.claim_token = null;
+				} else {
+					const base = sql.includes('GREATEST(j.claimed_until, clock_timestamp())') ? Math.max(row.claimed_until, now()) : row.claimed_until;
+					row.claimed_until = base + Number(values[2]);
 				}
 			}
-			return { rows: out, rowCount: out.length };
-		}
-
-		// Job extend: UPDATE svti_jobs SET claimed_until = claimed_until + ... WHERE svti_jobs_id = ANY($1::bigint[]) AND claimed_at IS NOT NULL
-		if (
-			sql.startsWith('UPDATE') &&
-			sql.includes('claimed_until = claimed_until +') &&
-			sql.includes('claimed_at IS NOT NULL')
-		) {
-			const ids = values[0];
-			const additionalMs = Number(values[1]);
-			let count = 0;
-			for (const id of ids) {
-				const row = jobRows.get(Number(id));
-				if (row && row.claimed_at !== null) {
-					row.claimed_until = (row.claimed_until ?? now()) + additionalMs;
-					count++;
-				}
-			}
-			return { rows: [], rowCount: count };
+			return { rows: sql.includes('RETURNING') ? out : [], rowCount: out.length };
 		}
 
 		// Job pending count for one queue

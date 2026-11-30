@@ -40,9 +40,11 @@ try {
 			assert.deepEqual(oldJob.payload, { kept: true });
 			assert.equal(oldJob.requestId, 'old-request');
 			assert.equal(oldJob.traceContext, null);
+			assert.match(oldJob.claimToken, /^[0-9a-f-]{36}$/);
 			const [tracedJob] = await jobs.claim('new');
 			assert.equal(String(tracedJob.id), String(newJob));
 			assert.deepEqual(tracedJob.traceContext, traceContext);
+			assert.notEqual(tracedJob.claimToken, oldJob.claimToken);
 			const tasks = await client.query(`SELECT input, result, traceparent, tracestate FROM ${tasksTable} WHERE svti_tasks_id = $1`, [newTask]);
 			assert.deepEqual(tasks.rows[0].input, { fresh: true });
 			assert.equal(tasks.rows[0].traceparent, traceContext.traceparent);
@@ -52,6 +54,8 @@ try {
 			assert.deepEqual(legacy.rows, [{ input: { kept: true }, result: { old: true } }]);
 			const oldColumns = await client.query(`SELECT payload, request_id FROM ${jobsTable} WHERE queue = 'legacy'`);
 			assert.deepEqual(oldColumns.rows, [{ payload: { kept: true }, request_id: 'old-request' }]);
+			assert.equal(await jobs.complete([oldJob, tracedJob]), 2);
+			assert.equal(await jobs.complete(oldJob), 0);
 			console.log(`packed migration ${suffix}: preserved legacy rows and trace round-trip`);
 		} finally {
 			runner?.destroy();

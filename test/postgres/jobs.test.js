@@ -239,18 +239,18 @@ describe('postgres job queue', () => {
 		it('deletes the claimed job', async () => {
 			const id = await queue.enqueue('email', { id: 1 });
 			const [job] = await queue.claim('email');
-			await queue.complete(job.id);
+			await queue.complete(job);
 
 			expect(await queue.pending('email')).toBe(0);
 			expect(client._getJobRows().has(Number(id))).toBe(false);
 		});
 
-		it('handles array of ids', async () => {
+		it('handles an array of claims', async () => {
 			await queue.enqueue('email', { id: 1 });
 			await queue.enqueue('email', { id: 2 });
 			const claimed = await queue.claim('email', { batchSize: 2 });
 
-			await queue.complete(claimed.map((j) => j.id));
+			await queue.complete(claimed);
 			expect(await queue.pending('email')).toBe(0);
 		});
 
@@ -263,7 +263,7 @@ describe('postgres job queue', () => {
 		it('releases the claim so the job becomes claimable again', async () => {
 			await queue.enqueue('email', { id: 1 });
 			const [job] = await queue.claim('email');
-			await queue.fail(job.id);
+			await queue.fail(job);
 
 			const reclaim = await queue.claim('email');
 			expect(reclaim).toHaveLength(1);
@@ -273,16 +273,16 @@ describe('postgres job queue', () => {
 		it('preserves the attempts counter (caller decides when to give up)', async () => {
 			await queue.enqueue('email', { id: 1 });
 			const c1 = await queue.claim('email');
-			await queue.fail(c1[0].id);
+			await queue.fail(c1[0]);
 			const c2 = await queue.claim('email');
 			expect(c2[0].attempts).toBe(2);
 		});
 
-		it('handles array of ids', async () => {
+		it('handles an array of claims', async () => {
 			await queue.enqueue('email', { id: 1 });
 			await queue.enqueue('email', { id: 2 });
 			const claimed = await queue.claim('email', { batchSize: 2 });
-			await queue.fail(claimed.map((j) => j.id));
+			await queue.fail(claimed);
 			const reclaim = await queue.claim('email', { batchSize: 2 });
 			expect(reclaim).toHaveLength(2);
 		});
@@ -292,7 +292,7 @@ describe('postgres job queue', () => {
 		it('pushes back the visibility deadline', async () => {
 			await queue.enqueue('email', { id: 1 });
 			const [job] = await queue.claim('email', { visibilityTimeoutMs: 1 });
-			await queue.extend(job.id, 5000);
+			await queue.extend(job, 5000);
 
 			await new Promise((r) => setTimeout(r, 5));
 			// Without extend the job would have been re-claimable; with extend it stays claimed.
@@ -304,9 +304,9 @@ describe('postgres job queue', () => {
 			await expect(queue.extend(1, 0)).rejects.toThrow('positive number');
 		});
 
-		it('does not affect unclaimed rows (claimed_at IS NOT NULL guard)', async () => {
+		it('does not affect unclaimed rows without a current ownership token', async () => {
 			const id = await queue.enqueue('email', { id: 1 });
-			await queue.extend(id, 5000);  // no-op since not claimed
+			await expect(queue.extend({ id, claimToken: '00000000-0000-4000-8000-000000000001' }, 5000)).resolves.toBe(0);  // no-op since not claimed
 			expect(await queue.pending('email')).toBe(1);
 		});
 	});
@@ -391,8 +391,8 @@ describe('postgres job queue', () => {
 			await q.enqueue('email', { id: 1 });
 			await q.enqueue('email', { id: 2 });
 			const claimed = await q.claim('email', { batchSize: 2 });
-			await q.complete(claimed[0].id);
-			await q.fail(claimed[1].id);
+			await q.complete(claimed[0]);
+			await q.fail(claimed[1]);
 
 			const out = metrics.serialize();
 			expect(out).toMatch(/jobs_enqueued_total\{queue="email"\} 2/);

@@ -100,6 +100,7 @@
 				"tracestate": "text",
 				"claimed_at": "timestamp with time zone",
 				"claimed_until": "timestamp with time zone",
+				"claim_token": "uuid",
 				"attempts": "integer",
 				"created_at": "timestamp with time zone"
 			},

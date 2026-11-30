@@ -17,6 +17,7 @@
  *     payload       JSONB,
  *     claimed_at    TIMESTAMPTZ,
  *     claimed_until TIMESTAMPTZ,
+ *     claim_token   UUID,
  *     attempts      INTEGER     NOT NULL DEFAULT 0,
  *     created_at    TIMESTAMPTZ DEFAULT now()
  *   )
@@ -50,6 +51,7 @@ import { defineOptions, option } from '../shared/options.js';
 /**
  * @typedef {Object} Job
  * @property {string|number} id
+ * @property {string} claimToken - Opaque token of this claim; complete, fail and extend require it
  * @property {string} queue
  * @property {unknown} payload
  * @property {number} attempts
@@ -110,6 +112,7 @@ export function createJobQueue(client, options = {}) {
 	// normalized strings are what gets sent.
 	const MAX_JOB_IDS_PER_CALL = 1000;
 	const JOB_ID_RE = /^[0-9]{1,19}$/;
+	const CLAIM_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const MAX_BIGINT = 9223372036854775807n;
 	function describeJobId(id) {
 		if (typeof id === 'bigint') return String(id) + 'n';
@@ -154,6 +157,85 @@ export function createJobQueue(client, options = {}) {
 				throw invalidJobId(id);
 			}
 			return s;
+		});
+	}
+
+	// A handle is the { id, claimToken } pair claim() returned; the job object
+	// itself is one. The whole call is validated before any SQL runs, so a bad
+	// entry never leaves a bulk acknowledgement half applied.
+	function asClaims(handleOrHandles, method) {
+		const handles = asArray(handleOrHandles);
+		if (handles.length > MAX_JOB_IDS_PER_CALL) {
+			throw new Error('postgres jobs: at most ' + MAX_JOB_IDS_PER_CALL + ' claims per call, got ' + handles.length);
+		}
+		const ids = [];
+		const tokens = [];
+		for (const handle of handles) {
+			if (handle === null || typeof handle !== 'object' || Array.isArray(handle) || !('id' in handle) || !('claimToken' in handle)) {
+				throw new TypeError('postgres jobs: ' + method + '() takes the claim handles claim() returned ({ id, claimToken }), not bare ids');
+			}
+			const token = handle.claimToken;
+			if (typeof token !== 'string' || !CLAIM_TOKEN_RE.test(token)) {
+				throw new TypeError('postgres jobs: ' + method + '() requires the claimToken claim() returned');
+			}
+			ids.push(handle.id);
+			tokens.push(token.toLowerCase());
+		}
+		return { ids: asIdArray(ids), tokens };
+	}
+
+	// The token is the acknowledgement authority: every claim writes a fresh
+	// one, so a worker whose job was reclaimed holds a token that no longer
+	// matches and changes nothing. Expiry alone does not revoke it; it only
+	// lets another claim replace it. A bulk call changes a listed job only when
+	// the call carries that job's current token. Each claimed row gets its own
+	// random token, so carrying it means holding that claim, whichever entry
+	// it came in; the ids only let the primary key find the rows. Joining
+	// on the (id, token) pairs instead costs a quarter more per call and can
+	// plan as a scan of the whole table. `claimed_at IS NOT NULL` follows from
+	// the token (the schema checks it); it lets the planner read the partial
+	// visibility index, which holds only claimed rows. An extension counts
+	// from the moment the statement reads the row when the deadline already
+	// passed (clock_timestamp(), not the transaction's start), so a resolved 1
+	// means the lease was live then. A row lock held by another transaction
+	// that does not change the row makes the statement wait without reading it
+	// again, so a wait longer than the extension can resolve 1 for a lease that
+	// is already past. RETURNING is only requested when a counter needs the
+	// queue label.
+	//
+	// Statement names put a fixed-width code (method, arity, RETURNING)
+	// before the table: no table name can make two shapes share a name, and
+	// the 13-byte prefix plus a 42-byte table stays inside the 63 bytes
+	// Postgres keeps of a prepared statement name.
+	function acknowledgement(method, single) {
+		const owned = single
+			? 'j.svti_jobs_id = $1::bigint AND j.claimed_at IS NOT NULL AND j.claim_token = $2::uuid'
+			: 'j.svti_jobs_id = ANY($1::bigint[]) AND j.claimed_at IS NOT NULL AND j.claim_token = ANY($2::uuid[])';
+		let text;
+		if (method === 'complete') {
+			text = `DELETE FROM ${table} j WHERE ${owned}`;
+		} else if (method === 'fail') {
+			text = `UPDATE ${table} j SET claimed_at = NULL, claimed_until = NULL, claim_token = NULL WHERE ${owned}`;
+		} else {
+			text = `UPDATE ${table} j SET claimed_until = GREATEST(j.claimed_until, clock_timestamp()) + ($3 || ' milliseconds')::interval WHERE ${owned}`;
+		}
+		const returning = Boolean(method === 'complete' ? mCompleted : method === 'fail' ? mFailed : undefined);
+		if (returning) text += ' RETURNING j.queue';
+		return { name: 'jobs_ack_' + method[0] + (single ? '1' : 'n') + (returning ? 'q' : '_') + '_' + table, text };
+	}
+	const acknowledgements = {
+		complete: [acknowledgement('complete', true), acknowledgement('complete', false)],
+		fail: [acknowledgement('fail', true), acknowledgement('fail', false)],
+		extend: [acknowledgement('extend', true), acknowledgement('extend', false)]
+	};
+	function acknowledge(method, claims, additionalMs) {
+		const single = claims.ids.length === 1;
+		const values = single ? [claims.ids[0], claims.tokens[0]] : [claims.ids, claims.tokens];
+		if (method === 'extend') values.push(String(additionalMs));
+		const statement = acknowledgements[method][single ? 0 : 1];
+		return withBreaker(b, async () => {
+			await ensureTable();
+			return client.query({ name: statement.name, text: statement.text, values });
 		});
 	}
 
@@ -218,7 +300,7 @@ export function createJobQueue(client, options = {}) {
 			if (batchSize > MAX_JOB_IDS_PER_CALL) {
 				throw new Error(
 					`postgres jobs: batchSize must be at most ${MAX_JOB_IDS_PER_CALL} ` +
-					'(the per-call id limit shared with complete/fail/extend)'
+					'(the per-call claim limit shared with complete/fail/extend)'
 				);
 			}
 			const visibilityTimeoutMs = opts.visibilityTimeoutMs ?? defaultVisibilityTimeout;
@@ -228,12 +310,15 @@ export function createJobQueue(client, options = {}) {
 
 			const res = await withBreaker(b, async () => {
 				await ensureTable();
+				// The repeated `claimed_at IS NOT NULL` lets the expired branch
+				// read the partial visibility index instead of every live lease
+				// of the queue.
 				return client.query({
-					name: 'jobs_claim_' + table,
+					name: 'jobs_claim_token_' + table,
 					text: `WITH claimed AS (
 						SELECT svti_jobs_id FROM ${table}
 						 WHERE queue = $1
-						   AND (claimed_at IS NULL OR claimed_until < now())
+						   AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < now()))
 						 ORDER BY svti_jobs_id
 						   FOR UPDATE SKIP LOCKED
 						 LIMIT $2
@@ -241,10 +326,11 @@ export function createJobQueue(client, options = {}) {
 					UPDATE ${table} t
 					   SET claimed_at = now(),
 					       claimed_until = now() + ($3 || ' milliseconds')::interval,
+					       claim_token = gen_random_uuid(),
 					       attempts = t.attempts + 1
 					  FROM claimed
 					 WHERE t.svti_jobs_id = claimed.svti_jobs_id
-					RETURNING t.svti_jobs_id AS id, t.queue, t.payload, t.request_id,
+					RETURNING t.svti_jobs_id AS id, t.claim_token, t.queue, t.payload, t.request_id,
 					          t.traceparent, t.tracestate, t.attempts, t.created_at`,
 					values: [queue, batchSize, String(visibilityTimeoutMs)]
 				});
@@ -255,6 +341,7 @@ export function createJobQueue(client, options = {}) {
 			// job, not around building this record.
 			return res.rows.map((row) => ({
 				id: row.id,
+				claimToken: row.claim_token,
 				queue: row.queue,
 				payload: row.payload,
 				requestId: row.request_id ?? null,
@@ -264,61 +351,34 @@ export function createJobQueue(client, options = {}) {
 			}));
 		},
 
-		async complete(idOrIds) {
-			const ids = asIdArray(idOrIds);
-			if (ids.length === 0) return;
-			const res = await withBreaker(b, async () => {
-				await ensureTable();
-				return client.query({
-					name: 'jobs_complete_' + table,
-					text: `DELETE FROM ${table}
-					            WHERE svti_jobs_id = ANY($1::bigint[])
-					      RETURNING queue`,
-					values: [ids]
-				});
-			});
+		async complete(handleOrHandles) {
+			const claims = asClaims(handleOrHandles, 'complete');
+			if (claims.ids.length === 0) return 0;
+			const res = await acknowledge('complete', claims);
 			if (mCompleted) {
 				for (const row of res.rows) mCompleted.inc({ queue: row.queue });
 			}
+			return res.rowCount;
 		},
 
-		async fail(idOrIds) {
-			const ids = asIdArray(idOrIds);
-			if (ids.length === 0) return;
-			const res = await withBreaker(b, async () => {
-				await ensureTable();
-				return client.query({
-					name: 'jobs_fail_' + table,
-					text: `UPDATE ${table}
-					           SET claimed_at = NULL,
-					               claimed_until = NULL
-					         WHERE svti_jobs_id = ANY($1::bigint[])
-					     RETURNING queue`,
-					values: [ids]
-				});
-			});
+		async fail(handleOrHandles) {
+			const claims = asClaims(handleOrHandles, 'fail');
+			if (claims.ids.length === 0) return 0;
+			const res = await acknowledge('fail', claims);
 			if (mFailed) {
 				for (const row of res.rows) mFailed.inc({ queue: row.queue });
 			}
+			return res.rowCount;
 		},
 
-		async extend(idOrIds, additionalMs) {
-			const ids = asIdArray(idOrIds);
-			if (ids.length === 0) return;
+		async extend(handleOrHandles, additionalMs) {
 			if (typeof additionalMs !== 'number' || !Number.isFinite(additionalMs) || additionalMs <= 0) {
 				throw new Error('postgres jobs: additionalMs must be a positive number');
 			}
-			await withBreaker(b, async () => {
-				await ensureTable();
-				return client.query({
-					name: 'jobs_extend_' + table,
-					text: `UPDATE ${table}
-					           SET claimed_until = claimed_until + ($2 || ' milliseconds')::interval
-					         WHERE svti_jobs_id = ANY($1::bigint[])
-					           AND claimed_at IS NOT NULL`,
-					values: [ids, String(additionalMs)]
-				});
-			});
+			const claims = asClaims(handleOrHandles, 'extend');
+			if (claims.ids.length === 0) return 0;
+			const res = await acknowledge('extend', claims, additionalMs);
+			return res.rowCount;
 		},
 
 		async pending(queue) {

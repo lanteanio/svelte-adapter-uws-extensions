@@ -644,6 +644,40 @@ Existing task rows get no receipts. Earlier releases neither read nor erase
 receipts, so stop them before relying on `enqueueOnce()` erasure, and keep the
 table through a rollback ([durable enqueue receipts](docs/durable-enqueue-receipts.md#migration)).
 
+### Job queue acknowledgements take claim handles
+
+**Symptom.** `postgres jobs: complete() takes the claim handles claim()
+returned ({ id, claimToken }), not bare ids`, and the same for `fail()` and
+`extend()`. With `autoMigrate: false` and an unmigrated table, a rejected
+`ready()` and `column "claim_token" does not exist` from `claim()`.
+
+**Why.** `complete`, `fail` and `extend` acted on a job id alone. A worker
+whose visibility timeout ran out while it was still working could complete,
+release or extend the job after another worker had claimed it. Every claim now
+writes a new `claimToken` on the row and the three methods act only while it
+still matches.
+
+**Action.**
+
+- Pass the claimed job, or `{ id: job.id, claimToken: job.claimToken }`, where
+  the worker passed `job.id`; for bulk calls, an array of them. Each method
+  resolves the number of rows it changed instead of `undefined`. `0` means the
+  job was completed, released or claimed again since this claim; when `extend`
+  resolves `0`, stop work that depends on holding the job.
+- Stop every worker of an earlier release before jobs schema version 3 applies.
+  It acknowledges by id, so it can still complete or extend a claim a new worker
+  holds. The version 3 check refuses its `fail()`, and its `claim()` with
+  error 23514 whenever the batch includes an unclaimed or released row; a
+  claim of an expired row succeeds but keeps the token of the previous
+  claim, so that claim's holder can still acknowledge it. Producers can keep
+  enqueuing meanwhile. With `autoMigrate: false`, run
+  `migrate(client, { store: 'jobs' })` with the deployment role first.
+- Rows claimed when version 3 applies keep their deadline and get a token no
+  worker holds, so they are claimed again once the deadline passes.
+- The token fences queue rows only. A handler can still run more than once, so
+  keep deduplicating external side effects by the stable job id, never by the
+  token, which changes on every claim.
+
 ### Other PostgreSQL stores and readiness
 
 Replay adds a user identity and sequence epoch; idempotency adds erasure identity
@@ -1043,10 +1077,10 @@ non-string throws rather than being coerced.
 
 **Symptom.** `postgres tasks: input is N bytes, past the 262144-byte payload
 cap`, `postgres replay: data exceeds maxDataBytes`, `postgres jobs: batchSize
-must be at most 1000`, `postgres jobs: at most 1000 ids per call, got N` from
+must be at most 1000`, `postgres jobs: at most 1000 claims per call, got N` from
 `complete`, `fail` or `extend`, or a job id rejected as not a digit string.
 
-**Why.** Finishing calls now take at most 1000 ids, one statement's worth, and
+**Why.** Finishing calls now take at most 1000 claims, one statement's worth, and
 `jobs.claim` is held to the same size: a larger claim could only expire and be
 redelivered - re-running each job's side effects every cycle.
 
@@ -1730,6 +1764,8 @@ Run your test suite, then check:
 - A custom platform implements `checkSubscribe`.
 - Jobs and tasks tables you migrate yourself have `traceparent` and
   `tracestate`; tasks also have `user_id` and its lookup index.
+- Job workers pass the claimed job to `complete`, `fail` and `extend`, and no
+  worker of an earlier release runs against jobs schema version 3.
 - Log routing and alerting keyed on the old prose prefixes route on `event=`.
 - Redis ACLs cover the 0.6 key families and channels, and every master has
   `notify-keyspace-events` with `E` and `g` when `keyspaceNotifications` is on.
