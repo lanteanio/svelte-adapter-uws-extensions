@@ -31,6 +31,8 @@ const RETRY_MAX_MS = 30000;
 // How often one round offers a refused notice to the platform.
 const PUBLISH_ATTEMPTS = 5;
 
+/** @typedef {{ topic: string, subscribers: number | null, data: object, refusals: number }} GapOffer */
+
 const isApplicationTopic = (topic) => typeof topic === 'string' && topic.length > 0
 	&& !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95);
 
@@ -87,6 +89,8 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	/** @type {Set<string>} */
 	const reported = new Set();
 	let reportedOverflow = false;
+	/** @type {GapOffer[]} Distinct refused offers waiting for a replacement round. */
+	let carried = [];
 	let running = false;
 	// The wait before a round, between two of its steps, or before its retry.
 	/** @type {any} */
@@ -120,30 +124,36 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		reportedOverflow = false;
 		reported.clear();
 		const target = platform();
-		if (!target) return;
+		if (!target) { carried = []; return; }
 		running = true;
 		lastRoundAt = monotonicNow();
 		// One entry per topic: its name, its local subscribers (null when the
 		// platform cannot count them) and what the notice says.
-		/** @type {Array<[string, number | null, object]>} */
+		/** @type {GapOffer[]} */
 		const entries = [];
 		const listed = new Set();
 		if (sweep || everything) {
 			try {
 				for (const [topic, subscribers] of localTopics(target, everything)) {
 					listed.add(topic);
-					entries.push([topic, subscribers, sweep ? reconnected : dropped]);
+					entries.push({ topic, subscribers, data: sweep ? reconnected : dropped, refusals: 0 });
 				}
 			} catch { /* a platform that cannot be listed gets the named topics only */ }
 		}
 		const countable = typeof target.subscribers === 'function';
-		for (let i = 0; i < named.length; i++) {
-			if (!listed.has(named[i])) entries.push([named[i], countable ? 0 : null, dropped]);
+		for (const topic of named) {
+			if (listed.has(topic)) continue;
+			listed.add(topic);
+			entries.push({ topic, subscribers: countable ? 0 : null, data: dropped, refusals: 0 });
 		}
+		// A new loss on a topic gets one fresh offer. A different topic keeps
+		// the notice and remaining attempts its subscribers are still owed.
+		for (const entry of carried) if (!listed.has(entry.topic)) entries.push(entry);
+		carried = [];
 		step({ target, entries, index: 0, attempt: 1, refused: [], countable }, gen);
 	}
 
-	/** @param {{ target: any, entries: Array<[string, number | null, object]>, index: number, attempt: number, refused: Array<[string, number | null, object]>, countable: boolean }} round */
+	/** @param {{ target: any, entries: GapOffer[], index: number, attempt: number, refused: GapOffer[], countable: boolean }} round */
 	function step(round, gen) {
 		if (gen !== generation) return;
 		const { target, entries } = round;
@@ -151,29 +161,28 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		for (; round.index < end; round.index++) {
 			const entry = entries[round.index];
 			try {
-				let subscribers = entry[1];
+				let subscribers = entry.subscribers;
 				// A topic a peer named, and any topic on a retry, is counted
 				// now: only its subscribers at this moment can be told.
-				if (round.countable && (subscribers === 0 || round.attempt > 1)) subscribers = target.subscribers(entry[0]);
+				if (round.countable && (subscribers === 0 || entry.refusals > 0)) subscribers = target.subscribers(entry.topic);
 				if (subscribers !== null && !(subscribers > 0)) continue;
 				const jitterMs = subscribers === null ? GAP_MAX_JITTER_MS : Math.min(GAP_MAX_JITTER_MS, subscribers);
 				// This worker's own fan-out, like every frame the bus delivers.
-				const delivered = target.publish(entry[0], GAP_EVENT, entry[2], { relay: false, seq: false, jitterMs });
+				const delivered = target.publish(entry.topic, GAP_EVENT, entry.data, { relay: false, seq: false, jitterMs });
 				// A refused publish reached nobody.
-				if (delivered === false) round.refused.push(entry);
+				if (delivered === false && ++entry.refusals < PUBLISH_ATTEMPTS) round.refused.push(entry);
 			} catch { /* a topic the platform will not publish is not retried */ }
 		}
 		if (round.index < entries.length) {
 			later(() => step(round, gen), 0);
 			return;
 		}
-		// A loss since the round began owes its topics a notice again; the
-		// next round replaces the retries of this one.
-		if (round.refused.length > 0 && round.attempt < PUBLISH_ATTEMPTS && !owes()) {
+		if (round.refused.length > 0 && !owes()) {
 			const next = { target, entries: round.refused, index: 0, attempt: round.attempt + 1, refused: [], countable: round.countable };
 			later(() => retry(next, gen), Math.min(RETRY_FIRST_MS * 2 ** (round.attempt - 1), RETRY_MAX_MS));
 			return;
 		}
+		carried = round.refused;
 		running = false;
 		scheduleRound();
 	}
@@ -181,6 +190,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	function retry(round, gen) {
 		if (gen !== generation) return;
 		if (owes()) {
+			carried = round.entries;
 			running = false;
 			scheduleRound();
 			return;
@@ -271,6 +281,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			restoring = false;
 			sweepOwed = false;
 			reported.clear();
+			carried = [];
 			reportedOverflow = false;
 			running = false;
 			lastRoundAt = -Infinity;

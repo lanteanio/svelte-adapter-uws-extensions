@@ -289,7 +289,9 @@ client that does not implement the event ignores it. `source` is
   reporting one topic, makes each client reload it at most once in ten
   seconds. A notice the platform refuses (`publish`
   returns `false`, as under an egress ceiling) is offered again after 1, 2, 4
-  and 8 seconds, unless a newer loss starts the next round first.
+  and 8 seconds. If a new loss starts the next round first, that round also
+  offers each still-refused topic with attempts remaining. Only a new loss on
+  the same topic starts a fresh five-attempt budget for it.
 - **This instance's relay did not reach Redis** (`reason: 'relay-dropped'`):
   the relay queue or the envelope bound refused the envelope, the breaker was
   open, or the publish failed. Its own subscribers were served, so it

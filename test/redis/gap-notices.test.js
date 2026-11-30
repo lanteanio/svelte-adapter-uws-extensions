@@ -200,6 +200,40 @@ describe('gap notices', () => {
 		expect(r.published.map((f) => f.topic)).toEqual(['board', 'board']);
 	});
 
+	it.each(['during delivery', 'during the retry delay'])('retains a refused topic when a different peer loss arrives %s', async timing => {
+		const r = rig(new Map([['room', 2], ['board', 1]]));
+		r.refuse.add('room');
+		const publish = r.platform.publish;
+		r.platform.publish = (...args) => {
+			const result = publish(...args);
+			if (timing === 'during delivery' && args[0] === 'room' && result === false) r.notices.peerLost('board');
+			return result;
+		};
+		r.notices.peerLost('room');
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		if (timing === 'during the retry delay') r.notices.peerLost('board');
+		r.refuse.delete('room');
+		r.topics.set('room', 4);
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(r.published.map(f => [f.topic, f.options.jitterMs]).sort()).toEqual([['board', 1], ['room', 4]]);
+		expect(r.offered.get('room')).toBe(2);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('preserves the attempt limit for a refused topic through replacement rounds', async () => {
+		const r = rig(new Map([['room', 2], ['board', 1]]));
+		r.refuse.add('room');
+		r.notices.peerLost('room');
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		for (let i = 0; i < 6; i++) {
+			r.notices.peerLost('board');
+			await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		}
+		expect(r.offered.get('room')).toBe(5);
+		expect(r.published.map(f => f.topic)).toEqual(Array(6).fill('board'));
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('publishes nothing while the bus has no platform', async () => {
 		let listed = 0;
 		const notices = createGapNotices({ source: 'test-bus', platform: () => null, localTopics: () => { listed++; return []; }, relay: () => {} });
