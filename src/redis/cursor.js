@@ -41,6 +41,7 @@
  * @module svelte-adapter-uws-extensions/redis/cursor
  */
 
+import { createHash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import {
 	randomBytes,
@@ -676,6 +677,7 @@ export function createCursor(client, options = {}) {
 		getTopicPending,
 		dropTopicPending,
 		dropKeyPending,
+		eraseKey,
 		removeKeysBatch,
 		resetPending,
 		dispose
@@ -1528,6 +1530,24 @@ export function createCursor(client, options = {}) {
 				if (!topicInTenant(tenantId, topic)) continue;
 				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field);
 			}
+			// Store only the topic and opaque connection key while a REMOVE awaits
+			// delivery. A different worker can retry after the cursor row is gone.
+			const subject = createHash('sha256').update(JSON.stringify([tenantId, userId])).digest('hex');
+			const receiptPrefix = client.key('cursor:erase:' + subject + ':');
+			const receiptKey = (topic, field) => receiptPrefix +
+				createHash('sha256').update(JSON.stringify([topic, field])).digest('hex');
+			let receipts;
+			try { receipts = await scanKeys(redis, receiptPrefix + '*'); }
+			catch { inputDropped('scan_failed', 'erase'); return 0; }
+			for (const key of receipts) {
+				try {
+					const raw = await redis.get(key);
+					if (raw === null) continue;
+					const pair = JSON.parse(raw);
+					if (Array.isArray(pair) && pair.length === 2 && pair.every(v => typeof v === 'string') &&
+						topicInTenant(tenantId, pair[0]) && receiptKey(...pair) === key) selectField(...pair);
+				} catch { inputDropped('read_failed', 'erase'); }
+			}
 			const prefix = client.key('cursor:{');
 			let keys;
 			try { keys = await scanKeys(redis, hashKey('*')); } catch { inputDropped('scan_failed', 'erase'); return 0; }
@@ -1546,7 +1566,7 @@ export function createCursor(client, options = {}) {
 			}
 			let removed = 0;
 			for (const [topic, fields] of selected) for (const field of fields) {
-				if (await removeKeysBatch([topic], field, true)) removed++;
+				if (await eraseKey(topic, field, receiptKey(topic, field))) removed++;
 				else inputDropped('delete_failed', 'erase');
 			}
 			stopCleanupTimer();

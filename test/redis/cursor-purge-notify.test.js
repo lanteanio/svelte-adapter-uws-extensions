@@ -39,6 +39,39 @@ describe('cursor erasure notifications', () => {
 		for (const platform of [p, q]) expect(platform.published.some(frame => frame.event === 'update' && frame.data.key === key)).toBe(false);
 	});
 
+	it('retries a refused removal publication from a new worker after the cursor row is gone', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const make = () => {
+			const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			trackers.push(tracker);
+			return tracker;
+		};
+		const origin = make(), peer = make();
+		const p = mockPlatform(), q = mockPlatform();
+		await peer.attach(mockWs({ id: 'observer' }), 'room', q);
+		const victim = mockWs({ id: 'erased' });
+		await origin.attach(victim, 'room', p);
+		origin.update(victim, 'room', { x: 10 }, p);
+		await vi.advanceTimersByTimeAsync(0);
+		const key = p.sent.find(frame => frame.ws === victim && frame.event === 'you').data.key;
+		const bus = vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(new Error('publication refused'));
+		p.reset(); q.reset();
+		expect(await origin.purgeUser(null, 'erased')).toBe(0);
+		expect(await client.redis.hgetall(client.key('cursor:{room}'))).toEqual({});
+		await vi.advanceTimersByTimeAsync(1);
+		expect(q.published.filter(frame => frame.event === 'remove')).toEqual([]);
+		bus.mockRestore();
+		const retry = make();
+		expect(await retry.purgeUser(null, 'other')).toBe(0);
+		expect(await retry.purgeUser('other-tenant', 'erased')).toBe(0);
+		expect(await retry.purgeUser(null, 'erased')).toBe(1);
+		await vi.advanceTimersByTimeAsync(1);
+		for (const platform of [p, q]) {
+			expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === key)).toHaveLength(1);
+		}
+		expect(await retry.purgeUser(null, 'erased')).toBe(0);
+	});
+
 	it('does not announce a durable erasure that Redis refused', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const t = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 }); trackers.push(t);

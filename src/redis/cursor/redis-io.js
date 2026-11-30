@@ -569,6 +569,31 @@ export function createRedisIo({
 		}
 	}
 
+	// Keep the receipt across a successful HDEL and a refused publication.
+	// It expires with the cursor retention window even when nobody retries.
+	async function eraseKey(topic, key, receipt) {
+		if (clustered) {
+			flushClusterMoves();
+			discardParked(topic, key);
+		}
+		const ownerKey = hashKey(topic);
+		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key } });
+		try {
+			await redis.set(receipt, JSON.stringify([topic, key]), 'EX', cursorTtl);
+			await redis.hdel(ownerKey, key);
+			if (clustered) await redis.eval(PUBLISH_ON_TOPIC, 1, ownerKey, channel, message);
+			else await redis.publish(channel, message);
+			if (activePlatform) queueRemove(topic, key, activePlatform);
+			await redis.del(receipt);
+			b?.success();
+			return true;
+		} catch (error) {
+			inputDropped('redis_failure', 'remove');
+			b?.failure(error);
+			return false;
+		}
+	}
+
 	/**
 	 * Remove one connection key across several topics in one multi-slot batch:
 	 * an HDEL of the key from each topic hash plus the REMOVE publish, atomic per
@@ -577,7 +602,7 @@ export function createRedisIo({
 	 * HDEL; a refused REMOVE publish still reaches the breaker but does not
 	 * undo the erasure (other instances age the entry out).
 	 */
-	async function removeKeysBatch(topics, key, notifyLocal = false) {
+	async function removeKeysBatch(topics, key) {
 		if (clustered) flushClusterMoves();
 		const commands = [];
 		for (const t of topics) {
@@ -600,7 +625,6 @@ export function createRedisIo({
 		else b?.success();
 		for (let i = 0; i < results.length; i += 2) {
 			if (results[i] && results[i][0]) return false;
-			if (notifyLocal && activePlatform) queueRemove(topics[i / 2], key, activePlatform);
 		}
 		return true;
 	}
@@ -651,6 +675,7 @@ export function createRedisIo({
 		getTopicPending,
 		dropTopicPending,
 		dropKeyPending,
+		eraseKey,
 		removeKeysBatch,
 		resetPending,
 		dispose
