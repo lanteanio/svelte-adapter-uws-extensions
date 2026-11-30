@@ -10,8 +10,52 @@ const cluster = await import('./integration/global-setup-cluster.js');
 if (previousProject === undefined) delete process.env.INTEGRATION_COMPOSE_PROJECT;
 else process.env.INTEGRATION_COMPOSE_PROJECT = previousProject;
 
+// The setups export their URLs and node lists through the environment.
+const exported = [
+	'INTEGRATION_REDIS_URL', 'INTEGRATION_POSTGRES_URL', 'INTEGRATION_PGBOUNCER_SESSION_URL',
+	'INTEGRATION_PGBOUNCER_TRANSACTION_URL', 'INTEGRATION_REDIS_CLUSTER_NODES', 'INTEGRATION_REDIS_CLUSTER_NAT_MAP'
+];
+const exportedBefore = Object.fromEntries(exported.map((key) => [key, process.env[key]]));
+
 afterEach(() => {
-	spawnSync.mockClear();
+	spawnSync.mockReset();
+	spawnSync.mockImplementation(() => ({ status: 0 }));
+	for (const [key, value] of Object.entries(exportedBefore)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+});
+
+describe('integration stack start failures', () => {
+	it.each(['redis', 'postgres', 'pgbouncer', 'valkey', 'cluster', 'valkey-cluster'])('the %s setup removes a stack whose start failed', async (name) => {
+		const { default: setup } = await import(`./integration/global-setup-${name}.js`);
+		spawnSync.mockImplementation((command, args) => ({ status: args.includes('up') ? 1 : 0 }));
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		try {
+			await expect(setup()).rejects.toThrow();
+		} finally {
+			log.mockRestore();
+		}
+
+		const commands = spawnSync.mock.calls.map(([, args]) => args.slice(args.indexOf('-f') + 2).join(' '));
+		expect(commands[0]).toMatch(/^up -d --wait/);
+		expect(commands.at(-1)).toBe('down -v');
+	});
+
+	it.each(['redis', 'postgres', 'pgbouncer', 'valkey', 'cluster', 'valkey-cluster'])('the %s setup reports the start error, and the command to remove the stack, when the removal fails too', async (name) => {
+		const { default: setup } = await import(`./integration/global-setup-${name}.js`);
+		spawnSync.mockImplementation(() => ({ status: 1 }));
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await expect(setup()).rejects.toThrow(/up -d --wait/);
+			expect(error).toHaveBeenCalledTimes(1);
+			expect(error.mock.calls[0][0]).toMatch(/could not remove the stack \S+ after its start failed; remove it with: docker compose -p \S+ -f "[^"]+docker-compose[\w.-]*\.yml" down -v$/);
+		} finally {
+			log.mockRestore();
+			error.mockRestore();
+		}
+	});
 });
 
 describe('integration Compose project isolation', () => {

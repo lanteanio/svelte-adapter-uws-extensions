@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { removeFailedStack } from './helpers/failed-start.js';
 
 // Valkey integration tier: brings up a real Valkey server and points
 // INTEGRATION_REDIS_URL at it, so the Redis-backed integration suite
@@ -46,7 +47,12 @@ export default async function setup() {
 	process.env.INTEGRATION_REDIS_URL = REDIS_URL;
 
 	console.log(`[integration:valkey] starting docker compose stack (project=${PROJECT_NAME})...`);
-	compose(['up', '-d', '--wait']);
+	try {
+		compose(['up', '-d', '--wait']);
+	} catch (error) {
+		removeFailedStack(() => compose(['down', '-v']), PROJECT_NAME, composePath);
+		throw error;
+	}
 	console.log(`[integration:valkey] stack ready (valkey :${VALKEY_HOST_PORT})`);
 
 	return async () => {

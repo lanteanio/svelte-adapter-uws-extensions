@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { removeFailedStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -48,7 +49,12 @@ export default async function setup() {
 	process.env.INTEGRATION_REDIS_URL = REDIS_URL;
 
 	console.log(`[integration:redis] starting redis service (project=${PROJECT_NAME})...`);
-	compose(['up', '-d', '--wait', 'redis']);
+	try {
+		compose(['up', '-d', '--wait', 'redis']);
+	} catch (error) {
+		removeFailedStack(composeDown, PROJECT_NAME, composePath);
+		throw error;
+	}
 	console.log(`[integration:redis] redis ready (:${REDIS_HOST_PORT})`);
 
 	return async () => {

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPgClient } from '../../src/postgres/index.js';
 import { verifyPostgresVersion } from '../../scripts/check-postgres-support.js';
+import { removeFailedStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -43,12 +44,12 @@ export default async function setup() {
 	process.env.INTEGRATION_POSTGRES_URL = POSTGRES_URL;
 
 	console.log(`[integration:postgres] starting postgres service (project=${PROJECT_NAME})...`);
-	compose(['up', '-d', '--wait', 'postgres']);
 	try {
+		compose(['up', '-d', '--wait', 'postgres']);
 		const client = createPgClient({ connectionString: POSTGRES_URL, autoShutdown: false, options: { max: 1, connectionTimeoutMillis: 5000, query_timeout: 5000, statement_timeout: 5000 } });
 		try { await verifyPostgresVersion(client); } finally { await client.end(); }
 	} catch (error) {
-		compose(['down', '-v']);
+		removeFailedStack(() => compose(['down', '-v']), PROJECT_NAME, composePath);
 		throw error;
 	}
 	console.log(`[integration:postgres] postgres ready (:${POSTGRES_HOST_PORT}); server version preflight passed`);

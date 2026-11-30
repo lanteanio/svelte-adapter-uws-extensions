@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import { createPgClient } from '../../src/postgres/index.js';
+import { removeFailedStack } from './helpers/failed-start.js';
 
 const composePath = fileURLToPath(new URL('./docker-compose.pgbouncer.yml', import.meta.url));
 const postgres = process.env.INTEGRATION_POSTGRES_HOST_PORT || '55432';
@@ -33,6 +34,6 @@ export default async function setup() {
 	try {
 		compose(['up', '-d', '--wait']);
 		await Promise.all([ready(url(session)), ready(url(transaction))]);
-	} catch (error) { compose(['down', '-v']); throw error; }
+	} catch (error) { removeFailedStack(() => compose(['down', '-v']), project, composePath); throw error; }
 	return () => compose(['down', '-v']);
 }

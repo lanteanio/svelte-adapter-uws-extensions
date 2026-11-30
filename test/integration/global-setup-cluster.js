@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { removeFailedStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.cluster.yml');
@@ -133,9 +134,14 @@ export default async function setup() {
 	process.env.INTEGRATION_REDIS_CLUSTER_NAT_MAP = JSON.stringify(NAT_MAP);
 
 	console.log(`[integration-cluster] starting docker compose stack (project=${PROJECT_NAME})...`);
-	compose(['up', '-d', '--wait']);
-	console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
-	await waitForClusterReady();
+	try {
+		compose(['up', '-d', '--wait']);
+		console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
+		await waitForClusterReady();
+	} catch (error) {
+		removeFailedStack(composeDown, PROJECT_NAME, composePath);
+		throw error;
+	}
 	console.log(
 		`[integration-cluster] cluster ready (${NODE_PORTS.length} nodes at ` +
 		`127.0.0.1:${NODE_PORTS[0]}-${NODE_PORTS[NODE_PORTS.length - 1]})`
