@@ -225,6 +225,24 @@ describe('connection password delimiters', () => {
 		for (const key of Object.keys(fields)) expect(copy[key]).toBe(safe);
 	});
 
+	it('redacts known addresses on a rejected query and in its nested driver details', async () => {
+		const dsn = 'Error: credential suffix@cache.example';
+		const safe = 'Error:***@cache.example';
+		const failure = Object.assign(new Error('checkout failed'), { address: dsn, detail: { dsn } });
+		Object.defineProperty(failure, 'redisUrl', { get: () => dsn });
+		const client = createPgClient({ pool: {
+			query: async () => { throw failure; }, connect: async () => { throw failure; },
+			end: async () => {}, on: () => {}
+		} });
+		for (const call of [() => client.query('SELECT 1'), () => client.connect()]) {
+			const error = await call().catch(reason => reason);
+			expect(error.address).toBe(safe);
+			expect(error.redisUrl).toBe(safe);
+			expect(error.detail.dsn).toBe(safe);
+			expect(inspect(error)).not.toContain('credential');
+		}
+	});
+
 	it('cleans driver input even when the replay cause message and stack are already safe', () => {
 		const cause = Object.assign(new Error('connection refused'), { address: 'cache:?password=credential&db=2' });
 		const copy = new ReplayStorageError('read', cause).cause;

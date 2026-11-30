@@ -415,7 +415,7 @@ function redactError(err, seen) {
 		// disclosure introduced by a redactor.
 		if ('value' in desc) {
 			try {
-				desc = { ...desc, value: redactValue(desc.value, seen) };
+				desc = { ...desc, value: redactValue(desc.value, seen, 0, k) };
 			} catch {
 				// The walk failed part-way (a proxy trap that throws, or a
 				// RangeError from a pathological chain). Keeping the original
@@ -434,7 +434,7 @@ function redactError(err, seen) {
 			// on it.
 			let snapshot;
 			try {
-				snapshot = redactValue(err[k], seen);
+				snapshot = redactValue(err[k], seen, 0, k);
 			} catch {
 				// Getter threw. Dropping the key loses one diagnostic field;
 				// keeping the accessor would leak, so drop it.
@@ -491,9 +491,10 @@ const REDACT_MAX_DEPTH = 6;
  * @param {any} v
  * @param {Map<object, any>} seen
  * @param {number} [depth]
+ * @param {PropertyKey} [propertyName]
  */
-function redactValue(v, seen, depth = 0) {
-	if (typeof v === 'string') return redactConnectionUrl(v);
+function redactValue(v, seen, depth = 0, propertyName) {
+	if (typeof v === 'string') return redactConnectionUrl(v, propertyName);
 	if (isErrorLike(v)) return redactError(v, seen);
 	if (!v || typeof v !== 'object') return v;
 	// Past the cap the subtree is NOT emitted. Returning it raw hands back
@@ -517,7 +518,7 @@ function redactValue(v, seen, depth = 0) {
 		if (memo !== undefined && memo.depth <= depth) return memo.copy;
 		const out = [];
 		seen.set(v, { copy: out, depth });
-		for (const e of v) out.push(redactValue(e, seen, depth + 1));
+		for (const e of v) out.push(redactValue(e, seen, depth + 1, propertyName));
 		return out;
 	}
 	let proto;
@@ -545,7 +546,7 @@ function redactValue(v, seen, depth = 0) {
 	const out = Object.create(proto);
 	seen.set(v, { copy: out, depth });
 	for (const k of Object.keys(v)) {
-		try { out[k] = redactValue(v[k], seen, depth + 1); } catch { /* getter-only */ }
+		try { out[k] = redactValue(v[k], seen, depth + 1, k); } catch { /* getter-only */ }
 	}
 	return out;
 }
