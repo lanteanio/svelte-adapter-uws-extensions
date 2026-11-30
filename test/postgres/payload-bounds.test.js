@@ -320,7 +320,7 @@ describe('replay batch payload cap', () => {
 });
 
 describe('task error shape', () => {
-	it('keeps name/message/stack/code and drops cause by default', async () => {
+	it('retains a diagnostic stack for the operator and omits the cause by default', async () => {
 		const client = mockPgClient();
 		const runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0 });
 		runner.register('charge', async () => {
@@ -334,14 +334,17 @@ describe('task error shape', () => {
 		await expect(runner.run('charge', {})).rejects.toThrow('charge failed');
 		const rows = await runner.list({ name: 'charge' });
 		expect(rows[0].error.message).toBe('charge failed');
-		expect(typeof rows[0].error.stack).toBe('string');
+		expect(rows[0].error.stack).toBeUndefined();
+		const [operator] = await runner.list({ name: 'charge', includeStack: true });
+		expect(typeof operator.error.stack).toBe('string');
+		expect(operator.error.cause).toBeUndefined();
 		expect(rows[0].error.code).toBe('E_CHARGE');
 		expect(rows[0].error.cause).toBeUndefined();
 		expect(JSON.stringify(rows[0].error)).not.toContain('sk_live_hunter2');
 		runner.destroy();
 	});
 
-	it('serializeErrorCause: true restores the old shape', async () => {
+	it('includes the stored cause only in the explicit operator view', async () => {
 		const client = mockPgClient();
 		const runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, serializeErrorCause: true });
 		runner.register('charge', async () => {
@@ -351,7 +354,9 @@ describe('task error shape', () => {
 		});
 		await expect(runner.run('charge', {})).rejects.toThrow('charge failed');
 		const rows = await runner.list({ name: 'charge' });
-		expect(rows[0].error.cause).toEqual({ detail: 'why' });
+		expect(rows[0].error).toEqual({ name: 'Error', message: 'charge failed' });
+		const [operator] = await runner.list({ name: 'charge', includeStack: true });
+		expect(operator.error.cause).toEqual({ detail: 'why' });
 		runner.destroy();
 	});
 

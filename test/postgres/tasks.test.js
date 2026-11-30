@@ -639,6 +639,21 @@ describe('postgres tasks', () => {
 			expect('fence' in row).toBe(false); // internal UUID is not exposed
 		});
 
+		it('keeps stored diagnostic details available to an explicit operator list', async () => {
+			runner.register('broken', async () => { throw Object.assign(new Error('job failed'), { code: 'E_JOB' }); });
+			await expect(runner.run('broken', { input: null })).rejects.toThrow('job failed');
+			const stored = [...client._getTaskRows().values()][0].error;
+			stored.cause = { message: 'operator detail', stack: 'operator path' };
+			const [visible] = await runner.list();
+			expect(visible.error).toEqual({ name: 'Error', message: 'job failed', code: 'E_JOB' });
+			const [operator] = await runner.list({ includeStack: true });
+			expect(operator.error).toEqual(stored);
+			expect(operator.error.stack).toEqual(expect.any(String));
+			stored.code = { stack: 'nested operator path' };
+			expect((await runner.list())[0].error).toEqual({ name: 'Error', message: 'job failed' });
+			await expect(runner.list({ includeStack: 'false' })).rejects.toThrow(/includeStack/);
+		});
+
 		it('newest first by createdAt', async () => {
 			await runner.run('alpha', { input: 1 });
 			await new Promise((r) => setTimeout(r, 5));

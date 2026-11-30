@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- PostgreSQL `tasks.list()` returns a summary of a stored error by default. An operator can request the complete error with `includeStack: true`, including a cause if one was saved.
+
 - Redis replay erasure rejects with `ERASURE_INCOMPLETE` when a buffer cannot be scanned, read, decoded or erased, or the identity extractor fails. The error carries the number of confirmed deletions in `removed` for retries.
 
 - Degradation policies and Redis health controls require a record for non-null mitigation and recovery details. Replace array details with named fields.

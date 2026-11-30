@@ -160,7 +160,7 @@ export interface TaskRunnerOptions {
 	/**
 	 * Persist `error.cause` alongside name/message/stack/code on a failed
 	 * task. Off by default: handlers routinely attach config-bearing causes
-	 * and the row is re-served to dashboards by `await()` / `list()`.
+	 * and a stored cause is exposed by `await()` and `list({ includeStack: true })`.
 	 * @default false
 	 */
 	serializeErrorCause?: boolean;
@@ -395,6 +395,8 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	 * excluded - it has no caller value and exposing it invites misuse.
 	 */
 	list(options?: {
+		/** Include the complete stored error, including stack and any saved cause, for an operator view. Default false. */
+		includeStack?: boolean;
 		name?: string;
 		status?: TaskStatus;
 		limit?: number;

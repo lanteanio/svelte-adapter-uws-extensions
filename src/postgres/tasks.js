@@ -1169,6 +1169,10 @@ export function createTaskRunner(client, options = {}) {
 		status: sql.schema.status,
 
 		async list(listOptions = {}) {
+			const includeStack = listOptions.includeStack;
+			if (includeStack !== undefined && typeof includeStack !== 'boolean') {
+				throw new Error('postgres tasks: list.includeStack must be a boolean');
+			}
 			const filterName = listOptions.name;
 			if (filterName !== undefined && (typeof filterName !== 'string' || filterName.length === 0)) {
 				throw new Error('postgres tasks: list.name must be a non-empty string');
@@ -1192,7 +1196,7 @@ export function createTaskRunner(client, options = {}) {
 				limit,
 				offset
 			}));
-			return rows.map(shapeTaskRow);
+			return rows.map(row => shapeTaskRow(row, includeStack === true));
 		},
 
 		async counts(countOptions = {}) {
@@ -1300,18 +1304,24 @@ export function createTaskRunner(client, options = {}) {
  * Internal `fence` column is intentionally excluded (it's a UUID with no
  * caller value and surfacing it invites misuse).
  */
-function shapeTaskRow(row) {
+function shapeTaskRow(row, includeStack) {
+	let error = row.error ?? null;
+	if (error !== null && !includeStack) {
+		const stored = error;
+		error = {
+			name: typeof stored.name === 'string' ? stored.name : 'Error',
+			message: typeof stored.message === 'string' ? stored.message : ''
+		};
+		if (typeof stored.code === 'string' || Number.isFinite(stored.code)) error.code = stored.code;
+		if (stored.truncated === true) error.truncated = true;
+	}
 	return {
 		id: row.id,
 		name: row.name,
 		input: row.input,
 		status: row.status,
 		result: row.result,
-		// row.error is the JSONB-stored shape from serialiseError (already
-		// parsed by pg). Pass it through directly: {name, message, stack?,
-		// code?, cause?} - JSON-serialisable for UIs / dashboards.
-		// Callers wanting a live Error can do Object.assign(new Error(e.message), e).
-		error: row.error ?? null,
+		error,
 		attempts: row.attempts,
 		requestId: row.request_id ?? null,
 		traceContext: carriedTraceContext(row),

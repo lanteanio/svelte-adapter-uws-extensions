@@ -18,6 +18,10 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## PostgreSQL task list errors
+
+A failed task returned by `tasks.list()` exposes its error name, message, scalar code and truncation flag when present. To read the stored diagnostic stack in an operator view, pass `includeStack: true`. The same option returns a saved cause when the runner used `serializeErrorCause: true`. Existing rows support both views.
+
 ## Prerequisites and upgrade order
 
 Use Node.js 22 or later, the adapter's matching native addon, and the versions
