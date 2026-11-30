@@ -101,6 +101,8 @@ export function validateCoverage(table, manifest, unit, integration, nightly = t
 
 export function supportDocBlocks(table, manifest) {
 	return {
+		floors: 'CI tests the declared client floors ' + Object.entries(table.clients).map(([name, policy]) =>
+			name + '@' + semver.minVersion(manifest[policy.section][name]).version).join(', ') + '.',
 		nodes: ['| Node | Upstream EOL |', '| --- | --- |', ...table.node.lines.map(line => '| ' + line.major + ' | ' + line.eol + ' |')].join('\n'),
 		servers: ['| Service | Upstream-supported line | Upstream EOL |', '| --- | --- | --- |', ...Object.entries(table.services).flatMap(([name, policy]) => policy.lines.map(line => '| ' + name + ' | ' + line.line + ' | ' + (line.eol ?? 'Not announced') + ' |'))].join('\n'),
 		coverage: 'Review: ' + table.reviewedOn + '; due: ' + table.reviewBy + '. Pinned Node: ' + table.baselineNode + '. Pull-request service jobs: ' + integrationMatrix(table, manifest).include.length + '; scheduled service jobs: ' + integrationMatrix(table, manifest, true).include.length + '.'
@@ -128,11 +130,14 @@ export function validateWorkflows(verify, integration) {
 	const suite = verify.jobs?.suite;
 	if (suite?.needs !== 'support' || suite?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.unit) }}') errors.push('unit suite must use the generated Node matrix');
 	if (!suite?.steps?.some(step => step.run === 'npm run verify:pr' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('unit matrix must run the full suite');
+	const ntp = integration.jobs?.ntp;
+	if (ntp?.needs !== 'support' || ntp?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.unit) }}' || ntp?.strategy?.['fail-fast'] !== false) errors.push('NTP must use the generated Node matrix');
+	if (!ntp?.steps?.some(step => step.run === 'npm run verify:ntp' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('NTP matrix must run the loopback integration suite');
 	const backend = integration.jobs?.backend;
 	if (backend?.needs !== 'support' || backend?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.integration) }}') errors.push('backend job must use the generated service matrix');
 	if (backend?.strategy?.['fail-fast'] !== false) errors.push('backend jobs must not cancel other combinations');
 	if (!integration.on?.schedule?.length || !Object.hasOwn(integration.on ?? {}, 'workflow_dispatch')) errors.push('service cross-product needs scheduled and manual triggers');
-	for (const job of [suite, backend]) {
+	for (const job of [suite, backend, ntp]) {
 		if (job?.['runs-on'] !== 'ubuntu-24.04' || Object.hasOwn(job ?? {}, 'if') || Object.hasOwn(job ?? {}, 'continue-on-error')) errors.push('matrix jobs must be required on Linux');
 		if (!job?.steps?.some(step => step.uses?.startsWith('actions/setup-node@') && step.with?.['node-version'] === '${{ matrix.node }}' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('matrix Node version is not installed');
 	}

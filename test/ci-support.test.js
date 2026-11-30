@@ -16,6 +16,7 @@ describe('supported CI combinations', () => {
 		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md'))).toEqual([]);
 		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('| 26 |', '| 28 |'))).toContain('CI support documentation is stale: nodes');
 		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('| redis | 7.2 |', '| redis | 7.0 |'))).toContain('CI support documentation is stale: servers');
+		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('CI tests the declared client floors', 'Stale ranges'))).toContain('CI support documentation is stale: floors');
 		const unit = unitMatrix(support, pkg);
 		expect(unit.include.map(row => row.node)).toEqual(['24.13.1', '22.x', '24.x', '26.x']);
 		for (const nightly of [false, true]) expect(validateCoverage(support, pkg, unit, integrationMatrix(support, pkg, nightly), nightly)).toEqual([]);
@@ -52,6 +53,9 @@ describe('supported CI combinations', () => {
 		const mutate = fn => { const v = copy(verify), i = copy(integration); fn(v, i); expect(validateWorkflows(v, i).length).toBeGreaterThan(0); };
 		mutate(v => { v.jobs.suite.strategy.matrix = { node: ['22'] }; });
 		mutate((_v, i) => { delete i.on.schedule; });
+		mutate((_v, i) => { delete i.jobs.ntp.strategy.matrix; });
+		mutate((_v, i) => { i.jobs.ntp.if = false; });
+		mutate((_v, i) => { i.jobs.ntp.steps.find(step => step.run === 'npm run verify:ntp').if = false; });
 		mutate((_v, i) => { i.jobs.backend.strategy['fail-fast'] = true; });
 		mutate((_v, i) => { delete i.jobs.backend.env.INTEGRATION_REDIS_IMAGE; });
 		mutate((_v, i) => { i.jobs.backend.steps = i.jobs.backend.steps.filter(step => !step.run?.includes('ci-clients')); });
@@ -67,8 +71,9 @@ describe('supported CI combinations', () => {
 	});
 
 	it('derives client floors from package ranges and tracks current stable clients', () => {
-		expect(clientSpecs('floor', support, pkg)).toEqual(['ioredis@5.10.1', 'pg@8.0.0', 'svelte-adapter-uws@0.6.0-next.96']);
-		expect(clientSpecs('latest', support, pkg, { 'svelte-adapter-uws': ['0.5.11', '0.6.0-next.96', '0.6.0-next.97'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@0.6.0-next.97']);
-		expect(() => clientSpecs('latest', support, pkg, { 'svelte-adapter-uws': ['0.5.11'] })).toThrow('Cannot resolve');
+		const fixture = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '>=0.6.0-next.96' } };
+		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.10.1', 'pg@8.0.0', 'svelte-adapter-uws@0.6.0-next.96']);
+		expect(clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11', '0.6.0-next.96', '0.6.0-next.97'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@0.6.0-next.97']);
+		expect(() => clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11'] })).toThrow('Cannot resolve');
 	});
 });
