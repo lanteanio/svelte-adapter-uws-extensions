@@ -187,6 +187,12 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		await capture('alarms.requeue', () => alarms.requeue('new-retained', retained, 1, { at: Date.now() }));
 		await alarms.claim('new-retained', retained);
 		await capture('alarms.complete', () => alarms.complete('new-retained', retained, 2));
+		// A DLQ add can schedule immediate follow-up trims even with its idle
+		// interval disabled. Hold timers before the first add so only the
+		// measured pass runs against this fixture and its two-connection pool.
+		const ticks = [];
+		setRuntimeEnv({ rng: { float: () => 1 }, timers: { set: (cb, ms) => { const timer = { cb, ms }; ticks.push(timer); return timer; }, clear: () => { } } });
+		runtimeOverridden = true;
 		const id = await capture('deadLetter.add', () => dlq.add({ webhookId: 'hook', topic: 'hot', event: 'event', data: { value: 1 }, attempts: 1, error: 'timeout' }));
 		await capture('deadLetter.get', () => dlq.get(id));
 		await capture('deadLetter.list', () => dlq.list({ topic: 'cold', limit: 25 }));
@@ -199,11 +205,8 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		stores.push(evicting);
 		await capture('deadLetter.evict', () => evicting.add({ webhookId: 'hook', topic: '@t/tenant/hot', event: 'event', data: { value: 1 }, attempts: 1, error: 'timeout' }));
 		await capture('deadLetter.addFenced', () => dlq.add({ webhookId: 'hook', topic: 'hot', event: 'event', data: { user: 'erased' }, attempts: 1, error: 'timeout', startedAt: 0 }));
-		// Trigger the actual maintenance scheduler once, without waiting for its
-		// jitter timer or starting any automatic background loop in this process.
-		const ticks = [];
-		setRuntimeEnv({ rng: { float: () => 1 }, timers: { set: (cb, ms) => { const timer = { cb, ms }; ticks.push(timer); return timer; }, clear: () => { } } });
-		runtimeOverridden = true;
+		evicting.destroy();
+		dlq.destroy();
 		for (const [name, factory, table] of [['replay', createReplay, 'plan_replay'], ['idempotency', createIdempotencyStore, 'plan_idempotency'], ['tasks', createTaskRunner, 'plan_tasks']]) {
 			const offset = ticks.length;
 			const store = factory(observed, { table, cleanupInterval: 1000, autoMigrate: false, size: 100, ttl: 60, rowTtl: 60, dispatchInterval: 0, recoveryInterval: 0, maxTopics: 1000 });

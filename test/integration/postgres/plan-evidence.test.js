@@ -14,8 +14,13 @@ it('captures real plans, statement I/O and churn across all durable stores in an
 	expect(report.plans.length).toBeGreaterThan(30);
 	for (const store of ['replay', 'jobs', 'tasks', 'idempotency', 'alarms', 'deadLetter'])
 		expect(report.plans.some(p => p.operation.startsWith(store + '.'))).toBe(true);
-	for (const operation of ['replay.cleanup', 'replay.cleanup.size', 'idempotency.cleanup', 'tasks.cleanup'])
-		expect(report.plans.some(p => p.operation === operation)).toBe(true);
+	for (const [operation, table] of [['replay.cleanup', 'plan_replay'], ['replay.cleanup.size', 'plan_replay'],
+		['idempotency.cleanup', 'plan_idempotency'], ['tasks.cleanup', 'plan_tasks']]) {
+		const relations = report.plans.filter(p => p.operation === operation)
+			.flatMap(p => nodes(p.plan)).map(node => node.relation).filter(Boolean);
+		expect(relations, operation).toContain(table);
+		expect(relations.filter(relation => relation !== table && !(table === 'plan_replay' && relation === 'plan_replay_seq')), operation).toEqual([]);
+	}
 	for (const operation of ['replay.since.cold', 'replay.replay.cold', 'idempotency.hit', 'alarms.due']) {
 		const statements = report.plans.filter(p => p.operation === operation);
 		expect(statements.length).toBeGreaterThan(0);
