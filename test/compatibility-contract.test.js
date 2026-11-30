@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { COMPATIBILITY_COLUMNS, NODE_FLOOR_STATEMENTS, WIRE_PROTOCOL, inSeries, installedCompatibility, nodeFloor, parseCompatibility, readCompatibility, renderBlocks, renderMigrationBlocks, replaceBlocks, replaceNodeFloor, validateCompatibility } from '../scripts/check-compatibility.js';
+import { COMPATIBILITY_COLUMNS, NODE_FLOOR_STATEMENTS, WIRE_PROTOCOL, adapterFloor, inSeries, installedCompatibility, nodeFloor, parseCompatibility, readCompatibility, renderBlocks, renderMigrationBlocks, replaceBlocks, replaceNodeFloor, validateCompatibility } from '../scripts/check-compatibility.js';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
@@ -46,8 +46,8 @@ function adapterDirectory(files) {
 describe('installed adapter compatibility declaration', () => {
 	it('pins the series, installation and peer floor before tests and publication', () => {
 		expect(validate(rows)).toEqual(rows[currentIndex]);
-		expect(replaceBlocks(readme, renderBlocks(rows, pkg, adapter))).toBe(readme);
-		expect(replaceBlocks(migration, renderMigrationBlocks(adapter))).toBe(migration);
+		expect(replaceBlocks(readme, renderBlocks(rows, pkg))).toBe(readme);
+		expect(replaceBlocks(migration, renderMigrationBlocks(pkg))).toBe(migration);
 		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-compatibility.js');
 		expect(pkg.scripts.pretest).toBe('npm run check');
 		expect(pkg.scripts.prepublishOnly).toBe('node scripts/check-compatibility.js --release && npm run check');
@@ -66,7 +66,7 @@ describe('installed adapter compatibility declaration', () => {
 		const parsed = parseCompatibility(csv(V2_HEADERS, V2_ROWS));
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '2' })).toEqual(parsed[2]);
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '2', release: true })).toEqual(parsed[2]);
-		const blocks = renderBlocks(parsed, pkg, adapter);
+		const blocks = renderBlocks(parsed, pkg);
 		expect(blocks.table).toContain('| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0.');
 		expect(blocks.table).toContain('| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |');
 		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapter.version + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
@@ -96,8 +96,8 @@ describe('installed adapter compatibility declaration', () => {
 	it('carries no sibling version, commit or floor of the first schema into a row or a generated block', () => {
 		const parsed = parseCompatibility(csv(V1_HEADERS, V1_ROWS));
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '1', release: true })).toEqual(parsed[1]);
-		const blocks = renderBlocks(parsed, pkg, adapter);
-		const visible = JSON.stringify(parsed) + [blocks.table, blocks.install, blocks.floor, ...Object.values(renderMigrationBlocks(adapter))].join('\n');
+		const blocks = renderBlocks(parsed, pkg);
+		const visible = JSON.stringify(parsed) + [blocks.table, blocks.install, blocks.floor, ...Object.values(renderMigrationBlocks(pkg))].join('\n');
 		for (const [column, value] of Object.entries(V1_SIBLINGS)) {
 			expect(visible, column).not.toContain(column);
 			expect(visible, column).not.toContain(value);
@@ -107,18 +107,38 @@ describe('installed adapter compatibility declaration', () => {
 		expect(pkg.version).not.toBe(V1_SIBLINGS.extensions_version);
 	});
 
-	it('updates both migration prerequisites when the adapter floor changes', () => {
-		const expected = replaceBlocks(migration, renderMigrationBlocks({ ...adapter, version: '0.6.0-next.999' }));
+	// The same package with its adapter floor moved: peer range and
+	// development pin together, as a floor bump commits them.
+	const floored = version => ({ ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '>=' + version }, devDependencies: { ...pkg.devDependencies, 'svelte-adapter-uws': version } });
+
+	it('takes the adapter floor from the package\'s own peer range in every generated block', () => {
+		expect(adapterFloor(pkg)).toBe(pkg.devDependencies['svelte-adapter-uws']);
+		const next = floored('0.6.0-next.999');
+		const expected = replaceBlocks(migration, renderMigrationBlocks(next));
 		expect(expected).toContain('### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.999`');
 		expect(expected).toContain('**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.999`');
+		const blocks = renderBlocks(rows, next);
+		expect(blocks.floor).toBe('Requires `svelte-adapter-uws >= 0.6.0-next.999` as a peer dependency.');
+		expect(blocks.install).toContain('npm install svelte-adapter-uws@0.6.0-next.999 svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
+		// The installed adapter then has to be that version, or the suite
+		// would run against something other than the stated floor.
+		expect(() => validate(rows, next)).toThrow('Installed adapter and development pin disagree');
+		expect(validate(rows, next, { ...adapter, version: '0.6.0-next.999' })).toEqual(rows[currentIndex]);
+	});
+
+	it.each(['^0.6.0-next.97', '>=0.6', '>= 0.6.0-next.97', '0.6.0-next.97', '>=0.6.0-next.97 <0.7.0', undefined])('refuses a peer range that states no single exact floor: %s', range => {
+		const next = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': range } };
+		expect(() => adapterFloor(next)).toThrow('The svelte-adapter-uws peer range must be >= one exact version, got ' + range);
+		expect(() => validate(rows, next)).toThrow('must be >= one exact version');
+		expect(() => renderBlocks(rows, next)).toThrow('must be >= one exact version');
 	});
 
 	it.each(['table', 'install', 'floor'])('detects hand-edited %s content and refuses duplicate or missing ownership markers', name => {
 		const marker = '<!-- compatibility-' + name + ':start -->';
 		const drift = readme.replace(marker, marker + '\nIncorrect hand-maintained version');
-		expect(replaceBlocks(drift, renderBlocks(rows, pkg, adapter))).not.toBe(drift);
-		expect(() => replaceBlocks(readme + marker, renderBlocks(rows, pkg, adapter))).toThrow('one ordered');
-		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg, adapter))).toThrow('one ordered');
+		expect(replaceBlocks(drift, renderBlocks(rows, pkg))).not.toBe(drift);
+		expect(() => replaceBlocks(readme + marker, renderBlocks(rows, pkg))).toThrow('one ordered');
+		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg))).toThrow('one ordered');
 	});
 
 	it('refuses mismatched peer floor, development pin, installed version and native build', () => {
@@ -127,9 +147,9 @@ describe('installed adapter compatibility declaration', () => {
 			value => { value.devDependencies['svelte-adapter-uws'] = '^0.6.0-next.95'; }
 		]) {
 			const next = structuredClone(pkg); mutate(next);
-			expect(() => validate(rows, next)).toThrow(/disagree/);
+			expect(() => validate(rows, next)).toThrow('Adapter peer floor and development pin disagree');
 		}
-		expect(() => validate(rows, pkg, { ...adapter, version: '0.6.0-next.1' })).toThrow(/disagree/);
+		expect(() => validate(rows, pkg, { ...adapter, version: '0.6.0-next.1' })).toThrow('Installed adapter and development pin disagree');
 		expect(() => validate(rows, pkg, { ...adapter, optionalDependencies: { 'uWebSockets.js': 'different' } })).toThrow(/disagree/);
 	});
 
@@ -217,7 +237,7 @@ describe('installed adapter compatibility declaration', () => {
 		const unstamped = run([]);
 		expect(unstamped.status).toBe(1);
 		expect(unstamped.stderr).toContain('README.md compatibility blocks or Node floor statements are stale');
-		writeFileSync(join(fixture, 'README.md'), replaceBlocks(readme, renderBlocks(rows, stamped, adapter)));
+		writeFileSync(join(fixture, 'README.md'), replaceBlocks(readme, renderBlocks(rows, stamped)));
 		const development = run([]), release = run(['--release']);
 		expect(development.status, development.stderr).toBe(0);
 		expect(release.status).toBe(1);
@@ -226,7 +246,7 @@ describe('installed adapter compatibility declaration', () => {
 		writeFileSync(join(fixture, 'README.md'), readme);
 		const matched = run(['--release']);
 		expect(matched.status, matched.stderr).toBe(0);
-		writeFileSync(join(fixture, 'MIGRATION.md'), migration.replace(renderMigrationBlocks(adapter)['migration-action'], 'Incorrect minimum version'));
+		writeFileSync(join(fixture, 'MIGRATION.md'), migration.replace(renderMigrationBlocks(pkg)['migration-action'], 'Incorrect minimum version'));
 		const drift = run([]);
 		expect(drift.status).toBe(1);
 		expect(drift.stderr).toContain('MIGRATION.md compatibility blocks or Node floor statements are stale');
