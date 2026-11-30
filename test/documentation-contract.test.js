@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
-import { validateManifest, validateReadme, validatePackageScripts, governedNativeRefs, renderEntries, renderTopics, replaceBlock } from '../scripts/check-documentation-contract.js';
+import { compatibilitySourceOf, validateManifest, validateReadme, validatePackageScripts, governedNativeRefs, renderEntries, renderTopics, replaceBlock } from '../scripts/check-documentation-contract.js';
+import { installedCompatibility } from '../scripts/check-compatibility.js';
 import { anchorsOf } from '../scripts/check-links.js';
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+const compatibilitySource = compatibilitySourceOf(installedCompatibility().source);
 const pkg = JSON.parse(read('package.json')), manifest = JSON.parse(read('docs/documentation.v2.json')), catalog = JSON.parse(read('docs/public-entries.v1.json')), readme = read('README.md');
 describe('documentation entry contract', () => {
 	it('pins the actual README length and fails when one line is added', () => {
-		expect(validateManifest(manifest, pkg)).toEqual([]);
+		expect(validateManifest(manifest, pkg, compatibilitySource)).toEqual([]);
 		expect(validateReadme(readme, manifest)).toEqual([]);
 		expect(manifest.readmeMaxLines).toBe(readme.replaceAll('\r\n', '\n').split('\n').length);
 		expect(validateReadme(readme + '\n', manifest)).toContain('README exceeds readmeMaxLines; move content into docs before adding more');
@@ -25,7 +27,17 @@ describe('documentation entry contract', () => {
 			(m) => { m.paths[0].owner = 'elsewhere'; },
 			(m) => { m.paths[3].destination = 'http://svelte-realtime.dev/tutorial'; },
 			(m) => { m.paths[3].destination = 'https://svelte-realtime.dev/tutorial?secret=1'; }
-		]) { const copy = structuredClone(manifest); mutate(copy); expect(validateManifest(copy, pkg).length).toBeGreaterThan(0); }
+		]) { const copy = structuredClone(manifest); mutate(copy); expect(validateManifest(copy, pkg, compatibilitySource).length).toBeGreaterThan(0); }
+	});
+	it('names the compatibility file the installed adapter ships', () => {
+		expect(manifest.compatibilitySource).toBe(compatibilitySource);
+		for (const shipped of ['docs/compatibility.v1.csv', 'docs/compatibility.v2.csv']) {
+			const named = { ...manifest, compatibilitySource: compatibilitySourceOf(shipped) };
+			expect(validateManifest(named, pkg, compatibilitySourceOf(shipped))).toEqual([]);
+		}
+		const stale = { ...manifest, compatibilitySource: compatibilitySourceOf('docs/compatibility.v1.csv') };
+		expect(validateManifest(stale, pkg, compatibilitySourceOf('docs/compatibility.v2.csv'))).toEqual(['Invalid compatibility source: the installed adapter ships svelte-adapter-uws/docs/compatibility.v2.csv']);
+		expect(validateManifest(manifest, pkg).length).toBeGreaterThan(0);
 	});
 	it('requires complete export metadata and resolved references', () => {
 		expect(renderEntries(pkg, catalog, readme)).toBe(read('docs/public-entries.md'));

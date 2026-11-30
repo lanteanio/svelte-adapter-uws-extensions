@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A smooth lease grant guarantees 98% of `leaseMs` to the caller.** Redis starts the lease clock when it runs the call, after the caller started its own; the 2% margin covers the two clocks running at slightly different rates.
+- The README version table lists the release series of the three packages (`0.6.0-next`) instead of exact versions, and the install block states this package's own version beside the installed adapter's. `check-compatibility` reads `docs/compatibility.v2.csv` from the installed adapter when it ships that file and `docs/compatibility.v1.csv` otherwise, and from either only the series, `node`, `uwebsockets` and `wire_protocol` columns. It holds the installed adapter to its series, refuses an adapter that declares another wire protocol revision, and at publication requires this package's version to lie inside the extensions series the adapter declares; the adapter no longer has to name the exact version being published.
 
 ### Security
 

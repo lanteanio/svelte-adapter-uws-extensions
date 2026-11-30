@@ -6,20 +6,22 @@ import { installedCompatibility } from '../scripts/check-compatibility.js';
 const root = resolve(import.meta.dirname, '..');
 const read = (path) => readFileSync(resolve(root, path), 'utf8');
 const readme = read('README.md');
-// The installed adapter owns the published compatibility declaration.
+const pkg = JSON.parse(read('package.json'));
+// The installed adapter declares the release series; each package states its
+// own version.
 const adapter = JSON.parse(read('node_modules/svelte-adapter-uws/package.json'));
 const current = installedCompatibility().rows.find(row => row.current === 'true');
 
 describe('newcomer prerequisite route', () => {
-	it('installs the declared extensions tuple and the installed adapter\'s own uWebSockets.js build', () => {
-		expect(readme).toContain(`npm install svelte-adapter-uws@${adapter.version} svelte-adapter-uws-extensions@${current.extensions_version} ioredis`);
+	it('installs this version beside the installed adapter and that adapter\'s own uWebSockets.js build', () => {
+		expect(readme).toContain(`npm install svelte-adapter-uws@${adapter.version} svelte-adapter-uws-extensions@${pkg.version} ioredis`);
 		expect(readme).toContain(`npm install ${adapter.optionalDependencies['uWebSockets.js']}`);
 	});
 
-	it('lists the same pair in the version table', () => {
-		const row = readme.split('\n').find((line) => line.startsWith('| `' + adapter.version + '` |'));
+	it('lists the current release series of all three packages in the version table', () => {
+		const row = readme.split('\n').find((line) => line.includes('| Series of this version;'));
 		expect(row).toBeDefined();
-		expect(row).toContain('| `' + current.extensions_version + '` |');
+		expect(row.startsWith('| `' + current.adapter + '` | `' + current.realtime + '` | `' + current.extensions + '` |')).toBe(true);
 	});
 
 	it('requires the public adapter preflight before backend setup', () => {

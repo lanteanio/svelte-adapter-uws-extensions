@@ -20,10 +20,10 @@ Every item lists the **symptom** you will actually see and the **action**.
 
 ## Prerequisites and upgrade order
 
-Use Node.js 22 or later, the adapter's matching native addon, and the exact
-candidate tuple in the [README compatibility table](./README.md#version-compatibility).
-The adapter's manifest is the tuple authority; a peer range alone is not an
-integration-tested tuple. PostgreSQL 16 is the tested database baseline. Use the
+Use Node.js 22 or later, the adapter's matching native addon, and the versions
+one dist-tag names for your series in the [README compatibility table](./README.md#version-compatibility).
+The three packages of a series are qualified and published together; a peer
+range alone is the floor npm enforces, not a jointly qualified set. PostgreSQL 16 is the tested database baseline. Use the
 Redis/Valkey backend tier you actually deploy when rehearsing the upgrade. The
 `ioredis` dependency floor rose from `^5.0.0` to `^5.10.1`; raise any
 `overrides` or `resolutions` pin that holds it lower.

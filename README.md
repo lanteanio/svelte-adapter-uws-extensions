@@ -125,11 +125,11 @@ The three ecosystem packages move together. Bump them as a group:
 <!-- compatibility-table:start -->
 | `svelte-adapter-uws` | `svelte-realtime` | `svelte-adapter-uws-extensions` | Notes |
 |---|---|---|---|
-| `0.4.x` | `0.4.x` | `0.4.x` | legacy |
-| `0.5.12` | `0.5.x` | `0.5.x` | stable; Node >=22.0.0 |
-| `0.6.0-next.97` | `0.6.0-next.92` | `0.6.0-next.65` | Declared current train; Node >=22.0.0. Redis 7+ / Valkey 7.2+ for sharded pub/sub and functions; Redis 7.4+ / Valkey 9.0+ for presence. |
+| `0.4.x` | `0.4.x` | `0.4.x` | No Node range declared |
+| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |
+| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0. Redis 7+ / Valkey 7.2+ for sharded pub/sub and functions; Redis 7.4+ / Valkey 9.0+ for presence. |
 
-Generated from the installed adapter's `docs/compatibility.v1.csv`. Provenance `workspace` describes the declared train, not proof of coordinated publication. Confirm the exact versions are published before installing.
+Each row is one release series, read from the installed adapter's compatibility file. Within a series the three packages are published together: install the versions one dist-tag (`next` or `latest`) names, and npm checks this package's peer range on `svelte-adapter-uws`.
 <!-- compatibility-table:end -->
 
 For mixed-version reports, first capture the adapter boot banner package tuple (also available as `platform.introspect().versions`) and compare the resolved versions with this table. Peer-dependency warnings identify unsupported installs.
@@ -144,7 +144,7 @@ npm exec -- svelte-adapter-uws-preflight
 ```
 <!-- compatibility-install:end -->
 
-Continue only after `preflight OK`; it checks Node, OS, architecture, Linux libc and the native addon before backend setup. The checkout tests its installed adapter; the generated table separately records that adapter's declared ecosystem tuple.
+Continue only after `preflight OK`; it checks Node, OS, architecture, Linux libc and the native addon before backend setup. The checkout tests its installed adapter; the generated table lists the release series that adapter declares.
 
 Postgres support is optional:
 

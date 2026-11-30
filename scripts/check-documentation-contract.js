@@ -9,7 +9,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const markdown = new MarkdownIt({ html: true });
 const keys = ['identity', 'first-success', 'compatibility', 'tutorial', 'how-to', 'reference', 'explanation', 'operations'];
 const types = ['Identity', 'First success', 'Compatibility', 'Tutorial', 'How-to', 'Reference', 'Explanation', 'Operations'];
-const compatibilitySource = 'svelte-adapter-uws/docs/compatibility.v1.csv';
+/** The manifest's name for the compatibility file the installed adapter ships. */
+export function compatibilitySourceOf(source) {
+	return 'svelte-adapter-uws/' + source;
+}
 export function replaceBlock(source, name, content) {
 	const start = `<!-- ${name}:start -->`, end = `<!-- ${name}:end -->`;
 	if (source.split(start).length !== 2 || source.split(end).length !== 2 || !source.split(/\r?\n/).includes(start) || !source.split(/\r?\n/).includes(end) || source.indexOf(end) < source.indexOf(start)) throw new Error('Expected one ordered ' + name + ' block');
@@ -48,12 +51,12 @@ export function renderTopics(readme) {
 export function renderPaths(manifest) {
 	return '| Need | Type | Route | Owner |\n| --- | --- | --- | --- |\n' + manifest.paths.map((path) => `| ${path.need} | ${path.type} | [${path.label}](${path.destination}) | ${path.owner} |`).join('\n');
 }
-export function validateManifest(manifest, pkg) {
+export function validateManifest(manifest, pkg, compatibilitySource) {
 	const errors = [];
 	// Version 2 explicitly permits package-owned docs routes alongside README and site routes.
 	if (manifest?.schemaVersion !== 2 || manifest.owner !== pkg.name) errors.push('Invalid documentation manifest owner/version');
 	if (!manifest || Object.keys(manifest).sort().join(',') !== 'compatibilitySource,entryBudgetLines,owner,paths,readmeMaxLines,schemaVersion') errors.push('Unexpected documentation manifest fields');
-	if (manifest?.compatibilitySource !== compatibilitySource) errors.push('Invalid compatibility source');
+	if (typeof compatibilitySource !== 'string' || manifest?.compatibilitySource !== compatibilitySource) errors.push('Invalid compatibility source: the installed adapter ships ' + compatibilitySource);
 	if (!Number.isInteger(manifest?.entryBudgetLines) || manifest.entryBudgetLines < 1 || manifest.entryBudgetLines > 140) errors.push('Invalid entry budget');
 	if (!Number.isInteger(manifest?.readmeMaxLines) || manifest.readmeMaxLines < 1) errors.push('Invalid README size ratchet');
 	if (!Array.isArray(manifest?.paths) || manifest.paths.length !== keys.length) return [...errors, 'Expected eight ordered reader paths'];
@@ -138,8 +141,9 @@ export function renderEntries(pkg, catalog, readme) {
 function main() {
 	const read = (path) => readFileSync(resolve(root, path), 'utf8');
 	const pkg = JSON.parse(read('package.json')), manifest = JSON.parse(read('docs/documentation.v2.json')), catalog = JSON.parse(read('docs/public-entries.v1.json'));
-	const errors = [...validateManifest(manifest, pkg), ...validatePackageScripts(pkg)];
-	const nativeRefs = governedNativeRefs(installedCompatibility().rows);
+	const compatibility = installedCompatibility();
+	const errors = [...validateManifest(manifest, pkg, compatibilitySourceOf(compatibility.source)), ...validatePackageScripts(pkg)];
+	const nativeRefs = governedNativeRefs(compatibility.rows);
 	if (errors.length) throw new Error(errors.join('\n'));
 	let readme = read('README.md').replaceAll('\r\n', '\n');
 	const rendered = replaceBlock(replaceBlock(readme, 'documentation-paths', renderPaths(manifest)), 'topic-index', renderTopics(readme));
