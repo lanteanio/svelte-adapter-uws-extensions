@@ -49,7 +49,7 @@ export interface RedisRateLimitOptions {
 	 * Optional per-connection tenant resolver. When set, the bucket key is scoped by
 	 * the returned tenant id using the version-2 JSON tuple `[tenantId, String(key)]`,
 	 * with null for an unscoped connection, so two tenants sharing a custom key get
-	 * independent buckets. Return null/undefined for an unscoped connection. When omitted,
+	 * independent buckets. An empty tenant ID is refused. Return null/undefined for an unscoped connection. When omitted,
 	 * reads the adapter's frozen connection attribution; an unattributed connection stays
 	 * in the unscoped principal key space.
 	 */

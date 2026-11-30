@@ -22,6 +22,8 @@ for (const refill of ['window', 'sliding', 'gcra']) {
 			try {
 				const unscoped = socket(null, 'tenant-a\0user');
 				const victim = socket('tenant-a', 'user');
+				await expect(limiter.consume(socket('', 'user'))).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.peek(socket('', 'user'))).rejects.toThrow('tenant id must not be empty');
 				expect((await limiter.consume(unscoped)).allowed).toBe(true);
 				expect((await limiter.peek(unscoped)).allowed).toBe(false);
 				expect((await limiter.peek(victim)).allowed).toBe(true);

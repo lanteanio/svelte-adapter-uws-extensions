@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Redis principal rate limiters reject an empty tenant ID. Return `null` for an unscoped principal or supply a non-empty tenant ID. An empty string previously selected the unscoped bucket.
+
 - Redis sessions now honor `ttl` in milliseconds. Configurations that supplied only `ttl` previously used the 24-hour default. Invalid `ttl` or `maxEntries` values and conflicting `ttl` and `ttlMs` lifetimes throw at construction. See the [migration guide](MIGRATION.md#redis-session-option-validation).
 
 - **`createSmoothCluster` implements the `svelte-realtime` `SmoothCluster` contract with `ownershipVersion: 1`; clustered `live.smooth` needs `svelte-realtime >= 0.6.0-next.92`.** `acquireOwner(topic)` and `renewOwner(topic, epoch)` resolve `{ epoch, leaseMs }` or `null` instead of a boolean. An acquisition by the instance whose tenure is still live answers the same epoch and the time left on the lease without extending it (only renewals extend a lease); once that tenure ended on the caller's side (released, a renewal failed or came back after the caller's deadline, or the deadline passed), the next acquisition gets a new, greater epoch. `releaseOwner`, `relayBroadcast`, `relayAck`, `sendSyncReply` and `writeSnapshot` take the owner's epoch as their last argument, and `onBroadcast`, `onAck` and `onSyncReply` receive it last; owner frames without a valid epoch are dropped. An older `svelte-realtime` calls these without an epoch: each such call is refused, reported once per coordinator as `EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`.

@@ -12,6 +12,21 @@ const joined = 'tenant-a\0user';
 export function ratelimitIdentityContract(getClient) {
 	for (const refill of ['window', 'sliding', 'gcra']) {
 		describe(`${refill} principal tuple identity`, () => {
+			it('rejects an empty tenant before a request or admin call can change an unscoped bucket', async () => {
+				const limiter = createRateLimit(getClient(), { ...options, refill });
+				const key = 'empty-tenant-boundary';
+				const unscoped = socket(null, key);
+				await limiter.consume(unscoped, 2);
+				await expect(limiter.consume(socket('', key))).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.peek(socket('', key))).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.reset(key, '')).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.ban(key, 60000, '')).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.unban(key, '')).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.purgeUser('', key)).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.clear('')).rejects.toThrow('tenant id must not be empty');
+				expect((await limiter.peek(unscoped)).allowed).toBe(false);
+			});
+
 			it('separates scoped, unscoped and delimiter-bearing principals across instances', async () => {
 				const client = getClient();
 				const a = createRateLimit(client, { ...options, refill });

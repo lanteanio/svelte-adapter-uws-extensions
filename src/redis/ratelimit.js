@@ -621,10 +621,11 @@ export function createRateLimit(client, options) {
 			return client.key(bucketPrefix + tenantId);
 		}
 		key = String(key);
+		if (tenantId === '') throw new Error('redis ratelimit: tenant id must not be empty');
 		if (tenantId && tenantId.indexOf('\0') !== -1) {
 			throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
 		}
-		return client.key(bucketPrefix + JSON.stringify([tenantId || null, key]));
+		return client.key(bucketPrefix + JSON.stringify([tenantId ?? null, key]));
 	}
 
 	return {
