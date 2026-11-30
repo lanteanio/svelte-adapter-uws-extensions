@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
+import { createMockLua, hasLua } from './_mock-lua.js';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
 import { evaluateAlarmGeneration } from './_alarm-generation.js';
@@ -183,10 +184,22 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	const streamLastIds = new Map(); // key -> last id ever added
 	const pubsubHandlers = [];     // {channel, handler}
 	const functionLibraries = new Map(); // libname -> code
+	const luaLibraries = new Map();
+	let interpreter;
 	const registeredFunctions = new Map(); // funcName -> (keys, args) => unknown
 	const evalShapedCommands = new Set(); // defineCommand names: (numKeys, ...keys, ...argv)
 	const scriptDigests = new Map(); // script -> SHA1, the server script cache EVAL fills
 	const scriptsByDigest = new Map(); // SHA1 -> script, what EVALSHA runs
+
+	function cacheScript(script) {
+		let sha = scriptDigests.get(script);
+		if (sha === undefined) {
+			sha = createHash('sha1').update(script).digest('hex');
+			scriptDigests.set(script, sha);
+			scriptsByDigest.set(sha, script);
+		}
+		return sha;
+	}
 
 	// The server clock for this double. Reads the EXACT wall-clock seam
 	// (`wallEpoch`), not the ~1Hz-cached `now()`: a Redis server's clock is
@@ -324,14 +337,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 	// Lazy expiry of TTL'd hash fields. Real Redis 7.4+ expires fields at
 	// background-task time; the mock checks at read time. Idempotent.
-	function pruneExpiredFields(key) {
+	function pruneExpiredFields(key, fields) {
 		const ex = hashFieldExpiry.get(key);
 		if (!ex) return;
 		const h = hashes.get(key);
 		const now = serverNowMs();
 		let droppedAny = false;
-		for (const [field, expireAt] of ex) {
-			if (expireAt <= now) {
+		for (const field of fields ?? ex.keys()) {
+			if (ex.get(field) <= now) {
 				ex.delete(field);
 				if (h) h.delete(field);
 				droppedAny = true;
@@ -441,11 +454,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		const subscribedPatterns = new Set();
 		const shardedChannels = new Set();
 
-		const r = {
+		const commands = {
 			// String ops
-			async get(key) { pruneExpiredString(key); return store.has(key) ? store.get(key) : null; },
+			get(key) { pruneExpiredString(key); return store.has(key) ? store.get(key) : null; },
 			// Inclusive byte range of a string value; '' for a missing key, as Redis.
-			async getrange(key, start, end) {
+			getrange(key, start, end) {
 				pruneExpiredString(key);
 				if (hashes.has(key)) throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
 				if (!store.has(key)) return '';
@@ -453,7 +466,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const from = Number(start), to = Number(end);
 				return bytes.subarray(from, to < 0 ? bytes.length + to + 1 : to + 1).toString('utf8');
 			},
-			async set(key, val, ...flags) {
+			set(key, val, ...flags) {
 				// Real Redis SET accepts NX / XX / EX / PX / EXAT / PXAT / KEEPTTL
 				// flags. The mock honors the conditional gates (NX / XX) and now
 				// also the TTL flags: an EX/PX/EXAT/PXAT deadline is recorded so the
@@ -484,13 +497,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				else if (!keepTtl) stringExpiry.delete(key);
 				return 'OK';
 			},
-			async incr(key) {
+			incr(key) {
 				pruneExpiredString(key); // an expired counter restarts at 0, TTL cleared
 				const v = parseInt(store.get(key) || '0', 10) + 1;
 				store.set(key, String(v));
 				return v;
 			},
-			async del(...keys) {
+			del(...keys) {
 				let count = 0;
 				for (const k of keys) {
 					pruneExpiredString(k); // an already-expired string key counts as absent (returns 0)
@@ -506,10 +519,10 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return count;
 			},
-			async unlink(...keys) {
-				return r.del(...keys);
+			unlink(...keys) {
+				return commands.del(...keys);
 			},
-			async exists(...keys) {
+			exists(...keys) {
 				// Real EXISTS counts every existing key argument (duplicates count);
 				// an expired string key reads as absent.
 				let count = 0;
@@ -519,17 +532,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return count;
 			},
-			async expire(key, seconds, flag) {
-				return r.pexpire(key, Number(seconds) * 1000, flag);
+			expire(key, seconds, flag) {
+				return commands.pexpire(key, Number(seconds) * 1000, flag);
 			},
-			async pttl(key) {
+			pttl(key) {
 				pruneExpiredString(key);
 				if (!store.has(key) && !sortedSets.has(key) && !hashes.has(key) && !streams.has(key)) return -2;
 				const expires = store.has(key) ? stringExpiry : collectionExpiry;
 				const at = expires.get(key);
 				return at === undefined ? -1 : Math.max(0, at - serverNowMs());
 			},
-			async pexpire(key, ms, flag) {
+			pexpire(key, ms, flag) {
 				pruneExpiredString(key);
 				if (!store.has(key) && !sortedSets.has(key) && !hashes.has(key) && !streams.has(key)) return 0;
 				const expires = store.has(key) ? stringExpiry : collectionExpiry;
@@ -540,7 +553,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (condition === 'LT' && current !== undefined && next >= current) return 0;
 				if (condition === 'NX' && current !== undefined) return 0;
 				if (condition === 'XX' && current === undefined) return 0;
-				if (Number(ms) <= 0) return r.del(key);
+				if (Number(ms) <= 0) return commands.del(key);
 				expires.set(key, next);
 				return 1;
 			},
@@ -550,7 +563,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			//   redis._waitError: an Error to throw from wait()
 			// Default: return numReplicas so tests that don't care about
 			// replication see no behavior change.
-			async wait(numReplicas) {
+			wait(numReplicas) {
 				if (r._waitError) throw r._waitError;
 				const v = r._waitAcks;
 				if (typeof v === 'number') return v;
@@ -558,13 +571,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			// Sorted set ops
-			async zadd(key, score, member) {
+			zadd(key, ...args) {
+				const mode = ['NX', 'XX'].includes(String(args[0]).toUpperCase()) ? String(args.shift()).toUpperCase() : null;
+				const [score, member] = args;
+				if (mode === 'XX' && !sortedSets.has(key)) return 0;
 				if (!sortedSets.has(key)) sortedSets.set(key, []);
 				const set = sortedSets.get(key);
 				// Real Redis ZADD upserts: a sorted set holds unique members, so an
 				// existing member's score is updated in place rather than duplicated.
 				// Returns the count of NEW members added (0 on a pure update).
 				const existing = set.find((e) => String(e.member) === String(member));
+				if ((existing && mode === 'NX') || (!existing && mode === 'XX')) return 0;
 				let added = 0;
 				if (existing) {
 					existing.score = Number(score);
@@ -572,18 +589,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					set.push({ score: Number(score), member });
 					added = 1;
 				}
-				set.sort((a, b) => a.score - b.score);
+				set.sort((a, b) => a.score - b.score || Buffer.compare(Buffer.from(String(a.member)), Buffer.from(String(b.member))));
 				return added;
 			},
-			async zcard(key) {
+			zcard(key) {
 				const set = sortedSets.get(key);
 				return set ? set.length : 0;
 			},
-			async zscore(key, member) {
+			zscore(key, member) {
 				const entry = sortedSets.get(key)?.find((e) => String(e.member) === String(member));
 				return entry ? String(entry.score) : null;
 			},
-			async zcount(key, min, max) {
+			zcount(key, min, max) {
 				const set = sortedSets.get(key);
 				if (!set) return 0;
 				const lo = min === '-inf' ? -Infinity : Number(min);
@@ -592,16 +609,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				for (const e of set) if (e.score >= lo && e.score <= hi) n++;
 				return n;
 			},
-			async zrange(key, start, stop) {
+			zrange(key, start, stop, scores) {
+				start = Number(start);
+				stop = Number(stop);
 				const set = sortedSets.get(key);
 				if (!set) return [];
 				const len = set.length;
 				const s = start < 0 ? Math.max(0, len + start) : Math.min(start, len);
 				const e = stop < 0 ? len + stop : Math.min(stop, len - 1);
 				if (s > e) return [];
-				return set.slice(s, e + 1).map((entry) => entry.member);
+				const entries = set.slice(s, e + 1);
+				return String(scores).toUpperCase() === 'WITHSCORES' ? entries.flatMap(entry => [entry.member, String(entry.score)]) : entries.map(entry => entry.member);
 			},
-			async zrevrange(key, start, stop) {
+			zrevrange(key, start, stop) {
 				const set = sortedSets.get(key);
 				if (!set) return [];
 				// Highest score first (descending); ties keep ascending insertion order reversed.
@@ -612,7 +632,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (s > e) return [];
 				return rev.slice(s, e + 1).map((entry) => entry.member);
 			},
-			async zrangebyscore(key, min, max, ...extra) {
+			zrangebyscore(key, min, max, ...extra) {
 				const set = sortedSets.get(key);
 				if (!set) return [];
 				const lo = min === '-inf' ? -Infinity : Number(min);
@@ -626,13 +646,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return result;
 			},
-			async zremrangebyrank(key, start, stop) {
+			zremrangebyrank(key, start, stop) {
 				const set = sortedSets.get(key);
 				if (!set) return 0;
 				const removed = set.splice(start, stop - start + 1);
 				return removed.length;
 			},
-			async zremrangebyscore(key, min, max) {
+			zremrangebyscore(key, min, max) {
 				const set = sortedSets.get(key);
 				if (!set) return 0;
 				// Inclusive bounds only (the exclusive `(` prefix is treated as
@@ -645,7 +665,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return removed;
 			},
-			async zrem(key, ...members) {
+			zrem(key, ...members) {
 				const set = sortedSets.get(key);
 				if (!set) return 0;
 				const want = new Set(members.map((m) => String(m)));
@@ -657,7 +677,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			// Stream ops
-			async xadd(key, ...args) {
+			xadd(key, ...args) {
 				let i = 0;
 				let maxLen = -1;
 				if (args[i] === 'MAXLEN' || args[i] === 'maxlen') {
@@ -707,7 +727,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return resolvedId;
 			},
-			async xrange(key, start, end, ...rest) {
+			xrange(key, start, end, ...rest) {
 				let count = -1;
 				for (let i = 0; i < rest.length; i++) {
 					if (rest[i] === 'COUNT' || rest[i] === 'count') {
@@ -732,7 +752,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return out;
 			},
-			async xdel(key, ...ids) {
+			xdel(key, ...ids) {
 				// Absent before this: the streams replay backend's `purgeUser`
 				// wraps its XDEL in a best-effort `catch {}`, so a missing
 				// command was swallowed and the purge reported deleting nothing
@@ -753,14 +773,15 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				// rewind the last-id, so re-adding a purged id still fails.
 				return removed;
 			},
-			async xlen(key) {
+			xlen(key) {
 				const stream = streams.get(key);
 				return stream ? stream.length : 0;
 			},
 
 			// Hash ops
-			async hset(key, ...args) {
-				pruneExpiredFields(key);
+			hset(key, ...args) {
+				const fields = typeof args[0] === 'object' ? Object.keys(args[0]) : args.filter((_, i) => i % 2 === 0).map(String);
+				pruneExpiredFields(key, fields);
 				if (!hashes.has(key)) hashes.set(key, new Map());
 				const h = hashes.get(key);
 				let added = 0;
@@ -791,7 +812,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				clearFieldExpiry(key, touchedFields);
 				return added;
 			},
-			async hmset(key, ...args) {
+			hmset(key, ...args) {
 				pruneExpiredFields(key);
 				if (!hashes.has(key)) hashes.set(key, new Map());
 				const h = hashes.get(key);
@@ -812,17 +833,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				clearFieldExpiry(key, touchedFields);
 				return 'OK';
 			},
-			async hget(key, field) {
-				pruneExpiredFields(key);
+			hget(key, field) {
+				pruneExpiredFields(key, [String(field)]);
 				const h = hashes.get(key);
-				return h ? (h.get(field) || null) : null;
+				return h ? (h.get(String(field)) ?? null) : null;
 			},
-			async hmget(key, ...fields) {
-				pruneExpiredFields(key);
+			hmget(key, ...fields) {
+				pruneExpiredFields(key, fields.map(String));
 				const h = hashes.get(key);
 				return fields.map((f) => (h ? (h.get(String(f)) ?? null) : null));
 			},
-			async hgetall(key) {
+			hgetall(key) {
 				pruneExpiredFields(key);
 				const h = hashes.get(key);
 				if (!h) return {};
@@ -840,18 +861,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return result;
 			},
-			async hvals(key) {
+			hvals(key) {
 				pruneExpiredFields(key);
 				const h = hashes.get(key);
 				return h ? [...h.values()] : [];
 			},
-			async hexists(key, field) {
+			hexists(key, field) {
 				pruneExpiredFields(key);
 				const h = hashes.get(key);
 				return h && h.has(String(field)) ? 1 : 0;
 			},
-			async hdel(key, ...fields) {
-				pruneExpiredFields(key);
+			hdel(key, ...fields) {
+				pruneExpiredFields(key, fields.map(String));
 				const h = hashes.get(key);
 				if (!h) return 0;
 				let count = 0;
@@ -862,17 +883,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (h.size === 0) hashes.delete(key);
 				return count;
 			},
-			async hlen(key) {
-				pruneExpiredFields(key);
+			hlen(key) {
+				// Redis may still count expired fields until they are reclaimed.
 				const h = hashes.get(key);
 				return h ? h.size : 0;
 			},
-			async hkeys(key) {
+			hkeys(key) {
 				pruneExpiredFields(key);
 				const h = hashes.get(key);
 				return h ? [...h.keys()] : [];
 			},
-			async hincrby(key, field, delta) {
+			hincrby(key, field, delta) {
 				pruneExpiredFields(key);
 				if (!hashes.has(key)) hashes.set(key, new Map());
 				const h = hashes.get(key);
@@ -887,21 +908,21 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			//   1  = TTL set / refreshed
 			//   0  = condition failed (NX with existing TTL, XX with no TTL, etc.)
 			//  -2  = field does not exist on the hash
-			async hexpire(key, ttlSec, ...rest) {
+			hexpire(key, ttlSec, ...rest) {
 				return _hexpireCore(key, Number(ttlSec) * 1000, rest);
 			},
-			async hpexpire(key, ttlMs, ...rest) {
+			hpexpire(key, ttlMs, ...rest) {
 				return _hexpireCore(key, Number(ttlMs), rest);
 			},
-			async httl(key, ...rest) {
+			httl(key, ...rest) {
 				return _httlCore(key, rest, 1000);
 			},
-			async hpttl(key, ...rest) {
+			hpttl(key, ...rest) {
 				return _httlCore(key, rest, 1);
 			},
 
 			// Pub/sub
-			async publish(channel, message) {
+			publish(channel, message) {
 				// Like Redis, report how many subscribers received the message.
 				let receivers = 0;
 				for (const handler of pubsubHandlers) {
@@ -928,6 +949,40 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return receivers;
 			},
+			time: timeReply,
+			persist(key) {
+				const expires = store.has(key) ? stringExpiry : collectionExpiry;
+				return expires.delete(key) ? 1 : 0;
+			},
+			pexpireat(key, at) { return commands.pexpire(key, Number(at) - serverNowMs()); },
+			zincrby(key, increment, member) {
+				const score = Number(commands.zscore(key, member) ?? 0) + Number(increment);
+				commands.zadd(key, score, member);
+				return String(score);
+			},
+			zrangebylex(key, min, max, limit, offset = 0, count = -1) {
+				const compare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+				const result = (sortedSets.get(key) ?? []).map(entry => String(entry.member)).filter(member => {
+					const lo = min === '-' ? 1 : compare(member, min.slice(1));
+					const hi = max === '+' ? -1 : compare(member, max.slice(1));
+					return (lo > 0 || (lo === 0 && min[0] === '[')) && (hi < 0 || (hi === 0 && max[0] === '['));
+				});
+				return result.slice(Number(offset), Number(count) < 0 ? undefined : Number(offset) + Number(count));
+			}
+		};
+
+		function luaServer() {
+			return interpreter ??= createMockLua((name, args) => {
+				if (!Object.hasOwn(commands, name)) throw new Error('ERR Unknown Redis command called from script: ' + name);
+				const reply = commands[name](...args);
+				if (name === 'hgetall') return Object.entries(reply).flat();
+				if ((name === 'set' || name === 'hmset') && reply === 'OK') return { ok: 'OK' };
+				return reply;
+			});
+		}
+
+		const r = {
+			...Object.fromEntries(Object.entries(commands).map(([name, command]) => [name, async (...args) => command(...args)])),
 			async subscribe(...channels) {
 				// Real ioredis SUBSCRIBE accepts variadic channels and reports
 				// the new total count. Single-arg callers continue to work.
@@ -999,10 +1054,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return timeReply();
 			},
 
-			// Redis Functions. The mock does NOT execute Lua; it stores
-			// loaded library code by name, and tests register handlers
-			// via the wrapped client's `_registerFunction(name, handler)`
-			// helper. fcall looks up the registered handler.
+			// Explicit test handlers override the corresponding loaded Lua function.
 			async function(subcommand, ...args) {
 				const sub = String(subcommand).toUpperCase();
 				if (sub === 'LOAD') {
@@ -1014,6 +1066,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (!replace && functionLibraries.has(libname)) {
 						throw new Error('ERR Library already exists');
 					}
+					if (hasLua) {
+						const next = luaServer().library(code);
+						for (const [otherName, other] of luaLibraries) {
+							if (otherName !== libname && [...next.functions.keys()].some(name => other.functions.has(name))) {
+								next.close();
+								throw new Error('ERR Function already exists');
+							}
+						}
+						luaLibraries.get(libname)?.close();
+						luaLibraries.set(libname, next);
+					}
 					functionLibraries.set(libname, code);
 					return libname;
 				}
@@ -1022,6 +1085,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (!functionLibraries.has(libname)) {
 						throw new Error('ERR Library not found');
 					}
+					luaLibraries.get(libname)?.close();
+					luaLibraries.delete(libname);
 					functionLibraries.delete(libname);
 					return 'OK';
 				}
@@ -1029,13 +1094,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					return [...functionLibraries.keys()];
 				}
 				if (sub === 'FLUSH') {
+					for (const library of luaLibraries.values()) library.close();
+					luaLibraries.clear();
 					functionLibraries.clear();
 					return 'OK';
 				}
 				throw new Error('ERR mock-redis: unsupported FUNCTION subcommand ' + sub);
 			},
 			async fcall(funcName, numKeys, ...rest) {
-				const handler = registeredFunctions.get(funcName);
+				let handler = registeredFunctions.get(funcName);
+				if (!handler) for (const library of luaLibraries.values()) {
+					handler = library.functions.get(funcName);
+					if (handler) break;
+				}
 				if (!handler) {
 					throw new Error(`ERR Function not found: ${funcName}`);
 				}
@@ -1045,20 +1116,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return handler(keys, args);
 			},
 
-			// Eval - dispatches based on script content.
-			//
-			// Lua atomicity contract: a real Redis EVAL runs the whole script
-			// as one indivisible unit - no other command can interleave between
-			// its internal redis.call()s. This double upholds the same contract
-			// by dispatching to a fully SYNCHRONOUS evaluator: each evalXxx()
-			// helper completes all its reads and writes against the in-memory
-			// maps with no `await` in between, so even though eval() is declared
-			// `async` (to match ioredis's promise-returning surface) the script
-			// body never yields the microtask queue mid-execution. No concurrent
-			// command can observe a half-applied script. Keep every evaluator
-			// synchronous; introducing an `await` inside one would break this.
-			// EVALSHA runs a script this keyspace has seen through EVAL; any
-			// other digest answers NOSCRIPT, as an empty server script cache does.
+			// A Redis script runs synchronously across its reads and writes. The
+			// Promise boundary belongs to the public command, never redis.call.
+			async script(subcommand, ...args) {
+				switch (String(subcommand).toUpperCase()) {
+					case 'LOAD':
+						if (hasLua) luaServer().compile(args[0]);
+						return cacheScript(args[0]);
+					case 'EXISTS': return args.map(sha => scriptsByDigest.has(String(sha).toLowerCase()) ? 1 : 0);
+					case 'FLUSH': scriptDigests.clear(); scriptsByDigest.clear(); interpreter?.flush(); return 'OK';
+					default: throw new Error('ERR unknown SCRIPT subcommand');
+				}
+			},
+
 			async evalsha(sha, numKeys, ...args) {
 				const script = scriptsByDigest.get(String(sha).toLowerCase());
 				if (script === undefined) throw new Error('NOSCRIPT No matching script. Please use EVAL.');
@@ -1066,10 +1136,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			async eval(script, numKeys, ...args) {
-				if (!scriptDigests.has(script)) {
-					const sha = createHash('sha1').update(script).digest('hex');
-					scriptDigests.set(script, sha);
-					scriptsByDigest.set(sha, script);
+				if (hasLua && !scriptDigests.has(script)) luaServer().compile(script);
+				cacheScript(script);
+				// These guarantees depend on the exact script body, including guards,
+				// numeric comparisons and expiry calls. The marker selects the VM;
+				// every statement and every Redis call comes from the source.
+				if (hasLua && /PRESENCE_|SESSION_(?:ADOPT|ERASE|SETTLE)|DLQ_|REPLAY_(?:TOPIC|SEED|CLEAR)_|IDEM_|local v = redis\.call\('GET', KEYS\[1\]\)/.test(script)) {
+					return luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys));
 				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
@@ -1288,6 +1361,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes("'hget'") && script.includes("'unlink'") && script.includes('current == ours')) {
 					return evalRegistryCompareDelete(args);
 				}
+				if (hasLua) return luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys));
 				throw new Error('mock-redis: unrecognized eval script');
 			},
 

@@ -1,0 +1,151 @@
+import { afterEach, expect, it } from 'vitest';
+import { mockRedisClient } from '../../src/testing/mock-redis.js';
+import { createDeadLetter } from '../../src/redis/dead-letter.js';
+import { createDistributedSession } from '../../src/redis/session.js';
+import { createReplayTopics } from '../../src/redis/_replay-topics.js';
+import { COUNT_SCRIPT, LEAVE_SCRIPT } from '../../src/redis/presence/lua.js';
+import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../../src/shared/lease-scripts.js';
+import { OWNERSHIP_SCRIPT } from '../../src/redis/_idempotency-ownership.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
+
+afterEach(() => resetRuntimeEnv());
+
+it('executes a changed Lua body through EVAL, EVALSHA and a defined command', async () => {
+	const { redis } = mockRedisClient();
+	const script = "local n = tonumber(ARGV[1]) * 2; redis.call('SET', KEYS[1], n); return n";
+	const digest = await redis.script('LOAD', script);
+	expect(await redis.script('EXISTS', digest)).toEqual([1]);
+	expect(await redis.evalsha(digest, 1, 'n', '12')).toBe(24);
+	expect(await redis.get('n')).toBe('24');
+	const changed = script.replace('* 2', '* 3');
+	redis.defineCommand('triple', { lua: changed });
+	expect(await redis.triple(1, 'n', '12')).toBe(36);
+	await redis.script('FLUSH');
+	await expect(redis.evalsha(digest, 1, 'n', '1')).rejects.toThrow('NOSCRIPT');
+});
+
+it('distinguishes live HKEYS from expired, unreclaimed HLEN fields in the production presence scripts', async () => {
+	let time = 100;
+	setRuntimeEnv({ clock: { wallEpoch: () => time } }, { force: true });
+	for (const mutant of [false, true]) {
+		const { redis } = mockRedisClient();
+		await redis.hset('instances', 'departed', 1, 'stale', 1);
+		await redis.hpexpire('instances', 1, 'FIELDS', 1, 'stale');
+		await redis.hset('roster', 'user', 'row');
+		time += 2;
+		const count = mutant ? COUNT_SCRIPT.replace("#redis.call('HKEYS'", "redis.call('HLEN'") : COUNT_SCRIPT;
+		expect(await redis.eval(count, 1, 'instances')).toBe(mutant ? 2 : 1);
+		const leave = mutant ? LEAVE_SCRIPT.replace("#redis.call('HKEYS'", "redis.call('HLEN'") : LEAVE_SCRIPT;
+		expect(await redis.eval(leave, 2, 'instances', 'roster', 'departed', 'user')).toBe(mutant ? 0 : 1);
+	}
+});
+
+it('executes the ownership cleanup and both lease guards from their actual Lua', async () => {
+	let time = 100;
+	setRuntimeEnv({ clock: { wallEpoch: () => time } }, { force: true });
+	for (const mutant of [false, true]) {
+		const { redis } = mockRedisClient();
+		await redis.hset('index', '@unarmed', '1', '@expires', '10000', 'owner', 'uprimary', 'stale', 'aother');
+		await redis.hpexpire('index', 1, 'FIELDS', 1, 'stale');
+		time += 2;
+		const ownership = mutant ? OWNERSHIP_SCRIPT.replace("#redis.call('HKEYS'", "redis.call('HLEN'") : OWNERSHIP_SCRIPT;
+		expect(await redis.eval(ownership, 1, 'index', 'drop', 'owner', 'primary')).toBe(1);
+		expect(await redis.exists('index')).toBe(mutant ? 1 : 0);
+		await redis.set('lease', 'winner', 'PX', 10);
+		const guard = body => mutant ? body.replace('v == ARGV[1]', 'true') : body;
+		expect(await redis.eval(guard(LEASE_RENEW_SCRIPT), 1, 'lease', 'stale', 1000)).toBe(mutant ? 1 : 0);
+		expect(await redis.pttl('lease')).toBe(mutant ? 1000 : 10);
+		expect(await redis.eval(guard(LEASE_RELEASE_SCRIPT), 1, 'lease', 'stale')).toBe(mutant ? 1 : 0);
+		expect(await redis.get('lease')).toBe(mutant ? null : 'winner');
+	}
+});
+
+it('executes a loaded library against the same keyspace and preserves it when replacement fails', async () => {
+	const { redis } = mockRedisClient();
+	const lib = "#!lua name=counter\nlocal increment=2\nredis.register_function('next', function(keys,args) return redis.call('SET', keys[1], tonumber(args[1])+increment) end)";
+	expect(await redis.function('LOAD', lib)).toBe('counter');
+	expect(await redis.fcall('next', 1, 'key', 5)).toBe('OK');
+	expect(await redis.get('key')).toBe('7');
+	await expect(redis.function('LOAD', 'REPLACE', lib + '\nerror("invalid library")')).rejects.toThrow('invalid library');
+	await redis.fcall('next', 1, 'key', 8);
+	expect(await redis.get('key')).toBe('10');
+	await redis.function('DELETE', 'counter');
+	await expect(redis.fcall('next', 1, 'key', 1)).rejects.toThrow('Function not found');
+});
+
+// Capture scripts through the same registration/evaluation paths as the stores.
+function capture(client) {
+	const bodies = [];
+	const evalScript = client.redis.eval;
+	client.redis.eval = (source, ...args) => { bodies.push(source); return evalScript(source, ...args); };
+	return marker => {
+		const body = bodies.find(source => source.includes('-- ' + marker));
+		expect(body, marker).toBeTypeOf('string');
+		return body;
+	};
+}
+
+it('executes the dead-letter capture and removal bodies', async () => {
+	const client = mockRedisClient();
+	const script = capture(client);
+	const store = createDeadLetter(client, { ttlMs: 10000 });
+	const id = await store.add({ webhookId: 'w', topic: 'room', failedAt: Date.now() });
+	await store.remove(id);
+	const add = script('DLQ_ADD');
+	const drop = script('DLQ_DROP');
+	for (const mutant of [false, true]) {
+		const { redis } = mockRedisClient();
+		const keys = ['seq', 'records', 'order', 'tenant', 'tenant-order', 'size', 'rank'];
+		const changed = add.replace("redis.call('INCR', KEYS[1])", "if true then return {'skipped', 0} end");
+		expect(await redis.eval(mutant ? changed : add, 7, ...keys, '{}', '10', 'team', '5', '0', '0')).toEqual([mutant ? 'skipped' : '1', 0]);
+		expect(await redis.hlen('records')).toBe(mutant ? 0 : 1);
+		await redis.eval(add, 7, ...keys, '{}', '11', 'team', '5', '0', '0');
+		const victim = await redis.get('seq');
+		const changedDrop = drop.replace('removed = removed + drop(ARGV[i])', 'removed = removed + 0');
+		expect(await redis.eval(mutant ? changedDrop : drop, 7, ...keys, '0', victim)).toBe(mutant ? 0 : 1);
+		expect(await redis.hexists('records', victim)).toBe(mutant ? 1 : 0);
+	}
+});
+
+it('executes the session adoption guard that protects a replacement record', async () => {
+	const client = mockRedisClient();
+	const script = capture(client);
+	const legacy = createDistributedSession(client);
+	await legacy.set('session', { tenantId: 'tenant', userId: 'user' });
+	const qualified = createDistributedSession(client, { forgetIdentity: value => value });
+	await qualified.touch('session');
+	const adopt = script('SESSION_ADOPT_RECORD');
+	for (const mutant of [false, true]) {
+		const { redis } = mockRedisClient();
+		await redis.set('record', 'replacement');
+		const changed = adopt.replace("redis.call('GET', KEYS[1]) == ARGV[1]", 'true');
+		expect(await redis.eval(mutant ? changed : adopt, 1, 'record', 'earlier', 'adopted', 3000)).toBe(mutant ? 1 : 0);
+		expect(await redis.get('record')).toBe(mutant ? 'adopted' : 'replacement');
+	}
+});
+
+it('executes registry reserve, guarded eviction and orphan probe from the production replay path', async () => {
+	const client = mockRedisClient();
+	const script = capture(client);
+	const topics = createReplayTopics(client, { maxTopics: 1 });
+	await client.redis.set(topics.keys.seq('prior'), '1');
+	await topics.reserve('first');
+	await topics.reserve('second');
+	const reserve = script('REPLAY_TOPIC_RESERVE');
+	const evict = script('REPLAY_TOPIC_EVICT');
+	const probe = script('REPLAY_SEED_PROBE');
+	for (const mutant of [false, true]) {
+		const { redis } = mockRedisClient();
+		const changedReserve = reserve.replace("redis.call('zadd', registryKey, nowMs, topic)", "redis.call('zadd', registryKey, nowMs, 'other')");
+		await redis.eval(mutant ? changedReserve : reserve, 2, 'seed', 'registry', 'topic', '10', '2');
+		expect(await redis.zrange('registry', 0, -1)).toEqual([mutant ? 'other' : 'topic']);
+		await redis.set('used', '100');
+		const changedEvict = evict.replace('if used > seen then', 'if false then');
+		const keys = ['seq', 'buf', 'stream', 'epoch', 'used'];
+		expect(await redis.eval(mutant ? changedEvict : evict, 5, ...keys, '50')).toEqual(mutant ? [0, 1] : [1, 100]);
+		await redis.set('buf', 'residue');
+		const changedProbe = probe.replace('if pttl == -2 then', 'if false then');
+		expect(await redis.eval(mutant ? changedProbe : probe, 5, ...keys)).toBe(-2);
+		expect(await redis.get('buf')).toBe(mutant ? 'residue' : null);
+	}
+});
