@@ -301,6 +301,9 @@ it('rejects a command written during the handshake when that connection drops be
 	const received = [];
 	try {
 		await admin.redis.del(key);
+		// SUBSCRIBE can be written during connect. Let this observer finish
+		// its INFO ready check before it enters subscriber mode.
+		await ready(subscriber);
 		await subscriber.subscribe('inttest-outage:handshake-channel');
 		subscriber.on('message', (_channel, message) => received.push(message));
 		gate.inbound = true;
