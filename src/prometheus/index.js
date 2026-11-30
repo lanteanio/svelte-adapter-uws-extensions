@@ -13,7 +13,7 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 const METRIC_NAME_RE = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
 const LABEL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -39,7 +39,7 @@ function escapeHelp(text) {
 
 function assertFinite(value, method) {
 	if (typeof value !== 'number' || !Number.isFinite(value)) {
-		throw new Error(`${method}: value must be a finite number, got ${value}`);
+		throw new Error(`${method}: value must be a finite number, got ${describeValue(value)}`);
 	}
 }
 
@@ -118,7 +118,7 @@ function formatValue(v) {
 function validateMaxSeries(value, metricName) {
 	if (value === Infinity) return;
 	if (!Number.isInteger(value) || value < 1) {
-		throw new Error(`metric "${metricName}": maxSeries must be a positive integer or Infinity, got ${value}`);
+		throw new Error(`metric "${metricName}": maxSeries must be a positive integer or Infinity, got ${describeValue(value)}`);
 	}
 }
 
@@ -327,7 +327,7 @@ class Histogram {
 		}
 		validateMaxSeries(maxSeries, name);
 		if (maxBuckets !== Infinity && (!Number.isInteger(maxBuckets) || maxBuckets < 1)) {
-			throw new Error(`metric "${name}": maxBuckets must be a positive integer or Infinity, got ${maxBuckets}`);
+			throw new Error(`metric "${name}": maxBuckets must be a positive integer or Infinity, got ${describeValue(maxBuckets)}`);
 		}
 		this.name = name;
 		this.help = help;
@@ -348,7 +348,7 @@ class Histogram {
 		}
 		for (let i = 0; i < rawBuckets.length; i++) {
 			if (typeof rawBuckets[i] !== 'number' || !Number.isFinite(rawBuckets[i])) {
-				throw new Error(`metric "${name}": bucket values must be finite numbers, got ${rawBuckets[i]}`);
+				throw new Error(`metric "${name}": bucket values must be finite numbers, got ${describeValue(rawBuckets[i])}`);
 			}
 		}
 		this.maxBuckets = maxBuckets;
@@ -562,7 +562,7 @@ export function createMetrics(options = {}) {
 	validateMaxSeries(defaultMaxSeries, '<registry default>');
 	const defaultMaxBuckets = options.maxBuckets ?? DEFAULT_MAX_BUCKETS;
 	if (defaultMaxBuckets !== Infinity && (!Number.isInteger(defaultMaxBuckets) || defaultMaxBuckets < 1)) {
-		throw new Error(`createMetrics: maxBuckets must be a positive integer or Infinity, got ${defaultMaxBuckets}`);
+		throw new Error(`createMetrics: maxBuckets must be a positive integer or Infinity, got ${describeValue(defaultMaxBuckets)}`);
 	}
 	const registry = new Map();
 

@@ -44,6 +44,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
 import { now, randomUuid, randomU32, setTimer, clearTimer } from '../shared/runtime.js';
+import { describeValue } from '../shared/options.js';
 
 /** Registry entries checked per eviction round. */
 const EVICTION_BATCH = 16;
@@ -372,7 +373,7 @@ return tonumber(epoch)
  */
 export function parseMaxTopics(prefix, value) {
 	if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < 1)) {
-		throw new Error(`${prefix}: maxTopics must be a positive integer, got ${value}`);
+		throw new Error(`${prefix}: maxTopics must be a positive integer, got ${describeValue(value)}`);
 	}
 	return value || 100;
 }

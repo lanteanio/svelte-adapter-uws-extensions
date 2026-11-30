@@ -37,7 +37,7 @@ import {
 	liveTraceContext,
 	runTraceOperation
 } from '../shared/trace-context.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 /**
  * @typedef {Object} JobQueueOptions
@@ -113,21 +113,12 @@ export function createJobQueue(client, options = {}) {
 	const JOB_ID_RE = /^[0-9]{1,19}$/;
 	const CLAIM_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const MAX_BIGINT = 9223372036854775807n;
-	function describeJobId(id) {
-		if (typeof id === 'bigint') return String(id) + 'n';
-		try {
-			const json = JSON.stringify(id);
-			return json === undefined ? '<' + typeof id + '>' : json;
-		} catch {
-			return '<' + typeof id + '>';
-		}
-	}
 
 	function invalidJobId(id) {
 		return new Error(
 			'postgres jobs: ids must be positive integers within bigint range ' +
 			'(numbers must be safe integers; use a decimal string or bigint for larger ids), got ' +
-			describeJobId(id)
+			describeValue(id)
 		);
 	}
 

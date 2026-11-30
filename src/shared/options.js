@@ -27,8 +27,6 @@
  * @module svelte-adapter-uws-extensions/shared/options
  */
 
-import { redactConnectionUrl } from './sensitive.js';
-
 /**
  * Milliseconds ceiling of a Node timer delay. `setTimeout` / `setInterval`
  * store the delay in a signed 32-bit integer, and a larger delay overflows to
@@ -48,30 +46,91 @@ export const MAX_TIMER_INTERVAL_MS = 0x7fffffff;
 const warnedUnknownKeySets = new Set();
 const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
+/** A double slash (or backslash pair) opens the authority of a URL. */
+const AUTHORITY_START = /[/\\]{2}/;
+
 /**
- * Render a rejected option value for a message without throwing on the exotic
- * ones. `JSON.stringify` handles most, returns `undefined` for a function or a
- * symbol, and throws on a BigInt or a circular object.
+ * Mask what a URL-shaped string can carry as a credential: the whole userinfo
+ * (a token used as the user name included) and the whole query and fragment.
+ * Everything from the first `//` to the last `@` of the string is masked, and
+ * after that everything from the first `?` or `#`. The bounds are taken this
+ * wide on purpose: a password holding an unencoded `/`, `?` or `#` makes the
+ * string unparsable, and a scan that stops at those characters, as a URL
+ * parser does, leaves the rest of the password in the text. Masking a path
+ * segment that holds an `@` is the price, and a refusal can pay it. Tabs and
+ * line breaks are dropped first, as a URL parser drops them.
  *
- * The message reaches the startup log, so the password of a connection URL is
- * masked wherever one appears in the rendering: a URL handed to the wrong
- * option is refused by that option's rule and would otherwise be printed
- * whole. An option that is itself a credential is declared with
- * {@link credential}, whose refusal prints no part of the value at all.
+ * @param {string} text
+ * @returns {string}
+ */
+function maskUrlText(text) {
+	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
+	const start = scan.search(AUTHORITY_START);
+	if (start === -1) return text;
+	const authority = start + 2;
+	const at = scan.lastIndexOf('@');
+	let out = scan.slice(0, authority);
+	let rest = authority;
+	if (at >= authority) {
+		out += '***@';
+		rest = at + 1;
+	}
+	const tail = scan.slice(rest);
+	const query = tail.search(/[?#]/);
+	return query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***';
+}
+
+/**
+ * `JSON.stringify` replacer of {@link describeValue}: masks every string and
+ * every object key that looks like a URL, and writes a BigInt as `<n>n`.
+ *
+ * @param {string} _key
+ * @param {unknown} value
+ */
+function maskingReplacer(_key, value) {
+	if (typeof value === 'string') return maskUrlText(value);
+	if (typeof value === 'bigint') return `${value}n`;
+	if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+		const keys = Object.keys(value);
+		if (keys.some((key) => AUTHORITY_START.test(key))) {
+			const copy = {};
+			for (const key of keys) copy[maskUrlText(key)] = /** @type {any} */ (value)[key];
+			return copy;
+		}
+	}
+	return value;
+}
+
+/**
+ * Render a rejected value for a refusal message without throwing on the
+ * exotic ones. Every refusal that shows the value it got renders it here, so
+ * the rules below hold for all of them.
+ *
+ * The message reaches the startup log. A URL-shaped string, alone or anywhere
+ * inside an object or array, is shown with its userinfo, query and fragment
+ * masked (see {@link maskUrlText}): a URL handed to the wrong option would
+ * otherwise be printed whole. A function is shown as `[function]`, never by
+ * its source. A value `JSON.stringify` cannot render (a cycle, a throwing
+ * `toJSON`) is named by its kind. An option that is itself a credential is
+ * declared with {@link credential}, whose refusal prints no part of the value.
  *
  * @param {unknown} value
  * @returns {string}
  */
 export function describeValue(value) {
-	if (typeof value === 'bigint') return `${value}n`;
-	let text;
-	try {
-		const json = JSON.stringify(value);
-		text = json === undefined ? String(value) : json;
-	} catch {
-		text = String(value);
+	switch (typeof value) {
+		case 'bigint': return `${value}n`;
+		case 'number': return Object.is(value, -0) ? '-0' : String(value);
+		case 'undefined': return 'undefined';
+		case 'function': return '[function]';
+		case 'symbol': return maskUrlText(String(value));
+		case 'string': return JSON.stringify(maskUrlText(value));
 	}
-	return redactConnectionUrl(text);
+	try {
+		const json = JSON.stringify(value, maskingReplacer);
+		if (json !== undefined) return json;
+	} catch { /* a cycle, or a toJSON or getter that throws */ }
+	return describeKind(value);
 }
 
 /** A class name that is safe to print: an identifier of ordinary length. */

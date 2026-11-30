@@ -40,7 +40,7 @@ import {
 	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
 	assertAlarmFailure, assertAlarmGeneration, assertAlarmRequeue
 } from '../shared/alarm-generation.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 const LABEL = 'postgres alarm store';
 const EXECUTION_FIELDS = 'topic, fire_at, meta, generation::text AS generation, attempt::text AS attempt, status, claimed_at::text AS claimed_at, failed_at::text AS failed_at';
@@ -88,7 +88,7 @@ export function createAlarmStore(client, options = {}) {
 	options = validateOptions(options);
 	const dueBatch = options.dueBatch ?? DEFAULT_DUE_BATCH;
 	if (!Number.isInteger(dueBatch) || dueBatch < 1) {
-		throw new Error(`postgres alarm store: dueBatch must be a positive integer, got ${dueBatch}`);
+		throw new Error(`postgres alarm store: dueBatch must be a positive integer, got ${describeValue(dueBatch)}`);
 	}
 	const table = options.table || 'svti_alarms';
 	const authority = table + '_generations';

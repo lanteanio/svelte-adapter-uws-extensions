@@ -40,7 +40,7 @@ import {
 	assertAlarmFailure, assertAlarmGeneration, assertAlarmRequeue
 } from '../shared/alarm-generation.js';
 import { ALARM_GENERATION_SCRIPT } from './_alarm-scripts.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 const COMMAND = 'orderedAlarmGenerationV2';
 const LABEL = 'redis alarm store';
@@ -111,7 +111,7 @@ export function createAlarmStore(client, options = {}) {
 	}
 	const dueBatch = options.dueBatch ?? DEFAULT_DUE_BATCH;
 	if (!Number.isInteger(dueBatch) || dueBatch < 1) {
-		throw new Error(`redis alarm store: dueBatch must be a positive integer, got ${dueBatch}`);
+		throw new Error(`redis alarm store: dueBatch must be a positive integer, got ${describeValue(dueBatch)}`);
 	}
 
 	const keyPrefix = options.keyPrefix !== undefined ? options.keyPrefix : 'alarm:';

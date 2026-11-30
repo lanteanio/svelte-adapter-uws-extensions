@@ -212,7 +212,10 @@ export function createPgClient(opts) {
 					'createClient() requires connectionString - pass it alongside pool when wrapping an external pool'
 				);
 			}
-			const client = new Client(connectionConfig);
+			// pg parses the connection string here, and an older parser's
+			// refusal carries the whole string.
+			let client;
+			try { client = new Client(connectionConfig); } catch (err) { throw redactError(err); }
 			if (ownedPool) {
 				dedicated.add(client);
 				client.once('end', () => dedicated.delete(client));
@@ -385,8 +388,19 @@ function redactError(err, seen) {
 	} catch {
 		return unreadableErrorCopy(err);
 	}
+	// The URL parser's refusal of a connection string carries the whole string
+	// as `input`. pg-connection-string replaces it in current releases; an
+	// older one leaves it, and a string the parser refused is exactly one whose
+	// userinfo the redactor cannot bound (an unencoded '#', '/' or '?' in the
+	// password), so it is not shown at all.
+	let refusedUrl = false;
+	try { refusedUrl = err.code === 'ERR_INVALID_URL'; } catch { /* unreadable code */ }
 	for (const k of keys) {
 		if (redefined.has(k)) continue;
+		if (refusedUrl && k === 'input') {
+			defineCopied(safe, k, '[redacted: unparsable url]', ownEnumerable(err, k));
+			continue;
+		}
 		let desc;
 		try {
 			desc = Object.getOwnPropertyDescriptor(err, k);

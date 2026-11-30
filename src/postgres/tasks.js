@@ -78,7 +78,7 @@ import {
 	liveTraceContext,
 	runTraceOperation
 } from '../shared/trace-context.js';
-import { defineOptions, option, timerCeiling } from '../shared/options.js';
+import { defineOptions, describeValue, option, timerCeiling } from '../shared/options.js';
 
 export { TaskInFlightError, UnknownTaskError, TaskFenceLostError, TaskEnqueueConflictError, TaskEnqueueOutcomeUnknownError, TaskEnqueueUnsettledError };
 
@@ -259,47 +259,47 @@ export function createTaskRunner(client, options = {}) {
 	options = validateOptions(options);
 	if (options.fenceTtl !== undefined) {
 		if (typeof options.fenceTtl !== 'number' || options.fenceTtl < 1 || !Number.isInteger(options.fenceTtl)) {
-			throw new Error(`postgres tasks: fenceTtl must be a positive integer, got ${options.fenceTtl}`);
+			throw new Error(`postgres tasks: fenceTtl must be a positive integer, got ${describeValue(options.fenceTtl)}`);
 		}
 	}
 	if (options.recoveryInterval !== undefined) {
 		if (typeof options.recoveryInterval !== 'number' || options.recoveryInterval < 0 || !Number.isInteger(options.recoveryInterval)) {
-			throw new Error(`postgres tasks: recoveryInterval must be a non-negative integer, got ${options.recoveryInterval}`);
+			throw new Error(`postgres tasks: recoveryInterval must be a non-negative integer, got ${describeValue(options.recoveryInterval)}`);
 		}
 	}
 	if (options.recoveryBatchSize !== undefined) {
 		if (typeof options.recoveryBatchSize !== 'number' || options.recoveryBatchSize < 1 || !Number.isInteger(options.recoveryBatchSize)) {
-			throw new Error(`postgres tasks: recoveryBatchSize must be a positive integer, got ${options.recoveryBatchSize}`);
+			throw new Error(`postgres tasks: recoveryBatchSize must be a positive integer, got ${describeValue(options.recoveryBatchSize)}`);
 		}
 	}
 	if (options.dispatchInterval !== undefined) {
 		if (typeof options.dispatchInterval !== 'number' || options.dispatchInterval < 0 || !Number.isInteger(options.dispatchInterval)) {
-			throw new Error(`postgres tasks: dispatchInterval must be a non-negative integer, got ${options.dispatchInterval}`);
+			throw new Error(`postgres tasks: dispatchInterval must be a non-negative integer, got ${describeValue(options.dispatchInterval)}`);
 		}
 	}
 	if (options.dispatchBatchSize !== undefined) {
 		if (typeof options.dispatchBatchSize !== 'number' || options.dispatchBatchSize < 1 || !Number.isInteger(options.dispatchBatchSize)) {
-			throw new Error(`postgres tasks: dispatchBatchSize must be a positive integer, got ${options.dispatchBatchSize}`);
+			throw new Error(`postgres tasks: dispatchBatchSize must be a positive integer, got ${describeValue(options.dispatchBatchSize)}`);
 		}
 	}
 	if (options.awaitPollInterval !== undefined) {
 		if (typeof options.awaitPollInterval !== 'number' || options.awaitPollInterval < 1 || !Number.isInteger(options.awaitPollInterval)) {
-			throw new Error(`postgres tasks: awaitPollInterval must be a positive integer, got ${options.awaitPollInterval}`);
+			throw new Error(`postgres tasks: awaitPollInterval must be a positive integer, got ${describeValue(options.awaitPollInterval)}`);
 		}
 	}
 	if (options.awaitTimeout !== undefined) {
 		if (typeof options.awaitTimeout !== 'number' || options.awaitTimeout < 0 || !Number.isInteger(options.awaitTimeout)) {
-			throw new Error(`postgres tasks: awaitTimeout must be a non-negative integer, got ${options.awaitTimeout}`);
+			throw new Error(`postgres tasks: awaitTimeout must be a non-negative integer, got ${describeValue(options.awaitTimeout)}`);
 		}
 	}
 	if (options.cleanupInterval !== undefined) {
 		if (typeof options.cleanupInterval !== 'number' || options.cleanupInterval < 0 || !Number.isInteger(options.cleanupInterval)) {
-			throw new Error(`postgres tasks: cleanupInterval must be a non-negative integer, got ${options.cleanupInterval}`);
+			throw new Error(`postgres tasks: cleanupInterval must be a non-negative integer, got ${describeValue(options.cleanupInterval)}`);
 		}
 	}
 	if (options.rowTtl !== undefined) {
 		if (typeof options.rowTtl !== 'number' || options.rowTtl < 1 || !Number.isInteger(options.rowTtl)) {
-			throw new Error(`postgres tasks: rowTtl must be a positive integer, got ${options.rowTtl}`);
+			throw new Error(`postgres tasks: rowTtl must be a positive integer, got ${describeValue(options.rowTtl)}`);
 		}
 	}
 	// Number.isInteger for the reason `parseReplayOptions` uses it: NaN is a
@@ -308,7 +308,7 @@ export function createTaskRunner(client, options = {}) {
 	// the bound this option configures.
 	if (options.maxPayloadBytes !== undefined) {
 		if (!Number.isInteger(options.maxPayloadBytes) || options.maxPayloadBytes < 1) {
-			throw new Error(`postgres tasks: maxPayloadBytes must be a positive integer (bytes), got ${options.maxPayloadBytes}`);
+			throw new Error(`postgres tasks: maxPayloadBytes must be a positive integer (bytes), got ${describeValue(options.maxPayloadBytes)}`);
 		}
 		if (options.maxPayloadBytes < MIN_TASK_PAYLOAD_BYTES) {
 			throw new Error(
@@ -1068,7 +1068,7 @@ export function createTaskRunner(client, options = {}) {
 			const { tenantId, key, scope } = receiptScope(name, onceOptions, 'enqueueOnce');
 			const ttlMs = onceOptions.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
 			if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_DEDUP_TTL_MS) {
-				throw new Error(`postgres tasks: enqueueOnce dedupTtlMs must be a positive integer of at most ${MAX_DEDUP_TTL_MS} (30 days), got ${ttlMs}`);
+				throw new Error(`postgres tasks: enqueueOnce dedupTtlMs must be a positive integer of at most ${MAX_DEDUP_TTL_MS} (30 days), got ${describeValue(ttlMs)}`);
 			}
 			// Encoded once: these exact bytes are both the task input and the
 			// receipt's identity, so a stateful toJSON cannot make them differ.

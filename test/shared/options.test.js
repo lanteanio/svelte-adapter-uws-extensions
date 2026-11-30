@@ -253,35 +253,63 @@ describe('describeValue and describeKind', () => {
 	const PASSWORD = 'canary-pw-0451';
 	const URL_TEXT = `postgres://app:${PASSWORD}@db.internal:5432/app`;
 
-	it('describeValue masks the password of a connection URL wherever the rendering carries one', () => {
-		expect(describeValue(URL_TEXT)).toBe('"postgres://app:***@db.internal:5432/app"');
-		expect(describeValue(new URL(URL_TEXT))).toBe('"postgres://app:***@db.internal:5432/app"');
-		expect(describeValue([URL_TEXT])).toBe('["postgres://app:***@db.internal:5432/app"]');
-		expect(describeValue({ href: URL_TEXT, port: 5432 })).toBe('{"href":"postgres://app:***@db.internal:5432/app","port":5432}');
-		expect(describeValue('postgres://db.internal/app?password=' + PASSWORD)).toBe('"postgres://db.internal/app?password=***"');
+	it('describeValue masks the userinfo, query and fragment of a URL wherever the rendering carries one', () => {
+		expect(describeValue(URL_TEXT)).toBe('"postgres://***@db.internal:5432/app"');
+		expect(describeValue(new URL(URL_TEXT))).toBe('"postgres://***@db.internal:5432/app"');
+		expect(describeValue([URL_TEXT])).toBe('["postgres://***@db.internal:5432/app"]');
+		expect(describeValue({ href: URL_TEXT, port: 5432 })).toBe('{"href":"postgres://***@db.internal:5432/app","port":5432}');
+		expect(describeValue({ [URL_TEXT]: 5432 })).toBe('{"postgres://***@db.internal:5432/app":5432}');
+		expect(describeValue('postgres://db.internal/app?password=' + PASSWORD)).toBe('"postgres://db.internal/app?***"');
+		expect(describeValue('redis://cache.internal:6379/0')).toBe('"redis://cache.internal:6379/0"');
 	});
 
-	it('a value refused by an ordinary rule carries the masked URL, never the password', () => {
+	it.each([
+		['a token used as the user name', `rediss://${PASSWORD}@cache.internal:6380`],
+		['a password holding an unencoded #', `redis://app:${PASSWORD}#x@cache.internal:6379`],
+		['a password holding an unencoded /', `redis://app:${PASSWORD}/x@cache.internal:6379`],
+		['a password holding an unencoded ?', `redis://app:${PASSWORD}?x@cache.internal:6379`],
+		['a password holding an unencoded @', `redis://app:${PASSWORD}@x@cache.internal:6379`],
+		['a credential in another query parameter', `postgres://db.internal/app?sslmode=require&apikey=${PASSWORD}`],
+		['a credential in the fragment', `https://hooks.internal/in#access_token=${PASSWORD}`],
+		['a line break the URL parser drops', `redis:/\n/app:${PASSWORD}@cache.internal:6379`],
+		['a URL without a scheme', `//app:${PASSWORD}@cache.internal:6379`],
+		['a backslash authority', `http:\\\\app:${PASSWORD}@cache.internal`],
+		['a second URL in the same string', `redis://cache.internal:6379 or redis://app:${PASSWORD}@cache.internal:6380`]
+	])('describeValue shows nothing of %s', (_label, text) => {
+		for (const value of [text, [text], { url: text }, { nested: { list: [text] } }, Symbol(text)]) {
+			const shown = describeValue(value);
+			expect(shown).not.toContain(PASSWORD);
+			expect(shown).toContain('***');
+		}
+	});
+
+	it('a value refused by an ordinary rule carries the masked URL, never the credential', () => {
 		const { validate } = validator({ enabled: option.boolean, breaker: option.collaborator, heartbeat: interval() });
 		for (const bag of [{ enabled: URL_TEXT }, { breaker: URL_TEXT }, { heartbeat: URL_TEXT }, { enabled: [new URL(URL_TEXT)] }]) {
 			let error;
 			try { validate(bag); } catch (e) { error = e; }
-			expect(error.message).toContain('postgres://app:***@db.internal:5432/app');
+			expect(error.message).toContain('postgres://***@db.internal:5432/app');
 			expect(error.message).not.toContain(PASSWORD);
 		}
 	});
 
-	it('describeValue leaves every other value as it rendered before', () => {
+	it('describeValue renders numbers, functions and values JSON cannot hold by what they are', () => {
 		expect(describeValue('false')).toBe('"false"');
 		expect(describeValue(1.5)).toBe('1.5');
+		expect(describeValue(NaN)).toBe('NaN');
+		expect(describeValue(-Infinity)).toBe('-Infinity');
+		expect(describeValue(-0)).toBe('-0');
 		expect(describeValue(10n)).toBe('10n');
+		expect(describeValue({ id: 10n })).toBe('{"id":"10n"}');
 		expect(describeValue([1, 'a'])).toBe('[1,"a"]');
 		expect(describeValue({ a: { b: null } })).toBe('{"a":{"b":null}}');
 		expect(describeValue(undefined)).toBe('undefined');
 		expect(describeValue(Symbol('s'))).toBe('Symbol(s)');
+		expect(describeValue(() => `redis://app:${PASSWORD}@cache.internal`)).toBe('[function]');
 		const circular = {};
 		circular.self = circular;
-		expect(describeValue(circular)).toBe('[object Object]');
+		expect(describeValue(circular)).toBe('an object');
+		expect(describeValue({ toJSON() { throw new Error(PASSWORD); } })).toBe('an object');
 	});
 
 	it('describeKind names the type or the class and nothing else', () => {

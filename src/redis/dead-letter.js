@@ -70,7 +70,7 @@ import { monotonicNow } from '../shared/runtime.js';
 import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
 // already in flight when `live.forget` ran and only fails (and would be
@@ -242,16 +242,16 @@ const validateOptions = defineOptions({
 export function createDeadLetter(client, options = {}) {
 	options = validateOptions(options);
 	if (options.max !== undefined && (!Number.isInteger(options.max) || options.max <= 0)) {
-		throw new Error(`redis dead-letter: max must be a positive integer, got ${options.max}`);
+		throw new Error(`redis dead-letter: max must be a positive integer, got ${describeValue(options.max)}`);
 	}
 	if (options.ttlMs !== undefined && (!Number.isInteger(options.ttlMs) || options.ttlMs < 0)) {
-		throw new Error(`redis dead-letter: ttlMs must be a non-negative integer, got ${options.ttlMs}`);
+		throw new Error(`redis dead-letter: ttlMs must be a non-negative integer, got ${describeValue(options.ttlMs)}`);
 	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('redis dead-letter: forgetUserId must be a function (record) => userId');
 	}
 	if (options.forgetTombstoneMs !== undefined && (!Number.isInteger(options.forgetTombstoneMs) || options.forgetTombstoneMs <= 0)) {
-		throw new Error(`redis dead-letter: forgetTombstoneMs must be a positive integer, got ${options.forgetTombstoneMs}`);
+		throw new Error(`redis dead-letter: forgetTombstoneMs must be a positive integer, got ${describeValue(options.forgetTombstoneMs)}`);
 	}
 	// Right-to-erasure: a DLQ record's payload is app-defined, so the store cannot
 	// tell whose record it is. When set, this maps a record to its owning userId

@@ -94,7 +94,7 @@ const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
 // after the snapshot fails the statement with a serialization error, while
 // read committed waits for that writer and applies the change on top.
 const READ_COMMITTED_TX = { isolation: 'read committed' };
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 /**
  * @typedef {Object} PgDeadLetterOptions
@@ -135,10 +135,10 @@ const validateOptions = defineOptions({
 export function createDeadLetter(client, options = {}) {
 	options = validateOptions(options);
 	if (options.max !== undefined && (!Number.isInteger(options.max) || options.max <= 0)) {
-		throw new Error(`postgres dead-letter: max must be a positive integer, got ${options.max}`);
+		throw new Error(`postgres dead-letter: max must be a positive integer, got ${describeValue(options.max)}`);
 	}
 	if (options.ttlMs !== undefined && (!Number.isInteger(options.ttlMs) || options.ttlMs < 0)) {
-		throw new Error(`postgres dead-letter: ttlMs must be a non-negative integer, got ${options.ttlMs}`);
+		throw new Error(`postgres dead-letter: ttlMs must be a non-negative integer, got ${describeValue(options.ttlMs)}`);
 	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('postgres dead-letter: forgetUserId must be a function (record) => userId');

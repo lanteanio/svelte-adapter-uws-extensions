@@ -191,6 +191,33 @@ export class SubscribeDeniedError extends Error {
 	}
 }
 
+/** An error name or code that is safe to print: an identifier of ordinary length. */
+const ERROR_LABEL = /^[A-Za-z_$][\w$]{0,63}$/;
+
+/**
+ * A stand-in for an error any text of which may repeat a credential, such as
+ * the URL parser's refusal of a connection string: its `input` is the whole
+ * string, and a password holding an unencoded `#`, `/` or `?` leaves no
+ * userinfo a mask could find. Keeps the name and the code and nothing else;
+ * the message is the code (or the name), and the stack starts here. Internal
+ * only.
+ *
+ * @param {unknown} error
+ * @returns {Error & { code?: string }}
+ */
+export function nameAndCodeOnly(error) {
+	let name;
+	let code;
+	try { name = /** @type {any} */ (error)?.name; } catch { /* unreadable */ }
+	try { code = /** @type {any} */ (error)?.code; } catch { /* unreadable */ }
+	if (typeof name !== 'string' || !ERROR_LABEL.test(name)) name = 'Error';
+	if (typeof code !== 'string' || !ERROR_LABEL.test(code)) code = undefined;
+	const standIn = /** @type {Error & { code?: string }} */ (new Error(code ?? name));
+	Object.defineProperty(standIn, 'name', { value: name, writable: true, enumerable: false, configurable: true });
+	if (code !== undefined) standIn.code = code;
+	return standIn;
+}
+
 /** Add a stable code without changing the existing error class. Internal only.
  * @param {string} code
  * @param {string} message

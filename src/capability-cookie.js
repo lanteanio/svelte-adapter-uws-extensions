@@ -27,7 +27,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { randomBytes, wallEpoch } from './shared/runtime.js';
 import { emitRegisteredFailure } from './shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from './error-registry.js';
-import { credential, defineOptions, option } from './shared/options.js';
+import { credential, defineOptions, describeValue, option } from './shared/options.js';
 
 /** Default cookie name. */
 const DEFAULT_COOKIE_NAME = 'sauws_cap';
@@ -270,7 +270,7 @@ export function capabilityCookie(options) {
 	if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(cookieName)) {
 		throw new Error(
 			'capability-cookie: cookieName must be an RFC 6265 token (letters, digits, and !#$%&\'*+-.^_`|~); ' +
-			`got ${JSON.stringify(cookieName)}`
+			`got ${describeValue(cookieName)}`
 		);
 	}
 
@@ -289,7 +289,7 @@ export function capabilityCookie(options) {
 		? Object.assign(Object.create(null), { strict: 'Strict', lax: 'Lax', none: 'None' })[sameSiteRaw.toLowerCase()]
 		: undefined;
 	if (sameSite === undefined) {
-		throw new Error(`capability-cookie: sameSite must be "Strict", "Lax", or "None"; got ${JSON.stringify(sameSiteRaw)}`);
+		throw new Error(`capability-cookie: sameSite must be "Strict", "Lax", or "None"; got ${describeValue(sameSiteRaw)}`);
 	}
 	const path = options.path ?? '/';
 	// RFC 6265 path-value is any CHAR except CTLs and ';', and a leading '/'
@@ -310,7 +310,7 @@ export function capabilityCookie(options) {
 	if (typeof path !== 'string' || !/^\/[\x21\x23-\x2B\x2D-\x3A\x3C-\x7E]*$/.test(path)) {
 		throw new Error(
 			'capability-cookie: path must start with "/" and contain only printable ASCII except ' +
-			`whitespace, ";", "," and '"'; got ${JSON.stringify(path)}`
+			`whitespace, ";", "," and '"'; got ${describeValue(path)}`
 		);
 	}
 	const ttlMs = ttlSeconds * 1000;

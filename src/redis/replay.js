@@ -42,7 +42,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
@@ -178,7 +178,7 @@ const validateOptions = defineOptions({
 export function createReplay(client, options = {}) {
 	options = validateOptions(options);
 	if (options.storage !== undefined && options.storage !== 'sortedset' && options.storage !== 'stream') {
-		throw new Error(`redis replay: storage must be 'sortedset' or 'stream', got ${options.storage}`);
+		throw new Error(`redis replay: storage must be 'sortedset' or 'stream', got ${describeValue(options.storage)}`);
 	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('redis replay: forgetUserId must be a function ({ topic, event, data }) => userId');
@@ -437,7 +437,7 @@ export function createReplay(client, options = {}) {
 
 		async gap(topic, lastSeenSeq) {
 			if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
-				throw new Error(`redis replay: lastSeenSeq must be a non-negative integer, got ${lastSeenSeq}`);
+				throw new Error(`redis replay: lastSeenSeq must be a non-negative integer, got ${describeValue(lastSeenSeq)}`);
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 

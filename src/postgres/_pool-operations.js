@@ -88,7 +88,12 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError) {
 	return {
 		query(text, values, options) {
 			if (!metrics && options?.signal === undefined) {
-				if (!maxInFlight) return pool.query(text, values).catch(rethrow);
+				// pg-pool throws synchronously when it cannot build a client,
+				// for one when the parser refuses the connection string.
+				if (!maxInFlight) {
+					try { return pool.query(text, values).catch(rethrow); }
+					catch (error) { return Promise.reject(redactError(error)); }
+				}
 				if (inFlight >= maxInFlight) return Promise.reject(capacityError('query'));
 				inFlight++;
 				try { return pool.query(text, values).then(settled, failed); }
@@ -97,7 +102,10 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError) {
 			return run('query', text, values, options?.signal);
 		},
 		connect(options) {
-			if (!maxInFlight && !metrics && options?.signal === undefined) return pool.connect().catch(rethrow);
+			if (!maxInFlight && !metrics && options?.signal === undefined) {
+				try { return pool.connect().catch(rethrow); }
+				catch (error) { return Promise.reject(redactError(error)); }
+			}
 			return run('connect', undefined, undefined, options?.signal);
 		}
 	};

@@ -31,7 +31,7 @@
 
 import { evalCached } from '../shared/eval-cached.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { createReplicatedWriter } from '../shared/replicated-writer.js';
@@ -219,11 +219,11 @@ export function createAggregateGenerationStore(client, options) {
 	options = validateOptions(options ?? {});
 	const namespace = options.namespace;
 	if (typeof namespace !== 'string' || !NAMESPACE_PATTERN.test(namespace)) {
-		throw new Error('aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens, got ' + JSON.stringify(namespace));
+		throw new Error('aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens, got ' + describeValue(namespace));
 	}
 	const maxTopics = options.maxTopics ?? DEFAULT_MAX_TOPICS;
 	if (options.durability !== undefined && options.durability !== 'replicated') {
-		throw new Error(`aggregate generation store: durability must be 'replicated' or undefined, got ${options.durability}`);
+		throw new Error(`aggregate generation store: durability must be 'replicated' or undefined, got ${describeValue(options.durability)}`);
 	}
 	const replicated = options.durability === 'replicated';
 	const minReplicas = options.minReplicas ?? 1;

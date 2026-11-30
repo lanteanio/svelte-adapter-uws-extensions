@@ -36,7 +36,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
 const wroteSeq = (reply) => Number(reply) !== -1;
@@ -285,7 +285,7 @@ export function createStreamReplay(client, options = {}) {
 		? options.idempotencyTtl
 		: 48 * 60 * 60;
 	if (typeof defaultIdempotencyTtl !== 'number' || !Number.isInteger(defaultIdempotencyTtl) || defaultIdempotencyTtl < 0) {
-		throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${defaultIdempotencyTtl}`);
+		throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${describeValue(defaultIdempotencyTtl)}`);
 	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('redis stream replay: forgetUserId must be a function ({ topic, event, data }) => userId');
@@ -442,7 +442,7 @@ export function createStreamReplay(client, options = {}) {
 			}
 			const idmpTtl = opts.idempotencyTtl !== undefined ? opts.idempotencyTtl : defaultIdempotencyTtl;
 			if (typeof idmpTtl !== 'number' || !Number.isInteger(idmpTtl) || idmpTtl < 0) {
-				throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${idmpTtl}`);
+				throw new Error(`redis stream replay: idempotencyTtl must be a non-negative integer, got ${describeValue(idmpTtl)}`);
 			}
 
 			const ik = idmpKey(producerId, topic);
@@ -616,7 +616,7 @@ export function createStreamReplay(client, options = {}) {
 
 		async gap(topic, lastSeenSeq) {
 			if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
-				throw new Error(`redis stream replay: lastSeenSeq must be a non-negative integer, got ${lastSeenSeq}`);
+				throw new Error(`redis stream replay: lastSeenSeq must be a non-negative integer, got ${describeValue(lastSeenSeq)}`);
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 

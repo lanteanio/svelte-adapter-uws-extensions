@@ -25,7 +25,7 @@
 import { scanKeys } from '../shared/redis-scan.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 // The sorted-set per-topic buffer key shape: `replay:buf:{<topic>}`. The braces
 // are LITERAL Redis hash-tag characters wrapping the topic (so all of a topic's
@@ -84,13 +84,13 @@ export async function migrateReplayToStream(client, options = {}) {
 		throw new Error('migrateReplayToStream: topics must be an array of non-empty strings');
 	}
 	if (typeof size !== 'number' || !Number.isInteger(size) || size < 1) {
-		throw new Error(`migrateReplayToStream: size must be a positive integer, got ${size}`);
+		throw new Error(`migrateReplayToStream: size must be a positive integer, got ${describeValue(size)}`);
 	}
 	if (typeof force !== 'boolean') {
-		throw new Error(`migrateReplayToStream: force must be a boolean, got ${force}`);
+		throw new Error(`migrateReplayToStream: force must be a boolean, got ${describeValue(force)}`);
 	}
 	if (typeof dryRun !== 'boolean') {
-		throw new Error(`migrateReplayToStream: dryRun must be a boolean, got ${dryRun}`);
+		throw new Error(`migrateReplayToStream: dryRun must be a boolean, got ${describeValue(dryRun)}`);
 	}
 
 	const redis = client.redis;

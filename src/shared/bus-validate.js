@@ -26,7 +26,7 @@
  */
 
 import { isFramableTopic } from './frame-topic.js';
-import { defineOptions, option } from './options.js';
+import { defineOptions, describeValue, option } from './options.js';
 
 const DEFAULT_MAX_ENVELOPE_BYTES = 1024 * 1024; // 1 MB
 const MAX_TOPIC_LEN = 256;
@@ -105,7 +105,7 @@ export function createBusValidator(options = {}) {
 	if (options.maxBytes !== undefined &&
 		(!Number.isInteger(options.maxBytes) || options.maxBytes < 1)) {
 		throw new Error(
-			`${options.label ?? 'bus'}: maxEnvelopeBytes must be a positive integer (bytes), got ${options.maxBytes}`
+			`${options.label ?? 'bus'}: maxEnvelopeBytes must be a positive integer (bytes), got ${describeValue(options.maxBytes)}`
 		);
 	}
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_ENVELOPE_BYTES;

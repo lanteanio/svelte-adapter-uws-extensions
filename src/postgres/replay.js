@@ -56,7 +56,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole } from '../shared/replay-envelope.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
 /**
@@ -161,17 +161,17 @@ export function createReplay(client, options = {}) {
 	options = validateOptions(options);
 	if (options.size !== undefined) {
 		if (typeof options.size !== 'number' || options.size < 1 || !Number.isInteger(options.size)) {
-			throw new Error(`postgres replay: size must be a positive integer, got ${options.size}`);
+			throw new Error(`postgres replay: size must be a positive integer, got ${describeValue(options.size)}`);
 		}
 	}
 	if (options.ttl !== undefined) {
 		if (typeof options.ttl !== 'number' || options.ttl < 0 || !Number.isInteger(options.ttl)) {
-			throw new Error(`postgres replay: ttl must be a non-negative integer, got ${options.ttl}`);
+			throw new Error(`postgres replay: ttl must be a non-negative integer, got ${describeValue(options.ttl)}`);
 		}
 	}
 	if (options.localFanoutOnStorageFailure !== undefined &&
 		typeof options.localFanoutOnStorageFailure !== 'boolean') {
-		throw new Error(`postgres replay: localFanoutOnStorageFailure must be a boolean, got ${options.localFanoutOnStorageFailure}`);
+		throw new Error(`postgres replay: localFanoutOnStorageFailure must be a boolean, got ${describeValue(options.localFanoutOnStorageFailure)}`);
 	}
 	const localFanoutOnStorageFailure = options.localFanoutOnStorageFailure === true;
 	// Number.isInteger, not `typeof === 'number'`: NaN is a number and
@@ -183,7 +183,7 @@ export function createReplay(client, options = {}) {
 	}
 	const maxDataBytes = options.maxDataBytes ?? MAX_STORE_PAYLOAD_BYTES;
 	if (options.maxTopics !== undefined && (typeof options.maxTopics !== 'number' || !Number.isInteger(options.maxTopics) || options.maxTopics < 1)) {
-		throw new Error(`postgres replay: maxTopics must be a positive integer, got ${options.maxTopics}`);
+		throw new Error(`postgres replay: maxTopics must be a positive integer, got ${describeValue(options.maxTopics)}`);
 	}
 	const maxTopics = options.maxTopics || 100;
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
@@ -764,7 +764,7 @@ export function createReplay(client, options = {}) {
 
 		async gap(topic, lastSeenSeq) {
 			if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
-				throw new Error(`postgres replay: lastSeenSeq must be a non-negative integer, got ${lastSeenSeq}`);
+				throw new Error(`postgres replay: lastSeenSeq must be a non-negative integer, got ${describeValue(lastSeenSeq)}`);
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 

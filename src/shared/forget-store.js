@@ -60,7 +60,7 @@ import { operationError } from './errors.js';
 import { scanKeys } from './redis-scan.js';
 import { evalCached } from './eval-cached.js';
 import { topicInTenant, TENANT_TOPIC_NS } from './tenant-topic.js';
-import { defineOptions, option } from './options.js';
+import { defineOptions, describeValue, option } from './options.js';
 
 // The realtime layer's cluster key shapes (room-owner.js / presence.js /
 // tenant.js). These are wire-frozen: the hashes are written through the raw
@@ -163,7 +163,7 @@ function validateTenantId(tenantId) {
 	if (!VALID_TENANT_ID.test(tenantId) || tenantId.length > MAX_TENANT_ID_LEN) {
 		throw new Error(
 			'forget-store: tenant id must be a non-empty string of [a-zA-Z0-9_.:-], at most ' +
-			MAX_TENANT_ID_LEN + ' chars (a "/" would let one tenant\'s scope reach another\'s); got ' + JSON.stringify(tenantId)
+			MAX_TENANT_ID_LEN + ' chars (a "/" would let one tenant\'s scope reach another\'s); got ' + describeValue(tenantId)
 		);
 	}
 	return tenantId;

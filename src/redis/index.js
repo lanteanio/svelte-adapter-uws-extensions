@@ -10,10 +10,9 @@
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { closeConnection, endOnDisconnectBetweenAttempts } from '../shared/redis-subscriber.js';
 import Redis from 'ioredis';
-import { ConnectionError, TimeoutError } from '../shared/errors.js';
+import { ConnectionError, TimeoutError, nameAndCodeOnly } from '../shared/errors.js';
 import { MAX_REDIS_DUPLICATES_PER_CLIENT, MAX_REDIS_QUEUED_COMMANDS } from '../shared/caps.js';
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
-import { redactConnectionUrl } from '../shared/sensitive.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
@@ -335,7 +334,17 @@ export function createRedisClient(options = {}) {
 	try {
 		redis = new Redis(url, redisOpts);
 	} catch (err) {
-		throw new ConnectionError('redis', `failed to create client for ${redactConnectionUrl(url)}`, err);
+		// No part of the url is shown, masked or not: a password holding an
+		// unencoded '#', '/' or '?' is what makes the parser refuse it, and it
+		// also ends the userinfo where a mask would look for it. The parser's
+		// error carries the whole string as `input`, so the cause keeps only
+		// its name and code.
+		const cause = nameAndCodeOnly(err);
+		throw new ConnectionError(
+			'redis',
+			`failed to create client (${cause.message}); the url is not shown because it can carry a credential`,
+			cause
+		);
 	}
 
 	boundOfflineQueue(redis, options.options?.enableOfflineQueue === true);

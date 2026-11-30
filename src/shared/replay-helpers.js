@@ -12,6 +12,7 @@
  */
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
+import { describeValue } from './options.js';
 import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
 import { now } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -159,16 +160,16 @@ export class ReplaySerializationError extends Error {
 export function parseReplayOptions(prefix, options) {
 	if (options.size !== undefined) {
 		if (typeof options.size !== 'number' || options.size < 1 || !Number.isInteger(options.size)) {
-			throw new Error(`${prefix}: size must be a positive integer, got ${options.size}`);
+			throw new Error(`${prefix}: size must be a positive integer, got ${describeValue(options.size)}`);
 		}
 	}
 	if (options.ttl !== undefined) {
 		if (typeof options.ttl !== 'number' || options.ttl < 0 || !Number.isInteger(options.ttl)) {
-			throw new Error(`${prefix}: ttl must be a non-negative integer, got ${options.ttl}`);
+			throw new Error(`${prefix}: ttl must be a non-negative integer, got ${describeValue(options.ttl)}`);
 		}
 	}
 	if (options.durability !== undefined && options.durability !== 'replicated') {
-		throw new Error(`${prefix}: durability must be 'replicated' or undefined, got ${options.durability}`);
+		throw new Error(`${prefix}: durability must be 'replicated' or undefined, got ${describeValue(options.durability)}`);
 	}
 	const replicated = options.durability === 'replicated';
 	let minReplicas = 1;
@@ -176,20 +177,20 @@ export function parseReplayOptions(prefix, options) {
 	if (replicated) {
 		if (options.minReplicas !== undefined) {
 			if (typeof options.minReplicas !== 'number' || !Number.isInteger(options.minReplicas) || options.minReplicas < 1) {
-				throw new Error(`${prefix}: minReplicas must be a positive integer, got ${options.minReplicas}`);
+				throw new Error(`${prefix}: minReplicas must be a positive integer, got ${describeValue(options.minReplicas)}`);
 			}
 			minReplicas = options.minReplicas;
 		}
 		if (options.replicationTimeoutMs !== undefined) {
 			if (typeof options.replicationTimeoutMs !== 'number' || !Number.isInteger(options.replicationTimeoutMs) || options.replicationTimeoutMs < 0) {
-				throw new Error(`${prefix}: replicationTimeoutMs must be a non-negative integer, got ${options.replicationTimeoutMs}`);
+				throw new Error(`${prefix}: replicationTimeoutMs must be a non-negative integer, got ${describeValue(options.replicationTimeoutMs)}`);
 			}
 			replicationTimeoutMs = options.replicationTimeoutMs;
 		}
 	}
 	if (options.localFanoutOnStorageFailure !== undefined &&
 		typeof options.localFanoutOnStorageFailure !== 'boolean') {
-		throw new Error(`${prefix}: localFanoutOnStorageFailure must be a boolean, got ${options.localFanoutOnStorageFailure}`);
+		throw new Error(`${prefix}: localFanoutOnStorageFailure must be a boolean, got ${describeValue(options.localFanoutOnStorageFailure)}`);
 	}
 	// Number.isInteger, not `typeof === 'number'`: NaN is a number and
 	// `NaN < 1` is false, so NaN would pass a typeof-only guard and then make
@@ -197,7 +198,7 @@ export function parseReplayOptions(prefix, options) {
 	// very cap it configures.
 	if (options.maxDataBytes !== undefined &&
 		(!Number.isInteger(options.maxDataBytes) || options.maxDataBytes < 1)) {
-		throw new Error(`${prefix}: maxDataBytes must be a positive integer (bytes), got ${options.maxDataBytes}`);
+		throw new Error(`${prefix}: maxDataBytes must be a positive integer (bytes), got ${describeValue(options.maxDataBytes)}`);
 	}
 	return {
 		maxSize: options.size || 1000,

@@ -252,7 +252,7 @@ const cases = [
 		[
 			[{ maxTopics: 0 }, 'aggregate generation store: maxTopics must be an integer >= 1'],
 			[{ minReplicas: 1.5 }, 'aggregate generation store: minReplicas must be an integer >= 1'],
-			[{ durability: 'sync' }, "aggregate generation store: durability must be 'replicated' or undefined, got sync"],
+			[{ durability: 'sync' }, `aggregate generation store: durability must be 'replicated' or undefined, got "sync"`],
 			[{ namespace: 'has space' }, 'aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens'],
 			[{ namespace: 'x'.repeat(129) }, 'aggregate generation store: namespace must be 1-128'],
 			[{ replicationTimeoutMs: 0 }, 'aggregate generation store: replicationTimeoutMs must be an integer >= 1']
@@ -429,6 +429,22 @@ describe.each(nullDefaults)('%s: null means not set', (_factory, build, keys) =>
 });
 
 describe('a refused credential option names the kind of value, never the value', () => {
+	const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
+	const sourceFiles = (dir = srcDir) => readdirSync(dir).flatMap((name) => {
+		const full = path.join(dir, name);
+		if (statSync(full).isDirectory()) return sourceFiles(full);
+		return name.endsWith('.js') ? [full] : [];
+	});
+	const parseSource = (source) => acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+	const walkAst = (node, visit) => {
+		if (!node || typeof node.type !== 'string') return;
+		visit(node);
+		for (const key in node) {
+			const value = node[key];
+			if (Array.isArray(value)) for (const child of value) walkAst(child, visit);
+			else if (value && typeof value.type === 'string') walkAst(value, visit);
+		}
+	};
 	const PASSWORD = 'canary-pw-0451';
 	const REDIS_URL = `redis://app:${PASSWORD}@cache.internal:6379/0`;
 	const PG_URL = `postgres://app:${PASSWORD}@db.internal:5432/app`;
@@ -518,41 +534,112 @@ describe('a refused credential option names the kind of value, never the value',
 		expect(text).not.toMatch(/\d+,\d+,\d+/);
 	});
 
-	it('a connection URL handed to another option is shown with its password masked', () => {
+	it('a connection URL handed to another option is shown with its userinfo masked', () => {
 		const wrong = [
 			() => createRedisClient({ autoShutdown: REDIS_URL, options: { lazyConnect: true } }),
 			() => createRedisClient({ autoShutdown: false, keyPrefix: new URL(REDIS_URL), options: { lazyConnect: true } }),
 			() => createPubSubBus(redis, { breaker: REDIS_URL }),
 			() => createPgClient({ pool: pool(), autoShutdown: PG_URL }),
-			() => createPgClient({ pool: pool(), metrics: PG_URL })
+			() => createPgClient({ pool: pool(), metrics: PG_URL }),
+			() => createReplay(redis, { storage: REDIS_URL }),
+			() => createAggregateGenerationStore(redis, { namespace: 'agg', durability: REDIS_URL }),
+			() => capabilityCookie({ secret: '0123456789abcdef', sameSite: REDIS_URL })
 		];
 		for (const build of wrong) {
 			const { thrown, text } = refusal(build);
-			expect(thrown.message).toMatch(/:\/\/app:\*\*\*@(cache|db)\.internal/);
+			expect(thrown.message).toMatch(/:\/\/\*\*\*@(cache|db)\.internal/);
 			expect(text).not.toContain(PASSWORD);
 		}
 	});
 
-	it('every factory option declared as a credential is one of the options pinned above', () => {
-		const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
-		const files = (dir) => readdirSync(dir).flatMap((name) => {
-			const full = path.join(dir, name);
-			if (statSync(full).isDirectory()) return files(full);
-			return name.endsWith('.js') ? [full] : [];
-		});
-		const walk = (node, visit) => {
-			if (!node || typeof node.type !== 'string') return;
-			visit(node);
-			for (const key in node) {
-				const value = node[key];
-				if (Array.isArray(value)) for (const child of value) walk(child, visit);
-				else if (value && typeof value.type === 'string') walk(value, visit);
-			}
+	it.each(['#', '/', '?'])('createRedisClient: a url the parser refuses (%s in the password) is not shown at all', (char) => {
+		const canary = 'canary-pw-7713';
+		const url = `redis://app:${canary}${char}rest@cache.internal:6379`;
+		const { thrown, text } = refusal(() => createRedisClient({ url, autoShutdown: false, options: { lazyConnect: true } }));
+		expect(thrown.name).toBe('ConnectionError');
+		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL); the url is not shown because it can carry a credential');
+		// The parser's error carries the whole string as `input`; only its name and code remain.
+		expect(thrown.cause.name).toBe('TypeError');
+		expect(thrown.cause.code).toBe('ERR_INVALID_URL');
+		expect(Object.keys(thrown.cause)).toEqual(['code']);
+		const shown = inspect(thrown, { depth: 4 });
+		expect(shown).not.toContain(canary);
+		expect(shown).not.toContain('rest@');
+		expect(shown).not.toContain('.internal');
+		expect(text).not.toContain(canary);
+	});
+
+	it.each(['#', '/', '?'])('createPgClient: a pool error refusing the connection string (%s in the password) does not carry it', async (char) => {
+		const canary = 'canary-pw-7713';
+		const refused = () => {
+			// The URL parser's own error, as an older pg-connection-string passes it on: `input` is the whole string.
+			try { new URL(`postgres://app:${canary}${char}rest@db.internal:5432/app`); } catch (e) { return e; }
+			throw new Error('the URL parser accepted the connection string');
 		};
+		const throwing = { query() { throw refused(); }, connect() { throw refused(); }, on() {}, end: async () => {} };
+		const rejecting = { query: async () => { throw refused(); }, connect: async () => { throw refused(); }, on() {}, end: async () => {} };
+		for (const external of [throwing, rejecting]) {
+			const client = createPgClient({ pool: external });
+			for (const call of [() => client.query('SELECT 1'), () => client.connect()]) {
+				let error;
+				try { await call(); } catch (e) { error = e; }
+				expect(error).toBeInstanceOf(TypeError);
+				expect(error.code).toBe('ERR_INVALID_URL');
+				expect(error.input).toBe('[redacted: unparsable url]');
+				expect(inspect(error, { depth: 4 })).not.toContain(canary);
+			}
+			await client.end();
+		}
+	});
+
+	it.each(['#', '/', '?'])('createPgClient: createClient() with a connection string the parser refuses (%s) does not carry it', async (char) => {
+		const canary = 'canary-pw-7713';
+		const client = createPgClient({ connectionString: `postgres://app:${canary}${char}rest@db.internal:5432/app`, autoShutdown: false });
+		let error;
+		try { client.createClient(); } catch (e) { error = e; }
+		expect(error?.code).toBe('ERR_INVALID_URL');
+		expect(inspect(error, { depth: 4 })).not.toContain(canary);
+		await client.end();
+	});
+
+	it('every refusal that shows the value it got renders it through describeValue', () => {
+		// Values a refusal may print without describeValue: a type name, a length,
+		// a literal, and the server's own version reply.
+		const allowed = (node) => node.type === 'Literal' ||
+			(node.type === 'UnaryExpression' && node.operator === 'typeof') ||
+			(node.type === 'MemberExpression' && node.property.name === 'length') ||
+			(node.type === 'CallExpression' && ['describeValue', 'describeKind'].includes(node.callee.name)) ||
+			(node.type === 'ConditionalExpression' && allowed(node.consequent) && allowed(node.alternate)) ||
+			(node.type === 'TemplateLiteral' && (node.expressions.length === 0 ||
+				(node.quasis[0].value.cooked === '' && allowed(node.expressions[0])))) ||
+			(node.type === 'MemberExpression' && node.object.name === 'support');
+		const endsWithGot = (node) => {
+			if (node.type === 'Literal') return typeof node.value === 'string' && /\bgot\s*$/.test(node.value);
+			if (node.type === 'TemplateLiteral') return /\bgot\s*$/.test(node.quasis.at(-1).value.cooked);
+			return node.type === 'BinaryExpression' && node.operator === '+' && endsWithGot(node.right);
+		};
+		const raw = [];
+		for (const file of sourceFiles()) {
+			const source = readFileSync(file, 'utf8');
+			const where = (node) => `${path.relative(srcDir, file).split(path.sep).join('/')}: ${source.slice(node.start, node.end)}`;
+			walkAst(parseSource(source), (node) => {
+				if (node.type === 'TemplateLiteral') {
+					node.expressions.forEach((expression, i) => {
+						if (/\bgot\s*$/.test(node.quasis[i].value.cooked) && !allowed(expression)) raw.push(where(expression));
+					});
+				} else if (node.type === 'BinaryExpression' && node.operator === '+' && endsWithGot(node.left) && !allowed(node.right)) {
+					raw.push(where(node.right));
+				}
+			});
+		}
+		expect(raw).toEqual([]);
+	});
+
+	it('every factory option declared as a credential is one of the options pinned above', () => {
 		const declared = [];
-		for (const file of files(srcDir)) {
-			const ast = acorn.parse(readFileSync(file, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
-			walk(ast, (node) => {
+		for (const file of sourceFiles()) {
+			const ast = parseSource(readFileSync(file, 'utf8'));
+			walkAst(ast, (node) => {
 				if (node.type !== 'CallExpression' || node.callee.name !== 'defineOptions') return;
 				const schema = node.arguments[1];
 				if (schema?.type !== 'ObjectExpression') return;

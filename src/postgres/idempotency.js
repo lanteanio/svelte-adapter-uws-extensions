@@ -35,7 +35,7 @@ import { randomUuid } from '../shared/runtime.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, describeValue, option } from '../shared/options.js';
 
 export { IdempotencyResultTooLargeError, IdempotencyLeaseLostError };
 
@@ -93,17 +93,17 @@ export function createIdempotencyStore(client, options = {}) {
 	options = validateOptions(options);
 	if (options.ttl !== undefined) {
 		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl)) {
-			throw new Error(`postgres idempotency: ttl must be a positive integer, got ${options.ttl}`);
+			throw new Error(`postgres idempotency: ttl must be a positive integer, got ${describeValue(options.ttl)}`);
 		}
 	}
 	if (options.acquireTtl !== undefined) {
 		if (typeof options.acquireTtl !== 'number' || options.acquireTtl < 1 || !Number.isInteger(options.acquireTtl)) {
-			throw new Error(`postgres idempotency: acquireTtl must be a positive integer, got ${options.acquireTtl}`);
+			throw new Error(`postgres idempotency: acquireTtl must be a positive integer, got ${describeValue(options.acquireTtl)}`);
 		}
 	}
 	const maxResultBytes = options.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
 	if (maxResultBytes !== Infinity && (!Number.isInteger(maxResultBytes) || maxResultBytes < 1)) {
-		throw new Error(`postgres idempotency: maxResultBytes must be a positive integer or Infinity, got ${maxResultBytes}`);
+		throw new Error(`postgres idempotency: maxResultBytes must be a positive integer or Infinity, got ${describeValue(maxResultBytes)}`);
 	}
 
 	const table = options.table || 'svti_idempotency';
