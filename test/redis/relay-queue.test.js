@@ -292,9 +292,18 @@ it('keeps standard Cluster chunks on one ready master and reselects without owni
 	wrapped.publish('room', 'event', 602); await vi.runAllTimersAsync();
 	expect(first.publish).toHaveBeenCalledTimes(602);
 	first.status = 'reconnecting';
-	wrapped.publish('room', 'event', 603); await vi.runAllTimersAsync();
+	wrapped.publish('room', 'event', 603);
+	await vi.advanceTimersByTimeAsync(0);
 	expect(first.publish).toHaveBeenCalledTimes(602);
 	expect(metrics.serialize()).toContain('pubsub_messages_local_only_total{reason="backend_error"} 1');
+	// There is no last timer while every master remains unavailable: this
+	// topic is owed a gap notice. One retry fails; the next sees recovery.
+	await vi.advanceTimersByTimeAsync(1001);
+	expect(metrics.serialize()).toContain('pubsub_messages_local_only_total{reason="backend_error"} 2');
+	first.status = 'ready';
+	await vi.advanceTimersByTimeAsync(2001);
+	expect(first.publish).toHaveBeenCalledTimes(603);
+	expect(JSON.parse(first.publish.mock.lastCall[1])).toMatchObject({ topic: 'room', event: '__realtime.gap' });
 	expect(randomPipeline).not.toHaveBeenCalled();
 	expect(randomPublish).not.toHaveBeenCalled();
 	await bus.deactivate();

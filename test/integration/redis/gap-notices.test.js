@@ -84,6 +84,9 @@ for (const [name, factory, source] of [
 		// A peer on its own connection, publishing only.
 		const peerClient = createBackendClient();
 		cleanups.push(() => peerClient.quit());
+		// Establish a ready publisher before testing the receiving subscription.
+		// The global Cluster relay deliberately drops a send with no ready master.
+		await peerClient.redis.ping();
 		const peer = factory(peerClient, options).wrap(mockPlatform());
 		peer.publish('room', 'event', 'before');
 		await expect.poll(() => frames.some((m) => m.topic === 'room' && m.data === 'before'), { timeout: 10000 }).toBe(true);
