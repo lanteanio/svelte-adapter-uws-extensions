@@ -514,9 +514,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 			incr(key) {
 				pruneExpiredString(key); // an expired counter restarts at 0, TTL cleared
-				const v = parseInt(store.get(key) || '0', 10) + 1;
-				store.set(key, String(v));
-				return v;
+				const value = store.get(key) ?? '0';
+				if (!/^(?:0|-?[1-9][0-9]{0,18})$/.test(value)) throw new Error('ERR value is not an integer or out of range');
+				const previous = BigInt(value);
+				if (previous < -9223372036854775808n || previous > 9223372036854775807n) throw new Error('ERR value is not an integer or out of range');
+				if (previous === 9223372036854775807n) throw new Error('ERR increment or decrement would overflow');
+				const next = previous + 1n;
+				store.set(key, next.toString());
+				return Number(next);
 			},
 			del(...keys) {
 				let count = 0;
