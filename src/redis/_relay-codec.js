@@ -8,7 +8,7 @@ const WS_CAPS = Symbol.for('adapter-uws.ws.caps');
 
 // One report per codec and failure kind per interval, then one summary.
 const REPORT_INTERVAL_MS = 60_000;
-// Bound on tracked codec and failure-kind pairs; the oldest is dropped past it.
+// Keep active windows and their pending timers bounded during codec churn.
 const MAX_TRACKED_FAILURES = 1024;
 
 /**
@@ -36,10 +36,8 @@ const MAX_TRACKED_FAILURES = 1024;
 export function createRelayCodecs(report) {
 	/** @type {Map<string, any>} capability -> codec handed to publishWire */
 	const codecs = new Map();
-	/** @type {Map<string, { until: number, repeated: number }>} */
+	/** @type {Map<string, { until: number, repeated: number, capability: string, failure: string, timer: any }>} */
 	const windows = new Map();
-	/** @type {Set<any>} */
-	const timers = new Set();
 	// The frame the bus is handing to publishWire; the encode runs inside
 	// that call.
 	/** @type {any} */
@@ -50,9 +48,9 @@ export function createRelayCodecs(report) {
 	// connections that received JSON in place of the binary frame.
 	function capableSubscribers(capability) {
 		const platform = receivingPlatform;
-		if (platform === null || typeof platform.forEachSubscriber !== 'function') return null;
 		let count = 0;
 		try {
+			if (platform === null || typeof platform.forEachSubscriber !== 'function') return null;
 			platform.forEachSubscriber(receivingTopic, (ws, ud) => {
 				const caps = (ud ?? ws.getUserData())[WS_CAPS];
 				if (caps && caps.has(capability)) count++;
@@ -61,29 +59,42 @@ export function createRelayCodecs(report) {
 		return count;
 	}
 
+	function finish(key, state) {
+		if (windows.get(key) !== state) return;
+		windows.delete(key);
+		clearTimer(state.timer);
+	}
+
+	function summarize(state) {
+		if (state?.repeated > 0) report({ failure: state.failure, capability: state.capability, connections: null, repeated: state.repeated });
+	}
+
 	function failed(capability, failure) {
 		const key = capability + '\0' + failure;
 		const at = monotonicNow();
 		const open = windows.get(key);
-		if (open !== undefined && at < open.until) {
-			open.repeated++;
-			return;
+		if (open && at < open.until) { open.repeated++; return; }
+		let expired = open;
+		if (open) finish(key, open);
+		if (windows.size >= MAX_TRACKED_FAILURES) {
+			// Creation order is deadline order. A timer may be ready while
+			// the event loop is still draining receive callbacks.
+			const [oldKey, oldest] = windows.entries().next().value;
+			if (oldest.until > at) return;
+			expired = oldest;
+			finish(oldKey, oldest);
 		}
-		if (open === undefined && windows.size >= MAX_TRACKED_FAILURES) {
-			const oldest = windows.keys().next().value;
-			if (oldest !== undefined) windows.delete(oldest);
-		}
-		const state = { until: at + REPORT_INTERVAL_MS, repeated: 0 };
-		windows.delete(key);
+		const state = { until: at + REPORT_INTERVAL_MS, repeated: 0, capability, failure, timer: null };
 		windows.set(key, state);
-		report({ failure, capability, connections: capableSubscribers(capability), repeated: 0 });
-		const timer = setTimer(() => {
-			timers.delete(timer);
-			if (windows.get(key) === state) windows.delete(key);
-			if (state.repeated > 0) report({ failure, capability, connections: null, repeated: state.repeated });
+		state.timer = setTimer(() => {
+			if (windows.get(key) !== state) return;
+			finish(key, state);
+			summarize(state);
 		}, REPORT_INTERVAL_MS);
-		timers.add(timer);
-		if (timer && typeof timer.unref === 'function') timer.unref();
+		state.timer?.unref?.();
+		// Diagnostics may call application code. Commit the new window first.
+		summarize(expired);
+		report({ failure, capability, connections: capableSubscribers(capability), repeated: 0 });
 	}
 
 	function contain(wire) {
@@ -98,7 +109,7 @@ export function createRelayCodecs(report) {
 						failed(capability, 'encode-threw');
 						return null;
 					}
-					if (payload instanceof Uint8Array || payload == null || isUint8Array(payload)) return payload;
+					if (payload == null || isUint8Array(payload)) return payload;
 					failed(capability, 'invalid-payload');
 					return null;
 				}
@@ -131,8 +142,7 @@ export function createRelayCodecs(report) {
 		},
 		/** Drop pending summaries and open intervals; registered codecs stay. */
 		reset() {
-			for (const timer of timers) clearTimer(timer);
-			timers.clear();
+			for (const state of windows.values()) clearTimer(state.timer);
 			windows.clear();
 			receivingPlatform = null;
 			receivingTopic = '';

@@ -401,3 +401,24 @@ describe('sharded bus: shared binary fan-out relay', () => {
 		await busB.deactivate();
 	});
 });
+
+it.each([
+	['pubsub', createPubSubBus, 'publish', 'uws:pubsub'],
+	['sharded', createShardedBus, 'spublish', 'uws:sharded:world']
+])('%s does not send JSON again after a custom platform delivers then throws', async (_label, factory, method, channel) => {
+	const client = mockRedisClient();
+	const platform = wirePlatform();
+	const send = platform.publishWire;
+	platform.publishWire = (...args) => { send(...args); throw new Error('after delivery'); };
+	const bus = factory(client);
+	const codec = sharedCodec();
+	await bus.activate(platform);
+	try {
+		await bus.follow?.('world');
+		bus.wrap(platform).registerWireCodec(codec);
+		const frame = JSON.stringify({ instanceId: 'peer', wire: true, capability: codec.capability, topic: 'world', event: 'snapshot', data: {} });
+		await client.redis[method](channel, frame).catch(() => {});
+		expect(platform.publishedWire).toHaveLength(1);
+		expect(platform.published).toHaveLength(0);
+	} finally { await bus.deactivate(); }
+});

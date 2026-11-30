@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
@@ -144,8 +145,8 @@ for (const kind of Object.keys(buses)) {
 			expect(text).not.toContain(TOPIC);
 		});
 
-		it('a codec returning something other than a Uint8Array, null or undefined delivers JSON', async () => {
-			const c = await cluster(kind, sharedCodec(() => 'not bytes'));
+		it.each([['text', () => 'not bytes'], ['an object with the Uint8Array prototype', () => Object.create(Uint8Array.prototype)]])('a codec returning %s delivers JSON', async (_label, payload) => {
+			const c = await cluster(kind, sharedCodec(payload));
 			c.send({ tick: 2 });
 			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
@@ -245,3 +246,31 @@ for (const kind of Object.keys(buses)) {
 		});
 	});
 }
+
+it('bounds report timers under codec churn and resumes counting newly observed failures when space opens', () => {
+	let time = 0;
+	const handles = new Set();
+	const reports = [];
+	setRuntimeEnv({ clock: { monotonic: () => time }, timers: {
+		set(callback) { const handle = { callback, unref() {} }; handles.add(handle); return handle; },
+		clear(handle) { handles.delete(handle); }
+	} });
+	const relay = createRelayCodecs(attributes => reports.push(attributes));
+	const send = capability => {
+		if (!relay.codecs.has(capability)) relay.register({ capability, encode() { throw new Error('test'); } });
+		expect(relay.codecs.get(capability).encode('event', {})).toBeNull();
+	};
+	for (let i = 0; i < 1100; i++) send('codec-' + i);
+	for (let i = 0; i < 1100; i++) send('codec-' + i);
+	expect(handles.size).toBe(1024);
+	expect(reports).toHaveLength(1024);
+	// A paused event loop can receive a new report when the deadlines have
+	// passed but their callbacks have not yet run.
+	time = 60001;
+	send('newly-observed');
+	expect(handles.size).toBeLessThanOrEqual(1024);
+	expect(reports.at(-1)).toMatchObject({ capability: 'newly-observed', repeated: 0 });
+	expect(reports).toContainEqual({ failure: 'encode-threw', capability: 'codec-0', connections: null, repeated: 1 });
+	relay.reset();
+	expect(handles.size).toBe(0);
+});
