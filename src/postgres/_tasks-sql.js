@@ -12,6 +12,7 @@
  * @module svelte-adapter-uws-extensions/postgres/_tasks-sql
  */
 
+import { capacityScopes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -155,7 +156,7 @@ export const MIN_TASK_PAYLOAD_BYTES = Math.max(
  *   maxPayloadBytes?: number
  * }} ctx
  */
-export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause = false, maxPayloadBytes = MAX_STORE_PAYLOAD_BYTES }) {
+export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause = false, maxPayloadBytes = MAX_STORE_PAYLOAD_BYTES, capacity = DEFAULT_TASK_CAPACITY }) {
 	const schema = createStoreSchema(client, 'tasks', table, autoMigrate);
 	const ensureTable = schema.ensure;
 
@@ -174,20 +175,21 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		user_id: 'text', traceparent: 'text', tracestate: 'text', identity_version: 'integer', tenant_id: 'text'
 	};
 	const FENCE_KEY = (first) => `hashtextextended($${first}::regclass::oid::text || ':' || $${first + 1}::text, 0)`;
-	function insertStatement(name, columns, expressions, values, stamp) {
-		const fenced = stamp.version === 1 && stamp.userId !== null;
-		if (!fenced) {
+	function insertStatement(name, columns, expressions, values, stamp, guarded = false) {
+		const fenced = !guarded && stamp.version === 1 && stamp.userId !== null;
+		if (!fenced && !guarded) {
 			return { name: name + table, text: `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${expressions.join(', ')})`, values };
 		}
 		// INSERT ... SELECT infers no parameter types from the target columns,
 		// so every bare parameter is cast to its column's type.
 		const typed = expressions.map((expression, i) => (/^\$\d+$/.test(expression) ? `${expression}::${COLUMN_TYPES[columns[i]]}` : expression));
 		return {
-			name: name + 'fenced_' + table,
+			name: name + (fenced ? 'fenced_' : '') + table,
 			text: `INSERT INTO ${table} (${columns.join(', ')})
 			       SELECT ${typed.join(', ')}
-			         FROM (SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(values.length + 1)})) AS fence`,
-			values: [...values, table, JSON.stringify([stamp.tenantId, stamp.userId])]
+			         ${fenced ? `FROM (SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(values.length + 1)})) AS fence` : ''}
+			         ${guarded ? 'WHERE (SELECT refused IS NULL FROM gate)' : ''}`,
+			values: fenced ? [...values, table, JSON.stringify([stamp.tenantId, stamp.userId])] : values
 		};
 	}
 
@@ -334,6 +336,17 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return res.rows;
 	}
 
+	async function pendingStats() {
+		const { rows } = await client.query({
+			name: 'tasks_pending_stats_' + table,
+			text: `SELECT records AS pending, input_bytes, coalesce((SELECT greatest(0, extract(epoch FROM statement_timestamp()-created_at))
+				FROM ${table} WHERE status='pending' ORDER BY created_at LIMIT 1),0) AS oldest_age
+				FROM ${table}_pending WHERE scope='g'`
+		});
+		if (!rows.length) throw new Error('postgres tasks: pending capacity accounting is missing');
+		return { pending: Number(rows[0].pending), inputBytes: Number(rows[0].input_bytes), oldestAgeSeconds: Number(rows[0].oldest_age) };
+	}
+
 	/**
 	 * Status counts grouped by status. Optional name filter.
 	 * Always returns the full bucket set so callers don't have to
@@ -387,6 +400,43 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	}
 
 	/** Same already-encoded contract as insertAttempt(), for enqueue(). */
+	// Acquire the producer lock in its own READ COMMITTED statement. The
+	// admission/insert statement then sees the preceding producer's committed
+	// counters even when this connection waited for that producer.
+	function admittedQuery(statement, stamp) {
+		return withTransaction(client, async tx => {
+			// An erasure waiting on one principal must leave other producers free.
+			if (stamp.version === 1 && stamp.userId !== null) {
+				await tx.query(`SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(1)})`, [table, JSON.stringify([stamp.tenantId, stamp.userId])]);
+			}
+			await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('svti:tasks:pending:' || $1::regclass::oid::text,0))", [table]);
+			return tx.query(statement);
+		}, { isolation: 'read committed' });
+	}
+
+	function capacityGate(values, stamp, encodedInput) {
+		const add = value => '$' + values.push(value);
+		const version = add(stamp.version) + '::integer';
+		const tenant = add(stamp.tenantId) + '::text', user = add(stamp.userId) + '::text';
+		const scope = capacityScopes(version, tenant, user);
+		const bound = value => add(value === Infinity ? null : value) + '::bigint';
+		const bytes = add(Buffer.byteLength(encodedInput)) + '::bigint';
+		return `gate AS MATERIALIZED (SELECT CASE WHEN g.scope IS NULL THEN 'missing'
+			WHEN g.records >= ${bound(capacity.maxPending)} THEN 'maxPending'
+			WHEN coalesce(t.records,0) >= ${bound(capacity.maxPendingPerTenant)} THEN 'maxPendingPerTenant'
+			WHEN u.records >= ${bound(capacity.maxPendingPerUser)} THEN 'maxPendingPerUser'
+			WHEN g.input_bytes > ${bound(capacity.maxPendingBytes)} - ${bytes} THEN 'maxPendingBytes'
+			END AS refused FROM (SELECT 1) anchor
+			LEFT JOIN ${table}_pending g ON g.scope='g'
+			LEFT JOIN ${table}_pending t ON t.scope=${scope.tenant}
+			LEFT JOIN ${table}_pending u ON u.scope=${scope.user})`;
+	}
+
+	function refusal(row) {
+		if (row?.refused === 'missing') throw new Error('postgres tasks: pending capacity accounting is missing');
+		return row?.refused ?? null;
+	}
+
 	async function insertPending(taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', '$6'];
@@ -399,7 +449,12 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		columns.push('status', 'fence', 'fence_expires_at', 'attempts', 'identity_version', 'tenant_id');
 		expressions.push("'pending'", 'gen_random_uuid()', 'now()', '0', '$' + (values.length + 1), '$' + (values.length + 2));
 		values.push(stamp.version, stamp.tenantId);
-		await client.query(insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp));
+		columns.push('pending_input_bytes');
+		expressions.push('$' + values.push(Buffer.byteLength(encodedInput)) + '::bigint');
+		const stmt = insertStatement(traceContext != null ? 'tasks_enqueue_trace_' : 'tasks_enqueue_', columns, expressions, values, stamp, true);
+		const gate = capacityGate(stmt.values, stamp, encodedInput);
+		stmt.text = `WITH ${gate}, inserted AS (${stmt.text} RETURNING 1) SELECT refused FROM gate`;
+		return refusal((await admittedQuery(stmt, stamp)).rows[0]);
 	}
 
 	/*
@@ -419,13 +474,14 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		const fenced = stamp.version === 1 && stamp.userId !== null;
 		const values = [scope, taskId, encodedInput, stamp.version, stamp.tenantId, stamp.userId, ttlMs, name, idempotencyKey, requestId ?? null,
 			traceContext?.traceparent ?? null, traceContext?.tracestate ?? null];
-		if (fenced) values.push(table, JSON.stringify([stamp.tenantId, stamp.userId]));
-		const res = await client.query({
+		const gate = capacityGate(values, stamp, encodedInput);
+		const res = await admittedQuery({
 			name: (fenced ? 'tasks_receipt_fenced_' : 'tasks_receipt_') + table,
-			text: `WITH receipt AS (
+			text: `WITH ${gate}, receipt AS (
 			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
 			         SELECT $1::text, $2::uuid, $3::text, $4::integer, $5::text, $6::text, c.now_ms, c.now_ms + $7::bigint
-			           FROM (SELECT ${NOW_MS} AS now_ms${fenced ? `, pg_advisory_xact_lock_shared(${FENCE_KEY(13)}) AS fence` : ''}) AS c
+			           FROM (SELECT ${NOW_MS} AS now_ms) AS c
+			          WHERE (SELECT refused IS NULL FROM gate)
 			         ON CONFLICT (scope) DO UPDATE
 			            SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
 			                identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
@@ -434,15 +490,19 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			      RETURNING r.svti_tasks_id, r.dedup_expires_at
 			       ), task AS (
 			         INSERT INTO ${table} (svti_tasks_id, name, input, svti_idempotency_key, request_id, user_id, traceparent, tracestate,
-			                               status, fence, fence_expires_at, attempts, identity_version, tenant_id)
+			                               status, fence, fence_expires_at, attempts, identity_version, tenant_id, pending_input_bytes)
 			         SELECT receipt.svti_tasks_id, $8::text, $3::text::jsonb, $9::text, $10::text, $6::text, $11::text, $12::text,
-			                'pending', gen_random_uuid(), now(), 0, $4::integer, $5::text
+			                'pending', gen_random_uuid(), now(), 0, $4::integer, $5::text, octet_length(convert_to($3::text,'UTF8'))
 			           FROM receipt
 			       )
-			       SELECT svti_tasks_id AS id, dedup_expires_at::text AS expires FROM receipt`,
+			       SELECT svti_tasks_id AS id, dedup_expires_at::text AS expires, NULL::text AS refused FROM receipt
+			       UNION ALL SELECT NULL::uuid, NULL::text, gate.refused FROM gate WHERE gate.refused IS NOT NULL
+			         AND (gate.refused='missing' OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope=$1 AND dedup_expires_at > ${NOW_MS}))`,
 			values
-		});
+		}, stamp);
 		const row = res.rows[0];
+		const refused = refusal(row);
+		if (refused) return { refused };
 		return row ? { taskId: row.id, dedupExpiresAt: Number(row.expires) } : null;
 	}
 
@@ -749,6 +809,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		readRow,
 		listRows,
 		countByStatus,
+		pendingStats,
 		expireFence,
 		insertPending,
 		claimPending,

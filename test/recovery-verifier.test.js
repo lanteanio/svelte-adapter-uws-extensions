@@ -202,8 +202,8 @@ it('requires PostgreSQL dead letters, erasure tombstones and scope counts togeth
 });
 
 it('requires PostgreSQL task rows and their enqueue receipts together', () => {
-	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: { tasks: 'svti_tasks', 'task-receipts': 'svti_tasks_receipts' } } })).not.toThrow();
-	for (const stores of [{ tasks: 'svti_tasks' }, { 'task-receipts': 'svti_tasks_receipts' }]) {
+	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: { tasks: 'svti_tasks', 'task-receipts': 'svti_tasks_receipts', 'task-pending': 'svti_tasks_pending' } } })).not.toThrow();
+	for (const stores of [{ tasks: 'svti_tasks' }, { 'task-receipts': 'svti_tasks_receipts' }, { tasks: 'svti_tasks', 'task-receipts': 'svti_tasks_receipts' }, { 'task-pending': 'svti_tasks_pending' }]) {
 		expect(() => validateConfig({ schemaVersion: 1, postgres: { stores } })).toThrow('incomplete_restore_group');
 	}
 });

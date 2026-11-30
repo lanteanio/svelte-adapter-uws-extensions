@@ -235,6 +235,25 @@ export function mockPgClient(options = {}) {
 		return wallEpoch();
 	}
 
+	function pendingRows() {
+		return [...taskRows.values()].filter(row => row.status === 'pending');
+	}
+
+	function pendingBytes(row) {
+		return row.pending_input_bytes ?? Buffer.byteLength(JSON.stringify(row.input ?? null));
+	}
+
+	function capacityRefusal(values) {
+		const [version, tenant, user, bytes, globalLimit, tenantLimit, userLimit, byteLimit] = values.slice(-8);
+		const pending = pendingRows();
+		const tenantRows = pending.filter(row => version === 1 ? row.identity_version === 1 && row.tenant_id === tenant : row.identity_version !== 1);
+		if (globalLimit != null && pending.length >= globalLimit) return 'maxPending';
+		if (tenantLimit != null && tenantRows.length >= tenantLimit) return 'maxPendingPerTenant';
+		if (userLimit != null && version === 1 && user != null && tenantRows.filter(row => row.user_id === user).length >= userLimit) return 'maxPendingPerUser';
+		if (byteLimit != null && pending.reduce((total,row) => total + pendingBytes(row), bytes) > byteLimit) return 'maxPendingBytes';
+		return null;
+	}
+
 	function idemNow() {
 		return now();
 	}
@@ -269,7 +288,7 @@ export function mockPgClient(options = {}) {
 		// asserts that). On a pinned pool connection they open / close the
 		// row-lock window: locks a claim CTE takes inside BEGIN..COMMIT stay
 		// held until COMMIT or ROLLBACK, so a concurrent claimer skips them.
-		if (sql === 'BEGIN') {
+		if (sql === 'BEGIN' || sql === 'BEGIN ISOLATION LEVEL READ COMMITTED') {
 			if (txState) txState.inTx = true;
 			return { rows: [], rowCount: 0 };
 		}
@@ -285,6 +304,7 @@ export function mockPgClient(options = {}) {
 		if (sql.includes('set_config(')) return { rows: [], rowCount: 1 };
 		// The task erasure's identity lock. Blocking is not modelled: the mock
 		// runs one statement at a time, so no insert is ever in flight.
+		if (sql.startsWith('SELECT pg_advisory_xact_lock_shared(')) return { rows: [{}], rowCount: 1 };
 		if (sql.startsWith('SELECT pg_advisory_xact_lock(')) return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
 		if (sql.includes('pg_try_advisory_xact_lock')) {
 			const key = values[0], owner = transactionLocks.get(key);
@@ -296,17 +316,19 @@ export function mockPgClient(options = {}) {
 		// statement inserts or replaces an expired receipt together with its
 		// pending task row, or changes nothing while a live receipt holds the
 		// scope.
-		if (sql.startsWith('WITH receipt AS (') && sql.includes('dedup_expires_at')) {
+		if (sql.startsWith('WITH gate AS MATERIALIZED') && sql.includes('dedup_expires_at')) {
 			const ts = Math.floor(now());
 			const existing = receiptRows.get(values[0]);
 			if (existing && existing.dedup_expires_at > ts) return { rows: [], rowCount: 0 };
+			const refused = capacityRefusal(values);
+			if (refused) return { rows: [{ refused }], rowCount: 1 };
 			const receipt = {
 				id: values[1], input: values[2], identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				user_id: values[5] ?? null, created_at: ts, dedup_expires_at: ts + Number(values[6])
 			};
 			receiptRows.set(values[0], receipt);
 			taskRows.set(values[1], {
-				id: values[1], name: values[7], input: JSON.parse(values[2]), idempotency_key: values[8],
+				id: values[1], name: values[7], input: JSON.parse(values[2]), pending_input_bytes: Buffer.byteLength(values[2]), idempotency_key: values[8],
 				request_id: values[9] ?? null, traceparent: values[10] ?? null, tracestate: values[11] ?? null,
 				user_id: values[5] ?? null, identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
 				status: 'pending', result: null, error: null, fence: randomUuid(), fence_expires_at: ts, attempts: 0,
@@ -611,13 +633,15 @@ export function mockPgClient(options = {}) {
 
 		// Task INSERT (enqueue path): status='pending', server-generated fence, attempts=0
 		if (
-			sql.startsWith('INSERT INTO') &&
+			sql.startsWith('WITH gate AS MATERIALIZED') &&
 			sql.includes('svti_tasks_id') &&
 			sql.includes('fence_expires_at') &&
 			sql.includes('svti_idempotency_key') &&
 			sql.includes("'pending'") &&
 			sql.includes('gen_random_uuid()')
 		) {
+			const refused = capacityRefusal(values);
+			if (refused) return { rows: [{ refused }], rowCount: 1 };
 			const ts = now();
 			const traced = sql.includes('traceparent');
 			taskRows.set(values[0], {
@@ -632,6 +656,7 @@ export function mockPgClient(options = {}) {
 				identity_version: values[traced ? 8 : 6] ?? null,
 				tenant_id: values[traced ? 9 : 7] ?? null,
 				status: 'pending',
+				pending_input_bytes: Buffer.byteLength(values[2]),
 				result: null,
 				error: null,
 				fence: randomUuid(),
@@ -641,7 +666,13 @@ export function mockPgClient(options = {}) {
 				updated_at: ts,
 				_ins: taskInsSeq++
 			});
-			return { rows: [], rowCount: 1 };
+			return { rows: [{ refused: null }], rowCount: 1 };
+		}
+
+		if (sql.startsWith('SELECT records AS pending, input_bytes,')) {
+			const pending = pendingRows();
+			const oldest = pending.reduce((time,row) => Math.min(time,row.created_at),now());
+			return { rows: [{ pending: pending.length, input_bytes: pending.reduce((total,row) => total + pendingBytes(row),0), oldest_age: Math.max(0,now()-oldest)/1000 }], rowCount: 1 };
 		}
 
 		// Task heartbeat: extend fence_expires_at while owning the fence

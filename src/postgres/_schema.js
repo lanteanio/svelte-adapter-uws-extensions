@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { taskCapacitySchema } from './_task-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
 const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs', 'aggregate-generations': 'svti_aggregate_generations' };
@@ -214,7 +215,15 @@ END` };
 		}
 		for (const entry of receipts.indexes) mapping.push(indexSql(receipts.name, entry));
 		versions.push(mapping);
-		schema.checkpoints[5] = schema.tables;
+		schema.checkpoints[5] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+		const capacity = taskCapacitySchema(table);
+		const age = index('pending_age', ['created_at'], "status = 'pending'");
+		main.columns = [...main.columns, ['pending_input_bytes', 'bigint', false]];
+		main.indexes = [...main.indexes, age];
+		main.triggers = capacity.triggers;
+		schema.tables.push(capacity.relation);
+		versions.push([...capacity.statements, indexSql(table, age)]);
+		schema.checkpoints[6] = schema.tables;
 	}
 	if (store === 'alarm-store') {
 		const authority = { name: `${table}_generations`, columns: [text('topic', true), ['reserved', 'bigint', true, '0'], ['committed', 'bigint', true, '0']], primary: ['topic'], indexes: [], checks: [check('authority', 'reserved >= 0 AND committed >= 0 AND reserved >= committed')], privileges: ['SELECT', 'INSERT', 'UPDATE'] };

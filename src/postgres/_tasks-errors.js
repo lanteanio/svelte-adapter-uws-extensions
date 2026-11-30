@@ -55,6 +55,16 @@ export class TaskFenceLostError extends Error {
 	}
 }
 
+/** A configured table, tenant, principal or input byte limit refused a new pending task. */
+export class TaskEnqueueCapacityError extends Error {
+	constructor(limit) {
+		super(`postgres tasks: pending queue capacity reached (${limit})`);
+		this.name = 'TaskEnqueueCapacityError';
+		this.code = 'TASK_ENQUEUE_CAPACITY';
+		this.limit = limit;
+	}
+}
+
 /**
  * Thrown by `enqueueOnce()` when a live receipt for the same tenant, task
  * name and idempotency key maps different input bytes or a different erasure

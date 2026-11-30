@@ -56,6 +56,7 @@ import {
 	TaskInFlightError,
 	UnknownTaskError,
 	TaskFenceLostError,
+	TaskEnqueueCapacityError,
 	TaskEnqueueConflictError,
 	TaskEnqueueOutcomeUnknownError,
 	TaskEnqueueUnsettledError,
@@ -65,6 +66,7 @@ import {
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { startTaskHeartbeat } from './_tasks-heartbeat.js';
 import { createWorkerPool } from './_tasks-worker-pool.js';
+import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createTaskSql, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
@@ -83,7 +85,7 @@ import { defineOptions, describeValue, option, timerCeiling } from '../shared/op
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
 
-export { TaskInFlightError, UnknownTaskError, TaskFenceLostError, TaskEnqueueConflictError, TaskEnqueueOutcomeUnknownError, TaskEnqueueUnsettledError };
+export { TaskInFlightError, UnknownTaskError, TaskFenceLostError, TaskEnqueueCapacityError, TaskEnqueueConflictError, TaskEnqueueOutcomeUnknownError, TaskEnqueueUnsettledError };
 
 // Private control flow: a lost lease is not a terminal handler outcome.
 class AbandonedTaskAttempt {
@@ -115,6 +117,10 @@ class AbandonedTaskAttempt {
  * @property {number} [recoveryBatchSize=10] - Max rows reclaimed per sweep.
  * @property {number} [dispatchInterval=5000] - ms between dispatch sweeps (claim pending rows for locally registered names). 0 disables.
  * @property {number} [dispatchBatchSize=10] - Max pending rows claimed per sweep.
+ * @property {number} [maxPending=100000] - Maximum pending tasks per table.
+ * @property {number} [maxPendingPerTenant=Infinity] - Maximum pending tasks per trusted tenant or unstamped scope.
+ * @property {number} [maxPendingPerUser=Infinity] - Maximum pending tasks per trusted tenant and user.
+ * @property {number} [maxPendingBytes=268435456] - Maximum UTF-8 bytes held by pending inputs.
  * @property {number} [awaitPollInterval=500] - ms between row reads while awaiting a task's terminal state.
  * @property {number} [awaitTimeout=60000] - ms after which await() rejects if the task is still not terminal. 0 = no timeout.
  * @property {number} [cleanupInterval=3600000] - Maximum jitter delay between bounded maintenance passes (ms). 0 disables.
@@ -242,6 +248,10 @@ const validateOptions = defineOptions({
 	rowTtl: option.known,
 	autoMigrate: option.boolean,
 	maxPayloadBytes: option.known,
+	maxPending: option.known,
+	maxPendingPerTenant: option.known,
+	maxPendingPerUser: option.known,
+	maxPendingBytes: option.known,
 	serializeErrorCause: option.boolean,
 	forgetUserId: option.known,
 	forgetIdentity: option.known,
@@ -260,6 +270,14 @@ const validateOptions = defineOptions({
  */
 export function createTaskRunner(client, options = {}) {
 	options = validateOptions(options);
+	const capacity = { ...DEFAULT_TASK_CAPACITY };
+	for (const name of Object.keys(capacity)) {
+		const limit = options[name] === undefined ? capacity[name] : options[name];
+		if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1)) {
+			throw new RangeError(`postgres tasks: ${name} must be a positive safe integer or Infinity, got ${describeValue(limit)}`);
+		}
+		capacity[name] = limit;
+	}
 	if (options.fenceTtl !== undefined) {
 		if (typeof options.fenceTtl !== 'number' || options.fenceTtl < 1 || !Number.isInteger(options.fenceTtl)) {
 			throw new Error(`postgres tasks: fenceTtl must be a positive integer, got ${describeValue(options.fenceTtl)}`);
@@ -406,6 +424,11 @@ export function createTaskRunner(client, options = {}) {
 	const mRetry = m?.counter('tasks_retried_total', 'Task retries', ['name']);
 	const mRecovered = m?.counter('tasks_recovered_total', 'Tasks reclaimed by recovery sweep', ['name']);
 	const mDispatched = m?.counter('tasks_dispatched_total', 'Pending tasks claimed by dispatch sweep', ['name']);
+	const mCapacityRejected = m?.counter('tasks_enqueue_capacity_rejections_total', 'Task submissions refused by pending capacity', ['limit']);
+	function rejectCapacity(limit) {
+		mCapacityRejected?.inc({ limit });
+		throw new TaskEnqueueCapacityError(limit);
+	}
 	const mEnqueued = m?.counter('tasks_enqueued_total', 'Tasks enqueued', ['name']);
 	const mFenceLost = m?.counter('tasks_fence_lost_total', 'Attempts whose fence was taken over mid-run', ['name']);
 	const mIdemHit = m?.counter('tasks_idempotency_hits_total', 'Cached results returned without running');
@@ -425,7 +448,7 @@ export function createTaskRunner(client, options = {}) {
 	// every listener would defeat the opt-in.
 	const serializeErrorCause = options.serializeErrorCause === true;
 
-	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes });
+	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes, capacity });
 	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
 		`SELECT count(*)::integer AS queued,
 		        extract(epoch from min(created_at)) * 1000 AS oldest,
@@ -1056,7 +1079,7 @@ export function createTaskRunner(client, options = {}) {
 			await sql.ensureTable();
 
 			const taskId = randomUuid();
-			await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
+			const refused = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
 				traceContext = currentTraceContext;
 				return withBreaker(b, () => sql.insertPending(
 					taskId,
@@ -1068,6 +1091,7 @@ export function createTaskRunner(client, options = {}) {
 					traceContext
 				));
 			});
+			if (refused) rejectCapacity(refused);
 			fireStateChange({
 				taskId,
 				name,
@@ -1127,6 +1151,7 @@ export function createTaskRunner(client, options = {}) {
 					if (row?.live && sameSubmission(row, encodedInput, stamp)) return receiptOf(row);
 					throw new TaskEnqueueOutcomeUnknownError(tenantId, name, key, error);
 				}
+				if (receipt?.refused) rejectCapacity(receipt.refused);
 				if (receipt) return inserted(receipt);
 				// A live receipt holds the scope. This statement inserted nothing.
 				const row = await withBreaker(b, () => sql.readReceipt(scope));
@@ -1216,6 +1241,11 @@ export function createTaskRunner(client, options = {}) {
 				offset
 			}));
 			return rows.map(row => shapeTaskRow(row, includeStack === true));
+		},
+
+		async pendingStats() {
+			await sql.ensureTable();
+			return withBreaker(b, () => sql.pendingStats());
 		},
 
 		async counts(countOptions = {}) {

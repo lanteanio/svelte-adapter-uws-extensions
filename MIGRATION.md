@@ -33,6 +33,14 @@ Upgrade all cursor workers for immediate cancellation of queued movements on
 every replica. Older workers can still flush a position they queued before
 another worker erased it.
 
+## PostgreSQL task enqueue capacity
+
+Tasks migration 6 adds `<table>_pending`, the pending-age index and statement triggers. Apply `migrate(client, { store: 'tasks', table })` with the deployment role before starting runners configured with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on the companion. Back up and restore it together with the task and receipt tables, triggers and migration ledger. The migration briefly blocks task writes while it counts existing pending rows. It charges their UTF-8 PostgreSQL JSON representation, including any JSONB formatting spaces. New writes charge the exact submitted JSON bytes.
+
+Use the same limits on each producer for a table. Stop old producers before relying on finite admission. Old producers contribute to the counters but do not consult them. A populated queue above its new limit keeps its rows and can accept work after sufficient pending work leaves. `maxPending` defaults to 100000 and `maxPendingBytes` to 268435456. `maxPendingPerTenant` and `maxPendingPerUser` default to unlimited. Supply a positive safe integer for a finite limit, or `Infinity` to opt out. As with other task options, `null` and `undefined` select the default. Set `forgetIdentity` from authenticated application context for tenant and user quotas. Unstamped submissions share a single tenant quota. A user quota requires a stamped user.
+
+Handle `TaskEnqueueCapacityError` where the application calls `enqueue()` or `enqueueOnce()`. Its `code` is `TASK_ENQUEUE_CAPACITY` and `limit` names the first exhausted bound. A rejected item has no receipt, task ID or state-change event. A matching live receipt is still recoverable when the queue is full. `pendingStats()` reads cluster-wide pending depth, charged input bytes and oldest pending age. `tasks_enqueue_capacity_rejections_total{limit}` counts refusals per process. Existing `postgres_cleanup_runs_total`, `postgres_cleanup_rows_total` and `postgres_cleanup_duration_seconds` report cleanup progress with `store="tasks"`.
+
 ## PostgreSQL task list errors
 
 A failed task returned by `tasks.list()` exposes its error name, message, scalar code and any boolean flags for truncation or serialization failure. To read the stored diagnostic stack in an operator view, pass `includeStack: true`. The same option returns a saved cause when the runner used `serializeErrorCause: true`. Existing rows support both views.

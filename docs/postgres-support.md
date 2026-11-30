@@ -268,7 +268,7 @@ server for every store.
 | Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), and sequence `last_used_at`. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
 | Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
-| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, and the `<table>_receipts` table for `enqueueOnce()` receipts. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
+| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers for atomic queue limits. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
 

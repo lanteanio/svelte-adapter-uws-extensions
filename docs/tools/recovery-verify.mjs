@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import Redis from 'ioredis';
+import { pendingCounts } from '../../src/postgres/_task-capacity.js';
 import { decodeSortedSetMember, decodeStreamFields } from '../../src/shared/replay-envelope.js';
 
 const bytes = readFileSync(new URL('../persistence.v1.json', import.meta.url));
@@ -41,7 +42,7 @@ export function validateConfig(config) {
 		});
 		if (Boolean(stores.replay) !== Boolean(stores['replay-sequence'])) fail('incomplete_restore_group');
 		if (Boolean(stores['aggregate-generations']) !== Boolean(stores['aggregate-marks'])) fail('incomplete_restore_group');
-		if (Boolean(stores.tasks) !== Boolean(stores['task-receipts'])) fail('incomplete_restore_group');
+		if (Boolean(stores.tasks) !== Boolean(stores['task-receipts']) || Boolean(stores.tasks) !== Boolean(stores['task-pending'])) fail('incomplete_restore_group');
 		if (new Set(['dead-letter', 'dead-letter-erasure', 'dead-letter-tenants'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(['alarms', 'alarm-generations', 'alarm-executions'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(Object.values(stores)).size !== Object.keys(stores).length) fail('overlapping_tables');
@@ -117,6 +118,16 @@ export async function verifyPostgres(client, specs, remaining = () => {}) {
 						OR n.issued IS NULL OR n.issued < 1 OR n.issued > 340282366920938463463374607431768211455
 						OR m.oldest < 1 OR m.newest > n.issued) AS broken`);
 			check(result, 'aggregate-generations', 'issuance_authority', !resultRow.broken);
+		}
+		if (valid.has('tasks') && valid.has('task-pending')) {
+			remaining();
+			const tasks = sqlName(specs.find(item => item.id === 'tasks').table);
+			const counters = sqlName(specs.find(item => item.id === 'task-pending').table);
+			const { rows: [state] } = await query(`WITH expected AS (${pendingCounts(tasks)}), required AS (
+				SELECT * FROM expected UNION ALL SELECT 'g',0,0 WHERE NOT EXISTS (SELECT 1 FROM expected WHERE scope='g'))
+				SELECT EXISTS(SELECT 1 FROM required r FULL JOIN ${counters} c USING(scope)
+				WHERE r.n IS DISTINCT FROM c.records OR r.bytes IS DISTINCT FROM c.input_bytes) AS broken`);
+			check(result, 'tasks', 'pending_capacity', !state.broken);
 		}
 		if (valid.has('replay') && valid.has('replay-sequence')) {
 			remaining();

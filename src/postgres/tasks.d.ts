@@ -156,6 +156,14 @@ export interface TaskRunnerOptions {
 	 * @default 262144 (256KB)
 	 */
 	maxPayloadBytes?: number;
+	/** Maximum queued rows in this table. Defaults to 100000. Infinity disables the limit. */
+	maxPending?: number;
+	/** Maximum queued rows per trusted tenant, with one shared bucket for unstamped rows. Defaults to Infinity. */
+	maxPendingPerTenant?: number;
+	/** Maximum queued rows per trusted tenant and user pair. Defaults to Infinity. */
+	maxPendingPerUser?: number;
+	/** Maximum UTF-8 bytes of pending task inputs. Defaults to 268435456. */
+	maxPendingBytes?: number;
 	/**
 	 * Persist `error.cause` alongside name/message/stack/code on a failed
 	 * task. Off by default: handlers routinely attach config-bearing causes
@@ -367,6 +375,9 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	 */
 	enqueueOnce(name: string, options: TaskEnqueueOnceOptions): Promise<TaskEnqueueReceipt>;
 
+	/** Cluster-wide queue depth, retained input bytes and age of the oldest pending task in seconds. */
+	pendingStats(): Promise<{ pending: number; inputBytes: number; oldestAgeSeconds: number }>;
+
 	/**
 	 * Read the live receipt for a tenant, task name and idempotency key from
 	 * the primary. Resolves null when none is visible, including after expiry
@@ -485,6 +496,14 @@ export class TaskFenceLostError extends Error {
 	code: 'TASK_FENCE_LOST';
 	taskId: string;
 	taskName: string;
+}
+
+export type TaskEnqueueCapacityLimit = 'maxPending' | 'maxPendingPerTenant' | 'maxPendingPerUser' | 'maxPendingBytes';
+export class TaskEnqueueCapacityError extends Error {
+	constructor(limit: TaskEnqueueCapacityLimit);
+	name: 'TaskEnqueueCapacityError';
+	code: 'TASK_ENQUEUE_CAPACITY';
+	limit: TaskEnqueueCapacityLimit;
 }
 
 /**

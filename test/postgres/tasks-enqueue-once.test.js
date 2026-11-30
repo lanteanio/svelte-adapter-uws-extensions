@@ -9,8 +9,16 @@ afterEach(() => { for (const runner of runners.splice(0)) runner.destroy(); vi.u
 function create(client, options = {}) {
 	const runner = createTaskRunner(client, { recoveryInterval: 0, cleanupInterval: 0, dispatchInterval: 0, ...options }); runners.push(runner); return runner;
 }
-const receiptStatement = (config) => String(config?.text ?? config).trimStart().startsWith('WITH receipt AS (');
-const receiptRead = (config) => String(config?.text ?? config).includes('dedup_expires_at > floor');
+const receiptStatement = config => config?.name?.startsWith('tasks_receipt_') && !receiptRead(config);
+const receiptRead = config => config?.name?.startsWith('tasks_receipt_read_');
+function observeQueries(client, observe) {
+	const connect = client.connect.bind(client), query = client.query.bind(client);
+	client.query = (config, ...rest) => observe(config, () => query(config, ...rest));
+	client.connect = async () => {
+		const tx = await connect();
+		return { ...tx, query: (config, ...rest) => observe(config, () => tx.query(config, ...rest)) };
+	};
+}
 const lost = () => Object.assign(new Error('Connection terminated unexpectedly'), {});
 
 describe('enqueueOnce', () => {
@@ -124,13 +132,12 @@ describe('enqueueOnce', () => {
 		const runner = create(client);
 		await runner.ready();
 		const old = await runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k', input: 'old', dedupTtlMs: 1000 });
-		const query = client.query.bind(client);
-		client.query = async (config, ...rest) => {
-			const result = await query(config, ...rest);
+		observeQueries(client, async (config, execute) => {
+			const result = await execute();
 			// The expiry passes between the blocked insert and its read.
 			if (receiptStatement(config) && result.rows.length === 0) vi.setSystemTime(5_000_000 + 1000);
 			return result;
-		};
+		});
 		const fresh = await runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k', input: 'new' });
 		expect(fresh.taskId).not.toBe(old.taskId);
 		expect(client._getTaskRows().size).toBe(2);
@@ -140,12 +147,11 @@ describe('enqueueOnce', () => {
 		const client = mockPgClient();
 		const runner = create(client);
 		await runner.ready();
-		const query = client.query.bind(client);
 		let statements = 0;
-		client.query = async (config, ...rest) => {
+		observeQueries(client, (config, execute) => {
 			if (receiptStatement(config)) { statements++; return { rows: [], rowCount: 0 }; }
-			return query(config, ...rest);
-		};
+			return execute();
+		});
 		const error = await runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k' }).catch((e) => e);
 		expect(error).toBeInstanceOf(TaskEnqueueUnsettledError);
 		expect(error).toMatchObject({ code: 'TASK_ENQUEUE_UNSETTLED', tenantId: null, taskName: 'send', idempotencyKey: 'k' });
@@ -273,12 +279,11 @@ describe('enqueueOnce erasure owner', () => {
 describe('enqueueOnce reply loss', () => {
 	async function setup(onReceipt, onRead) {
 		const client = mockPgClient();
-		const query = client.query.bind(client);
-		client.query = async (config, ...rest) => {
-			if (receiptStatement(config) && onReceipt) return onReceipt(() => query(config, ...rest));
-			if (receiptRead(config) && onRead) return onRead(() => query(config, ...rest));
-			return query(config, ...rest);
-		};
+		observeQueries(client, (config, execute) => {
+			if (receiptStatement(config) && onReceipt) return onReceipt(execute);
+			if (receiptRead(config) && onRead) return onRead(execute);
+			return execute();
+		});
 		const runner = create(client);
 		await runner.ready();
 		return { client, runner };
@@ -342,7 +347,7 @@ describe('enqueueOnce reply loss', () => {
 describe('enqueue receipt schema', () => {
 	it('adds the receipts table, its checks and indexes as tasks version 5 without changing versions 1 to 4', () => {
 		const versions = postgresMigrations({ store: 'tasks' });
-		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5]);
+		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
 		expect(versions[4].statements[0]).toBe('CREATE TABLE IF NOT EXISTS svti_tasks_receipts (scope TEXT NOT NULL, svti_tasks_id UUID NOT NULL, input TEXT NOT NULL, identity_version INTEGER, tenant_id TEXT, user_id TEXT, created_at BIGINT NOT NULL, dedup_expires_at BIGINT NOT NULL, PRIMARY KEY (scope))');
 		expect(versions[4].statements.slice(-2)).toEqual([
 			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_rcpt_expiry ON svti_tasks_receipts (dedup_expires_at)',

@@ -52,6 +52,32 @@ if (!version) throw new Error('Testing entry has no readable owning package vers
 process.stdout.write(version);
 `);
 		expect(run(process.execPath, ['version-consumer.mjs'], work)).toBe(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+		writeFileSync(join(work, 'task-consumer.mjs'), `
+import assert from 'node:assert/strict';
+import { createTaskRunner, TaskEnqueueCapacityError } from 'svelte-adapter-uws-extensions/postgres/tasks';
+import { mockPgClient } from 'svelte-adapter-uws-extensions/testing';
+const tasks = createTaskRunner(mockPgClient(), { maxPending: 2, maxPendingPerUser: 1, maxPendingBytes: 128,
+  forgetIdentity: () => ({ tenantId: 'demo', userId: 'authenticated-user' }),
+  recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0 });
+const published = [];
+async function enqueueJob(input) {
+  try {
+    const id = await tasks.enqueue('simulate-work', { input });
+    published.push(await tasks.counts());
+    return { id };
+  } catch (error) {
+    if (error instanceof TaskEnqueueCapacityError) return { code: error.code, limit: error.limit };
+    throw error;
+  }
+}
+try {
+  assert.equal(typeof (await enqueueJob({ duration: 1 })).id, 'string');
+  assert.deepEqual(await enqueueJob({ duration: 1 }), { code: 'TASK_ENQUEUE_CAPACITY', limit: 'maxPendingPerUser' });
+  assert.equal(published.length, 1);
+  assert.equal((await tasks.list()).length, 1);
+} finally { tasks.destroy(); }
+`);
+		run(process.execPath, ['task-consumer.mjs'], work);
 		writeFileSync(join(work, 'consumer.ts'), `
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
@@ -59,6 +85,7 @@ import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
 import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
+import { createTaskRunner, TaskEnqueueCapacityError, type TaskEnqueueCapacityLimit } from 'svelte-adapter-uws-extensions/postgres/tasks';
 import { createForgetJobStore, type RedisForgetJobStore } from 'svelte-adapter-uws-extensions/redis/forget-jobs';
 import { createForgetJobStore as createPgForgetJobStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
 import type { PgClient, PostgresStoreStatus } from 'svelte-adapter-uws-extensions/postgres';
@@ -96,6 +123,11 @@ platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 1 }]);
 declare const redis: RedisClient;
 const erasureJobs: RedisForgetJobStore = createForgetJobStore(redis);
 declare const jobPgClient: PgClient;
+const cappedRunner = createTaskRunner(jobPgClient, { maxPending: 8, maxPendingPerTenant: 4, maxPendingPerUser: 2, maxPendingBytes: 1048576 });
+const pressure: Promise<{ pending: number; inputBytes: number; oldestAgeSeconds: number }> = cappedRunner.pendingStats();
+const capacityLimit: TaskEnqueueCapacityLimit = new TaskEnqueueCapacityError('maxPending').limit;
+// @ts-expect-error Pending-row limits are numeric.
+createTaskRunner(jobPgClient, { maxPending: '8' });
 const pgGenerations: PgAggregateGenerationStore = createAggregateGenerationStore(jobPgClient, { namespace: 'consumer', maxTopics: 10, autoMigrate: false });
 const aggregateGenerationStore: RedisAggregateGenerationStore = pgGenerations;
 void aggregateGenerationStore.issueErasure().then(token => aggregateGenerationStore.advanceGeneration('topic', token));

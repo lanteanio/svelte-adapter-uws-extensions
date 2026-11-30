@@ -84,6 +84,15 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		await expect(reader.query('DELETE FROM svti_tasks')).rejects.toMatchObject({ code: '25006' });
 		const restored = createPgClient({ connectionString: connection('recovery_restored'), autoShutdown: false });
 		try {
+			const restoredTasks = createTaskRunner(restored, { autoMigrate: false, maxPending: 1, cleanupInterval: 0, dispatchInterval: 0, recoveryInterval: 0 });
+			try {
+				expect(await restoredTasks.pendingStats()).toMatchObject({ pending: 1, inputBytes: 4 });
+				await expect(restoredTasks.enqueue('work')).rejects.toMatchObject({ code: 'TASK_ENQUEUE_CAPACITY', limit: 'maxPending' });
+			} finally { restoredTasks.destroy(); }
+			expect(report.postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_capacity', ok: true });
+			await restored.query("UPDATE svti_tasks_pending SET input_bytes=0 WHERE scope='g'");
+			expect((await runVerification(config, { postgres: reader })).postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_capacity', ok: false });
+			await restored.query("UPDATE svti_tasks_pending SET input_bytes=4 WHERE scope='g'");
 			const resumed = createAggregateGenerationStore(restored, { namespace: 'archive', autoMigrate: false });
 			expect(await resumed.readGeneration('private-aggregate')).toEqual(reset);
 			expect(await resumed.advanceGeneration('private-aggregate', pending)).toEqual(pending);

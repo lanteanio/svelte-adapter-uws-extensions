@@ -113,12 +113,20 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 	});
 
 	it('returns the committed receipt when the reply to a committed statement is lost', async () => {
-		const query = client.query.bind(client);
 		const lossy = Object.create(client);
-		lossy.query = async (config, ...rest) => {
-			const result = await query(config, ...rest);
-			if (String(config?.text ?? '').trimStart().startsWith('WITH receipt AS (')) throw new Error('Connection terminated unexpectedly');
-			return result;
+		lossy.connect = async () => {
+			const tx = await client.connect();
+			const query = tx.query.bind(tx);
+			let receipt = false;
+			return {
+				...tx,
+				async query(config, ...rest) {
+					const result = await query(config, ...rest);
+					if (config?.name?.startsWith('tasks_receipt_')) receipt = true;
+					if (receipt && config === 'COMMIT') throw new Error('Connection terminated unexpectedly');
+					return result;
+				}
+			};
 		};
 		const r = runner({}, lossy);
 		const receipt = await r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k' });
@@ -138,7 +146,7 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			attempt = r.enqueueOnce('send', submission).catch((error) => error);
 			let pid;
 			await waitFor(async () => {
-				const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%${RECEIPTS}%' AND pid <> pg_backend_pid()`);
+				const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT pg_advisory_xact_lock_shared(%' AND pid <> pg_backend_pid()`);
 				pid = rows[0]?.pid;
 				return pid !== undefined;
 			});
@@ -199,7 +207,7 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			// An uncommitted insert of the same scope holds the enqueue after it took its shared identity lock.
 			await blocker.query(`INSERT INTO ${RECEIPTS} (scope, svti_tasks_id, input, created_at, dedup_expires_at) VALUES ($1, gen_random_uuid(), 'null', 1, 2)`, [JSON.stringify(['ta', 'send', 'k'])]);
 			enqueued = r.enqueueOnce('send', submission);
-			await waitFor(async () => (await client.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH receipt AS%' AND pid <> pg_backend_pid()`)).rows.length > 0);
+			await waitFor(async () => (await client.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH gate AS MATERIALIZED%' AND pid <> pg_backend_pid()`)).rows.length > 0);
 			let settled = false;
 			purged = r.purgeUser('ta', 'u').finally(() => { settled = true; });
 			await wait(200);

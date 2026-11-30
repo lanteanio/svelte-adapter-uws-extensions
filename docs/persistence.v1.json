@@ -140,7 +140,8 @@
 				"attempts": "integer",
 				"created_at": "timestamp with time zone",
 				"updated_at": "timestamp with time zone",
-				"user_id": "text"
+				"user_id": "text",
+				"pending_input_bytes": "bigint"
 			},
 			"indexColumns": [
 				[
@@ -153,6 +154,13 @@
 					"updated_at"
 				]
 			],
+			"restoreGroup": "postgres-tasks"
+		},
+		{
+			"id": "task-pending",
+			"table": "svti_tasks_pending",
+			"columns": { "scope": "text", "records": "bigint", "input_bytes": "bigint" },
+			"indexColumns": [["scope"]],
 			"restoreGroup": "postgres-tasks"
 		},
 		{
