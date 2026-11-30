@@ -18,7 +18,9 @@ The store implements `begin`, `renew`, `claim`, `complete`, `fail`, `abandon`,
 intent before `begin` resolves. Independent processes share the same table;
 row locks and a fresh database clock make each transition atomic. Lease expiry
 permits another run to claim the job. Until takeover, the existing run may
-renew or settle it even after expiry. A replaced run changes nothing.
+renew or settle it even after expiry. A replaced run's renewal, completion or
+failure leaves the job with its new owner. Calling `abandon` as a nonholder
+requests cancellation of the run that currently holds the lease.
 
 Cancellation immediately nulls the raw user id, audit hash and cascade while
 allowing the holder to stop or finish already completed work. An abandonment

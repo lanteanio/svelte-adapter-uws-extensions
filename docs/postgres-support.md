@@ -343,6 +343,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | --- | --- |
 | Replay events `svti_replay` and counters `svti_replay_seq` | SELECT, INSERT, UPDATE, DELETE |
 | Jobs `svti_jobs` | SELECT, INSERT, UPDATE, DELETE |
+| Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
 | Tasks `svti_tasks` and enqueue receipts `svti_tasks_receipts` | SELECT, INSERT, UPDATE, DELETE |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
 | Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges` and scope counts `svti_dead_letter_scopes` | SELECT, INSERT, UPDATE, DELETE |
@@ -351,7 +352,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Alarm executions `svti_alarms_executions` | SELECT, INSERT, UPDATE, DELETE |
 | Migration ledger `svti_schema_migrations` | SELECT |
 
-Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs and
+Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs, erasure intents and
 dead letters. Substitute configured names and grant only the stores in use.
 Replay and dead-letter cleanup select rows with `FOR UPDATE SKIP LOCKED`, so
 `UPDATE` is required even though their public event operations insert and delete

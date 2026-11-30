@@ -138,10 +138,14 @@ export function createForgetJobStore(client, options = {}) {
 			return result;
 		});
 	}
-	let stopped = false, maintenance = null;
+	let stopped = false, maintaining = false;
 	const tick = () => {
-		if (stopped || maintenance) return;
-		maintenance = call(async tx => prune(tx, await databaseNow(tx))).catch(() => { if (!stopped) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE); }).finally(() => { maintenance = null; });
+		if (stopped || maintaining) return;
+		maintaining = true;
+		// An external pool can ignore the abort signal and keep its checkout
+		// pending. Release the latch only when the checkout and transaction settle.
+		call(async tx => prune(tx, await databaseNow(tx)), { released() { maintaining = false; } })
+			.catch(() => { if (!stopped) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE); });
 	};
 	let timer;
 	let off = () => {};

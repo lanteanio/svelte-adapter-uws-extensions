@@ -182,6 +182,35 @@ it('emits no eviction event when insufficient capacity rolls the deletion back',
 		expect(records.filter(record => record.event === 'forget.job-evicted')).toHaveLength(0);
 	} finally { dispose(); }
 });
+it('holds one maintenance checkout across repeated ticks after its caller deadline', async () => {
+	let tick, deadline;
+	setRuntimeEnv({ timers: {
+		setInterval(cb) { tick = cb; return { unref() {} }; }, clearInterval() {},
+		set(cb, ms) { if (ms === 10000) deadline = cb; return {}; }, clear() {}
+	} });
+	const releaseCheckout = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	let checkouts = 0, releases = 0;
+	const wrapped = { pool: { async connect() {
+		checkouts++;
+		entered.resolve();
+		await releaseCheckout.promise;
+		return { release() { releases++; } };
+	} } };
+	create({ autoMigrate: false }, wrapped);
+	tick();
+	await entered.promise;
+	deadline();
+	await new Promise(resolve => setImmediate(resolve));
+	for (let n = 0; n < 3; n++) tick();
+	await new Promise(resolve => setImmediate(resolve));
+	expect(checkouts).toBe(1);
+	releaseCheckout.resolve();
+	await expect.poll(() => releases).toBe(1);
+	tick();
+	await expect.poll(() => checkouts).toBe(2);
+});
+
 it('reports idle maintenance failure without backend details and retries the next pass', async () => {
 	const records = [], dispose = setOperationalEventSink(record => records.push(record)); let tick, fail = true, passes = 0;
 	setRuntimeEnv({ timers: { setInterval(callback) { tick = callback; return { unref() {} }; }, clearInterval() {} } });

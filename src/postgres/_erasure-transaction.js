@@ -48,7 +48,7 @@ export async function erasureTransaction(client, ready, operation, options = {})
 		// timeout does not discard a later, successfully confirmed commit.
 		try { options.committed?.(result); } catch { /* diagnostics do not refuse committed work */ }
 		return result;
-	})();
+	})().finally(() => options.released?.());
 	try { return await Promise.race([work, expired]); }
 	finally { clearTimer(timer); }
 }
