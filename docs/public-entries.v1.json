@@ -282,6 +282,14 @@
 			"status": "Supported API"
 		},
 		{
+			"path": "./postgres/aggregate-generations",
+			"goal": "Share aggregate reset generations across workers",
+			"backend": "Postgres",
+			"heading": "Right to erasure (`live.forget` durable layer)",
+			"prerequisites": "Postgres 16+ and migrated generation tables",
+			"status": "Supported API"
+		},
+		{
 			"path": "./postgres/forget-jobs",
 			"goal": "Persist erasure intents and resume shared steps",
 			"backend": "Postgres",

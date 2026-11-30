@@ -3,12 +3,20 @@ export function schemaExpression(source) {
 	if (source == null) return 'none';
 	const input = String(source);
 	const tokens = [];
-	const lexer = /\s+|::(?:text|bigint|integer|character varying|double precision)(?:\[\])?|>=|<=|<>|!=|=|>|<|\(|\)|\[|\]|,|'(?:''|[^'])*'|[a-zA-Z_][a-zA-Z0-9_]*|\d+/gy;
+	const lexer = /\s+|::(?:text|numeric|bigint|integer|character varying|double precision)(?:\[\])?|>=|<=|<>|!=|=|>|<|\(|\)|\[|\]|,|'(?:''|[^'])*'|[a-zA-Z_][a-zA-Z0-9_]*|\d+/gy;
 	let offset = 0, match;
 	while (offset < input.length) {
 		lexer.lastIndex = offset; match = lexer.exec(input);
 		if (!match) return null;
 		offset = lexer.lastIndex;
+		// PostgreSQL adds ::numeric to integral constants in numeric checks.
+		// Only normalize a literal cast. A cast on a column or expression can
+		// change the constraint's meaning and must not validate as the original.
+		if (match[0] === '::numeric') {
+			const last = tokens.at(-1);
+			const literal = last === ')' && tokens.at(-3) === '(' ? tokens.at(-2) : last;
+			if (!/^(?:[0-9]+|'[0-9]+')$/.test(literal ?? '')) return null;
+		}
 		if (/^\s|^::/.test(match[0])) continue;
 		tokens.push(match[0].startsWith("'") ? match[0] : match[0].toLowerCase());
 	}

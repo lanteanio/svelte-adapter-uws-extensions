@@ -4,7 +4,7 @@ import { postgresMigrations } from '../../src/postgres/migrations.js';
 import { schemaFor } from '../../src/postgres/_schema.js';
 
 const manifest = JSON.parse(readFileSync(new URL('../../docs/postgres-schema.v1.json', import.meta.url), 'utf8'));
-const stores = ['replay', 'idempotency', 'jobs', 'tasks', 'dead-letter', 'alarm-store', 'forget-jobs'];
+const stores = ['replay', 'idempotency', 'jobs', 'tasks', 'dead-letter', 'alarm-store', 'forget-jobs', 'aggregate-generations'];
 
 describe('PostgreSQL schema inventory', () => {
 	it('derives every store and version-store list from the migration declarations', () => {

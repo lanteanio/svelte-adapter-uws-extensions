@@ -48,6 +48,7 @@ import { createTaskRunner } from '../../src/postgres/tasks.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { createDeadLetter as createPgDeadLetter } from '../../src/postgres/dead-letter.js';
+import { createAggregateGenerationStore as createPgAggregateGenerationStore } from '../../src/postgres/aggregate-generations.js';
 import { createForgetJobStore as createPgForgetJobStore } from '../../src/postgres/forget-jobs.js';
 import { postgresMigrations, migrate, validateSchema } from '../../src/postgres/migrations.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -335,6 +336,9 @@ const cases = [
 	['createDeadLetter', (o) => createPgDeadLetter(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['TTLms', 'ttlMs'],
 		[[{ autoMigrate: 1 }, 'postgres dead-letter: autoMigrate must be true or false']],
 		[{ breaker: null }, { metrics: null }]],
+	['createAggregateGenerationStore', (o) => createPgAggregateGenerationStore(pg, { namespace: 'agg', ...o }), ['maxTopic', 'maxTopics'],
+		[[{ maxTopics: 0 }, 'postgres aggregate generations: maxTopics must be an integer >= 1'], [{ autoMigrate: 'false' }, 'postgres aggregate generations: autoMigrate must be true or false']],
+		[{ maxTopics: 1 }, { autoMigrate: false }]],
 	['createForgetJobStore', (o) => createPgForgetJobStore(pg, { autoMigrate: false, ...o }), ['automigrate', 'autoMigrate'],
 		[[{ autoMigrate: 'false' }, 'postgres forget jobs: autoMigrate must be true or false']],
 		[{ max: null }, { max: 1 }]],

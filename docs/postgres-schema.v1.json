@@ -136,6 +136,22 @@
 				"version 2: status, released lease, cancellation ownership and privacy constraints"
 			],
 			"rollbackLimit": "Stop erasure workers and preserve intents, cancellation ownership, sequence and migration ledger together. Reconcile erasures and external steps before resuming restored work."
+		},
+		{
+			"subpath": "postgres/aggregate-generations",
+			"tables": [
+				"svti_aggregate_generations",
+				"svti_aggregate_generations_marks"
+			],
+			"restoreTogether": true,
+			"initialization": "first store operation or ready()",
+			"ready": true,
+			"changeClass": "new store",
+			"additions": [
+				"version 1: namespace issuance authority, retained topic count and per-topic high-water marks",
+				"version 2: unsigned 128-bit issuance and mark bounds, nonnegative topic count"
+			],
+			"rollbackLimit": "Keep both tables and the ledger together. After a restore that could reuse an issued sequence or an earlier topic mark, start under a new namespace on every worker."
 		}
 	],
 	"ledger": {

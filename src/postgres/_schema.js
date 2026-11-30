@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
-const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs' };
+const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs', 'aggregate-generations': 'svti_aggregate_generations' };
 const text = (name, required = false) => [name, 'text', required];
 const timestamp = (name, required = false, fallback) => [name, 'timestamp with time zone', required, fallback];
 const json = (name) => [name, 'jsonb', false];
@@ -41,6 +41,19 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 		main.primary = [primary]; main.additions = ['request_id', 'traceparent', 'tracestate', 'user_id'];
 		main.indexes = [index('user', ['user_id']), index('running_fence', ['fence_expires_at'], "status = 'running'"), index('terminal_updated', ['updated_at'], "status IN ('committed', 'failed')")];
 		main.checks = [check('status', "status = 'pending' OR status = 'running' OR status = 'committed' OR status = 'failed'"), check('attempts', 'attempts >= 0')];
+	} else if (store === 'aggregate-generations') {
+		const maximum = "'340282366920938463463374607431768211455'::numeric";
+		main.columns = [text('namespace', true), ['issued', 'numeric(39,0)', true], ['topic_count', 'bigint', true]];
+		main.primary = ['namespace'];
+		main.privileges = ['SELECT', 'INSERT', 'UPDATE'];
+		main.checks = [check('issued', 'issued >= 1 AND issued <= ' + maximum), check('count', 'topic_count >= 0')];
+		schema.tables.push({
+			name: table + '_marks',
+			columns: [text('namespace', true), ['topic', 'bytea', true], ['mark', 'numeric(39,0)', true]],
+			primary: ['namespace', 'topic'], indexes: [], additions: [],
+			checks: [check('mark', 'mark >= 1 AND mark <= ' + maximum)],
+			privileges: ['SELECT', 'INSERT', 'UPDATE']
+		});
 	} else if (store === 'forget-jobs') {
 		main.columns = [text('job_key', true), text('id', true), ['sequence', 'bigint', true, 'serial'], ['created_order', 'bigint', true],
 			text('user_id_hash'), text('tenant_id'), text('user_id'), text('cascade'), ['shared','text',false,"'[]'::text"], text('status',true),

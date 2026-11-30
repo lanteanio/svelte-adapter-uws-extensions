@@ -11,6 +11,9 @@ it('accepts PostgreSQL formatting and constant IN rendering', () => {
 	expect(schemaExpression("(status = ANY (ARRAY['committed'::text, 'failed'::text]))")).toBe(schemaExpression("status IN ('committed', 'failed')"));
 });
 it('rejects unrecognized operators and trailing expressions', () => {
+	expect(schemaExpression("mark > (1)::numeric AND mark <= '100'::numeric")).toBe(schemaExpression("mark > 1 AND mark <= '100'"));
+	expect(schemaExpression('mark::numeric > 1')).toBe(null);
+	expect(schemaExpression('(mark)::numeric > 1')).toBe(null);
 	expect(schemaExpression('a + b')).toBe(null);
 	expect(schemaExpression("status = 'running'; SELECT 1")).toBe(null);
 });

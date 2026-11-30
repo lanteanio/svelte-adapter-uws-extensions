@@ -208,6 +208,14 @@ it('requires PostgreSQL task rows and their enqueue receipts together', () => {
 	}
 });
 
+it('requires PostgreSQL aggregate counters and high-water marks together', () => {
+	const stores = { 'aggregate-generations': 'counters', 'aggregate-marks': 'marks' };
+	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores } })).not.toThrow();
+	for (const [id, table] of Object.entries(stores)) {
+		expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: { [id]: table } } })).toThrow('incomplete_restore_group');
+	}
+});
+
 it('requires PostgreSQL alarm rows, retained generation authority and executions together', () => {
 	const all = { alarms: 'svti_alarms', 'alarm-generations': 'svti_alarms_generations', 'alarm-executions': 'svti_alarms_executions' };
 	expect(() => validateConfig({ schemaVersion: 1, postgres: { stores: all } })).not.toThrow();

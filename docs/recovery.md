@@ -18,6 +18,7 @@ describes upgrade and initialization behavior.
 | Redis replay | Sorted-set or stream buffer, sequence, epoch, last-use and producer idempotency keys for each topic, plus the topic registry and seed state | Restore a topic's epoch with its sequence. An absent epoch means zero. |
 | Jobs and tasks | Complete rows, serial sequences where used, ownership/fence state, and any application result cache | Stop old workers and reconcile effects that completed outside the database. |
 | Idempotency and sessions | Results/session records, expiry and erasure indexes | Reapply erasures and revocations newer than the backup; reconcile pending owners. |
+| Aggregate reset generations | PostgreSQL namespace counters, retained topic marks and migration ledger | Restore together. Switch every worker to a fresh namespace if a restored counter or mark could predate acknowledged work. |
 | Alarms | Schedule, metadata and all retained generation authority; PostgreSQL also needs its migration ledger | Preserve watermarks for deleted and pending topics; reconcile executed callbacks before enabling due work. |
 | Dead letters | Records, ordered index, tenant accounting, ID authority and erasure tombstones; PostgreSQL `svti_dead_letter`, `svti_dead_letter_purges` and `svti_dead_letter_scopes` together | Reapply later erasures before redelivery; old writers must not resume without fence support. |
 | Lock fence counters | `lock-fences:` counters, together with each protected resource's accepted-fence history | Never restore a counter below a fence its resource accepted; set a lagging counter to at least that fence before fenced writers resume. See [monotonic fencing](./distributed-locks.md#monotonic-fencing). |
@@ -87,6 +88,7 @@ must be lowercase SQL identifiers. Replay requires both event and sequence table
 dead letters require `dead-letter`, `dead-letter-erasure` and `dead-letter-tenants` together; tasks
 require `tasks` and `task-receipts` together; alarms
 require the `alarms`, `alarm-generations` and `alarm-executions` tables together.
+Aggregate reset generations require `aggregate-generations` and `aggregate-marks` together.
 Redis keyPrefix is the client prefix. The optional prefixes map replaces each
 family's store-level prefix, including empty strings.
 
@@ -134,7 +136,7 @@ primary; advertised endpoints must be reachable.
 
 PostgreSQL checks table presence, column types, valid index leading columns,
 serial counters, replay sequence authority, dead-letter scope counts, alarm generation
-authority and retained alarm execution authority using bigint-safe comparisons.
+authority, retained alarm execution authority and aggregate issuance counters against their topic counts and high-water marks using exact integer comparisons.
 It takes one repeatable-read snapshot. It does not certify every constraint,
 partial-index predicate, row payload or external side effect.
 

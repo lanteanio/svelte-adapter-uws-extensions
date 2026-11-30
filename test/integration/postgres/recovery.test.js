@@ -8,6 +8,7 @@ import { createReplay } from '../../../src/postgres/replay.js';
 import { createJobQueue } from '../../../src/postgres/jobs.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createAggregateGenerationStore } from '../../../src/postgres/aggregate-generations.js';
 import { createForgetJobStore } from '../../../src/postgres/forget-jobs.js';
 import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
 import { createAlarmStore } from '../../../src/postgres/alarm-store.js';
@@ -35,6 +36,10 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		await cache.ready(); await (await cache.acquire('private-key', 600)).commit({ value: 3 });
 		dlq = createDeadLetter(source, { cleanupInterval: 0 });
 		await dlq.add({ webhookId: 'delivery', topic: 'private-room', event: 'message', data: { value: 4 }, attempts: 1, error: 'failure' });
+		const aggregates = createAggregateGenerationStore(source, { namespace: 'archive' });
+		const reset = await aggregates.issueErasure();
+		await aggregates.advanceGeneration('private-aggregate', reset);
+		const pending = await aggregates.issueErasure();
 		erasures = createForgetJobStore(source);
 		await erasures.begin({ id: 'opaque-job', runId: 'owner', leaseMs: 60000, userId: 'private-erasure-user', userIdHash: 'private-hash', tenantId: 'acme', cascade: true, shared: ['durable'] });
 		await erasures.abandon({ id: 'opaque-job' });
@@ -71,14 +76,22 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		}));
 		expect(report.ok, JSON.stringify(report)).toBe(true);
 		expect(Object.keys(report.postgres.observations)).toHaveLength(manifest.postgres.length);
-		const stores = ['replay', 'jobs', 'tasks', 'idempotency', 'dead-letter', 'alarm-store', 'forget-jobs'];
+		const stores = ['replay', 'jobs', 'tasks', 'idempotency', 'dead-letter', 'alarm-store', 'forget-jobs', 'aggregate-generations'];
 		expect(Number(report.postgres.observations['schema-migrations'].rows)).toBe(stores.reduce((sum, store) => sum + postgresMigrations({ store }).length, 0));
 		expect(report.postgres.checks).toContainEqual({ scope: 'dead-letter', name: 'scope_counts', ok: true });
 		expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_authority', ok: true });
-		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key|private-erasure-user|private-hash/);
+		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key|private-erasure-user|private-hash|private-aggregate/);
 		await expect(reader.query('DELETE FROM svti_tasks')).rejects.toMatchObject({ code: '25006' });
 		const restored = createPgClient({ connectionString: connection('recovery_restored'), autoShutdown: false });
 		try {
+			const resumed = createAggregateGenerationStore(restored, { namespace: 'archive', autoMigrate: false });
+			expect(await resumed.readGeneration('private-aggregate')).toEqual(reset);
+			expect(await resumed.advanceGeneration('private-aggregate', pending)).toEqual(pending);
+			expect((await resumed.issueErasure()).sequence).toBe('3');
+			expect(report.postgres.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: true });
+			await restored.query("UPDATE svti_aggregate_generations SET issued = 1 WHERE namespace = 'archive'");
+			expect((await runVerification(config, { postgres: reader })).postgres.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: false });
+			await restored.query("UPDATE svti_aggregate_generations SET issued = 3 WHERE namespace = 'archive'");
 			const restoredJobs = createForgetJobStore(restored, { autoMigrate: false });
 			try {
 				expect(await restoredJobs.renew({ id: 'opaque-job', runId: 'owner', leaseMs: 1000 })).toBe('cancelled');

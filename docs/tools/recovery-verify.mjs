@@ -40,6 +40,7 @@ export function validateConfig(config) {
 			return { ...spec, table };
 		});
 		if (Boolean(stores.replay) !== Boolean(stores['replay-sequence'])) fail('incomplete_restore_group');
+		if (Boolean(stores['aggregate-generations']) !== Boolean(stores['aggregate-marks'])) fail('incomplete_restore_group');
 		if (Boolean(stores.tasks) !== Boolean(stores['task-receipts'])) fail('incomplete_restore_group');
 		if (new Set(['dead-letter', 'dead-letter-erasure', 'dead-letter-tenants'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(['alarms', 'alarm-generations', 'alarm-executions'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
@@ -105,6 +106,17 @@ export async function verifyPostgres(client, specs, remaining = () => {}) {
 					check(result, spec.id, 'serial_sequence_authority', max === null || (BigInt(state.last_value) + (state.is_called ? 1n : 0n)) > BigInt(max));
 				}
 			}
+		}
+		if (valid.has('aggregate-generations') && valid.has('aggregate-marks')) {
+			const namespaces = sqlName(specs.find(item => item.id === 'aggregate-generations').table);
+			const marks = sqlName(specs.find(item => item.id === 'aggregate-marks').table);
+			const { rows: [resultRow] } = await query(`SELECT EXISTS (
+				SELECT 1 FROM ${namespaces} n FULL JOIN
+					(SELECT namespace, count(*) AS topics, min(mark) AS oldest, max(mark) AS newest FROM ${marks} GROUP BY namespace) m
+					USING (namespace) WHERE n.namespace IS NULL OR n.topic_count IS DISTINCT FROM coalesce(m.topics, 0)
+						OR n.issued IS NULL OR n.issued < 1 OR n.issued > 340282366920938463463374607431768211455
+						OR m.oldest < 1 OR m.newest > n.issued) AS broken`);
+			check(result, 'aggregate-generations', 'issuance_authority', !resultRow.broken);
 		}
 		if (valid.has('replay') && valid.has('replay-sequence')) {
 			remaining();

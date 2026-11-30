@@ -85,6 +85,10 @@
 			"types": "./src/postgres/replay.d.ts",
 			"default": "./src/postgres/replay.js"
 		},
+		"./postgres/aggregate-generations": {
+			"types": "./src/postgres/aggregate-generations.d.ts",
+			"default": "./src/postgres/aggregate-generations.js"
+		},
 		"./postgres/forget-jobs": {
 			"types": "./src/postgres/forget-jobs.d.ts",
 			"default": "./src/postgres/forget-jobs.js"

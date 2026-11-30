@@ -30,23 +30,13 @@
  */
 
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { MAX_SEQUENCE, DEFAULT_MAX_TOPICS, checkNamespace, checkTopic, issuedSequence, storeError } from '../shared/aggregate-generation.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { createReplicatedWriter } from '../shared/replicated-writer.js';
-
-/** The largest unsigned 128-bit integer; issuance refuses past it. */
-const MAX_SEQUENCE = '340282366920938463463374607431768211455';
-
-const NAMESPACE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const SEQUENCE_PATTERN = /^(0|[1-9][0-9]{0,38})$/;
-
-/** Longest topic accepted, in UTF-16 units; a hash field per topic is kept forever. */
-const MAX_TOPIC_LENGTH = 1024;
-
-const DEFAULT_MAX_TOPICS = 100_000;
 
 /** Decimal helpers shared by the scripts. ARGV[1] is always the largest sequence. */
 const LUA_DECIMAL = `
@@ -164,17 +154,6 @@ const SCRIPT_ERRORS = {
 };
 
 /**
- * @param {string} code
- * @param {string} message
- * @param {unknown} [cause]
- */
-function storeError(code, message, cause) {
-	const error = new Error('aggregate generation store: ' + message, cause === undefined ? undefined : { cause });
-	/** @type {any} */ (error).code = code;
-	return error;
-}
-
-/**
  * Rethrow a script's error reply with its code, any other failure as it is;
  * either way without the arguments of the script call, which are the
  * namespace's keys and the erasure token.
@@ -223,10 +202,7 @@ const validateOptions = defineOptions({
 export function createAggregateGenerationStore(client, options) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
-	const namespace = options.namespace;
-	if (typeof namespace !== 'string' || !NAMESPACE_PATTERN.test(namespace)) {
-		throw new Error('aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens, got ' + describeValue(namespace));
-	}
+	const namespace = checkNamespace(options.namespace);
 	const maxTopics = options.maxTopics ?? DEFAULT_MAX_TOPICS;
 	if (options.durability !== undefined && options.durability !== 'replicated') {
 		throw new Error(`aggregate generation store: durability must be 'replicated' or undefined, got ${describeValue(options.durability)}`);
@@ -250,13 +226,6 @@ export function createAggregateGenerationStore(client, options) {
 
 	/** @param {string} sequence */
 	const token = (sequence) => Object.freeze({ namespace, sequence });
-
-	/** @param {unknown} topic */
-	function checkTopic(topic) {
-		if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH) {
-			throw new TypeError('aggregate generation store: topic must be a non-empty string of at most ' + MAX_TOPIC_LENGTH + ' characters');
-		}
-	}
 
 	// Under `replicated` every operation goes out in a pipeline on a connection
 	// of the store's own, through the writer the replay buffers use: the script,
@@ -343,13 +312,7 @@ export function createAggregateGenerationStore(client, options) {
 		 */
 		async advanceGeneration(topic, erasure) {
 			checkTopic(topic);
-			if (erasure === null || typeof erasure !== 'object') throw storeError('INVALID', 'the erasure token must be an object');
-			const { namespace: tokenNamespace, sequence } = erasure;
-			if (tokenNamespace !== namespace) throw storeError('NAMESPACE', 'the erasure token belongs to another namespace');
-			if (typeof sequence !== 'string' || !SEQUENCE_PATTERN.test(sequence) || sequence === '0'
-				|| (sequence.length === MAX_SEQUENCE.length && sequence > MAX_SEQUENCE)) {
-				throw storeError('INVALID', 'the erasure sequence must be a canonical decimal between 1 and 2^128-1');
-			}
+			const sequence = issuedSequence(namespace, erasure);
 			const reply = await run(ADVANCE_SCRIPT, [counterKey, marksKey], [MAX_SEQUENCE, topic, sequence, maxTopics, replicatedFlag],
 				(r) => Number(r[1]) === 1);
 			return token(String(reply[0]));

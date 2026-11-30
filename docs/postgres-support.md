@@ -13,6 +13,7 @@ The supported server floor and the local integration baseline are PostgreSQL 16.
 | `postgres` | 16 | Ordinary PostgreSQL connection/pool access. |
 | `postgres/replay` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
 | `postgres/dead-letter` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
+| `postgres/aggregate-generations` | 16 | Primary connection, row locks and durable WAL commits. See [aggregate reset generations](aggregate-generations.md). |
 | `postgres/forget-jobs` | 16 | Row locks, transaction advisory locks and serial sequence access; deployment migrations or schema creation for automatic initialization. |
 | `postgres/alarm-store` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
 | `postgres/idempotency` | 16 | Table/index access; schema creation privileges when automatic initialization is enabled. |
@@ -322,7 +323,7 @@ const jobs = createJobQueue(runtime, { autoMigrate: false });
 await postgresReadiness(runtime, [jobs]);
 ```
 
-`store` is one of `replay`, `idempotency`, `jobs`, `tasks`, `forget-jobs`, `dead-letter` or
+`store` is one of `replay`, `idempotency`, `jobs`, `tasks`, `forget-jobs`, `aggregate-generations`, `dead-letter` or
 `alarm-store`; `table` defaults to the documented store table. Keep the same
 table names and `search_path` in deployment and runtime. Grant the runtime role
 schema USAGE and required table DML, plus USAGE or UPDATE on serial sequences;
@@ -343,6 +344,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | --- | --- |
 | Replay events `svti_replay` and counters `svti_replay_seq` | SELECT, INSERT, UPDATE, DELETE |
 | Jobs `svti_jobs` | SELECT, INSERT, UPDATE, DELETE |
+| Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
 | Tasks `svti_tasks` and enqueue receipts `svti_tasks_receipts` | SELECT, INSERT, UPDATE, DELETE |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |

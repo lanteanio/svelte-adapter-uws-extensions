@@ -387,6 +387,37 @@
 			],
 			"serialColumn": "sequence",
 			"restoreGroup": "postgres-forget-jobs"
+		},
+		{
+			"id": "aggregate-generations",
+			"table": "svti_aggregate_generations",
+			"columns": {
+				"namespace": "text",
+				"issued": "numeric(39,0)",
+				"topic_count": "bigint"
+			},
+			"indexColumns": [
+				[
+					"namespace"
+				]
+			],
+			"restoreGroup": "postgres-aggregate-generations"
+		},
+		{
+			"id": "aggregate-marks",
+			"table": "svti_aggregate_generations_marks",
+			"columns": {
+				"namespace": "text",
+				"topic": "bytea",
+				"mark": "numeric(39,0)"
+			},
+			"indexColumns": [
+				[
+					"namespace",
+					"topic"
+				]
+			],
+			"restoreGroup": "postgres-aggregate-generations"
 		}
 	],
 	"redis": [
