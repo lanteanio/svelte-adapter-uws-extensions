@@ -997,16 +997,38 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				commands.zadd(key, score, member);
 				return String(score);
 			},
-			zrangebylex(key, min, max, limit, offset = 0, count = -1) {
-				const compare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
-				const result = (sortedSets.get(key) ?? []).map(entry => String(entry.member)).filter(member => {
-					const lo = min === '-' ? 1 : compare(member, min.slice(1));
-					const hi = max === '+' ? -1 : compare(member, max.slice(1));
-					return (lo > 0 || (lo === 0 && min[0] === '[')) && (hi < 0 || (hi === 0 && max[0] === '['));
-				});
-				return result.slice(Number(offset), Number(count) < 0 ? undefined : Number(offset) + Number(count));
+			zrangebylex(key, min, max, ...limit) {
+				return lexMembers(key, min, max, false, limit);
+			},
+			zrevrangebylex(key, max, min, ...limit) {
+				return lexMembers(key, min, max, true, limit);
+			},
+			zlexcount(key, min, max) {
+				return lexMembers(key, min, max, false, []).length;
 			}
 		};
+
+		function lexMembers(key, min, max, reverse, limit) {
+			function bound(value) {
+				if (value === '-' || value === '+') return value;
+				if (typeof value !== 'string' || (value[0] !== '[' && value[0] !== '(')) throw new Error('ERR min or max not valid string range item');
+				return { bytes: Buffer.from(value.slice(1)), inclusive: value[0] === '[' };
+			}
+			const lower = bound(min), upper = bound(max);
+			const result = [];
+			for (const { member } of sortedSets.get(key) ?? []) {
+				const bytes = Buffer.from(String(member));
+				const lo = lower === '-' ? 1 : lower === '+' ? -1 : bytes.compare(lower.bytes);
+				const hi = upper === '+' ? -1 : upper === '-' ? 1 : bytes.compare(upper.bytes);
+				if ((lo > 0 || (lo === 0 && lower.inclusive)) && (hi < 0 || (hi === 0 && upper.inclusive))) result.push(String(member));
+			}
+			if (reverse) result.reverse();
+			if (!limit.length) return result;
+			if (limit.length !== 3 || String(limit[0]).toUpperCase() !== 'LIMIT') throw new Error('ERR syntax error');
+			const offset = Number(limit[1]), count = Number(limit[2]);
+			if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(count)) throw new Error('ERR value is not an integer or out of range');
+			return offset < 0 ? [] : result.slice(offset, count < 0 ? undefined : offset + count);
+		}
 
 		function luaServer() {
 			return interpreter ??= createMockLua((name, args) => {

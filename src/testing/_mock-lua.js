@@ -121,6 +121,11 @@ export function createMockLua(command) {
 		local original = tonumber
 		tonumber = function(v, base) local n = original(v, base); if n then return n + 0.0 end end
 		unpack = table.unpack
+		-- The paging index uses the binary representation of a Redis double.
+		struct = {pack = function(format, value)
+			if format ~= '>d' then error('unsupported Redis struct format') end
+			return string.pack('>d', value)
+		end}
 		cjson = {decode = _decode, encode = _encode, null = _null}
 		redis = {
 			call = _command, error_reply = function(e) return {err = e} end,
