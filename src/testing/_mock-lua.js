@@ -17,6 +17,7 @@ export function createMockLua(command) {
 	const { lua, lauxlib, lualib, to_luastring: bytes } = fengari;
 	const L = lauxlib.luaL_newstate();
 	const compiled = new Map();
+	let registering = false;
 	const jsonNull = {};
 	for (const [name, open] of [['_G', lualib.luaopen_base], ['string', lualib.luaopen_string], ['table', lualib.luaopen_table], ['math', lualib.luaopen_math]]) {
 		lauxlib.luaL_requiref(L, bytes(name), open, true);
@@ -95,6 +96,7 @@ export function createMockLua(command) {
 	}
 
 	expose('_command', () => {
+		if (registering) throw new Error('ERR Redis commands are unavailable during library registration');
 		const args = [];
 		for (let i = 1; i <= lua.lua_gettop(L); i++) {
 			const type = lua.lua_type(L, i);
@@ -171,6 +173,7 @@ export function createMockLua(command) {
 			return 0;
 		}
 		try {
+			registering = true;
 			lua.lua_getglobal(L, bytes('redis'));
 			lua.lua_pushcfunction(L, register);
 			lua.lua_setfield(L, -2, bytes('register_function'));
@@ -181,6 +184,7 @@ export function createMockLua(command) {
 			close();
 			throw error;
 		} finally {
+			registering = false;
 			lua.lua_settop(L, base);
 			lua.lua_getglobal(L, bytes('redis'));
 			lua.lua_pushnil(L);

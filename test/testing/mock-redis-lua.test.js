@@ -149,3 +149,41 @@ it('executes registry reserve, guarded eviction and orphan probe from the produc
 		expect(await redis.get('buf')).toBe(mutant ? 'residue' : null);
 	}
 });
+
+it('PERSIST cannot resurrect an expired scalar or collection', async () => {
+	let time = 100;
+	setRuntimeEnv({ clock: { wallEpoch: () => time } }, { force: true });
+	const { redis } = mockRedisClient();
+	await redis.set('scalar', 'old', 'PX', 10);
+	await redis.hset('hash', 'field', 'old');
+	await redis.pexpire('hash', 10);
+	time += 20;
+	expect(await redis.eval("return redis.call('PERSIST', KEYS[1])", 1, 'scalar')).toBe(0);
+	expect(await redis.persist('hash')).toBe(0);
+	expect(await redis.get('scalar')).toBeNull();
+	expect(await redis.hkeys('hash')).toEqual([]);
+});
+
+it('refuses Redis commands during library registration and keeps the previous functions and data', async () => {
+	const { redis } = mockRedisClient();
+	await redis.function('LOAD', "#!lua name=first\nredis.register_function('get_value',function() return 7 end)");
+	const failed = "#!lua name=first\nredis.call('SET','side-effect','value'); error('replacement failed')";
+	await expect(redis.function('LOAD', 'REPLACE', failed)).rejects.toThrow('unavailable during library registration');
+	expect(await redis.get('side-effect')).toBeNull();
+	expect(await redis.fcall('get_value', 0)).toBe(7);
+});
+
+it.each(['eval', 'fcall'])('%s publishes after all its writes, including writes before an error', async mode => {
+	const client = mockRedisClient();
+	const { redis } = client;
+	const sub = client.duplicate();
+	const observations = [];
+	sub.on('message', () => observations.push(redis.get('state')));
+	await sub.subscribe('events');
+	const body = "redis.call('PUBLISH', 'events', 'refresh'); redis.call('SET', 'state', ARGV[1]); if ARGV[2] == 'fail' then error('script failed') end";
+	if (mode === 'fcall') await redis.function('LOAD', "#!lua name=atomic\nredis.register_function('atomic_write', function(KEYS, ARGV) " + body + ' end)');
+	const invoke = (...args) => mode === 'eval' ? redis.eval(body, 0, ...args) : redis.fcall('atomic_write', 0, ...args);
+	await invoke('committed', 'ok');
+	await expect(invoke('written before error', 'fail')).rejects.toThrow('script failed');
+	expect(await Promise.all(observations)).toEqual(['committed', 'written before error']);
+});

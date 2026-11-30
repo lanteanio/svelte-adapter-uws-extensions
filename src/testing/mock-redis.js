@@ -186,6 +186,21 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	const functionLibraries = new Map(); // libname -> code
 	const luaLibraries = new Map();
 	let interpreter;
+	let scriptNotifications;
+
+	function runAtomic(invoke) {
+		const pending = [];
+		scriptNotifications = pending;
+		try { return invoke(); }
+		finally {
+			scriptNotifications = undefined;
+			// Redis makes a script's writes visible before subscribers can send
+			// a command in response, even if a later statement in the script fails.
+			for (const deliver of pending) {
+				try { deliver(); } catch { /* a subscriber cannot fail the publisher */ }
+			}
+		}
+	}
 	const registeredFunctions = new Map(); // funcName -> (keys, args) => unknown
 	const evalShapedCommands = new Set(); // defineCommand names: (numKeys, ...keys, ...argv)
 	const scriptDigests = new Map(); // script -> SHA1, the server script cache EVAL fills
@@ -943,6 +958,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 							const payload = d.payload;
 							setTimer(() => { try { msgListener(channel, payload); } catch { /* receiver errors are not the publisher's */ } }, d.delayMs);
 						}
+					} else if (scriptNotifications) {
+						scriptNotifications.push(() => msgListener(channel, message));
 					} else {
 						msgListener(channel, message);
 					}
@@ -951,6 +968,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 			time: timeReply,
 			persist(key) {
+				pruneExpiredString(key);
+				pruneExpiredCollection(key);
 				const expires = store.has(key) ? stringExpiry : collectionExpiry;
 				return expires.delete(key) ? 1 : 0;
 			},
@@ -1113,7 +1132,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const n = Number(numKeys);
 				const keys = rest.slice(0, n);
 				const args = rest.slice(n);
-				return handler(keys, args);
+				return registeredFunctions.has(funcName) ? handler(keys, args) : runAtomic(() => handler(keys, args));
 			},
 
 			// A Redis script runs synchronously across its reads and writes. The
@@ -1142,7 +1161,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				// numeric comparisons and expiry calls. The marker selects the VM;
 				// every statement and every Redis call comes from the source.
 				if (hasLua && /PRESENCE_|SESSION_(?:ADOPT|ERASE|SETTLE)|DLQ_|REPLAY_(?:TOPIC|SEED|CLEAR)_|IDEM_|local v = redis\.call\('GET', KEYS\[1\]\)/.test(script)) {
-					return luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys));
+					return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
@@ -1361,7 +1380,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes("'hget'") && script.includes("'unlink'") && script.includes('current == ours')) {
 					return evalRegistryCompareDelete(args);
 				}
-				if (hasLua) return luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys));
+				if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 				throw new Error('mock-redis: unrecognized eval script');
 			},
 
