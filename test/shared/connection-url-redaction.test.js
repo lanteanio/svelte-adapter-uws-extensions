@@ -276,3 +276,14 @@ describe('connection password delimiters', () => {
 		}
 	});
 });
+
+it('preserves Redis Lua source locations while scrubbing credentials inside the reported detail', () => {
+	const source = ' script: ' + 'c'.repeat(40) + ', on @user_script:12.';
+	const ordinary = 'ERR user_script:12: inconsistent generation authority' + source;
+	expect(redactConnectionUrl(ordinary)).toBe(ordinary);
+	const detail = 'ERR user_script:12: connection failed for worker:credential@cache.internal';
+	const safe = 'ERR user_script:12: connection failed for worker:***@cache.internal';
+	expect(redactConnectionUrl(detail + source)).toBe(safe + source);
+	expect(redactConnectionUrl('ReplyError: ' + detail + source + '\n    at connect (redis://worker:credential@cache/0)'))
+		.toBe('ReplyError: ' + safe + source + '\n    at connect (redis://worker:***@cache/0)');
+});

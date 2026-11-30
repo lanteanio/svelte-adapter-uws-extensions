@@ -205,9 +205,10 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
  *
  * @param {unknown} url
  * @param {PropertyKey} [propertyName] The field carrying this text, when known.
+ * @param {boolean} [insideLuaReport] Prevent nested integration frames from recursing.
  * @returns {string}
  */
-export function redactConnectionUrl(url, propertyName) {
+export function redactConnectionUrl(url, propertyName, insideLuaReport = false) {
 	if (typeof url !== 'string' || url.length === 0) return String(url);
 	// Decode valid JSON strings before looking for schemes, including schemes
 	// whose slashes are escaped. Preserve all other fields and formatting.
@@ -222,6 +223,16 @@ export function redactConnectionUrl(url, propertyName) {
 				return safe === value ? token : JSON.stringify(safe) + (colon ?? '');
 			});
 		} catch { /* free text: use conservative credential boundaries */ }
+	}
+
+	const addressField = typeof propertyName === 'string' &&
+		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
+	// A Redis Lua error includes its SHA and source location. The @ in the
+	// trailer marks a Lua source line. Scan the actual error detail separately
+	// so any connection credentials it contains still receive normal redaction.
+	if (!addressField && !insideLuaReport && url.includes(', on @user_script:')) {
+		const frame = /^((?:[\w.]*Error: )?ERR user_script:\d+: )([^\r\n]*?)( script: [\da-f]{40}, on @user_script:\d+\.)(?=$|\r?\n)/i.exec(url);
+		if (frame) return frame[1] + redactConnectionUrl(frame[2], undefined, true) + frame[3] + redactConnectionUrl(url.slice(frame[0].length), undefined, true);
 	}
 
 	// WHATWG parsing removes these controls even inside schemes and keys.
@@ -258,8 +269,6 @@ export function redactConnectionUrl(url, propertyName) {
 		if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
 		else ranges.push([start, end]);
 	}
-	const addressField = typeof propertyName === 'string' &&
-		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, lastColon = -1, lastQuestion = -1;
 	let socketPath = false, socketQuery = false, socketField = -1, nextAmp = -1;
