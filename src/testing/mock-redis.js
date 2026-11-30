@@ -1082,6 +1082,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes('ORDERED_ALARM_GENERATIONS_V2')) {
 					return evaluateAlarmGeneration(args, { sortedSets, hashes });
 				}
+				if (script.includes('-- DLQ_FENCE_CLOCK')) {
+					const [fence, ttl] = args;
+					pruneExpiredString(fence);
+					const prior = store.get(fence) ?? null;
+					const now = serverNowMs();
+					if (ttl !== undefined) {
+						store.set(fence, String(Math.max(now, Number(prior) || now)));
+						stringExpiry.set(fence, now + Number(ttl));
+					}
+					return [now, prior];
+				}
 				if (script.includes('-- DLQ_ADD')) return evalDeadLetter(numKeys, args, true);
 				if (script.includes('-- DLQ_DROP')) return evalDeadLetter(numKeys, args, false);
 
@@ -2519,6 +2530,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return (rec && typeof rec === 'object' ? topicTenantScope(rec.topic) : null) ?? '';
 			};
 			if (!add) return argv.slice(1).reduce((removed, id) => removed + drop(id), 0);
+			if (numKeys === 8) {
+				const fence = String(args[7]);
+				pruneExpiredString(fence);
+				if (store.has(fence) && Number(store.get(fence)) >= Number(argv[6])) return [null, 0];
+			}
 			if ((hashes.get(tenantKey)?.size ?? 0) !== members(orderKey).length || members(rankKey).length !== members(sizeKey).length) {
 				for (const key of [tenantOrderKey, sizeKey, rankKey]) sortedSets.delete(key);
 				const live = new Set(members(orderKey));

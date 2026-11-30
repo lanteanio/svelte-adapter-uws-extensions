@@ -17,6 +17,35 @@ describe('dead-letter erasure tombstone identity on a real server', () => {
 	beforeEach(async () => { await resetBackendKeys(client); store = createDeadLetter(client, { forgetUserId: byAuthor }); });
 	afterAll(async () => { await resetBackendKeys(client); await client.quit(); });
 
+	it('refuses an older capture whose write reaches Redis after a completed purge', async () => {
+		const reached = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		const redis = {
+			time: () => client.redis.time(),
+			get: key => client.redis.get(key),
+			defineCommand(name, { lua }) {
+				this[name] = async (numKeys, ...args) => {
+					if (lua.startsWith('-- DLQ_ADD')) {
+						reached.resolve();
+						await resume.promise;
+					}
+					return client.redis.eval(lua, numKeys, ...args);
+				};
+			}
+		};
+		const delayed = createDeadLetter({ ...client, redis }, { forgetUserId: byAuthor });
+		const startedAt = monotonicNow();
+		const previous = await store.add(rec('@t/one/orders', 'user', startedAt));
+		const pending = delayed.add(rec('@t/one/orders', 'user', startedAt));
+		try {
+			await reached.promise;
+			expect(await store.purgeUser('one', 'user')).toBe(1);
+			expect(await store.get(previous)).toBeNull();
+		} finally { resume.resolve(); }
+		expect(await pending).toBeNull();
+		expect(await store.count()).toBe(0);
+	});
+
 	it('keeps tenant users and slash-bearing untenanted users apart in both directions', async () => {
 		const startedAt = monotonicNow();
 		await store.purgeUser('one', 'user');

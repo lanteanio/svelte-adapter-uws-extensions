@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis dead-letter capture checks the user's erasure fence in the same operation that writes the record. A capture from before a completed purge can no longer restore the erased payload during the tombstone window.
 - Connection diagnostics redact credentials in Redis addresses without a scheme, including Unix socket query options.
 
 - PostgreSQL dead-letter `summary()` reads its total, per-topic counts and failure-time bounds from one snapshot. They stay consistent when records are added, deleted or expire during the call.

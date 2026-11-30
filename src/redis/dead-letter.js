@@ -130,10 +130,26 @@ local function scope_of(json)
 end
 `;
 
-// ARGV: record json, failedAt, tenant scope, max, ttlMs, expiry cutoff.
+// Read the clock on the node owning the fence. A purge also installs its
+// timestamp here, keeping the latest fence across overlapping calls or a clock step.
+const FENCE_CLOCK = `-- DLQ_FENCE_CLOCK
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local prior = redis.call('GET', KEYS[1])
+if ARGV[1] then
+	redis.call('SET', KEYS[1], math.max(now, tonumber(prior) or now), 'PX', ARGV[1])
+end
+return { now, prior }
+`;
+
+// ARGV: record json, failedAt, tenant scope, max, ttlMs, expiry cutoff, delivery start.
 // Returns { id, records evicted by the max cap }.
 const ADD_SCRIPT = `-- DLQ_ADD
 ${PRELUDE}
+if KEYS[8] then
+	local purge = tonumber(redis.call('GET', KEYS[8]))
+	if purge and purge >= tonumber(ARGV[7]) then return { false, 0 } end
+end
 if redis.call('HLEN', KEYS[4]) ~= redis.call('ZCARD', KEYS[3]) or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6]) then
 	-- Records without a tenant entry (stored by an earlier release) get the
 	-- scope of their stored topic; entries whose record is gone are dropped,
@@ -345,47 +361,25 @@ export function createDeadLetter(client, options = {}) {
 		 * @returns {Promise<string | null>}
 		 */
 		async add(rec) {
-			// One TIME round-trip per add is fine - DLQ adds are a rare error
-			// path. The caller's failedAt is kept for display, clamped to
-			// (0, serverNow]: an implausible stamp (missing, non-finite, <= 0,
-			// or in the server's future) becomes serverNow.
-			const serverNow = await withBreaker(b, serverTime);
-
-			// Forget tombstone (right-to-erasure completeness): if this record's
-			// owning user was purged (live.forget) while this delivery was already
-			// in flight, the purge scan ran BEFORE this capture, so persisting now
-			// would resurrect the erased user's payload past a confirmed erasure.
-			// Drop it instead. The purge time and the delivery start are reconciled
-			// onto the shared Redis SERVER clock: the tombstone stores server time at
-			// purge; the delivery start is serverNow minus the delivery's monotonic
-			// duration (both stamps from THIS delivering process), so the comparison
-			// is immune to inter-instance wall-clock skew - a cross-instance monotonic
-			// startedAt on its own would be meaningless. The round-trip between the
-			// TIME read and monotonicNow() only nudges serverStart slightly earlier,
-			// biasing toward dropping (the GDPR-safe direction). An absent startedAt
-			// -> elapsed 0 -> serverStart = serverNow, so a past purge never drops it
-			// (matches the in-memory store's untraced-start fallback).
+			let fence;
 			if (forgetUserId) {
 				let uid;
 				try { uid = forgetUserId(rec); } catch { uid = undefined; }
 				const tenant = tombstoneTenant(rec.topic);
-				if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) {
-					const tomb = await withBreaker(b, () => redis.get(tombstoneKey(tenant, uid)));
-					if (tomb != null) {
-						const purgeTime = Number(tomb);
-						const elapsed =
-							typeof rec.startedAt === 'number' && Number.isFinite(rec.startedAt)
-								? Math.max(0, monotonicNow() - rec.startedAt)
-								: 0;
-						// Both server timestamps have millisecond precision. Compare
-						// the inferred start in that same precision, conservatively
-						// treating the purge's entire millisecond as in flight.
-						const serverStart = Math.floor(serverNow - elapsed);
-						if (Number.isFinite(purgeTime) && purgeTime >= serverStart) {
-							return null;
-						}
-					}
-				}
+				if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) fence = tombstoneKey(tenant, uid);
+			}
+			let serverNow;
+			let serverStart = 0;
+			if (fence !== undefined) {
+				const [now, previous] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 1, fence));
+				serverNow = Number(now);
+				// Sample elapsed time after the Redis reply so network latency can
+				// only move the inferred start earlier. Compare at millisecond precision.
+				const elapsed = Number.isFinite(rec.startedAt) ? Math.max(0, monotonicNow() - rec.startedAt) : 0;
+				serverStart = Math.floor(serverNow - elapsed);
+				if (previous != null && Number(previous) >= serverStart) return null;
+			} else {
+				serverNow = await withBreaker(b, serverTime);
 			}
 			// Floor to integer ms then clamp, matching the Postgres backend's
 			// LEAST(NULLIF(floor($7), 0), now): a fractional sub-1ms stamp floors
@@ -411,10 +405,12 @@ export function createDeadLetter(client, options = {}) {
 			// drops records at or before the inclusive server-clock cutoff, and
 			// evicts over-cap records from the largest tenant scope. The record
 			// stamps are display data; serverNow is the only expiry reference.
+			const captureKeys = fence === undefined ? keys : [...keys, fence];
 			const [id, evicted] = await withBreaker(b, () => evalCached(
-				redis, ADD_SCRIPT, keys.length, ...keys,
-				json, failedAt, topicTenantScope(rec.topic) ?? '', max, ttlMs, ttlMs > 0 ? serverNow - ttlMs : 0
+				redis, ADD_SCRIPT, captureKeys.length, ...captureKeys,
+				json, failedAt, topicTenantScope(rec.topic) ?? '', max, ttlMs, ttlMs > 0 ? serverNow - ttlMs : 0, serverStart
 			));
+			if (id == null) return null;
 			mAdded?.inc({ topic: mt(rec.topic) });
 			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
 			return String(id);
@@ -518,8 +514,7 @@ export function createDeadLetter(client, options = {}) {
 				// window is the documented residual, sized by `forgetTombstoneMs`).
 				// Server clock (TIME), never the caller's, so add()'s server-clock
 				// comparison is skew-immune.
-				const serverNow = await serverTime();
-				await redis.set(tombstoneKey(tenantId || null, userId), String(serverNow), 'PX', forgetTombstoneMs);
+				await evalCached(redis, FENCE_CLOCK, 1, tombstoneKey(tenantId || null, userId), forgetTombstoneMs);
 
 				const all = await redis.hgetall(recsKey);
 				if (!all) return 0;
@@ -535,8 +530,7 @@ export function createDeadLetter(client, options = {}) {
 					if (uid === userId) ids.push(id);
 				}
 				if (ids.length === 0) return 0;
-				await evalCached(redis, DROP_SCRIPT, keys.length, ...keys, ttlMs, ...ids);
-				return ids.length;
+				return Number(await evalCached(redis, DROP_SCRIPT, keys.length, ...keys, ttlMs, ...ids));
 			});
 		},
 
