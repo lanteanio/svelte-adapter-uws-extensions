@@ -286,7 +286,12 @@ export interface RedisCursorTracker {
 	 */
 	list(topic: string): Promise<CursorEntry[]>;
 
-	/** Record a subscriber's viewport. Malformed rectangles are ignored; zoom defaults to 1. */
+	/**
+	 * Record a subscriber's viewport. Malformed rectangles are ignored; zoom
+	 * defaults to 1. The rect is released when the connection detaches from
+	 * the room or closes, and when a later frame for the room finds its
+	 * subscription gone.
+	 */
 	viewport(ws: any, topic: string, rect: { x: number; y: number; w: number; h: number; zoom?: number }): void;
 	/** Last reported viewport, or null if this subscriber has not reported one. */
 	viewportFor(ws: any, topic: string): { x: number; y: number; w: number; h: number; zoom: number } | null;

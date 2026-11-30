@@ -404,9 +404,9 @@ export function createCursor(client, options = {}) {
 
 	/**
 	 * Release what this tracker keeps for (ws, topic) on the strength of an
-	 * earlier authorization: the granted membership and the relay interest.
-	 * Other rooms are untouched. A roster read bound to the room re-checks its
-	 * own authority before each send.
+	 * earlier authorization: the granted membership, the relay interest and
+	 * the viewport report. Other rooms are untouched. A roster read bound to
+	 * the room re-checks its own authority before each send.
 	 * @param {any} ws
 	 * @param {string} topic
 	 */
@@ -414,7 +414,28 @@ export function createCursor(client, options = {}) {
 		const state = wsState.get(ws);
 		state?.member.delete(topic);
 		unwatchTopic(ws, topic);
-		if (state) dropWsStateIfIdle(ws, state);
+		if (state) {
+			dropViewport(state, topic);
+			dropWsStateIfIdle(ws, state);
+		}
+	}
+
+	/**
+	 * Release this connection's viewport report for one room or (no `topic`)
+	 * for every room, with the reporter count each report holds.
+	 * @param {{ key: string }} state
+	 * @param {string} [topic]
+	 */
+	function dropViewport(state, topic) {
+		const byTopic = subViewport.get(state.key);
+		if (byTopic === undefined) return;
+		if (topic === undefined) {
+			for (const name of byTopic.keys()) dropReporter(name);
+			subViewport.delete(state.key);
+		} else if (byTopic.delete(topic)) {
+			dropReporter(topic);
+			if (byTopic.size === 0) subViewport.delete(state.key);
+		}
 	}
 
 	function watchTopic(ws, topic) {
@@ -514,9 +535,11 @@ export function createCursor(client, options = {}) {
 	 * `cursor-viewport` frame. Outer key is the subscriber's `wsState` key
 	 * (`instanceId:counter`); inner key is the topic. Read by the per-subscriber
 	 * walk, which never culls a subscriber that has not reported a rect (a
-	 * non-reporter is whole-board). Subscriber-keyed: torn down only with the
-	 * subscriber on `remove()` / `clear()` / `destroy()`, never by topic eviction
-	 * or an empty topic.
+	 * non-reporter is whole-board). A rect goes with its room (`detach`, a
+	 * withdrawn tap found by the next frame for the room, `remove()` of the
+	 * topic) or with the subscriber (`remove()` on close, `clear()`,
+	 * `destroy()`), never by topic eviction or an empty topic. A `wsState`
+	 * record that still owns a rect is kept, so its key stays reachable.
 	 * @type {Map<string, Map<string, { x: number, y: number, w: number, h: number, zoom: number }>>}
 	 */
 	const subViewport = new Map();
@@ -527,7 +550,8 @@ export function createCursor(client, options = {}) {
 	 * combined-frame fan-out instead of paying the O(local connections)
 	 * per-subscriber walk for the same bytes. Maintained alongside `subViewport`:
 	 * incremented when a `(subscriber, topic)` rect is first recorded, decremented
-	 * when the subscriber is removed, cleared in `clear()` / `destroy()`.
+	 * once when that rect is released (see `subViewport`), cleared in `clear()` /
+	 * `destroy()`.
 	 * @type {Map<string, number>}
 	 */
 	const topicReporters = new Map();
@@ -797,11 +821,17 @@ export function createCursor(client, options = {}) {
 	 * to - it stays natively subscribed and keeps receiving, but its own
 	 * frames are dropped forever, and only a re-attach recovers, under a
 	 * new identity key.
+	 *
+	 * A viewport report is keyed by the record's key, so a record that still
+	 * owns one is not idle either: dropped, the report would lose the owner
+	 * that releases it, and a later attach would get a new key while close
+	 * found no record to clean up. Each report goes with its room (detach, a
+	 * withdrawn tap) or with the connection.
 	 * @param {any} ws
-	 * @param {{ topics: Set<string>, member: Set<string> }} state
+	 * @param {{ key: string, topics: Set<string>, member: Set<string> }} state
 	 */
 	function dropWsStateIfIdle(ws, state) {
-		if (state.topics.size === 0 && state.member.size === 0) wsState.delete(ws);
+		if (state.topics.size === 0 && state.member.size === 0 && !subViewport.has(state.key)) wsState.delete(ws);
 	}
 
 	/**
@@ -1178,11 +1208,7 @@ export function createCursor(client, options = {}) {
 				// cursor-entry guard below keeps the rect and its reporter from
 				// outliving an explicit single-topic remove. Subscriber-keyed:
 				// removing one topic never touches the subscriber's other topics.
-				const byTopic = subViewport.get(state.key);
-				if (byTopic && byTopic.delete(topic)) {
-					dropReporter(topic);
-					if (byTopic.size === 0) subViewport.delete(state.key);
-				}
+				dropViewport(state, topic);
 
 				if (!state.topics.has(topic)) {
 					dropWsStateIfIdle(ws, state);
@@ -1285,11 +1311,11 @@ export function createCursor(client, options = {}) {
 					dropKeyPending(t, state.key);
 				}
 			} finally {
-				const byTopic = subViewport.get(state.key);
-				if (byTopic) {
-					for (const t of byTopic.keys()) dropReporter(t);
-					subViewport.delete(state.key);
-				}
+				dropViewport(state);
+				// A record dropped and recreated while the close awaited Redis (a
+				// detach, then a report) goes with the connection too.
+				const current = wsState.get(ws);
+				if (current !== undefined && current !== state) dropViewport(current);
 				wsState.delete(ws);
 				stopCleanupTimer();
 			}
@@ -1548,8 +1574,9 @@ export function createCursor(client, options = {}) {
 		 *   filter before they reached the flush scheduler. Always 0 when
 		 *   `minMove` is 0 (the default).
 		 * - `viewportsReported`: current count of subscribers with a recorded
-		 *   viewport rect. 0 when viewport culling is off or no subscriber has
-		 *   reported a rect yet.
+		 *   viewport rect, including rects recorded while culling is off. A
+		 *   rect is released when its room is detached, when a later frame for
+		 *   the room finds the subscription gone, and with the connection.
 		 * - `perSubscriberFlushes`: lifetime count of flushes that took the
 		 *   per-subscriber walk (viewport culling / backpressure) instead of the
 		 *   shared combined frame. NOT reset by clear()/destroy().

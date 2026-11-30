@@ -57,6 +57,7 @@ async function command(connection, action, fields = {}) {
 	return reply;
 }
 const move = (connection, topic, x) => connection.socket.send(JSON.stringify({ type: 'cursor', topic, data: { x, y: 0 } }));
+const report = (connection, topic) => connection.socket.send(JSON.stringify({ type: 'cursor-viewport', topic, rect: { x: 0, y: 0, w: 10, h: 10 } }));
 function positions(connection, topic) {
 	return connection.frames.filter((frame) => frame.topic === '__cursor:' + topic && ['update', 'bulk'].includes(frame.event))
 		.flatMap((frame) => frame.event === 'bulk' ? frame.data : [frame.data]);
@@ -93,6 +94,7 @@ async function fixture() {
 					if (data.action === 'raw-unsubscribe') ws.unsubscribe('__cursor:' + topic);
 					else if (data.action === 'revoke-room') platform.unsubscribe(ws, topic);
 					else if (data.action === 'attach') await cursor.attach(ws, topic, platform);
+					else if (data.action === 'detach') cursor.detach(ws, topic, platform);
 					// Sent on the actor's own socket, so it is handled after every
 					// earlier actor frame; the move it makes for the marker, which
 					// still holds its tap, reaches the observer after them too.
@@ -109,7 +111,7 @@ async function fixture() {
 						await readGate.entered.promise;
 					} else if (data.action === 'release-snapshot') { readGate.release.resolve(); await parkedRead; }
 					else if (data.action !== 'state') throw new Error('Unknown control');
-					platform.send(ws, 'control', 'control', { ref: data.ref, tap: ws.isSubscribed('__cursor:' + topic) });
+					platform.send(ws, 'control', 'control', { ref: data.ref, tap: ws.isSubscribed('__cursor:' + topic), reports: cursor.stats().viewportsReported });
 				} catch (error) { platform.send(ws, 'control', 'control', { ref: data.ref, error: error.code || error.name }); }
 			}
 		} });
@@ -163,6 +165,28 @@ it('does not announce a revoked socket that never moved', async () => {
 	const joined = observer.frames.filter((frame) => frame.event === 'join' && frame.data?.user?.id === 'actor');
 	expect(joined).toEqual([]);
 	expect((await cursor.list(topic)).some((entry) => entry.user.id === 'actor')).toBe(false);
+});
+
+it('releases a spectator\'s viewport report on every detach across attach cycles', async () => {
+	const { topic, actor } = await fixture();
+	for (let i = 0; i < 3; i++) {
+		if (i > 0) expect((await command(actor, 'attach')).tap).toBe(true);
+		report(actor, topic);
+		// The control frame follows the report on the same socket.
+		expect((await command(actor, 'state')).reports).toBe(1);
+		const reply = await command(actor, 'detach');
+		expect(reply).toMatchObject({ tap: false, reports: 0 });
+	}
+});
+
+it('releases a viewport report when the room is revoked without a call into the tracker', async () => {
+	const { topic, actor } = await fixture();
+	report(actor, topic);
+	expect((await command(actor, 'state')).reports).toBe(1);
+	await command(actor, 'revoke-room');
+	// The next frame for the room finds the tap gone and releases the report.
+	report(actor, topic);
+	expect((await command(actor, 'state')).reports).toBe(0);
 });
 
 it('sends no roster from a real backend read in flight when the tap is withdrawn', async () => {
