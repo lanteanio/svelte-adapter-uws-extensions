@@ -243,9 +243,8 @@ describe('onError callbacks', () => {
 
 it('removes Redis command arguments before the erasure job store rejects', async () => {
 	const client = mockRedisClient('erasure-report:');
-	const refusal = commandRefusal('evalsha');
-	vi.spyOn(client.redis, 'evalsha').mockRejectedValue(refusal);
-	vi.spyOn(client.redis, 'eval').mockRejectedValue(refusal);
+	const refusal = commandRefusal('eval');
+	client.redis.eval = async () => { throw refusal; };
 	const store = track(createForgetJobStore(client));
 	const error = await store.begin({ id: 'intent', runId: 'run', leaseMs: 1000, userId: TOKEN, userIdHash: 'digest',
 		tenantId: null, cascade: true, shared: [] }).catch(cause => cause);
