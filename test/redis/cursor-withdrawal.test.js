@@ -199,6 +199,22 @@ describe('roster reads stop with the room', () => {
 		expect(platform.sent).toEqual([]);
 	});
 
+	it('stops a snapshot when sending its catalog withdraws the tap', async () => {
+		const { cursor, client, platform, ws } = setup();
+		await cursor.attach(ws, 'board', platform);
+		await seed(client);
+		platform.reset();
+		const send = platform.send.bind(platform);
+		platform.send = (...args) => {
+			const result = send(...args);
+			if (args[2] === 'catalog') platform.unsubscribe(ws, '__cursor:board');
+			return result;
+		};
+		await cursor.snapshot(ws, 'board', platform);
+		expect(roster(platform).map(frame => frame.event)).toEqual(['catalog']);
+		expect(ws.isSubscribed('__cursor:board')).toBe(false);
+	});
+
 	it('keeps an authorized one-shot read for a socket that never held the tap', async () => {
 		const { cursor, client, platform, ws } = setup();
 		await seed(client);

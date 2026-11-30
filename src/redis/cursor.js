@@ -636,19 +636,20 @@ export function createCursor(client, options = {}) {
 			if (members) {
 				for (const ws of members) {
 					const pending = snapshotWaiters.get(ws)?.get(topic);
-					const live = pending === undefined ? [] : [...pending].filter((request) => snapshotCurrent(ws, request));
+					const requests = pending === undefined ? [] : [...pending];
+					const live = requests.filter((request) => snapshotCurrent(ws, request));
 					// Catch-up is a read of the room: only a socket that still holds
 					// the tap gets it, and a withdrawn one is released here instead.
-					// A read that may still send has just checked its own authority.
-					if (live.length === 0 && !isMember(ws, topic)) continue;
 					// An attach waiting for this recovery will read afterwards. A read
 					// already in flight may be stale and must not skip recovery.
 					if (live.length > 0 && !live.some((request) => request.reading)) continue;
-					for (const request of pending || []) request.superseded = true;
-					try {
-						emitTo(ws, '__cursor:' + topic, EVENTS.CATALOG, catalog, platform);
-						emitTo(ws, '__cursor:' + topic, EVENTS.BULK, positions, platform);
-					} catch { /* closed socket */ }
+					const canSend = live.length > 0
+						? () => live.some((request) => snapshotCurrent(ws, request))
+						: () => isMember(ws, topic);
+					sendRoster(ws, topic, catalog, positions, platform, canSend);
+					// A send may start a fresh read. Only supersede the reads this
+					// recovery found when it began delivering to this socket.
+					for (const request of requests) request.superseded = true;
 				}
 			} else if (cursors.some((entry) => !entry.key.startsWith(instanceId + ':'))) {
 				emit('__cursor:' + topic, EVENTS.CATALOG, catalog, platform);
@@ -964,12 +965,16 @@ export function createCursor(client, options = {}) {
 		if (cursors.length === 0) return;
 		const catalog = cursors.map((c) => ({ key: c.key, user: c.user }));
 		const positions = cursors.map((c) => ({ key: c.key, data: c.data }));
+		sendRoster(ws, topic, catalog, positions, platform, () => snapshotCurrent(ws, request));
+	}
+
+	function sendRoster(ws, topic, catalog, positions, platform, canSend) {
 		try {
+			if (!canSend()) return;
 			emitTo(ws, '__cursor:' + topic, EVENTS.CATALOG, catalog, platform);
-			emitTo(ws, '__cursor:' + topic, EVENTS.BULK, positions, platform);
-		} catch {
-			// WebSocket closed before send
-		}
+			// Sending the catalog can synchronously close the socket or withdraw the room.
+			if (canSend()) emitTo(ws, '__cursor:' + topic, EVENTS.BULK, positions, platform);
+		} catch { /* closed socket */ }
 	}
 
 	/** @type {RedisCursorTracker} */

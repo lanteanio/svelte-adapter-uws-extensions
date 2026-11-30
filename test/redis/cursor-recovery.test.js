@@ -271,6 +271,26 @@ describe('cursor relay recovery', () => {
 		expect(watcher.getUserData()[WS_SUBSCRIPTIONS].has('__cursor:board')).toBe(false);
 	});
 
+	it('stops recovery for a watcher detached by the catalog send and finishes the other watcher', async () => {
+		const { cursor, client, platform, reconnect } = setup({ binary: false });
+		const watcher = mockWs({ id: 'watcher' });
+		const other = mockWs({ id: 'other' });
+		await cursor.attach(watcher, 'board', platform);
+		await cursor.attach(other, 'board', platform);
+		await client.redis.hset(client.key('cursor:{board}'), 'peer:1', peerRow());
+		platform.reset();
+		const send = platform.send.bind(platform);
+		platform.send = (...args) => {
+			const result = send(...args);
+			if (args[0] === watcher && args[2] === 'catalog') cursor.detach(watcher, 'board', platform);
+			return result;
+		};
+		reconnect();
+		await flush();
+		expect(platform.sent.filter(frame => frame.ws === watcher).map(frame => frame.event)).toEqual(['catalog']);
+		expect(platform.sent.filter(frame => frame.ws === other).map(frame => frame.event)).toEqual(['catalog', 'bulk']);
+	});
+
 	it('recovers every watched topic once for multiple watchers without clock frames', async () => {
 		const { cursor, client, platform, reconnect } = setup();
 		const watchers = [mockWs({ id: 'one' }), mockWs({ id: 'two' }), mockWs({ id: 'three' })];
