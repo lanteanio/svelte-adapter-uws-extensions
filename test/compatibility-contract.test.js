@@ -14,6 +14,9 @@ const currentIndex = rows.findIndex(row => row.current === 'true');
 const floorFiles = [...new Set(NODE_FLOOR_STATEMENTS.map(statement => statement.file))];
 const readRepo = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
 const change = edit => { const next = structuredClone(rows); edit(next[currentIndex], next); return next; };
+// Whole files are compared as one boolean. An equality assertion on two
+// documents of several thousand lines diffs them line by line when it fails.
+const identical = (actual, expected) => actual === expected;
 const validate = (nextRows, nextPkg = pkg, nextAdapter = adapter, options = {}) => validateCompatibility(nextRows, nextPkg, nextAdapter, { schema, ...options });
 
 // The header the adapter gives its second compatibility file. It has none of
@@ -46,8 +49,8 @@ function adapterDirectory(files) {
 describe('installed adapter compatibility declaration', () => {
 	it('pins the series, installation and peer floor before tests and publication', () => {
 		expect(validate(rows)).toEqual(rows[currentIndex]);
-		expect(replaceBlocks(readme, renderBlocks(rows, pkg))).toBe(readme);
-		expect(replaceBlocks(migration, renderMigrationBlocks(pkg))).toBe(migration);
+		expect(identical(replaceBlocks(readme, renderBlocks(rows, pkg)), readme), 'README.md compatibility blocks are stale').toBe(true);
+		expect(identical(replaceBlocks(migration, renderMigrationBlocks(pkg)), migration), 'MIGRATION.md compatibility blocks are stale').toBe(true);
 		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-compatibility.js');
 		expect(pkg.scripts.pretest).toBe('npm run check');
 		expect(pkg.scripts.prepublishOnly).toBe('node scripts/check-compatibility.js --release && npm run check');
@@ -136,7 +139,7 @@ describe('installed adapter compatibility declaration', () => {
 	it.each(['table', 'install', 'floor'])('detects hand-edited %s content and refuses duplicate or missing ownership markers', name => {
 		const marker = '<!-- compatibility-' + name + ':start -->';
 		const drift = readme.replace(marker, marker + '\nIncorrect hand-maintained version');
-		expect(replaceBlocks(drift, renderBlocks(rows, pkg))).not.toBe(drift);
+		expect(identical(replaceBlocks(drift, renderBlocks(rows, pkg)), drift)).toBe(false);
 		expect(() => replaceBlocks(readme + marker, renderBlocks(rows, pkg))).toThrow('one ordered');
 		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg))).toThrow('one ordered');
 	});
@@ -186,7 +189,7 @@ describe('installed adapter compatibility declaration', () => {
 	it('states the manifest Node floor in every prose and workflow line that names it', () => {
 		const floor = nodeFloor(rows[currentIndex].node);
 		expect(floor).toEqual({ major: '22', minimum: '22.0.0' });
-		for (const name of floorFiles) expect(replaceNodeFloor(name, readRepo(name), floor)).toBe(readRepo(name));
+		for (const name of floorFiles) expect(identical(replaceNodeFloor(name, readRepo(name), floor), readRepo(name)), name + ' states another Node floor').toBe(true);
 		// A manifest floor bump rewrites every statement, including the
 		// minimum-profile CI job and the scheduled crawler's runtime.
 		const bumped = nodeFloor('>=24.0.0');
@@ -251,7 +254,7 @@ describe('installed adapter compatibility declaration', () => {
 		expect(drift.status).toBe(1);
 		expect(drift.stderr).toContain('MIGRATION.md compatibility blocks or Node floor statements are stale');
 		expect(run(['--write']).status).toBe(0);
-		expect(readFileSync(join(fixture, 'MIGRATION.md'), 'utf8')).toBe(migration);
+		expect(identical(readFileSync(join(fixture, 'MIGRATION.md'), 'utf8'), migration)).toBe(true);
 		const contributing = readRepo('CONTRIBUTING.md');
 		writeFileSync(join(fixture, 'CONTRIBUTING.md'), contributing.replace('Install Node 22 or newer', 'Install Node 20 or newer'));
 		const nodeDrift = run([]);
@@ -266,7 +269,7 @@ describe('installed adapter compatibility declaration', () => {
 		expect(readFileSync(join(fixture, 'CONTRIBUTING.md'), 'utf8')).toContain('Install Node 20 or newer');
 		writeFileSync(join(fixture, 'README.md'), readme);
 		expect(run(['--write']).status).toBe(0);
-		expect(readFileSync(join(fixture, 'CONTRIBUTING.md'), 'utf8')).toBe(contributing);
+		expect(identical(readFileSync(join(fixture, 'CONTRIBUTING.md'), 'utf8'), contributing)).toBe(true);
 	}), 30000);
 
 	// An adapter package that ships the given compatibility files and nothing
