@@ -34,12 +34,12 @@ export interface TaskError {
 	 * a live fence, so the terminal write always succeeds.
 	 */
 	truncated?: boolean;
+	unserialisable?: boolean;
 	/**
 	 * Set when the error could not be JSON-encoded at all - a BigInt or
 	 * circular `code`, a throwing accessor. `name`, `message` and a
 	 * stringified `code` are preserved where they could be read.
 	 */
-	unserialisable?: boolean;
 }
 
 export interface TaskRow {

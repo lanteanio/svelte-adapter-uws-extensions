@@ -1314,6 +1314,7 @@ function shapeTaskRow(row, includeStack) {
 		};
 		if (typeof stored.code === 'string' || Number.isFinite(stored.code)) error.code = stored.code;
 		if (stored.truncated === true) error.truncated = true;
+		if (stored.unserialisable === true) error.unserialisable = true;
 	}
 	return {
 		id: row.id,
