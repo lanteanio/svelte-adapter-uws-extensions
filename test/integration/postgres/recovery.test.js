@@ -3,11 +3,12 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import pg from 'pg';
-import { createPgClient } from '../../../src/postgres/index.js';
+import { createPgClient, postgresMigrations } from '../../../src/postgres/index.js';
 import { createReplay } from '../../../src/postgres/replay.js';
 import { createJobQueue } from '../../../src/postgres/jobs.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createForgetJobStore } from '../../../src/postgres/forget-jobs.js';
 import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
 import { createAlarmStore } from '../../../src/postgres/alarm-store.js';
 import { manifest, runVerification, postgresRecoveryConfig, connectPostgresRecovery } from '../../../docs/tools/recovery-verify.mjs';
@@ -20,7 +21,7 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 	const project = PROJECT_NAME;
 	const container = execFileSync('docker', ['compose', '-p', project, '-f', 'test/integration/docker-compose.yml', 'ps', '-q', 'postgres'], { encoding: 'utf8', windowsHide: true }).trim();
 	const config = { schemaVersion: 1, postgres: { stores: Object.fromEntries(manifest.postgres.map(item => [item.id, item.table])) } };
-	let source, reader, replay, tasks, cache, dlq;
+	let source, reader, replay, tasks, cache, dlq, erasures;
 	try {
 		await admin.query('CREATE DATABASE recovery_source');
 		await admin.query('CREATE DATABASE recovery_restored');
@@ -34,6 +35,9 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		await cache.ready(); await (await cache.acquire('private-key', 600)).commit({ value: 3 });
 		dlq = createDeadLetter(source, { cleanupInterval: 0 });
 		await dlq.add({ webhookId: 'delivery', topic: 'private-room', event: 'message', data: { value: 4 }, attempts: 1, error: 'failure' });
+		erasures = createForgetJobStore(source);
+		await erasures.begin({ id: 'opaque-job', runId: 'owner', leaseMs: 60000, userId: 'private-erasure-user', userIdHash: 'private-hash', tenantId: 'acme', cascade: true, shared: ['durable'] });
+		await erasures.abandon({ id: 'opaque-job' });
 		const alarms = createAlarmStore(source); await alarms.ready();
 		await alarms.set('private-room', Date.now() + 60000, { alarmId: 'notify' }, await alarms.nextGeneration('private-room'));
 		const deletedGeneration = await alarms.nextGeneration('private-deleted');
@@ -66,14 +70,20 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 			env: { ...process.env, RECOVERY_POSTGRES_URL: readerUrl.href }
 		}));
 		expect(report.ok, JSON.stringify(report)).toBe(true);
-		expect(Object.keys(report.postgres.observations)).toHaveLength(13);
-		expect(report.postgres.observations['schema-migrations'].rows).toBe('22');
+		expect(Object.keys(report.postgres.observations)).toHaveLength(manifest.postgres.length);
+		const stores = ['replay', 'jobs', 'tasks', 'idempotency', 'dead-letter', 'alarm-store', 'forget-jobs'];
+		expect(Number(report.postgres.observations['schema-migrations'].rows)).toBe(stores.reduce((sum, store) => sum + postgresMigrations({ store }).length, 0));
 		expect(report.postgres.checks).toContainEqual({ scope: 'dead-letter', name: 'scope_counts', ok: true });
 		expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_authority', ok: true });
-		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key/);
+		expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|private-key|private-erasure-user|private-hash/);
 		await expect(reader.query('DELETE FROM svti_tasks')).rejects.toMatchObject({ code: '25006' });
 		const restored = createPgClient({ connectionString: connection('recovery_restored'), autoShutdown: false });
 		try {
+			const restoredJobs = createForgetJobStore(restored, { autoMigrate: false });
+			try {
+				expect(await restoredJobs.renew({ id: 'opaque-job', runId: 'owner', leaseMs: 1000 })).toBe('cancelled');
+				expect((await restoredJobs.get({ id: 'opaque-job' })).userIdHash).toBeNull();
+			} finally { restoredJobs.destroy(); }
 			const restoredAlarms = createAlarmStore(restored, { autoMigrate: false });
 			expect(await restoredAlarms.get('private-deleted')).toBeNull();
 			expect(await restoredAlarms.nextGeneration('private-deleted')).toBe((BigInt(pendingGeneration) + 1n).toString());
@@ -108,7 +118,7 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 			writeFileSync('source/recovery-drill/postgres-report.json', JSON.stringify({ archiveSha256: createHash('sha256').update(dump).digest('hex'), restored: report, corruptAlarm, missingAuthority, partial, stale }, null, 2) + '\n');
 		} finally { await restored.end(); }
 	} finally {
-		replay?.destroy(); tasks?.destroy(); cache?.destroy(); dlq?.destroy?.();
+		erasures?.destroy(); replay?.destroy(); tasks?.destroy(); cache?.destroy(); dlq?.destroy?.();
 		await reader?.end(); await source?.end();
 		await admin.query('DROP DATABASE IF EXISTS recovery_source WITH (FORCE)');
 		await admin.query('DROP DATABASE IF EXISTS recovery_restored WITH (FORCE)');
