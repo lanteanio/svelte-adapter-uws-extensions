@@ -13,6 +13,7 @@ import { mockWs } from '../helpers/mock-ws.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 
@@ -1311,6 +1312,23 @@ describe('redis presence', () => {
 				[...client._hashes.get(client.key('presence:topic:{room}')).keys()]
 			).toEqual([expect.stringMatching(/^__conn:[a-f0-9]{32}:1$/), expect.stringMatching(/^__conn:[a-f0-9]{32}:2$/)]);
 			local.destroy();
+		});
+
+		it('encodes an injected byte-array scope as hexadecimal', async () => {
+			setRuntimeEnv({ rng: { bytes: size => new Uint8Array(size).fill(0xa5) } });
+			let tracker;
+			try {
+				tracker = createPresence(client, {});
+			} finally {
+				resetRuntimeEnv();
+			}
+			try {
+				await tracker.join(mockWs({}), 'room', platform);
+				const keys = [...client._hashes.get(client.key('presence:topic:{room}')).keys()];
+				expect(keys).toEqual(['__conn:' + 'a5'.repeat(16) + ':1']);
+			} finally {
+				tracker.destroy();
+			}
 		});
 
 		it('keeps anonymous memberships distinct across factories sharing one store', async () => {

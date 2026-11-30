@@ -211,7 +211,7 @@ export function createPresence(client, options = {}) {
 	let heartbeatPublishReported = false;
 	let staleCleanedTotal = 0;
 	// Public anonymous keys get their own factory scope, independent of the relay identity.
-	const connectionKeyPrefix = '__conn:' + randomBytes(16).toString('hex') + ':';
+	const connectionKeyPrefix = '__conn:' + Buffer.from(randomBytes(16)).toString('hex') + ':';
 	let connCounter = 0;
 
 	function resolveKey(data) {
@@ -1083,7 +1083,7 @@ export function createPresence(client, options = {}) {
 			const data = withoutReservedNames(selected);
 			// The key is part of every roster object's wire shape, so it must be
 			// resolved from the selected data rather than the raw connection data.
-			// A default-dropped email/session/ip therefore falls back to __conn:N
+			// A default-dropped email/session/ip therefore falls back to an anonymous connection key
 			// instead of leaking as the roster property name. An explicit select is
 			// the deliberate opt-in path for a non-secret custom key.
 			const key = resolveKey(data);
