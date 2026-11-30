@@ -74,7 +74,11 @@ it('exposes independent task and idempotency sweep failures until each sweep rec
 		try {
 			await expect.poll(() => Object.keys(tasks.sweepFailures()).sort()).toEqual(['cleanup', 'dispatch', 'recovery']);
 			await expect.poll(() => idem.sweepFailures().cleanup?.code).toBe('42703');
-			expect(tasks.sweepFailures().dispatch.code).toBe('42703');
+			expect(tasks.sweepFailures().dispatch).toEqual({ name: 'PostgresSweepError', code: '42703' });
+			const snapshot = idem.sweepFailures();
+			expect(snapshot.cleanup).toEqual({ name: 'PostgresSweepError', code: '42703' });
+			snapshot.cleanup.code = 'changed';
+			expect(idem.sweepFailures().cleanup.code).toBe('42703');
 			expect(tasks.status()).toEqual({ state: 'ready', error: null });
 			expect((await tasks.recheck()).state).toBe('failed');
 		} finally {

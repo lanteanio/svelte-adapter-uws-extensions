@@ -32,7 +32,7 @@ import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
 import { randomUuid } from '../shared/runtime.js';
-import { scheduleCleanup } from './_cleanup.js';
+import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -142,7 +142,7 @@ export function createIdempotencyStore(client, options = {}) {
 		client, table, kind: 'idempotency', interval: cleanupInterval, metrics: m,
 		ready: ensureTable, healthy: () => !b || b.isHealthy,
 		success() { b?.success(); delete failedSweeps.cleanup; },
-		failure(error) { failedSweeps.cleanup = error; pgFailure(b, error); },
+		failure(error) { failedSweeps.cleanup = sweepFailureCode(error); pgFailure(b, error); },
 		async work(budget) {
 			while (budget.available) {
 				const limit = budget.limit;
@@ -346,7 +346,7 @@ export function createIdempotencyStore(client, options = {}) {
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
-		sweepFailures: () => ({ ...failedSweeps }),
+		sweepFailures: () => sweepFailureSnapshot(failedSweeps),
 
 		destroy() {
 			cleanup.stop();

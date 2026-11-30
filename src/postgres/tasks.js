@@ -61,7 +61,7 @@ import {
 	deserialiseError,
 	serialiseErrorSafe
 } from './_tasks-errors.js';
-import { scheduleCleanup } from './_cleanup.js';
+import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { startTaskHeartbeat } from './_tasks-heartbeat.js';
 import { createWorkerPool } from './_tasks-worker-pool.js';
 import { createTaskSql, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
@@ -724,7 +724,7 @@ export function createTaskRunner(client, options = {}) {
 	const failedSweeps = {};
 	function reportSweepFailure(sweep, err) {
 		const alreadyReported = Object.hasOwn(failedSweeps, sweep);
-		failedSweeps[sweep] = err;
+		failedSweeps[sweep] = sweepFailureCode(err);
 		if (alreadyReported) return;
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP, { error: err, attributes: { sweep } });
 	}
@@ -1169,7 +1169,7 @@ export function createTaskRunner(client, options = {}) {
 		ready: sql.schema.ready,
 		status: sql.schema.status,
 		recheck: sql.schema.recheck,
-		sweepFailures: () => ({ ...failedSweeps }),
+		sweepFailures: () => sweepFailureSnapshot(failedSweeps),
 
 		async list(listOptions = {}) {
 			const includeStack = listOptions.includeStack;

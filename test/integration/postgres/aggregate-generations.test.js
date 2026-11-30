@@ -32,7 +32,7 @@ describe('PostgreSQL aggregate reset generations', () => {
 		try {
 			const comparison = await store.recheck();
 			expect(comparison.state).toBe('failed');
-			expect(comparison.error.message).toContain(`${table}_marks is missing expected column mark`);
+			expect(comparison.error.message).toContain(`unexpected required column ${table}_marks.hidden_mark`);
 			expect(store.status()).toEqual(comparison);
 		} finally { await a.query(`ALTER TABLE ${table}_marks RENAME COLUMN hidden_mark TO mark`); }
 		expect(await store.recheck()).toEqual({ state: 'ready', error: null });

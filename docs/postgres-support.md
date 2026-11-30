@@ -370,7 +370,7 @@ Every PostgreSQL store exposes `status()` and `recheck()`. Read `status()` freel
 
 `postgresReadiness(client, components)` checks connectivity, initialization and any previously observed store failure. Pass `{ recheck: true }` as its third argument to refresh all selected stores. A component that supplies only `ready()` still uses that method. Ordinary operations keep their existing initialization behavior.
 
-The task runner and idempotency store also expose `sweepFailures()`. This returns a snapshot keyed by sweeps that are currently failing. The task runner tracks `dispatch`, `recovery` and `cleanup`. The idempotency store tracks `cleanup`. Each entry contains the latest error until that sweep completes successfully, including a pass that finds no work. Skipped sweeps keep their preceding state. This accessor uses the work already being performed and issues no catalog queries. An empty object indicates no observed failure streak. The error values include the original database error details.
+The task runner and idempotency store also expose `sweepFailures()`. This returns a snapshot keyed by sweeps that are currently failing. The task runner tracks `dispatch`, `recovery` and `cleanup`. The idempotency store tracks `cleanup`. Each entry contains the fixed name `PostgresSweepError` and the latest five-character SQLSTATE, or `null` when unavailable. The entry clears after that sweep completes successfully, including a pass that finds no work. Skipped sweeps keep their preceding state. This accessor uses the work already being performed and issues no catalog queries. An empty object indicates no observed failure streak. Each call returns fresh objects.
 
 ### Versioned migration behavior
 

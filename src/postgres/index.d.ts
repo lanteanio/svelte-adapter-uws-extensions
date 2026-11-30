@@ -86,6 +86,11 @@ export interface PostgresMigrationOptions extends PostgresSchemaOptions {
 	/** Database execution limit per statement in milliseconds. Positive and finite. @default 30000 */
 	statementTimeoutMs?: number;
 }
+export interface PostgresSweepFailure {
+	name: 'PostgresSweepError';
+	/** Five-character SQLSTATE when the driver supplied one. */
+	code: string | null;
+}
 export interface PostgresStoreStatus {
 	state: 'idle' | 'checking' | 'ready' | 'failed';
 	error: Error | null;

@@ -1,5 +1,19 @@
 import { clearTimer, monotonicNow, randomFloat, setTimer } from '../shared/runtime.js';
 
+// Dashboard snapshots retain only the five-character PostgreSQL status code.
+// Reading the data descriptor avoids invoking an injected error's accessors.
+export function sweepFailureCode(error) {
+	try {
+		const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
+		if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return code;
+	} catch { /* missing, primitive or uninspectable error */ }
+	return null;
+}
+
+export function sweepFailureSnapshot(failures) {
+	return Object.fromEntries(Object.entries(failures).map(([sweep, code]) => [sweep, { name: 'PostgresSweepError', code }]));
+}
+
 const ROW_BUDGET = 1000;
 const PASS_MS = 1000;
 const BATCH_SIZE = 250;

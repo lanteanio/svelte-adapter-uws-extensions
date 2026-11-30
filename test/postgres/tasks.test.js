@@ -998,7 +998,9 @@ describe('postgres tasks sweep failure report', () => {
 		client.connect = () => failing ? Promise.reject(Object.assign(new Error('column \"traceparent\" does not exist'), { code: '42703' })) : connect();
 		client.query = (...args) => {
 			if (!failing) return query(...args);
-			return Promise.reject(Object.assign(new Error('column "traceparent" does not exist'), { code: '42703' }));
+			return Promise.reject(Object.assign(new Error('column "traceparent" does not exist', { cause: new Error('test cause') }), {
+				code: '42703', detail: 'test detail', hint: 'test hint', where: 'test query', extra: { fixture: true }
+			}));
 		};
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const runner = createTaskRunner(client, {
@@ -1017,7 +1019,17 @@ describe('postgres tasks sweep failure report', () => {
 			await cleanup();
 			const records = error.mock.calls.map((call) => registeredRecord(call[0], EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP));
 			expect(records.map((r) => r.attributes.sweep)).toEqual(['dispatch', 'recovery', 'cleanup']);
-			expect(records[0].attributes.error).toEqual({ name: 'Error', code: '42703', message: 'column "traceparent" does not exist' });
+			expect(records[0].attributes.error).toMatchObject({ name: 'Error', code: '42703', message: 'column "traceparent" does not exist' });
+			const snapshot = runner.sweepFailures();
+			expect(snapshot.dispatch).toEqual({ name: 'PostgresSweepError', code: '42703' });
+			snapshot.dispatch.code = 'edited';
+			snapshot.dispatch.extra = 'edited';
+			delete snapshot.recovery;
+			expect(runner.sweepFailures()).toEqual({
+				dispatch: { name: 'PostgresSweepError', code: '42703' },
+				recovery: { name: 'PostgresSweepError', code: '42703' },
+				cleanup: { name: 'PostgresSweepError', code: '42703' }
+			});
 
 			// A success ends the streak; the next failure is reported again.
 			failing = false;

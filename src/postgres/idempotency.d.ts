@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness } from './index.js';
+import type { PostgresStoreReadiness, PostgresSweepFailure } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -40,7 +40,7 @@ export interface PgIdempotencyStore extends PostgresStoreReadiness {
 	/** Await automatic migration, or read-only schema validation with autoMigrate: false. */
 	ready(): Promise<void>;
 	/** Latest cleanup failure while its sweep is failing. A successful pass removes the entry. */
-	sweepFailures(): Partial<Record<'cleanup', unknown>>;
+	sweepFailures(): Partial<Record<'cleanup', PostgresSweepFailure>>;
 	/** Stop the cleanup timer (call on shutdown if not relying on autoShutdown). */
 	destroy(): void;
 }
