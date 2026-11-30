@@ -12,7 +12,13 @@ export interface RedisClientOptions {
 }
 
 export interface RedisClient {
-	/** The underlying ioredis instance. */
+	/**
+	 * The underlying ioredis instance. The error of a refused or aborted
+	 * command carries the command's name in `error.command` and never its
+	 * arguments, which ioredis attaches otherwise: keys, payloads, session
+	 * tokens and, for a refused AUTH, the password. `duplicate()` connections
+	 * behave the same way.
+	 */
 	readonly redis: Redis;
 	/** The key prefix. */
 	readonly keyPrefix: string;

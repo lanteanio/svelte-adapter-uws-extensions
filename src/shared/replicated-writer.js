@@ -25,6 +25,7 @@ import { MAX_REDIS_PIPELINE_COMMANDS } from './caps.js';
 import { ConnectionError } from './errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
+import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { ReplicationTimeoutError } from './replay-helpers.js';
 
 /** A redirect or a transient Cluster state: the script did not run. */
@@ -97,6 +98,7 @@ function messageOf(err) {
  *   once per failure streak
  */
 export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConnectionError = reportClientError }) {
+	keepClientCommandDataOutOfErrors(client);
 	const shared = client.redis;
 	const onCluster = isCluster(shared);
 	const maxAttempts = onCluster && Number.isInteger(shared.options?.maxRedirections) && shared.options.maxRedirections > 0
@@ -158,6 +160,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			} else {
 				conn = client.duplicate(connectionOptions);
 			}
+			// A client the application built may open the duplicate itself.
+			keepCommandDataOutOfErrors(conn);
 			conn.on('error', reportConnectionError);
 			conn.on('ready', () => { connectionFailing = false; });
 			own = conn;
@@ -265,6 +269,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			const template = typeof conn.nodes === 'function' ? conn.nodes('master')[0] : undefined;
 			if (!template || typeof template.duplicate !== 'function') return null;
 			node = template.duplicate({ host, port, keyPrefix: '' });
+			keepCommandDataOutOfErrors(node);
 			node.on('error', reportConnectionError);
 			node.on('ready', () => { connectionFailing = false; });
 			askConnections.set(key, node);
@@ -392,7 +397,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				});
 			} catch (err) {
 				b?.failure(err);
-				throw err;
+				throw withoutCommandData(err);
 			}
 			const didWrite = wrote(outcome.reply);
 			if (didWrite && outcome.waitError) b?.failure(outcome.waitError);
@@ -402,15 +407,15 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 		/**
 		 * Throw unless the WAIT behind the write confirmed it: the WAIT's own
-		 * failure as it is, fewer than `minReplicas` acknowledgements as
-		 * `ReplicationTimeoutError`.
+		 * failure (without the command's arguments), fewer than `minReplicas`
+		 * acknowledgements as `ReplicationTimeoutError`.
 		 *
 		 * @param {ReplicatedOutcome} outcome
 		 * @param {{ inc(): void } | null | undefined} mReplications
 		 * @param {{ inc(): void } | null | undefined} mReplicationTimeouts
 		 */
 		confirm(outcome, mReplications, mReplicationTimeouts) {
-			if (outcome.waitError) throw outcome.waitError;
+			if (outcome.waitError) throw withoutCommandData(outcome.waitError);
 			if (!(outcome.ack >= minReplicas)) {
 				mReplicationTimeouts?.inc();
 				throw new ReplicationTimeoutError(outcome.ack, minReplicas, timeoutMs);

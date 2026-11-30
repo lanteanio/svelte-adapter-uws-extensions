@@ -41,6 +41,7 @@
  * @module svelte-adapter-uws-extensions/redis/cursor
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import {
 	randomBytes,
 	monotonicNow,
@@ -226,6 +227,7 @@ function isShallow(data) {
  * @returns {RedisCursorTracker}
  */
 export function createCursor(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const {
 		maxDataBytes,

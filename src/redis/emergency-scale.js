@@ -27,6 +27,7 @@
  * @module svelte-adapter-uws-extensions/redis/emergency-scale
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 
@@ -152,6 +153,7 @@ export function createEmergencyScaleReader(client, opts) {
  * }}
  */
 export function createEmergencyScaleOps(client) {
+	keepClientCommandDataOutOfErrors(client);
 	const key = client.key(EMERGENCY_KEY);
 	const legacyKey = client.key(LEGACY_EMERGENCY_KEY);
 	const redis = client.redis;

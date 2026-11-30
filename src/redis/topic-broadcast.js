@@ -55,6 +55,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
 import { defineOptions, interval, option } from '../shared/options.js';
 
@@ -133,6 +134,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createTopicBroadcast(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const redis = client.redis;
 	const instanceId = randomBytes(8).toString('hex');
@@ -259,7 +261,7 @@ export function createTopicBroadcast(client, options = {}) {
 			// Failed subscribe: tear down so the next broadcast re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
-			if (typeof options.onError === 'function') { try { options.onError(err); } catch { /* host handler */ } }
+			if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
 			if (!subscribeFailing) {
 				subscribeFailing = true;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBE, { error: err });

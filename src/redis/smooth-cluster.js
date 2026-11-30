@@ -72,6 +72,7 @@ import { createBusValidator, isValidBusTopic } from '../shared/bus-validate.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
@@ -295,6 +296,7 @@ const validateOptions = defineOptions({
  * @param {SmoothClusterOptions} [options]
  */
 export function createSmoothCluster(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	const redis = client.redis;
 	const channel = client.key('smooth:events');
@@ -710,7 +712,7 @@ export function createSmoothCluster(client, options = {}) {
 			// Failed subscribe: tear down so the next relay re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
-			if (typeof options.onError === 'function') { try { options.onError(err); } catch { /* host handler */ } }
+			if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
 			if (!subscribeFailing) {
 				subscribeFailing = true;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBE, { error: err });

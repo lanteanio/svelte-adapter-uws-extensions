@@ -19,6 +19,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay-stream
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -276,6 +277,7 @@ const validateOptions = defineOptions({
  * @returns {import('./replay.js').RedisReplayBuffer}
  */
 export function createStreamReplay(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const { maxSize, ttl, replicated, minReplicas, replicationTimeoutMs, maxDataBytes, localFanoutOnStorageFailure } =
 		parseReplayOptions('redis stream replay', options);

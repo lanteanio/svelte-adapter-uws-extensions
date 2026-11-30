@@ -218,3 +218,43 @@ subscribe connections to `__realtime`: put them there from your `open` hook
 with `platform.subscribe(ws, '__realtime')`, or with the pub/sub bus's
 `hooks.open` when you run both. The PostgreSQL notification bridge publishes no
 `degraded` or `recovered` events.
+
+## What a Redis error carries
+
+ioredis attaches the command a failed reply answers to its error, as
+`error.command = { name, args }`, and gives the error of a refused `AUTH` to
+every command queued behind it. The arguments are keys, payloads, session
+tokens, Lua scripts and, for `AUTH`, the password. `console.error` and
+structured loggers print an error's own properties and its `cause`, so an
+error logged as it arrived would put them in the log.
+
+A connection made by `createRedisClient()` or its `duplicate()` removes the
+arguments as the driver produces the error: `error.command` keeps `{ name }`,
+and the message of an `unknown command` reply, or of ioredis's
+`Command queue state error`, loses the arguments or the reply it repeats. When
+the reply stream cannot be parsed, ioredis fails the queued commands with a
+`ParserError` whose `buffer` holds the raw bytes it was reading, which can be
+any reply's data; `buffer` reads `<redacted>` instead. That holds for every
+module on that client, for `client.redis` used directly, for `'error'`
+listeners and for the `reconnectOnError` option. The error is still the
+driver's own: same class, `name`, `message`, `code` and `stack`.
+
+A client the application built itself, a Redis Cluster or a standalone
+connection, gets the same treatment from the moment it is handed to any store:
+the connection, or for a Cluster every node connection it holds and every one
+it opens later, its subscriber connections and the duplicates it makes to read
+the slot map, and every duplicate a store opens from it. The package sees the
+client only from then on, so an error produced before that, such as one from
+the Cluster's first slot-map read, is as ioredis built it; hand the client to
+the stores before it connects (`lazyConnect: true`) to have every error cut.
+
+The package also applies the cut to the errors it hands over itself, whichever
+client it was given: every `onError` callback (leader, cluster clock,
+clock-skew sampler, CRDT, topic-broadcast and smooth coordinators), the `cause`
+of a `ReplayStorageError`, of `CRDT_RELAY_PENDING`, of an aggregate generation
+store error and of a registry, session or forget-store erasure failure (the
+forget store's `failures` too), and the rejections of the session store,
+`lock.withLock()`, the rate limiters' `consume()` and `peek()`,
+`registry.request()` and the replicated writes of replay buffers and the
+aggregate generation store. When something had to be removed the caller
+receives a copy of the same class, and the original error otherwise.

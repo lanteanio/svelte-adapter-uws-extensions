@@ -30,6 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/webhook-controls
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow } from '../shared/runtime.js';
@@ -286,6 +287,7 @@ const validateRetryBudgetOptions = defineOptions({
  * @param {string} base - the key both Redis keys extend; carries the hash tag
  */
 function createSharedBuckets(client, label, options, base) {
+	keepClientCommandDataOutOfErrors(client);
 	const capacity = options.capacity ?? 100;
 	const refillPerSec = options.refillPerSec ?? 10;
 	const maxKeys = options.maxKeys ?? MAX_KEYS_DEFAULT;
@@ -418,6 +420,7 @@ const validateWebhookBreakerOptions = defineOptions({
  * @param {{ failureThreshold?: number, resetMs?: number, maxKeys?: number, breaker?: object }} [options]
  */
 export function createWebhookBreaker(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateWebhookBreakerOptions(options ?? {});
 	const failureThreshold = options.failureThreshold ?? 5;
 	const resetMs = options.resetMs ?? 30000;

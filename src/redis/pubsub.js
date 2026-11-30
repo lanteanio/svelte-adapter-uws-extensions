@@ -1,3 +1,4 @@
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
@@ -129,6 +130,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createPubSubBus(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const channel = options.channel || 'uws:pubsub';
 	const instanceId = randomBytes(8).toString('hex');

@@ -18,6 +18,7 @@ import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
 import { now } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
+import { cutEchoedData, withoutCommandData } from './command-errors.js';
 
 /** An erasure that could not inspect or remove every in-scope entry.
  * @param {number} removed Confirmed deletions, including work before a later failure.
@@ -70,7 +71,7 @@ export class ReplayStorageError extends Error {
 	constructor(op, cause) {
 		// The cause message can embed a connection DSN (pg auth/SSL failures,
 		// ioredis target errors); redact so the password never reaches logs.
-		super(`replay storage failed during ${op}: ${redactConnectionUrl(cause?.message ?? String(cause))}`);
+		super(`replay storage failed during ${op}: ${redactConnectionUrl(cutEchoedData(String(cause?.message ?? cause)))}`);
 		this.name = 'ReplayStorageError';
 		this.code = 'REPLAY_STORAGE_FAILED';
 		this.op = op;
@@ -88,6 +89,9 @@ export class ReplayStorageError extends Error {
  * @param {any} cause
  */
 function redactCause(cause) {
+	// A Redis error names the command it answers; its arguments are the
+	// payload, the topic keys and the script, and they stay out of the cause.
+	cause = withoutCommandData(cause);
 	if (!cause || typeof cause !== 'object') {
 		return typeof cause === 'string' ? redactConnectionUrl(cause) : cause;
 	}

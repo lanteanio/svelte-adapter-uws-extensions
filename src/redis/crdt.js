@@ -102,6 +102,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { isCluster } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
@@ -214,6 +215,7 @@ const validateOptions = defineOptions({
  * @param {CrdtClusterOptions} [options]
  */
 export function createCrdtCluster(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	const redis = client.redis;
 	const channel = client.key('crdt:events');
@@ -446,7 +448,7 @@ export function createCrdtCluster(client, options = {}) {
 
 	/** Hand a failure to the host's onError, which must not break the relay. */
 	function report(err) {
-		if (typeof options.onError === 'function') { try { options.onError(err); } catch { /* host handler */ } }
+		if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
 	}
 
 	/**
@@ -675,7 +677,9 @@ export function createCrdtCluster(client, options = {}) {
 	/** The rejection while a topic's local edits have not reached the peers, or its replica has not synced with them. */
 	function relayPending(message = 'crdt: local edits to the document have not reached the other instances', cause = lastRelayError) {
 		const err = operationError('CRDT_RELAY_PENDING', message);
-		if (cause !== null) err.cause = cause;
+		// The relay error names the command it answers; its arguments are the
+		// envelope, so the cause handed on carries the command's name only.
+		if (cause !== null) err.cause = withoutCommandData(cause);
 		return err;
 	}
 

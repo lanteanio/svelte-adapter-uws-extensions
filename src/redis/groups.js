@@ -18,6 +18,7 @@
  * @module svelte-adapter-uws-extensions/redis/groups
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { randomBytes, wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, COUNT_SCRIPT } from '../shared/scripts.js';
@@ -203,6 +204,7 @@ const validateOptions = defineOptions({
  * @returns {RedisGroup}
  */
 export function createGroup(client, name, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (!name || typeof name !== 'string') {
 		throw new Error('redis group: name must be a non-empty string');

@@ -27,6 +27,7 @@ import {
 } from './token-bucket-script.js';
 import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency-scale.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option } from '../shared/options.js';
 import { customKeyString } from './_ratelimit-key.js';
@@ -430,6 +431,7 @@ const validateOptions = defineOptions({
  * @returns {RedisRateLimiter}
  */
 export function createRateLimit(client, options) {
+	keepClientCommandDataOutOfErrors(client);
 	if (!options || typeof options !== 'object') {
 		throw new Error('redis ratelimit: options object is required');
 	}
@@ -652,7 +654,8 @@ export function createRateLimit(client, options) {
 				);
 				verdict = { allowed: result[0] === 1, remaining: result[1], resetMs: result[2] };
 			} catch (err) {
-				if (floor === null) throw err;
+				// The refused script call carries the bucket key, which names the client.
+				if (floor === null) throw withoutCommandData(err);
 				mFloor?.inc();
 				if (!warnedStorageFloor) {
 					warnedStorageFloor = true;
@@ -698,7 +701,7 @@ export function createRateLimit(client, options) {
 				);
 				return { allowed: result[0] === 1, remaining: result[1], resetMs: result[2] };
 			} catch (err) {
-				if (floor === null) throw err;
+				if (floor === null) throw withoutCommandData(err);
 				return floor.peek(bk, cost);
 			}
 		},

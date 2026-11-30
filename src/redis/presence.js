@@ -45,6 +45,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import {
 	randomBytes,
@@ -190,6 +191,7 @@ const validateOptions = defineOptions({
  * @returns {RedisPresenceTracker}
  */
 export function createPresence(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const ctx = createPresenceState(client, options);
 	const {

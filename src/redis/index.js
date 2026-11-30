@@ -16,6 +16,7 @@ import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
+import { keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -347,6 +348,7 @@ export function createRedisClient(options = {}) {
 		);
 	}
 
+	keepCommandDataOutOfErrors(redis);
 	boundOfflineQueue(redis, options.options?.enableOfflineQueue === true);
 	endOnDisconnectBetweenAttempts(redis);
 
@@ -406,6 +408,7 @@ export function createRedisClient(options = {}) {
 			if (shuttingDown) throw new ConnectionError('redis', 'client is shut down');
 			// Subscriber connections must buffer their initial/reconnect admission.
 			const dup = redis.duplicate({ enableOfflineQueue: true, ...overrides });
+			keepCommandDataOutOfErrors(dup);
 			boundOfflineQueue(dup, true);
 			endOnDisconnectBetweenAttempts(dup);
 			duplicates.add(dup);

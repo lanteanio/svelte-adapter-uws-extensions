@@ -1,3 +1,4 @@
+import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
@@ -119,6 +120,7 @@ const validateOptions = defineOptions({
  * @returns {ShardedBus}
  */
 export function createShardedBus(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const channelPrefix = options.channelPrefix ?? 'uws:sharded:';
 	if (typeof channelPrefix !== 'string') {
@@ -759,6 +761,7 @@ export function createShardedBus(client, options = {}) {
 			if (generation !== subGeneration) return;
 			if (!subByNodeId.has(id)) {
 				const s = node.duplicate({ enableReadyCheck: false });
+				keepCommandDataOutOfErrors(s);
 				s.on('error', subOnError);
 				s.on('smessage', (ch, message) => {
 					if (subByNodeId.get(id) === s) handleSMessage(ch, message);

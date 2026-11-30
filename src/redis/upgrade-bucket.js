@@ -25,6 +25,7 @@
  * @module svelte-adapter-uws-extensions/redis/upgrade-bucket
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { CONSUME_SCRIPT } from './token-bucket-script.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -159,6 +160,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createUpgradeBucket(client, options) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const resolve = buildBudgets(options, 'redis upgrade-bucket');
 

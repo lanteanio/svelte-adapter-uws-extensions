@@ -9,6 +9,7 @@
 
 import { wallIso } from './runtime.js';
 import { redactConnectionUrl } from './sensitive.js';
+import { cutEchoedData } from './command-errors.js';
 import { EXTENSIONS_ERROR_IDS, extensionsConsoleLine, extensionsErrorDefinition } from '../error-registry.js';
 
 export const PACKAGE_SOURCE = 'svelte-adapter-uws-extensions';
@@ -333,36 +334,6 @@ function redactValues(text, values) {
 		}
 	}
 	return out;
-}
-
-// ioredis reports a reply that matches no queued command as "Command queue
-// state error. ... Last reply: <the reply>" (or "Last error: <its text>"),
-// and the reply is whatever the server sent: after a slot migration the
-// server-initiated sunsubscribe naming a shard channel, a late pub/sub message
-// with its channel and payload, or any command's data. Only a pub/sub reply
-// kind, or an error's capitalized code, is kept.
-const UNMATCHED_REPLY = /^(Command queue state error\. If you can reproduce this, please report it\. Last (reply|error): )([\s\S]*)$/;
-const PUSH_REPLY_KINDS = new Set(['message', 'pmessage', 'smessage', 'subscribe', 'psubscribe', 'ssubscribe', 'unsubscribe', 'punsubscribe', 'sunsubscribe', 'pong']);
-// A command the server does not know is answered with "ERR unknown command
-// '<name>', with args beginning with: '<arg>' ..." (backticks before Redis 7),
-// the one Redis and Valkey reply that repeats a command's arguments (keys,
-// channels). They are cut.
-const UNKNOWN_COMMAND_ARGS = /^((?:ERR )?unknown command ['`][^'`]*['`], with args beginning with: )[\s\S]*$/;
-
-/**
- * Cut the parts of a backend error that repeat what was sent or received.
- *
- * @param {string} message
- */
-function cutEchoedData(message) {
-	const unmatched = UNMATCHED_REPLY.exec(message);
-	if (unmatched) {
-		const [, head, which, rest] = unmatched;
-		const kind = which === 'reply' ? /^[a-z]+/.exec(rest)?.[0] : /^[A-Z]+\b/.exec(rest)?.[0];
-		if (kind === undefined || (which === 'reply' && !PUSH_REPLY_KINDS.has(kind))) return head + '<redacted>';
-		return rest.length > kind.length ? head + kind + ' <redacted>' : head + kind;
-	}
-	return message.replace(UNKNOWN_COMMAND_ARGS, '$1<redacted>');
 }
 
 /**

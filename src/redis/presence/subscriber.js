@@ -28,6 +28,7 @@ import { INTERNAL_EVENTS } from './lua.js';
 import { makePublicData, parseEntries, deepEqual } from './data.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
+import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
 import { openSubscriber, watchLiveness, closeConnection, isReplyError } from '../../shared/redis-subscriber.js';
 
 // A sweep that left a master without its keyspace subscription runs again
@@ -388,6 +389,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				keyspaceAddresses.set(id, address);
 				if (keyspaceSubs.has(id)) return;
 				const s = node.duplicate({ enableReadyCheck: false });
+				keepCommandDataOutOfErrors(s);
 				// Until the subscription stands, a failure of this connection (a
 				// refused login, a dropped connect) rejects the psubscribe below,
 				// which reports it and leaves the master to the retry backoff; an

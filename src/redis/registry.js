@@ -47,6 +47,7 @@ import { execMultiSlot, firstCommandError, coalescedByOwner } from '../shared/cl
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import {
 	MAX_REGISTRY_SESSIONS_PER_INSTANCE,
 	MAX_REGISTRY_PENDING_REQUESTS,
@@ -219,6 +220,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createConnectionRegistry(client, options) {
+	keepClientCommandDataOutOfErrors(client);
 	if (!options || typeof options !== 'object') {
 		throw new Error('registry: options object is required');
 	}
@@ -1592,7 +1594,8 @@ export function createConnectionRegistry(client, options) {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
 					mRequests?.inc({ result: 'error' });
-					reject(err);
+					// The refused PUBLISH carries the request envelope.
+					reject(withoutCommandData(err));
 				});
 		});
 	}
@@ -1689,7 +1692,8 @@ export function createConnectionRegistry(client, options) {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
 					mRequests?.inc({ result: 'error' });
-					reject(err);
+					// The refused PUBLISH carries the request envelope.
+					reject(withoutCommandData(err));
 				});
 		});
 	}
@@ -1998,7 +2002,7 @@ export function createConnectionRegistry(client, options) {
 		await publishEvent(userEvent('forget', userId), userId);
 		if (failure) {
 			const error = operationError('ERASURE_INCOMPLETE', 'registry: purgeUser could not confirm the routing row was removed');
-			throw Object.assign(error, { cause: failure, erasureIncomplete: true, removed });
+			throw Object.assign(error, { cause: withoutCommandData(failure), erasureIncomplete: true, removed });
 		}
 		if (residue) throw legacyResidueError('ERASURE_INCOMPLETE', 'registry: a registration written by identify() names no tenant and may hold this user id', removed);
 		return removed;

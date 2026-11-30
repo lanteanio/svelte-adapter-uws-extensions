@@ -17,6 +17,7 @@
  * @module svelte-adapter-uws-extensions/redis/fence
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -86,6 +87,7 @@ const validateOptions = defineOptions({
  * @returns {RedisFenceProvider}
  */
 export function createRedisFence(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.keyPrefix !== undefined && typeof options.keyPrefix !== 'string') {
 		throw new Error('redis fence: keyPrefix must be a string');

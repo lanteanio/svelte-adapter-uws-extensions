@@ -59,6 +59,7 @@ import { operationError } from './errors.js';
 
 import { scanKeys } from './redis-scan.js';
 import { evalCached } from './eval-cached.js';
+import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { topicInTenant, TENANT_TOPIC_NS } from './tenant-topic.js';
 import { defineOptions, describeValue, option } from './options.js';
 
@@ -377,6 +378,7 @@ export function createForgetStore(stores, options) {
 	if (redis && typeof redis.scan !== 'function') {
 		throw new Error('createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)');
 	}
+	if (redis) keepCommandDataOutOfErrors(redis);
 
 	return {
 		async purgeUser(tenantId, userId, cascade) {
@@ -458,7 +460,8 @@ export function createForgetStore(stores, options) {
 					'createForgetStore: ' + failedUnits + ' of ' + (entries.length + (redis ? 2 : 0)) +
 					' store(s) failed to purge; the erasure is incomplete and must be retried'
 				);
-				/** @type {any} */ (err).failures = failures;
+				// A store's own rejection may still name the command it answers.
+				/** @type {any} */ (err).failures = failures.map(withoutCommandData);
 				/** @type {any} */ (err).partialCounts = counts;
 				// Successions the eviction ALREADY committed before a sibling room
 				// failed: the durable state is authoritative for them, so the

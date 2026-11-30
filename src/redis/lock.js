@@ -31,6 +31,7 @@
 
 import { assert } from '../shared/assert.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import {
 	randomBytes,
 	randomFloat,
@@ -124,6 +125,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createDistributedLock(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	if (!client || !client.redis) {
 		throw new Error('lock: client (from createRedisClient) is required');
@@ -208,7 +210,8 @@ export function createDistributedLock(client, options = {}) {
 				breaker?.success();
 			} catch (err) {
 				breaker?.failure(err);
-				throw err;
+				// The refused SET carries the lock key and the lease token.
+				throw withoutCommandData(err);
 			}
 			if (result === 'OK') {
 				acknowledgedAt = monotonicNow();

@@ -29,6 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/aggregate-generations
  */
 
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -173,13 +174,17 @@ function storeError(code, message, cause) {
 	return error;
 }
 
-/** Rethrow a script's error reply with its code, any other failure as it is. */
+/**
+ * Rethrow a script's error reply with its code, any other failure as it is;
+ * either way without the arguments of the script call, which are the
+ * namespace's keys and the erasure token.
+ */
 function scriptFailure(err) {
 	const message = err && typeof err.message === 'string' ? err.message : '';
 	for (const [prefix, code] of Object.entries(SCRIPT_ERRORS)) {
-		if (message.includes(prefix)) return storeError(code, message.slice(message.indexOf(prefix) + prefix.length + 1), err);
+		if (message.includes(prefix)) return storeError(code, message.slice(message.indexOf(prefix) + prefix.length + 1), withoutCommandData(err));
 	}
-	return err;
+	return withoutCommandData(err);
 }
 
 /**
@@ -216,6 +221,7 @@ const validateOptions = defineOptions({
  * @param {AggregateGenerationStoreOptions} options
  */
 export function createAggregateGenerationStore(client, options) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	const namespace = options.namespace;
 	if (typeof namespace !== 'string' || !NAMESPACE_PATTERN.test(namespace)) {
@@ -289,7 +295,7 @@ export function createAggregateGenerationStore(client, options) {
 			throw scriptFailure(err);
 		}
 		if (outcome.wrote) {
-			if (outcome.waitError) throw outcome.waitError;
+			if (outcome.waitError) throw withoutCommandData(outcome.waitError);
 			if (!(outcome.ack >= minReplicas)) {
 				throw storeError('REPLICATION', `the write reached ${outcome.ack} of ${minReplicas} replicas within ${replicationTimeoutMs} ms`);
 			}

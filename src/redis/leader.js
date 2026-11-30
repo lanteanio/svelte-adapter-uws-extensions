@@ -37,6 +37,7 @@ import { randomBytes, setIntervalTimer, clearIntervalTimer } from '../shared/run
 import { evalCached } from '../shared/eval-cached.js';
 import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 
@@ -104,6 +105,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createLeader(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (!client || !client.redis) {
 		throw new Error('leader: client (from createRedisClient) is required');
@@ -160,7 +162,7 @@ export function createLeader(client, options = {}) {
 	function reportError(err, operation) {
 		mRenewalFailures?.inc({ key_class: keyClass });
 		if (onError) {
-			try { onError(err); } catch { /* swallow listener errors */ }
+			try { onError(withoutCommandData(err)); } catch { /* swallow listener errors */ }
 		}
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_TICK, { error: err, attributes: { operation, keyClass } });
 	}
@@ -218,7 +220,7 @@ export function createLeader(client, options = {}) {
 		} catch (err) {
 			breaker?.failure(err);
 			if (onError) {
-				try { onError(err); } catch { /* swallow */ }
+				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
 			}
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_READ_CURRENT, { error: err, attributes: { keyClass } });
 			return null;

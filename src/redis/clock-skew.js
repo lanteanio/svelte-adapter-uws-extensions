@@ -32,6 +32,7 @@
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
 
@@ -145,6 +146,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createClockSkewSampler(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (!client || !client.redis) {
 		throw new Error('clock-skew: client (from createRedisClient) is required');
@@ -272,7 +274,7 @@ export function createClockSkewSampler(client, options = {}) {
 			breaker?.failure(err);
 			// Keep the last good gauge value rather than emitting a misleading 0.
 			if (onError) {
-				try { onError(err); } catch { /* swallow */ }
+				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
 			}
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_SKEW_SAMPLE, { error: err });
 			return null;

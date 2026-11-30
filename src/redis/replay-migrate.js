@@ -22,6 +22,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay-migrate
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { scanKeys } from '../shared/redis-scan.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -74,6 +75,7 @@ const validateOptions = defineOptions({
  *   for an empty source).
  */
 export async function migrateReplayToStream(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	if (!client || typeof client !== 'object' || !client.redis || typeof client.key !== 'function') {
 		throw new Error('migrateReplayToStream: a redis client (from createRedisClient) is required');
 	}

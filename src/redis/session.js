@@ -37,6 +37,7 @@ import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
 import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
+import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
 
 // Delete only the exact record inspected; a concurrent replacement survives.
@@ -234,6 +235,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createDistributedSession(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	if (!client || !client.redis) {
 		throw new Error('session: client (from createRedisClient) is required');
@@ -1463,14 +1465,19 @@ export function createDistributedSession(client, options = {}) {
 		return removed;
 	}
 
+	// A Redis error names the command it answers, and in this store the
+	// arguments are session tokens and records. A connection this package
+	// created removes them as the error is produced; a client the application
+	// built does not, so every rejection of the public surface goes through
+	// the same cut on its way out.
 	return {
-		get,
-		set,
-		touch,
-		delete: del,
-		clear,
-		create,
-		purgeUser,
+		get: (token) => get(token).catch(rethrowWithoutCommandData),
+		set: (token, data) => set(token, data).catch(rethrowWithoutCommandData),
+		touch: (token) => touch(token).catch(rethrowWithoutCommandData),
+		delete: (token) => del(token).catch(rethrowWithoutCommandData),
+		clear: () => clear().catch(rethrowWithoutCommandData),
+		create: (data) => create(data).catch(rethrowWithoutCommandData),
+		purgeUser: (tenantId, userId) => purgeUser(tenantId, userId).catch(rethrowWithoutCommandData),
 		withHooks,
 		of
 	};

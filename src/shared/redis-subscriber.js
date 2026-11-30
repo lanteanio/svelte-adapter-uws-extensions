@@ -41,6 +41,7 @@ import Redis from 'ioredis';
 import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat } from './runtime.js';
 import { isCluster } from './cluster.js';
 import { emitRegisteredFailure } from './diagnostic.js';
+import { keepCommandDataOutOfErrors } from './command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 
 const { ReplyError } = Redis;
@@ -103,7 +104,10 @@ export const SUBSCRIBER_RESTORED = Symbol.for('uws.extensions.subscriber.restore
  * @returns {any}
  */
 export function openSubscriber(source, owner) {
-	return guardSubscriber(source.duplicate({ enableReadyCheck: false }), owner);
+	// A client the application built may open the duplicate itself.
+	const connection = source.duplicate({ enableReadyCheck: false });
+	keepCommandDataOutOfErrors(connection);
+	return guardSubscriber(connection, owner);
 }
 
 /** What a PING says of its connection (see answersPing). */
@@ -930,6 +934,7 @@ function guardCluster(cluster, owner) {
 		let conn;
 		try {
 			conn = node.duplicate({ enableReadyCheck: false, autoResubscribe: false });
+			keepCommandDataOutOfErrors(conn);
 		} catch (err) {
 			// Options the node's own connection was built from; this fails only
 			// for good, so the waiting calls learn why.

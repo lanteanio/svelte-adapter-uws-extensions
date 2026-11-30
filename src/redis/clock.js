@@ -48,6 +48,7 @@
 
 import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
 
@@ -176,6 +177,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createClusterClock(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (!client || !client.redis) {
 		throw new Error('cluster clock: client (from createRedisClient) is required');
@@ -312,7 +314,7 @@ export function createClusterClock(client, options = {}) {
 		} catch (err) {
 			breaker?.failure(err);
 			// Keep the last good state rather than fabricating a zero.
-			if (onError) { try { onError(err); } catch { /* swallow */ } }
+			if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_SAMPLE, { error: err });
 			return null;
 		}
@@ -328,7 +330,7 @@ export function createClusterClock(client, options = {}) {
 				ntpSkew = t0 + (t1 - t0) / 2 - ntpMs;
 			} catch (err) {
 				ntpSkew = null;
-				if (onError) { try { onError(err); } catch { /* swallow */ } }
+				if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_NTP_SAMPLE, { error: err });
 			}
 		}
@@ -380,7 +382,7 @@ export function createClusterClock(client, options = {}) {
 					}
 				}
 			} catch (err) {
-				if (onError) { try { onError(err); } catch { /* swallow */ } }
+				if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_LEADER_OFFSET, { error: err });
 			}
 		}

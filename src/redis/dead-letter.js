@@ -64,6 +64,7 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
@@ -260,6 +261,7 @@ const validateOptions = defineOptions({
  * @param {RedisDeadLetterOptions} [options]
  */
 export function createDeadLetter(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.max !== undefined && (!Number.isInteger(options.max) || options.max <= 0)) {
 		throw new Error(`redis dead-letter: max must be a positive integer, got ${describeValue(options.max)}`);

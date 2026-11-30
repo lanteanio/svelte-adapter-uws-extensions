@@ -19,6 +19,7 @@
  * @module svelte-adapter-uws-extensions/redis/functions
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { parseRedisVersion } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { isCluster } from '../shared/cluster.js';
@@ -78,6 +79,7 @@ const validateOptions = defineOptions({
  * ```
  */
 export function createFunctionLibrary(client, code, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (typeof code !== 'string' || code.length === 0) {
 		throw new Error('redis functions: code must be a non-empty string');

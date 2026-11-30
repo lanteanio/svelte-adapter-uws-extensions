@@ -29,6 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/idempotency
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -99,6 +100,7 @@ const validateOptions = defineOptions({
  * @returns {RedisIdempotencyStore}
  */
 export function createIdempotencyStore(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.ttl !== undefined) {
 		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl)) {

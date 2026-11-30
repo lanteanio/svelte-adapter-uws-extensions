@@ -25,6 +25,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createStreamReplay } from './replay-stream.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { createLruMap } from '../shared/lru-map.js';
@@ -176,6 +177,7 @@ const validateOptions = defineOptions({
  * @returns {RedisReplayBuffer}
  */
 export function createReplay(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.storage !== undefined && options.storage !== 'sortedset' && options.storage !== 'stream') {
 		throw new Error(`redis replay: storage must be 'sortedset' or 'stream', got ${describeValue(options.storage)}`);

@@ -32,6 +32,7 @@
  * @module svelte-adapter-uws-extensions/redis/alarm-store
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
 import { keySlot } from '../shared/cluster.js';
 import { wallEpoch } from '../shared/runtime.js';
@@ -105,6 +106,7 @@ const validateOptions = defineOptions({
  * @returns {RedisAlarmStore}
  */
 export function createAlarmStore(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.keyPrefix !== undefined && typeof options.keyPrefix !== 'string') {
 		throw new Error('redis alarm store: keyPrefix must be a string');

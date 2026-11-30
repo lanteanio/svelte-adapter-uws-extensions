@@ -26,6 +26,7 @@
  * @module svelte-adapter-uws-extensions/redis/publish-rate
  */
 
+import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { assert } from '../shared/assert.js';
 import { randomBytes, wallEpoch, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { MAX_AGGREGATOR_REMOTE_INSTANCES, MAX_REMOTE_SLICE_ENTRIES } from '../shared/caps.js';
@@ -85,6 +86,7 @@ const validateOptions = defineOptions({
 });
 
 export function createPublishRateAggregator(client, options = {}) {
+	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (!client || !client.redis) {
 		throw new Error('publish-rate: client (from createRedisClient) is required');

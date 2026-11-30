@@ -39,6 +39,7 @@ import { wallEpoch, randomBytes } from '../shared/runtime.js';
 import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency-scale.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { defineOptions, option } from '../shared/options.js';
 import { customKeyString } from './_ratelimit-key.js';
 
@@ -318,6 +319,7 @@ const validateOptions = defineOptions({
  * }} options
  */
 export function createCompositeRateLimit(client, options) {
+	keepClientCommandDataOutOfErrors(client);
 	if (!options || typeof options !== 'object') {
 		throw new Error('redis composite ratelimit: options object is required');
 	}
@@ -583,7 +585,8 @@ export function createCompositeRateLimit(client, options) {
 					resetMs: Number(result[2])
 				};
 			} catch (err) {
-				if (floorBuckets === null) throw err;
+				// The refused script call carries every dimension's bucket key.
+				if (floorBuckets === null) throw withoutCommandData(err);
 				mFloor?.inc();
 				if (!warnedStorageFloor) {
 					warnedStorageFloor = true;
@@ -633,7 +636,7 @@ export function createCompositeRateLimit(client, options) {
 					resetMs: Number(result[2])
 				};
 			} catch (err) {
-				if (floorBuckets === null) throw err;
+				if (floorBuckets === null) throw withoutCommandData(err);
 				return peekFloorComposite(keys, cost);
 			}
 		},
