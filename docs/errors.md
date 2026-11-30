@@ -28,6 +28,8 @@ The adapter ships its own reference for its runtime at
 
 | Stable ID | Code or event | Searchable message prefix |
 |---|---|---|
+| [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted) | `forget.job-evicted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-evicted severity=error] The erasure job store dropped an exhausted job to record a new erasure.` |
+| [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance) | `forget.job-maintenance-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-maintenance-failed severity=error] Erasure job metadata maintenance failed.` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-TARGET](#extensions-err-registry-request-target) | `registry.request.invalid-target` | `registry.request: target must be a non-empty userId string` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-EVENT](#extensions-err-registry-request-event) | `registry.request.invalid-event` | `registry.request: event must be a non-empty string` |
 | [EXTENSIONS-ERR-REGISTRY-REQUEST-OFFLINE](#extensions-err-registry-request-offline) | `REGISTRY_TARGET_OFFLINE` | `registry.request: target user is offline` |
@@ -143,6 +145,8 @@ to a warning or an error fails generation until it is indexed.
 Indexed events:
 
 - `capability-cookie.metrics-instrument.failed` - [EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS](#extensions-err-capability-cookie-metrics)
+- `forget.job-evicted` - [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted)
+- `forget.job-maintenance-failed` - [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance)
 - `postgres.pool.idle-client.failed` - [EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT](#extensions-err-postgres-pool-idle-client)
 - `postgres.transaction.client.failed` - [EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT](#extensions-err-postgres-transaction-client)
 - `postgres.notify.payload-near-limit` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit)
@@ -237,6 +241,30 @@ the stable ID tag on the line):
 - `[extensions] diagnostic render failed: ` - [EXTENSIONS-ERR-DIAGNOSTIC-RENDER-COLLAPSE](#extensions-err-diagnostic-render-collapse)
 - `[extensions] diagnostic rendered but the console refused it: ` - [EXTENSIONS-ERR-DIAGNOSTIC-CONSOLE-WRITE](#extensions-err-diagnostic-console-write)
 - `[extensions] operational sink failed and its failure notice could not be built: ` - [EXTENSIONS-ERR-DIAGNOSTIC-SINK-NOTICE](#extensions-err-diagnostic-sink-notice)
+
+<a id="extensions-err-forget-job-evicted"></a>
+## `EXTENSIONS-ERR-FORGET-JOB-EVICTED`
+
+- **Code/event:** `forget.job-evicted`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-evicted severity=error] The erasure job store dropped an exhausted job to record a new erasure.`
+- **Cause:** The durable job collection reached its capacity and exhausted work was eligible for eviction after terminal records.
+- **Consequence:** That exhausted job can no longer be resumed from this collection. The new intent remains durable.
+- **Automatic recovery:** None for the removed job; pending and failed work is retained.
+- **Next action:** Reconcile the opaque job reference with the erasure request log, finish any remaining erasure work and increase capacity or resolve exhausted jobs before they accumulate.
+- **Runtime help:** `docs/errors.md#extensions-err-forget-job-evicted`
+- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js)
+
+<a id="extensions-err-forget-job-maintenance"></a>
+## `EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE`
+
+- **Code/event:** `forget.job-maintenance-failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-maintenance-failed severity=error] Erasure job metadata maintenance failed.`
+- **Cause:** The backend operation that prunes expired terminal job metadata failed.
+- **Consequence:** Expired terminal metadata can remain physically stored. Reads still apply logical retention and active erasure work remains available.
+- **Automatic recovery:** The next operation or periodic maintenance pass retries bounded pruning while the store is open.
+- **Next action:** Check backend connectivity, grants, script permissions and lock contention. Restore access and confirm maintenance succeeds before relying on the physical collection bound.
+- **Runtime help:** `docs/errors.md#extensions-err-forget-job-maintenance`
+- **Runtime sources:** [src/redis/forget-jobs.js](../src/redis/forget-jobs.js)
 
 <a id="extensions-err-registry-request-target"></a>
 ## `EXTENSIONS-ERR-REGISTRY-REQUEST-TARGET`

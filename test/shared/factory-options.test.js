@@ -39,6 +39,7 @@ import { createIdempotencyStore as createRedisIdempotency } from '../../src/redi
 import { createUpgradeBucket, createLocalUpgradeBucket } from '../../src/redis/upgrade-bucket.js';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from '../../src/redis/webhook-controls.js';
 import { createDeadLetter as createRedisDeadLetter } from '../../src/redis/dead-letter.js';
+import { createForgetJobStore as createRedisForgetJobStore } from '../../src/redis/forget-jobs.js';
 import { createPgClient } from '../../src/postgres/index.js';
 import { createAlarmStore as createPgAlarmStore } from '../../src/postgres/alarm-store.js';
 import { createIdempotencyStore as createPgIdempotency } from '../../src/postgres/idempotency.js';
@@ -303,6 +304,7 @@ const cases = [
 	['createDeadLetter', (o) => createRedisDeadLetter(redis, o), ['forgetUserID', 'forgetUserId'],
 		[[{ metrics: 'on' }, 'redis dead-letter: metrics must be an object (or omitted)']],
 		[{ breaker: null }, { metrics: null }]],
+	['createForgetJobStore', (o) => createRedisForgetJobStore(redis, o), ['Max', 'max'], [], [{ max: null }, { max: 1 }]],
 	['createPgClient', (o) => createPgClient({ pool: pool(), ...o }), ['maxInflight', 'maxInFlight'],
 		[[{ autoShutdown: 'false' }, 'postgres: autoShutdown must be true or false'], [{ connectionString: 5 }, 'postgres: connectionString must be a string'], [{ options: 'x' }, 'postgres: options must be an object']],
 		[{ autoShutdown: false }, { metrics: null }, { maxInFlight: null }]],

@@ -74,6 +74,14 @@
 			"status": "Supported API"
 		},
 		{
+			"path": "./redis/forget-jobs",
+			"goal": "Persist erasure intents and resume shared steps",
+			"backend": "Redis",
+			"heading": "Right to erasure (`live.forget` durable layer)",
+			"prerequisites": "Redis 6.2+ and durable collection keys",
+			"status": "Supported API"
+		},
+		{
 			"path": "./redis/functions",
 			"goal": "Load Redis function libraries",
 			"backend": "Redis",

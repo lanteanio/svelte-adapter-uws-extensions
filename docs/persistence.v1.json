@@ -857,6 +857,58 @@
 				}
 			],
 			"notes": "Coordinate retry budgets with delivery and external endpoint reconciliation. Restore the two budget keys together or neither, and the two admission keys together or neither: a key absent from a tokens hash gets a full allowance on its next take, and one absent from a full-at sorted set does not count toward maxKeys until then."
+		},
+		{
+			"id": "forget-jobs",
+			"restore": "together",
+			"roles": [
+				{
+					"id": "records",
+					"type": "hash",
+					"template": "forget:{jobs}:records"
+				},
+				{
+					"id": "created",
+					"type": "zset",
+					"template": "forget:{jobs}:created"
+				},
+				{
+					"id": "due",
+					"type": "zset",
+					"template": "forget:{jobs}:due"
+				},
+				{
+					"id": "exhausted-due",
+					"type": "zset",
+					"template": "forget:{jobs}:exhausted-due"
+				},
+				{
+					"id": "cancelled",
+					"type": "zset",
+					"template": "forget:{jobs}:cancelled"
+				},
+				{
+					"id": "terminal-expiry",
+					"type": "zset",
+					"template": "forget:{jobs}:terminal-expiry"
+				},
+				{
+					"id": "finished",
+					"type": "zset",
+					"template": "forget:{jobs}:finished"
+				},
+				{
+					"id": "exhausted",
+					"type": "zset",
+					"template": "forget:{jobs}:exhausted"
+				},
+				{
+					"id": "sequence",
+					"type": "string",
+					"template": "forget:{jobs}:sequence"
+				}
+			],
+			"notes": "Restore records, all indexes and the monotonic sequence together. Preserve cancellation run fences and terminal deadlines. Reconcile erasures and external side effects before resuming work."
 		}
 	],
 	"externalState": [

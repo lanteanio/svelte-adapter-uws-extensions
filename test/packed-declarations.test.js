@@ -59,6 +59,7 @@ import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
 import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
+import { createForgetJobStore, type RedisForgetJobStore } from 'svelte-adapter-uws-extensions/redis/forget-jobs';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import type { Platform } from 'svelte-adapter-uws';
@@ -85,6 +86,9 @@ platform.publishBatched([], { compress: 'true' });
 // @ts-expect-error Coalescing keys must be strings.
 platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 1 }]);
 declare const redis: RedisClient;
+const erasureJobs: RedisForgetJobStore = createForgetJobStore(redis);
+const erasureLease: Promise<boolean | 'cancelled'> = erasureJobs.renew({ id: 'job', runId: 'run', leaseMs: 1000 });
+void erasureLease;
 declare const nativePlatform: Platform;
 for (const bus of [createPubSubBus(redis), createShardedBus(redis)]) {
   const wrapped = bus.wrap(nativePlatform);

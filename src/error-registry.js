@@ -47,6 +47,8 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	POSTGRES_NOTIFY_PAYLOAD_NEAR_LIMIT: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT',
 	POSTGRES_NOTIFY_PARSE: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE',
 	POSTGRES_TASKS_STATE_LISTENER: 'EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER',
+	FORGET_JOB_EVICTED: 'EXTENSIONS-ERR-FORGET-JOB-EVICTED',
+	FORGET_JOB_MAINTENANCE: 'EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE',
 	CLOCK_SKEW_SAMPLE: 'EXTENSIONS-ERR-CLOCK-SKEW-SAMPLE',
 	CLOCK_SAMPLE: 'EXTENSIONS-ERR-CLOCK-SAMPLE',
 	CLOCK_NTP_SAMPLE: 'EXTENSIONS-ERR-CLOCK-NTP-SAMPLE',
@@ -355,6 +357,26 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; the listener is invoked again on the next transition.',
 		nextAction: 'Fix the listener; it must not throw, and it should catch its own asynchronous failures.',
 		sources: ['src/postgres/tasks.js'], anchor: 'extensions-err-postgres-tasks-state-listener'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.FORGET_JOB_EVICTED,
+		event: 'forget.job-evicted', component: 'runtime.forget-jobs', severity: 'error',
+		problemPrefix: 'The erasure job store dropped an exhausted job to record a new erasure.',
+		cause: 'The durable job collection reached its capacity and exhausted work was eligible for eviction after terminal records.',
+		consequence: 'That exhausted job can no longer be resumed from this collection. The new intent remains durable.',
+		automaticRecovery: 'None for the removed job; pending and failed work is retained.',
+		nextAction: 'Reconcile the opaque job reference with the erasure request log, finish any remaining erasure work and increase capacity or resolve exhausted jobs before they accumulate.',
+		sources: ['src/redis/forget-jobs.js'], anchor: 'extensions-err-forget-job-evicted'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE,
+		event: 'forget.job-maintenance-failed', component: 'runtime.forget-jobs', severity: 'error',
+		problemPrefix: 'Erasure job metadata maintenance failed.',
+		cause: 'The backend operation that prunes expired terminal job metadata failed.',
+		consequence: 'Expired terminal metadata can remain physically stored. Reads still apply logical retention and active erasure work remains available.',
+		automaticRecovery: 'The next operation or periodic maintenance pass retries bounded pruning while the store is open.',
+		nextAction: 'Check backend connectivity, grants, script permissions and lock contention. Restore access and confirm maintenance succeeds before relying on the physical collection bound.',
+		sources: ['src/redis/forget-jobs.js'], anchor: 'extensions-err-forget-job-maintenance'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.CLOCK_SKEW_SAMPLE,

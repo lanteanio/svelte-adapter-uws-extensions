@@ -61,6 +61,10 @@
 			"types": "./src/redis/replay.d.ts",
 			"default": "./src/redis/replay.js"
 		},
+		"./redis/forget-jobs": {
+			"types": "./src/redis/forget-jobs.d.ts",
+			"default": "./src/redis/forget-jobs.js"
+		},
 		"./redis/dead-letter": {
 			"types": "./src/redis/dead-letter.d.ts",
 			"default": "./src/redis/dead-letter.js"
