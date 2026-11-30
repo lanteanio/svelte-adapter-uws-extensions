@@ -31,11 +31,18 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	const { redis } = client;
 	redis.nodes = () => [];
 	const channel = client.key('cursor:events');
+	redis.options = { ...redis.options, keyPrefix: 'driver:' };
 	const seen = [];
-	redis.publish = async (target, message) => seen.push({ ownerKey: null, target, ...JSON.parse(message) });
+	redis.publish = async (target, message) => seen.push({ slot: null, target, ...JSON.parse(message) });
+	redis.sendCommand = async command => {
+		expect(command.name).toBe('publish');
+		expect(command.args).toHaveLength(2);
+		const [target, message] = command.args;
+		return seen.push({ slot: command.getSlot(), target, ...JSON.parse(message) });
+	};
 	redis.eval = async (_script, keys, ownerKey, target, message) => {
 		expect(keys).toBe(1);
-		return seen.push({ ownerKey, target, ...JSON.parse(message) });
+		return seen.push({ slot: keySlot(redis.options.keyPrefix + ownerKey), target, ...JSON.parse(message) });
 	};
 	io = createRedisIo({ client, redis, channel, instanceId: 'publisher', cursorTtl: 1, activeTopics: new Set() });
 	const topics = ['left', 'right'];
@@ -45,7 +52,7 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	for (const topic of topics) {
 		const messages = seen.filter(message => message.topic === topic);
 		expect(messages.map(message => message.event)).toEqual(['update', 'remove', 'join']);
-		expect(messages.every(message => message.ownerKey === io.hashKey(topic) &&
+		expect(messages.every(message => message.slot === keySlot(redis.options.keyPrefix + io.hashKey(topic)) &&
 			message.target === channel && message.instanceId === 'publisher')).toBe(true);
 	}
 });

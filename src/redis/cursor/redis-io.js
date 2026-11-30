@@ -14,10 +14,11 @@
  * @module svelte-adapter-uws-extensions/redis/cursor/redis-io
  */
 
+import Redis from 'ioredis';
 import { wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
-import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster } from '../../shared/cluster.js';
+import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
@@ -25,11 +26,21 @@ import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { createInputDropReporter } from '../../shared/input-drops.js';
 import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
 
-// A bare Cluster PUBLISH may choose a different master for each frame. Send
-// through the topic hash's owner so the cluster bus sees one ordered source.
-// The hash is only a routing key. Every peer still uses the global channel.
-// EVAL sends the body directly so a cold script cache cannot replay an earlier
-// frame after a later frame that found the script loaded.
+// The actual command is an ordinary global-channel PUBLISH. Giving it the
+// topic's slot keeps Cluster's usual routing and reconnection handling while
+// sending consecutive moves through the same master. No Lua runs per frame.
+class TopicPublish extends Redis.Command {
+	constructor(channel, message, routeKey) {
+		super('publish', [channel, message]);
+		this.routeKey = routeKey;
+	}
+	getSlot() {
+		return keySlot(this.routeKey);
+	}
+}
+
+// A batch is an array of Redis command tuples. This keyed command places its
+// REMOVE on the same master as an ordinary move, including on a cold cache.
 const PUBLISH_ON_TOPIC = "return redis.call('PUBLISH', ARGV[1], ARGV[2])";
 
 // Backoff for reopening a relay subscription that could not open.
@@ -73,6 +84,7 @@ export function createRedisIo({
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
 	const hashKeyPrefix = client.key('cursor:{');
 	const clustered = isCluster(redis);
+	const driverPrefix = redis.options?.keyPrefix ?? '';
 
 	/**
 	 * Coalesced HSET writes. Latest-wins per (topic, key). Drained on the
@@ -413,7 +425,9 @@ export function createRedisIo({
 		const publish = () => {
 			if (disposed) return;
 			try { b?.guard(); } catch { inputDropped('breaker_open', 'relay_send'); return; }
-			const sent = clustered ? redis.eval(PUBLISH_ON_TOPIC, 1, hashKey(topic), channel, msg) : redis.publish(channel, msg);
+			const sent = clustered
+				? redis.sendCommand(new TopicPublish(channel, msg, driverPrefix + hashKey(topic)))
+				: redis.publish(channel, msg);
 			sent.then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
 		};
 		if (subscriberReady) subscriberReady.then(publish);
