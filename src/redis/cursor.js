@@ -803,7 +803,11 @@ export function createCursor(client, options = {}) {
 	 */
 	function isMember(ws, topic) {
 		if (!hasNativeTap(ws, topic)) {
-			if (wsState.get(ws)?.member.has(topic) || topicMembers.get(topic)?.has(ws)) withdrawMembership(ws, topic);
+			const state = wsState.get(ws);
+			// A server can report a viewport directly, without registering a watcher.
+			if (state?.member.has(topic) || topicMembers.get(topic)?.has(ws) || (state && subViewport.get(state.key)?.has(topic))) {
+				withdrawMembership(ws, topic);
+			}
 			if (hasWsSubscription(ws, '__cursor:' + topic)) releaseSubscription(ws, '__cursor:' + topic);
 			return false;
 		}

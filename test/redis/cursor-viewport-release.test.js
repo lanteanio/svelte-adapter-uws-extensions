@@ -42,6 +42,21 @@ describe('spectator viewport ownership', () => {
 		expect(cursor.stats().viewportsReported).toBe(0);
 	});
 
+	it.each([
+		{ type: 'cursor', topic: 'board', data: { x: 1, y: 1 } },
+		{ type: 'cursor-viewport', topic: 'board', rect }
+	])('releases a server-managed report when a $type frame finds its tap gone', (data) => {
+		const { cursor, platform, ws } = setup({ viewport: true });
+		platform.subscribe(ws, '__cursor:board');
+		cursor.viewport(ws, 'board', rect);
+		expect(cursor.stats().viewportsReported).toBe(1);
+
+		platform.unsubscribe(ws, '__cursor:board');
+		cursor.hooks.message(ws, { data, platform });
+		expect(cursor.viewportFor(ws, 'board')).toBeNull();
+		expect(cursor.stats().viewportsReported).toBe(0);
+	});
+
 	it('keeps the report for another room when one room is detached', async () => {
 		const { cursor, platform, ws } = setup({ viewport: true });
 		await cursor.attach(ws, 'board', platform);
