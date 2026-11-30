@@ -1540,6 +1540,14 @@ armed, even with `allowSystemTopicSubscribe`. Join sockets to those channels
 server-side with `presence.join` / `presence.sync` or `cursor.attach` from an
 RPC or a granted application topic.
 
+### Dead-letter continuation
+
+PostgreSQL dead-letter migration 6 adds global and topic ordering indexes and a cursor identity in `<table>_pages`. Grant the runtime role SELECT on this companion and restore it with the queue. An ordinary clear keeps the PostgreSQL sequence and identity. Recreating the collection requires a fresh identity before it accepts page requests.
+
+Upgrade every Redis writer and await `store.ready()` before serving pages or topic counts for a queue created by an earlier release. Readiness resumes an interrupted index build by scanning the existing order in batches. It reads one legacy record at a time to recover its topic. New captures index themselves atomically. Redis clear and quiet-key expiry reset the ID sequence and invalidate earlier continuations. Restore all `dlq:*` collection keys together.
+
+Both stores return a legacy payload with unknown byte length alone. A full or byte-limited page can have a continuation whose next page is empty. Continue until `next === null`.
+
 ### Replay and dead-letter erasure uses the tenant topic namespace
 
 Redis and Postgres replay buffers and dead-letter queues now restrict deletion

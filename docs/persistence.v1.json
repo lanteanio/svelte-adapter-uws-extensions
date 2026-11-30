@@ -492,6 +492,26 @@
 					"template": "dlq:bytes:{dlq}"
 				},
 				{
+					"id": "page",
+					"type": "zset",
+					"template": "dlq:page:{dlq}"
+				},
+				{
+					"id": "topic-page",
+					"type": "zset",
+					"template": "dlq:topic-page:{dlq}"
+				},
+				{
+					"id": "page-member",
+					"type": "hash",
+					"template": "dlq:page-member:{dlq}"
+				},
+				{
+					"id": "page-generation",
+					"type": "string",
+					"template": "dlq:page-generation:{dlq}"
+				},
+				{
 					"id": "erasure",
 					"type": "string",
 					"template": "dlq:tombstone:v2:{dlq}:<identity>"

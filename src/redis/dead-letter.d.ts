@@ -66,6 +66,10 @@ export interface RedisDeadLetterStore {
 	 * has not answered by then.
 	 */
 	add(rec: Omit<DeadLetterRecord, 'id' | 'key'> & { key?: string | null; startedAt?: number }): Promise<string | null>;
+	/** Build missing indexes for an existing Redis collection before serving page and topic count. */
+	ready(): Promise<void>;
+	/** Descending failure time and numeric ID. Follow next until it is null, including after an empty page. */
+	page(options?: { topic?: string; limit?: number; maxBytes?: number; after?: string | null }): Promise<{ records: DeadLetterRecord[]; next: string | null }>;
 	get(id: string): Promise<DeadLetterRecord | null>;
 	remove(id: string): Promise<boolean>;
 	count(filter?: { topic?: string }): Promise<number>;

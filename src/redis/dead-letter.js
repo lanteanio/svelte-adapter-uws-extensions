@@ -24,6 +24,10 @@
  *   - `{prefix}dlq:capture:{dlq}`       - HASH capture identity -> retained record id
  *   - `{prefix}dlq:capture-owner:{dlq}` - HASH record id -> capture identity
  *   - `{prefix}dlq:bytes:{dlq}`         - HASH record id -> stored data JSON byte length
+ *   - `{prefix}dlq:page:{dlq}`          - sorted set of fixed-width failure time / ID
+ *   - `{prefix}dlq:topic-page:{dlq}`    - sorted set of exact encoded topic + page member
+ *   - `{prefix}dlq:page-member:{dlq}`   - HASH id -> topic page member for atomic removal
+ *   - `{prefix}dlq:page-generation:{dlq}` - logical cursor identity until sequence reset
  *
  * The literal `{dlq}` braces are a Redis Cluster hash tag, so every key shares
  * one slot and each mutation is one Lua script over all of them: a record can
@@ -69,6 +73,9 @@
  */
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
+import { createHash } from 'node:crypto';
+import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, READ_PAGE, pageTopic } from './dead-letter-page.js';
+import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
@@ -113,6 +120,12 @@ local function rerank(scope, change)
 	return result
 end
 local function drop(id)
+	local member = redis.call('HGET', KEYS[13], id)
+	if member then
+		redis.call('ZREM', KEYS[11], string.sub(member, -40))
+		redis.call('ZREM', KEYS[12], member)
+		redis.call('HDEL', KEYS[13], id)
+	end
 	local capture = redis.call('HGET', KEYS[9], id)
 	if capture then
 		if redis.call('HGET', KEYS[8], capture) == id then redis.call('HDEL', KEYS[8], capture) end
@@ -163,20 +176,21 @@ return { now, prior, generation }
 // ARGV: the record JSON without its failedAt field and closing brace, the
 // caller's failedAt (0 for none), tenant scope, max, ttlMs, capture identity
 // ('' for an unkeyed capture), the delivery start on the server clock (with
-// KEYS[11], the tombstone of the record's tenant and user), '1' when the
+// KEYS[15], the tombstone of the record's tenant and user), '1' when the
 // record could not be serialized, the data byte length, the previously observed
-// generation of the purge (KEYS[12]).
+// generation of the purge (KEYS[16]), the topic index prefix and a proposed cursor generation.
 // Returns { id, records evicted by the max cap, outcome }: outcome 1 stored,
 // 2 the retained receipt of the same key, 0 dropped by the tombstone, -1 not
 // serializable and no receipt to return.
 const ADD_SCRIPT = `-- DLQ_ADD
 ${PRELUDE}
+${PAGE_INDEX}
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 -- The tombstone first, so a repeat of an erased user's capture stays dropped.
-if KEYS[11] then
-	local tomb = redis.call('GET', KEYS[11])
-	local generation = redis.call('GET', KEYS[12])
+if KEYS[15] then
+	local tomb = redis.call('GET', KEYS[15])
+	local generation = redis.call('GET', KEYS[16])
 	if (generation and generation ~= ARGV[10]) or (tomb and tonumber(tomb) >= tonumber(ARGV[7])) then return { '', 0, 0 } end
 end
 local ttl = tonumber(ARGV[5])
@@ -241,6 +255,8 @@ local failedAt = tonumber(ARGV[2])
 if not (failedAt > 0 and failedAt <= now) then failedAt = now end
 local separator = ARGV[1] == '{' and '' or ','
 local json = ARGV[1] .. separator .. '"failedAt":' .. string.format('%.0f', failedAt) .. '}'
+if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('SET', KEYS[14], ARGV[12])
+else redis.call('SET', KEYS[14], ARGV[12], 'NX') end
 redis.call('INCR', KEYS[1])
 local id = redis.call('GET', KEYS[1])
 redis.call('HSET', KEYS[2], id, json)
@@ -250,6 +266,7 @@ if ARGV[6] ~= '' then
 	redis.call('HSET', KEYS[9], id, ARGV[6])
 end
 redis.call('ZADD', KEYS[3], failedAt, id)
+index_page(id, failedAt, ARGV[11])
 rerank(ARGV[3], function()
 	redis.call('HSET', KEYS[4], id, ARGV[3])
 	redis.call('ZADD', KEYS[5], 0, entry(ARGV[3], id))
@@ -277,7 +294,7 @@ while redis.call('ZCARD', KEYS[3]) > max do
 end
 -- Last, because a drop can empty a key and recreate it without a TTL.
 if ttl > 0 then
-	for i = 1, 10 do redis.call('PEXPIRE', KEYS[i], ttl) end
+	for i = 1, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end
 end
 return { id, evicted, 1 }
 `;
@@ -372,7 +389,8 @@ export function createDeadLetter(client, options = {}) {
 	const seqKey = client.key('dlq:seq:{dlq}');
 	const recsKey = client.key('dlq:recs:{dlq}');
 	const orderKey = client.key('dlq:order:{dlq}');
-	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}'), client.key('dlq:capture:{dlq}'), client.key('dlq:capture-owner:{dlq}'), client.key('dlq:bytes:{dlq}')];
+	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}'), client.key('dlq:capture:{dlq}'), client.key('dlq:capture-owner:{dlq}'), client.key('dlq:bytes:{dlq}'),
+		client.key('dlq:page:{dlq}'), client.key('dlq:topic-page:{dlq}'), client.key('dlq:page-member:{dlq}'), client.key('dlq:page-generation:{dlq}')];
 
 	// Forget tombstone for one (tenant, user) pair. The purge deletes only
 	// records whose topic is inside its tenant scope, so the tombstone carries
@@ -409,6 +427,57 @@ export function createDeadLetter(client, options = {}) {
 		return (await withBreaker(b, serverTime)) - ttlMs;
 	}
 	const live = (rec, cutoff) => rec !== null && !(rec.failedAt <= cutoff);
+
+	// A pre-index collection is upgraded at startup, outside page and count.
+	// Current writers index new records atomically while the scan is in flight.
+	async function pageState() {
+		const [generation, total, indexed] = await evalCached(redis, PAGE_STATE, keys.length, ...keys);
+		return { generation, complete: Number(total) === Number(indexed) && (Number(total) === 0 || generation !== '') };
+	}
+
+	let preparing;
+	async function preparePages() {
+		if ((await pageState()).complete) return;
+		const generation = randomUuid();
+		let cursor = '0';
+		do {
+			const [next, entries] = await redis.zscan(orderKey, cursor, 'COUNT', 100);
+			for (let i = 0; i < entries.length; i += 2) {
+				const id = entries[i];
+				if (await redis.hexists(keys[12], id)) continue;
+				const json = await redis.hget(recsKey, id);
+				const topic = json == null ? undefined : JSON.parse(json).topic;
+				await evalCached(redis, BACKFILL_PAGE, keys.length, ...keys, id, pageTopic(topic), generation);
+			}
+			cursor = String(next);
+		} while (cursor !== '0');
+		if (!(await pageState()).complete) throw new Error('redis dead-letter: page indexes changed during upgrade; repeat ready() after upgrading all writers');
+	}
+
+	async function readPage(request, mode) {
+		const state = await withBreaker(b, pageState);
+		if (!state.complete) throw new Error('redis dead-letter: call ready() to index the existing collection before paging');
+		const namespace = 'redis:' + createHash('sha256').update(JSON.stringify([seqKey, state.generation])).digest('base64url');
+		const boundary = decodeBoundary(request.after, namespace, request.topic);
+		const [status, result, next] = await withBreaker(b, () => evalCached(redis, READ_PAGE, keys.length, ...keys,
+			state.generation, request.topic === undefined ? '-' : pageTopic(request.topic),
+			boundary?.failedAt ?? '', boundary?.id ?? '', request.limit, request.maxBytes, ttlMs, mode));
+		if (Number(status) === -1) {
+			// A clear or initial capture changed the collection between our two reads.
+			// Recheck the namespace of an old cursor. A fresh traversal can use the
+			// same empty instant at which the previous collection disappeared.
+			if (request.after !== null) decodeBoundary(request.after, '', request.topic);
+			return mode === 'count' ? 0 : { records: [], next: null };
+		}
+		if (mode === 'count') return Number(result);
+		const records = [];
+		for (let i = 0; i < result.length; i += 2) {
+			const rec = parseRecord(result[i], result[i + 1]);
+			if (rec) records.push(rec);
+		}
+		return { records, next: next ? encodeBoundary(namespace, request.topic,
+			BigInt(next.slice(0, 19)).toString(), BigInt(next.slice(20)).toString()) : null };
+	}
 
 	/** Merge the hash field key (the id) back into the parsed record. */
 	function parseRecord(id, json) {
@@ -503,7 +572,7 @@ export function createDeadLetter(client, options = {}) {
 			redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
 			record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
 			snap.key === null ? '' : receiptIdentity(snap), serverStart,
-			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration
+			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, pageTopic(snap.topic), randomUuid()
 		));
 		const result = Number(outcome);
 		if (result === -1) throw serializationError;
@@ -516,6 +585,16 @@ export function createDeadLetter(client, options = {}) {
 	}
 
 	return {
+		ready() {
+			preparing ??= withBreaker(b, preparePages).finally(() => { preparing = undefined; });
+			return preparing;
+		},
+
+		async page(options) {
+			const request = pageRequest(options);
+			return readPage(request, 'page');
+		},
+
 		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
 		keyedAdd: true,
 
@@ -558,8 +637,8 @@ export function createDeadLetter(client, options = {}) {
 
 		/** @param {{ topic?: string }} [filter] */
 		async count(filter) {
-			const cutoff = await readCutoff();
 			if (!filter || filter.topic === undefined) {
+				const cutoff = await readCutoff();
 				if (cutoff === -Infinity) return await withBreaker(b, () => redis.zcard(orderKey));
 				const [card, expired] = await withBreaker(b, () => Promise.all([
 					redis.zcard(orderKey),
@@ -567,13 +646,9 @@ export function createDeadLetter(client, options = {}) {
 				]));
 				return Math.max(0, Number(card) - Number(expired));
 			}
-			const vals = await withBreaker(b, () => redis.hvals(recsKey));
-			let n = 0;
-			for (const v of vals) {
-				const rec = parseRecord('0', v);
-				if (live(rec, cutoff) && rec.topic === filter.topic) n++;
-			}
-			return n;
+			if (typeof filter.topic !== 'string') return 0;
+			const request = pageRequest({ topic: filter.topic });
+			return readPage(request, 'count');
 		},
 
 		/** @param {{ topic?: string, limit?: number }} [filter] */

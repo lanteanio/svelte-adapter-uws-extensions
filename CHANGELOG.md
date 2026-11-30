@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Redis and PostgreSQL dead-letter stores support bounded keyset pagination through `page()`. PostgreSQL migration 6 builds the ordering indexes and cursor identity. For an existing Redis collection, upgrade writers and run `await store.ready()` before serving pages or filtered counts.
 - **The Postgres dead-letter schema moves to version 5.** It adds the nullable `capture_key`, `capture_identity`, `capture_hash` and `data_bytes` columns, a check that the three capture columns are set together, and a unique partial index on `capture_hash`. Every capture writes `data_bytes`, so with `autoMigrate: false` captures fail until version 5 is applied (`migrate(client, { store: 'dead-letter' })`).
 - PostgreSQL `tasks.list()` returns a summary of a stored error by default. An operator can request the complete error with `includeStack: true`, including a cause if one was saved.
 

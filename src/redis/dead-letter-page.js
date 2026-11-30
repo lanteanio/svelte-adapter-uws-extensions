@@ -1,0 +1,73 @@
+// Page metadata lives on the collection's slot. Members sort by failure time
+// then numeric ID without converting an ID to a Lua or JavaScript number.
+export const PAGE_INDEX = `
+local function page_member(at, id)
+	return string.format('%019.0f', at) .. '/' .. string.rep('0', 20 - #id) .. id
+end
+local function index_page(id, at, topic)
+	local member = page_member(at, id)
+	local scoped = topic .. ':' .. member
+	redis.call('ZADD', KEYS[11], 0, member)
+	redis.call('ZADD', KEYS[12], 0, scoped)
+	redis.call('HSET', KEYS[13], id, scoped)
+end
+`;
+
+export const PAGE_STATE = `-- DLQ_PAGE_STATE
+local expected = redis.call('ZCARD', KEYS[3])
+local indexed = redis.call('ZCARD', KEYS[11])
+return { redis.call('GET', KEYS[14]) or '', expected, indexed }
+`;
+
+// One old record's metadata is added only if a current writer has not already
+// indexed it. A clear, deletion or a reuse of its ID cannot replace new metadata.
+export const BACKFILL_PAGE = `-- DLQ_PAGE_BACKFILL
+${PAGE_INDEX}
+local id = ARGV[1]
+local at = redis.call('ZSCORE', KEYS[3], id)
+if not at or redis.call('HEXISTS', KEYS[13], id) == 1 then return 0 end
+if not redis.call('GET', KEYS[14]) then redis.call('SET', KEYS[14], ARGV[3]) end
+index_page(id, tonumber(at), ARGV[2])
+local ttl = redis.call('PTTL', KEYS[3])
+if ttl >= 0 then for i = 11, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end end
+return 1
+`;
+
+export const READ_PAGE = `-- DLQ_READ_PAGE
+${PAGE_INDEX}
+local namespace = redis.call('GET', KEYS[14]) or ''
+if namespace ~= ARGV[1] then return { -1 } end
+local topic, time, id, limit, budget, ttl = ARGV[2], ARGV[3], ARGV[4], tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7])
+local filtered = topic ~= '-'
+local key = filtered and KEYS[12] or KEYS[11]
+local prefix = filtered and topic .. ':' or ''
+local min = filtered and '[' .. prefix or '-'
+if ttl > 0 then
+	local t = redis.call('TIME')
+	local cutoff = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) - ttl
+	if cutoff >= 0 then min = '(' .. prefix .. string.format('%019.0f', cutoff) .. '~' end
+end
+local max = filtered and '(' .. topic .. ';' or '+'
+if id ~= '' then max = '(' .. prefix .. page_member(tonumber(time), id) end
+if ARGV[8] == 'count' then return { 1, redis.call('ZLEXCOUNT', key, min, max) } end
+local candidates = redis.call('ZREVRANGEBYLEX', key, max, min, 'LIMIT', 0, limit)
+local records, last, passed, more = {}, '', 0, #candidates == limit
+for _, member in ipairs(candidates) do
+	local candidateId = string.match(member, '/0*(%d+)$')
+	local charge = tonumber(redis.call('HGET', KEYS[10], candidateId))
+	if passed > 0 and (not charge or charge > budget) then more = true; break end
+	local value = redis.call('HGET', KEYS[2], candidateId)
+	if value then table.insert(records, candidateId); table.insert(records, value) end
+	passed = passed + 1
+	last = string.sub(member, #prefix + 1)
+	if not charge or charge > budget then more = true; break end
+	budget = budget - charge
+end
+return { 1, records, more and last or '' }
+`;
+
+// Encoding the JavaScript string as JSON first keeps isolated UTF-16
+// surrogates distinct. Hex avoids separators in the topic's lex range.
+export function pageTopic(topic) {
+	return typeof topic === 'string' ? Buffer.from(JSON.stringify(topic)).toString('hex') : '';
+}

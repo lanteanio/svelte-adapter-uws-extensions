@@ -611,6 +611,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const set = sortedSets.get(key);
 				return set ? set.length : 0;
 			},
+			async zscan(key, cursor, _count, count = 10) {
+				const values = sortedSets.get(key) ?? [];
+				const start = Number(cursor), end = start + Number(count);
+				return [end >= values.length ? '0' : String(end), values.slice(start, end).flatMap(e => [String(e.member), String(e.score)])];
+			},
 			zscore(key, member) {
 				const entry = sortedSets.get(key)?.find((e) => String(e.member) === String(member));
 				return entry ? String(entry.score) : null;
@@ -1189,8 +1194,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					}
 					return [now, prior, previousGeneration];
 				}
-				if (script.includes('-- DLQ_ADD')) return evalDeadLetter(numKeys, args, true);
-				if (script.includes('-- DLQ_DROP')) return evalDeadLetter(numKeys, args, false);
+				for (const operation of ['ADD', 'DROP', 'PAGE_STATE', 'PAGE_BACKFILL', 'READ_PAGE']) {
+					if (script.startsWith('-- DLQ_' + operation)) return evalDeadLetter(numKeys, args, operation);
+				}
 
 				if (script.includes('RATELIMIT_LEGACY_UNLINK')) {
 					const [key] = args;
@@ -2563,8 +2569,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		// counts and the scope ranks, the capture receipts both ways, the
 		// payload byte lengths and the optional tombstone. Key TTLs stay inert,
 		// like this double's PEXPIRE surface.
-		function evalDeadLetter(numKeys, args, add) {
-			const [seqKey, recsKey, orderKey, tenantKey, tenantOrderKey, sizeKey, rankKey, captureKey, ownerKey, bytesKey, tombstoneKey, generationKey] = args.slice(0, numKeys).map(String);
+		function evalDeadLetter(numKeys, args, operation) {
+			const [seqKey, recsKey, orderKey, tenantKey, tenantOrderKey, sizeKey, rankKey, captureKey, ownerKey, bytesKey, pageKey, topicPageKey, pageMemberKey, epochKey, tombstoneKey, generationKey] = args.slice(0, numKeys).map(String);
 			const argv = args.slice(numKeys).map(String);
 			const pad = (id) => id.padStart(20, '0');
 			const entry = (scope, id) => scope + '/' + pad(id);
@@ -2613,6 +2619,12 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return result;
 			};
 			const drop = (id) => {
+				const scoped = hashes.get(pageMemberKey)?.get(id);
+				if (scoped !== undefined) {
+					zrem(pageKey, scoped.slice(-40));
+					zrem(topicPageKey, scoped);
+					hdel(pageMemberKey, id);
+				}
 				const identity = hashes.get(ownerKey)?.get(id);
 				if (identity !== undefined) {
 					if (hashes.get(captureKey)?.get(identity) === id) hdel(captureKey, identity);
@@ -2634,8 +2646,47 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				try { rec = JSON.parse(json); } catch { return ''; }
 				return (rec && typeof rec === 'object' ? topicTenantScope(rec.topic) : null) ?? '';
 			};
-			if (!add) return argv.slice(1).reduce((removed, id) => removed + drop(id), 0);
-			const [prefix, failedAtArg, scope, max, ttlMs, captureIdentity, serverStart, failed, bytes, observedGeneration] = argv;
+			const pageMember = (at, id) => String(at).padStart(19, '0') + '/' + pad(id);
+			function indexPage(at, id, topic) {
+				const member = pageMember(at, id), scoped = topic + ':' + member;
+				zadd(pageKey, 0, member);
+				zadd(topicPageKey, 0, scoped);
+				hash(pageMemberKey).set(id, scoped);
+			}
+			if (operation === 'DROP') return argv.slice(1).reduce((removed, id) => removed + drop(id), 0);
+			if (operation === 'PAGE_STATE') return [store.get(epochKey) ?? '', members(orderKey).length, members(pageKey).length];
+			if (operation === 'PAGE_BACKFILL') {
+				const [id, topic, epoch] = argv;
+				const at = zscore(orderKey, id);
+				if (at === undefined || hashes.get(pageMemberKey)?.has(id)) return 0;
+				if (!store.has(epochKey)) store.set(epochKey, epoch);
+				indexPage(at, id, topic);
+				return 1;
+			}
+			if (operation === 'READ_PAGE') {
+				const [epoch, topic, at, id, limit, maxBytes, ttl, mode] = argv;
+				if ((store.get(epochKey) ?? '') !== epoch) return [-1];
+				const prefix = topic === '-' ? '' : topic + ':';
+				const boundary = id ? prefix + pageMember(at, id) : null;
+				const cutoff = Number(ttl) ? serverNowMs() - Number(ttl) : -Infinity;
+				const candidates = members(prefix ? topicPageKey : pageKey).filter(m => m.startsWith(prefix)
+					&& (!boundary || m < boundary) && Number(m.slice(-40, -21)) > cutoff).sort().reverse();
+				if (mode === 'count') return [1, candidates.length];
+				const records = [];
+				let remaining = Number(maxBytes), last = '', more = candidates.length >= Number(limit);
+				for (const member of candidates.slice(0, Number(limit))) {
+					const candidate = BigInt(member.slice(-20)).toString();
+					const size = Number(hashes.get(bytesKey)?.get(candidate) ?? Infinity);
+					if (last && size > remaining) { more = true; break; }
+					const json = hashes.get(recsKey)?.get(candidate);
+					if (json !== undefined) records.push(candidate, json);
+					last = member.slice(-40);
+					if (size > remaining) { more = true; break; }
+					remaining -= size;
+				}
+				return [1, records, more ? last : ''];
+			}
+			const [prefix, failedAtArg, scope, max, ttlMs, captureIdentity, serverStart, failed, bytes, observedGeneration, encodedTopic, proposedEpoch] = argv;
 			const now = serverNowMs();
 			if (tombstoneKey !== undefined) {
 				pruneExpiredString(tombstoneKey);
@@ -2681,7 +2732,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const failedAt = stamp > 0 && stamp <= now ? stamp : now;
 			const json = prefix + (prefix === '{' ? '' : ',') + '"failedAt":' + String(failedAt) + '}';
 			pruneExpiredString(seqKey);
-			const id = String(parseInt(store.get(seqKey) || '0', 10) + 1);
+			if (!store.has(seqKey) || !store.has(epochKey)) store.set(epochKey, proposedEpoch);
+			const id = String(BigInt(store.get(seqKey) || '0') + 1n);
 			store.set(seqKey, id);
 			hash(recsKey).set(id, json);
 			hash(bytesKey).set(id, bytes);
@@ -2690,6 +2742,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				hash(ownerKey).set(id, captureIdentity);
 			}
 			zadd(orderKey, failedAt, id);
+			indexPage(failedAt, id, encodedTopic);
 			rerank(scope, () => {
 				hash(tenantKey).set(id, scope);
 				zadd(tenantOrderKey, 0, entry(scope, id));
