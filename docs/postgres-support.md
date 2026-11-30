@@ -368,7 +368,8 @@ version 2 adds constraints and replay uniqueness. Replay version 3 adds the
 sequence table's `last_used_at`, seeded from each topic's newest event. Tasks
 version 3 adds the
 pending-created index. Dead-letter version 3 adds the tenant/user erasure-fence
-table and its expiry index. Alarm-store version 3 adds
+table and its expiry index; version 5 adds the capture-key columns, their unique
+receipt index and `data_bytes`. Alarm-store version 3 adds
 [ordered generation authority](./alarm-generations.md) and version 4 adds retained
 executions. Jobs version 3 adds `claim_token UUID`, gives each row claimed at
 that moment a token no worker holds, and checks that a row has a token exactly

@@ -70,11 +70,13 @@
  * @module svelte-adapter-uws-extensions/postgres/dead-letter
  */
 
+import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
-import { tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
+import { TENANT_TOPIC_NS, tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
@@ -197,7 +199,8 @@ export function createDeadLetter(client, options = {}) {
 			data: row.data,
 			attempts: row.attempts | 0,
 			error: row.error,
-			failedAt: Number(row.failed_at)
+			failedAt: Number(row.failed_at),
+			key: row.capture_key == null ? null : JSON.parse(row.capture_key)
 		};
 	}
 
@@ -330,84 +333,169 @@ export function createDeadLetter(client, options = {}) {
 
 	const liveRows = ttlMs > 0 ? `failed_at >= (extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : 'TRUE';
 
-	return {
-		ready: () => schema.ready().then(reconcileCounts),
-		status: schema.status,
-		/**
-		 * Retain an undeliverable event. Resolves the new record id, or `null`
-		 * when purgeUser erased the record's user after its delivery started.
-		 * `startedAt` is the delivery start as a monotonic stamp (threaded by
-		 * svelte-realtime's `_fireWebhookOut`), used only for that check and
-		 * never stored.
-		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number }} rec
-		 * @returns {Promise<string | null>}
-		 */
-		async add(rec) {
-			await ensureTable();
-			// The caller's stamp is display data; the database clamps it to
-			// (0, db-now] at insert so retention can trust failed_at without
-			// trusting the producer's clock.
-			const failedAt =
-				typeof rec.failedAt === 'number' && Number.isFinite(rec.failedAt) && rec.failedAt > 0
-					? Math.floor(rec.failedAt)
-					: 0;
-			let userId = null;
-			if (forgetUserId) {
-				try { const u = forgetUserId(rec); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
-			}
-			// A record with no user, or whose topic is a malformed tenant topic no
-			// purge scope contains, cannot be fenced: a transaction with one
-			// INSERT, at read committed for the scope-count trigger. The row's
-			// scope column is the same tenant scope ('' for a malformed topic)
-			// and drives fair-share eviction.
-			const tenantScope = topicTenantScope(rec.topic);
-			const scope = userId === null ? null : tenantScope;
-			const values = [rec.webhookId, rec.topic, rec.event, JSON.stringify(rec.data ?? null), rec.attempts | 0, rec.error, failedAt, userId, tenantScope ?? ''];
-			const res = await withBreaker(b, () => scope === null
-				? withTransaction(client, (tx) => tx.query(
-					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope)
+	// The delivery start on the database clock: dbNow minus the delivery's
+	// monotonic duration, read after the lock reply. The reply's latency moves
+	// the start earlier, so a purge at or after the true start is always
+	// fenced. Monotonic time is fractional and the parameter is a bigint, so
+	// floor it, again earlier. An untraced delivery starts now, so an earlier
+	// purge does not drop it. Capping the duration at dbNow keeps the start a
+	// plain integer.
+	function deliveryStart(snap, dbNow) {
+		return typeof snap.startedAt === 'number' && Number.isFinite(snap.startedAt)
+			? Math.floor(dbNow - Math.min(dbNow, Math.max(0, monotonicNow() - snap.startedAt)))
+			: dbNow;
+	}
+
+	// The receipt identity of a keyed capture: its webhook, the tenant its
+	// topic belongs to (null for an untenanted topic, false for a malformed
+	// tenant topic) and the key, as JSON text, which keeps every JavaScript
+	// string intact where a text column could not (NUL, lone surrogates). The
+	// unique index holds its SHA-256, so its size is bounded.
+	function receiptIdentity(snap) {
+		const scope = topicTenantScope(snap.topic);
+		const tenant = scope === null ? false : snap.topic.startsWith(TENANT_TOPIC_NS) ? scope : null;
+		return JSON.stringify([snap.webhookId, tenant, snap.key]);
+	}
+
+	async function capture(snap, assertOpen) {
+		await ensureTable();
+		assertOpen();
+		// The caller's stamp is display data; the database clamps it to
+		// (0, db-now] at insert so retention can trust failed_at without
+		// trusting the producer's clock.
+		const failedAt =
+			typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
+				? Math.floor(snap.failedAt)
+				: 0;
+		let userId = null;
+		if (forgetUserId) {
+			try { const u = forgetUserId(snap); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
+		}
+		// A record with no user, or whose topic is a malformed tenant topic no
+		// purge scope contains, cannot be fenced. The row's scope column is the
+		// same tenant scope ('' for a malformed topic) and drives fair-share
+		// eviction.
+		const tenantScope = topicTenantScope(snap.topic);
+		const scope = userId === null ? null : tenantScope;
+		// data_bytes is the UTF-8 length of the data JSON text this store writes.
+		let data, serializationError;
+		try { data = JSON.stringify(snap.data ?? null); } catch (error) { serializationError = error; }
+		if (serializationError !== undefined && snap.key === null) throw serializationError;
+		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? ''];
+		const dataBytes = data === undefined ? 0 : Buffer.byteLength(data);
+		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
+			if (snap.key !== null) return keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen);
+			if (scope === null) {
+				return { row: (await tx.query(
+					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
 					 VALUES ($1, $2, $3, $4, $5, $6,
 					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-					         $8, $9) RETURNING ${pkCol}`,
-					values
-				), READ_COMMITTED_TX)
-				: withTransaction(client, async (tx) => {
-					// Under the lock purgeUser takes, this capture either commits first
-					// (and the purge deletes it) or sees the purge's committed fence.
-					const dbNow = await lockErasure(tx, scope, userId);
-					// The delivery start on the database clock: dbNow minus the
-					// delivery's monotonic duration, read after the lock reply. The
-					// reply's latency moves the start earlier, so a purge at or after
-					// the true start is always fenced. Monotonic time is fractional
-					// and the parameter is a bigint, so floor it, again earlier. An
-					// untraced delivery starts now, so an earlier purge does not drop it.
-					// Capping the duration at dbNow keeps the start a plain integer.
-					const startedAt = typeof rec.startedAt === 'number' && Number.isFinite(rec.startedAt)
-						? Math.floor(dbNow - Math.min(dbNow, Math.max(0, monotonicNow() - rec.startedAt)))
-						: dbNow;
-					// $9 is the record's scope, which is also the fence scope here.
-					values.push(startedAt, dbNow);
-					return tx.query(
-						`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope)
-						 SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
-						        LEAST(NULLIF($7::bigint, 0), $11::bigint), $8::text, $9::text
-						  WHERE NOT EXISTS (
-						        SELECT 1 FROM ${purgeTable} p
-						         WHERE p.scope = $9 AND p.user_id = $8
-						           AND p.purged_at >= $10::bigint
-						           AND p.purged_at >= $11::bigint - ${FORGET_TOMBSTONE_MS}
-						  ) RETURNING ${pkCol}`,
-						values
-					);
-				}, READ_COMMITTED_TX));
-			// No row: a purge ran while this delivery was in flight.
-			if (res.rows.length === 0) return null;
+					         $8, $9, $10) RETURNING ${pkCol}`,
+					[...values, dataBytes]
+				)).rows[0], added: true };
+			}
+			// Under the lock purgeUser takes, this capture either commits first
+			// (and the purge deletes it) or sees the purge's committed fence.
+			const dbNow = await lockErasure(tx, scope, userId);
+			assertOpen();
+			// $9 is the record's scope, which is also the fence scope here.
+			return { row: (await tx.query(
+				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
+				 SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
+				        LEAST(NULLIF($7::bigint, 0), $11::bigint), $8::text, $9::text, $12::bigint
+				  WHERE NOT EXISTS (
+				        SELECT 1 FROM ${purgeTable} p
+				         WHERE p.scope = $9 AND p.user_id = $8
+				           AND p.purged_at >= $10::bigint
+				           AND p.purged_at >= $11::bigint - ${FORGET_TOMBSTONE_MS}
+				  ) RETURNING ${pkCol}`,
+				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
+			)).rows[0], added: true };
+		}, READ_COMMITTED_TX));
+		// No row: a purge ran while this delivery was in flight.
+		if (!res.row) return null;
+		if (res.added) {
 			// The row is committed. Retention trims are best-effort from here:
 			// cleanup failure must not reject an acknowledged capture and cause a
 			// duplicate retry.
 			await cleanup.run().catch(() => { /* capture already persisted */ });
-			mAdded?.inc({ topic: mt(rec.topic) });
-			return String(res.rows[0][pkCol]);
+			mAdded?.inc({ topic: mt(snap.topic) });
+		}
+		return String(res.row[pkCol]);
+	}
+
+	// A keyed capture, in one transaction: the erasure fence first (so a repeat
+	// of an erased user's capture stays dropped), then an expired holder of
+	// the key goes (a key lives exactly as long as its record), then the
+	// insert, which the unique receipt index turns into a no-op for a key some
+	// committed row holds; that row is then the receipt. Concurrent identical
+	// captures wait on each other in the index and settle on one row.
+	async function keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen) {
+		if (scope !== null) {
+			const dbNow = await lockErasure(tx, scope, userId);
+			const fenced = await tx.query(
+				`SELECT 1 FROM ${purgeTable}
+				  WHERE scope = $1 AND user_id = $2 AND purged_at >= $3::bigint AND purged_at >= $4::bigint - ${FORGET_TOMBSTONE_MS}`,
+				[scope, userId, deliveryStart(snap, dbNow), dbNow]
+			);
+			if (fenced.rows.length > 0) return { row: null, added: false };
+		}
+		const identity = receiptIdentity(snap);
+		const digest = createHash('sha256').update(identity).digest('hex');
+		if (ttlMs > 0) await tx.query(`DELETE FROM ${table} WHERE capture_hash = $1 AND NOT (${liveRows})`, [digest]);
+		assertOpen();
+		if (serializationError === undefined) {
+			const inserted = await tx.query(
+				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash)
+				 VALUES ($1, $2, $3, $4, $5, $6,
+				         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+				         $8, $9, $10, $11, $12, $13)
+				 ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING
+				 RETURNING ${pkCol}`,
+				[...values, dataBytes, JSON.stringify(snap.key), identity, digest]
+			);
+			if (inserted.rows.length > 0) return { row: inserted.rows[0], added: true };
+		}
+		const holder = (await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest])).rows[0];
+		if (!holder) {
+			if (serializationError !== undefined) throw serializationError;
+			// The holder went between the conflict and this read (removed,
+			// erased or trimmed): the add rejects and the capture's retry inserts.
+			throw new Error('postgres dead-letter: the record holding this capture key was removed during the add');
+		}
+		if (holder.capture_identity !== identity) throw new Error('postgres dead-letter: capture identity digest collision');
+		return { row: holder, added: false };
+	}
+
+	return {
+		ready: () => schema.ready().then(reconcileCounts),
+		status: schema.status,
+		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
+		keyedAdd: true,
+
+		/**
+		 * Retain an undeliverable event. Resolves the new record id, the id of
+		 * the retained record already holding `key` for this webhook and tenant
+		 * (the repeat's content is not compared), or `null` when purgeUser erased
+		 * the record's user after its delivery started. `startedAt` is the
+		 * delivery start as a monotonic stamp (threaded by svelte-realtime's
+		 * `_fireWebhookOut`), used only for that check and never stored. Settles
+		 * within five seconds.
+		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, key?: string | null }} rec
+		 * @returns {Promise<string | null>}
+		 */
+		add(rec) {
+			const key = rec.key ?? null;
+			if (key !== null && (typeof key !== 'string' || key.length === 0 || key.length > 256)) {
+				throw new TypeError('postgres dead-letter: key must be a string of 1 to 256 characters');
+			}
+			// Every field is read once, here: the capture is written from this
+			// snapshot whatever the caller does with the record meanwhile.
+			const snap = {
+				webhookId: rec.webhookId, topic: rec.topic, event: rec.event, data: rec.data,
+				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt, key
+			};
+			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen) => capture(snap, assertOpen));
 		},
 
 		/** @param {string} id */

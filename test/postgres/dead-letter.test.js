@@ -29,7 +29,7 @@ function fakePg(nowFn = () => Date.now()) {
 	}
 	// LEAST(NULLIF($7::bigint, 0), dbNow): Postgres LEAST ignores NULLs, so
 	// 0 -> now, a future stamp -> now, a past stamp -> kept.
-	function insert(values, dbNow) {
+	function insert(values, dbNow, extra = {}) {
 		const id = nextId++;
 		const v = Number(values[6]);
 		rows.push({
@@ -39,7 +39,9 @@ function fakePg(nowFn = () => Date.now()) {
 			failed_at: v === 0 ? dbNow : Math.min(v, dbNow),
 			user_id: values[7] ?? null,
 			// The column default covers a row written without a scope.
-			scope: values[8] ?? ''
+			scope: values[8] ?? '',
+			data_bytes: extra.dataBytes ?? null,
+			capture_key: extra.key ?? null, capture_identity: extra.identity ?? null, capture_hash: extra.hash ?? null
 		});
 		return { rows: [{ svti_dead_letter_id: id }], rowCount: 1 };
 	}
@@ -105,16 +107,37 @@ function fakePg(nowFn = () => Date.now()) {
 			// The fenced capture, INSERT ... SELECT ... WHERE <predicate>. The
 			// predicate is evaluated from the SQL text against the fence rows, so
 			// a capture statement without a working fence keeps the payload.
-			const fenced = /^INSERT INTO svti_dead_letter \(webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope\) SELECT \$1::text, \$2::text, \$3::text, \$4::jsonb, \$5::integer, \$6::text, LEAST\(NULLIF\(\$7::bigint, 0\), \$(\d+)::bigint\), \$8::text, \$9::text WHERE (.+) RETURNING svti_dead_letter_id$/.exec(s);
+			const fenced = /^INSERT INTO svti_dead_letter \(webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes\) SELECT \$1::text, \$2::text, \$3::text, \$4::jsonb, \$5::integer, \$6::text, LEAST\(NULLIF\(\$7::bigint, 0\), \$(\d+)::bigint\), \$8::text, \$9::text, \$12::bigint WHERE (.+) RETURNING svti_dead_letter_id$/.exec(s);
 			if (fenced) {
-				int8(values[6]); int8(values[9]); int8(values[10]);
+				int8(values[6]); int8(values[9]); int8(values[10]); int8(values[11]);
 				if (!capturePredicate(fenced[2], values)) return { rows: [], rowCount: 0 };
-				return insert(values, Number(values[Number(fenced[1]) - 1]));
+				return insert(values, Number(values[Number(fenced[1]) - 1]), { dataBytes: values[11] });
+			}
+			// Keyed capture: the fence read, an expired holder's removal, the
+			// insert the unique receipt index turns into a no-op, the holder read.
+			if (s.startsWith('SELECT 1 FROM svti_dead_letter_purges WHERE scope = $1 AND user_id = $2 AND purged_at >= $3::bigint AND purged_at >= $4::bigint - ')) {
+				const window = Number(/- (\d+)$/.exec(s)[1]);
+				const hit = purges.some(p => p.scope === values[0] && p.user_id === values[1] && p.purged_at >= Number(values[2]) && p.purged_at >= Number(values[3]) - window);
+				return { rows: hit ? [{ '?column?': 1 }] : [], rowCount: hit ? 1 : 0 };
+			}
+			const expiredHolder = /^DELETE FROM svti_dead_letter WHERE capture_hash = \$1 AND NOT \(failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)\)$/.exec(s);
+			if (expiredHolder) {
+				const before = rows.length;
+				rows = rows.filter(r => !(r.capture_hash === values[0] && r.failed_at < nowFn() - Number(expiredHolder[1])));
+				return { rows: [], rowCount: before - rows.length };
+			}
+			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10, $11, $12, $13) ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING RETURNING svti_dead_letter_id') {
+				if (rows.some(r => r.capture_hash === values[12])) return { rows: [], rowCount: 0 };
+				return insert(values, nowFn(), { dataBytes: values[9], key: values[10], identity: values[11], hash: values[12] });
+			}
+			if (s === 'SELECT svti_dead_letter_id, capture_identity FROM svti_dead_letter WHERE capture_hash = $1') {
+				const holder = rows.filter(r => r.capture_hash === values[0]);
+				return { rows: holder.map(r => ({ svti_dead_letter_id: r.svti_dead_letter_id, capture_identity: r.capture_identity })), rowCount: holder.length };
 			}
 			// Seeding shorthand some tests use to fill the table directly.
 			if (s === 'INSERT INTO svti_dead_letter') return insert(values, nowFn());
-			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9) RETURNING svti_dead_letter_id') {
-				return insert(values, nowFn());
+			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10) RETURNING svti_dead_letter_id') {
+				return insert(values, nowFn(), { dataBytes: values[9] });
 			}
 			// The per-scope counts the triggers keep equal the rows grouped by
 			// scope, with the lowest id as `oldest`; ranked by count, then the

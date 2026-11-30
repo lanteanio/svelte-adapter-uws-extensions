@@ -41,6 +41,8 @@ export interface DeadLetterRecord {
 	attempts: number;
 	error: string;
 	failedAt: number;
+	/** The capture key the record was added under, or null for an unkeyed add. */
+	key: string | null;
 }
 
 /**
@@ -50,14 +52,20 @@ export interface DeadLetterRecord {
  * svelte-realtime >= 0.6.0-next.40.
  */
 export interface RedisDeadLetterStore {
+	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
+	readonly keyedAdd: true;
 	/**
-	 * Retain an undeliverable event; resolves the new record id, or `null` when a
-	 * forget tombstone drops it (the delivery was in flight when `live.forget`
-	 * ran). `startedAt` is the delivery start as a monotonic stamp (threaded by
+	 * Retain an undeliverable event; resolves the new record id, the id of the
+	 * retained record already holding `key` for this webhook and tenant (the
+	 * repeat's content is not compared), or `null` when a forget tombstone
+	 * drops it (the delivery was in flight when `live.forget` ran). `key` is 1
+	 * to 256 characters; another value throws a `TypeError` at once.
+	 * `startedAt` is the delivery start as a monotonic stamp (threaded by
 	 * svelte-realtime's `_fireWebhookOut`), used only for the forget-race check,
-	 * never stored.
+	 * never stored. Settles within five seconds, with a `TimeoutError` if Redis
+	 * has not answered by then.
 	 */
-	add(rec: Omit<DeadLetterRecord, 'id'> & { startedAt?: number }): Promise<string | null>;
+	add(rec: Omit<DeadLetterRecord, 'id' | 'key'> & { key?: string | null; startedAt?: number }): Promise<string | null>;
 	get(id: string): Promise<DeadLetterRecord | null>;
 	remove(id: string): Promise<boolean>;
 	count(filter?: { topic?: string }): Promise<number>;

@@ -72,6 +72,7 @@ import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tena
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
+import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
 // already in flight when `live.forget` ran and only fails (and would be
@@ -80,7 +81,9 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
 // documented residual. Mirrors the in-memory store's 10-minute window.
 const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
 
-// KEYS: seq, recs, order, tenant, tenant-order, tenant-size, tenant-rank.
+// KEYS: seq, recs, order, tenant, tenant-order, tenant-size, tenant-rank,
+// capture (identity -> id), capture-owner (id -> identity), bytes (id -> the
+// UTF-8 byte length of the record's data JSON).
 // `drop` removes one record from every structure and returns 1 when the
 // record existed; `rerank` keeps a scope's rank member in step with a change
 // to its records. `scope_of` reads a stored record's topic with the tenant
@@ -106,6 +109,12 @@ local function rerank(scope, change)
 	return result
 end
 local function drop(id)
+	local capture = redis.call('HGET', KEYS[9], id)
+	if capture then
+		if redis.call('HGET', KEYS[8], capture) == id then redis.call('HDEL', KEYS[8], capture) end
+		redis.call('HDEL', KEYS[9], id)
+	end
+	redis.call('HDEL', KEYS[10], id)
 	local scope = redis.call('HGET', KEYS[4], id)
 	if not scope then
 		redis.call('ZREM', KEYS[3], id)
@@ -146,14 +155,49 @@ end
 return { now, prior, generation }
 `;
 
-// ARGV: record json, failedAt, tenant scope, max, ttlMs, expiry cutoff, delivery start, observed purge generation.
-// Returns { id, records evicted by the max cap }.
+// One capture, atomic on the collection's slot, timed by the server clock.
+// ARGV: the record JSON without its failedAt field and closing brace, the
+// caller's failedAt (0 for none), tenant scope, max, ttlMs, capture identity
+// ('' for an unkeyed capture), the delivery start on the server clock (with
+// KEYS[11], the tombstone of the record's tenant and user), '1' when the
+// record could not be serialized, the data byte length, the previously observed
+// generation of the purge (KEYS[12]).
+// Returns { id, records evicted by the max cap, outcome }: outcome 1 stored,
+// 2 the retained receipt of the same key, 0 dropped by the tombstone, -1 not
+// serializable and no receipt to return.
 const ADD_SCRIPT = `-- DLQ_ADD
 ${PRELUDE}
-if KEYS[8] then
-	local purge = tonumber(redis.call('GET', KEYS[8]))
-	local generation = redis.call('GET', KEYS[9])
-	if (generation and generation ~= ARGV[8]) or (purge and purge >= tonumber(ARGV[7])) then return { false, 0 } end
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+-- The tombstone first, so a repeat of an erased user's capture stays dropped.
+if KEYS[11] then
+	local tomb = redis.call('GET', KEYS[11])
+	local generation = redis.call('GET', KEYS[12])
+	if (generation and generation ~= ARGV[10]) or (tomb and tonumber(tomb) >= tonumber(ARGV[7])) then return { '', 0, 0 } end
+end
+local ttl = tonumber(ARGV[5])
+-- A key is held exactly as long as its record, so an expired holder goes
+-- before the lookup.
+if ttl > 0 and ARGV[6] ~= '' then
+	for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl)) do drop(expired) end
+end
+if ARGV[6] ~= '' then
+	local holder = redis.call('HGET', KEYS[8], ARGV[6])
+	if holder then
+		if redis.call('HEXISTS', KEYS[2], holder) == 1 then return { holder, 0, 2 } end
+		redis.call('HDEL', KEYS[8], ARGV[6])
+		redis.call('HDEL', KEYS[9], holder)
+	end
+end
+if ARGV[8] == '1' then return { '', 0, -1 } end
+local records = redis.call('ZCARD', KEYS[3])
+if redis.call('HLEN', KEYS[10]) > records or redis.call('HLEN', KEYS[9]) > records then
+	-- A byte length or receipt left behind by a record that is gone.
+	for _, index in ipairs({ 10, 9 }) do
+		for _, id in ipairs(redis.call('HKEYS', KEYS[index])) do
+			if not redis.call('ZSCORE', KEYS[3], id) then drop(id) end
+		end
+	end
 end
 if redis.call('HLEN', KEYS[4]) ~= redis.call('ZCARD', KEYS[3]) or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6]) then
 	-- Records without a tenant entry (stored by an earlier release) get the
@@ -177,18 +221,27 @@ if redis.call('HLEN', KEYS[4]) ~= redis.call('ZCARD', KEYS[3]) or redis.call('ZC
 		if rank then redis.call('ZADD', KEYS[7], 0, rank) end
 	end
 end
+-- The caller's stamp is display data, clamped to (0, now].
+local failedAt = tonumber(ARGV[2])
+if not (failedAt > 0 and failedAt <= now) then failedAt = now end
+local separator = ARGV[1] == '{' and '' or ','
+local json = ARGV[1] .. separator .. '"failedAt":' .. string.format('%.0f', failedAt) .. '}'
 redis.call('INCR', KEYS[1])
 local id = redis.call('GET', KEYS[1])
-redis.call('HSET', KEYS[2], id, ARGV[1])
-redis.call('ZADD', KEYS[3], ARGV[2], id)
+redis.call('HSET', KEYS[2], id, json)
+redis.call('HSET', KEYS[10], id, ARGV[9])
+if ARGV[6] ~= '' then
+	redis.call('HSET', KEYS[8], ARGV[6], id)
+	redis.call('HSET', KEYS[9], id, ARGV[6])
+end
+redis.call('ZADD', KEYS[3], failedAt, id)
 rerank(ARGV[3], function()
 	redis.call('HSET', KEYS[4], id, ARGV[3])
 	redis.call('ZADD', KEYS[5], 0, entry(ARGV[3], id))
 	redis.call('ZINCRBY', KEYS[6], 1, ARGV[3])
 end)
-local ttl = tonumber(ARGV[5])
 if ttl > 0 then
-	for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[6])) do drop(expired) end
+	for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl)) do drop(expired) end
 end
 local max = tonumber(ARGV[4])
 local evicted = 0
@@ -209,9 +262,9 @@ while redis.call('ZCARD', KEYS[3]) > max do
 end
 -- Last, because a drop can empty a key and recreate it without a TTL.
 if ttl > 0 then
-	for i = 1, 7 do redis.call('PEXPIRE', KEYS[i], ttl) end
+	for i = 1, 10 do redis.call('PEXPIRE', KEYS[i], ttl) end
 end
-return { id, evicted }
+return { id, evicted, 1 }
 `;
 
 // ARGV: ttlMs, then record ids. Returns how many existed. A drop can empty
@@ -304,7 +357,7 @@ export function createDeadLetter(client, options = {}) {
 	const seqKey = client.key('dlq:seq:{dlq}');
 	const recsKey = client.key('dlq:recs:{dlq}');
 	const orderKey = client.key('dlq:order:{dlq}');
-	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}')];
+	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}'), client.key('dlq:capture:{dlq}'), client.key('dlq:capture-owner:{dlq}'), client.key('dlq:bytes:{dlq}')];
 
 	// Forget tombstone for one (tenant, user) pair. The purge deletes only
 	// records whose topic is inside its tenant scope, so the tombstone carries
@@ -348,7 +401,7 @@ export function createDeadLetter(client, options = {}) {
 		let rec;
 		try { rec = JSON.parse(json); } catch { return null; }
 		if (rec == null || typeof rec !== 'object') return null;
-		return { id: String(id), ...rec };
+		return { id: String(id), ...rec, key: rec.key ?? null };
 	}
 
 	/** Remove records from every structure in one script; resolves how many existed. */
@@ -356,72 +409,123 @@ export function createDeadLetter(client, options = {}) {
 		return withBreaker(b, () => evalCached(redis, DROP_SCRIPT, keys.length, ...keys, ttlMs, ...ids));
 	}
 
+	// The receipt identity of a keyed capture: its webhook, the tenant its
+	// topic belongs to (the tombstone's tenant; false for a malformed tenant
+	// topic, so it cannot meet an untenanted one) and the key, as JSON so any
+	// strings stay distinct.
+	function receiptIdentity(snap) {
+		const tenant = tombstoneTenant(snap.topic);
+		return JSON.stringify([snap.webhookId, tenant === undefined ? false : tenant, snap.key]);
+	}
+
+	// The record JSON up to its failedAt field, which the script appends after
+	// clamping it on the server clock. Each field is serialized in an object of
+	// its own name, so the text and the toJSON calls are those of serializing
+	// the whole record; `data`'s text is measured as it is written.
+	function recordPrefix(snap) {
+		const parts = [];
+		let dataBytes = 0;
+		const fields = [['webhookId', snap.webhookId], ['topic', snap.topic], ['event', snap.event], ['data', snap.data], ['attempts', snap.attempts | 0], ['error', snap.error]];
+		if (snap.key !== null) fields.push(['key', snap.key]);
+		for (const [name, value] of fields) {
+			const text = JSON.stringify({ [name]: value });
+			if (text.length <= 2) continue;
+			parts.push(text.slice(1, -1));
+			// `{"data":` and `}` are 9 bytes; the rest is data's JSON text.
+			if (name === 'data') dataBytes = Buffer.byteLength(text) - 9;
+		}
+		return { prefix: '{' + parts.join(','), dataBytes };
+	}
+
+	async function capture(snap, assertOpen) {
+		// Forget tombstone (right-to-erasure completeness): if this record's
+		// owning user was purged (live.forget) while this delivery was already
+		// in flight, the purge scan ran BEFORE this capture, so persisting now
+		// would resurrect the erased user's payload past a confirmed erasure.
+		// The script drops it instead. The purge time and the delivery start are
+		// reconciled onto the shared Redis SERVER clock: the tombstone stores
+		// server time at purge; the delivery start is the server time read here
+		// minus the delivery's monotonic duration (both stamps from THIS
+		// delivering process), so the comparison is immune to inter-instance
+		// wall-clock skew. The duration is measured after the TIME reply, which
+		// only moves the start earlier: toward dropping, the erasure-safe side.
+		// An absent startedAt starts the delivery now, so a past purge never
+		// drops it. Without an applicable tombstone the capture is one script.
+		let tombstone = null;
+		let serverStart = '';
+		let observedGeneration = '';
+		if (forgetUserId) {
+			let uid;
+			try { uid = forgetUserId(snap); } catch { uid = undefined; }
+			const tenant = tombstoneTenant(snap.topic);
+			if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) {
+				tombstone = tombstoneKey(tenant, uid);
+				const [serverNow, prior, generation] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 2, tombstone, tombstone + ':generation'));
+				observedGeneration = generation ?? '';
+				const elapsed = typeof snap.startedAt === 'number' && Number.isFinite(snap.startedAt)
+					? Math.max(0, monotonicNow() - snap.startedAt)
+					: 0;
+				// Both server timestamps have millisecond precision; the purge's
+				// whole millisecond counts as in flight.
+				serverStart = String(Math.floor(Number(serverNow) - elapsed));
+				assertOpen();
+				if (prior != null && Number(prior) >= Number(serverStart)) return null;
+			}
+		}
+		let record, serializationError;
+		try { record = recordPrefix(snap); } catch (error) { serializationError = error; }
+		// Nothing to look up or drop: an unserializable unkeyed capture fails here.
+		if (serializationError !== undefined && snap.key === null && tombstone === null) throw serializationError;
+		// Floor to integer ms, matching the Postgres backend's
+		// LEAST(NULLIF(floor($7), 0), now): a fractional sub-1ms stamp floors to
+		// 0 and becomes the server time on both backends.
+		const failedAt = typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
+			? Math.floor(snap.failedAt)
+			: 0;
+		const scriptKeys = tombstone === null ? keys : [...keys, tombstone, tombstone + ':generation'];
+		const [id, evicted, outcome] = await withBreaker(b, () => evalCached(
+			redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
+			record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
+			snap.key === null ? '' : receiptIdentity(snap), serverStart,
+			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration
+		));
+		const result = Number(outcome);
+		if (result === -1) throw serializationError;
+		if (result === 0) return null;
+		if (result === 1) {
+			mAdded?.inc({ topic: mt(snap.topic) });
+			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
+		}
+		return String(id);
+	}
+
 	return {
+		/** Captures carry a `key`; a repeat of a retained key returns its receipt. */
+		keyedAdd: true,
+
 		/**
-		 * Retain an undeliverable event. Resolves the new record id, or `null` when
-		 * a forget tombstone drops it (its delivery was in flight when `live.forget`
-		 * ran). `startedAt` is the delivery start as a monotonic stamp (threaded by
-		 * svelte-realtime's `_fireWebhookOut`); used only for the forget-race check,
-		 * never stored.
-		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number }} rec
+		 * Retain an undeliverable event. Resolves the new record id, the id of the
+		 * retained record that already holds `key` for this webhook and tenant,
+		 * or `null` when a forget tombstone drops it (its delivery was in flight
+		 * when `live.forget` ran). `startedAt` is the delivery start as a
+		 * monotonic stamp (threaded by svelte-realtime's `_fireWebhookOut`); used
+		 * only for the forget-race check, never stored. Settles within five
+		 * seconds.
+		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, key?: string | null }} rec
 		 * @returns {Promise<string | null>}
 		 */
-		async add(rec) {
-			let fence;
-			if (forgetUserId) {
-				let uid;
-				try { uid = forgetUserId(rec); } catch { uid = undefined; }
-				const tenant = tombstoneTenant(rec.topic);
-				if (typeof uid === 'string' && uid.length > 0 && tenant !== undefined) fence = tombstoneKey(tenant, uid);
+		add(rec) {
+			const key = rec.key ?? null;
+			if (key !== null && (typeof key !== 'string' || key.length === 0 || key.length > 256)) {
+				throw new TypeError('redis dead-letter: key must be a string of 1 to 256 characters');
 			}
-			let serverNow;
-			let serverStart = 0;
-			let observedGeneration = '';
-			if (fence !== undefined) {
-				const [now, previous, generation] = await withBreaker(b, () => evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation'));
-				observedGeneration = generation ?? '';
-				serverNow = Number(now);
-				// Sample elapsed time after the Redis reply so network latency can
-				// only move the inferred start earlier. Compare at millisecond precision.
-				const elapsed = Number.isFinite(rec.startedAt) ? Math.max(0, monotonicNow() - rec.startedAt) : 0;
-				serverStart = Math.floor(serverNow - elapsed);
-				if (previous != null && Number(previous) >= serverStart) return null;
-			} else {
-				serverNow = await withBreaker(b, serverTime);
-			}
-			// Floor to integer ms then clamp, matching the Postgres backend's
-			// LEAST(NULLIF(floor($7), 0), now): a fractional sub-1ms stamp floors
-			// to 0 and becomes serverNow on both backends rather than diverging.
-			const flooredFailedAt =
-				typeof rec.failedAt === 'number' && Number.isFinite(rec.failedAt) && rec.failedAt > 0
-					? Math.floor(rec.failedAt)
-					: 0;
-			const failedAt =
-				flooredFailedAt > 0 && flooredFailedAt <= serverNow ? flooredFailedAt : serverNow;
-			const json = JSON.stringify({
-				webhookId: rec.webhookId,
-				topic: rec.topic,
-				event: rec.event,
-				data: rec.data,
-				attempts: rec.attempts | 0,
-				error: rec.error,
-				failedAt
-			});
-			// One script inserts the record, re-arms the key TTL backstop (with
-			// failedAt <= serverNow every live record is due at or before it, so
-			// nothing is dropped early and an idle DLQ self-cleans within ttlMs),
-			// drops records at or before the inclusive server-clock cutoff, and
-			// evicts over-cap records from the largest tenant scope. The record
-			// stamps are display data; serverNow is the only expiry reference.
-			const captureKeys = fence === undefined ? keys : [...keys, fence, fence + ':generation'];
-			const [id, evicted] = await withBreaker(b, () => evalCached(
-				redis, ADD_SCRIPT, captureKeys.length, ...captureKeys,
-				json, failedAt, topicTenantScope(rec.topic) ?? '', max, ttlMs, ttlMs > 0 ? serverNow - ttlMs : 0, serverStart, observedGeneration
-			));
-			if (id == null) return null;
-			mAdded?.inc({ topic: mt(rec.topic) });
-			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
-			return String(id);
+			// Every field is read once, here: the capture is written from this
+			// snapshot whatever the caller does with the record meanwhile.
+			const snap = {
+				webhookId: rec.webhookId, topic: rec.topic, event: rec.event, data: rec.data,
+				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt, key
+			};
+			return boundedDeadLetterWrite('redis dead-letter', (assertOpen) => capture(snap, assertOpen));
 		},
 
 		/** @param {string} id */

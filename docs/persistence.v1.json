@@ -191,7 +191,11 @@
 				"error": "text",
 				"failed_at": "bigint",
 				"user_id": "text",
-				"scope": "text"
+				"scope": "text",
+				"capture_key": "text",
+				"capture_identity": "text",
+				"capture_hash": "text",
+				"data_bytes": "bigint"
 			},
 			"indexColumns": [
 				[
@@ -206,6 +210,9 @@
 				[
 					"scope",
 					"$id"
+				],
+				[
+					"capture_hash"
 				]
 			],
 			"serialColumn": "$id",
@@ -388,6 +395,21 @@
 					"id": "tenant-rank",
 					"type": "zset",
 					"template": "dlq:tenant-rank:{dlq}"
+				},
+				{
+					"id": "capture",
+					"type": "hash",
+					"template": "dlq:capture:{dlq}"
+				},
+				{
+					"id": "capture-owner",
+					"type": "hash",
+					"template": "dlq:capture-owner:{dlq}"
+				},
+				{
+					"id": "bytes",
+					"type": "hash",
+					"template": "dlq:bytes:{dlq}"
 				},
 				{
 					"id": "erasure",

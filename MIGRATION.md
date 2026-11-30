@@ -1594,6 +1594,27 @@ one restore group: a PostgreSQL scope file that lists `dead-letter` must also
 list `dead-letter-erasure` (and the reverse), or validation fails with
 `incomplete_restore_group`; add the entry to existing scope files.
 
+### Dead-letter capture keys: Postgres schema version 5 and new Redis keys
+
+Only for Postgres tables migrated outside the package, with `autoMigrate: false`.
+
+**Symptom.** `column "data_bytes" of relation "svti_dead_letter" does not
+exist` from every capture, and a rejected `ready()`.
+
+**Why.** Both dead-letter stores accept capture keys (`keyedAdd: true`), and
+every capture records the size of its data. Version 5 adds the nullable
+`capture_key`, `capture_identity`, `capture_hash` and `data_bytes` columns, a
+check that the three capture columns are set together, and a unique partial
+index on `capture_hash`.
+
+**Action.** Run `migrate(client, { store: 'dead-letter' })` before deploying.
+Existing rows keep NULL in all four columns. An earlier release neither writes
+nor reads keys, so stop it before svelte-realtime starts passing keys, or a
+repeat it handles stores a second record. On Redis the store adds
+`dlq:capture:{dlq}`, `dlq:capture-owner:{dlq}` and `dlq:bytes:{dlq}`, which the
+`dlq:*` ACL pattern already covers; restore them together with the other
+`{dlq}` keys.
+
 ### Dead-letter eviction is fair-share across tenants
 
 Above `max`, both dead-letter stores now evict the oldest record of the tenant

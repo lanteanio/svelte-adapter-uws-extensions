@@ -26,6 +26,18 @@ describe('PostgreSQL migration contracts', () => {
 			'ALTER TABLE svti_jobs VALIDATE CONSTRAINT chk_svti_jobs_claim_token'
 		]);
 	});
+	it('adds dead-letter capture receipts and data sizes as version 5', () => {
+		const { statements } = postgresMigrations({ store: 'dead-letter' })[4];
+		expect(statements).toEqual([
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS capture_key TEXT',
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS capture_identity TEXT',
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS capture_hash TEXT',
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS data_bytes BIGINT',
+			'DO $migration$ BEGIN ALTER TABLE svti_dead_letter ADD CONSTRAINT chk_svti_dead_letter_capture CHECK ((capture_key IS NULL AND capture_identity IS NULL AND capture_hash IS NULL) OR (capture_key IS NOT NULL AND capture_identity IS NOT NULL AND capture_hash IS NOT NULL)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$',
+			'ALTER TABLE svti_dead_letter VALIDATE CONSTRAINT chk_svti_dead_letter_capture',
+			'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_dead_letter_capture_hash ON svti_dead_letter (capture_hash) WHERE capture_hash IS NOT NULL'
+		]);
+	});
 	it('adds retained alarm executions as version 4 without changing the generation migration', () => {
 		const versions = postgresMigrations({ store: 'alarm-store' });
 		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4]);
@@ -37,7 +49,7 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds bounded dead-letter erasure fences as version 3', () => {
 		const versions = postgresMigrations({ store: 'dead-letter' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
 		expect(versions[2].checksum).toBe('5552bd3f6e44ed8eadfe658ff62d7fcaaa44aee25e51cdb87aa2e7f90599fe1b');
 		expect(versions[2].statements).toEqual([
 			'CREATE TABLE IF NOT EXISTS svti_dead_letter_purges (scope TEXT NOT NULL, user_id TEXT NOT NULL, purged_at BIGINT NOT NULL, PRIMARY KEY (scope, user_id))',

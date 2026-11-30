@@ -2467,9 +2467,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		// Dead-letter capture and removal (DLQ_ADD / DLQ_DROP): the same steps as
 		// the Lua over the record hash, the failedAt order set, the record ->
 		// tenant scope hash, the `<scope>/<padded id>` index, the per-scope
-		// counts and the scope ranks. Key TTLs stay inert, like this double's PEXPIRE surface.
+		// counts and the scope ranks, the capture receipts both ways, the
+		// payload byte lengths and the optional tombstone. Key TTLs stay inert,
+		// like this double's PEXPIRE surface.
 		function evalDeadLetter(numKeys, args, add) {
-			const [seqKey, recsKey, orderKey, tenantKey, tenantOrderKey, sizeKey, rankKey] = args.slice(0, numKeys).map(String);
+			const [seqKey, recsKey, orderKey, tenantKey, tenantOrderKey, sizeKey, rankKey, captureKey, ownerKey, bytesKey, tombstoneKey, generationKey] = args.slice(0, numKeys).map(String);
 			const argv = args.slice(numKeys).map(String);
 			const pad = (id) => id.padStart(20, '0');
 			const entry = (scope, id) => scope + '/' + pad(id);
@@ -2518,6 +2520,12 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return result;
 			};
 			const drop = (id) => {
+				const identity = hashes.get(ownerKey)?.get(id);
+				if (identity !== undefined) {
+					if (hashes.get(captureKey)?.get(identity) === id) hdel(captureKey, identity);
+					hdel(ownerKey, id);
+				}
+				hdel(bytesKey, id);
 				const scope = hashes.get(tenantKey)?.get(id);
 				if (scope === undefined) { zrem(orderKey, id); return hdel(recsKey, id); }
 				return rerank(scope, () => {
@@ -2534,12 +2542,32 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return (rec && typeof rec === 'object' ? topicTenantScope(rec.topic) : null) ?? '';
 			};
 			if (!add) return argv.slice(1).reduce((removed, id) => removed + drop(id), 0);
-			if (numKeys === 9) {
-				const [fence, generationKey] = args.slice(7, 9);
-				pruneExpiredString(fence);
+			const [prefix, failedAtArg, scope, max, ttlMs, captureIdentity, serverStart, failed, bytes, observedGeneration] = argv;
+			const now = serverNowMs();
+			if (tombstoneKey !== undefined) {
+				pruneExpiredString(tombstoneKey);
 				pruneExpiredString(generationKey);
-				if (store.has(generationKey) && store.get(generationKey) !== argv[7]) return [null, 0];
-				if (store.has(fence) && Number(store.get(fence)) >= Number(argv[6])) return [null, 0];
+				if (store.has(generationKey) && store.get(generationKey) !== observedGeneration) return ['', 0, 0];
+				const tomb = store.get(tombstoneKey);
+				if (tomb !== undefined && Number(tomb) >= Number(serverStart)) return ['', 0, 0];
+			}
+			const ttl = Number(ttlMs);
+			const expire = () => {
+				for (const e of [...(sortedSets.get(orderKey) ?? [])]) if (e.score <= now - ttl) drop(String(e.member));
+			};
+			if (ttl > 0 && captureIdentity !== '') expire();
+			if (captureIdentity !== '') {
+				const holder = hashes.get(captureKey)?.get(captureIdentity);
+				if (holder !== undefined) {
+					if (hashes.get(recsKey)?.has(holder)) return [holder, 0, 2];
+					hdel(captureKey, captureIdentity);
+					hdel(ownerKey, holder);
+				}
+			}
+			if (failed === '1') return ['', 0, -1];
+			if ((hashes.get(bytesKey)?.size ?? 0) > members(orderKey).length || (hashes.get(ownerKey)?.size ?? 0) > members(orderKey).length) {
+				const live = new Set(members(orderKey));
+				for (const key of [bytesKey, ownerKey]) for (const id of [...(hashes.get(key)?.keys() ?? [])]) if (!live.has(id)) drop(id);
 			}
 			if ((hashes.get(tenantKey)?.size ?? 0) !== members(orderKey).length || members(rankKey).length !== members(sizeKey).length) {
 				for (const key of [tenantOrderKey, sizeKey, rankKey]) sortedSets.delete(key);
@@ -2556,20 +2584,25 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (rank !== undefined) zadd(rankKey, 0, rank);
 				}
 			}
-			const [json, failedAt, scope, max, ttlMs, cutoff] = argv;
+			const stamp = Number(failedAtArg);
+			const failedAt = stamp > 0 && stamp <= now ? stamp : now;
+			const json = prefix + (prefix === '{' ? '' : ',') + '"failedAt":' + String(failedAt) + '}';
 			pruneExpiredString(seqKey);
 			const id = String(parseInt(store.get(seqKey) || '0', 10) + 1);
 			store.set(seqKey, id);
 			hash(recsKey).set(id, json);
-			zadd(orderKey, Number(failedAt), id);
+			hash(bytesKey).set(id, bytes);
+			if (captureIdentity !== '') {
+				hash(captureKey).set(captureIdentity, id);
+				hash(ownerKey).set(id, captureIdentity);
+			}
+			zadd(orderKey, failedAt, id);
 			rerank(scope, () => {
 				hash(tenantKey).set(id, scope);
 				zadd(tenantOrderKey, 0, entry(scope, id));
 				zincr(sizeKey, scope, 1);
 			});
-			if (Number(ttlMs) > 0) {
-				for (const e of [...(sortedSets.get(orderKey) ?? [])]) if (e.score <= Number(cutoff)) drop(String(e.member));
-			}
+			if (ttl > 0) expire();
 			let evicted = 0;
 			while (members(orderKey).length > Number(max)) {
 				const top = lowest(rankKey);
@@ -2583,7 +2616,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const rank = rankOf(topScope);
 				if (rank !== undefined) zadd(rankKey, 0, rank);
 			}
-			return [id, evicted];
+			return [id, evicted, 1];
 		}
 
 		// Ownership scripts model pending/result string expiry and per-field TTL.

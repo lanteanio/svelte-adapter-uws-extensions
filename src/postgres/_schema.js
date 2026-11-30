@@ -268,6 +268,27 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 		]);
 		schema.checkpoints[4] = schema.tables;
 	}
+	if (store === 'dead-letter') {
+		// Version 5: capture receipts and the data size. A keyed capture stores
+		// its key and its receipt identity as JSON text and the identity's
+		// SHA-256 under a unique partial index, so one row holds a key at a time
+		// whatever the key's length. data_bytes is the UTF-8 length of the data
+		// JSON text written with the row; rows written before stay NULL.
+		schema.checkpoints[4] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+		const captureColumns = [text('capture_key'), text('capture_identity'), text('capture_hash'), ['data_bytes', 'bigint', false]];
+		const receipt = index('capture_hash', ['capture_hash'], 'capture_hash IS NOT NULL', true);
+		const captured = check('capture', '(capture_key IS NULL AND capture_identity IS NULL AND capture_hash IS NULL) OR (capture_key IS NOT NULL AND capture_identity IS NOT NULL AND capture_hash IS NOT NULL)');
+		main.columns = [...main.columns, ...captureColumns];
+		main.indexes = [...main.indexes, receipt];
+		main.checks = [...main.checks, captured];
+		versions.push([
+			...captureColumns.map(column => `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(column)}`),
+			`DO $migration$ BEGIN ALTER TABLE ${table} ADD CONSTRAINT ${captured.name} CHECK (${captured.expression}) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$`,
+			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${captured.name}`,
+			indexSql(table, receipt)
+		]);
+		schema.checkpoints[5] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;
 		const checksum = createHash('sha256').update(JSON.stringify({ store, version, statements })).digest('hex');

@@ -46,6 +46,8 @@ export interface DeadLetterRecord {
 	attempts: number;
 	error: string;
 	failedAt: number;
+	/** The capture key the record was added under, or null for an unkeyed add. */
+	key: string | null;
 }
 
 /**
@@ -55,14 +57,20 @@ export interface DeadLetterRecord {
  * svelte-realtime >= 0.6.0-next.40.
  */
 export interface PgDeadLetterStore extends PostgresStoreReadiness {
+	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
+	readonly keyedAdd: true;
 	/**
-	 * Returns the committed row ID even if later retention cleanup fails, or
-	 * null when `purgeUser` erased the record's user after its delivery started
-	 * (within the 10-minute fence). `startedAt` is the monotonic delivery start
-	 * and is never stored. A rejected insert can have an ambiguous transport
-	 * outcome; add() has no caller deduplication key.
+	 * Returns the committed row ID even if later retention cleanup fails, the
+	 * ID of the retained row already holding `key` for this webhook and tenant
+	 * (the repeat's content is not compared), or null when `purgeUser` erased
+	 * the record's user after its delivery started (within the 10-minute
+	 * fence). `key` is 1 to 256 characters; another value throws a `TypeError`
+	 * at once. `startedAt` is the monotonic delivery start and is never stored.
+	 * A rejected insert can have an ambiguous transport outcome: repeat a keyed
+	 * add to learn it. Settles within five seconds, with a `TimeoutError` if the
+	 * database has not answered by then.
 	 */
-	add(rec: Omit<DeadLetterRecord, 'id'> & { startedAt?: number }): Promise<string | null>;
+	add(rec: Omit<DeadLetterRecord, 'id' | 'key'> & { key?: string | null; startedAt?: number }): Promise<string | null>;
 	get(id: string): Promise<DeadLetterRecord | null>;
 	remove(id: string): Promise<boolean>;
 	count(filter?: { topic?: string }): Promise<number>;
