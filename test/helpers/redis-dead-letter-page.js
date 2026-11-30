@@ -59,6 +59,20 @@ export function redisPageCases(connections) {
 		await expect(store.page({ topic: 't', after: hole.next })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 	});
 
+	it('binds cursors to their namespace even if its generation was copied, and rejects malformed requests', async () => {
+		const [client] = connections();
+		const a = createDeadLetter(client);
+		await a.add(capture('rare', 10, 'older'));
+		await a.add(capture('rare', 20, 'newer'));
+		const first = await a.page({ topic: 'rare', limit: 1 });
+		const other = { redis: client.redis, key: suffix => client.key('foreign:' + suffix) };
+		await client.redis.set(key(other, 'page-generation'), await client.redis.get(key(client, 'page-generation')));
+		await expect(createDeadLetter(other).page({ topic: 'rare', after: first.next })).rejects.toMatchObject({ name: 'TypeError', code: 'INVALID_REQUEST' });
+		for (const request of [{ limit: 0 }, { limit: 1001 }, { maxBytes: 67108865 }, { after: 'bad' }, { topic: null }]) {
+			await expect(a.page(request)).rejects.toMatchObject({ name: 'TypeError', code: 'INVALID_REQUEST' });
+		}
+	});
+
 	it('prepares legacy rows outside the read path and preserves exact escaped topic names', async () => {
 		const [client, other] = connections();
 		const a = createDeadLetter(client), b = createDeadLetter(other);

@@ -13,6 +13,19 @@ describe('real Redis dead-letter paging', () => {
 	afterAll(async () => { await resetBackendKeys(a); await a.quit(); await b.quit(); });
 	redisPageCases(() => [a, b]);
 
+	it('expires the cursor generation with an idle queue and rejects its cursor after sequence reuse', async () => {
+		const store = createDeadLetter(a, { ttlMs: 200 });
+		const id = await store.add(capture('t', 0, 'old'));
+		const first = await store.page({ limit: 1 });
+		expect(typeof first.next).toBe('string');
+		const names = ['seq', 'page', 'topic-page', 'page-member', 'page-generation'];
+		const keys = names.map(name => a.key('dlq:' + name + ':{dlq}'));
+		for (const key of keys) expect(await a.redis.pttl(key)).toBeGreaterThan(0);
+		await expect.poll(() => a.redis.exists(...keys), { timeout: 3000, interval: 20 }).toBe(0);
+		expect(await store.add(capture('t', 0, 'new'))).toBe(id);
+		await expect(store.page({ after: first.next })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+	});
+
 	it('performs one topic seek and reads only budgeted data amid hundreds of tied unrelated rows', async () => {
 		const store = createDeadLetter(a);
 		for (let start = 0; start < 400; start += 20) {
