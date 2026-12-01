@@ -316,6 +316,7 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		"ERR Error compiling function: @user_function:3: unexpected symbol near '='",
 		"ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'",
 		"ReplyError: ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'",
+		"ReplyError: ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'\n    at parseError (file:///app/index.js:10:5)",
 		"ERR Error compiling function: user_function:3: unexpected symbol near '@'"
 	]) {
 		expect(redactConnectionUrl(fnErr), fnErr).toBe(fnErr);
@@ -324,6 +325,8 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	expect(fnWithCred).toBe('ReplyError: ERR @mylib:12: connect redis://worker:***@cache.internal/0 script: my_fn, on @mylib:12.');
 	const jsonDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/user:credential@host"} script: ${sha}, on @user_script:1.`;
 	expect(redactConnectionUrl(jsonDetail)).toBe(`ERR user_script:1: {"dsn":"redis://user:***@host"} script: ${sha}, on @user_script:1.`);
+	const jsonQueryDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/host\\/0?password=credential"} script: ${sha}, on @user_script:1.`;
+	expect(redactConnectionUrl(jsonQueryDetail)).toBe(`ERR user_script:1: {"dsn":"redis://host/0?password=***"} script: ${sha}, on @user_script:1.`);
 
 	// Lua framing must never allow credential smuggling across authority, query, header or newline boundaries.
 	for (const smuggled of [
@@ -371,7 +374,38 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR Error compiling function: @user_function:3: @cache.internal/0?password=credential&x=1',
 		'ERR Error compiling script (new function): user_script:1: failed \n@cache.internal/0?password=credential&x=1',
 		'ERR user_script:1: worker:p@credential script: suffix, on @user_script:1.',
-		'ERR user_script:1: credential@cache.example script: suffix, on @user_script:1.'
+		'ERR user_script:1: credential@cache.example script: suffix, on @user_script:1.',
+		// Multi-@, JSON-colon, head-activated query, and multiline compile smuggling.
+		'ERR @mylib:1: fail credential@x\n@cache.internal/0',
+		'ERR @mylib:1: fail credential@pass@cache.internal/0',
+		`ERR Error running script (call to f_${sha}): @user_script:1: fail credential@x\n@cache.internal/0`,
+		'ERR Error compiling script (new function): user_script:1: fail credential@x\n@cache.internal/0',
+		'ERR user_script:1: fail credential@x@cache.internal/0 script: my_fn, on @user_script:1.',
+		"ERR @mylib:1: credential near '@'\n@cache.internal/0",
+		'ERR @mylib:1: {"a":"credential@cache.example"}',
+		'ERR @mylib:1: ["a:","credential@cache.example"]',
+		`ERR Error running script (call to f_${sha}): @user_script:1: {"a":"credential@cache.example"}`,
+		'ERR Error compiling script (new function): user_script:1: {"a":"credential@cache.example"}',
+		'ERR user_script:1: {"a":"credential@cache.example/0"} script: my_fn, on @user_script:1.',
+		'ReplyError: ERR {"a":"credential@cache.example/0"} script: my_fn, on @user_script:1.',
+		'ERR {"a":"credential@cache.example/0"} script: my_fn, on @user_script:1.',
+		'WRONGTYPE {"a":"credential@cache.example/0"} script: my_fn, on @user_script:1.',
+		'ERR {"a":"credential","b":"@"} script: my_fn, on @user_script:1.',
+		'ERR {"a":"credential","b":"@cache.example"} script: my_fn, on @user_script:1.',
+		'ReplyError: ERR @mylib:1: {"a":"?password=credential"}',
+		'ReplyError: ERR @mylib:1: {"a":"?password=","b":"credential"}',
+		'ReplyError: ERR @mylib:1: {"a":"?a=1","b":"&password=credential"}',
+		`ERR Error running script (call to f_${sha}): @user_script:1: {"a":"?password=credential"}`,
+		'ERR Error compiling function: @user_function:3: {"a":"?password=credential"}',
+		'ReplyError: ERR @mylib:1: ?a=1 script: my_fn, on @mylib:1.\n&password=credential',
+		'ReplyError: ERR @mylib:1: ?a=1 script: my_fn, on @mylib:1.\n&%70assword=credential',
+		'ReplyError: ERR @mylib:1: ?a=1 script: my_fn, on @mylib:1.\n&pass\tword=credential',
+		'ERR user_script:1: contact ops@example.org?a=1 script: my_fn, on @user_script:1.\n&password=credential',
+		'ReplyError: ERR @mylib:1: ?password= script: credential, on @mylib:1.',
+		'ReplyError: ERR @mylib:1: ?password= script: my_fn, on @mylib:1.\ncredential',
+		'ERR user_script:1: contact ops@example.org?password= script: credential, on @user_script:1.',
+		"ERR Error compiling script (new function): user_script:1: credential\n near '@'",
+		"ERR Error compiling script (new function): user_script:1: credential near '@'"
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
