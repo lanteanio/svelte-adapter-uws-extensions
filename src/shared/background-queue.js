@@ -90,6 +90,21 @@ function sampleQueue(background, backend, onSnapshot) {
 export function samplePgBackgroundQueue(client, table, text, ready, background, onSnapshot = undefined) {
 	let entry = null;
 	let closing = null;
+	// A timeout can end the observer's wait while its PostgreSQL pool checkout
+	// is still pending. Keep ownership of that checkout until it actually
+	// settles, and release a late socket without issuing a stale probe.
+	let announcing = null;
+	function announce(current, channel, nonce) {
+		announcing = (async () => {
+			const sender = await client.connect();
+			try {
+				if (entry === current && !current.failed) await sender.query({
+					text: 'SELECT pg_notify($1, $2)', values: [channel, nonce], query_timeout: DEADLINE_MS
+				});
+			} finally { sender.release(); }
+		})().finally(() => { announcing = null; });
+		return announcing;
+	}
 	function close() {
 		if (closing) return closing;
 		const current = entry;
@@ -128,7 +143,7 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 			await wait(current, connection.query({ text: `LISTEN "${channel}"`, query_timeout: DEADLINE_MS }));
 			// A query on the listening connection cannot establish session
 			// stability through a transaction-pooling proxy. Send while idle.
-			await wait(current, client.query('SELECT pg_notify($1, $2)', [channel, nonce], { signal: controller.signal }));
+			await wait(current, announce(current, channel, nonce));
 			await wait(current, Promise.race([arrival, cancelled]));
 			if (current.failed || entry !== current) throw new Error('background queue owner ended');
 			await wait(current, connection.query({ text: `UNLISTEN "${channel}"`, query_timeout: DEADLINE_MS }));
@@ -150,6 +165,7 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 			close,
 			async read(lost, valid) {
 				if (closing) await closing;
+				if (announcing && !entry) return null;
 				await ready();
 				if (!valid()) return null;
 				if (!entry) {

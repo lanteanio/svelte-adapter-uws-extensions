@@ -293,6 +293,26 @@ describe('durable background metrics', () => {
 		expect(m.serialize()).not.toContain('result="error"');
 	});
 
+	it('retains a single physical checkout for a blocked owner probe and releases it after destruction', async () => {
+		const client = mockPgClient(), metrics = createMetrics();
+		const parked = Promise.withResolvers();
+		const connect = vi.fn(() => parked.promise);
+		client.connect = connect;
+		const jobs = createJobQueue(client, { metrics, autoMigrate: false });
+		producers.push(jobs);
+		await flush();
+		expect(connect).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(8000);
+		expect(connect).toHaveBeenCalledTimes(1);
+		expect(sample(metrics, 'queued', 'job')).toBe(0);
+		jobs.destroy();
+		const late = { query: vi.fn(), release: vi.fn() };
+		parked.resolve(late);
+		await flush();
+		expect(late.query).not.toHaveBeenCalled();
+		expect(late.release).toHaveBeenCalledTimes(1);
+	});
+
 	it('zeros gauges on destruction and ignores a late sampler response', async () => {
 		const client = mockPgClient();
 		const m = createMetrics();
