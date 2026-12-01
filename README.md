@@ -3007,7 +3007,7 @@ Transitions fired:
 - `pending -> running` - the dispatch sweep claims the row.
 - `running -> running` - retry rearm (within the same `run()` loop) OR recovery sweep (a sibling instance reclaims an expired fence). `attempt` bumps either way.
 - `running -> committed` - handler succeeded. `event.result` carries the value.
-- `running -> failed` - handler errored past `retry.maxAttempts`. `event.error` carries the JSON-safe `{ name, message, stack?, code?, cause? }` shape.
+- `running -> failed` - handler errored past `retry.maxAttempts`. `event.error` (like `tasks.list()`) carries the summary `{ name, message, code?, truncated?, unserialisable? }` (string or finite numeric `code`, no `stack` or `cause`) by default; pass `includeStack: true` to `createTaskRunner` (for `onStateChange`) or `tasks.list({ includeStack: true })` to include the stored `stack` and any saved `cause`.
 
 Errors thrown from the callback (sync or via promise rejection) are caught and `console.warn`ed; they do NOT roll back the state machine. Listeners run on the same tick as the SQL commit but are awaited fire-and-forget; the runner never blocks on them.
 

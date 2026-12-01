@@ -651,6 +651,9 @@ describe('postgres tasks', () => {
 			expect(operator.error.stack).toEqual(expect.any(String));
 			stored.code = { stack: 'nested operator path' };
 			expect((await runner.list())[0].error).toEqual({ name: 'Error', message: 'job failed' });
+			stored.code = true;
+			expect((await runner.list())[0].error).toEqual({ name: 'Error', message: 'job failed' });
+			expect((await runner.list({ includeStack: true }))[0].error.code).toBe(true);
 			await expect(runner.list({ includeStack: 'false' })).rejects.toThrow(/includeStack/);
 		});
 
@@ -824,23 +827,76 @@ describe('postgres tasks', () => {
 			r.destroy();
 		});
 
-		it('fires for failed transitions with serialised error', async () => {
+		it('fires for failed transitions with the safe error summary by default', async () => {
 			const events = [];
 			const r = createTaskRunner(client, {
 				recoveryInterval: 0,
 				cleanupInterval: 0,
+				serializeErrorCause: true,
 				onStateChange: (e) => events.push(e)
 			});
-			r.register('boom', async () => { throw new Error('nope'); });
+			r.register('boom', async () => {
+				const err = Object.assign(new Error('nope'), { code: 'E_BOOM', cause: { secret: 'dsn' } });
+				throw err;
+			});
+			r.register('bool-code', async () => {
+				throw Object.assign(new Error('bad code'), { code: true });
+			});
+			r.register('bad-result', async () => () => {});
+
+			await r.run('boom').catch(() => {});
+			await r.run('bool-code').catch(() => {});
+			await r.run('bad-result').catch(() => {});
+
+			const failedBoom = events.find((e) => e.name === 'boom' && e.newStatus === 'failed');
+			expect(failedBoom.error).toEqual({ message: 'nope', name: 'Error', code: 'E_BOOM' });
+			expect('stack' in failedBoom.error).toBe(false);
+			expect('cause' in failedBoom.error).toBe(false);
+
+			const failedBool = events.find((e) => e.name === 'bool-code' && e.newStatus === 'failed');
+			expect(failedBool.error).toEqual({ message: 'bad code', name: 'Error' });
+			expect('code' in failedBool.error).toBe(false);
+
+			const failedResult = events.find((e) => e.name === 'bad-result' && e.newStatus === 'failed');
+			expect(failedResult.error.name).toBe('Error');
+			expect(failedResult.error.message).toMatch(/not JSON-serialisable/);
+			expect('stack' in failedResult.error).toBe(false);
+
+			r.destroy();
+		});
+
+		it('includes stack and saved cause on onStateChange when includeStack is true', async () => {
+			const events = [];
+			const r = createTaskRunner(client, {
+				recoveryInterval: 0,
+				cleanupInterval: 0,
+				includeStack: true,
+				serializeErrorCause: true,
+				onStateChange: (e) => events.push(e)
+			});
+			r.register('boom', async () => {
+				throw Object.assign(new Error('nope'), { code: 'E_BOOM', cause: { detail: 'why' } });
+			});
 
 			await r.run('boom').catch(() => {});
 
 			const failed = events.find((e) => e.newStatus === 'failed');
-			expect(failed).toBeDefined();
-			expect(failed.error).toMatchObject({ message: 'nope', name: 'Error' });
+			expect(failed.error).toMatchObject({ message: 'nope', name: 'Error', code: 'E_BOOM', cause: { detail: 'why' } });
 			expect(typeof failed.error.stack).toBe('string');
 
+			// Runner includeStack does not change list()'s default safe view.
+			const [listed] = await r.list({ name: 'boom' });
+			expect(listed.error).toEqual({ message: 'nope', name: 'Error', code: 'E_BOOM' });
+
 			r.destroy();
+		});
+
+		it('rejects non-boolean includeStack on createTaskRunner', () => {
+			expect(() => createTaskRunner(client, {
+				recoveryInterval: 0,
+				cleanupInterval: 0,
+				includeStack: 'true'
+			})).toThrow(/includeStack/);
 		});
 
 		it('fires for pending->running on dispatch claim', async () => {

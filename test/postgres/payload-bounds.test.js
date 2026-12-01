@@ -360,7 +360,7 @@ describe('task error shape', () => {
 		runner.destroy();
 	});
 
-	it('applies the cause opt-in to the state-change event, not just the row', async () => {
+	it('withholds stack and cause from the state-change event unless includeStack is opted in', async () => {
 		const events = [];
 		const client = mockPgClient();
 		const runner = createTaskRunner(client, {
@@ -375,14 +375,36 @@ describe('task error shape', () => {
 			throw err;
 		});
 		await expect(runner.run('charge', {})).rejects.toThrow('charge failed');
-		// Opting in and then getting the cause on the row but not on the event
-		// leaves a listener unable to see what the dashboard already shows.
 		const failed = events.find((e) => e.newStatus === 'failed');
+		expect(failed.error).toEqual({ name: 'Error', message: 'charge failed' });
+		expect(failed.error.stack).toBeUndefined();
+		expect(failed.error.cause).toBeUndefined();
+		runner.destroy();
+	});
+
+	it('applies the cause opt-in to the state-change event when includeStack is also enabled', async () => {
+		const events = [];
+		const client = mockPgClient();
+		const runner = createTaskRunner(client, {
+			recoveryInterval: 0,
+			cleanupInterval: 0,
+			includeStack: true,
+			serializeErrorCause: true,
+			onStateChange: (e) => { events.push(e); }
+		});
+		runner.register('charge', async () => {
+			const err = new Error('charge failed');
+			err.cause = { detail: 'why' };
+			throw err;
+		});
+		await expect(runner.run('charge', {})).rejects.toThrow('charge failed');
+		const failed = events.find((e) => e.newStatus === 'failed');
+		expect(typeof failed.error.stack).toBe('string');
 		expect(failed.error.cause).toEqual({ detail: 'why' });
 		runner.destroy();
 	});
 
-	it('withholds the cause from the state-change event by default', async () => {
+	it('withholds stack and cause from the state-change event by default', async () => {
 		const events = [];
 		const client = mockPgClient();
 		const runner = createTaskRunner(client, {
@@ -397,6 +419,7 @@ describe('task error shape', () => {
 		});
 		await expect(runner.run('charge', {})).rejects.toThrow('charge failed');
 		const failed = events.find((e) => e.newStatus === 'failed');
+		expect(failed.error.stack).toBeUndefined();
 		expect(failed.error.cause).toBeUndefined();
 		expect(JSON.stringify(failed.error)).not.toContain('sk_live_hunter2');
 		runner.destroy();

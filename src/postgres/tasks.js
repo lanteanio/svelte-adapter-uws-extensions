@@ -60,14 +60,13 @@ import {
 	TaskEnqueueConflictError,
 	TaskEnqueueOutcomeUnknownError,
 	TaskEnqueueUnsettledError,
-	deserialiseError,
-	serialiseErrorSafe
+	deserialiseError
 } from './_tasks-errors.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { startTaskHeartbeat } from './_tasks-heartbeat.js';
 import { createWorkerPool } from './_tasks-worker-pool.js';
 import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
-import { createTaskSql, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
+import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -103,7 +102,7 @@ class AbandonedTaskAttempt {
  * @property {string | null} requestId
  * @property {{traceparent: string, tracestate?: string} | null} traceContext
  * @property {unknown} [result] - Present when `newStatus === 'committed'`.
- * @property {unknown} [error] - Present when `newStatus === 'failed'` (the deserialised handler error).
+ * @property {unknown} [error] - Present when `newStatus === 'failed'`. Default summary carries `{ name, message, code?, truncated?, unserialisable? }` (string or finite numeric `code`, no `stack` or `cause`); set `includeStack: true` on the runner for the stored diagnostic stack and saved cause.
  */
 
 /**
@@ -127,6 +126,7 @@ class AbandonedTaskAttempt {
  * @property {number} [rowTtl=604800] - Seconds to keep terminal rows (committed/failed) before deletion. Default 7 days.
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {(event: TaskStateChangeEvent) => void | Promise<void>} [onStateChange] - Local-worker callback fired AFTER each state-machine transition commits. The runner owns every transition; this callback is the in-process observer for UIs / metrics / logs without standing up `postgres/notify`. Errors thrown from the callback (or rejected promises) are caught and logged; they do NOT roll back the state machine. Cluster-wide fan-out is a separate concern - still wants `postgres/notify`.
+ * @property {boolean} [includeStack=false] - Include stored error `stack` (and saved `cause` when `serializeErrorCause: true`) on `onStateChange` failure events. Off by default so dashboard listeners do not publish diagnostic stacks.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker.
  * @property {any} [metrics] - Optional Prometheus metrics registry.
  * @property {object} [platform] - Default structural Platform trace surface for background dispatch and recovery.
@@ -253,6 +253,7 @@ const validateOptions = defineOptions({
 	maxPendingPerUser: option.known,
 	maxPendingBytes: option.known,
 	serializeErrorCause: option.boolean,
+	includeStack: option.boolean,
 	forgetUserId: option.known,
 	forgetIdentity: option.known,
 	onStateChange: option.known,
@@ -457,6 +458,11 @@ export function createTaskRunner(client, options = {}) {
 	// connection config, so withholding it from the row while handing it to
 	// every listener would defeat the opt-in.
 	const serializeErrorCause = options.serializeErrorCause === true;
+	const includeStack = options.includeStack === true;
+	function eventError(err) {
+		const stored = JSON.parse(encodeTaskError(err, serializeErrorCause, maxPayloadBytes));
+		return includeStack ? stored : summarizeTaskError(stored);
+	}
 
 	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes, capacity });
 	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
@@ -702,7 +708,7 @@ export function createTaskRunner(client, options = {}) {
 							if (canonical) return canonical.result;
 							throw encodeError;
 						}
-						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: serialiseErrorSafe(encodeError, { includeCause: serializeErrorCause }) });
+						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodeError) });
 						mRunFail?.inc({ name });
 						throw encodeError;
 					}
@@ -751,7 +757,7 @@ export function createTaskRunner(client, options = {}) {
 						return result;
 					}
 					if (retry && attempt >= retry.maxAttempts) background?.exhausted();
-					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: serialiseErrorSafe(handlerError, { includeCause: serializeErrorCause }) });
+					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(handlerError) });
 					mRunFail?.inc({ name });
 					throw handlerError;
 				}
@@ -1365,18 +1371,21 @@ export function createTaskRunner(client, options = {}) {
  * Internal `fence` column is intentionally excluded (it's a UUID with no
  * caller value and surfacing it invites misuse).
  */
+function summarizeTaskError(stored) {
+	if (!stored || typeof stored !== 'object') return stored;
+	const error = {
+		name: typeof stored.name === 'string' ? stored.name : 'Error',
+		message: typeof stored.message === 'string' ? stored.message : ''
+	};
+	if (typeof stored.code === 'string' || Number.isFinite(stored.code)) error.code = stored.code;
+	if (stored.truncated === true) error.truncated = true;
+	if (stored.unserialisable === true) error.unserialisable = true;
+	return error;
+}
+
 function shapeTaskRow(row, includeStack) {
-	let error = row.error ?? null;
-	if (error !== null && !includeStack) {
-		const stored = error;
-		error = {
-			name: typeof stored.name === 'string' ? stored.name : 'Error',
-			message: typeof stored.message === 'string' ? stored.message : ''
-		};
-		if (typeof stored.code === 'string' || Number.isFinite(stored.code)) error.code = stored.code;
-		if (stored.truncated === true) error.truncated = true;
-		if (stored.unserialisable === true) error.unserialisable = true;
-	}
+	const stored = row.error ?? null;
+	const error = stored !== null && !includeStack ? summarizeTaskError(stored) : stored;
 	return {
 		id: row.id,
 		name: row.name,

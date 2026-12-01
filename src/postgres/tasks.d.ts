@@ -14,9 +14,11 @@ export type TaskTracePlatform = TracePlatform;
 export type TaskStatus = 'pending' | 'running' | 'committed' | 'failed';
 
 /**
- * Stored task error. The default list view returns the name, message, scalar
- * code and boolean status flags. The operator view (`includeStack: true`)
- * also exposes the stored stack and any saved cause.
+ * Stored task error. The default `list()` and `onStateChange` views return the
+ * name, message, string or finite numeric `code`, and boolean status flags
+ * (`truncated`, `unserialisable`). Opting in with `includeStack: true` (on
+ * `list()` or on the runner for `onStateChange`) also exposes the stored stack
+ * and any saved cause.
  */
 export interface TaskError {
 	name: string;
@@ -78,7 +80,7 @@ export interface TaskStateChangeEvent {
 	traceContext: TraceContext | null;
 	/** Present when `newStatus === 'committed'`. */
 	result?: unknown;
-	/** Present when `newStatus === 'failed'`. */
+	/** Present when `newStatus === 'failed'`. Returns the summary view by default; set `includeStack: true` on `TaskRunnerOptions` for `stack` and any saved `cause`. */
 	error?: TaskError;
 }
 
@@ -167,10 +169,21 @@ export interface TaskRunnerOptions {
 	/**
 	 * Persist `error.cause` alongside name/message/stack/code on a failed
 	 * task. Off by default: handlers routinely attach config-bearing causes
-	 * and a stored cause is exposed by `await()` and `list({ includeStack: true })`.
+	 * and a stored cause is exposed by `await()`, `list({ includeStack: true })`,
+	 * and `onStateChange` when `includeStack: true` is set on the runner.
 	 * @default false
 	 */
 	serializeErrorCause?: boolean;
+	/**
+	 * Include the stored error `stack` (and any saved `cause` when
+	 * `serializeErrorCause: true`) in `onStateChange` failure events. Off by
+	 * default so dashboard listeners receive the same summary shape as
+	 * `list()` (`name`, `message`, string or finite numeric `code`, and boolean
+	 * status flags). Does not change the default for `list()`, which takes its
+	 * own per-call `includeStack` option.
+	 * @default false
+	 */
+	includeStack?: boolean;
 	/**
 	 * Right-to-erasure: extract the enqueuing user's id from a task's input at
 	 * insert time into a `user_id` column so `live.forget` can `DELETE WHERE

@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redis and PostgreSQL dead-letter stores support bounded keyset pagination through `page()`. PostgreSQL migration 6 builds the ordering indexes and cursor identity. For an existing Redis collection, upgrade writers and run `await store.ready()` before serving pages or filtered counts.
 - **The Postgres dead-letter schema moves to version 5.** It adds the nullable `capture_key`, `capture_identity`, `capture_hash` and `data_bytes` columns, a check that the three capture columns are set together, and a unique partial index on `capture_hash`. Every capture writes `data_bytes`, so with `autoMigrate: false` captures fail until version 5 is applied (`migrate(client, { store: 'dead-letter' })`).
-- PostgreSQL `tasks.list()` returns a summary of a stored error by default. An operator can request the complete error with `includeStack: true`, including a cause if one was saved.
+- PostgreSQL `tasks.list()` and `onStateChange` failure events return a safe error summary (`name`, `message`, string or finite numeric `code`, and boolean `truncated`/`unserialisable` flags) by default, omitting `stack` and `cause`. An operator can opt into the complete stored error with `includeStack: true` on `tasks.list({ includeStack: true })` or on `createTaskRunner(..., { includeStack: true })` (including a saved `cause` when `serializeErrorCause: true`).
 
 - Redis replay erasure rejects with `ERASURE_INCOMPLETE` when a buffer cannot be scanned, read, decoded or erased, or the identity extractor fails. The error carries the number of confirmed deletions in `removed` for retries.
 

@@ -50,9 +50,9 @@ Use the same limits on each producer for a table. Stop old producers before rely
 
 Handle `TaskEnqueueCapacityError` where the application calls `enqueue()` or `enqueueOnce()`. Its `code` is `TASK_ENQUEUE_CAPACITY` and `limit` names the first exhausted bound. A rejected item has no receipt, task ID or state-change event. A matching live receipt is still recoverable when the queue is full. `pendingStats()` reads cluster-wide pending depth, charged input bytes and oldest pending age. `tasks_enqueue_capacity_rejections_total{limit}` counts refusals per process. The background owner reports charged bytes through `tasks_pending_input_bytes` alongside queue depth and age. Existing `postgres_cleanup_runs_total`, `postgres_cleanup_rows_total` and `postgres_cleanup_duration_seconds` report cleanup progress with `store="tasks"`.
 
-## PostgreSQL task list errors
+## PostgreSQL task list and state-change errors
 
-A failed task returned by `tasks.list()` exposes its error name, message, scalar code and any boolean flags for truncation or serialization failure. To read the stored diagnostic stack in an operator view, pass `includeStack: true`. The same option returns a saved cause when the runner used `serializeErrorCause: true`. Existing rows support both views.
+A failed task returned by `tasks.list()` or emitted on `onStateChange` exposes its error `name`, `message`, string or finite numeric `code`, and any boolean flags (`truncated`, `unserialisable`) by default, omitting `stack` and `cause`. To read the stored diagnostic stack (and any saved cause when `serializeErrorCause: true`) in an operator view, pass `includeStack: true` to `tasks.list({ includeStack: true })` or to `createTaskRunner(..., { includeStack: true })` for `onStateChange`. Existing rows support both views.
 
 ## Prerequisites and upgrade order
 
