@@ -1931,15 +1931,14 @@ notification. Transport fields never become part of `data`.
 | `reconnectInterval` | `3000` | Reconnect baseline in ms; jittered retries wait from this value up to twice it. |
 | `multiListener` | `'all'` | `'all'`: every replica opens its own LISTEN (current default). `'advisory'`: leader-elected via `pg_try_advisory_lock`. See [Single-listener mode](#single-listener-mode). |
 | `lockId` | - | Advisory lock id. Required when `multiListener: 'advisory'`. |
+| `gapTopics` | - | Exact application topics this channel can affect (array or async/sync provider). Required when `multiListener: 'advisory'`. Optional in `'all'` mode (falls back to up to 8192 recently observed topics). |
 | `pollInterval` | `5000` | ms between leader-election polls (advisory mode only). |
 | `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound `NOTIFY` payloads larger than this before `JSON.parse` runs. Defends against a buggy or hostile trigger flooding the bridge with oversized payloads. Must be a positive integer; an invalid value throws at construction. |
 | `allowSystemTopics` | `false` | When `false` (default), parsed envelopes addressed to `__`-prefixed topics are dropped before the publish call. Closes the NOTIFY-injection class where a foreign publisher (or hostile DBA) could inject forged `__signal:*` / `__rpc` / plugin-internal frames via `pg_notify`. Apps that legitimately bridge user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
 
 #### Single-listener mode
 
-By default each replica in an N-replica deployment opens its own LISTEN connection. That's N persistent Postgres connections doing the same work, plus N copies of the same notification.
-
-`multiListener: 'advisory'` elects a single leader via Postgres advisory locks. One replica wins `pg_try_advisory_lock(lockId)` and holds the LISTEN connection; every contender still owns one dedicated session and polls for the lock every `pollInterval` ms. This reduces LISTEN consumers, not database session count. If the leader's connection drops, the session-scoped lock auto-releases and another replica picks it up on its next poll.
+By default each replica in an N-replica deployment opens its own LISTEN connection. `multiListener: 'advisory'` elects a single leader via Postgres advisory locks: one replica wins `pg_try_advisory_lock(lockId)` and holds the LISTEN connection; every contender still owns one dedicated session and polls for the lock every `pollInterval` ms. This reduces LISTEN consumers, not database session count. If the leader's connection drops, the session-scoped lock auto-releases and another replica picks it up on its next poll.
 
 ```js
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
@@ -1950,7 +1949,8 @@ const bus = createPubSubBus(redis);
 const bridge = createNotifyBridge(pg, {
   channel: 'table_changes',
   multiListener: 'advisory',
-  lockId: 0x6e6f7466  // any stable 32-bit id; e.g. CRC32 of the channel name
+  lockId: 0x6e6f7466,  // any stable 32-bit id; e.g. CRC32 of the channel name
+  gapTopics: ['orders'] // concrete topics this channel can affect (or () => [...])
 });
 
 export async function init({ platform }) {
@@ -1973,7 +1973,7 @@ export async function init({ platform }) {
 #### Limitations
 
 - **Payload is hard-limited to ~8000 bytes by Postgres.** Above it `pg_notify` raises `payload string too long`, which aborts the transaction that sent it: with the trigger above, the application's own INSERT or UPDATE fails. This is a Postgres constraint, not a library limitation. The bridge warns at 7500 bytes. For large rows, send the row ID in the notification and let the client fetch the full row via an API call.
-- **Recovery after a delivery gap.** PostgreSQL delivers notifications only to sessions listening at commit. Once LISTEN resumes, the bridge publishes an unsequenced `__realtime.gap` notice on each affected application topic. Mounts using a compatible svelte-realtime client discard resume offsets and load a fresh snapshot. Older clients may ignore this notice. Load authoritative state on initial subscribe and resume, too. Set `gapTopics` to the exact tenant-qualified topic names this channel can affect, or a function returning that list or a promise for it. Include topics served only by peer workers. Without a catalog the bridge uses up to 8192 application topics it has observed. A fresh advisory leader can have no history and emits a notice on every acquisition, including its initial acquisition with a catalog. All-listener bridges publish locally, advisory leaders relay. Each refused topic is offered up to five times with backoff.
+- **Recovery after a delivery gap.** PostgreSQL delivers notifications only to sessions listening at commit. Once LISTEN resumes, the bridge publishes an unsequenced `__realtime.gap` notice on each affected application topic. Mounts using a compatible svelte-realtime client discard resume offsets and load a fresh snapshot. Older clients may ignore this notice. Load authoritative state on initial subscribe and resume, too. Set `gapTopics` to the exact tenant-qualified topic names this channel can affect, or a function returning that list or a promise for it, including topics served only by peer workers. In `multiListener: 'advisory'` mode `gapTopics` is required at construction because followers never listen and have no observed topic history; every leader acquisition emits a notice for the catalog, including the first acquisition. In `'all'` mode without `gapTopics`, the bridge remembers up to 8192 recently observed application topics (evicting the least recently seen) and misses any topic whose first notification in this process falls inside an outage; pass `gapTopics` to cover cold topics too. All-listener bridges publish locally, advisory leaders relay. Each refused topic is offered up to five times with backoff.
 - Only fires from triggers. Changes made outside your app (manual SQL, migrations) are invisible unless you add triggers for those tables too.
 - This is not logical replication. It is simpler, works on every Postgres provider, and needs no extensions or superuser access.
 

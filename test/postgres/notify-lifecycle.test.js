@@ -55,7 +55,8 @@ describe('Postgres notification session lifecycle', () => {
 	});
 	function setup(options = {}, clientOptions = {}) {
 		const owner = createPgClient({ connectionString: 'postgres://localhost/test', autoShutdown: false, ...clientOptions }); owners.push(owner);
-		const bridge = createNotifyBridge(owner, { channel: 'lifecycle', reconnectInterval: 100, ...options }); bridges.push(bridge);
+		const gapDefaults = options.multiListener === 'advisory' && options.gapTopics === undefined ? { gapTopics: [] } : {};
+		const bridge = createNotifyBridge(owner, { channel: 'lifecycle', reconnectInterval: 100, ...gapDefaults, ...options }); bridges.push(bridge);
 		return { owner, bridge, platform: mockPlatform() };
 	}
 	it('awaits dedicated session cleanup before closing its owned pool and stops reconnects', async () => {

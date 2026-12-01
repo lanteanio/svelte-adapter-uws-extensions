@@ -149,7 +149,7 @@ for (const advisory of [false, true]) {
 			await bus.activate(platform);
 			const client = notificationClient();
 			const bridge = createNotifyBridge(client, {
-				channel: 'changes', ...(advisory ? { multiListener: 'advisory', lockId: 42 } : {})
+				channel: 'changes', ...(advisory ? { multiListener: 'advisory', lockId: 42, gapTopics: [] } : {})
 			});
 			await trace.withContext(activation, () => bridge.activate(bus.wrap(platform)));
 			try {

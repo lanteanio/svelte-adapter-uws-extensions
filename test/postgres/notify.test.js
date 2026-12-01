@@ -249,6 +249,32 @@ describe('postgres notify bridge', () => {
 				expect(platform.published).toHaveLength(0);
 			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
 		});
+
+		it('retains recently active observed topics over older idle topics at the 8192 cap', async () => {
+			vi.useFakeTimers();
+			try {
+				const replica = mockCluster().createReplica();
+				bridge = createNotifyBridge(replica, { channel: 'changes', reconnectInterval: 10 });
+				await bridge.activate(platform);
+				replica._simulate('changes', JSON.stringify({ topic: 'hot', event: 'changed' }));
+				replica._simulate('changes', JSON.stringify({ topic: 'cold', event: 'changed' }));
+				for (let i = 0; i < 4000; i++) {
+					replica._simulate('changes', JSON.stringify({ topic: 't/' + i, event: 'changed' }));
+				}
+				// Re-observing 'hot' refreshes its recency ahead of 'cold'.
+				replica._simulate('changes', JSON.stringify({ topic: 'hot', event: 'changed' }));
+				for (let i = 4000; i < 8191; i++) {
+					replica._simulate('changes', JSON.stringify({ topic: 't/' + i, event: 'changed' }));
+				}
+				platform.reset();
+				replica._killConnection();
+				await vi.advanceTimersByTimeAsync(500);
+				const noticed = new Set(platform.published.filter(item => item.event === '__realtime.gap').map(item => item.topic));
+				expect(noticed.has('hot')).toBe(true);
+				expect(noticed.has('cold')).toBe(false);
+				expect(noticed.size).toBe(8192);
+			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
+		});
 	});
 
 	describe('createNotifyBridge', () => {
@@ -719,8 +745,23 @@ describe('postgres notify bridge', () => {
 		it('requires lockId in advisory mode', () => {
 			expect(() => createNotifyBridge(client, {
 				channel: 'changes',
-				multiListener: 'advisory'
+				multiListener: 'advisory',
+				gapTopics: []
 			})).toThrow('lockId is required');
+		});
+
+		it('requires gapTopics in advisory mode', () => {
+			expect(() => createNotifyBridge(client, {
+				channel: 'changes',
+				multiListener: 'advisory',
+				lockId: 42
+			})).toThrow('gapTopics is required');
+			expect(() => createNotifyBridge(client, {
+				channel: 'changes',
+				multiListener: 'advisory',
+				lockId: 42,
+				gapTopics: null
+			})).toThrow('gapTopics is required');
 		});
 
 		it('rejects non-positive pollInterval', () => {
@@ -728,6 +769,7 @@ describe('postgres notify bridge', () => {
 				channel: 'changes',
 				multiListener: 'advisory',
 				lockId: 1,
+				gapTopics: [],
 				pollInterval: 0
 			})).toThrow('pollInterval must be a positive number');
 		});
@@ -738,7 +780,8 @@ describe('postgres notify bridge', () => {
 			bridge = createNotifyBridge(a, {
 				channel: 'changes',
 				multiListener: 'advisory',
-				lockId: 42
+				lockId: 42,
+				gapTopics: []
 			});
 			await bridge.activate(platform);
 
@@ -754,10 +797,10 @@ describe('postgres notify bridge', () => {
 			const b = cluster.createReplica();
 
 			const bridgeA = createNotifyBridge(a, {
-				channel: 'changes', multiListener: 'advisory', lockId: 42
+				channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: []
 			});
 			const bridgeB = createNotifyBridge(b, {
-				channel: 'changes', multiListener: 'advisory', lockId: 42
+				channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: []
 			});
 
 			await bridgeA.activate(platform);
@@ -775,7 +818,7 @@ describe('postgres notify bridge', () => {
 			const cluster = mockCluster();
 			const a = cluster.createReplica();
 			bridge = createNotifyBridge(a, {
-				channel: 'changes', multiListener: 'advisory', lockId: 42
+				channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: []
 			});
 			await bridge.activate(platform);
 
@@ -806,10 +849,10 @@ describe('postgres notify bridge', () => {
 				const b = cluster.createReplica();
 
 				const bridgeA = createNotifyBridge(a, {
-					channel: 'changes', multiListener: 'advisory', lockId: 42, pollInterval: 100
+					channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: [], pollInterval: 100
 				});
 				const bridgeB = createNotifyBridge(b, {
-					channel: 'changes', multiListener: 'advisory', lockId: 42, pollInterval: 100
+					channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: [], pollInterval: 100
 				});
 
 				await bridgeA.activate(platform);
@@ -844,10 +887,10 @@ describe('postgres notify bridge', () => {
 				const b = cluster.createReplica();
 
 				const bridgeA = createNotifyBridge(a, {
-					channel: 'changes', multiListener: 'advisory', lockId: 42, pollInterval: 100
+					channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: [], pollInterval: 100
 				});
 				const bridgeB = createNotifyBridge(b, {
-					channel: 'changes', multiListener: 'advisory', lockId: 42, pollInterval: 100
+					channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: [], pollInterval: 100
 				});
 
 				await bridgeA.activate(platform);
@@ -871,7 +914,7 @@ describe('postgres notify bridge', () => {
 			const cluster = mockCluster();
 			const a = cluster.createReplica();
 			bridge = createNotifyBridge(a, {
-				channel: 'changes', multiListener: 'advisory', lockId: 42, pollInterval: 100
+				channel: 'changes', multiListener: 'advisory', lockId: 42, gapTopics: [], pollInterval: 100
 			});
 			await bridge.activate(platform);
 			expect(cluster._advisoryLocks.get(42)).toBe(a._connId);

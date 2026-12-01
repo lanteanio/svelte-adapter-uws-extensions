@@ -198,6 +198,7 @@ describe('postgres notify bridge (integration)', () => {
 				channel,
 				multiListener: 'advisory',
 				lockId,
+				gapTopics: [],
 				pollInterval: 200
 			});
 			bridges.push(b);

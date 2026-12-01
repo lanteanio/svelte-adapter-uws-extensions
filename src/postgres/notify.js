@@ -38,15 +38,15 @@ import { defineOptions, option } from '../shared/options.js';
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
  *   Defaults to JSON.parse expecting { topic, event, data }.
- * @property {string[] | (() => string[] | Promise<string[]>)} [gapTopics] - Concrete application topics the channel can affect across all workers. The provider runs after LISTEN resumes.
+ * @property {string[] | (() => string[] | Promise<string[]>)} [gapTopics] - Concrete application topics the channel can affect across all workers. Required when `multiListener: 'advisory'`. The provider runs after LISTEN resumes.
  * @property {boolean} [autoReconnect=true] - Reconnect on connection loss
  * @property {number} [reconnectInterval=3000] - Reconnect baseline in ms; retries are jittered from this value up to twice it
  * @property {'all' | 'advisory'} [multiListener='all'] -
  *   `'all'`: every instance opens its own LISTEN connection. `'advisory'`:
  *   one instance per cluster wins `pg_try_advisory_lock(lockId)` and holds
- *   the LISTEN connection; others poll for the lock. Requires `lockId` and
- *   that the platform is wrapped by a cross-instance pub/sub bus so the
- *   leader's publishes reach non-leader replicas.
+ *   the LISTEN connection; others poll for the lock. Requires `lockId`,
+ *   `gapTopics`, and that the platform is wrapped by a cross-instance pub/sub
+ *   bus so the leader's publishes reach non-leader replicas.
  * @property {number} [lockId] - Advisory lock id. Required when `multiListener: 'advisory'`.
  * @property {number} [pollInterval=5000] - ms between leader-election polls.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject NOTIFY payloads larger than this many bytes (after the parser hands back a topic/event tuple). Defends against an actor with `pg_notify` privilege fanning out a giant envelope. Postgres caps NOTIFY at ~8000 bytes, so the default 1 MB is well above any legitimate use.
@@ -181,6 +181,9 @@ export function createNotifyBridge(client, options) {
 	if (advisory) {
 		if (typeof options.lockId !== 'number' || !Number.isInteger(options.lockId)) {
 			throw new Error("notify bridge: lockId is required and must be an integer when multiListener is 'advisory'");
+		}
+		if (options.gapTopics == null) {
+			throw new Error("notify bridge: gapTopics is required when multiListener is 'advisory'");
 		}
 		lockId = options.lockId;
 	}

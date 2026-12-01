@@ -28,8 +28,12 @@ export interface NotifyBridgeOptions {
 
 	/**
 	 * All concrete application topics this channel can affect, including topics
-	 * served only by other workers. A provider can fetch the current list after
-	 * LISTEN resumes. Without it, the bridge remembers up to 8192 topics it saw.
+	 * served only by other workers. Required when `multiListener` is `'advisory'`
+	 * because followers do not listen and have no observed topic history. A
+	 * provider can fetch the current list after LISTEN resumes. In `'all'` mode
+	 * without `gapTopics`, the bridge remembers up to 8192 recently observed
+	 * topics in this process and misses a topic whose first notification falls
+	 * inside an outage.
 	 */
 	gapTopics?: readonly string[] | (() => readonly string[] | Promise<readonly string[]>);
 
@@ -48,7 +52,7 @@ export interface NotifyBridgeOptions {
 	 * the LISTEN connection and forwards notifications *with* relay so
 	 * the cross-instance pub/sub bus fans out to non-leader replicas.
 	 * If the leader's connection drops, the lock auto-releases and the
-	 * next poll on another replica picks it up. Requires `lockId`.
+	 * next poll on another replica picks it up. Requires `lockId` and `gapTopics`.
 	 *
 	 * Use `'advisory'` to avoid N LISTEN consumers in an N-replica
 	 * deployment. Every contender still owns one dedicated database session. Use a direct or session-pooled DSN, never transaction pooling. The platform must be wrapped by a cross-instance bus

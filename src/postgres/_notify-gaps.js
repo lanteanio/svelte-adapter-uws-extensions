@@ -72,7 +72,12 @@ export function createNotifyGaps(catalog, advisory, platform) {
 
 	return {
 		observe(topic) {
-			if (catalog || !applicationTopic(topic) || observed.has(topic)) return;
+			if (catalog || !applicationTopic(topic)) return;
+			if (observed.has(topic)) {
+				observed.delete(topic);
+				observed.add(topic);
+				return;
+			}
 			// A parse callback can produce unbounded topic cardinality. A configured
 			// catalog covers cold leaders, remote-only views and larger populations.
 			if (observed.size === MAX_OBSERVED) observed.delete(observed.values().next().value);

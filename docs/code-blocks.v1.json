@@ -742,10 +742,10 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "185bacad695c1d6c28d9eea10c0c8c0bbb08e5f1bd4c76e76d37e07e3082320b",
+			"fingerprint": "4caade67c3c2e279a141593966970bfe6eaacc4889235815e6597a8a93b3491a",
 			"occurrence": 1,
 			"language": "js",
-			"line": 1944,
+			"line": 1943,
 			"section": "svelte-adapter-uws-extensions > LISTEN/NOTIFY bridge > Single-listener mode",
 			"classification": "syntax",
 			"channel": "acorn",

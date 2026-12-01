@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- `createNotifyBridge(..., { multiListener: 'advisory' })` now requires `gapTopics` (an array of application topics or a provider returning one) at construction, because advisory followers do not listen and cannot rely on locally observed topics after a leader handover. See the [migration guide](MIGRATION.md#postgresql-notify-advisory-gaptopics).
 - Durable replay exposes an atomic `read(topic, sinceSeq, epoch?)` and checks the epoch supplied to `since` and wire replay. An empty topic gets a stable expiring generation that its first publish adopts. PostgreSQL replay migration 4 stores that generation's expiry. Redis and PostgreSQL replay also support the optional `{ seq }` caller numbering contract, including sparse safely representable sequences. Migration 5 installs PostgreSQL's corresponding write guard and retention floor.
 - PostgreSQL tasks migration 6 adds atomic pending queue limits. The defaults admit up to 100000 pending tasks and 268435456 bytes of queued inputs per table. `enqueue()` and `enqueueOnce()` reject new work with `TASK_ENQUEUE_CAPACITY` when a configured limit is full. Metrics-enabled stores expose queued UTF-8 bytes through `tasks_pending_input_bytes` and count capacity refusals under the shared task outcome `rejected`.
 
@@ -44,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis presence supports reconnect `grace` and `releaseHeld(topic, key)`. Forward the complete close context through `presence.hooks.close` to use the installed peer's reconnect policy.
 - Redis presence and cursor honor per-instance `maxConnections`. Cursor also bounds local mover rooms with `maxTopics`. Redis presence `maxTopics` and the rate limiter's `maxBuckets`, `evictionSample` and `onEvict` emit specific in-memory-only option warnings.
 - PostgreSQL stores expose a read-only `recheck()` for schema drift after startup. Concurrent calls share a catalog pass. The task runner and idempotency store expose per-sweep errors through `sweepFailures()`, which clears each entry after its next successful pass.
-- The PostgreSQL notification bridge sends a source-gap notice after reconnect or advisory leader acquisition. Configure `gapTopics` on each worker to include topics only a peer serves.
+- The PostgreSQL notification bridge sends a source-gap notice after reconnect or advisory leader acquisition. `multiListener: 'advisory'` requires `gapTopics`; in `'all'` mode without `gapTopics`, up to 8192 recently observed topics are retained with LRU eviction.
 
 - The circuit breaker returns a release function from `guard(key?)` so a caller can hand back a probe when an operation ends without a backend verdict.
 

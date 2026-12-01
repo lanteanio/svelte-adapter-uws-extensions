@@ -625,7 +625,7 @@ describe('the postgres notify bridge on a multi-worker runtime', () => {
 		const bridge = createNotifyBridge(pg, {
 			channel: 'changes',
 			multiListener,
-			...(multiListener === 'advisory' ? { lockId: 7, pollInterval: 5 } : {})
+			...(multiListener === 'advisory' ? { lockId: 7, gapTopics: [], pollInterval: 5 } : {})
 		});
 		try {
 			await bridge.activate(a);

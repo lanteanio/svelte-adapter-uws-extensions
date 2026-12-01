@@ -18,6 +18,12 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## PostgreSQL notify advisory gapTopics
+
+**Symptom:** `createNotifyBridge(pg, { channel, multiListener: 'advisory', lockId })` throws `notify bridge: gapTopics is required when multiListener is 'advisory'` at construction.
+
+**Action:** Pass `gapTopics` with the concrete application topics (or a sync/async function returning them) that the channel can affect across all workers, including topics served only by peers. Advisory followers do not listen, so without a catalog a handover has no observed topic history to notify. Pass `gapTopics: []` only if you intentionally opt out of handover gap notices.
+
 ## Redis cursor erasure receipts
 
 Cursor hashes now store a movement generation on newly written positions and
