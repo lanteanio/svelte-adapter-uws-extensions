@@ -601,6 +601,17 @@ export function createRateLimit(client, options) {
 		return 'unknown';
 	}
 
+	function normalizePrincipalTenant(tenantId) {
+		if (tenantId == null || tenantId === '') return null;
+		if (typeof tenantId !== 'string') {
+			throw new TypeError(`redis ratelimit: tenant id must be a string without NUL, or none - got a value of type ${typeof tenantId}`);
+		}
+		if (tenantId.indexOf('\0') !== -1) {
+			throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
+		}
+		return tenantId;
+	}
+
 	// Principal identities are JSON tuples. A null scope is explicit, and
 	// JSON escaping keeps arbitrary principal strings distinct on the UTF-8
 	// Redis wire, including embedded NUL and lone UTF-16 surrogates.
@@ -612,21 +623,18 @@ export function createRateLimit(client, options) {
 			if (tenantId.includes('\0')) throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
 			return client.key(bucketPrefix + tenantId);
 		}
-		key = String(key);
-		if (tenantId === '') throw new Error('redis ratelimit: tenant id must not be empty');
-		if (tenantId && tenantId.indexOf('\0') !== -1) {
-			throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
-		}
-		return client.key(bucketPrefix + JSON.stringify([tenantId ?? null, key]));
+		const scope = normalizePrincipalTenant(tenantId);
+		return client.key(bucketPrefix + JSON.stringify([scope, String(key)]));
 	}
 
 	// A connection's synthetic key never changes and its tenant rarely does, so
 	// its Redis key is built once and reused while the tenant answer stays the
 	// same, instead of being serialized on every call.
 	function connectionBucketKey(conn, tenantId) {
-		if (conn.bucket === '' || conn.tenantId !== tenantId) {
-			conn.bucket = bucketKey(conn.key, tenantId);
-			conn.tenantId = tenantId;
+		const scope = normalizePrincipalTenant(tenantId);
+		if (conn.bucket === '' || conn.tenantId !== scope) {
+			conn.bucket = client.key(bucketPrefix + JSON.stringify([scope, conn.key]));
+			conn.tenantId = scope;
 		}
 		return conn.bucket;
 	}
@@ -729,8 +737,9 @@ export function createRateLimit(client, options) {
 			// A tenant aggregate contains no user-owned state; erasing a user
 			// must not restore the allowance for every other principal.
 			if (budget === 'tenant') return 0;
+			const scope = normalizePrincipalTenant(tenantId);
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			const bk = bucketKey(userId, tenantId);
+			const bk = client.key(bucketPrefix + JSON.stringify([scope, userId]));
 			const removed = await withBreaker(b, () => redis.del(bk));
 			return typeof removed === 'number' && removed > 0 ? removed : 0;
 		},

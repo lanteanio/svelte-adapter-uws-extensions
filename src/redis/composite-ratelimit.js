@@ -423,13 +423,14 @@ export function createCompositeRateLimit(client, options) {
 	// layout: NUL (the dimension delimiter) and the brace that would truncate
 	// the hash tag.
 	function tagFor(tenantId) {
-		if (tenantId) {
-			if (tenantId.indexOf('\0') !== -1 || tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
-				throw new Error('redis composite ratelimit: tenant id must not contain NUL or brace characters (key-layout delimiters)');
-			}
-			return '{t:' + tenantId + '}';
+		if (tenantId == null || tenantId === '') return '{t:}';
+		if (typeof tenantId !== 'string') {
+			throw new TypeError(`redis composite ratelimit: tenant id must be a string without NUL or braces, or none - got a value of type ${typeof tenantId}`);
 		}
-		return '{t:}';
+		if (tenantId.indexOf('\0') !== -1 || tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
+			throw new Error('redis composite ratelimit: tenant id must not contain NUL or brace characters (key-layout delimiters)');
+		}
+		return '{t:' + tenantId + '}';
 	}
 	function dimBucketKey(tenantId, dimName, key) {
 		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':' + dimName + '\0' + key);
@@ -651,7 +652,8 @@ export function createCompositeRateLimit(client, options) {
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
-			await withBreaker(b, () => redis.del(dimBucketKey(tenantId ?? null, dimName, key)));
+			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			await withBreaker(b, () => redis.del(bk));
 		},
 
 		/**
@@ -695,7 +697,8 @@ export function createCompositeRateLimit(client, options) {
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
-			await withBreaker(b, () => redis.hset(dimBucketKey(tenantId ?? null, dimName, key), 'bannedUntil', '0'));
+			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', '0'));
 		},
 
 		/**

@@ -64,7 +64,8 @@ export interface RedisRateLimitOptions {
 	 * Optional per-connection tenant resolver. When set, the bucket key is scoped by
 	 * the returned tenant id using the version-2 JSON tuple `[tenantId, String(key)]`,
 	 * with null for an unscoped connection, so two tenants sharing a custom key get
-	 * independent buckets. An empty tenant ID is refused. Return null/undefined for an unscoped connection. When omitted,
+	 * independent buckets. Return null, undefined or an empty string for an unscoped
+	 * connection; any other value must be a string without NUL. When omitted,
 	 * reads the adapter's frozen connection attribution; an unattributed connection stays
 	 * in the unscoped principal key space.
 	 */
@@ -232,7 +233,11 @@ export interface CompositeRateLimitOptions {
 	 * of them atomically or from none.
 	 */
 	dimensions: Record<string, CompositeDimension>;
-	/** Optional per-connection tenant resolver; scopes every dimension's keys. */
+	/**
+	 * Optional per-connection tenant resolver; scopes every dimension's keys.
+	 * Return null, undefined or an empty string for an unscoped connection;
+	 * any other value must be a string without NUL or braces.
+	 */
 	tenant?: (ws: any) => string | null | undefined;
 	/**
 	 * Opt-in degraded mode: when the store is unreachable, decide on

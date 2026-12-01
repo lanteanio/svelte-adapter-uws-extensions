@@ -12,18 +12,50 @@ const joined = 'tenant-a\0user';
 export function ratelimitIdentityContract(getClient) {
 	for (const refill of ['window', 'sliding', 'gcra']) {
 		describe(`${refill} principal tuple identity`, () => {
-			it('rejects an empty tenant before a request or admin call can change an unscoped bucket', async () => {
+			it('treats an empty tenant as the unscoped bucket across request, admin and erasure paths while refusing clear(\'\')', async () => {
 				const limiter = createRateLimit(getClient(), { ...options, refill });
-				const key = 'empty-tenant-boundary';
+				const key = 'empty-tenant-unscoped';
+				const unscoped = socket(null, key);
+				const empty = socket('', key);
+				const omitted = socket(undefined, key);
+				expect((await limiter.consume(unscoped, 2)).allowed).toBe(true);
+				expect((await limiter.peek(empty)).allowed).toBe(false);
+				expect((await limiter.peek(omitted)).allowed).toBe(false);
+				expect((await limiter.consume(empty, 1)).allowed).toBe(false);
+				await limiter.reset(key, '');
+				expect((await limiter.peek(unscoped)).allowed).toBe(true);
+				await limiter.ban(key, 60000, '');
+				expect((await limiter.peek(unscoped)).allowed).toBe(false);
+				await limiter.unban(key, '');
+				expect((await limiter.peek(unscoped)).allowed).toBe(true);
+				await limiter.consume(unscoped, 2);
+				expect(await limiter.purgeUser('', key)).toBe(1);
+				expect((await limiter.peek(unscoped)).allowed).toBe(true);
+				await expect(limiter.clear('')).rejects.toThrow('tenant id must not be empty');
+			});
+
+			it('refuses non-string tenant ids with a TypeError naming only the type', async () => {
+				const limiter = createRateLimit(getClient(), { ...options, refill });
+				const key = 'typed-tenant';
 				const unscoped = socket(null, key);
 				await limiter.consume(unscoped, 2);
-				await expect(limiter.consume(socket('', key))).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.peek(socket('', key))).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.reset(key, '')).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.ban(key, 60000, '')).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.unban(key, '')).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.purgeUser('', key)).rejects.toThrow('tenant id must not be empty');
-				await expect(limiter.clear('')).rejects.toThrow('tenant id must not be empty');
+				for (const bad of [NaN, 0, 42, false, true, ['tenant-secret'], { tenant: 'secret-val' }]) {
+					const expectedType = typeof bad;
+					for (const call of [
+						() => limiter.consume(socket(bad, key)),
+						() => limiter.peek(socket(bad, key)),
+						() => limiter.reset(key, bad),
+						() => limiter.ban(key, 60000, bad),
+						() => limiter.unban(key, bad),
+						() => limiter.purgeUser(bad, key)
+					]) {
+						const err = await call().then(() => null, e => e);
+						expect(err).toBeInstanceOf(TypeError);
+						expect(err.message).toContain(`type ${expectedType}`);
+						expect(err.message).not.toContain('tenant-secret');
+						expect(err.message).not.toContain('secret-val');
+					}
+				}
 				expect((await limiter.peek(unscoped)).allowed).toBe(false);
 			});
 

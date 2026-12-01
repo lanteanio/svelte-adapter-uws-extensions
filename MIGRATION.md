@@ -499,8 +499,6 @@ slice stops counting after `staleAfter`.
 
 ### Rate-limit principal identities use version-2 tuples
 
-A tenant resolver must return a non-empty ID or `null`/`undefined` for an unscoped principal. An empty string previously selected the unscoped bucket. Update resolvers and admin calls that used an empty string before upgrading.
-
 **Symptom.** After the upgrade every principal starts with a full allowance and
 earlier bans no longer apply. Redis refuses principal `consume()`, `peek()` and
 the admin calls for a user whose ACL lacks the `v2:` patterns. While old and
