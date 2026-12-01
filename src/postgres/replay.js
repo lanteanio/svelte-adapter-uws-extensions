@@ -71,7 +71,7 @@ export { ReplayStorageError, ReplaySerializationError };
 function encodeReplayPayload(data, op, maxDataBytes) {
 	let payload;
 	try {
-		payload = JSON.stringify(op === 'publishBatch' ? data ?? null : data);
+		payload = JSON.stringify(data ?? null);
 	} catch (err) {
 		throw new ReplaySerializationError(op, err);
 	}

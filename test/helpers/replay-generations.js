@@ -96,6 +96,21 @@ export function replayGenerationCases(fixture) {
 		await expect(replay.publish(platform, name, 'msg', 1, { seq: 9 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
 	});
 
+	it('stores omitted data as null and refuses unrepresentable payloads before claiming their sequence', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'caller-null';
+		await replay.publish(platform, topic, 'msg', undefined, { seq: 10 });
+		expect(await replay.since(topic, 0)).toEqual([{ topic, event: 'msg', data: null, seq: 10 }]);
+		platform.reset();
+		for (const data of [() => {}, Symbol('no JSON'), { toJSON: () => undefined }]) {
+			await expect(replay.publish(platform, topic, 'msg', data, { seq: 20 })).rejects.toThrow();
+		}
+		expect(await replay.seq(topic)).toBe(10);
+		expect(platform.published).toHaveLength(0);
+		await replay.publish(platform, topic, 'msg', null, { seq: 20 });
+		expect(await replay.seq(topic)).toBe(20);
+	});
+
 	it('lets exactly one publisher claim a caller sequence and refuses all competing writes', async () => {
 		const { replay, platform } = fixture();
 		const name = 'caller-race';

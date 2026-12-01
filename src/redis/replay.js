@@ -366,7 +366,7 @@ export function createReplay(client, options = {}) {
 			// were being persisted.
 			let payload;
 			try {
-				payload = JSON.stringify(data);
+				payload = JSON.stringify(data ?? null);
 				if (payload === undefined) throw new TypeError(`replay: data has no JSON representation (${typeof data})`);
 			} catch (err) {
 				throw new ReplaySerializationError('publish', err);
