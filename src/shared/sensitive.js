@@ -315,7 +315,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		// address can begin at a token boundary inside a driver message.
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
 			? scan.slice(token, i) : null;
-		const bare = name !== null && /^[^:/?#\s]*$/.test(name);
+		const bare = name !== null && /^[^:/?# ]*$/.test(name);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -345,8 +345,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			// the address itself is still handled at its own colon.
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
-				(separateAddress || (mailHost && /[^ ]/.test(scan.slice(start, wordBeforeAt))));
-			if (scheme || relative || (lastAt >= start && !label && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
+				(separateAddress || (mailHost && /[^\s\x00-\x1f\x7f]/.test(scan.slice(start, wordBeforeAt))));
+			if (scheme || relative || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
 					const colon = scan.slice(start, lastAt).indexOf(':');
@@ -370,14 +370,14 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				socketField = i + 1;
 				socketPath = false;
 			}
-			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
 			}
 			lastQuestion = i;
 		}
-		if (/[\s('"=,;{<>|]/.test(char)) token = i + 1;
+		if (/[ ('"=,;{<>|]/.test(char)) token = i + 1;
 		// Socket options are parsed with URLSearchParams directly. Only
 		// the first ? and subsequent & delimit fields, and # is data.
 		if (socketQuery && char === '&') socketField = i + 1;
@@ -508,8 +508,11 @@ function isValidProseHost(rawHost, opts) {
 	}
 	if (host.length === 0) return false;
 	if (opts.allowPort) {
-		const port = /:\d+$/.exec(host);
-		if (port) host = host.slice(0, -port[0].length);
+		const port = /:(\d+)$/.exec(host);
+		if (port) {
+			if (!/^(?:0|[1-9]\d{0,4})$/.test(port[1]) || Number(port[1]) > 65535) return false;
+			host = host.slice(0, -port[0].length);
+		}
 	}
 	if (host.startsWith('[') && host.endsWith(']')) {
 		return opts.allowIpv6 && isValidIpv6Literal(host.slice(1, -1));
@@ -583,7 +586,7 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 	}
 	if (headColon === -1) return true;
 	if (lastAt !== -1) {
-		if (!/[^\s/?#]/.test(scanRest[lastAt + 1] ?? '')) {
+		if (!/[^ /?#]/.test(scanRest[lastAt + 1] ?? '')) {
 			// A trailing `@` / `@ ` before a Lua trailer still reaches the
 			// trailer's `@chunk:line.` in the raw scanner, so never skip it.
 			if (hasTrailer) return false;
@@ -601,7 +604,7 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
 			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, ctrlEnd);
 			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl, hasUrlTail);
-			const hasProseBefore = /[^ ]/.test(beforeWord);
+			const hasProseBefore = /[^\s\x00-\x1f\x7f]/.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
 				const nl = rest.search(/\r?\n/);
@@ -649,7 +652,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 			if (scan[end] === '@') at = end;
 			end++;
 		}
-		if (at !== -1 && /[^\s/?#]/.test(scan[at + 1] ?? '')) headActive = true;
+		if (at !== -1 && /[^ /?#]/.test(scan[at + 1] ?? '')) headActive = true;
 	}
 	let active = headActive, query = false, fragment = false, pendingQuery = headActive;
 	let socketPath = false, socketQuery = false;
@@ -661,7 +664,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		if (char === '/' && i === token && !relative) socketPath = true;
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
 			? scan.slice(token, i) : null;
-		const bare = name !== null && /^[^:/?#\s]*$/.test(name);
+		const bare = name !== null && /^[^:/?# ]*$/.test(name);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -684,7 +687,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 					return false;
 				}
 			}
-			if (scheme || relative || (lastAt >= start && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
+			if (scheme || relative || (lastAt >= start && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
@@ -694,14 +697,14 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		if (char === '?') {
 			const address = lastQuestion < token ? scan.slice(token, i) : '';
 			if (socketPath) { socketQuery = true; socketPath = false; }
-			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
 			}
 			lastQuestion = i;
 		}
-		if (/[\s('"=,;{<>|]/.test(char)) token = i + 1;
+		if (/[ ('"=,;{<>|]/.test(char)) token = i + 1;
 		if (!active) continue;
 		if (char === '#') { fragment = true; query = false; pendingQuery = false; }
 		else if (char === '?' && (!query || pendingQuery) && !fragment) { query = true; pendingQuery = false; }

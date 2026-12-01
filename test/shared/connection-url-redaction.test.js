@@ -589,10 +589,35 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR @mylib:1: credential :x@[.]',
 		`ERR Error: credential u:x@[.] script: ${sha}, on @user_script:1.`,
 		`ERR Error: credential u:x@[..] script: ${sha}, on @user_script:1.`,
-		`ERR Error: credential u:x@[a] script: ${sha}, on @user_script:1.`
+		`ERR Error: credential u:x@[a] script: ${sha}, on @user_script:1.`,
+		// Non-space Unicode/C0 whitespace before/after '@' and '?', plus unbounded ports.
+		'Error: \x0b credential@cache.example',
+		'Error: \ufeff credential@cache.example',
+		'Error: \u00a0 credential@cache.example',
+		'Error: \x01 credential@cache.example',
+		'ERR @mylib:1: \x0b credential@cache.example',
+		'ERR @mylib:1: \ufeff credential@cache.example',
+		`ERR Error running script (call to f_${sha}): @user_script:1: \x0b credential@cache.example`,
+		'ERR Error compiling function: @user_function:3: \x0b credential@cache.example',
+		`ERR user_script:1: \x0b credential@cache.example script: ${sha}, on @user_script:1.`,
+		'user:credential@\x0bhost',
+		'user:credential@\u00a0host',
+		'user:credential@\ufeffhost',
+		'ERR @mylib:1: credential@\x0bhost/0',
+		'host\x0b?password=credential',
+		'host\ufeff?password=credential',
+		'host/\x0b?password=credential',
+		`ERR Error: credential u:x@a.b:99999999 script: ${sha}, on @user_script:1.`
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
 		expect(out, smuggled).not.toContain('suffix');
+	}
+	for (const dsnSmuggled of [
+		'user:credential@\x0bhost',
+		'Error: fail credential@\x0bcache.example',
+		'host\x0b?password=credential'
+	]) {
+		expect(redactConnectionUrl(dsnSmuggled, 'dsn'), dsnSmuggled).not.toContain('credential');
 	}
 });
