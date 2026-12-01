@@ -1,5 +1,6 @@
 import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ERASE_FIELD } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -131,6 +132,49 @@ describe('cursor erasure notifications', () => {
 		expect(await tracker.purgeUser(null, 'mover')).toBe(1);
 		expect(await client.redis.hget(room, 'same-field')).toBeNull();
 		expect(await tracker.purgeUser(null, 'mover')).toBe(0);
+	});
+
+	it.each([false, true])('erases the selected peer JOIN when its snapshot arrives after discovery (old receipt retired: %s)', async retired => {
+		const client = mockRedisClient(); clients.push(client);
+		const make = () => {
+			const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 1000 });
+			trackers.push(tracker);
+			return tracker;
+		};
+		const origin = make(), peer = make(), p = mockPlatform(), q = mockPlatform(), ws = mockWs({ id: 'mover' });
+		await origin.attach(ws, 'room', p);
+		await peer.attach(mockWs({ id: 'observer' }), 'room', q);
+		origin.update(ws, 'room', { x: 1 }, p);
+		await vi.advanceTimersByTimeAsync(1);
+		const room = client.key('cursor:{room}'), field = p.sent.find(frame => frame.event === 'you').data.key;
+		expect(await peer.purgeUser(null, 'mover')).toBe(1);
+		await vi.advanceTimersByTimeAsync(1);
+		const marker = ERASE_FIELD + field, receipt = JSON.parse(await client.redis.hget(room, marker));
+		await client.redis.hset(room, marker, JSON.stringify({ ...receipt, state: 'deleted' }));
+		p.reset(); q.reset();
+		origin.update(ws, 'room', { x: 2 }, p);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(q.published.some(frame => frame.event === 'join' && frame.data.key === field)).toBe(true);
+		expect(await client.redis.hget(room, field)).toBeNull();
+		const evaluate = client.redis.eval.bind(client.redis);
+		let beforeEval, resume;
+		const paused = new Promise(resolve => { beforeEval = resolve; });
+		const gate = new Promise(resolve => { resume = resolve; });
+		vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+			if (script.includes('-- CURSOR_ERASE_V1')) { beforeEval(); await gate; }
+			return evaluate(script, ...args);
+		});
+		const purge = peer.purgeUser(null, 'mover');
+		await paused;
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(JSON.parse(await client.redis.hget(room, field))).toMatchObject({ activation: 2, data: { x: 2 } });
+		if (retired) await client.redis.hdel(room, marker);
+		resume();
+		expect(await purge).toBe(1);
+		await vi.advanceTimersByTimeAsync(2);
+		expect(await client.redis.hget(room, field)).toBeNull();
+		for (const platform of [p, q]) expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === field)).toHaveLength(1);
+		expect(await peer.purgeUser(null, 'mover')).toBe(0);
 	});
 
 	it.each([['scan', 0], ['scan', 1000], ['eval', 0], ['eval', 1000]])(

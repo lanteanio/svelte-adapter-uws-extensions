@@ -1604,15 +1604,22 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const value = commands.hget(key, field);
 			const prior = commands.hget(key, marker);
 			const receipt = prior && JSON.parse(prior);
-			if (retry) {
-				if (retry !== prior) return 0;
-				if (!activation) activation = receipt.activation ?? '';
-				if (receipt.state === 'deleted' && value !== null && !expected) { commands.hdel(key, marker); return 0; }
-			} else if (receipt && receipt.state !== 'done') return -1;
+			let entry;
 			if (value !== null) {
-				let entry;
 				try { entry = JSON.parse(value); } catch { return -1; }
 				if (!entry || typeof entry !== 'object') return -1;
+			}
+			const selected = value !== null && ((expected && expected === value) ||
+				(local === '1' && activation && entry.activation === Number(activation)));
+			if (retry && retry !== prior) {
+				if (!selected || (receipt && receipt.state !== 'done')) return 0;
+				retry = '';
+			}
+			if (retry) {
+				if (receipt.state === 'deleted' && value !== null && !selected && !expected) { commands.hdel(key, marker); return 0; }
+				if (!activation) activation = receipt.activation ?? '';
+			} else if (receipt && receipt.state !== 'done') return -1;
+			if (value !== null) {
 				if (typeof entry.activation === 'number') {
 					if (activation && entry.activation > Number(activation)) return 0;
 					activation ||= String(entry.activation);

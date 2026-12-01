@@ -12,11 +12,24 @@ local activation = ARGV[13]
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
 local receipt = prior and cjson.decode(prior)
-if ARGV[5] ~= '' then
-  if prior ~= ARGV[5] then return 0 end
-  -- An independently observed same-user replacement is a fresh erasure.
-  -- A receipt alone cannot establish that the replacement belongs to this user.
-  if receipt.state == 'deleted' and value and ARGV[4] == '' then
+local entry
+if value then
+  local ok
+  ok, entry = pcall(cjson.decode, value)
+  if not ok or type(entry) ~= 'table' then return -1 end
+end
+-- Redis may receive the selected JOIN's first snapshot after the hash scan.
+local selected = value and ((ARGV[4] ~= '' and value == ARGV[4]) or
+  (ARGV[7] == '1' and activation ~= '' and entry.activation == tonumber(activation)))
+local retry = ARGV[5] ~= ''
+if retry and prior ~= ARGV[5] then
+  -- Another worker retired the old receipt. An independently selected row
+  -- still belongs to this purge unless a new incomplete receipt owns it.
+  if not selected or (receipt and receipt.state ~= 'done') then return 0 end
+  retry = false
+end
+if retry then
+  if receipt.state == 'deleted' and value and not selected and ARGV[4] == '' then
     redis.call('HDEL', KEYS[1], marker)
     return 0
   end
@@ -25,8 +38,6 @@ elseif receipt and receipt.state ~= 'done' then
   return -1
 end
 if value then
-  local ok, entry = pcall(cjson.decode, value)
-  if not ok or type(entry) ~= 'table' then return -1 end
   if type(entry.activation) == 'number' then
     if activation ~= '' and entry.activation > tonumber(activation) then return 0 end
     if activation == '' then activation = string.format('%.0f', entry.activation) end
@@ -34,10 +45,10 @@ if value then
   if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
   local user = entry.user
   if user ~= ARGV[6] and not (type(user) == 'table' and (user.id == ARGV[6] or user.userId == ARGV[6])) then
-    if ARGV[5] ~= '' then redis.call('HDEL', KEYS[1], marker) end
+    if retry then redis.call('HDEL', KEYS[1], marker) end
     return 0
   end
-elseif ARGV[5] == '' and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.subject == subject and (activation == '' or receipt.activation == activation))) then
+elseif not retry and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.subject == subject and (activation == '' or receipt.activation == activation))) then
   return 0
 end
 local state = {subject=subject, activation=activation, nonce=ARGV[12], state='prepared', ts=ARGV[8]}
