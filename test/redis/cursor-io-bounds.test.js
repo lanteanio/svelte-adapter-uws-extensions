@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRedisIo } from '../../src/redis/cursor/redis-io.js';
-import { keySlot } from '../../src/shared/cluster.js';
+import { execMultiSlot, keySlot } from '../../src/shared/cluster.js';
+import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
@@ -40,14 +41,10 @@ it('routes moves and batched removals from each topic through the same Cluster s
 		const [target, message] = command.args;
 		return seen.push({ slot: command.getSlot(), target, ...JSON.parse(message) });
 	};
-	redis.eval = async (_script, keys, ownerKey, target, message) => {
-		expect(keys).toBe(1);
-		return seen.push({ slot: keySlot(redis.options.keyPrefix + ownerKey), target, ...JSON.parse(message) });
-	};
 	io = createRedisIo({ client, redis, channel, instanceId: 'publisher', cursorTtl: 1, activeTopics: new Set() });
 	const topics = ['left', 'right'];
 	for (const topic of topics) io.relay(topic, 'update', { key: 'socket' });
-	expect(await io.removeKeysBatch(topics.map(topic => [topic, 'socket']))).toBe(true);
+	expect(await io.removeKeysBatch(topics, 'socket')).toBe(true);
 	for (const topic of topics) io.relay(topic, 'join', { key: 'socket' });
 	for (const topic of topics) {
 		const messages = seen.filter(message => message.topic === topic);
@@ -67,7 +64,6 @@ it('removes a disconnected cursor on its Cluster master while subscribe is parke
 	client.duplicate = () => subscriber;
 	const seen = [];
 	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
-	redis.eval = async (_script, keys, ownerKey, target, msg) => { seen.push(JSON.parse(msg)); };
 	io = createRedisIo({ client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
 		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false });
 	const ready = io.ensureSubscriber({});
@@ -78,7 +74,7 @@ it('removes a disconnected cursor on its Cluster master while subscribe is parke
 	io.relay('elsewhere', 'update', { key: 'gone', data: 'other room' });
 	await redis.hset(io.hashKey('room'), 'gone', 'stored');
 	let removed;
-	const erase = io.removeKeysBatch([['room', 'gone']]).then(result => { removed = result; });
+	const erase = io.removeEntriesBatch([['room', 'gone']]).then(result => { removed = result; });
 	try {
 		await flush();
 		expect(removed).toBe(true);
@@ -93,6 +89,121 @@ it('removes a disconnected cursor on its Cluster master while subscribe is parke
 		['elsewhere', 'update', { key: 'gone', data: 'other room' }],
 		['room', 'update', { key: 'gone', data: 'new' }]
 	]);
+});
+
+it('keeps Cluster REMOVE ahead of immediate rejoin when execMultiSlot is saturated and skips stale HDEL', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [redis];
+	redis.slots = Array.from({ length: 16384 }, (_, slot) => ['owner-' + (slot % 16)]);
+	const seen = [];
+	const blocked = [];
+	const origPipeline = redis.pipeline.bind(redis);
+	redis.pipeline = () => {
+		const pipe = origPipeline();
+		const cmds = [];
+		const proxy = new Proxy(pipe, { get(target, name) {
+			if (name === 'exec') return () => {
+				if (cmds.some(c => c[0] === 'get' && String(c[1]).startsWith('blocker:'))) {
+					return new Promise(resolve => blocked.push(() => resolve(pipe.exec())));
+				}
+				return pipe.exec();
+			};
+			if (typeof target[name] === 'function') return (...args) => {
+				cmds.push([name, ...args]);
+				target[name](...args);
+				return proxy;
+			};
+			return target[name];
+		} });
+		return proxy;
+	};
+	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+	let activation;
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), activationOf: (topic, key) => (topic === 'room' && key === 'socket' ? activation : undefined)
+	});
+	await redis.hset(io.hashKey('room'), 'socket', 'old-snapshot');
+	const fillers = Array.from({ length: MAX_REDIS_INFLIGHT_BATCHES }, (_, i) =>
+		execMultiSlot(redis, [['get', `blocker:{slot-${i}}`]])
+	);
+	await flush();
+	expect(blocked).toHaveLength(MAX_REDIS_INFLIGHT_BATCHES);
+	let removed;
+	const removal = io.removeEntriesBatch([['room', 'socket']]).then(result => { removed = result; });
+	// Cursor rejoins immediately while the eviction HDEL is still queued behind the client budget.
+	activation = 2;
+	await redis.hset(io.hashKey('room'), 'socket', 'rejoined-snapshot');
+	io.relay('room', 'join', { key: 'socket' });
+	io.relay('room', 'update', { key: 'socket', data: { x: 7 } });
+	await flush();
+	expect(seen.map(e => e.event)).toEqual(['remove', 'join', 'update']);
+	for (const release of blocked.splice(0)) release();
+	await Promise.all([...fillers, removal]);
+	expect(removed).toBe(true);
+	expect(await redis.hget(io.hashKey('room'), 'socket')).toBe('rejoined-snapshot');
+});
+
+it('drains parked relays before a microtask scheduled on subscriber readiness can overtake them', async () => {
+	for (const clustered of [true, false]) {
+		const client = mockRedisClient('test:');
+		const { redis } = client;
+		if (clustered) redis.nodes = () => [];
+		const subscription = Promise.withResolvers();
+		const subscriber = client.duplicate();
+		subscriber.subscribe = () => subscription.promise;
+		client.duplicate = () => subscriber;
+		const seen = [];
+		redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+		redis.publish = async (_channel, msg) => { seen.push(JSON.parse(msg)); };
+		io = createRedisIo({
+			client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+			activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
+		});
+		const ready = io.ensureSubscriber({});
+		io.relay('room', 'update', { key: 'a', data: 'parked' });
+		ready.then(() => { io.relay('room', 'join', { key: 'a' }); });
+		subscription.resolve(1);
+		await ready;
+		await flush();
+		expect(seen.map(e => e.event)).toEqual(['update', 'join']);
+		io.dispose();
+		io = null;
+	}
+});
+
+it('keeps draining parked relays and settles readiness when a standalone publish throws synchronously', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	const subscription = Promise.withResolvers();
+	const subscriber = client.duplicate();
+	subscriber.subscribe = () => subscription.promise;
+	client.duplicate = () => subscriber;
+	const seen = [];
+	const dropped = vi.fn();
+	const failure = vi.fn();
+	let calls = 0;
+	redis.publish = (_channel, msg) => {
+		if (++calls === 1) throw new Error('sync publish failure');
+		seen.push(JSON.parse(msg));
+		return Promise.resolve(1);
+	};
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
+		inputDropped: dropped, b: { guard() {}, success() {}, failure }
+	});
+	const ready = io.ensureSubscriber({});
+	io.relay('room', 'update', { key: 'first', data: 1 });
+	io.relay('room', 'update', { key: 'second', data: 2 });
+	subscription.resolve(1);
+	await expect(ready).resolves.toBeUndefined();
+	io.relay('room', 'update', { key: 'third', data: 3 });
+	await flush();
+	expect(seen.map(e => e.payload.key)).toEqual(['second', 'third']);
+	expect(dropped).toHaveBeenCalledWith('redis_failure', 'relay_send');
+	expect(failure).toHaveBeenCalledTimes(1);
 });
 
 it('packs consecutive Cluster moves in order and flushes before a different event', async () => {

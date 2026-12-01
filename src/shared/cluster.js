@@ -300,19 +300,20 @@ export function coalescedByOwner(redis, {
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
  * @param {Array<[string, ...any]>} commands
- * @returns {Promise<Array<[Error | null, any]>>}
+ * @param {((command: [string, ...any]) => boolean) | null} [currentCommand]
+ * @returns {Promise<Array<[Error | null, any] | null>>}
  */
-export async function execMultiSlot(redis, commands) {
+export async function execMultiSlot(redis, commands, currentCommand = null) {
 	if (commands.length === 0) return [];
 	const clustered = isCluster(redis);
-	if (!clustered && commands.length <= MAX_REDIS_PIPELINE_COMMANDS) {
+	if (!clustered && currentCommand === null && commands.length <= MAX_REDIS_PIPELINE_COMMANDS) {
 		return withExecutionSlot(redis, () => {
 			const pipe = redis.pipeline();
 			for (const [method, ...args] of commands) pipe[method](...args);
 			return pipe.exec();
 		}).catch(error => commands.map(() => [error, undefined]));
 	}
-	if (!clustered) return execGroups(redis, commands, [{ group: 'standalone', indexes: null, offset: 0 }], false);
+	if (!clustered) return execGroups(redis, commands, [{ group: 'standalone', indexes: null, offset: 0 }], false, currentCommand);
 	const groups = new Map();
 	for (let i = 0; i < commands.length; i++) {
 		const group = allocationGroup(redis, commands[i]);
@@ -321,7 +322,7 @@ export async function execMultiSlot(redis, commands) {
 		if (!indexes) { indexes = []; groups.set(id, indexes); }
 		indexes.push(i);
 	}
-	return execGroups(redis, commands, Array.from(groups, ([group, indexes]) => ({ group, indexes, offset: 0 })), true);
+	return execGroups(redis, commands, Array.from(groups, ([group, indexes]) => ({ group, indexes, offset: 0 })), true, currentCommand);
 }
 
 /**
