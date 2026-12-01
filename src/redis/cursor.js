@@ -692,6 +692,8 @@ export function createCursor(client, options = {}) {
 			// other instance, propagating the OOM risk cluster-wide.
 			queueRemove(parsed.topic, parsed.payload.key, platform);
 		} else {
+			// The same key can return after local room eviction on its owner.
+			if (parsed.event === EVENTS.JOIN && typeof parsed.payload?.key === 'string') cancelRemove(parsed.topic, parsed.payload.key);
 			emit('__cursor:' + parsed.topic, parsed.event, parsed.payload, platform);
 		}
 	}

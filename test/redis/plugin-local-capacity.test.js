@@ -75,6 +75,21 @@ describe('per-instance plugin capacity', () => {
 		});
 	});
 
+	it('keeps a relayed rejoin that overtakes the local removal flush', async () => {
+		vi.useFakeTimers();
+		try {
+			const client = mockRedisClient(), c = track(createCursor(client, { binary: false }));
+			const platform = { ...mockPlatform(), publishBatched: undefined };
+			await c.attach(mockWs({ id: 'watcher' }), 'room', platform);
+			const key = 'peer:1';
+			for (const [event, payload] of [['remove', { key }], ['join', { key, user: { id: 'peer' } }]]) {
+				await client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'room', event, payload }));
+			}
+			await vi.advanceTimersByTimeAsync(1);
+			expect(platform.published.filter(row => row.data?.key === key).map(row => row.event)).toEqual(['join']);
+		} finally { vi.useRealTimers(); }
+	});
+
 	it('names each in-memory-only option once and leaves the shared Redis state accessible', async () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const redis = mockRedisClient(), p = mockPlatform(), onEvict = vi.fn();
