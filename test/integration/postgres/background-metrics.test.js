@@ -70,6 +70,25 @@ describe('PostgreSQL background queue metrics', () => {
 		expect(m.serialize()).not.toContain('duration_seconds_count{kind="job",result="timeout"}');
 	});
 
+	it('matches the actual SQL winner when a released row has two submitted token aliases', async () => {
+		const metrics = createMetrics();
+		const local = createJobQueue(client, { table: JOBS, metrics });
+		const remote = createJobQueue(client, { table: JOBS });
+		stores.push(local, remote);
+		await local.enqueue('work', 1);
+		const [stale] = await local.claim('work', { visibilityTimeoutMs: 30000 });
+		// Expire only the server lease. This worker still has a live local metric
+		// observation and must not credit it for another generation's mutation.
+		await client.query(`UPDATE ${JOBS} SET claimed_until = now() - interval '1 second'`);
+		const [winner] = await remote.claim('work');
+		expect(await local.fail([winner, stale])).toBe(1);
+		expect(gauge(metrics, 'inflight', 'job')).toBe(0);
+		expect(metrics.serialize()).not.toContain('svelte_realtime_background_total{kind="job",result="error"} 1');
+		const [fresh] = await local.claim('work');
+		expect(await local.fail([stale, fresh])).toBe(1);
+		expect(metrics.serialize()).toContain('svelte_realtime_background_total{kind="job",result="error"} 1');
+	});
+
 	it('does not restart an expired observation when its unreplaced SQL token settles', async () => {
 		const m = createMetrics();
 		const jobs = createJobQueue(client, { table: JOBS, metrics: m, visibilityTimeout: 1000 });

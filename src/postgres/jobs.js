@@ -198,8 +198,8 @@ export function createJobQueue(client, options = {}) {
 	// means the lease was live then. A row lock held by another transaction
 	// that does not change the row makes the statement wait without reading it
 	// again, so a wait longer than the extension can resolve 1 for a lease that
-	// is already past. RETURNING is only requested when a counter needs the
-	// queue label.
+	// is already past. RETURNING is requested only when metrics need the matched
+	// generation and its queue label.
 	//
 	// Statement names put a fixed-width code (method, arity, RETURNING)
 	// before the table: no table name can make two shapes share a name, and

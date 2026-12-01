@@ -58,7 +58,7 @@ describe('job claim ownership', () => {
 		else expect(row).toMatchObject({ claim_token: claims[0].claimToken, claimed_until: 101101 });
 	});
 
-	it('uses distinct prepared statement shapes with and without counter labels', async () => {
+	it('uses distinct statement shapes for observed claims and omits RETURNING with metrics off', async () => {
 		const { createMetrics } = await import('../../src/prometheus/index.js');
 		const metrics = createMetrics();
 		const measured = createJobQueue(client, { metrics });
@@ -75,12 +75,12 @@ describe('job claim ownership', () => {
 				const claims = await jobs.claim('work', { batchSize });
 				expect(await jobs[method](batchSize === 1 ? claims[0] : claims, 1000)).toBe(batchSize);
 			}
-			// complete and fail return the queue label only when a counter reads it;
-			// extend has no counter and one shape per arity.
-			expect(new Set(queries.map(input => input.name)).size).toBe(10);
+			// Each measured acknowledgement identifies the exact handle for its
+			// duration or deadline. Unmeasured queries return only the row count.
+			expect(new Set(queries.map(input => input.name)).size).toBe(12);
 			expect(queries.slice(0, 6).every(input => !input.text.includes('RETURNING'))).toBe(true);
-			expect(queries.slice(6).filter(input => !input.name.startsWith('jobs_ack_e')).every(input => input.text.includes('RETURNING j.queue'))).toBe(true);
-			expect(queries.filter(input => input.name.startsWith('jobs_ack_e')).every(input => !input.text.includes('RETURNING'))).toBe(true);
+			expect(queries.slice(6).every(input => input.text.includes('RETURNING j.queue, j.svti_jobs_id AS id'))).toBe(true);
+			expect(queries.slice(6).every(input => input.text.endsWith(' AS claim_token'))).toBe(true);
 			expect(metrics.serialize()).toMatch(/jobs_completed_total\{queue="work"\} 3/);
 			expect(metrics.serialize()).toMatch(/jobs_failed_total\{queue="work"\} 3/);
 		} finally { client.query = query; measured.destroy(); }
