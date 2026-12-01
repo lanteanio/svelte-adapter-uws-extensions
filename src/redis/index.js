@@ -64,13 +64,57 @@ function trackHandshake(redis) {
 	let inConnect = false;
 	let inReadyCheck = false;
 	let base = null;
+	let auth = null;
+
+	function rejectWaiting(attempt) {
+		if (attempt.error) return;
+		attempt.error = new ConnectionError('redis', 'connection closed or authentication was not accepted before the command was sent');
+		for (const { command } of attempt.waiting.splice(0)) command.reject(attempt.error);
+	}
+
+	function settleAuth(attempt, accepted) {
+		if (auth !== attempt || attempt.error) return;
+		if (!accepted || redis.stream !== attempt.socket || redis.status !== 'connect') {
+			rejectWaiting(attempt);
+			// Some AUTH errors are warnings to the driver. This client was
+			// configured with credentials, so discard that unauthenticated socket.
+			if (redis.stream === attempt.socket && redis.status === 'connect') {
+				redis.flushQueue(attempt.error, { offlineQueue: true, commandQueue: false });
+				redis.disconnect(true);
+			}
+			return;
+		}
+		auth = null;
+		if (attempt.ready) setStatus.call(redis, 'ready');
+		for (const { command, stream } of attempt.waiting) base.call(redis, command, stream);
+	}
+
 	function sendNoting(command, stream) {
 		if (redis.status === 'connect' && (inConnect || (inReadyCheck && command.name === 'info'))) own.add(command);
+		if (auth && redis.status === 'connect') {
+			const attempt = auth;
+			if (!attempt.started && inConnect && command.name === 'auth') {
+				attempt.started = true;
+				const reply = base.call(this, command, stream);
+				reply.then(value => settleAuth(attempt, String(value) === 'OK'), () => settleAuth(attempt, false));
+				return reply;
+			}
+			if (attempt.error || attempt.waiting.length >= MAX_REDIS_QUEUED_COMMANDS) {
+				command.reject(attempt.error ?? new ConnectionError('redis', 'authentication command queue capacity exceeded'));
+			} else {
+				attempt.waiting.push({ command, stream });
+			}
+			return command.promise;
+		}
 		return base.call(this, command, stream);
 	}
 	redis.resetCommandQueue = function () {
 		const result = reset.apply(this, arguments);
 		inConnect = this.status === 'connect';
+		if (auth) rejectWaiting(auth);
+		auth = inConnect && this.condition?.auth
+			? { socket: this.stream, started: false, waiting: [], ready: false, error: null }
+			: null;
 		if (this.sendCommand !== sendNoting) {
 			base = this.sendCommand;
 			this.sendCommand = sendNoting;
@@ -81,6 +125,11 @@ function trackHandshake(redis) {
 	// 'connect' event emitted through this wrapper closes the window before
 	// any listener runs. Other events and later emits use `emit` unchanged.
 	redis.setStatus = function (status) {
+		// With ready checks and client metadata disabled, ioredis can finish
+		// startup before AUTH returns. Its offline queue still drains through
+		// sendNoting; expose readiness only once the socket has authenticated.
+		if (auth && status === 'ready') { auth.ready = true; return; }
+		if (auth && (status === 'close' || status === 'end')) rejectWaiting(auth);
 		if (status !== 'connect') return setStatus.apply(this, arguments);
 		const hadOwn = Object.hasOwn(this, 'emit');
 		const emit = this.emit;

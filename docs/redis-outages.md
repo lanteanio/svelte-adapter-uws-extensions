@@ -127,6 +127,15 @@ for the complete refresh at your deployment's cardinality.
 For backup scope, coupled restore groups and the read-only verification command,
 see [Storage recovery](./recovery.md).
 
+## Authentication during startup
+
+Connections created by `createRedisClient()` and its `duplicate()` wait for the configured
+Redis credentials to be accepted before sending subsequent setup or application commands.
+If authentication fails, waiting calls reject and the socket closes. Each reconnect authenticates again.
+
+For application-built clients, disable the Redis `default` user or restrict its permissions.
+An open default user can execute commands already sent by a driver while its AUTH reply is pending.
+
 ## Refetch after lost pub/sub delivery
 
 The pub/sub bus queues nothing during an outage, so a recovery does not replay
