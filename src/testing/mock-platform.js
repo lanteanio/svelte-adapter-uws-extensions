@@ -129,6 +129,13 @@ export function mockPlatform() {
 			serializedValues.delete(options);
 		}
 	}
+	function recordSend(ws, topic, event, data, options) {
+		assertEnvelopeNames(topic, event);
+		assertJsonData(data);
+		if (ws?._closed) { p.closedWsAborts++; return 2; }
+		p.sent.push({ ws, topic, event, data, options });
+		return 1;
+	}
 	const p = {
 		published: [],
 		publishedBatches: [],
@@ -423,28 +430,28 @@ export function mockPlatform() {
 			return delivered;
 		},
 		sendWire(ws, topic, event, data, wire, options) {
-			const seq = options?.seq;
-			assertSendSequence(seq);
-			return p.send(ws, topic, event, data, { seq, compress: options?.compress === true });
+			const { seq, compress, ...recorded } = options ?? {};
+			if (seq !== undefined) recorded.seq = seq;
+			return p.send(ws, topic, event, data, { ...recorded, compress: compress === true });
 		},
 		// Entries are sent one by one, as the adapter sends them to a connection
 		// without the codec: the entries ahead of a refused value are recorded.
 		sendWireBatch(ws, topic, event, entries, wire, options) {
 			if (!Array.isArray(entries) || entries.length === 0) return 1;
 			assertEnvelopeNames(topic, event);
+			// The batch JSON lane ignores seq. Preserve its options in the mock's
+			// call history without applying single-send authority validation.
+			const { compress, ...rest } = options ?? {};
+			const recorded = { ...rest, compress: compress === true };
 			let result = 1;
-			for (const entry of entries) result = p.sendWire(ws, topic, event, entry.data, wire);
+			for (const entry of entries) result = recordSend(ws, topic, event, entry.data, recorded);
 			return result;
 		},
 		registerWireCodec() {},
 		requestTopic() { return Promise.resolve([]); },
 		send(ws, topic, event, data, options) {
 			assertSendSequence(options?.seq);
-			assertEnvelopeNames(topic, event);
-			assertJsonData(data);
-			if (ws?._closed) { p.closedWsAborts++; return 2; }
-			p.sent.push({ ws, topic, event, data, options });
-			return 1;
+			return recordSend(ws, topic, event, data, options);
 		},
 		// The mock has no backpressure, so the value is serialized by the call
 		// that set it, and the adapter throws to that caller: the error
