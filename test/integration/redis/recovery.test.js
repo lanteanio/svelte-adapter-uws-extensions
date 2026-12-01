@@ -44,8 +44,14 @@ it('verifies actual Redis dump restoration and rejects an incomplete authority g
 	await alarms.fail('private-retry', retryGeneration, 1, { errorClass: 'handler', failedAt: 2 });
 	await alarms.requeue('private-retry', retryGeneration, 1, { at: Date.now() + 60000 });
 	await createDeadLetter(source).add({ webhookId: 'delivery', topic: 'private-room', event: 'message', data: { value: 4 }, attempts: 1, error: 'failure' });
+	const lease = 'dlq:metrics-owner:{dlq}';
+	const leaseKey = source.key(lease);
+	await source.redis.set(leaseKey, 'private-sampler-token', 'PX', 5000);
 	const records = [];
-	for (const key of await scanKeys(source.redis, source.key('*'))) {
+	const sourceKeys = await scanKeys(source.redis, source.key('*'));
+	expect(sourceKeys).toContain(leaseKey);
+	for (const key of sourceKeys) {
+		if (key === leaseKey) continue;
 		records.push({ key: key.slice(source.key('').length), expiresAt: await source.redis.eval("local ttl = redis.call('PTTL', KEYS[1]); if ttl < 0 then return ttl end; local clock = redis.call('TIME'); return clock[1] * 1000 + math.floor(clock[2] / 1000) + ttl", 1, key), dump: (await source.redis.dumpBuffer(key)).toString('base64') });
 	}
 	for (const record of records) {
@@ -63,6 +69,9 @@ it('verifies actual Redis dump restoration and rejects an incomplete authority g
 		}));
 	}
 	expect(report.ok, JSON.stringify(report)).toBe(true);
+	expect(records.some(record => record.key === lease)).toBe(false);
+	expect(await restored.redis.exists(restored.key(lease))).toBe(0);
+	expect(report.redis.checks).toContainEqual({ scope: 'dead-letter', name: 'metrics_owner_absent', ok: true });
 	expect(report.redis.scannedKeys).toBe(records.length);
 	expect(JSON.stringify(report)).not.toMatch(/private-room|private-payload|recovery-restored:/);
 	const restoredAlarms = createAlarmStore(restored);

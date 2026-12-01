@@ -569,6 +569,18 @@
 			"notes": "Preserve erasure tombstones and reconcile erasures completed after the backup before retrying captured deliveries."
 		},
 		{
+			"id": "dead-letter-metrics-owner",
+			"restore": "rebuild",
+			"roles": [
+				{
+					"id": "lease",
+					"type": "string",
+					"template": "dlq:metrics-owner:{dlq}"
+				}
+			],
+			"notes": "Exclude the sampler lease from logical backups. After a full snapshot restore, clear the lease or let it expire with samplers stopped. Live processes acquire a fresh token."
+		},
+		{
 			"id": "alarms",
 			"restore": "together",
 			"roles": [

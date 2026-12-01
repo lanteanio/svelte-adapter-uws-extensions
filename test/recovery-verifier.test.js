@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateConfig, runVerification, postgresRecoveryConfig, connectPostgresRecovery } from '../docs/tools/recovery-verify.mjs';
+import { manifest, validateConfig, runVerification, postgresRecoveryConfig, connectPostgresRecovery } from '../docs/tools/recovery-verify.mjs';
 
 it('pins PostgreSQL driver deadlines despite URL overrides and retains connection options', async () => {
 	const { default: pg } = await import('pg');
@@ -91,6 +91,23 @@ it('never includes backend errors, credentials or key values in the report', asy
 	expect(report).toMatchObject({ ok: false, complete: false, redis: { reason: 'backend_read_failed' } });
 	expect(JSON.stringify(report)).not.toMatch(/private-secret|customer/);
 });
+it('classifies the DLQ sampler lease as transient and rejects it in a durable restore without reading its token', async () => {
+	const lease = 'dlq:metrics-owner:{dlq}';
+	expect(manifest.redis.find(spec => spec.id === 'dead-letter-metrics-owner')).toMatchObject({
+		restore: 'rebuild', roles: [{ id: 'lease', type: 'string', template: lease }]
+	});
+	const scope = { schemaVersion: 1, redis: { keyPrefix: 'scoped:', families: ['dead-letter'] } };
+	for (const present of [true, false]) {
+		const report = await runVerification(scope, {
+			redis: { scan: async () => ['0', present ? ['scoped:' + lease] : []] }
+		});
+		expect(report.complete).toBe(true);
+		expect(report.ok).toBe(!present);
+		expect(report.redis.matchedKeys).toBe(0);
+		expect(report.redis.checks).toContainEqual({ scope: 'dead-letter', name: 'metrics_owner_absent', ok: !present });
+	}
+});
+
 it('validates retained dead-letter counters even when no records remain', async () => {
 	for (const sequence of ['not-an-integer', '-1', '0', '123']) {
 		const report = await runVerification({ schemaVersion: 1, redis: { keyPrefix: '', families: ['dead-letter'] } }, {

@@ -31,6 +31,8 @@ systems jointly own an outcome. Redis CRDT persistence leases do not contain the
 document; include the application's snapshot callback destination separately.
 Redis Pub/Sub notifications are transient and are not a recovery archive.
 
+Exclude the Redis DLQ sampler lease `dlq:metrics-owner:{dlq}` under the client key prefix from logical backups. After restoring a whole-database snapshot into an isolated destination, keep samplers stopped and clear this key or let its five-second lease expire. The DLQ verifier checks its absence before live samplers elect an owner.
+
 ## Create an artifact and rehearse it
 
 For PostgreSQL, take a whole-database custom archive with the matching server

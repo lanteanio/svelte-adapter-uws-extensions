@@ -8,6 +8,7 @@ import { decodeSortedSetMember, decodeStreamFields } from '../../src/shared/repl
 
 const bytes = readFileSync(new URL('../persistence.v1.json', import.meta.url));
 export const manifest = JSON.parse(bytes);
+const deadLetterMetricsLease = manifest.redis.find(spec => spec.id === 'dead-letter-metrics-owner').roles[0].template;
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)));
 const manifestSha256 = createHash('sha256').update(bytes).digest('hex');
 const quote = text => '"' + text.replaceAll('"', '""') + '"';
@@ -246,6 +247,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 			const stats = result.observations[spec.id] ??= { keys: 0, expiringKeys: 0, persistentKeys: 0, wrongTypes: 0 };
 			check(result, spec.id, 'key_types', stats.wrongTypes === 0);
 			check(result, spec.id, 'minimum_keys', stats.keys >= (config.minimumKeys[spec.id] ?? 0));
+			if (spec.id === 'dead-letter') check(result, spec.id, 'metrics_owner_absent', !seen.has(config.keyPrefix + deadLetterMetricsLease));
 		}
 		let replayOk = true, pairOk = true, alarmOk = true, executionOk = true;
 		for (const { family, roles } of groups.values()) {
