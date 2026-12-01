@@ -85,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis clients and their duplicates wait for successful socket authentication before sending subsequent setup or application commands.
 
 - Replicated Redis replay and aggregate generation writes bound queued and in-flight work, including writes awaiting replica acknowledgement. Local saturation rejects with `REDIS_REPLICATION_CAPACITY`. A lost Cluster pipeline reply can no longer make ioredis automatically apply a non-idempotent write twice.
-- Redis cursor attach participates in the adapter pending-subscription lifecycle when available. It rejects a full subscription registry with `SubscribeDeniedError` and reason `RATE_LIMITED`. A platform-free detach also withdraws a pending attach.
+- Redis cursor attach and the tap subscribe hook use the adapter's public pending-subscribe lifecycle when available (0.6.0-next.98 candidate). They settle base-room authorization and preserve independent grants. A declined pending lane returns `FORBIDDEN`, and an installed subscription registry at capacity returns `RATE_LIMITED`. On the published 0.6.0-next.97 peer, tracker detach and close cancel parked attaches. Wire and platform cancellation of an outstanding tap require the newer public lane.
 
 - On Redis and Valkey Cluster, cursor moves for one topic now enter through the same master in publication order. A stalled subscriber does not delay a cursor erasure.
 

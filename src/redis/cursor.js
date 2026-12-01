@@ -815,11 +815,30 @@ export function createCursor(client, options = {}) {
 		if (socketClosed(ws)) return 'WS_CLOSED';
 		const held = holdsRoom(ws, topic) === true;
 		let denial = null;
-		let entered = false;
+
+		async function authorizeBase() {
+			if (typeof pendingSubscribe !== 'function') {
+				denial = await authorizeTopic(ws, topic, platform, options);
+				return !denial && !(held && holdsRoom(ws, topic) === false);
+			}
+			let approvedWithoutMembership = false;
+			const base = await pendingSubscribe(ws, topic, async lane => {
+				denial = await authorizeTopic(ws, topic, platform, options);
+				if (denial || lane.cancelled()) return false;
+				// Confirm a standing base membership only when the application
+				// approved it. An explicit attach can be allowed on an unheld
+				// room. In that case settle the base lane without granting it:
+				// the cursor owns only the tap and never installs a base grant.
+				if (hasWsSubscription(ws, topic)) return true;
+				approvedWithoutMembership = !held || holdsRoom(ws, topic) !== false;
+				return false;
+			});
+			return (base.allowed && base.live) || approvedWithoutMembership;
+		}
+
 		async function land({ cancelled, install }) {
-			entered = true;
-			denial = await authorizeTopic(ws, topic, platform, options);
-			if (denial || cancelled() || (held && holdsRoom(ws, topic) === false)) return false;
+			if (!await authorizeBase() || cancelled()) return false;
+			if (socketClosed(ws)) { denial = 'WS_CLOSED'; return false; }
 			if (install()) return true;
 			denial = socketClosed(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
 			return false;
@@ -828,7 +847,7 @@ export function createCursor(client, options = {}) {
 			const { allowed, live } = await pendingSubscribe(ws, tap, land);
 			if (allowed && live) return null;
 			if (socketClosed(ws)) return 'WS_CLOSED';
-			return entered ? denial ?? 'FORBIDDEN' : 'RATE_LIMITED';
+			return denial ?? 'FORBIDDEN';
 		}
 		// The older peer exposes tracked membership. Its tracker-driven
 		// detach and close still revoke an outstanding authorization.

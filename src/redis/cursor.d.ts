@@ -213,8 +213,12 @@ export interface RedisCursorTracker {
 	 *   `err.reason` carrying the platform's denial reason) if
 	 *   `platform.checkSubscribe` refuses `topic`, and with `'FORBIDDEN'` if
 	 *   the socket held `topic` when authorization began and no longer holds
-	 *   it when authorization resolves. Cancelling a pending tap also refuses
-	 *   it with 'FORBIDDEN'. A full subscription registry returns 'RATE_LIMITED'.
+	 *   it when authorization resolves. Tracker detach and close cancel a
+	 *   pending attach on every supported peer. A peer exposing the public
+	 *   pending-subscribe lane (the 0.6.0-next.98 candidate) also honors wire
+	 *   and platform withdrawals during authorization. A declined pending lane
+	 *   returns 'FORBIDDEN'. A full installed subscription registry returns
+	 *   'RATE_LIMITED'.
 	 * @throws {WsClosedError} if the socket closes before the subscription lands.
 	 *   Subscription refusal sends no snapshot and allocates no cursor identity.
 	 */

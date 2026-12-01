@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
+import { createCursor as createMemoryCursor } from 'svelte-adapter-uws/plugins/cursor';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
@@ -334,6 +335,77 @@ const authorizationPaths = [
 	['the subscribe hook', (cursor, ws, platform) => cursor.hooks.subscribe(ws, '__cursor:board', { platform }), { value: 'FORBIDDEN' }],
 	['attach', (cursor, ws, platform) => cursor.attach(ws, 'board', platform), { error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'FORBIDDEN' }) }]
 ];
+
+const managedSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
+describe.skipIf(typeof managedSubscribe !== 'function')('cursor and peer pending-lane parity', () => {
+	function pair() {
+		const redis = setup(), memory = createMemoryCursor({ binary: false });
+		return { cursors: [redis.cursor, memory], ws: redis.ws, platform: redis.platform, memory };
+	}
+
+	it('preserves independent base membership after a cancelled tap and a completed rejoin', async () => {
+		const { cursors, ws, platform, memory } = pair();
+		try {
+			for (const cursor of cursors) {
+				const parked = parkAuthorization(platform);
+				const first = settle(cursor.attach(ws, 'board', platform));
+				await parked.entered;
+				subscriptions.trackedUnsubscribe(ws, 'board');
+				cursor.detach(ws, 'board', platform);
+				expect(await managedSubscribe(ws, 'board', lane => lane.install())).toEqual({ allowed: true, live: true });
+				await cursor.attach(ws, 'board', platform);
+				parked.release();
+				expect(await first).toEqual({ error: expect.objectContaining({ reason: 'FORBIDDEN' }) });
+				expect(ws.isSubscribed('board')).toBe(true);
+				expect(ws.isSubscribed('__cursor:board')).toBe(true);
+				cursor.detach(ws, 'board', platform);
+				subscriptions.trackedUnsubscribe(ws, 'board');
+			}
+		} finally { memory.clear(); }
+	});
+
+	it('settles a denied base check and does not create base membership on an allowed attach', async () => {
+		const { cursors, ws, platform, memory } = pair();
+		try {
+			for (const cursor of cursors) {
+				platform.checkSubscribe = async () => {
+					subscriptions.trackedSubscribe(ws, 'board');
+					return 'FORBIDDEN';
+				};
+				await expect(cursor.attach(ws, 'board', platform)).rejects.toMatchObject({ reason: 'FORBIDDEN' });
+				expect(ws.isSubscribed('board')).toBe(false);
+				platform.checkSubscribe = async () => null;
+				await cursor.attach(ws, 'board', platform);
+				expect(ws.isSubscribed('board')).toBe(false);
+				expect(ws.isSubscribed('__cursor:board')).toBe(true);
+				cursor.detach(ws, 'board', platform);
+			}
+		} finally { memory.clear(); }
+	});
+
+	it('distinguishes a declined pending lane from a refused tracked install', async () => {
+		const { cursors, ws, platform, memory } = pair();
+		const parked = deferred(), waits = [];
+		try {
+			// Use one in-memory socket and the public adapter accounting.
+			for (let i = 0; i < 4096; i++) {
+				let entered = false;
+				waits.push(managedSubscribe(ws, 'pending', async () => { entered = true; await parked.promise; return false; }));
+				if (!entered) break;
+			}
+			const auth = vi.spyOn(platform, 'checkSubscribe');
+			for (const cursor of cursors) {
+				await expect(cursor.attach(ws, 'board', platform)).rejects.toMatchObject({ reason: 'FORBIDDEN' });
+				expect(await cursor.hooks.subscribe(ws, '__cursor:board', { platform })).toBe('FORBIDDEN');
+			}
+			expect(auth).not.toHaveBeenCalled();
+		} finally {
+			parked.resolve();
+			await Promise.all(waits);
+			memory.clear();
+		}
+	});
+});
 
 describe('a room withdrawn while its authorization is parked', () => {
 	it('keeps the later attach when a platform-free detach cancels its predecessor', async () => {
