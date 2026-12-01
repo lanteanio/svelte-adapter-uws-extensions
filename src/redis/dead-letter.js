@@ -585,7 +585,6 @@ export function createDeadLetter(client, options = {}) {
 		if (result === 0) return null;
 		if (result === 1) {
 			mAdded?.inc({ topic: mt(snap.topic) });
-			backgroundQueue?.poke();
 			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
 		}
 		return String(id);

@@ -465,7 +465,6 @@ export function createDeadLetter(client, options = {}) {
 			// cause a duplicate retry.
 			commit(id);
 			mAdded?.inc({ topic: mt(snap.topic) });
-			backgroundQueue?.poke();
 			await cleanup.run().catch(() => { /* capture already persisted */ });
 		}
 		return id;

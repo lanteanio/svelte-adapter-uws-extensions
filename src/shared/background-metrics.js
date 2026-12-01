@@ -15,7 +15,7 @@ const registrations = new WeakMap();
 const jobMeasurementKey = (id, token) => String(BigInt(id)) + '/' + token.toLowerCase();
 
 /** Per-attempt tracking exists only while the manual queue has metrics on. */
-export function createJobMeasurements(background, sampler) {
+export function createJobMeasurements(background) {
 	const measurements = new Map();
 	const deadlines = [];
 	let timer = null, nextAt = Infinity, stopped = false;
@@ -88,7 +88,6 @@ export function createJobMeasurements(background, sampler) {
 			}
 		}
 		arm();
-		sampler.poke();
 	}
 	return {
 		claim(rows, queue, submitted, leaseMs) {
@@ -108,7 +107,6 @@ export function createJobMeasurements(background, sampler) {
 				}
 			}
 			arm();
-			sampler.poke();
 		},
 		extend(rows, additionalMs) {
 			if (stopped) return;
@@ -167,7 +165,6 @@ export function createJobMeasurements(background, sampler) {
 				remove(key);
 			}
 			arm();
-			sampler.poke();
 		},
 		stop() {
 			stopped = true;

@@ -107,7 +107,7 @@ export function createJobQueue(client, options = {}) {
 		        extract(epoch from clock_timestamp()) * 1000 AS observed
 		   FROM ${table} WHERE claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp())`,
 		ensureTable, background) : null;
-	const measurements = background ? createJobMeasurements(background, backgroundQueue) : null;
+	const measurements = background ? createJobMeasurements(background) : null;
 
 	function asArray(idOrIds) {
 		return Array.isArray(idOrIds) ? idOrIds : [idOrIds];
@@ -316,7 +316,6 @@ export function createJobQueue(client, options = {}) {
 				: await runTraceOperation(opts.platform, 'postgres.jobs.enqueue', 'producer',
 					explicit ?? liveTraceContext(opts.platform), POSTGRES_TRACE_ATTRIBUTES, insert);
 			mEnqueued?.inc({ queue });
-			backgroundQueue?.poke();
 			return res.rows[0].id;
 		},
 

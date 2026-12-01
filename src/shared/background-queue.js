@@ -76,7 +76,6 @@ function sampleQueue(background, backend, onSnapshot) {
 	timer?.unref?.();
 	microtask(() => { tick().catch(() => {}); });
 	return {
-		poke() { tick().catch(() => {}); },
 		stop() {
 			if (stopped) return Promise.resolve();
 			stopped = true;

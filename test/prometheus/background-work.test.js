@@ -127,6 +127,37 @@ describe('durable background metrics', () => {
 		expect(sample(m, 'retries_exhausted_total', 'job')).toBe(0);
 	});
 
+	it('samples shared queue depth at most once per interval under continuous successful writes', async () => {
+		const client = mockPgClient(), metrics = createMetrics();
+		const createClient = client.createClient.bind(client);
+		let samples = 0;
+		client.createClient = (...args) => {
+			const owner = createClient(...args);
+			const query = owner.query.bind(owner);
+			owner.query = (input, ...rest) => {
+				if (input?.text?.includes('AS queued')) samples++;
+				return query(input, ...rest);
+			};
+			return owner;
+		};
+		const jobs = createJobQueue(client, { metrics });
+		producers.push(jobs);
+		await jobs.ready();
+		await flush();
+		const initial = samples;
+		expect(initial).toBe(1);
+		for (let n = 0; n < 8; n++) {
+			await jobs.enqueue('work', n);
+			const [job] = await jobs.claim('work');
+			await jobs.complete(job);
+			await flush();
+		}
+		expect(samples).toBe(initial);
+		await vi.advanceTimersByTimeAsync(1000);
+		await flush();
+		expect(samples).toBe(initial + 1);
+	});
+
 	it('writes shared queue gauges from one advisory owner and zeroes it at handover', async () => {
 		const client = mockPgClient();
 		const ma = createMetrics(), mb = createMetrics();
