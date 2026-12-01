@@ -1612,7 +1612,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const selected = value !== null && ((expected && expected === value) ||
 				(local === '1' && activation && entry.activation === Number(activation)));
 			if (retry && retry !== prior) {
-				if (!selected || (receipt && receipt.state !== 'done')) return 0;
+				if (receipt && receipt.state !== 'done' && (selected || receipt.subject === subject)) return -1;
+				if (!selected) return 0;
 				retry = '';
 			}
 			if (retry) {
@@ -1621,7 +1622,10 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			} else if (receipt && receipt.state !== 'done') return -1;
 			if (value !== null) {
 				if (typeof entry.activation === 'number') {
-					if (activation && entry.activation > Number(activation)) return 0;
+					if (activation && entry.activation > Number(activation)) {
+						if (retry) commands.hdel(key, marker);
+						return 0;
+					}
 					activation ||= String(entry.activation);
 				}
 				if (expected && value !== expected) return -1;

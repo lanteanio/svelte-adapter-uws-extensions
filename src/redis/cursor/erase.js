@@ -23,9 +23,10 @@ local selected = value and ((ARGV[4] ~= '' and value == ARGV[4]) or
   (ARGV[7] == '1' and activation ~= '' and entry.activation == tonumber(activation)))
 local retry = ARGV[5] ~= ''
 if retry and prior ~= ARGV[5] then
-  -- Another worker retired the old receipt. An independently selected row
-  -- still belongs to this purge unless a new incomplete receipt owns it.
-  if not selected or (receipt and receipt.state ~= 'done') then return 0 end
+  -- Another worker changed the old receipt. An incomplete replacement for this
+  -- row or subject means an erasure failed mid-flight and must fail closed.
+  if receipt and receipt.state ~= 'done' and (selected or receipt.subject == subject) then return -1 end
+  if not selected then return 0 end
   retry = false
 end
 if retry then
@@ -39,7 +40,10 @@ elseif receipt and receipt.state ~= 'done' then
 end
 if value then
   if type(entry.activation) == 'number' then
-    if activation ~= '' and entry.activation > tonumber(activation) then return 0 end
+    if activation ~= '' and entry.activation > tonumber(activation) then
+      if retry then redis.call('HDEL', KEYS[1], marker) end
+      return 0
+    end
     if activation == '' then activation = string.format('%.0f', entry.activation) end
   end
   if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end

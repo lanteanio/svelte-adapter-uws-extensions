@@ -17,9 +17,17 @@ it.each([false, true])('returns and relays the selected generation without a Lua
 			'subject', expected, prior, 'user', '1', '200', 60, 'cursor:events', JSON.stringify({ payload: { key: field } }), 'new', activation);
 		expect(await erase(value, '1')).toBe(0);
 		expect(await client.redis.hget(key, field)).toBe(value);
-		if (retired) await client.redis.hdel(key, ERASE_FIELD + field);
+		expect(await client.redis.hget(key, ERASE_FIELD + field)).toBeNull();
+		if (!retired) await client.redis.hset(key, ERASE_FIELD + field, prior);
 		expect(await erase('', '2')).toEqual([1, '2']);
 		expect(await client.redis.hget(key, field)).toBeNull();
 		await vi.waitFor(() => expect(frames).toEqual([{ payload: { key: field }, activation: '2' }]));
+
+		// A retry that sees a replacement incomplete receipt for the selected row fails closed.
+		const nextValue = JSON.stringify({ user: 'user', activation: 3, data: { x: 3 } });
+		const incomplete = JSON.stringify({ subject: 'subject', activation: '3', state: 'prepared', nonce: 'other', ts: '250' });
+		await client.redis.hset(key, field, nextValue, ERASE_FIELD + field, incomplete);
+		expect(await erase(nextValue, '3')).toBe(-1);
+		expect(await client.redis.hget(key, field)).toBe(nextValue);
 	} finally { await peer.quit(); await client.quit(); }
 });

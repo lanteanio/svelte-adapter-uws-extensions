@@ -1,6 +1,6 @@
 import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ERASE_FIELD } from '../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -251,5 +251,58 @@ describe('cursor erasure notifications', () => {
 		await expect(t.purgeUser(null, 'erased')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
 		await vi.advanceTimersByTimeAsync(1);
 		expect(p.published.filter(frame => frame.event === 'remove')).toHaveLength(0);
+	});
+
+	it('fails closed when a retry sees a replacement incomplete receipt for the same subject', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false }); trackers.push(tracker);
+		const room = client.key('cursor:{room}');
+		const marker = ERASE_FIELD + 'same-field';
+		const value = activation => JSON.stringify({ user: 'mover', activation, data: { x: activation }, ts: Date.now() });
+		await client.redis.hset(room, 'same-field', value(1));
+		const refused = refuseEraseCommand(client, 'PUBLISH');
+		await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+		refused.mockRestore();
+		const oldReceipt = JSON.parse(await client.redis.hget(room, marker));
+		await client.redis.hset(room, 'same-field', value(2));
+		const evaluate = client.redis.eval.bind(client.redis);
+		let injected = false;
+		const spy = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+			if (!injected && script.includes('-- CURSOR_ERASE_V1')) {
+				injected = true;
+				await client.redis.hset(room, marker, JSON.stringify({ ...oldReceipt, activation: '2', nonce: 'worker-3', state: 'prepared' }));
+			}
+			return evaluate(script, ...args);
+		});
+		try {
+			await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			expect(await client.redis.hget(room, 'same-field')).toBe(value(2));
+		} finally { spy.mockRestore(); }
+		expect(await tracker.purgeUser(null, 'mover')).toBe(1);
+		expect(await client.redis.hget(room, 'same-field')).toBeNull();
+	});
+
+	it('clears a stale prepared receipt when a retry observes a newer activation', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false }); trackers.push(tracker);
+		const room = client.key('cursor:{room}');
+		const marker = ERASE_FIELD + 'same-field';
+		const value = (user, activation) => JSON.stringify({ user, activation, data: { x: activation }, ts: Date.now() });
+		await client.redis.hset(room, 'same-field', value('mover', 1));
+		const refused = refuseEraseCommand(client, 'HDEL');
+		await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+		refused.mockRestore();
+		const prior = JSON.parse(await client.redis.hget(room, marker));
+		expect(prior.state).toBe('prepared');
+		// Field is replaced by a newer activation for the same user; retrying the old receipt retires it.
+		await client.redis.hset(room, 'same-field', value('mover', 2));
+		const erase = (expected, activation) => client.redis.eval(ERASE_SCRIPT, 1, room, 'same-field', marker,
+			prior.subject, expected, JSON.stringify(prior), 'mover', '0', String(Date.now()), 60, client.key('cursor:events'),
+			JSON.stringify({ payload: { key: 'same-field' } }), 'retry-nonce', activation);
+		expect(await erase(value('mover', 2), '1')).toBe(0);
+		expect(await client.redis.hget(room, marker)).toBeNull();
+		// A later purge is not blocked by the retired prepared receipt.
+		expect(await tracker.purgeUser(null, 'mover')).toBe(1);
+		expect(await client.redis.hget(room, 'same-field')).toBeNull();
 	});
 });
