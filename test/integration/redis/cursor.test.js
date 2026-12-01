@@ -74,6 +74,34 @@ describeIntegration('redis cursor (integration)', () => {
 		return t;
 	}
 
+	it('displaces only owned cursor fields and permits an immediate same-key return to an evicted room', async () => {
+		const options = { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, binary: false };
+		const local = track(createCursor(client, { ...options, maxTopics: 1, maxConnections: 2 }));
+		const peer = track(createCursor(client, options));
+		const a = mockWs({ id: 'local' }), other = mockWs({ id: 'other' }), peerSocket = mockWs({ id: 'peer' });
+		const peerPlatform = mockPlatform();
+		local.update(a, 'shared', { x: 1 }, platform);
+		peer.update(peerSocket, 'shared', { x: 2 }, peerPlatform);
+		const rows = async room => Object.entries(await client.redis.hgetall(client.key('cursor:{' + room + '}')))
+			.map(([key, json]) => ({ key, ...JSON.parse(json) }));
+		await waitFor(async () => (await rows('shared')).length === 2);
+		const originalKey = (await rows('shared')).find(row => row.user.id === 'local').key;
+		local.update(other, 'elsewhere', { x: 3 }, platform);
+		await waitFor(async () => (await rows('shared')).length === 1);
+		expect((await rows('shared'))[0].user.id).toBe('peer');
+
+		local.update(a, 'shared', { x: 4 }, platform);
+		local.update(other, 'elsewhere', { x: 5 }, platform);
+		local.update(a, 'shared', { x: 6 }, platform);
+		await waitFor(async () => (await rows('shared')).some(row => row.key === originalKey && row.data.x === 6));
+		expect((await rows('shared')).map(r => r.user.id).sort()).toEqual(['local', 'peer']);
+		expect(await rows('elsewhere')).toEqual([]);
+
+		local.update(mockWs({ id: 'third' }), 'shared', { x: 7 }, platform);
+		await waitFor(async () => (await rows('shared')).every(row => row.key !== originalKey));
+		expect((await rows('shared')).map(r => r.user.id).sort()).toEqual(['peer', 'third']);
+	});
+
 	describe('Redis hash storage', () => {
 		it('writes a cursor entry to the topic hash readable from a separate connection', async () => {
 			const c = track(createCursor(client, { throttle: 0, topicThrottle: 0 }));

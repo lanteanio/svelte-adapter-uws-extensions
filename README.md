@@ -883,8 +883,8 @@ export async function subscribe(ws, topic, { platform }) {
   await presence.join(ws, topic, platform);
 }
 
-export async function close(ws, { platform }) {
-  await presence.leave(ws, platform);
+export async function close(ws, context) {
+  await presence.hooks.close(ws, context);
 }
 ```
 
@@ -899,6 +899,9 @@ export async function close(ws, { platform }) {
 | `maxFieldsBytes` | `8192` | Maximum serialized bytes in one update; oversized or unserializable updates are dropped. |
 | `maxTotalFieldsBytes` | `65536` | Cumulative field budget per user, including serialized names and framing. An update exceeding it is dropped as a whole. |
 | `maxTopicsPerConnection` | `100` | Maximum presence topics tracked per connection; excess joins are ignored. |
+| `grace` | `0` | Milliseconds a keyed member stays in the shared roster after a reconnectable close. Forward the whole close context. A reconnect under the same key can land on any instance. `releaseHeld(topic, key)` ends an existing hold on its owner. |
+| `maxConnections` | `1000000` | Local participant connections plus held roster entries. A new participant displaces the oldest hold first, then the oldest participant connection. |
+| `maxTopics` | in-memory only | Redis presence warns when supplied. Each room roster can include users on other instances. |
 | `topicThrottle` | `16` | Minimum diff batching interval in milliseconds; `0` flushes on the next timer turn. |
 | `clientUpdateFields` | unset | Field names a client may write through a wire `presence-update` frame. Unset, a client frame writes nothing. Set, only the listed names are taken, and the list is also the whole rule for direct `update()` calls in place of the reserved-name guard; every listed name is one clients can write, and prototype and `__`-prefixed names are always left out. A non-array value throws at construction. See [Field-level updates](#field-level-updates). |
 | `transient` | `[]` | Dynamic field names (set via `update()`) broadcast live but NEVER persisted to Redis and NEVER included in the `state` snapshot or heartbeat roster. A (re)joining or swept-then-readded client never inherits a stale value (e.g. a disconnected typer). Durable `update()` fields not listed here persist and ride the snapshot. See [Field-level updates](#field-level-updates). |
@@ -1333,6 +1336,7 @@ export async function message(ws, { data, platform }) {
 | `points` | *required* | Tokens available per interval |
 | `interval` | *required* | Refill interval in ms |
 | `blockDuration` | `0` | Auto-ban duration in ms (0 = no ban) |
+| `maxBuckets`, `evictionSample`, `onEvict` | in-memory only | Each supplied option emits a warning. Redis controls expiry and server eviction across the shared bucket keyspace. |
 | `keyBy` / `tenant` / `budget` | `'ip'` / adapter attribution / `'principal'` | Principal key, optional tenant resolver, and allowance scope (`'principal'` or `'tenant'`). Tenant mode requires an id and ignores `keyBy`; [scope and administration](docs/tenancy.md#one-allowance-per-tenant). A `keyBy: 'connection'` bucket belongs to the process that owns the socket: no other instance, worker or limiter shares its allowance or ban, and `reset` / `ban` / `unban` do not address it. |
 | `refill` | `'window'` | Refill algorithm: `'window'` (fixed-window counter), `'sliding'` (sliding-window-counter), or `'gcra'` (leaky-bucket / GCRA). See [Refill modes](#refill-modes). |
 | `localFloorOnStorageFailure` | `false` | Degraded mode for `consume()`: decide on an in-process token bucket while Redis is unreachable (or the breaker is open) instead of rejecting the promise. `true` reuses `points`/`interval`; `{ points?, interval? }` sets a tighter per-instance budget. The floor mirrors the selected `refill` mode. |
@@ -1674,6 +1678,8 @@ export function close(ws, { platform }) {
 |---|---|---|
 | `throttle` | `16` | Minimum ms between broadcasts per user per topic. 60Hz default matches the world-state tick so an individual cursor stays smooth at the per-peer wire rate. |
 | `maxDataBytes` | `8192` | Maximum cursor data JSON size in UTF-8 bytes. Invalid JSON values, data deeper than 64 levels, and oversized updates are silently dropped. Must be a positive integer. |
+| `maxConnections` | `1000000` | Maximum cursor identities on this instance. New identities displace the oldest and release their positions and viewport reports. |
+| `maxTopics` | `1000000` | Maximum local mover rooms. The oldest room releases this instance's cursor positions. Other instances retain their own positions in that room. |
 | `maxTopicLength` | `256` | Longest topic name, in UTF-16 code units, that `update()` accepts; a longer one is dropped. `attach()` throws a `TypeError` for it. Must be a positive integer. |
 | `topicThrottle` | `16` | World-state tick rate in ms. Each topic emits at most one bulk frame per window, carrying the latest position of up to `maxMovers` movers. Raise to 33 (30Hz) for high-density rooms; 0 disables the tick. |
 | `maxMovers` | `64` | Maximum movers, local and peer combined, delivered per topic per tick on this instance. Movers over the cap go out on later ticks in arrival order, at their latest position. `null` uses the default; `Infinity` removes the cap. No effect with `topicThrottle: 0`. |

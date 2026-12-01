@@ -69,6 +69,11 @@ export function createRemoveBuffer() {
 		}
 	}
 
+	function cancelRemove(topic, key) {
+		const keys = pendingRemoves.get(topic);
+		if (keys?.delete(key) && !keys.size) pendingRemoves.delete(topic);
+	}
+
 	function flushPendingRemoves() {
 		removeFlushTimer = null;
 		const platform = removeFlushPlatform;
@@ -108,5 +113,5 @@ export function createRemoveBuffer() {
 		pendingRemoves.clear();
 	}
 
-	return { queueRemove, clear };
+	return { queueRemove, cancelRemove, clear };
 }

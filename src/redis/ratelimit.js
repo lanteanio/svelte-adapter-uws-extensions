@@ -29,7 +29,7 @@ import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { defineOptions, option } from '../shared/options.js';
+import { defineOptions, inMemoryOnlyOption, option } from '../shared/options.js';
 import { customKeyString } from './_ratelimit-key.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
@@ -412,6 +412,9 @@ const validateOptions = defineOptions({
 }, {
 	points: option.known,
 	interval: option.known,
+	maxBuckets: inMemoryOnlyOption('Redis bucket retention follows key expiry and the configured server eviction policy.'),
+	evictionSample: inMemoryOnlyOption('Redis selects evictions at the server.'),
+	onEvict: inMemoryOnlyOption('This Redis limiter has no authoritative callback for server eviction.'),
 	blockDuration: option.known,
 	keyBy: option.known,
 	tenant: option.known,

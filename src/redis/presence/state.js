@@ -54,12 +54,17 @@ export function createPresenceState(client, options = {}) {
 	const maxFieldsBytes = options.maxFieldsBytes ?? 8192;
 	const maxTotalFieldsBytes = options.maxTotalFieldsBytes ?? 65536;
 	const maxTopicsPerConnection = options.maxTopicsPerConnection ?? 100;
+	const maxConnections = options.maxConnections ?? 1_000_000;
 	const topicThrottle = options.topicThrottle ?? 16;
-	for (const [name, value] of Object.entries({ maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection })) {
+	for (const [name, value] of Object.entries({ maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, maxConnections })) {
 		if (!Number.isInteger(value) || value < 1) throw new Error(`presence: ${name} must be a positive integer`);
 	}
 	if (typeof topicThrottle !== 'number' || !Number.isFinite(topicThrottle) || topicThrottle < 0) {
 		throw new Error('presence: topicThrottle must be a non-negative number');
+	}
+	const graceMs = options.grace ?? 0;
+	if (typeof graceMs !== 'number' || !Number.isFinite(graceMs) || graceMs < 0) {
+		throw new Error('presence: grace must be a non-negative number');
 	}
 	const heartbeatInterval = options.heartbeat ?? 30000;
 	const presenceTtl = options.ttl ?? 90;
@@ -301,7 +306,7 @@ export function createPresenceState(client, options = {}) {
 	}
 
 	return {
-		maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, topicThrottle,
+		maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, maxConnections, topicThrottle, graceMs,
 		keyField,
 		select,
 		fieldNames,

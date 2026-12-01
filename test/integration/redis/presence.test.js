@@ -91,6 +91,37 @@ describeIntegration('redis presence (integration)', () => {
 		return t;
 	}
 
+	it('keeps a held identity across a peer reconnect, while eviction releases only local ownership', async () => {
+		const first = makeTracker({ grace: 10000, maxConnections: 2, binary: false });
+		const other = makeTracker({ grace: 10000, maxConnections: 2, binary: false }), peer = mockPlatform();
+		const alice = mockWs({ id: 'alice' }), bob = mockWs({ id: 'bob' });
+		await first.join(alice, 'grace', platform);
+		await first.join(bob, 'grace', platform);
+		await first.hooks.close(alice, { code: 1006, platform });
+		await first.hooks.close(bob, { code: 1000, platform });
+		expect(await other.count('grace')).toBe(2);
+		await other.join(mockWs({ id: 'alice' }), 'grace', peer);
+		await first.join(mockWs({ id: 'carol' }), 'grace', platform);
+		expect(first.releaseHeld('grace', 'alice')).toBe(false);
+		expect(first.releaseHeld('grace', 'bob')).toBe(true);
+		await vi.waitFor(async () => expect(await other.count('grace')).toBe(2));
+		expect((await other.list('grace')).map(member => member.id).sort()).toEqual(['alice','carol']);
+		expect(await client.redis.hlen(userHashKey('grace', 'alice'))).toBe(1);
+	});
+
+	it('expires a grace hold exactly once and leaves immediately on an intentional close', async () => {
+		const tracker = makeTracker({ grace: 80, binary: false });
+		const short = mockWs({ id: 'short' }), intentional = mockWs({ id: 'intent' });
+		await tracker.join(short, 'closing', platform);
+		await tracker.join(intentional, 'closing', platform);
+		await tracker.hooks.close(intentional, { code: 4410, leave: true, platform });
+		expect(await tracker.count('closing')).toBe(1);
+		await tracker.hooks.close(short, { code: 1006, platform });
+		expect(await tracker.count('closing')).toBe(1);
+		await vi.waitFor(async () => expect(await tracker.count('closing')).toBe(0));
+		expect(tracker.releaseHeld('closing', 'short')).toBe(false);
+	});
+
 	it('stores two anonymous identities across factories and removes them independently', async () => {
 		const first = makeTracker();
 		const second = makeTracker();

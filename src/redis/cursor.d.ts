@@ -6,6 +6,10 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 export interface RedisCursorOptions {
 	/** Maximum JSON data size in UTF-8 bytes. Invalid, over-depth, or oversized updates are dropped. Default 8192. */
 	maxDataBytes?: number;
+	/** Local cursor identities retained by this instance, oldest first under pressure. Default 1000000. */
+	maxConnections?: number;
+	/** Local mover rooms retained by this instance. Peer-owned cursors survive local eviction. Default 1000000. */
+	maxTopics?: number;
 	/**
 	 * Reject cursor `update()` calls whose `topic` string is longer than
 	 * this many characters. Generous for typical cursor-topic shapes

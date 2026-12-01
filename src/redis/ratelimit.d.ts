@@ -22,6 +22,12 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 export type RefillMode = 'window' | 'sliding' | 'gcra';
 
 export interface RedisRateLimitOptions {
+	/** In-memory-only bucket limit. Redis emits an option warning. */
+	maxBuckets?: number;
+	/** In-memory-only eviction sample. Redis emits an option warning. */
+	evictionSample?: number;
+	/** In-memory-only eviction notification. Redis emits an option warning. */
+	onEvict?: (evicted: { key: string; banned: boolean }) => void;
 	/** Tokens available per interval. Must be a positive integer. */
 	points: number;
 	/** Refill interval in milliseconds. Must be positive. */

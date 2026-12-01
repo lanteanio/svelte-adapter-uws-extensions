@@ -623,17 +623,17 @@ export function createRedisIo({
 	}
 
 	/**
-	 * Remove one connection key across several topics in one multi-slot batch:
+	 * Remove the owned (topic, cursor key) pairs in one multi-slot batch:
 	 * an HDEL of the key from each topic hash plus the REMOVE publish, atomic per
 	 * slot. execMultiSlot (NOT pipeline) so the hdel+publish for an other-node
 	 * topic is not silently dropped. Returns false when Redis did not take an
 	 * HDEL; a refused REMOVE publish still reaches the breaker but does not
 	 * undo the erasure (other instances age the entry out).
 	 */
-	async function removeKeysBatch(topics, key) {
+	async function removeKeysBatch(rows) {
 		if (clustered) flushClusterMoves();
 		const commands = [];
-		for (const t of topics) {
+		for (const [t, key] of rows) {
 			if (clustered) discardParked(t, key);
 			const ownerKey = hashKey(t);
 			const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });

@@ -10,8 +10,31 @@ export interface RedisPresenceOptions {
 	maxTotalFieldsBytes?: number;
 	/** Maximum presence topics per connection; excess joins are ignored. @default 100 */
 	maxTopicsPerConnection?: number;
+	/** Maximum live participant connections plus held roster entries on this instance. The oldest hold is released first, then the oldest connection. @default 1000000 */
+	maxConnections?: number;
+	/** In-memory-only room-roster eviction policy. Supplying this to Redis presence emits a warning. */
+	maxTopics?: number;
 	/** Minimum diff batching interval in ms; zero uses the next timer turn. @default 16 */
 	topicThrottle?: number;
+	/**
+	 * Milliseconds a member whose last connection on this instance dropped
+	 * stays in the roster before its `leave` goes out. A connection that joins
+	 * the topic under the same presence key inside that window takes the entry
+	 * back with no leave or join diff, on this instance or on any other: the
+	 * held member keeps this instance's entry in Redis, renewed by the
+	 * heartbeat, so the cluster roster still holds the user.
+	 *
+	 * Pass the whole close context to `hooks.close`. On the next.97 peer,
+	 * grace covers 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the
+	 * client requested leave. Peers exposing `mayHoldAfterClose` on
+	 * `svelte-adapter-uws/connection` supply the rule, including 1013 with
+	 * the runtime's recovery flag on next.98. Explicit leave, unsubscribe,
+	 * revocation, missing close metadata and anonymous connections leave
+	 * immediately. Erasure ends any hold for the user.
+	 *
+	 * @default 0
+	 */
+	grace?: number;
 	/**
 	 * Field in the selected data that identifies a user, for multi-tab dedup:
 	 * connections whose value matches count as one presence entry. If the
@@ -203,8 +226,15 @@ export interface RedisPresenceTracker {
 	 */
 	join(ws: any, topic: string, platform: Platform): Promise<void>;
 
-	/** Remove a connection from a specific topic, or all topics if omitted. */
+	/**
+	 * Remove a connection from a specific topic, or all topics if omitted.
+	 * Always immediate: the `grace` window applies through `hooks.close`,
+	 * which reads the close context.
+	 */
 	leave(ws: any, platform: Platform, topic?: string): Promise<void>;
+
+	/** End a grace hold on this instance. An active connection or a missing hold returns false. */
+	releaseHeld(topic: string, key: string): boolean;
 
 	/**
 	 * Send the current presence list without joining.
@@ -338,7 +368,12 @@ export interface RedisPresenceTracker {
 		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
 		message(ws: any, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
 		unsubscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
-		close(ws: any, ctx: { platform: Platform }): Promise<void>;
+		/**
+		 * Remove the connection from all topics, holding a member for `grace`
+		 * ms only after a close code a drop or a navigation produces (see
+		 * `grace`). Pass it the whole close context.
+		 */
+		close(ws: any, ctx: { platform: Platform; code?: number; leave?: boolean; recovery?: boolean }): Promise<void>;
 	};
 }
 

@@ -479,6 +479,19 @@ function boundedEditDistance(a, b, bound) {
 }
 
 /**
+ * @param {string} reason Why this backend cannot apply the adapter's eviction policy.
+ * @returns {(label: string) => void}
+ */
+export function inMemoryOnlyOption(reason) {
+	let warned = false;
+	return label => {
+		if (warned) return;
+		warned = true;
+		console.warn(`[extensions] ${label} applies only to the adapter's in-memory plugin. ${reason}`);
+	};
+}
+
+/**
  * Build the validator for one factory's options. The schema maps every
  * accepted top-level key to its value rule; it is read once here, so a factory
  * constructed per room pays one key walk per construction and nothing more.

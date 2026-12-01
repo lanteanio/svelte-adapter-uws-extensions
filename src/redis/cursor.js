@@ -164,6 +164,8 @@ const validateOptions = defineOptions({
 	// exactly as it reads them, so an app moving between the two never meets
 	// a refusal only one of them makes.
 	maxDataBytes: option.known,
+	maxConnections: option.known,
+	maxTopics: option.known,
 	maxTopicLength: option.known,
 	// Both feed a Node timer; the factory's own checks judge the rest.
 	throttle: timerCeiling(),
@@ -233,6 +235,8 @@ export function createCursor(client, options = {}) {
 	options = validateOptions(options);
 	const {
 		maxDataBytes,
+		maxConnections,
+		maxTopics,
 		maxTopicLength,
 		throttleMs,
 		topicThrottleMs,
@@ -346,6 +350,9 @@ export function createCursor(client, options = {}) {
 	 */
 	const wsState = new Map();
 	const topicMembers = new Map();
+	// The native socket keeps its tap when a cursor identity is evicted. Relay
+	// recovery can still reach a live watcher without retaining that socket.
+	const watchRefs = new WeakMap();
 	const snapshotWaiters = new Map();
 	const pendingSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
 	const legacyAdmissions = new WeakMap();
@@ -451,7 +458,9 @@ export function createCursor(client, options = {}) {
 			topicMembers.set(topic, members = new Set());
 			tapNames.set(topic, '__cursor:' + topic);
 		}
-		members.add(ws);
+		let ref = watchRefs.get(ws);
+		if (!ref) { ref = new WeakRef(ws); watchRefs.set(ws, ref); }
+		members.add(ref);
 	}
 
 	function hasLocalInterest(topic, platform) {
@@ -460,7 +469,7 @@ export function createCursor(client, options = {}) {
 
 	function unwatchTopic(ws, topic) {
 		const members = topicMembers.get(topic);
-		if (members && members.delete(ws) && members.size === 0) {
+		if (members && members.delete(watchRefs.get(ws)) && members.size === 0) {
 			topicMembers.delete(topic);
 			tapNames.delete(topic);
 		}
@@ -478,16 +487,58 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, lastSentPos?: { x: number, y: number }, settleTimer?: any }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any }>>}
 	 */
 	const topics = new Map();
 
 	/** @type {Set<string>} */
 	const activeTopics = new Set();
 
+	function evictEntries(rows) {
+		if (!rows.length) return;
+		for (const [topic, key] of rows) {
+			const entries = topics.get(topic);
+			const entry = entries.get(key);
+			if (entry.timer) clearTimer(entry.timer);
+			if (entry.settleTimer) clearTimer(entry.settleTimer);
+			entry.memberships.delete(topic);
+			entries.delete(key);
+			const flush = topicFlush.get(topic);
+			flush?.order.delete(flush.dirty.get(key));
+			flush?.dirty.delete(key);
+			dropKeyPending(topic, key);
+			if (!entries.size) {
+				topics.delete(topic);
+				activeTopics.delete(topic);
+				if (!hasLocalInterest(topic)) { topicFlush.delete(topic); dirtyTopics.delete(topic); }
+			}
+			queueRemove(topic, key, entry.platform);
+		}
+		stopCleanupTimer();
+		try { b?.guard(); } catch { inputDropped('breaker_open', 'remove'); return; }
+		// Bound each Redis pipeline even when the oldest room has many movers.
+		for (let offset = 0; offset < rows.length; offset += 128) {
+			void removeKeysBatch(rows.slice(offset, offset + 128));
+		}
+	}
+
+	function evictRoom(topic) {
+		evictEntries(Array.from(topics.get(topic).keys(), key => [topic, key]));
+	}
+
+	function evictConnection(ws) {
+		const state = wsState.get(ws);
+		wsState.delete(ws);
+		dropViewport(state);
+		const rows = [];
+		for (const topic of state.topics) if (topics.get(topic)?.has(state.key)) rows.push([topic, state.key]);
+		evictEntries(rows);
+	}
+
 	function getWsState(ws) {
 		let state = wsState.get(ws);
 		if (!state) {
+			if (wsState.size >= maxConnections) evictConnection(wsState.keys().next().value);
 			if (wsState.size >= MAX_CURSOR_WS) {
 				throw operationError('CURSOR_CONNECTION_CAPACITY_EXCEEDED',
 					`redis cursor: local ws count exceeded ${MAX_CURSOR_WS} on this instance`
@@ -565,7 +616,7 @@ export function createCursor(client, options = {}) {
 
 	// Coalesced REMOVE buffer: mass-disconnect O(N^2) fan-out guard (see
 	// ./cursor/remove-buffer.js for the setTimeout(0) cross-socket coalescing).
-	const { queueRemove, clear: clearRemoveBuffer } = createRemoveBuffer();
+	const { queueRemove, cancelRemove, clear: clearRemoveBuffer } = createRemoveBuffer();
 
 	const roster = createRoster({
 		topics, instanceId, cursorTtl, snapshotIntervalMs, inputDropped,
@@ -671,7 +722,9 @@ export function createCursor(client, options = {}) {
 			const positions = cursors.map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);
 			if (members) {
-				for (const ws of members) {
+				for (const handle of members) {
+					const ws = handle.deref();
+					if (!ws) { members.delete(handle); continue; }
 					const pending = snapshotWaiters.get(ws)?.get(topic);
 					const requests = pending === undefined ? [] : [...pending];
 					const live = requests.filter((request) => snapshotCurrent(ws, request));
@@ -688,6 +741,7 @@ export function createCursor(client, options = {}) {
 					// recovery found when it began delivering to this socket.
 					for (const request of requests) request.superseded = true;
 				}
+				if (!members.size) { topicMembers.delete(topic); tapNames.delete(topic); }
 			} else if (cursors.some((entry) => !entry.key.startsWith(instanceId + ':'))) {
 				emit('__cursor:' + topic, EVENTS.CATALOG, catalog, platform);
 				emit('__cursor:' + topic, EVENTS.BULK, positions, platform);
@@ -695,7 +749,7 @@ export function createCursor(client, options = {}) {
 		},
 		onMessage: onPeerMessage,
 		queueRemove,
-		inUse: () => wsState.size > 0
+		inUse: () => wsState.size > 0 || topicMembers.size > 0
 	});
 	const {
 		ensureSubscriber,
@@ -908,7 +962,7 @@ export function createCursor(client, options = {}) {
 		if (!hasNativeTap(ws, topic)) {
 			const state = wsState.get(ws);
 			// A server can report a viewport directly, without registering a watcher.
-			if (state?.member.has(topic) || topicMembers.get(topic)?.has(ws) || (state && subViewport.get(state.key)?.has(topic))) {
+			if (state?.member.has(topic) || topicMembers.get(topic)?.has(watchRefs.get(ws)) || (state && subViewport.get(state.key)?.has(topic))) {
 				withdrawMembership(ws, topic);
 			}
 			if (hasWsSubscription(ws, '__cursor:' + topic)) subscriptions.releaseSubscription(ws, '__cursor:' + topic);
@@ -1164,6 +1218,7 @@ export function createCursor(client, options = {}) {
 
 			let topicMap = topics.get(topic);
 			if (!topicMap) {
+				if (topics.size >= maxTopics) evictRoom(topics.keys().next().value);
 				if (topics.size >= MAX_CURSOR_TOPICS) {
 					throw operationError('CURSOR_TOPIC_CAPACITY_EXCEEDED',
 						`redis cursor: local topic count exceeded ${MAX_CURSOR_TOPICS} on this instance`
@@ -1177,8 +1232,9 @@ export function createCursor(client, options = {}) {
 			const nowTs = monotonicNow();
 			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
 			if (!entry) {
-				entry = { user: state.user, data, activation: ++nextActivation, lastBroadcast: 0, timer: null };
+				entry = { user: state.user, data, activation: ++nextActivation, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
 				topicMap.set(state.key, entry);
+				cancelRemove(topic, state.key);
 			}
 			if (isFirstOnTopic) {
 				// Tell the mover which roster key is its own BEFORE the join
@@ -1290,7 +1346,7 @@ export function createCursor(client, options = {}) {
 				// Interest must not survive a closed connection, even if another
 				// path already dropped its idle per-socket record.
 				for (const [t, members] of topicMembers) {
-					if (members.has(ws)) unwatchTopic(ws, t);
+					if (members.has(watchRefs.get(ws))) unwatchTopic(ws, t);
 				}
 			}
 			const state = wsState.get(ws);
@@ -1383,7 +1439,7 @@ export function createCursor(client, options = {}) {
 				// else would ever remove a closed connection's entry from the local
 				// maps. One Redis could not delete expires there with the cursor
 				// TTL, and catch-up never replays this instance's own keys.
-				if (redisUp) await removeKeysBatch(removedTopics, state.key);
+				if (redisUp) await removeKeysBatch(removedTopics.map(topic => [topic, state.key]));
 
 				for (const t of removedTopics) {
 					queueRemove(t, state.key, platform);

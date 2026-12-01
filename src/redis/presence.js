@@ -67,6 +67,7 @@ import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
+import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
@@ -83,7 +84,7 @@ import { createConsistencyAuditor } from '../shared/auditor.js';
 import { checkRedisPresenceLocalIndex } from '../shared/invariants.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { defineOptions, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 
 const onlineMetricCollectors = new WeakMap();
 function collectOnlineMetric(gauge, mapTopic, counts) {
@@ -122,6 +123,7 @@ export { WsClosedError };
  * @property {number} [maxTotalFieldsBytes=65536] - Maximum cumulative field bytes per user, including serialized names and framing.
  * @property {number} [maxTopicsPerConnection=100] - Maximum presence topics per connection; excess joins are ignored.
  * @property {number} [topicThrottle=16] - Minimum diff batching interval in milliseconds; zero flushes on the next timer turn.
+ * @property {number} [grace=0] - Milliseconds a member whose last local connection dropped stays in the roster before its leave goes out; only through `hooks.close` with a drop, navigation or restart close code (see the declaration).
  * @property {number} [heartbeat=30000] - Heartbeat interval in ms (how often to refresh per-field TTLs)
  * @property {number} [ttl=90] - TTL in seconds for presence entries (should be > heartbeat * 3). Applied per-field via HPEXPIRE; fields auto-expire field-by-field rather than at whole-key granularity.
  * @property {boolean} [keyspaceNotifications=false] - Subscribe to `__keyevent@*__:del` so a topic's local subscribers receive an empty `state` event the moment its per-topic presence hash is removed (instance-died scenario: the server deletes the hash when its last field's TTL lapses). Requires `CONFIG SET notify-keyspace-events Eg` (or any flagset including `E` and `g`) on every master; Redis accepts the subscription without it, so the tracker reads the setting when it subscribes and reports flags that cannot deliver the deletion (a server that refuses CONFIG is not checked). Per-field expiry that leaves other users on the topic does not fire it.
@@ -148,7 +150,7 @@ export { WsClosedError };
  * @property {() => PresenceMetricsSnapshot} metrics
  * @property {() => Promise<void>} clear
  * @property {() => void} destroy - Stop heartbeat and subscriber
- * @property {{ subscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, unsubscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void> }} hooks
+ * @property {{ subscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, unsubscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('svelte-adapter-uws').Platform, code?: number, leave?: boolean, recovery?: boolean }) => Promise<void> }} hooks
  */
 
 const validateOptions = defineOptions({
@@ -165,13 +167,16 @@ const validateOptions = defineOptions({
 	select: option.function,
 	maxFieldsBytes: option.known,
 	maxTotalFieldsBytes: option.known,
-	// Both feed a Node timer; the factory's own checks judge the rest.
+	// These feed a Node timer; the factory's own checks judge the rest.
 	topicThrottle: timerCeiling(),
 	heartbeat: timerCeiling(),
+	grace: timerCeiling(),
 	transient: option.fieldNames,
 	binary: option.known,
 	clientUpdateFields: option.fieldNames,
 	maxTopicsPerConnection: option.known,
+	maxConnections: option.known,
+	maxTopics: inMemoryOnlyOption('Redis presence retains a shared roster for each active room across instances.'),
 	// Sent to Redis in milliseconds (HPEXPIRE / PX).
 	ttl: wholeExpiry({ scale: 1000, unit: 'seconds' }),
 	selfPreservation: option.known,
@@ -195,7 +200,7 @@ export function createPresence(client, options = {}) {
 	options = validateOptions(options);
 	const ctx = createPresenceState(client, options);
 	const {
-		maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, topicThrottle,
+		maxFieldsBytes, maxTotalFieldsBytes, maxTopicsPerConnection, maxConnections, topicThrottle, graceMs,
 		keyField, select, fieldNames, warnReservedField, heartbeatInterval, presenceTtlMs, transientFields, publicData,
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
@@ -479,6 +484,122 @@ export function createPresence(client, options = {}) {
 		return localCounts.has(topic) || syncCounts.has(topic) || pendingObservers.has(topic);
 	}
 
+	/**
+	 * Members held by the `grace` window: the last local connection under a
+	 * key closed with a code a drop, a navigation or a restart produces. A
+	 * held member keeps this instance's field in the user's Redis hash (the
+	 * heartbeat keeps renewing it), its local data and its topic's heartbeat,
+	 * so every instance's roster still shows it. A connection that joins under
+	 * the same key inside the window, on this instance or another, finds the
+	 * user present and takes the entry back with no leave or join diff.
+	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, platform: any, timer: any }>>}
+	 */
+	const heldMembers = new Map();
+	const heldOrder = new Set();
+
+	/**
+	 * Hold (topic, key) for `grace` ms instead of leaving now.
+	 * @param {string} topic
+	 * @param {string} key
+	 * @param {Record<string, any>} data - the closing connection's selection, for the leave
+	 * @param {any} platform
+	 */
+	function holdMember(topic, key, data, platform) {
+		evictHeldForSlot();
+		let byKey = heldMembers.get(topic);
+		if (!byKey) heldMembers.set(topic, byKey = new Map());
+		const record = { topic, key, data, platform, timer: null };
+		record.timer = setTimer(() => { expireHeld(record).catch(() => { /* reported through the breaker */ }); }, graceMs);
+		record.timer?.unref?.();
+		byKey.set(key, record);
+		heldOrder.add(record);
+	}
+
+	/**
+	 * Stop holding (topic, key) without sending its leave.
+	 * @param {string} topic
+	 * @param {string} key
+	 * @returns {boolean} whether a member was held
+	 */
+	function releaseHeld(topic, key) {
+		const byKey = heldMembers.get(topic);
+		const record = byKey?.get(key);
+		if (record === undefined) return false;
+		clearTimer(record.timer);
+		heldOrder.delete(record);
+		byKey.delete(key);
+		if (byKey.size === 0) heldMembers.delete(topic);
+		return true;
+	}
+
+	/** Stop every hold without sending leaves (clear, destroy). */
+	function releaseAllHeld() {
+		for (const byKey of heldMembers.values()) for (const record of byKey.values()) clearTimer(record.timer);
+		heldMembers.clear();
+		heldOrder.clear();
+	}
+
+	function evictHeldForSlot() {
+		while (heldOrder.size && wsTopics.size + heldOrder.size >= maxConnections) {
+			void expireHeld(heldOrder.values().next().value).catch(() => {});
+		}
+	}
+
+	/**
+	 * A topic stays active, and its entries renewed, while a local connection
+	 * or a held member remains.
+	 * @param {string} topic
+	 */
+	function settleActiveTopic(topic) {
+		if (!localCounts.has(topic) && !heldMembers.has(topic)) activeTopics.delete(topic);
+	}
+
+	/**
+	 * The grace window ran out and nothing took the member back: leave now,
+	 * exactly as its last connection would have.
+	 * @param {{ topic: string, key: string, data: Record<string, any>, platform: any }} record
+	 */
+	async function expireHeld(record, immediate = false) {
+		const { topic, key, data, platform } = record;
+		if (heldMembers.get(topic)?.get(key) !== record) return;
+		releaseHeld(topic, key);
+		if (localCounts.get(topic)?.has(key)) return;
+		const topicData = localData.get(topic);
+		if (topicData) {
+			topicData.delete(key);
+			if (topicData.size === 0) localData.delete(topic);
+		}
+		settleActiveTopic(topic);
+		// Issued before the first await, as every leave is, so a later join on
+		// this instance reaches Redis after it.
+		let skipLeaveRedis = false;
+		if (b) { try { b.guard(); } catch { skipLeaveRedis = true; } }
+		let leaving = null;
+		if (!skipLeaveRedis) {
+			try {
+				leaving = evalCached(redis, LEAVE_SCRIPT, 3,
+					userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
+					...leaveArgs(topic, key, data)
+				);
+			} catch (err) {
+				b?.failure(err);
+			}
+		}
+		if (!leaving) return;
+		let userGone = -1;
+		try {
+			userGone = await leaving;
+			b?.success();
+		} catch (err) {
+			b?.failure(err);
+		}
+		if (userGone === 1) {
+			mLeaves?.inc({ topic: mt(topic) });
+			bufferDiff(topic, 'leave', key, data, platform);
+			if (immediate) flushPendingDiffs();
+		}
+	}
+
 	// UTF-8 needs at most three bytes per UTF-16 code unit.
 	const safeEnvelopeChars = Math.floor(maxEnvelopeBytes / 3);
 	const safeFieldsChars = Math.floor(maxFieldsBytes / 3);
@@ -550,7 +671,7 @@ export function createPresence(client, options = {}) {
 			const remaining = (counts?.get(key) || 0) - 1;
 			if (remaining > 0) counts.set(key, remaining);
 			else counts?.delete(key);
-			if (counts?.size === 0) { localCounts.delete(topic); activeTopics.delete(topic); }
+			if (counts?.size === 0) { localCounts.delete(topic); settleActiveTopic(topic); }
 		}
 		const removeMembership = !localCounts.get(topic)?.has(key);
 		const topicData = localData.get(topic);
@@ -665,7 +786,7 @@ export function createPresence(client, options = {}) {
 					let releaseChannel = false;
 					if (counts.size === 0) {
 						localCounts.delete(topic);
-						activeTopics.delete(topic);
+						settleActiveTopic(topic);
 						releaseChannel = !channelHeld(topic);
 					}
 
@@ -743,7 +864,15 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	async function leaveAll(ws, platform) {
+	/**
+	 * Leave every topic a connection joined, and release its observer roles.
+	 * @param {any} ws
+	 * @param {any} platform
+	 * @param {boolean} [graceful] - the connection closed without saying it
+	 *   left (see holdsOnClose): a member it was the last local connection of
+	 *   is held for `grace` ms instead of leaving now
+	 */
+	async function leaveAll(ws, platform, graceful = false) {
 		// Step 1: synchronous cleanup of all local state before any async
 		// work. Prevents the heartbeat from refreshing dead entries and
 		// lets concurrent join() calls detect the closed ws via wsTopics.
@@ -773,9 +902,11 @@ export function createPresence(client, options = {}) {
 		const pendingLeaves = [];
 		const pendingUpdatedRelays = [];
 		const deferredRestores = [];
+		/** @type {string[]} */
+		const heldChannels = [];
 
 		if (connTopics) {
-			for (const [topic, { key, data }] of connTopics) {
+			for (const [topic, { key, data, committed, matchable }] of connTopics) {
 				const counts = localCounts.get(topic);
 				if (!counts) continue;
 
@@ -783,21 +914,33 @@ export function createPresence(client, options = {}) {
 				if (current <= 1) {
 					counts.delete(key);
 
-					const topicData = localData.get(topic);
-					if (topicData) {
-						topicData.delete(key);
-						if (topicData.size === 0) localData.delete(topic);
+					// Only a committed membership under the user's own key is
+					// held: a per-connection fallback key can never be taken
+					// back, and an uncommitted join is undone by its own call.
+					const hold = graceful && graceMs > 0 && committed === true && matchable === true && localData.get(topic)?.has(key) === true;
+					if (hold) {
+						holdMember(topic, key, data, platform);
+					} else {
+						const topicData = localData.get(topic);
+						if (topicData) {
+							topicData.delete(key);
+							if (topicData.size === 0) localData.delete(topic);
+						}
 					}
 
 					let needsUnsub = false;
 					if (counts.size === 0) {
 						localCounts.delete(topic);
-						activeTopics.delete(topic);
+						settleActiveTopic(topic);
 						if (!channelHeld(topic)) {
 							needsUnsub = true;
 						}
 					}
 
+					if (hold) {
+						if (needsUnsub) heldChannels.push(topic);
+						continue;
+					}
 					pendingLeaves.push({ topic, key, data, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
@@ -867,6 +1010,7 @@ export function createPresence(client, options = {}) {
 				unsubPromises.push(unsubscribeFromTopic(topic));
 			}
 		}
+		for (const topic of heldChannels) unsubPromises.push(unsubscribeFromTopic(topic));
 
 		let results;
 		if (leaving) {
@@ -1092,6 +1236,17 @@ export function createPresence(client, options = {}) {
 				throw new Error('redis presence: select() must return JSON-serializable data');
 			}
 
+			if (!connTopics) {
+				evictHeldForSlot();
+				if (wsTopics.size >= maxConnections) {
+					const oldest = wsTopics.keys().next().value;
+					// Each leave releases the local reservation and queues its Redis
+					// write synchronously. An independent observer role is preserved.
+					for (const oldTopic of [...wsTopics.get(oldest).keys()]) {
+						void leaveTopic(oldest, platform, oldTopic).catch(() => {});
+					}
+				}
+			}
 			// Reserve this connection independently of concurrent joins.
 			const existingCounts = localCounts.get(topic);
 			const prevCount = existingCounts ? (existingCounts.get(key) || 0) : 0;
@@ -1110,7 +1265,10 @@ export function createPresence(client, options = {}) {
 				connTopics = new Map();
 				wsTopics.set(ws, connTopics);
 			}
-			const reservation = { key, data, committed: false };
+			// Only a key read from the key field names the same user on the next
+			// connection; a per-connection fallback key is never held.
+			const matchable = Object.prototype.hasOwnProperty.call(data, keyField) && data[keyField] != null && String(data[keyField]) === key;
+			const reservation = { key, data, committed: false, matchable };
 			connTopics.set(topic, reservation);
 			indexAdd(topic, key, ws);
 
@@ -1125,6 +1283,11 @@ export function createPresence(client, options = {}) {
 				localCounts.set(topic, counts);
 			}
 			counts.set(key, prevCount + 1);
+			// A member held after its last connection dropped is taken back by
+			// this one: its field is still in the user's Redis hash, so the join
+			// below finds the user present and no join diff goes out. A failed
+			// join removes the field through undoJoin, as any failed join does.
+			releaseHeld(topic, key);
 
 			let cancelAdmission;
 			try {
@@ -1357,6 +1520,14 @@ export function createPresence(client, options = {}) {
 			} catch {
 				// WebSocket closed before send
 			}
+		},
+
+		releaseHeld(topic, key) {
+			const held = heldMembers.get(topic)?.get(key);
+			if (!held) return false;
+			// expireHeld drops the local hold and issues the Redis write before its first await.
+			void expireHeld(held, true).catch(() => {});
+			return true;
 		},
 
 		async leave(ws, platform, topic) {
@@ -1623,9 +1794,12 @@ export function createPresence(client, options = {}) {
 					b?.failure(err);
 					continue;
 				}
-				// Drop local-instance state for the user on this topic.
+				// Drop local-instance state for the user on this topic, a held
+				// member included: an erased user is not held.
+				releaseHeld(topic, userId);
 				const counts = localCounts.get(topic);
-				if (counts) { counts.delete(userId); if (counts.size === 0) { localCounts.delete(topic); activeTopics.delete(topic); } }
+				if (counts) { counts.delete(userId); if (counts.size === 0) localCounts.delete(topic); }
+				settleActiveTopic(topic);
 				const td = localData.get(topic);
 				if (td) { td.delete(userId); if (td.size === 0) localData.delete(topic); }
 				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
@@ -1655,6 +1829,7 @@ export function createPresence(client, options = {}) {
 			wsTopics.clear();
 			localCounts.clear();
 			localData.clear();
+			releaseAllHeld();
 			clearIndex();
 			activeTopics.clear();
 			syncObservers.clear();
@@ -1675,6 +1850,7 @@ export function createPresence(client, options = {}) {
 				heartbeatTimer = null;
 			}
 			if (consistencyAuditor) consistencyAuditor.stop();
+			releaseAllHeld();
 			subscriberCtx.dispose();
 			disposeDiffBuffer();
 		},
@@ -1770,8 +1946,8 @@ export function createPresence(client, options = {}) {
 				if (topic.startsWith('__')) return;
 				await tracker.leave(ws, platform, topic);
 			},
-			async close(ws, { platform }) {
-				await tracker.leave(ws, platform);
+			async close(ws, context) {
+				await leaveAll(ws, context.platform, holdsOnClose(context));
 			}
 		}, ['subscribe'])
 	};
