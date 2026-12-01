@@ -330,16 +330,20 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				}
 				wordBeforeAt = lastAt;
 				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
-				const wordHasControl = offsets !== null && lastAt >= wordBeforeAt &&
+				let hostEnd = lastAt >= start ? lastAt + 1 : -1;
+				while (hostEnd !== -1 && hostEnd < authorityEnd && !/\s/.test(scan[hostEnd])) hostEnd++;
+				const wordHasControl = offsets !== null && lastAt > wordBeforeAt &&
 					(offsets[lastAt] - offsets[wordBeforeAt] !== lastAt - wordBeforeAt);
+				const mailHasControl = offsets !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
+					(offsets[hostEnd - 1] - offsets[wordBeforeAt] !== (hostEnd - 1) - wordBeforeAt);
 				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
 				const word = lastAt > wordBeforeAt ? scan.slice(wordBeforeAt, lastAt) : '';
 				const wordColon = word.indexOf(':');
 				separateAddress = !earlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
-					/^[('"=,;{<>|]*[^('"=,;{<>|:/?#\s]*$/.test(word.slice(0, wordColon));
-				mailHost = !earlierAt && !wordHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
-					/^[('"<]*[^('"=,;{<>|:/?#\s]+$/.test(word) &&
-					/^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
+					/^[('"=,;{<>|]*[^('"=,;{<>|)}\]\[\\:/?#\s\x00-\x1f\x7f]*$/.test(word.slice(0, wordColon));
+				mailHost = !earlierAt && !mailHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
+					/^[('"<]*[\w.%+-]*[A-Za-z0-9][\w.%+-]*$/.test(word) &&
+					/^[\w-]+\.[\w-]/.test(scan.slice(lastAt + 1, hostEnd));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
@@ -488,19 +492,22 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 		} else {
 			let wordBeforeAt = lastAt;
 			while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
+			let hostEnd = lastAt + 1;
+			while (hostEnd < authEnd && !/\s/.test(scanRest[hostEnd])) hostEnd++;
 			const beforeWord = scanRest.slice(0, wordBeforeAt);
 			// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
-			// and any stripped control or embedded token delimiter inside `word` so
+			// and any stripped control or embedded delimiter inside `word` / host so
 			// credentials cannot fuse into or impersonate an email or separate address.
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
 			const wordHasControl = rangeHasUrlControl(rest, wordBeforeAt, lastAt);
+			const mailHasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, hostEnd - 1);
 			const word = scanRest.slice(wordBeforeAt, lastAt);
 			const wordColon = word.indexOf(':');
 			const separateAddress = !hasEarlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
-				/^[('"=,;{<>|]*[^('"=,;{<>|:/?#\s]*$/.test(word.slice(0, wordColon));
-			const mailHost = !hasEarlierAt && !wordHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
-				/^[('"<]*[^('"=,;{<>|:/?#\s]+$/.test(word) &&
-				/^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
+				/^[('"=,;{<>|]*[^('"=,;{<>|)}\]\[\\:/?#\s\x00-\x1f\x7f]*$/.test(word.slice(0, wordColon));
+			const mailHost = !hasEarlierAt && !mailHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
+				/^[('"<]*[\w.%+-]*[A-Za-z0-9][\w.%+-]*$/.test(word) &&
+				/^[\w-]+\.[\w-]/.test(scanRest.slice(lastAt + 1, hostEnd));
 			const hasProseBefore = /\S/.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
@@ -576,7 +583,10 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 			if ((scheme || relative) && authorityEnd === scan.length) return false;
 			if (bare && authorityEnd === scan.length) {
 				if (lastAt < start) return false;
-				const host = scan.slice(lastAt + 1, authorityEnd);
+				// Validate the raw detail suffix after the final `@` so tab
+				// characters cannot fuse a trailing secret into the hostname.
+				const rawAt = detail.lastIndexOf('@');
+				const host = rawAt === -1 ? '' : detail.slice(rawAt + 1);
 				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !/^(?:\[[\da-f:.]+\]|localhost|[\w-]+\.[\w.-]+)(?::\d+)?$/i.test(host)) {
 					return false;
 				}
