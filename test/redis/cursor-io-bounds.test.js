@@ -206,6 +206,126 @@ it('keeps draining parked relays and settles readiness when a standalone publish
 	expect(failure).toHaveBeenCalledTimes(1);
 });
 
+it('discards parked standalone moves for a key when removeEntriesBatch or eraseKey runs while subscribe is pending', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	const peer = client.duplicate();
+	const seen = [];
+	await peer.subscribe('moves');
+	peer.on('message', (_ch, msg) => seen.push(JSON.parse(msg)));
+	const subscription = Promise.withResolvers();
+	const subscriber = client.duplicate();
+	subscriber.subscribe = () => subscription.promise;
+	client.duplicate = () => subscriber;
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
+		erasureApplies: () => true, queueRemove: () => {}
+	});
+	const ready = io.ensureSubscriber({});
+	io.relay('room', 'join', { key: 'closed' });
+	io.relay('room', 'update', { key: 'closed', data: 'stale-close' });
+	io.relay('room', 'bulk', [{ key: 'keep' }, { key: 'closed' }, { key: 'erased' }]);
+	io.relay('room', 'update', { key: 'erased', data: 'stale-erase' });
+	io.relay('other', 'update', { key: 'closed', data: 'other-room' });
+	const stored = JSON.stringify({ user: 'u1', data: 'stale-erase', activation: 1, ts: Date.now() });
+	await redis.hset(io.hashKey('room'), 'closed', 'stored', 'erased', stored);
+	try {
+		expect(await io.removeEntriesBatch([['room', 'closed']])).toBe(true);
+		expect(await io.eraseKey('room', 'erased', 'subj:u1', 'u1', { observed: stored, local: true, activation: 1 })).toBe(1);
+		io.relay('room', 'update', { key: 'closed', data: 'rejoined' });
+	} finally {
+		subscription.resolve(1);
+		await ready;
+		await flush();
+		await peer.quit();
+	}
+	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
+		['room', 'remove', { key: 'closed' }],
+		['room', 'remove', { key: 'erased' }],
+		['room', 'bulk', [{ key: 'keep' }]],
+		['other', 'update', { key: 'closed', data: 'other-room' }],
+		['room', 'update', { key: 'closed', data: 'rejoined' }]
+	]);
+});
+
+it('discards parked relays for one key on dropKeyPending and for all keys on resetPending', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	const seen = [];
+	redis.publish = (_channel, msg) => { seen.push(JSON.parse(msg)); return Promise.resolve(1); };
+	const firstSub = Promise.withResolvers();
+	const sub1 = client.duplicate();
+	sub1.subscribe = () => firstSub.promise;
+	client.duplicate = () => sub1;
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
+	});
+	const ready1 = io.ensureSubscriber({});
+	io.relay('room', 'update', { key: 'forgotten', data: 1 });
+	io.relay('room', 'update', { key: 'kept', data: 2 });
+	io.dropKeyPending('room', 'forgotten');
+	firstSub.resolve(1);
+	await ready1;
+	await flush();
+	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
+		['room', 'update', { key: 'kept', data: 2 }]
+	]);
+	io.dispose();
+
+	seen.length = 0;
+	const secondSub = Promise.withResolvers();
+	const sub2 = client.duplicate();
+	sub2.subscribe = () => secondSub.promise;
+	client.duplicate = () => sub2;
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
+	});
+	const ready2 = io.ensureSubscriber({});
+	io.relay('room', 'update', { key: 'before-clear', data: 1 });
+	io.resetPending();
+	io.relay('room', 'update', { key: 'after-clear', data: 2 });
+	secondSub.resolve(1);
+	await ready2;
+	await flush();
+	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
+		['room', 'update', { key: 'after-clear', data: 2 }]
+	]);
+});
+
+it('discards parked standalone moves when broadcastRemove runs while subscribe is pending', async () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	const seen = [];
+	redis.publish = (_channel, msg) => { seen.push(JSON.parse(msg)); return Promise.resolve(1); };
+	const subscription = Promise.withResolvers();
+	const subscriber = client.duplicate();
+	subscriber.subscribe = () => subscription.promise;
+	client.duplicate = () => subscriber;
+	const queueRemove = vi.fn();
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
+		queueRemove
+	});
+	const ready = io.ensureSubscriber({});
+	io.relay('room', 'join', { key: 'gone' });
+	io.relay('room', 'update', { key: 'gone', data: 1 });
+	io.relay('room', 'update', { key: 'stay', data: 2 });
+	await redis.hset(io.hashKey('room'), 'gone', 'stored');
+	expect(await io.broadcastRemove('room', 'gone', {})).toBe(true);
+	subscription.resolve(1);
+	await ready;
+	await flush();
+	expect(queueRemove).toHaveBeenCalledWith('room', 'gone', {});
+	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
+		['room', 'update', { key: 'stay', data: 2 }],
+		['room', 'remove', { key: 'gone' }]
+	]);
+});
+
 it('packs consecutive Cluster moves in order and flushes before a different event', async () => {
 	const client = mockRedisClient('test:');
 	const { redis } = client;

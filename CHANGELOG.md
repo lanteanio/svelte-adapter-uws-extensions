@@ -93,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis cursor attach and the tap subscribe hook use the adapter's public pending-subscribe lifecycle when available (0.6.0-next.98 candidate). They settle base-room authorization and preserve independent grants. A declined pending lane returns `FORBIDDEN`, and an installed subscription registry at capacity returns `RATE_LIMITED`. On the published 0.6.0-next.97 peer, tracker detach and close cancel parked attaches. Wire and platform cancellation of an outstanding tap require the newer public lane.
 
 - On Redis and Valkey Cluster, cursor moves for one topic now enter through the same master in publication order. A stalled subscriber does not delay a cursor erasure.
+- On standalone Redis and Valkey as well as Cluster, a cursor removal or erasure discards earlier moves parked while the relay subscriber is connecting, so a peer cannot receive a stale move after `remove`.
 
 - A wire subscription to a Redis presence roster now returns `RATE_LIMITED` when the connection has reached its subscription cap.
 

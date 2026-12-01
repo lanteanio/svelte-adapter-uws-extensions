@@ -532,11 +532,9 @@ export function createRedisIo({
 
 	function parkRelay(topic, event, key, message, publish) {
 		const entry = { topic, event, key, message, publish };
-		if (clustered) {
-			let parked = parkedByTopic.get(topic);
-			if (!parked) parkedByTopic.set(topic, parked = new Set());
-			parked.add(entry);
-		}
+		let parked = parkedByTopic.get(topic);
+		if (!parked) parkedByTopic.set(topic, parked = new Set());
+		parked.add(entry);
 		subscriberParked.push(entry);
 	}
 
@@ -569,6 +567,7 @@ export function createRedisIo({
 
 	async function broadcastRemove(topic, key, platform) {
 		if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'remove'); return false; } }
+		discardParked(topic, key);
 
 		try {
 			await redis.hdel(hashKey(topic), key);
@@ -587,6 +586,7 @@ export function createRedisIo({
 			if (topicPending.size === 0) redisPending.delete(topic);
 		}
 
+		discardParked(topic, key);
 		queueRemove(topic, key, platform);
 		relay(topic, EVENTS.REMOVE, { key });
 		return true;
@@ -604,6 +604,7 @@ export function createRedisIo({
 
 	/** Drop one key's pending snapshot, removing the bucket when it empties. */
 	function dropKeyPending(topic, key) {
+		discardParked(topic, key);
 		const topicPending = redisPending.get(topic);
 		if (topicPending) {
 			topicPending.delete(key);
@@ -612,10 +613,8 @@ export function createRedisIo({
 	}
 
 	async function eraseKey(topic, key, subject, userId, selected) {
-		if (clustered) {
-			flushClusterMoves();
-			if (erasureApplies(topic, key, selected.activation)) discardParked(topic, key);
-		}
+		if (clustered) flushClusterMoves();
+		if (erasureApplies(topic, key, selected.activation)) discardParked(topic, key);
 		const eraseId = randomUuid();
 		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key }, eraseId });
 		// The subscriber may confirm a committed removal even if the command
@@ -705,6 +704,7 @@ export function createRedisIo({
 		}
 		const commands = [];
 		for (const [t, key] of rows) {
+			discardParked(t, key);
 			const ownerKey = hashKey(t);
 			const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });
 			commands.push(['hdel', ownerKey, key]);
@@ -730,6 +730,11 @@ export function createRedisIo({
 	/** Swap in a fresh pending map (tracker clear()). The old map is dropped. */
 	function resetPending() {
 		redisPending = new Map();
+		for (const parked of parkedByTopic.values()) {
+			for (const entry of parked) entry.message = null;
+			parked.clear();
+		}
+		parkedByTopic.clear();
 	}
 
 	/** Terminal teardown (tracker destroy()): stop timers, quit the subscriber. */

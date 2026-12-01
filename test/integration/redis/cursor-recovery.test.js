@@ -67,4 +67,77 @@ describe('cursor recovery over Redis connections', () => {
 		for (const { server, id } of await subscriberIds()) await server.call('CLIENT', 'KILL', 'ID', id);
 		await expect.poll(async () => Object.values(await admin.redis.hgetall(hash)).map(value => JSON.parse(value).data)).toEqual([{ x: 11 }]);
 	});
+
+	it('never delivers parked moves after a close removal or erasure while the relay subscriber connects', async () => {
+		const watcher = track(admin);
+		const watcherPlatform = mockPlatform();
+		await watcher.attach(mockWs({ id: 'watcher' }), 'board', watcherPlatform);
+		const moverClient = makeClient();
+		const subscribeGate = Promise.withResolvers();
+		const gatedNodes = new WeakSet();
+		const gateSubscribe = conn => {
+			const realSub = conn.subscribe.bind(conn);
+			conn.subscribe = (...subArgs) => subscribeGate.promise.then(() => realSub(...subArgs));
+			return conn;
+		};
+		const realDuplicate = moverClient.duplicate.bind(moverClient);
+		moverClient.duplicate = (...args) => {
+			const dup = realDuplicate(...args);
+			if (isClusterBackend()) {
+				const realNodes = dup.nodes.bind(dup);
+				dup.nodes = (...nodeArgs) => {
+					const nodes = realNodes(...nodeArgs);
+					for (const node of nodes) {
+						if (gatedNodes.has(node)) continue;
+						gatedNodes.add(node);
+						const realNodeDup = node.duplicate.bind(node);
+						node.duplicate = (...dupArgs) => gateSubscribe(realNodeDup(...dupArgs));
+					}
+					return nodes;
+				};
+			} else {
+				gateSubscribe(dup);
+			}
+			return dup;
+		};
+		const mover = track(moverClient);
+		const moverPlatform = mockPlatform();
+		const closedWs = mockWs({ id: 'closed-user' });
+		const erasedWs = mockWs({ id: 'erased-user' });
+		const keepWs = mockWs({ id: 'kept-user' });
+		try {
+			mover.update(closedWs, 'board', { x: 1 }, moverPlatform);
+			mover.update(erasedWs, 'board', { x: 2 }, moverPlatform);
+			mover.update(keepWs, 'board', { x: 3 }, moverPlatform);
+			const keysByUser = new Map();
+			for (const frame of moverPlatform.sent) {
+				if (frame.event === 'you') keysByUser.set(frame.ws.getUserData().id, frame.data.key);
+			}
+			const closedKey = keysByUser.get('closed-user');
+			const erasedKey = keysByUser.get('erased-user');
+			const keptKey = keysByUser.get('kept-user');
+			expect(closedKey && erasedKey && keptKey).toBeTruthy();
+
+			// Close and erase while the mover's subscriber is still connecting.
+			await mover.hooks.close(closedWs, moverPlatform);
+			expect(await mover.purgeUser(null, 'erased-user')).toBe(1);
+			subscribeGate.resolve();
+
+			await expect.poll(() => watcherPlatform.published.some(
+				frame => frame.event === 'update' && frame.data?.key === keptKey
+			)).toBe(true);
+			const framesFor = key => watcherPlatform.published
+				.filter(frame => frame.topic === '__cursor:board' && (
+					frame.data?.key === key || (Array.isArray(frame.data) && frame.data.some(entry => entry.key === key))
+				))
+				.map(frame => frame.event);
+			expect(framesFor(closedKey)).not.toContain('update');
+			expect(framesFor(closedKey)).not.toContain('join');
+			expect(framesFor(erasedKey)).not.toContain('update');
+			expect(framesFor(erasedKey)).not.toContain('join');
+			expect(await watcher.list('board')).toEqual([expect.objectContaining({ key: keptKey })]);
+		} finally {
+			subscribeGate.resolve();
+		}
+	});
 });
