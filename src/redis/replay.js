@@ -130,7 +130,7 @@ end
 ${FRESH_EPOCH}
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
-if redis.call('exists', seqKey) == 0 then
+if not current then
   if drawn == 0 then
     return -1
   end
@@ -154,7 +154,8 @@ if count > maxSize then
   local last = count - maxSize - 1
   if given ~= '' then
     local removed = redis.call('zrange', bufKey, last, last, 'WITHSCORES')[2]
-    if tonumber(removed) > tonumber(callerFloor(redis.call('get', stateKey))) then redis.call('set', stateKey, 'f:' .. removed) end
+    local currentFloor = floor and tonumber(floor) or (seqNum - 1)
+    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed) end
   end
   redis.call('zremrangebyrank', bufKey, 0, last)
 end
@@ -169,7 +170,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return tonumber(seqText)
+return seqNum
 `;
 
 

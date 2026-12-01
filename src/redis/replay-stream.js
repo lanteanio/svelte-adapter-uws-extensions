@@ -226,7 +226,7 @@ end
 ${FRESH_EPOCH}
 ${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
-if redis.call('exists', seqKey) == 0 then
+if not current then
   if drawn == 0 then
     return -1
   end
@@ -252,7 +252,8 @@ else
     local old = redis.call('xrange', bufKey, '-', '+', 'COUNT', count - maxSize + 1)
     local removedId = old[#old][1]
     local removed = string.sub(removedId, 1, string.find(removedId, '-', 1, true) - 1)
-    if tonumber(removed) > tonumber(callerFloor(redis.call('get', stateKey))) then redis.call('set', stateKey, 'f:' .. removed) end
+    local currentFloor = floor and tonumber(floor) or (seqNum - 1)
+    if tonumber(removed) > currentFloor then redis.call('set', stateKey, 'f:' .. removed) end
   end
   redis.call('xadd', bufKey, 'MAXLEN', '=', maxSize, id, 'v', '1', 'event', event, 'data', data)
 end
@@ -267,7 +268,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return tonumber(seqText)
+return seqNum
 `;
 
 function fieldsToObject(arr) {

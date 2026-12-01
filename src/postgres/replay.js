@@ -266,27 +266,39 @@ export function createReplay(client, options = {}) {
 		return { name: name + '_used', text: stampPrefix + text };
 	}
 
-	// Account for every actually deleted caller-numbered event, including
-	// TTL/maintenance batches and privacy erasure, in its deletion statement.
-	function retainFloor(deletion, countOnly = false) {
-		return `WITH removed_replay AS (${deletion} RETURNING topic, seq), raised AS (
-			UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
-			  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-			        JOIN ${seqTable} o ON o.topic = r.topic AND o.caller_floor IS NOT NULL GROUP BY r.topic) gone
-			 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
-		) SELECT ${countOnly ? 'count(*)::bigint AS removed' : '1'} FROM removed_replay`;
-	}
-
+	// Every operation that modifies both the sequence row and event rows locks
+	// `${seqTable}` in `ORDER BY topic` order BEFORE locking or deleting rows
+	// in `${table}` (matching `publish`, `clearTopic`, `trimCallerTopic` and
+	// `evict`), preventing lock-order deadlocks on caller-numbered topics.
 	let cleanupTopic = '';
 	async function trimExpired(budget) {
 		if (ttl <= 0) return;
 		while (budget.available) {
 			const limit = budget.limit;
-			const count = await budget.remove(retainFloor(`WITH expired AS (
-				SELECT ${pkCol} FROM ${table}
-				WHERE created_at < now() - interval '1 second' * $1
-				ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED
-			) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`), [ttl, limit]);
+			const count = await budget.remove(`WITH candidates AS MATERIALIZED (
+				SELECT ${pkCol}, topic FROM ${table}
+				 WHERE created_at < now() - interval '1 second' * $1
+				 ORDER BY created_at LIMIT $2
+			), locked AS MATERIALIZED (
+				SELECT s.topic FROM ${seqTable} s
+				 WHERE s.topic IN (SELECT DISTINCT topic FROM candidates)
+				   AND s.caller_floor IS NOT NULL
+				 ORDER BY s.topic FOR UPDATE SKIP LOCKED
+			), expired AS (
+				SELECT r.${pkCol} FROM ${table} r
+				  JOIN candidates c ON c.${pkCol} = r.${pkCol}
+				 WHERE c.topic IN (SELECT topic FROM locked)
+				    OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = c.topic AND s.caller_floor IS NOT NULL)
+				 FOR UPDATE OF r SKIP LOCKED
+			), removed_replay AS (
+				DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}
+				RETURNING r.topic, r.seq
+			), raised AS (
+				UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
+				  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
+				        JOIN locked l ON l.topic = r.topic GROUP BY r.topic) gone
+				 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
+			) SELECT 1 FROM removed_replay`, [ttl, limit]);
 			if (count < limit) break;
 		}
 	}
@@ -308,10 +320,22 @@ export function createReplay(client, options = {}) {
 			let complete = false;
 			while (budget.available) {
 				const limit = budget.limit;
-				const count = await budget.remove(retainFloor(`WITH expired AS (
-					SELECT ${pkCol} FROM ${table} WHERE topic = $1 AND seq <= $2
-					ORDER BY seq LIMIT $3 FOR UPDATE SKIP LOCKED
-				) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`), [topic, cutoff.rows[0].seq, limit]);
+				const count = await budget.remove(`WITH locked AS MATERIALIZED (
+					SELECT topic, caller_floor FROM ${seqTable}
+					 WHERE topic = $1 FOR UPDATE SKIP LOCKED
+				), expired AS (
+					SELECT r.${pkCol} FROM ${table} r JOIN locked l ON l.topic = r.topic
+					 WHERE r.topic = $1 AND r.seq <= $2
+					 ORDER BY r.seq LIMIT $3 FOR UPDATE OF r SKIP LOCKED
+				), removed_replay AS (
+					DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}
+					RETURNING r.topic, r.seq
+				), raised AS (
+					UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
+					  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
+					        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
+					 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
+				) SELECT 1 FROM removed_replay`, [topic, cutoff.rows[0].seq, limit]);
 				if (count < limit) { complete = true; break; }
 			}
 			cleanupTopic = topic;
@@ -581,7 +605,7 @@ export function createReplay(client, options = {}) {
 		try {
 			await client.query({
 				name: 'replay_caller_trim_' + table,
-				text: `WITH owner AS (
+				text: `WITH owner AS MATERIALIZED (
 					SELECT topic FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NOT NULL FOR UPDATE
 				), cutoff AS (
 					SELECT r.seq FROM ${table} r JOIN owner o USING (topic)
@@ -1047,10 +1071,28 @@ export function createReplay(client, options = {}) {
 			// deployment is unaffected - no topic carries the prefix, so the null
 			// scope still matches all of them.
 			const scope = tenantTopicSql(tenantId, 2);
+			const scopedOnR = scope.sql.replace(/\btopic\b/g, 'r.topic');
 			return withBreaker(b, async () => {
 				await ensureTable();
+				// Lock every affected topic's sequence row in deterministic topic order
+				// before deleting event rows, matching publish and trimCallerTopic so
+				// concurrent caller-numbered publishes and erasures cannot deadlock.
 				const res = await client.query(
-					retainFloor(`DELETE FROM ${table} WHERE user_id = $1 AND ${scope.sql}`, true),
+					`WITH locked AS MATERIALIZED (
+						SELECT s.topic, s.caller_floor FROM ${seqTable} s
+						 WHERE s.topic IN (SELECT DISTINCT topic FROM ${table} WHERE user_id = $1 AND ${scope.sql})
+						 ORDER BY s.topic FOR UPDATE
+					), removed_replay AS (
+						DELETE FROM ${table} r
+						 WHERE r.user_id = $1 AND ${scopedOnR}
+						   AND (r.topic IN (SELECT topic FROM locked) OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = r.topic))
+						 RETURNING r.topic, r.seq
+					), raised AS (
+						UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
+						  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
+						        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
+						 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
+					) SELECT count(*)::bigint AS removed FROM removed_replay`,
 					[userId, scope.value]
 				);
 				return Number(res.rows[0]?.removed) || 0;

@@ -1214,6 +1214,55 @@ export function mockPgClient(options = {}) {
 			return { rows: [{ epoch: String(epochCounters.get(topic)) }], rowCount: 1 };
 		}
 
+		if (sql.startsWith('WITH candidates AS MATERIALIZED (') && sql.includes('removed_replay AS (') && sql.includes('created_at <')) {
+			const cutoff = now() - Number(values[0]) * 1000;
+			const limit = Number(values[1]);
+			const eligible = rows.filter(row => row.created_at.getTime() < cutoff)
+				.sort((a, b) => a.created_at - b.created_at).slice(0, limit);
+			const selected = new Set(eligible);
+			for (const row of eligible) {
+				if (callerFloors.has(row.topic)) callerFloors.set(row.topic, Math.max(callerFloors.get(row.topic), row.seq));
+			}
+			rows = rows.filter(row => !selected.has(row));
+			return { rows: [], rowCount: eligible.length };
+		}
+		if (sql.startsWith('WITH locked AS MATERIALIZED (') && sql.includes('removed_replay AS (')) {
+			if (sql.includes('r.seq <= $2')) {
+				const topic = values[0];
+				const cutoff = Number(values[1]);
+				const limit = Number(values[2]);
+				const eligible = rows.filter(row => row.topic === topic && row.seq <= cutoff)
+					.sort((a, b) => a.seq - b.seq).slice(0, limit);
+				const selected = new Set(eligible);
+				for (const row of eligible) {
+					if (callerFloors.has(row.topic)) callerFloors.set(row.topic, Math.max(callerFloors.get(row.topic), row.seq));
+				}
+				rows = rows.filter(row => !selected.has(row));
+				return { rows: [], rowCount: eligible.length };
+			}
+			if (sql.includes('r.user_id = $1')) {
+				const userId = values[0];
+				const scopedEq = sql.includes('left(r.topic, char_length($2)) = $2');
+				const scopedNe = sql.includes('left(r.topic, char_length($2)) <> $2');
+				const prefix = values[1];
+				const inScope = (r) => {
+					if (!scopedEq && !scopedNe) return true;
+					const t = r.topic;
+					if (typeof t !== 'string' || typeof prefix !== 'string') return false;
+					return scopedEq ? t.startsWith(prefix) : !t.startsWith(prefix);
+				};
+				let count = 0;
+				for (let i = rows.length - 1; i >= 0; i--) {
+					if (rows[i].user_id === userId && inScope(rows[i])) {
+						const removed = rows[i];
+						if (callerFloors.has(removed.topic)) callerFloors.set(removed.topic, Math.max(callerFloors.get(removed.topic), removed.seq));
+						rows.splice(i, 1);
+						count++;
+					}
+				}
+				return { rows: [{ removed: String(count) }], rowCount: 1 };
+			}
+		}
 		if (sql.startsWith('WITH removed_replay AS (')) {
 			const inner = sql.slice('WITH removed_replay AS ('.length, sql.indexOf(' RETURNING topic, seq), raised AS'));
 			const before = rows.slice();

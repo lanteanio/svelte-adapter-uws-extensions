@@ -925,4 +925,62 @@ describe('postgres replay (integration)', () => {
 			}
 		});
 	});
+
+	describe('caller-numbered concurrency and lock ordering', () => {
+		it('runs concurrent caller-numbered publishes, size trims, TTL sweeps and purgeUser without deadlocks', async () => {
+			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
+			const breaker = createCircuitBreaker({ failureThreshold: 10 });
+			const r = createReplay(client, {
+				table: TABLE,
+				size: 3,
+				ttl: 1,
+				cleanupInterval: 50,
+				breaker,
+				forgetUserId: ({ data }) => data?.author
+			});
+			const errors = [];
+			try {
+				await r.ready();
+				// Seed two caller-numbered topics with old rows so TTL expiry, size trim
+				// and purgeUser contend with live caller-numbered publishes and trimCallerTopic.
+				for (const topic of ['alpha', 'beta']) {
+					for (let s = 10; s <= 50; s += 10) {
+						await r.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
+					}
+				}
+				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '10 seconds' WHERE seq <= 30`);
+
+				const publishers = ['alpha', 'beta'].map(async (topic) => {
+					for (let s = 60; s <= 180; s += 10) {
+						try {
+							await r.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
+						} catch (err) {
+							errors.push(err);
+						}
+					}
+				});
+				const purgers = Array.from({ length: 12 }, async () => {
+					try {
+						await r.purgeUser(null, 'u1');
+					} catch (err) {
+						errors.push(err);
+					}
+				});
+				await Promise.all([...publishers, ...purgers]);
+				await r.purgeUser(null, 'u1');
+				expect(errors).toEqual([]);
+				expect(breaker.failures).toBe(0);
+
+				for (const topic of ['alpha', 'beta']) {
+					const snap = await r.read(topic, 0);
+					expect(snap.seq).toBe(180);
+					expect(snap.complete).toBe(false);
+					expect(snap.events.every((e) => e.data?.author !== 'u1')).toBe(true);
+				}
+			} finally {
+				r.destroy();
+				breaker.destroy();
+			}
+		});
+	});
 });

@@ -23,14 +23,16 @@ end
 
 export const ALLOCATE_SEQUENCE = `
 local seqText
+local seqNum
 if given ~= '' then
   seqText = given
-  if not floor then redis.call('set', stateKey, 'f:' .. string.format('%.0f', tonumber(given) - 1)) end
+  seqNum = tonumber(given)
+  if not floor then redis.call('set', stateKey, 'f:' .. string.format('%.0f', seqNum - 1)) end
   redis.call('set', seqKey, given)
 else
   if state ~= 'c' then redis.call('set', stateKey, 'c') end
-  redis.call('incr', seqKey)
-  seqText = redis.call('get', seqKey)
+  seqNum = redis.call('incr', seqKey)
+  seqText = seqNum < 9007199254740992 and string.format('%.0f', seqNum) or redis.call('get', seqKey)
 end
 `;
 
