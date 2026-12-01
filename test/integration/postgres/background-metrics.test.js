@@ -79,7 +79,7 @@ describe('PostgreSQL background queue metrics', () => {
 		const [stale] = await local.claim('work', { visibilityTimeoutMs: 30000 });
 		// Expire only the server lease. This worker still has a live local metric
 		// observation and must not credit it for another generation's mutation.
-		await client.query(`UPDATE ${JOBS} SET claimed_until = now() - interval '1 second'`);
+		await client.query(`UPDATE ${JOBS} SET claimed_at = now() - interval '2 seconds', claimed_until = now() - interval '1 second'`);
 		const [winner] = await remote.claim('work');
 		expect(await local.fail([winner, stale])).toBe(1);
 		expect(gauge(metrics, 'inflight', 'job')).toBe(0);
