@@ -454,17 +454,28 @@ describe('a room withdrawn while its authorization is parked', () => {
 		expect(positions(platform)).toEqual([]);
 	});
 
-	it.each(authorizationPaths)('%s admits a socket that keeps the room, or holds it again, when authorization resolves', async (_label, start) => {
+	it.each(authorizationPaths)('%s follows the installed peer when an authorization overlaps a raw base rejoin', async (_label, start, refused) => {
 		for (const regrant of [false, true]) {
-			const { cursor, platform, ws } = setup();
-			platform.subscribe(ws, 'board');
-			const auth = parkAuthorization(platform);
-			const outcome = settle(start(cursor, ws, platform));
-			await auth.entered;
-			if (regrant) { platform.unsubscribe(ws, 'board'); platform.subscribe(ws, 'board'); }
-			auth.release();
-			expect(await outcome).toEqual({ value: undefined });
-			expect(ws.isSubscribed('__cursor:board')).toBe(true);
+			async function check(cursor) {
+				const ws = mockWs({ id: 'viewer' }), platform = mockPlatform();
+				platform.subscribe(ws, 'board');
+				const auth = parkAuthorization(platform);
+				const outcome = settle(start(cursor, ws, platform));
+				await auth.entered;
+				// These mock platform operations perform direct tracked membership
+				// changes. A separately authorized public-lane rejoin is tested above.
+				if (regrant) { platform.unsubscribe(ws, 'board'); platform.subscribe(ws, 'board'); }
+				auth.release();
+				return { result: await outcome, tap: ws.isSubscribed('__cursor:board') };
+			}
+			const expected = regrant && typeof managedSubscribe === 'function'
+				? { result: refused, tap: false }
+				: { result: { value: undefined }, tap: true };
+			if (typeof managedSubscribe === 'function') {
+				const memory = createMemoryCursor({ binary: false });
+				try { expect(await check(memory)).toEqual(expected); } finally { memory.clear(); }
+			}
+			expect(await check(setup().cursor)).toEqual(expected);
 		}
 	});
 });
