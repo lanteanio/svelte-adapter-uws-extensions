@@ -466,7 +466,10 @@ describe('a room withdrawn while its authorization is parked', () => {
 				// changes. A separately authorized public-lane rejoin is tested above.
 				if (regrant) { platform.unsubscribe(ws, 'board'); platform.subscribe(ws, 'board'); }
 				auth.release();
-				return { result: await outcome, tap: ws.isSubscribed('__cursor:board') };
+				const answer = await outcome;
+				// null and undefined both allow a subscribe hook in the adapter contract.
+				const result = answer.value === null ? { value: undefined } : answer;
+				return { result, tap: ws.isSubscribed('__cursor:board') };
 			}
 			const expected = regrant && typeof managedSubscribe === 'function'
 				? { result: refused, tap: false }
