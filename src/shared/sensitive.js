@@ -227,34 +227,39 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 
 	const addressField = typeof propertyName === 'string' &&
 		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
-	// A Redis or Valkey Lua error (EVAL/EVALSHA on 6.2 or 7+, or Functions)
-	// carries a `@<chunk>:<line>` source marker. Strip only fixed framing so
-	// WHATWG control-byte stripping still spans newlines in the remainder, and
-	// never split out a trailing `, on @<chunk>:<line>.` when the detail leaves
-	// a URL authority or query password open or spans a credential across lines.
+	// Preserve Redis/Valkey Lua source markers (6.2 EVAL, 7+ EVAL/FCALL, and
+	// compile errors) without weakening URL or ioredis credential boundaries:
+	// a framing split is allowed only when the scanner's own authority, query,
+	// and prose-label rules show no credential can span the boundary.
 	if (!addressField && !insideLuaReport) {
-		const prefix = url.includes('@')
-			? /^((?:[\w.]*Error: )?ERR (?:Error running script \(call to f_[\da-f]{40}\): @user_script:\d+: |Error compiling (?:script \(new function\)|function): @[A-Za-z0-9_]+:\d+: ))/.exec(url)
-			: null;
-		if (prefix) return prefix[1] + redactConnectionUrl(url.slice(prefix[1].length), undefined, true);
-		if (url.includes(', on @')) {
-			const frame = /^((?:[\w.]*Error: )?ERR @?([A-Za-z0-9_]+):\d+: )([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @\2:\d+\.)(?=$|\r?\n)/.exec(url);
+		const prefix = /^((?:[\w.]*Error: )?ERR Error (?:running script \(call to f_[\da-f]{40}\): @user_script:\d+: (?:user_script:\d+: )?|compiling (?:script \(new function\)|function): @?[A-Za-z0-9_]+:\d+: ))/.exec(url);
+		if (prefix) {
+			const head = prefix[1];
+			const rest = url.slice(head.length);
+			if (canStripLuaHeader(head, rest, head.includes('Error compiling '))) {
+				return head + redactConnectionUrl(rest, undefined, true);
+			}
+		} else if (url.includes(', on @')) {
+			const frame = /^((?:[\w.]*Error: )?[A-Z][A-Z0-9_]+ (?:@?[A-Za-z0-9_]+:\d+: )?)([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @[A-Za-z0-9_]+:\d+\.)(?=$|\r?\n)/.exec(url);
 			if (frame) {
-				const detail = frame[3];
+				const head = frame[1];
+				const detail = frame[2];
+				const trailer = frame[3];
 				const tail = url.slice(frame[0].length);
-				const safeDetail = redactConnectionUrl(detail, undefined, true);
-				const safeTail = redactConnectionUrl(tail, undefined, true);
-				const openAuthority = /(?:^|[\s('"=,;{<>|])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#@]*$/.test(detail.replaceAll('\t', ''));
-				const openQueryPassword = redactConnectionUrl(detail + 'probe&x=1', undefined, true) !== safeDetail + 'probe&x=1';
-				const crossesNewline = tail.length > 0 && redactConnectionUrl(detail + tail, undefined, true) !== safeDetail + safeTail;
-				if (!openAuthority && !openQueryPassword && !crossesNewline) {
-					return frame[1] + safeDetail + frame[4] + safeTail;
+				const safeTail = tail.length > 0 ? redactConnectionUrl(tail, undefined, true) : '';
+				if (canStripLuaHeader(head, detail, false) && canSplitLuaTrailer(detail, trailer, tail, safeTail)) {
+					return head + redactConnectionUrl(detail, undefined, true) + trailer + safeTail;
 				}
 			}
-		}
-		if (url.includes('ERR @')) {
-			const fnPrefix = /^((?:[\w.]*Error: )?ERR @[A-Za-z0-9_]+:\d+: )/.exec(url);
-			if (fnPrefix) return fnPrefix[1] + redactConnectionUrl(url.slice(fnPrefix[1].length), undefined, true);
+		} else if (url.includes(' @')) {
+			const fnPrefix = /^((?:[\w.]*Error: )?[A-Z][A-Z0-9_]+ @[A-Za-z0-9_]+:\d+: )/.exec(url);
+			if (fnPrefix) {
+				const head = fnPrefix[1];
+				const rest = url.slice(head.length);
+				if (canStripLuaHeader(head, rest, false)) {
+					return head + redactConnectionUrl(rest, undefined, true);
+				}
+			}
 		}
 	}
 
@@ -394,6 +399,120 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		cursor = originalEnd;
 	}
 	return result + url.slice(cursor);
+}
+
+/** @param {string} text */
+function stripUrlControls(text) {
+	return /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
+}
+
+/**
+ * Verify that stripping a colon-bearing Lua error header before `rest` cannot
+ * expose a bare ioredis credential (`<secret>@host`, `@host?password=`) or a
+ * query password that the header's own `@` marker would have activated.
+ * @param {string} head
+ * @param {string} rest
+ * @param {boolean} isCompile
+ */
+function canStripLuaHeader(head, rest, isCompile) {
+	if (!head.includes(':')) return true;
+	const scanRest = stripUrlControls(rest);
+	let authEnd = 0;
+	let lastAt = -1;
+	while (authEnd < scanRest.length && !'/#?'.includes(scanRest[authEnd])) {
+		if (scanRest[authEnd] === '@') lastAt = authEnd;
+		authEnd++;
+	}
+	if (lastAt !== -1 && /[^\s/?#]/.test(scanRest[lastAt + 1] ?? '')) {
+		let wordBeforeAt = lastAt;
+		while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
+		const beforeWord = scanRest.slice(0, wordBeforeAt);
+		const hasEarlierAt = beforeWord.includes('@');
+		const separateAddress = !hasEarlierAt && scanRest.slice(wordBeforeAt, lastAt).includes(':');
+		const mailHost = !hasEarlierAt && lastAt > wordBeforeAt && /^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
+		const hasProseBefore = /\S/.test(beforeWord);
+		const compileNearAt = isCompile && /^[^\r\n:@?]+ near '@'$/.test(scanRest);
+		if (!(separateAddress || (mailHost && hasProseBefore) || compileNearAt)) return false;
+	}
+	if (rest.includes('?') && redactConnectionUrl('x://h/ ' + rest, undefined, true).slice(7) !== redactConnectionUrl('_ ' + rest, undefined, true).slice(2)) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Use the scanner's exact authority, query and socket-path rules to verify that
+ * splitting out a trailing ` script: <id>, on @<chunk>:<line>.` cannot hide an
+ * unclosed URL/bare authority, an open query, or a cross-newline credential.
+ * @param {string} detail
+ * @param {string} trailer
+ * @param {string} tail
+ * @param {string} safeTail
+ */
+function canSplitLuaTrailer(detail, trailer, tail, safeTail) {
+	const scan = stripUrlControls(detail);
+	let token = 0, lastColon = -1, lastQuestion = -1;
+	let active = false, query = false, fragment = false, pendingQuery = false;
+	let socketPath = false, socketQuery = false;
+	let authorityEnd = -1, lastAt = -1;
+	for (let i = 0; i < scan.length; i++) {
+		const char = scan[i];
+		const scheme = char === ':' && scan.startsWith('//', i + 1);
+		const relative = char === '/' && scan[i + 1] === '/' && (i === token || scan[i - 1] === '[');
+		if (char === '/' && i === token && !relative) socketPath = true;
+		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
+			? scan.slice(token, i) : null;
+		const bare = name !== null && /^[^:/?#\s]*$/.test(name);
+		if (char === ':') lastColon = i;
+		if (scheme || relative || bare) {
+			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
+			if (start >= authorityEnd) {
+				authorityEnd = start;
+				lastAt = -1;
+				while (authorityEnd < scan.length && !'/#?'.includes(scan[authorityEnd])) {
+					if (scan[authorityEnd] === '@') lastAt = authorityEnd;
+					authorityEnd++;
+				}
+			}
+			if ((scheme || relative) && authorityEnd === scan.length) return false;
+			if (bare && authorityEnd === scan.length) {
+				if (lastAt < start) return false;
+				const host = scan.slice(lastAt + 1, authorityEnd);
+				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !/^(?:\[[\da-f:.]+\]|localhost|[\w-]+\.[\w.-]+)(?::\d+)?$/i.test(host)) {
+					return false;
+				}
+			}
+			if (scheme || relative || (lastAt >= start && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
+				active = true;
+				pendingQuery = true;
+				fragment = false;
+				if (scheme || relative) socketPath = false;
+			}
+		}
+		if (char === '?') {
+			const address = lastQuestion < token ? scan.slice(token, i) : '';
+			if (socketPath) { socketQuery = true; socketPath = false; }
+			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&=\s]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+				active = true;
+				pendingQuery = true;
+				fragment = false;
+			}
+			lastQuestion = i;
+		}
+		if (/[\s('"=,;{<>|]/.test(char)) token = i + 1;
+		if (!active) continue;
+		if (char === '#') { fragment = true; query = false; pendingQuery = false; }
+		else if (char === '?' && (!query || pendingQuery) && !fragment) { query = true; pendingQuery = false; }
+	}
+	if (query || socketQuery) return false;
+	if (tail.length > 0) {
+		const scanTail = stripUrlControls(tail);
+		const firstSep = scanTail.search(/[/?#]/);
+		if ((firstSep === -1 ? scanTail : scanTail.slice(0, firstSep)).includes('@')) return false;
+		if (redactConnectionUrl('x://h/ ' + tail, undefined, true) !== 'x://h/ ' + safeTail) return false;
+		if (socketPath && redactConnectionUrl('/s ' + tail, undefined, true) !== '/s ' + safeTail) return false;
+	}
+	return true;
 }
 
 /** @param {string} key */

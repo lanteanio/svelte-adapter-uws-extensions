@@ -291,26 +291,41 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	// Redis 6.2 EVAL/EVALSHA runtime error format.
 	const legacyHead = `ERR Error running script (call to f_${sha}): @user_script:1: `;
 	expect(redactConnectionUrl(legacyHead + 'user_script:1: attempt to index nil')).toBe(legacyHead + 'user_script:1: attempt to index nil');
+	expect(redactConnectionUrl(legacyHead + 'user_script:1: contact ops@example.org')).toBe(legacyHead + 'user_script:1: contact ops@example.org');
 	expect(redactConnectionUrl('ReplyError: ' + legacyHead + 'attempt to index nil')).toBe('ReplyError: ' + legacyHead + 'attempt to index nil');
 	const legacyWithCred = redactConnectionUrl('ReplyError: ' + legacyHead + 'connect redis://worker:credential@cache.internal/0\n    at eval (redis://app:secret@cache/0)');
 	expect(legacyWithCred).toContain(legacyHead);
 	expect(legacyWithCred).not.toContain('credential');
 	expect(legacyWithCred).not.toContain('secret');
 
-	// Redis 7+ / Valkey Functions runtime and compile error formats.
+	// Redis 7+ / Valkey EVAL/FCALL runtime, redis.call(), cross-chunk and compile error formats.
 	for (const fnErr of [
 		'ERR mylib:12: bad argument script: my_fn, on @mylib:12.',
 		'ERR @mylib:12: bad argument script: my_fn, on @mylib:12.',
+		'ERR @mylib:1: contact ops@example.org',
 		'ERR user_function:7: invalid state script: run_task, on @user_function:7.',
 		'ReplyError: ERR @mylib:12: bad argument',
-		"ERR Error compiling function: @user_function:3: unexpected symbol near '='"
+		`ERR wrong number of arguments for 'set' command script: ${sha}, on @user_script:1.`,
+		`ReplyError: ERR wrong number of arguments for 'set' command script: ${sha}, on @user_script:1.`,
+		`WRONGTYPE Operation against a key holding the wrong kind of value script: ${sha}, on @user_script:1.`,
+		`ReplyError: WRONGTYPE Operation against a key holding the wrong kind of value script: ${sha}, on @user_script:1.`,
+		`NOPERM this user has no permissions to run the 'set' command script: my_fn, on @user_function:3.`,
+		`ERR boom script: ${sha}, on @user_script:1.`,
+		`ERR user_script:12: attempt to access undeclared variable script: ${sha}, on @enable_strict_lua:8.`,
+		'ERR user_function:5: bad argument script: my_fn, on @mylib:5.',
+		"ERR Error compiling function: @user_function:3: unexpected symbol near '='",
+		"ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'",
+		"ReplyError: ERR Error compiling script (new function): user_script:1: unexpected symbol near '@'",
+		"ERR Error compiling function: user_function:3: unexpected symbol near '@'"
 	]) {
-		expect(redactConnectionUrl(fnErr)).toBe(fnErr);
+		expect(redactConnectionUrl(fnErr), fnErr).toBe(fnErr);
 	}
 	const fnWithCred = redactConnectionUrl('ReplyError: ERR @mylib:12: connect redis://worker:credential@cache.internal/0 script: my_fn, on @mylib:12.');
 	expect(fnWithCred).toBe('ReplyError: ERR @mylib:12: connect redis://worker:***@cache.internal/0 script: my_fn, on @mylib:12.');
+	const jsonDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/user:credential@host"} script: ${sha}, on @user_script:1.`;
+	expect(redactConnectionUrl(jsonDetail)).toBe(`ERR user_script:1: {"dsn":"redis://user:***@host"} script: ${sha}, on @user_script:1.`);
 
-	// Lua framing must never allow credential smuggling across newlines or open URLs/queries.
+	// Lua framing must never allow credential smuggling across authority, query, header or newline boundaries.
 	for (const smuggled of [
 		'ERR @mylib:1: redis://user:credential\nsuffix@host/app',
 		`ERR Error running script (call to f_${sha}): @user_script:1: redis://user:credential\nsuffix@host/app`,
@@ -322,7 +337,41 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		`ERR user_script:1: redis://app:credential script: ${sha}, on @user_script:1.\n@cache.internal/0`,
 		`ERR user_script:1: redis:/\t/app:credential script: ${sha}, on @user_script:1.`,
 		`ERR user_script:1: redis://host/app?password=credential script: suffix, on @user_script:1.`,
-		`ERR Error running script (call to f_${sha}): @user_script:1: redis://app:credential script: suffix, on @localhost:6379.`
+		`ERR Error running script (call to f_${sha}): @user_script:1: redis://app:credential script: suffix, on @localhost:6379.`,
+		// Bare user:pass / :pass, @ in password, bracket/tab/non-RFC scheme open authorities.
+		'ERR user_script:1: app:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: :credential script: suffix, on @user_script:1.',
+		'ERR @mylib:1: app:credential script: suffix, on @mylib:1.',
+		'ERR user_script:1: redis://user:p@credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: //user:p@credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: postgres://user:p@credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: [//user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: foo\t[//user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: connect:\tredis://user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: [redis://user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: foo:redis://user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: ://user:credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: my_proto://user:credential script: suffix, on @user_script:1.',
+		// Cross-newline credentials and query passwords anchored by frame[3].
+		'ERR user_script:1: ok script: credential, on @user_script:1.\n@cache.internal/0',
+		'ERR user_script:1: ok script: credential, on @user_script:1.\r\n@cache.internal/0',
+		'ERR user_script:1: credential@cache.example script: suffix, on @user_script:1.\n@cache.internal/0',
+		'ERR user_script:1: ok script: abc, on @user_script:1.\n@cache.internal/0?password=credential&x=1',
+		'ERR user_script:1:  script: abc, on @user_script:1.\n?password=credential&x=1',
+		'ERR user_script:1: failed  script: abc, on @user_script:1.\n?password=credential&x=1',
+		'ERR user_script:1: x@y script: abc, on @user_script:1.\n?password=credential&x=1',
+		'ERR user_script:1: redis://host/app#frag script: abc, on @user_script:1.\n?password=credential&x=1',
+		// Immediate bare credentials and query passwords after colon-bearing Lua headers.
+		'ERR @mylib:1: credential@cache.example',
+		'ERR Error compiling function: @user_function:3: credential@cache.example',
+		`ERR Error running script (call to f_${sha}): @user_script:1: credential@cache.example`,
+		'ERR Error compiling script (new function): @user_script:1: credential@cache.example',
+		'ERR @mylib:1: @cache.internal/0?password=credential&x=1',
+		`ERR Error running script (call to f_${sha}): @user_script:1: @cache.internal/0?password=credential&x=1`,
+		'ERR Error compiling function: @user_function:3: @cache.internal/0?password=credential&x=1',
+		'ERR Error compiling script (new function): user_script:1: failed \n@cache.internal/0?password=credential&x=1',
+		'ERR user_script:1: worker:p@credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: credential@cache.example script: suffix, on @user_script:1.'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
