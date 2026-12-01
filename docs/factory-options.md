@@ -13,3 +13,21 @@ Every factory checks its options when it is called, on the same terms as the ada
 - **Lifetimes Redis receives as an expiry are whole milliseconds** (whole seconds where Redis takes seconds). Redis refuses a fractional PX or EXPIRE argument, so a value such as `ttlMs: 1500.5` used to fail every write that set it. The rate limiters round their expiries up instead, so a fractional interval or block works there.
 
 TypeScript declarations list each factory's accepted keys; the checks give a JavaScript caller the same answer at startup.
+
+## Redis plugin capacity
+
+### Redis presence grace and capacity
+
+`createPresence` accepts `grace` in milliseconds and defaults to immediate leave. Export `presence.hooks.close` or forward the full close context to it. During the window, a keyed member's last owning instance renews its Redis field. The same key can reconnect on any worker without a leave/join pair, provided the hold survives until the reconnect. `presence.releaseHeld(topic, key)` returns true when this instance ends an existing hold. A live participant or an absent hold returns false.
+
+The published `0.6.0-next.97` peer holds closes with codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the client requested leave. When the peer exports `mayHoldAfterClose` from `svelte-adapter-uws/connection`, that public function decides. The next.98 contract also holds a 1013 tagged by the runtime for recovery. Explicit leave, unsubscribe and user erasure end presence immediately. Anonymous identities leave on close.
+
+`maxConnections` defaults to 1,000,000 per presence instance. Each live participant connection occupies one slot. After it disconnects, each held room entry occupies one slot. A new participant displaces the oldest hold first, then the oldest live participant. Supplying `maxTopics` emits an in-memory-only warning because a shared Redis room can still have members on other workers.
+
+### Redis cursor capacity
+
+`createCursor` accepts `maxConnections` for local cursor identities and `maxTopics` for local rooms containing movers. Each defaults to 1,000,000 per cursor instance. On pressure, the oldest identity releases its positions and viewport reports, or the oldest mover room releases this instance's positions. Peer-owned cursors in the room survive. An evicted socket that still holds its native tap can observe the room and gets a new identity on its next move.
+
+### Redis rate limiter eviction options
+
+Supplying `maxBuckets`, `evictionSample` or `onEvict` to `createRateLimit` emits a specific in-memory-only warning once per option. Expiry and the Redis server's memory policy control the shared bucket keyspace. Other workers can cause server eviction, so the Redis limiter cannot supply an authoritative per-instance eviction callback.

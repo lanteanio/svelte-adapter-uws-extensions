@@ -743,6 +743,8 @@ export function createCursor(client, options = {}) {
 		},
 		watchedTopics: () => topicMembers.keys(),
 		recoverTopic(topic, cursors, platform) {
+			// A close or a collected watcher may have released the room during the Redis read.
+			if (!hasLocalInterest(topic, platform)) { roster.drop(topic); return; }
 			const catalog = cursors.map(({ key, user }) => ({ key, user }));
 			const positions = cursors.map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);

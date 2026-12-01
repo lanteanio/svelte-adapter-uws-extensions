@@ -4,6 +4,7 @@ import { createPresence as memoryPresence } from 'svelte-adapter-uws/plugins/pre
 import { createCursor } from '../../src/redis/cursor.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
+import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -86,11 +87,15 @@ describe('per-instance plugin capacity', () => {
 	});
 
 	it('preserves a native cursor watcher when its identity is displaced', async () => {
-		const c = track(createCursor(mockRedisClient(), { maxConnections: 1, binary: false, snapshotIntervalMs: 0 }));
+		const c = track(createCursor(mockRedisClient(), { maxConnections: 1, binary: false, snapshotIntervalMs: 0, throttle: 0, topicThrottle: 0 }));
 		const p = mockPlatform(), first = mockWs({ id: 'first' });
 		await c.attach(first, 'room', p);
 		c.update(first, 'room', { x: 1 }, p);
-		const oldKey = (await c.list('room'))[0].key;
+		const oldKey = await vi.waitFor(async () => {
+			const rows = await c.list('room');
+			expect(rows).toHaveLength(1);
+			return rows[0].key;
+		});
 		c.update(mockWs({ id: 'next' }), 'other', { x: 2 }, p);
 		expect(first.isSubscribed('__cursor:room')).toBe(true);
 		c.update(first, 'room', { x: 3 }, p);
@@ -124,21 +129,31 @@ describe('per-instance plugin capacity', () => {
 		expect(platform.published.filter(row => row.event === 'join').map(row => row.topic)).toEqual(Array(12).fill('__cursor:live'));
 	});
 
-	it('releases a collected observer from every room on a quiet worker', async () => {
-		let collect;
-		const tokens = new WeakMap();
+	it.each(['finalization', 'recovery'])('releases every room of a collected observer during %s', async mode => {
+		const collect = new WeakMap(), dead = new WeakSet(), unregister = vi.fn();
+		vi.stubGlobal('WeakRef', class extends WeakRef {
+			deref() { const target = super.deref(); return dead.has(target) ? undefined : target; }
+		});
 		vi.stubGlobal('FinalizationRegistry', class {
-			constructor(callback) { collect = callback; }
-			register(socket, token) { tokens.set(socket, token); }
-			unregister() { return true; }
+			constructor(cleanup) { this.cleanup = cleanup; }
+			register(socket, token) { collect.set(socket, () => this.cleanup(token)); }
+			unregister(token) { unregister(token); return true; }
 		});
 		try {
 			const client = mockRedisClient(), c = track(createCursor(client, { maxConnections: 1, binary: false }));
 			const platform = { ...mockPlatform(), subscribers: () => 0 };
+			const duplicate = vi.spyOn(client, 'duplicate');
 			const gone = mockWs({ id: 'gone' });
 			for (const topic of ['quiet', 'elsewhere']) await c.attach(gone, topic, platform);
 			await c.attach(mockWs({ id: 'next' }), 'live', platform);
-			collect(tokens.get(gone));
+			if (mode === 'finalization') collect.get(gone)();
+			else {
+				dead.add(gone);
+				const subscriber = duplicate.mock.results[0].value;
+				subscriber._listeners.get(SUBSCRIBER_RESTORING)();
+				subscriber._listeners.get(SUBSCRIBER_RESTORED)();
+				await vi.waitFor(() => expect(unregister).toHaveBeenCalled());
+			}
 			for (const room of ['quiet', 'elsewhere', 'live']) {
 				await client.redis.publish(client.key('cursor:events'), JSON.stringify({
 					instanceId: 'peer', topic: room, event: 'join', payload: { key: 'p', user: {} }
