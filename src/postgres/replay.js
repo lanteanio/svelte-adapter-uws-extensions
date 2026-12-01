@@ -589,9 +589,15 @@ export function createReplay(client, options = {}) {
 		try {
 			await client.query({
 				name: 'replay_trim_' + table,
-				text: `DELETE FROM ${table}
-				 WHERE topic = $1
-				   AND seq <= $2 AND EXISTS (SELECT 1 FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NULL)`,
+				text: `WITH stale AS (
+					SELECT ${pkCol} FROM ${table}
+					 WHERE topic = $1
+					   AND seq <= $2
+					   AND EXISTS (SELECT 1 FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NULL)
+					 ORDER BY seq
+					 FOR UPDATE SKIP LOCKED
+				)
+				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
 				values: [topic, cutoff]
 			});
 		} catch {
@@ -798,32 +804,15 @@ export function createReplay(client, options = {}) {
 						), counts AS MATERIALIZED (
 							SELECT topic, COUNT(*)::bigint AS n, min(epoch) AS epoch
 							  FROM input GROUP BY topic ORDER BY topic
-						), locked AS MATERIALIZED (
-							SELECT s.topic FROM ${seqTable} s
-							  JOIN counts c ON c.topic = s.topic
-							 ORDER BY s.topic FOR NO KEY UPDATE
-						), updated AS (
-							UPDATE ${seqTable} s SET seq = ${table}_next_seq(s.seq, s.caller_floor, NULL, c.n), last_used_at = now(),
-							       epoch = CASE WHEN s.vacant_until <= now() THEN CASE WHEN s.epoch = c.epoch THEN c.epoch % 4294967295 + 1 ELSE c.epoch END ELSE s.epoch END,
-							       vacant_until = NULL
-							  FROM counts c
-							  JOIN locked l ON l.topic = c.topic
-							 WHERE s.topic = c.topic
-							RETURNING s.topic, s.seq AS new_high, s.epoch, (s.seq = c.n) AS created
-						), inserted AS (
+						), bumped AS (
 							INSERT INTO ${seqTable} (topic, seq, epoch)
 							SELECT c.topic, c.n, c.epoch FROM counts c
-							 WHERE NOT EXISTS (SELECT 1 FROM updated u WHERE u.topic = c.topic)
 							 ORDER BY c.topic
 							ON CONFLICT (topic)
 							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, NULL, EXCLUDED.seq), last_used_at = now(),
 							                epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
 							                vacant_until = NULL
-							  RETURNING topic, seq AS new_high, epoch, (xmax = 0) AS created
-						), bumped AS (
-							SELECT topic, new_high, epoch, created FROM updated
-							UNION ALL
-							SELECT topic, new_high, epoch, created FROM inserted
+							  RETURNING topic, seq AS new_high, epoch
 						), numbered AS (
 							SELECT i.*, row_number() OVER (PARTITION BY i.topic ORDER BY i.ord) AS rn
 							  FROM input i
@@ -835,7 +824,8 @@ export function createReplay(client, options = {}) {
 							  JOIN counts c ON c.topic = n.topic
 							RETURNING topic, seq
 						)
-						SELECT topic, new_high, epoch, created FROM bumped`,
+						SELECT b.topic, b.new_high, b.epoch, (b.new_high = c.n) AS created
+						  FROM bumped b JOIN counts c ON c.topic = b.topic`,
 						values: [topics, events, payloads, userIds, epochs]
 					});
 				});

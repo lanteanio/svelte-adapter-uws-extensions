@@ -930,36 +930,49 @@ describe('postgres replay (integration)', () => {
 		it('cleans up expired idle counter-numbered topics without self-deadlocking between trimExpired and trimTopics', async () => {
 			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
 			const breaker = createCircuitBreaker({ failureThreshold: 10 });
-			const r = createReplay(client, {
-				table: TABLE,
-				size: 10,
-				ttl: 1,
-				cleanupInterval: 30,
-				breaker
-			});
+			// Seed and backdate with a cleanupInterval: 0 store BEFORE creating the
+			// scheduled store so Pass 0 deterministically runs trimExpired before trimTopics.
+			const seeder = createReplay(client, { table: TABLE, size: 10, cleanupInterval: 0 });
+			const handles = [];
+			let r;
 			try {
-				await r.ready();
+				await seeder.ready();
 				for (const topic of ['idle-a', 'idle-b']) {
-					for (let i = 0; i < 3; i++) await r.publish(platform, topic, 'e', { i });
+					for (let i = 0; i < 3; i++) await seeder.publish(platform, topic, 'e', { i });
 				}
-				// Make both counter-numbered topics simultaneously expired (for trimExpired)
-				// and idle (for trimTopics) so both policies target the same topics in one pass.
+				seeder.destroy();
 				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '10 seconds'`);
 				await client.query(`UPDATE ${TABLE}_seq SET last_used_at = now() - interval '10 seconds'`);
 
-				const deadline = Date.now() + 5000;
-				let remainingEvents = 1;
-				let remainingSeqs = 1;
-				while (Date.now() < deadline && (remainingEvents > 0 || remainingSeqs > 0)) {
-					await new Promise((resolve) => setTimeout(resolve, 40));
-					remainingEvents = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}`)).rows[0].n);
-					remainingSeqs = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n);
-				}
-				expect(remainingEvents).toBe(0);
-				expect(remainingSeqs).toBe(0);
+				setRuntimeEnv({ timers: {
+					set(cb, ms) { const handle = { cb, ms }; handles.push(handle); return handle; },
+					clear() {}
+				} });
+				r = createReplay(client, {
+					table: TABLE,
+					size: 10,
+					ttl: 1,
+					cleanupInterval: 1000,
+					breaker
+				});
+				await r.ready();
+				// Pass 0 runs policies in order: trimExpired -> trimSizes -> trimTopics -> trimVacancies.
+				// trimExpired deletes the expired rows while holding seqTable locks so trimTopics
+				// (on a separate connection with FOR UPDATE SKIP LOCKED) skips both topics instead
+				// of self-deadlocking on the uncommitted DELETE.
+				await handles[0].cb();
+				expect(Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}`)).rows[0].n)).toBe(0);
+				expect(Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n)).toBe(2);
+				expect(breaker.failures).toBe(0);
+
+				// Pass 1 runs trimTopics against the now-committed sequence rows and removes both idle topics.
+				await handles[handles.length - 1].cb();
+				expect(Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n)).toBe(0);
 				expect(breaker.failures).toBe(0);
 			} finally {
-				r.destroy();
+				seeder.destroy();
+				r?.destroy();
+				resetRuntimeEnv();
 				breaker.destroy();
 			}
 		});
@@ -967,44 +980,45 @@ describe('postgres replay (integration)', () => {
 		it('runs concurrent caller-numbered publishes, publishBatch, trimSizes, trimExpired and purgeUser without deadlocks', async () => {
 			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
 			const breaker = createCircuitBreaker({ failureThreshold: 10 });
-			// Seed an over-size caller-numbered topic using a larger-size store so
-			// trimSizes genuinely has excess rows to trim while live writers run.
-			const seeder = createReplay(client, { table: TABLE, size: 20, cleanupInterval: 0 });
-			const r = createReplay(client, {
+			// Seed all initial state with a cleanupInterval: 0 store BEFORE creating the
+			// scheduled store so trimSizes and trimExpired contend directly with live writers.
+			const seeder = createReplay(client, {
 				table: TABLE,
-				size: 5,
-				ttl: 60,
-				cleanupInterval: 40,
-				breaker,
+				size: 20,
+				cleanupInterval: 0,
 				forgetUserId: ({ data }) => data?.author
 			});
+			let r;
 			const errors = [];
 			try {
 				await seeder.ready();
 				for (let s = 10; s <= 100; s += 10) {
 					await seeder.publish(platform, 'gamma', 'e', { author: 'u2', s }, { seq: s });
 				}
-				seeder.destroy();
-
-				await r.ready();
-				// Seed rows within size (<= 5) and backdate them so trimExpired (not
-				// trimCallerTopic) deletes them: 'delta' receives no further publishes,
-				// proving trimExpired actually ran and advanced caller_floor.
 				for (const topic of ['alpha', 'beta']) {
 					for (let s = 10; s <= 40; s += 10) {
-						await r.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
+						await seeder.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
 					}
 				}
 				for (const s of [10, 20, 30]) {
-					await r.publish(platform, 'delta', 'e', { author: 'u2', s }, { seq: s });
+					await seeder.publish(platform, 'delta', 'e', { author: 'u2', s }, { seq: s });
 				}
-				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '120 seconds' WHERE topic IN ('alpha', 'beta', 'delta') AND seq <= 20`);
-
-				// Seed counter-numbered topics for concurrent publishBatch + purgeUser contention.
-				await r.publishBatch(platform, [
+				await seeder.publishBatch(platform, [
 					{ topic: 'z-counter', event: 'e', data: { author: 'u1', n: 1 } },
 					{ topic: 'a-counter', event: 'e', data: { author: 'u1', n: 1 } }
 				]);
+				seeder.destroy();
+				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '120 seconds' WHERE topic IN ('alpha', 'beta', 'delta') AND seq <= 20`);
+
+				r = createReplay(client, {
+					table: TABLE,
+					size: 5,
+					ttl: 60,
+					cleanupInterval: 40,
+					breaker,
+					forgetUserId: ({ data }) => data?.author
+				});
+				await r.ready();
 
 				let writing = true;
 				const publishers = ['alpha', 'beta'].map(async (topic) => {
@@ -1020,8 +1034,11 @@ describe('postgres replay (integration)', () => {
 				const batcher = (async () => {
 					for (let i = 2; i <= 12; i++) {
 						try {
+							// Mix a brand-new topic with existing topics in unsorted order
+							// to exercise publishBatch's single ordered upsert under contention.
 							await r.publishBatch(platform, [
 								{ topic: 'z-counter', event: 'e', data: { author: i % 2 === 0 ? 'u1' : 'u2', i } },
+								{ topic: 'b-new-' + i, event: 'e', data: { author: 'u1', i } },
 								{ topic: 'a-counter', event: 'e', data: { author: i % 2 === 0 ? 'u1' : 'u2', i } }
 							]);
 						} catch (err) {
@@ -1078,7 +1095,7 @@ describe('postgres replay (integration)', () => {
 				}
 			} finally {
 				seeder.destroy();
-				r.destroy();
+				r?.destroy();
 				breaker.destroy();
 			}
 		});
