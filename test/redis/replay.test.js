@@ -1186,6 +1186,28 @@ describe('redis replay', () => {
 			});
 		});
 
+		it.each([false, true])('preserves a custom reconnect policy without replaying an unconfirmed command (Cluster %s)', async (cluster) => {
+			const inherited = { reconnectOnError: vi.fn((error) => error.action) };
+			let owned;
+			if (cluster) {
+				const duplicate = client.redis.duplicate.bind(client.redis);
+				client.redis.nodes = () => [];
+				client.redis.options = { redisOptions: inherited };
+				client.redis.duplicate = (_nodes, options) => { owned = options.redisOptions; return duplicate(); };
+			} else {
+				const duplicate = client.duplicate.bind(client);
+				client.redis.options = inherited;
+				client.duplicate = (options) => { owned = options; return duplicate(options); };
+			}
+			const store = createReplay(client, { durability: 'replicated' });
+			await store.publish(platform, 'chat', 'created', 1);
+			for (const [action, expected] of [[false, false], [true, true], [1, 1], [2, 1]]) {
+				const err = Object.assign(new Error('redis reply'), { action });
+				expect(owned.reconnectOnError(err)).toBe(expected);
+				expect(inherited.reconnectOnError).toHaveBeenLastCalledWith(err);
+			}
+		});
+
 		it('on a Redis Cluster duplicates the Cluster with node options of its own', async () => {
 			// A Cluster's node connections take their options from redisOptions,
 			// which a duplicate made through the client wrapper inherits unchanged.

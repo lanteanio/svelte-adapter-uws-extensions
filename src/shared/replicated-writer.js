@@ -131,8 +131,19 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	// command.
 	const deadline = timeoutMs + WAIT_DEADLINE_MARGIN_MS;
 	/** @type {Record<string, unknown>} */
-	const connectionOptions = { commandTimeout: deadline, autoResendUnfulfilledCommands: false, reconnectOnError: null };
-	const socketTimeout = onCluster ? shared.options?.redisOptions?.socketTimeout : shared.options?.socketTimeout;
+	const inherited = onCluster ? shared.options?.redisOptions : shared.options;
+	const reconnect = inherited?.reconnectOnError;
+	const connectionOptions = {
+		commandTimeout: deadline,
+		autoResendUnfulfilledCommands: false,
+		// In ioredis 2 reconnects AND repeats the command. Keep the requested
+		// reconnect, including ordinary 1/true results, and drop only the repeat.
+		reconnectOnError: typeof reconnect === 'function' ? function (error) {
+			const action = reconnect.call(this, error);
+			return action === 2 ? 1 : action;
+		} : null
+	};
+	const socketTimeout = inherited?.socketTimeout;
 	if (typeof socketTimeout === 'number' && socketTimeout > 0 && socketTimeout < deadline) connectionOptions.socketTimeout = deadline;
 
 	/** @type {any} */
