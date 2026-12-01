@@ -427,12 +427,22 @@ export function createTaskRunner(client, options = {}) {
 	const mCapacityRejected = m?.counter('tasks_enqueue_capacity_rejections_total', 'Task submissions refused by pending capacity', ['limit']);
 	function rejectCapacity(limit) {
 		mCapacityRejected?.inc({ limit });
+		background?.rejected();
 		throw new TaskEnqueueCapacityError(limit);
 	}
 	const mEnqueued = m?.counter('tasks_enqueued_total', 'Tasks enqueued', ['name']);
 	const mFenceLost = m?.counter('tasks_fence_lost_total', 'Attempts whose fence was taken over mid-run', ['name']);
 	const mIdemHit = m?.counter('tasks_idempotency_hits_total', 'Cached results returned without running');
 	const background = m ? createBackgroundMetrics(m, 'task') : null;
+	const pendingInputBytes = m?.gauge('tasks_pending_input_bytes', 'UTF-8 input bytes retained by pending tasks');
+	let lastReportedBytes = 0;
+	function reportPendingBytes(snapshot) {
+		const bytes = Number(snapshot?.input_bytes ?? 0);
+		// Each sampler contributes only its own table while it owns the lease.
+		// Releasing that contribution preserves other tables on this registry.
+		pendingInputBytes.inc(undefined, bytes - lastReportedBytes);
+		lastReportedBytes = bytes;
+	}
 
 	/** @type {Map<string, TaskRegistration>} */
 	const handlers = new Map();
@@ -450,10 +460,10 @@ export function createTaskRunner(client, options = {}) {
 
 	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes, capacity });
 	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
-		`SELECT count(*)::integer AS queued,
-		        extract(epoch from min(created_at)) * 1000 AS oldest,
+		`SELECT records AS queued, input_bytes,
+		        (SELECT extract(epoch from min(created_at)) * 1000 FROM ${table} WHERE status = 'pending') AS oldest,
 		        extract(epoch from clock_timestamp()) * 1000 AS observed
-		   FROM ${table} WHERE status = 'pending'`, sql.ensureTable, background) : null;
+		   FROM ${table}_pending WHERE scope = 'g'`, sql.ensureTable, background, reportPendingBytes) : null;
 
 	if (autoMigrate) sql.schema.ready().catch(() => {});
 

@@ -26,4 +26,5 @@ it('returns the stable capacity error, records bounded metric labels and emits o
 	expect(await service.pendingStats()).toMatchObject({ inputBytes: 4, pending: 1 });
 	expect(events).toHaveLength(1);
 	expect(metrics.serialize()).toContain('tasks_enqueue_capacity_rejections_total{limit="maxPendingBytes"} 2');
+	expect(metrics.serialize()).toContain('svelte_realtime_background_total{kind="task",result="rejected"} 2');
 });

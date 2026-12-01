@@ -1149,7 +1149,9 @@ export function mockPgClient(options = {}) {
 				? [...taskRows.values()].filter(row => row.status === 'pending')
 				: [...jobRows.values()].filter(row => row.claimed_at === null || row.claimed_until <= timestamp);
 			const oldest = pending.length ? Math.min(...pending.map(row => Number(row.created_at))) : null;
-			return { rows: [{ queued: pending.length, oldest, observed: timestamp }], rowCount: 1 };
+			const snapshot = { queued: pending.length, oldest, observed: timestamp };
+			if (sql.includes('input_bytes')) snapshot.input_bytes = pending.reduce((total, row) => total + pendingBytes(row), 0);
+			return { rows: [snapshot], rowCount: 1 };
 		}
 
 

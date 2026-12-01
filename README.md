@@ -2938,7 +2938,7 @@ CREATE INDEX IF NOT EXISTS idx_svti_tasks_terminal_updated
     ON svti_tasks (updated_at) WHERE status IN ('committed', 'failed');
 ```
 
-With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the deployment role before deploying. It adds the nullable trace and erasure columns, the user index, and the versioned CHECK constraints and indexes that `ready()` requires; the nullable columns alone do not pass readiness. `postgresMigrations({ store: 'tasks' })` lists the exact SQL; see [schema transitions and readiness](docs/postgres-support.md#schema-transitions-and-readiness). Old rows retain null trace context and erasure identity; backfill `user_id` from trusted application identity when historical task erasure is required.
+With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the deployment role before deploying. It adds the nullable trace and erasure columns, the user index, and the versioned CHECK constraints and indexes that `ready()` requires; the nullable columns alone do not pass readiness. `postgresMigrations({ store: 'tasks' })` lists the exact SQL; see [schema transitions and readiness](docs/postgres-support.md#schema-transitions-and-readiness). Old rows retain null trace context and erasure identity; backfill `user_id` from trusted application identity when historical task erasure is required. The [pending queue limits](MIGRATION.md#postgresql-task-enqueue-capacity) cover global and trusted identity counts, retained bytes, and capacity refusals.
 
 #### Options
 
@@ -2952,10 +2952,6 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 | `recoveryBatchSize` | `10` | Max rows reclaimed per sweep |
 | `dispatchInterval` | `5000` | ms between dispatch sweeps that claim `enqueue`d pending rows. 0 disables. |
 | `dispatchBatchSize` | `10` | Max pending rows claimed per dispatch sweep |
-| `maxPending` | `100000` | Maximum pending rows across the task table |
-| `maxPendingPerTenant` | `Infinity` | Maximum pending rows per trusted tenant, with one bucket for unstamped rows |
-| `maxPendingPerUser` | `Infinity` | Maximum pending rows per trusted tenant and user pair |
-| `maxPendingBytes` | `268435456` | Maximum UTF-8 bytes held by pending task inputs |
 | `awaitPollInterval` | `500` | ms between row reads while `await()` waits |
 | `awaitTimeout` | `60000` | ms after which `await()` rejects if the task is still not terminal. 0 = no timeout. |
 | `cleanupInterval` | `3600000` | Maximum jitter delay between bounded cleanup passes in ms. 0 disables; [retention limits](docs/postgres-retention.md). |
@@ -3095,8 +3091,6 @@ Use cases:
 - **HTTP handler returns 202 quickly**: `enqueue` and respond with the `taskId`. The client polls a status endpoint that reads the row.
 - **Cross-instance work distribution**: enqueue from a web tier; a worker tier with the handlers registered picks the row up via dispatch.
 - **Decoupling submission from result**: dispatch and recovery select only locally registered names before applying the batch limit. Unsupported rows keep their status, fence and attempt count, so a missing handler cannot repeatedly consume another worker's recovery slots.
-
-Both enqueue methods enforce all configured limits atomically across producers. Set the same limits on each replica. Use `forgetIdentity` to stamp authenticated tenant and user IDs. A full queue rejects new submissions with `TaskEnqueueCapacityError` (`code === 'TASK_ENQUEUE_CAPACITY'`), and its `limit` names the exhausted option. A matching live `enqueueOnce` receipt remains available. Claiming or removing a pending row releases its charges immediately. Use `await runner.pendingStats()` to read `pending`, `inputBytes` and `oldestAgeSeconds` for the whole table.
 
 The dispatch loop runs every `dispatchInterval` ms (default 5000) and claims up to `dispatchBatchSize` pending rows per sweep via `FOR UPDATE SKIP LOCKED`, taking the oldest row of each tenant scope before a second row of any scope, so one tenant's backlog does not delay the others ([fair dispatch](docs/task-workers.md#fair-dispatch-across-tenants)). Set `dispatchInterval: 0` to disable dispatch entirely (use only `run()` paths). Neither sweep queries for work when this runner has no registered handlers. Inspect stranded work with `list({ name, status: 'pending' })` or `list({ name, status: 'running' })` and `counts({ name })`; an expired `fenceExpiresAt` distinguishes abandoned running attempts. Restore or register the intended handler under its persisted name on a compatible worker to resume those same task IDs on the next sweep, without re-enqueueing or changing their input. A permanently removed handler requires an explicit operator retention decision; unrelated workers do not fail its rows.
 

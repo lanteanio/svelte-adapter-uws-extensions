@@ -6,7 +6,7 @@ import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
-const JOBS = 'svti_bg_jobs', TASKS = 'svti_bg_tasks', DLQ = 'svti_bg_dlq';
+const JOBS = 'svti_bg_jobs', TASKS = 'svti_bg_tasks', TASKS_B = 'svti_bg_tasks_b', DLQ = 'svti_bg_dlq';
 function gauge(m, suffix, kind) {
 	const prefix = `svelte_realtime_background_${suffix}{kind="${kind}"} `;
 	const line = m.serialize().split('\n').find(line => line.startsWith(prefix));
@@ -29,9 +29,9 @@ describe('PostgreSQL background queue metrics', () => {
 	});
 	afterEach(async () => {
 		for (const store of stores.splice(0)) store.destroy();
-		await client.query(`DROP TABLE IF EXISTS ${JOBS}, ${TASKS}, ${TASKS}_receipts, ${DLQ}, ${DLQ}_purges, ${DLQ}_scopes`);
+		await client.query(`DROP TABLE IF EXISTS ${JOBS}, ${TASKS}, ${TASKS}_receipts, ${TASKS}_pending, ${TASKS_B}, ${TASKS_B}_receipts, ${TASKS_B}_pending, ${DLQ}, ${DLQ}_purges, ${DLQ}_scopes`);
 		await client.query(`DROP FUNCTION IF EXISTS ${DLQ}_scopes_sync()`);
-		await forgetFixtureMigrations(client, [JOBS, TASKS, DLQ]);
+		await forgetFixtureMigrations(client, [JOBS, TASKS, TASKS_B, DLQ]);
 	});
 	afterAll(async () => { await client.end(); });
 
@@ -109,10 +109,28 @@ describe('PostgreSQL background queue metrics', () => {
 		tasks.register('queued', async () => 1);
 		await tasks.enqueue('queued', { input: 1 });
 		await until(() => gauge(m, 'queued', 'task') === 1);
+		expect(m.serialize()).toMatch(/^tasks_pending_input_bytes 1$/m);
 		tasks.register('failing', async () => { throw new Error('failed'); }, { retry: { maxAttempts: 2, backoff: () => 0 } });
 		await expect(tasks.run('failing')).rejects.toThrow('failed');
 		expect(m.serialize()).toContain('svelte_realtime_background_total{kind="task",result="error"} 2');
 		expect(gauge(m, 'retries_exhausted_total', 'task')).toBe(1);
+	});
+
+	it('removes only the released table from the retained byte count across a shared registry', async () => {
+		const metrics = createMetrics();
+		const options = { metrics, dispatchInterval: 0, recoveryInterval: 0, cleanupInterval: 0 };
+		const first = createTaskRunner(client, { ...options, table: TASKS });
+		const second = createTaskRunner(client, { ...options, table: TASKS_B });
+		stores.push(first, second);
+		for (const runner of [first, second]) runner.register('queued', async () => 1);
+		await first.enqueue('queued', { input: '\u00e9' });
+		await second.enqueue('queued', { input: 123 });
+		const reportsBytes = bytes => metrics.serialize().split('\n').includes('tasks_pending_input_bytes ' + bytes);
+		await until(() => reportsBytes(7));
+		first.destroy();
+		expect(reportsBytes(3)).toBe(true);
+		second.destroy();
+		expect(reportsBytes(0)).toBe(true);
 	});
 
 	it('hands durable DLQ sampling to another sampler without duplicate depth', async () => {
