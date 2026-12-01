@@ -4,6 +4,10 @@ import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
+/** Sequence authorities supported by this replay entry. */
+export declare const features: Readonly<{ callerSeq: true }>;
+export interface ReplayPublishOptions { seq?: number | bigint; }
+
 export interface PgReplayOptions {
 	/** Table name. @default 'svti_replay' */
 	table?: string;
@@ -145,7 +149,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * Publish a message through the buffer. Stores it in Postgres with a
 	 * sequence number, then calls platform.publish() as normal.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown): Promise<boolean>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
 
 	/**
 	 * Publish a burst of messages (one or more topics) through the buffer in a
@@ -234,7 +238,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 
 	/**
 	 * Current stored epoch of a topic's seq space, an opaque random 32-bit
-	 * integer; `0` for a topic with no sequence row. Drawn anew whenever the
+	 * integer. Empty topics receive an expiring generation that their first publish adopts. Drawn anew whenever the
 	 * authoritative seq numbering for the topic restarts
 	 * (`clearTopic`, or a publish creating the topic's row again after
 	 * eviction, idle expiry or `clear()`). The resume hook compares this to the

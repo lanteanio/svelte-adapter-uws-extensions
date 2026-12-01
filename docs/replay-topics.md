@@ -35,6 +35,14 @@ A server can read an empty topic before its first publish. `currentEpoch(topic)`
 
 `await replay.read(topic, sinceSeq, epoch)` returns `{ events, seq, epoch, complete }` from one snapshot. Apply the events and adopt the returned cursor when `complete` is true. Otherwise reload a snapshot. Omitting the epoch returns the retained run with `complete: false`. A stale epoch, malformed position or position past the counter returns an empty run. A missing event within the requested range makes a counter-numbered run incomplete. `since(topic, seq, epoch)` returns `null` on an epoch mismatch. `replay(ws, topic, since, platform, reqId, epoch)` answers a mismatch with a single `end` carrying `truncated: true`.
 
+## Caller-numbered topics
+
+Each replay entry exports a frozen `features` object. Check `replayModule.features?.callerSeq === true` before relying on a given number. Pass `{ seq }` as the fifth argument to `publish(platform, topic, event, data, options)`. An absent sequence uses the store counter. An explicit sequence must be a positive safe integer or a bigint between 1 and 9007199254740991 inclusive. Supply only `{ seq }` to a fan-out wrapper. The wrapper adds `relay: false` to its own local delivery.
+
+The first publish of a generation selects its mode. A mixed write fails with `REPLAY_SEQ_MODE`. A caller sequence at or below the stored sequence fails with `REPLAY_SEQ_NOT_INCREASING`. The store commits an accepted write before calling the platform. Keep the same numbering authority and continue above all previously issued numbers across restarts, clear and eviction. Use a new topic name to restart an application's sequence.
+
+Caller numbering can skip values. `read` ignores the presented epoch for these topics and marks a valid cursor complete when it reaches the highest position the buffer cannot cover. This floor starts at the first stored sequence minus one and advances when storage removes history. Wire replay and `since` still honor a presented epoch. Stream idempotent publish and PostgreSQL batch publish are counter-numbered operations.
+
 Because a recreated topic draws anew, its metadata can be deleted:
 
 - With a `ttl`, every Redis key of a topic, the epoch and use stamp included, expires after `ttl` seconds without a publish. The Postgres cleanup deletes the sequence row of a topic not used for longer than the `ttl`, whose events have expired anyway.

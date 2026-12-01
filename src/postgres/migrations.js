@@ -272,6 +272,19 @@ async function validateCatalog(client, schema, known = schema) {
 			const expression = schemaExpression(actual.expression);
 			if (!expected || expression === null || expression !== schemaExpression(expected.expression)) throw new SchemaDifference(`postgres schema: unexpected or incompatible check ${actual.name}`);
 		}
+		if (relation.replayGuard) {
+			const guard = relation.replayGuard;
+			const result = await client.query(`SELECT p.prosrc AS body,
+				has_function_privilege(p.oid, 'EXECUTE') AS allowed,
+				p.prorettype = 'bigint'::regtype AND l.lanname = 'plpgsql' AND p.provolatile = 'i'
+				  AND NOT p.proisstrict AND NOT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] AS compatible
+				FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+				WHERE p.oid = to_regprocedure($1) AND p.pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass($2))`,
+			[guard.name + '(bigint,bigint,bigint,bigint)', relation.name]);
+			const row = result.rows[0];
+			if (!row?.compatible || row.body.trim().replace(/\s+/g, ' ') !== guard.body.trim().replace(/\s+/g, ' ')) throw new Error(`postgres schema: missing or incompatible function ${guard.name}`);
+			if (!row.allowed) throw new Error(`postgres schema: missing EXECUTE privilege on ${guard.name}`);
+		}
 		if (!relation.triggers?.length) continue;
 		// Statement triggers that maintain companion state: each must fire for
 		// its event (tgtype carries the event bit, no row/before bits), with its

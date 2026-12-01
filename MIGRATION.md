@@ -373,7 +373,7 @@ prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 `budget: 'tenant'` rate limits; and `v1:ratelimit-control:emergency` for the
 emergency scale.
 
-PostgreSQL replay migration 4 stores expiring vacant generations on the topic row. Redis replay ACLs also need the vacant key family above. Stop earlier writers before switching to writers that adopt vacant generations. A client carrying the old empty-topic epoch of 0 rehydrates once.
+PostgreSQL replay migration 4 stores expiring vacant generations on the topic row. Migration 5 persists the caller floor and installs the four-bigint `<table>_next_seq` function. A restricted runtime role needs EXECUTE on that function. Redis writers and backups also need `replay:floor:{<topic>}`. Redis replay ACLs also need the vacant key family above. Stop earlier writers before switching to writers that adopt vacant generations. A client carrying the old empty-topic epoch of 0 rehydrates once.
 
 **Action.** Grant the families your deployment uses. Key patterns sit under the
 client `keyPrefix`; where a factory has its own `keyPrefix` option, its default

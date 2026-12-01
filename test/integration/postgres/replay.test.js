@@ -21,6 +21,23 @@ describe('postgres replay (integration)', () => {
 	let platform;
 	let replay;
 	replayGenerationCases(() => ({ replay, platform }));
+
+	it('raises the floor when caller-numbered history is erased', async () => {
+		const store = createReplay(client, { size: 5, table: TABLE, cleanupInterval: 0, forgetUserId: ({ data }) => data.user });
+		try {
+			for (const [seq, user] of [[4, 'one'], [18, 'two'], [25, 'one']]) {
+				await store.publish(platform, 'source', 'change', { user }, { seq });
+			}
+			await expect(store.publishBatch(platform, [
+				{ topic: 'unaffected', event: 'new', data: null }, { topic: 'source', event: 'new', data: null }
+			])).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
+			expect(await store.seq('unaffected')).toBe(0);
+			expect(await store.seq('source')).toBe(25);
+			expect(await store.purgeUser(null, 'two')).toBe(1);
+			expect(await store.read('source', 17)).toMatchObject({ complete: false });
+			expect(await store.read('source', 18)).toMatchObject({ complete: true, events: [{ seq: 25 }] });
+		} finally { store.destroy(); }
+	});
 	const TABLE = 'svti_replay_inttest';
 
 	beforeAll(() => {
@@ -51,6 +68,24 @@ describe('postgres replay (integration)', () => {
 		await client.query(`DROP TABLE IF EXISTS ${TABLE}`); await forgetFixtureMigrations(client, [TABLE]);
 		await client.query(`DROP TABLE IF EXISTS ${TABLE}_seq`);
 		await client.end();
+	});
+
+	it('raises the floor in the same PostgreSQL TTL cleanup that deletes a caller event', async () => {
+		const handles = [];
+		setRuntimeEnv({ timers: {
+			set(cb, ms) { const handle = { cb, ms }; handles.push(handle); return handle; },
+			clear() {}
+		} });
+		const store = createReplay(client, { table: TABLE, size: 5, ttl: 60, cleanupInterval: 1000 });
+		try {
+			const tick = handles[0];
+			for (const seq of [4, 18, 25]) await store.publish(platform, 'source', 'change', seq, { seq });
+			await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '1 hour' WHERE topic = 'source' AND seq = 18`);
+			await tick.cb();
+			expect((await store.since('source', 0)).map(event => event.seq)).toEqual([4, 25]);
+			expect(await store.read('source', 17)).toMatchObject({ complete: false });
+			expect(await store.read('source', 18)).toMatchObject({ complete: true, events: [{ seq: 25 }] });
+		} finally { store.destroy(); resetRuntimeEnv(); }
 	});
 
 	it('correlates real stored history and an empty truncated end', async () => {
@@ -628,7 +663,7 @@ describe('postgres replay (integration)', () => {
 		it('version 3 applies over version 2 rows, which count toward the cap', async () => {
 			await replay.ready();
 			// Return the table to its version 2 shape with a legacy topic at epoch 41.
-			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until`);
+			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until, DROP COLUMN caller_floor`);
 			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version >= 3', [TABLE]);
 			await client.query(`INSERT INTO ${TABLE}_seq (topic, seq, epoch) VALUES ('room', 50, 41)`);
 
@@ -703,7 +738,7 @@ describe('postgres replay (integration)', () => {
 
 		it('version 3 starts each existing topic at its newest event', async () => {
 			await replay.ready();
-			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until`);
+			await client.query(`ALTER TABLE ${TABLE}_seq DROP COLUMN last_used_at, DROP COLUMN vacant_until, DROP COLUMN caller_floor`);
 			await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1 AND version >= 3', [TABLE]);
 			for (const [topic, age] of [['alpha', '3 hours'], ['beta', '1 hour'], ['gamma', '2 hours']]) {
 				await client.query(`INSERT INTO ${TABLE}_seq (topic, seq, epoch) VALUES ($1, 1, 1)`, [topic]);

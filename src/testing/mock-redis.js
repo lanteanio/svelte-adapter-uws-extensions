@@ -1292,6 +1292,17 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				// Replay topic registry and seed state (see redis/_replay-topics.js)
 				if (script.includes('REPLAY_EPOCH_V1')) return evalReplayEpoch(args);
+				if (script.includes('REPLAY_ERASE_WITH_FLOOR')) {
+					const [key, floorKey, format, ...members] = args;
+					let removed = 0;
+					for (const member of members) {
+						const score = format === 'stream' ? Number(member.split('-')[0]) : Number(commands.zscore(key, member));
+						const count = format === 'stream' ? commands.xdel(key, member) : commands.zrem(key, member);
+						removed += count;
+						if (count && store.has(floorKey) && score > Number(store.get(floorKey))) store.set(floorKey, String(score));
+					}
+					return removed;
+				}
 				if (script.includes('REPLAY_READ_V1')) return evalReplayRead(args);
 				if (script.includes('REPLAY_STREAM_READ_V1')) return evalReplayStreamRead(args);
 				if (script.includes('REPLAY_TOPIC_RESERVE')) return evalReplayTopicReserve(args);
@@ -2273,24 +2284,26 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 		// args layout: [seqKey, bufKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create]
 		function evalReplayRead(args) {
-			const [seqKey, bufKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create] = args;
+			const [seqKey, bufKey, epochKey, vacantKey, floorKey, sinceSeq, presented, drawn, ttl, create, callerCursor, firstOnly] = args;
 			const { live, seq, current } = replayCurrent(seqKey, epochKey, vacantKey, drawn, ttl, String(create) === '1');
-			if (String(presented) !== '' && String(presented) !== current) return [seq, current, 1, []];
-			if (!live) return [seq, current, 0, []];
+			const floor = live ? store.get(floorKey) ?? '' : '';
+			if ((floor === '' || String(callerCursor) !== '1') && String(presented) !== '' && String(presented) !== current) return [seq, current, 1, floor, []];
+			if (!live) return [seq, current, 0, floor, []];
 			const from = Number(sinceSeq) + 1;
 			const set = sortedSets.get(bufKey) || [];
-			return [seq, current, 0, set.filter((e) => e.score >= from).map((e) => e.member)];
+			return [seq, current, 0, floor, set.filter((e) => e.score >= from).slice(0, String(firstOnly) === '1' ? 1 : undefined).map((e) => e.member)];
 		}
 
 		// args layout: [seqKey, streamKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create]
 		function evalReplayStreamRead(args) {
-			const [seqKey, streamKey, epochKey, vacantKey, sinceSeq, presented, drawn, ttl, create] = args;
+			const [seqKey, streamKey, epochKey, vacantKey, floorKey, sinceSeq, presented, drawn, ttl, create, callerCursor, firstOnly] = args;
 			const { live, seq, current } = replayCurrent(seqKey, epochKey, vacantKey, drawn, ttl, String(create) === '1');
-			if (String(presented) !== '' && String(presented) !== current) return [seq, current, 1, []];
-			if (!live) return [seq, current, 0, []];
+			const floor = live ? store.get(floorKey) ?? '' : '';
+			if ((floor === '' || String(callerCursor) !== '1') && String(presented) !== '' && String(presented) !== current) return [seq, current, 1, floor, []];
+			if (!live) return [seq, current, 0, floor, []];
 			const after = Number(sinceSeq);
 			const entries = (streams.get(streamKey) || []).filter((e) => Number(String(e.id).split('-')[0]) > after);
-			return [seq, current, 0, entries.map((e) => [e.id, e.fields.flat()])];
+			return [seq, current, 0, floor, entries.slice(0, String(firstOnly) === '1' ? 1 : undefined).map((e) => [e.id, e.fields.flat()])];
 		}
 
 		// Sorted-set helpers for the replay registry: unique members, ordered by
@@ -2445,14 +2458,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 		// args layout: [seqKey, bufKey, epochKey, usedKey, vacantKey, drawn epoch, ttl]
 		function evalReplayClearTopic(args) {
-			const [seqKey, bufKey, epochKey, usedKey, vacantKey, drawn] = args;
+			const [seqKey, bufKey, epochKey, usedKey, vacantKey, floorKey, drawn] = args;
 			const usedAt = evalTimeNowMs();
 			pruneExpiredString(seqKey);
 			pruneExpiredString(vacantKey);
 			// A topic with no seq space takes its vacant token as the epoch.
-			const adopted = store.has(seqKey) ? undefined : store.get(vacantKey);
+			const adopted = store.get(seqKey) === '0' ? store.get(epochKey) : store.has(seqKey) ? undefined : store.get(vacantKey);
 			const epoch = adopted !== undefined ? adopted : replayFreshEpoch(epochKey, drawn);
-			r.del(bufKey, vacantKey);
+			r.del(bufKey, vacantKey, floorKey);
 			store.set(seqKey, '0');
 			stringExpiry.delete(seqKey);
 			store.set(epochKey, epoch);
@@ -2488,6 +2501,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const idmp = hashes.get(idmpKey);
 			pruneExpiredString(seqKey);
 			const live = store.has(seqKey);
+			if (live && store.has(args[6])) return ['mode', store.get(seqKey)];
+			if (!live) store.delete(args[6]);
 			let curEpoch = parseInt(store.get(epochKey) || '0', 10);
 
 			if (live && idmp.has(requestId)) {
@@ -2557,8 +2572,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const usedAt = evalTimeNowMs();
 			const generation = Number(argv[4]);
 
+			const given = argv[5] === '' || argv[5] === undefined ? undefined : Number(argv[5]);
+			const floorKey = args[5];
+			pruneExpiredString(seqKey);
+			const current = Number(store.get(seqKey) || 0);
+			if (current && store.has(floorKey) !== (given !== undefined)) return ['mode', String(current)];
+			if (current && given !== undefined && given <= current) return ['order', String(current)];
 			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation, vacantKey)) return -1;
-			const seq = parseInt(store.get(seqKey) || '0', 10) + 1;
+			if (!current) {
+				if (given === undefined) store.delete(floorKey);
+				else store.set(floorKey, String(given - 1));
+			}
+			const seq = given ?? current + 1;
 			store.set(seqKey, String(seq));
 
 			const id = `${seq}-0`;
@@ -2572,7 +2597,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// ordinary `xadd` reads, or the two writers disagree about the top.
 			streamLastIds.set(bufKey, id);
 			if (stream.length > maxSize) {
-				stream.splice(0, stream.length - maxSize);
+				const removed = stream.splice(0, stream.length - maxSize);
+				if (given !== undefined) store.set(floorKey, String(Math.max(Number(store.get(floorKey)), Number(removed.at(-1).id.split('-')[0]))));
 			}
 			store.set(usedKey, String(usedAt));
 			return seq;
@@ -2593,8 +2619,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const usedAt = evalTimeNowMs();
 			const generation = Number(argv[4]);
 
+			const given = argv[5] === '' || argv[5] === undefined ? undefined : Number(argv[5]);
+			const floorKey = args[5];
+			pruneExpiredString(seqKey);
+			const current = Number(store.get(seqKey) || 0);
+			if (current && store.has(floorKey) !== (given !== undefined)) return ['mode', String(current)];
+			if (current && given !== undefined && given <= current) return ['order', String(current)];
 			if (!replayFreshSpace(seqKey, bufKey, epochKey, generation, vacantKey)) return -1;
-			const seq = parseInt(store.get(seqKey) || '0', 10) + 1;
+			if (!current) {
+				if (given === undefined) store.delete(floorKey);
+				else store.set(floorKey, String(given - 1));
+			}
+			const seq = given ?? current + 1;
 			store.set(seqKey, String(seq));
 
 			// zadd a versioned, topic-less envelope (topic lives in the key).
@@ -2607,7 +2643,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 			// Trim
 			if (set.length > maxSize) {
-				set.splice(0, set.length - maxSize);
+				const removed = set.splice(0, set.length - maxSize);
+				if (given !== undefined) store.set(floorKey, String(Math.max(Number(store.get(floorKey)), removed.at(-1).score)));
 			}
 			store.set(usedKey, String(usedAt));
 

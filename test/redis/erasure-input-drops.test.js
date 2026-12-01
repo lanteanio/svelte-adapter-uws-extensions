@@ -38,7 +38,7 @@ const privateError = () => Object.assign(new Error(secret), { name: secret, code
 
 for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure observations', () => {
 	const read = kind === 'cursor' ? 'hgetall' : kind === 'sortedset' ? 'zrange' : 'xrange';
-	const remove = kind === 'cursor' ? 'hdel' : kind === 'sortedset' ? 'zrem' : 'xdel';
+	const remove = kind === 'cursor' ? 'hdel' : 'eval';
 	for (const [method, reason] of [['scan', 'scan_failed'], [read, 'read_failed'], [remove, 'delete_failed']]) {
 		it('reports ' + reason + ' repeatedly without identifying data, then recovers', async () => {
 			const { client, tracker, seed, count } = setup(kind);

@@ -1,4 +1,4 @@
-import { replayGenerationCases } from '../helpers/replay-generations.js';
+import { interceptReplayRead, replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -453,50 +453,23 @@ describe('redis replay', () => {
 			expect(watermark).toBe(4);
 		});
 
-		// Real Redis runs a pipeline's commands in order but lets another
-		// client's command land between them. This pipeline does exactly that:
-		// it runs a publish after the first queued read and before the second.
-		function interleavePublishInNextPipeline() {
-			const redis = client.redis;
-			const state = { published: false };
-			const original = redis.pipeline;
-			redis.pipeline = () => {
-				redis.pipeline = original;
-				const commands = [];
-				const p = new Proxy({}, {
-					get(_, method) {
-						if (method === 'exec') {
-							return async () => {
-								const results = [];
-								for (let i = 0; i < commands.length; i++) {
-									if (i === 1) { await replay.publish(platform, 'chat', 'created', { id: 'between' }); state.published = true; }
-									try { results.push([null, await redis[commands[i].method](...commands[i].args)]); }
-									catch (err) { results.push([err, null]); }
-								}
-								return results;
-							};
-						}
-						return (...args) => { commands.push({ method, args }); return p; };
-					}
-				});
-				return p;
-			};
-			return state;
-		}
 
-		it('does not report truncated when a publish lands between the counter and range reads', async () => {
-			for (let i = 1; i <= 3; i++) await replay.publish(platform, 'chat', 'created', { id: i });
-			for (const sinceSeq of [0, 3]) {
-				const interleaved = interleavePublishInNextPipeline();
-				const before = await replay.seq('chat');
-				platform.reset();
-				await replay.replay({}, 'chat', sinceSeq, platform);
-				expect(interleaved.published, `sinceSeq ${sinceSeq}`).toBe(true);
-				expect(await replay.seq('chat')).toBe(before + 1);
-				const replayed = platform.sent.filter((s) => s.topic === '__replay:chat');
-				expect(replayed.some((s) => s.event === 'truncated'), `sinceSeq ${sinceSeq}`).toBe(false);
-				expect(replayed.at(-1).data).toEqual({});
-			}
+
+		it('keeps the counter and history from one snapshot when another publish lands before the reply', async () => {
+			await replay.publish(platform, 'chat', 'created', { id: 1 });
+			let interleaved = false;
+			interceptReplayRead(client, async execute => {
+				const snapshot = await execute();
+				await replay.publish(platform, 'chat', 'created', { id: 2 });
+				interleaved = true;
+				return snapshot;
+			});
+			platform.reset();
+			expect(await replay.replay({}, 'chat', 0, platform)).toBe(1);
+			expect(interleaved).toBe(true);
+			expect(await replay.seq('chat')).toBe(2);
+			expect(platform.sent.map(frame => frame.event)).toEqual(['msg', 'end']);
+			expect(platform.sent[0].data.seq).toBe(1);
 		});
 
 		it('reports a trimmed head as truncated from position 0', async () => {

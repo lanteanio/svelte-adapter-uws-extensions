@@ -98,3 +98,13 @@ export function replayHasHole(entries, sinceSeq, currentSeq) {
 	}
 	return currentSeq >= expected;
 }
+
+/** The legacy gap probe checks the next retained position. A caller-owned
+ * sequence can skip numbers, so its persisted floor decides coverage. */
+export function replayGap(since, current, floor, next, corrupt = false) {
+	const target = since + 1;
+	const truncated = floor !== null
+		? since < floor || since > current || corrupt
+		: next == null ? current > since || current === 0 : next !== target;
+	return { truncated, missingFrom: truncated ? target : null };
+}

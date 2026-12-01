@@ -56,11 +56,16 @@
 				"topic": "text",
 				"seq": "bigint",
 				"epoch": "bigint",
-				"last_used_at": "timestamp with time zone"
+				"last_used_at": "timestamp with time zone",
+				"vacant_until": "timestamp with time zone",
+				"caller_floor": "bigint"
 			},
 			"indexColumns": [
 				[
 					"topic"
+				],
+				[
+					"vacant_until"
 				]
 			],
 			"restoreGroup": "postgres-replay"
@@ -449,6 +454,11 @@
 					"id": "vacant-epoch",
 					"type": "string",
 					"template": "replay:vacant:{<topic>}"
+				},
+				{
+					"id": "caller-floor",
+					"type": "string",
+					"template": "replay:floor:{<topic>}"
 				},
 				{
 					"id": "last-use",

@@ -19,11 +19,17 @@ if live then
 else
   current = vacantEpoch(KEYS[3], KEYS[4], ARGV[3], tonumber(ARGV[4]), ARGV[5] == '1') or ''
 end
-if ARGV[2] ~= '' and ARGV[2] ~= current then
-  return {seq, current, 1, {}}
+local floor = live and redis.call('get', KEYS[5]) or ''
+if (floor == '' or ARGV[6] ~= '1') and ARGV[2] ~= '' and ARGV[2] ~= current then
+  return {seq, current, 1, floor, {}}
 end
-if not live then return {seq, current, 0, {}} end
-return {seq, current, 0, ${stream
+if not live then return {seq, current, 0, floor, {}} end
+if ARGV[7] == '1' then
+  return {seq, current, 0, floor, ${stream
+	? "redis.call('xrange', KEYS[2], '(' .. ARGV[1] .. '-0', '+', 'COUNT', 1)"
+	: "redis.call('zrangebyscore', KEYS[2], '(' .. ARGV[1], '+inf', 'LIMIT', 0, 1)"}}
+end
+return {seq, current, 0, floor, ${stream
 	? "redis.call('xrange', KEYS[2], '(' .. ARGV[1] .. '-0', '+')"
 	: "redis.call('zrangebyscore', KEYS[2], '(' .. ARGV[1], '+inf')"}}
 `;
@@ -77,15 +83,15 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, r
 	/**
 	 * One epoch-aware read (READ_SCRIPT), with the topic's use stamp in the same
 	 * round trip when due. `create` is false for a read a client names.
-	 * @returns {Promise<{ seq: number, epoch: number | null, stale: boolean, raw: string[] }>}
+	 * @returns {Promise<{ seq: number, epoch: number | null, stale: boolean, floor: number | null, raw: any[] }>}
 	 */
-	async function readGeneration(topic, sinceSeq, epoch, create) {
+	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
 		const presented = epoch === undefined || epoch === null ? '' : Number.isInteger(epoch) ? String(epoch) : 'invalid';
 		const name = evalCachedName(redis, READ_SCRIPT);
-		const args = [4, keys.seq(topic), bufKey(topic), keys.epoch(topic), keys.vacant(topic),
-			sinceSeq, presented, topics.drawEpoch(), vacantTtl, create ? '1' : '0'];
+		const args = [5, keys.seq(topic), bufKey(topic), keys.epoch(topic), keys.vacant(topic), keys.floor(topic),
+			Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, topics.drawEpoch(), vacantTtl, create ? '1' : '0', callerCursor ? '1' : '0', firstOnly ? '1' : '0'];
 		const reply = await readStamped(topic, name, ...args);
-		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, raw: reply[3] };
+		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
 	}
 
 	return { currentEpoch, currentEpochs, readGeneration };

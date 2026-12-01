@@ -165,9 +165,19 @@ export async function migrateReplayToStream(client, options = {}) {
 			//    current compact format (no per-entry topic field). MAXLEN ~ keeps
 			//    the newest `size`. Skipped entirely on a dry run.
 			if (!dryRun) {
+				// Writers are paused for this conversion. The floor is shared by
+				// both formats. Raise it before target writes can remove history.
+				const floorKey = client.key('replay:floor:{' + topic + '}');
+				const oldFloor = await redis.get(floorKey);
+				if (oldFloor !== null) {
+					const removed = entries.length !== members.length
+						? Number(await redis.get(client.key('replay:seq:{' + topic + '}')))
+						: entries.length > size ? entries[entries.length - size - 1].seq : 0;
+					if (removed > Number(oldFloor)) await redis.set(floorKey, String(removed), 'XX', 'KEEPTTL');
+				}
 				for (const e of entries) {
 					await redis.xadd(
-						dstKey, 'MAXLEN', '~', size, e.seq + '-0',
+						dstKey, 'MAXLEN', oldFloor === null ? '~' : '=', size, e.seq + '-0',
 						'event', e.event, 'data', e.data
 					);
 				}

@@ -3,6 +3,10 @@ import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
+/** Sequence authorities supported by this replay entry. */
+export declare const features: Readonly<{ callerSeq: true }>;
+export interface ReplayPublishOptions { seq?: number | bigint; }
+
 export interface RedisReplayOptions {
 	/**
 	 * Storage backend. `'sortedset'` (default) uses ZADD/ZRANGEBYSCORE
@@ -214,7 +218,7 @@ export interface RedisReplayBuffer {
 	 * Publish a message through the buffer. Stores it in Redis with a
 	 * sequence number, then calls platform.publish() as normal.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown): Promise<boolean>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
 
 	/** Get the current sequence number for a topic. Returns 0 if unknown. */
 	seq(topic: string): Promise<number>;
@@ -314,7 +318,7 @@ export interface RedisReplayBuffer {
 
 	/**
 	 * Current stored epoch of a topic's seq space, an opaque random 32-bit
-	 * integer; `0` for a topic with no seq space. Drawn anew (never equal to
+	 * integer. Empty topics receive an expiring generation that their first publish adopts. Drawn anew (never equal to
 	 * the epoch it replaces) whenever the authoritative seq numbering for the
 	 * topic restarts (`clearTopic`, or a
 	 * publish creating the topic again after expiry, eviction, `clear()` or a

@@ -49,13 +49,15 @@ import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
+import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
+export { features } from '../shared/replay-sequence.js';
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { replayHasHole } from '../shared/replay-envelope.js';
+import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
@@ -69,7 +71,7 @@ export { ReplayStorageError, ReplaySerializationError };
 function encodeReplayPayload(data, op, maxDataBytes) {
 	let payload;
 	try {
-		payload = JSON.stringify(data ?? null);
+		payload = JSON.stringify(op === 'publishBatch' ? data ?? null : data);
 	} catch (err) {
 		throw new ReplaySerializationError(op, err);
 	}
@@ -263,16 +265,27 @@ export function createReplay(client, options = {}) {
 		return { name: name + '_used', text: stampPrefix + text };
 	}
 
+	// Account for every actually deleted caller-numbered event, including
+	// TTL/maintenance batches and privacy erasure, in its deletion statement.
+	function retainFloor(deletion, countOnly = false) {
+		return `WITH removed_replay AS (${deletion} RETURNING topic, seq), raised AS (
+			UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
+			  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
+			        JOIN ${seqTable} o ON o.topic = r.topic AND o.caller_floor IS NOT NULL GROUP BY r.topic) gone
+			 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
+		) SELECT ${countOnly ? 'count(*)::bigint AS removed' : '1'} FROM removed_replay`;
+	}
+
 	let cleanupTopic = '';
 	async function trimExpired(budget) {
 		if (ttl <= 0) return;
 		while (budget.available) {
 			const limit = budget.limit;
-			const count = await budget.remove(`WITH expired AS (
+			const count = await budget.remove(retainFloor(`WITH expired AS (
 				SELECT ${pkCol} FROM ${table}
 				WHERE created_at < now() - interval '1 second' * $1
 				ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED
-			) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`, [ttl, limit]);
+			) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`), [ttl, limit]);
 			if (count < limit) break;
 		}
 	}
@@ -294,10 +307,10 @@ export function createReplay(client, options = {}) {
 			let complete = false;
 			while (budget.available) {
 				const limit = budget.limit;
-				const count = await budget.remove(`WITH expired AS (
+				const count = await budget.remove(retainFloor(`WITH expired AS (
 					SELECT ${pkCol} FROM ${table} WHERE topic = $1 AND seq <= $2
 					ORDER BY seq LIMIT $3 FOR UPDATE SKIP LOCKED
-				) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`, [topic, cutoff.rows[0].seq, limit]);
+				) DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}`), [topic, cutoff.rows[0].seq, limit]);
 				if (count < limit) { complete = true; break; }
 			}
 			cleanupTopic = topic;
@@ -490,20 +503,20 @@ export function createReplay(client, options = {}) {
 		return out;
 	}
 
-	async function readGeneration(topic, sinceSeq, epoch, create) {
+	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
 		// An invalid presented type never compares equal to a real generation.
 		const presented = epoch == null ? null : Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : -1;
 		for (;;) {
 			const res = await client.query({
-				...readStatement(topic, 'replay_fill_' + table, `SELECT c.current_seq, c.epoch, c.vacant_until, r.seq, r.topic, r.event, r.data
-					FROM (SELECT seq AS current_seq, epoch, vacant_until FROM ${seqTable}
+				...readStatement(topic, 'replay_fill_' + table, `SELECT c.current_seq, c.epoch, c.vacant_until, c.caller_floor, r.seq, r.topic, r.event, r.data
+					FROM (SELECT seq AS current_seq, epoch, vacant_until, caller_floor FROM ${seqTable}
 					       WHERE topic = $1 AND (vacant_until IS NULL OR vacant_until > now())) c
 					LEFT JOIN LATERAL (
 						SELECT seq, topic, event, data FROM ${table}
 						 WHERE topic = $1 AND seq > $2 AND c.vacant_until IS NULL
-						   AND ($3::bigint IS NULL OR c.epoch = $3) ORDER BY seq
+						   AND ($3::bigint IS NULL OR c.epoch = $3 OR ($4::boolean AND c.caller_floor IS NOT NULL)) ORDER BY seq LIMIT $5
 					) r ON true`),
-				values: [topic, sinceSeq, presented]
+				values: [topic, Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, callerCursor, firstOnly ? 1 : null]
 			});
 			const head = res.rows[0];
 			let current = head ? Number(head.epoch) : null;
@@ -521,7 +534,9 @@ export function createReplay(client, options = {}) {
 				events.push({ seq, topic: row.topic, event: row.event, data: row.data });
 			}
 			if (!ordered) events.sort((a, b) => a.seq - b.seq);
-			return { events, seq: Number(head?.current_seq ?? 0), epoch: current, stale: presented !== null && presented !== current };
+			const floor = head?.caller_floor == null ? null : Number(head.caller_floor);
+			return { events, seq: Number(head?.current_seq ?? 0), epoch: current, floor,
+				stale: !(callerCursor && floor !== null) && presented !== null && presented !== current };
 		}
 	}
 	// Latch so the storage-fallback degradation warns ONCE per tracker, not per
@@ -551,13 +566,33 @@ export function createReplay(client, options = {}) {
 				name: 'replay_trim_' + table,
 				text: `DELETE FROM ${table}
 				 WHERE topic = $1
-				   AND seq <= $2`,
+				   AND seq <= $2 AND EXISTS (SELECT 1 FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NULL)`,
 				values: [topic, cutoff]
 			});
 		} catch {
 			// Non-fatal: the next successful publish re-trims with a
 			// higher cutoff. With cleanupInterval: 0, persistent trim
 			// failures cause unbounded growth.
+		}
+	}
+
+	async function trimCallerTopic(topic) {
+		try {
+			await client.query({
+				name: 'replay_caller_trim_' + table,
+				text: `WITH owner AS (
+					SELECT topic FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NOT NULL FOR UPDATE
+				), cutoff AS (
+					SELECT r.seq FROM ${table} r JOIN owner o USING (topic)
+					 ORDER BY r.seq DESC OFFSET $2 LIMIT 1
+				), removed AS (
+					DELETE FROM ${table} WHERE topic = $1 AND seq <= (SELECT seq FROM cutoff) RETURNING seq
+				) UPDATE ${seqTable} SET caller_floor = GREATEST(caller_floor, (SELECT max(seq) FROM removed))
+				    WHERE topic = $1 AND EXISTS (SELECT 1 FROM removed)`,
+				values: [topic, maxSize]
+			});
+		} catch {
+			// A later publish or cleanup retries the count-based trim.
 		}
 	}
 
@@ -578,11 +613,26 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
+	// Their detail is the decimal sequence of the tuple locked by the upsert.
+	async function publishQuery(statement) {
+		try {
+			return await client.query(statement);
+		} catch (error) {
+			if ((error?.code === 'P0RS1' || error?.code === 'P0RS2') && /^[0-9]+$/.test(error.detail)) {
+				return { rows: [{ refusal: error.code === 'P0RS1' ? 'mode' : 'order', seq: error.detail }] };
+			}
+			throw error;
+		}
+	}
+
 	const tracker = {
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
-		async publish(platform, topic, event, data) {
+		async publish(platform, topic, event, data, options) {
+			const given = publishSeq(options);
+			assertPublishNames(topic, event);
 			// Serialize and size-check before the storage try-block. Caller-input
 			// failures must not enter the breaker or trigger local fan-out.
 			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
@@ -598,22 +648,24 @@ export function createReplay(client, options = {}) {
 					// stamps its last use; only a new topic reaches the INSERT,
 					// so the drawn epoch ($5) is stored only when a seq space starts.
 					// ON CONFLICT covers a concurrent first publish of the topic.
-					return client.query({
+					return publishQuery({
 						name: 'replay_publish_' + table,
 						text: `WITH bumped AS (
-							UPDATE ${seqTable} SET seq = seq + 1, last_used_at = now(),
+							UPDATE ${seqTable} SET seq = ${table}_next_seq(seq, caller_floor, $6, 1),
+							       caller_floor = CASE WHEN seq = 0 THEN $6::bigint - 1 ELSE caller_floor END, last_used_at = now(),
 							       epoch = CASE WHEN vacant_until <= now() THEN CASE WHEN epoch = $5 THEN $5 % 4294967295 + 1 ELSE $5 END ELSE epoch END,
 							       vacant_until = NULL
-							 WHERE topic = $1
-							RETURNING seq, epoch, (seq = 1) AS created
+							 WHERE topic = $1 AND seq > 0
+							RETURNING seq, epoch, false AS created
 						), fresh AS (
-							INSERT INTO ${seqTable} (topic, seq, epoch)
-							SELECT $1, 1, $5 WHERE NOT EXISTS (SELECT 1 FROM bumped)
+							INSERT INTO ${seqTable} (topic, seq, epoch, caller_floor)
+							SELECT $1, COALESCE($6, 1), $5, $6::bigint - 1 WHERE NOT EXISTS (SELECT 1 FROM bumped)
 							ON CONFLICT (topic)
-							  DO UPDATE SET seq = ${seqTable}.seq + 1, last_used_at = now(),
+							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, $6, 1),
+							                caller_floor = CASE WHEN ${seqTable}.seq = 0 THEN EXCLUDED.caller_floor ELSE ${seqTable}.caller_floor END, last_used_at = now(),
 							            epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
 							            vacant_until = NULL
-							  RETURNING seq, epoch, (seq = 1) AS created
+							  RETURNING seq, epoch, true AS created
 						), new_seq AS (
 							SELECT seq, epoch, created FROM bumped
 							UNION ALL
@@ -623,7 +675,7 @@ export function createReplay(client, options = {}) {
 						SELECT $1, new_seq.seq, $2, $3, $4
 						  FROM new_seq
 						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`,
-						values: [topic, event, payload, userId, drawEpoch()]
+						values: [topic, event, payload, userId, drawEpoch(), given ?? null]
 					});
 				});
 			} catch (err) {
@@ -634,6 +686,7 @@ export function createReplay(client, options = {}) {
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			if (res.rows[0].refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], given);
 			const seq = parseInt(res.rows[0].seq, 10);
 			// Cache the epoch the CTE returned so cachedEpoch is fresh for the
 			// synchronous ack carrier without a follow-up read. A new topic takes
@@ -642,7 +695,9 @@ export function createReplay(client, options = {}) {
 			mPublishes?.inc({ topic: mt(topic) });
 			if (res.rows[0].created === true) await enforceMaxTopics();
 
-			if (seq > maxSize) {
+			if (given !== undefined) {
+				await trimCallerTopic(topic);
+			} else if (given === undefined && seq > maxSize) {
 				await trimTopicTo(topic, seq - maxSize);
 			}
 
@@ -710,7 +765,7 @@ export function createReplay(client, options = {}) {
 					// path exactly (existing topic: UPDATE seq+=n, epoch carried,
 					// last use stamped; new topic: INSERT seq=n with the next
 					// generation).
-					return client.query({
+					return publishQuery({
 						name: 'replay_publishbatch_' + table,
 						text: `WITH input AS (
 							SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[])
@@ -718,7 +773,7 @@ export function createReplay(client, options = {}) {
 						), counts AS (
 							SELECT topic, COUNT(*)::bigint AS n, min(epoch) AS epoch FROM input GROUP BY topic
 						), updated AS (
-							UPDATE ${seqTable} s SET seq = s.seq + c.n, last_used_at = now(),
+							UPDATE ${seqTable} s SET seq = ${table}_next_seq(s.seq, s.caller_floor, NULL, c.n), last_used_at = now(),
 							       epoch = CASE WHEN s.vacant_until <= now() THEN CASE WHEN s.epoch = c.epoch THEN c.epoch % 4294967295 + 1 ELSE c.epoch END ELSE s.epoch END,
 							       vacant_until = NULL
 							  FROM counts c
@@ -729,7 +784,7 @@ export function createReplay(client, options = {}) {
 							SELECT c.topic, c.n, c.epoch FROM counts c
 							 WHERE NOT EXISTS (SELECT 1 FROM updated u WHERE u.topic = c.topic)
 							ON CONFLICT (topic)
-							  DO UPDATE SET seq = ${seqTable}.seq + EXCLUDED.seq, last_used_at = now(),
+							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, NULL, EXCLUDED.seq), last_used_at = now(),
 							                epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
 							                vacant_until = NULL
 							  RETURNING topic, seq AS new_high, epoch, (xmax = 0) AS created
@@ -771,6 +826,7 @@ export function createReplay(client, options = {}) {
 				}
 				throw new ReplayStorageError('publishBatch', err);
 			}
+			if (res.rows[0]?.refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], undefined);
 
 			// Reconstruct each message's authoritative seq from the per-topic
 			// highs: this batch's run per topic is (new_high - n + 1) .. new_high
@@ -837,46 +893,11 @@ export function createReplay(client, options = {}) {
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 
-			const target = lastSeenSeq + 1;
-			const cancelProbe = guardBreaker(b);
-
-			try {
+			const read = await withBreaker(b, async () => {
 				await ensureTable();
-				const nextRes = await client.query({
-					...readStatement(topic, 'replay_gap_' + table, `SELECT seq FROM ${table}
-					        WHERE topic = $1 AND seq >= $2
-					        ORDER BY seq ASC LIMIT 1`),
-					values: [topic, target]
-				});
-				if (nextRes.rows.length > 0) {
-					const nextSeq = parseInt(nextRes.rows[0].seq, 10);
-					b?.success();
-					if (nextSeq > target) {
-						return { truncated: true, missingFrom: target };
-					}
-					return { truncated: false, missingFrom: null };
-				}
-
-				const seqRes = await client.query({
-					name: 'replay_seq_' + table,
-					text: `SELECT COALESCE(seq, 0)::bigint AS current_seq
-					         FROM ${seqTable}
-					        WHERE topic = $1`,
-					values: [topic]
-				});
-				const currentSeq = seqRes.rows.length > 0 ? parseInt(seqRes.rows[0].current_seq, 10) : 0;
-				b?.success();
-				// A counter of 0 means the topic has no seq space (never published,
-				// cleared, idle past the ttl or evicted): a nonzero position belongs
-				// to a numbering the store no longer holds.
-				if (currentSeq > lastSeenSeq || currentSeq === 0) {
-					return { truncated: true, missingFrom: target };
-				}
-				return { truncated: false, missingFrom: null };
-			} catch (err) {
-				pgFailure(b, err, cancelProbe);
-				throw err;
-			}
+				return readGeneration(topic, lastSeenSeq, null, false, false, true);
+			});
+			return replayGap(lastSeenSeq, read.seq, read.floor, read.events[0]?.seq);
 		},
 
 		async since(topic, since, epoch) {
@@ -884,7 +905,7 @@ export function createReplay(client, options = {}) {
 			// backends: a negative bound in `seq > $2` returns the entire
 			// buffer - a data-leak vector for buggy host code that forwards
 			// client input unchecked.
-			if (!Number.isInteger(since) || since < 0) return [];
+			if (!Number.isSafeInteger(since) || since < 0) return [];
 			if (epoch != null) {
 				return withBreaker(b, async () => {
 					await ensureTable();
@@ -915,11 +936,12 @@ export function createReplay(client, options = {}) {
 			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
 			const result = await withBreaker(b, async () => {
 				await ensureTable();
-				return readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true);
+				return readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true);
 			});
 			const { seq, epoch: current } = result;
 			const events = valid && sinceSeq <= seq && !result.stale ? result.events : [];
-			const complete = valid && sinceSeq <= seq && !result.stale && epoch != null && !replayHasHole(events, sinceSeq, seq);
+			const complete = valid && sinceSeq <= seq && !result.stale && (result.floor !== null
+				? sinceSeq >= result.floor : epoch != null && !replayHasHole(events, sinceSeq, seq));
 			return { events, seq, epoch: current, complete };
 		},
 
@@ -967,7 +989,7 @@ export function createReplay(client, options = {}) {
 			// Every seq from sinceSeq + 1 through the counter must be in the read:
 			// a trimmed head, a row removed in the middle (purgeUser, a manual
 			// delete) or a missing tail truncates. Position 0 is owed seq 1.
-			const truncated = replayHasHole(missed, sinceSeq, currentSeq);
+			const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : currentSeq > 0 && replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'truncated', null);
@@ -1027,10 +1049,10 @@ export function createReplay(client, options = {}) {
 			return withBreaker(b, async () => {
 				await ensureTable();
 				const res = await client.query(
-					`DELETE FROM ${table} WHERE user_id = $1 AND ${scope.sql}`,
+					retainFloor(`DELETE FROM ${table} WHERE user_id = $1 AND ${scope.sql}`, true),
 					[userId, scope.value]
 				);
-				return res.rowCount || 0;
+				return Number(res.rows[0]?.removed) || 0;
 			});
 		},
 
@@ -1078,8 +1100,8 @@ export function createReplay(client, options = {}) {
 						`INSERT INTO ${seqTable} (topic, seq, epoch, last_used_at)
 						      VALUES ($1, 0, $2, now())
 						 ON CONFLICT (topic)
-						   DO UPDATE SET seq = 0, last_used_at = now(), vacant_until = NULL,
-						                 epoch = CASE WHEN ${seqTable}.vacant_until > now() THEN ${seqTable}.epoch
+						   DO UPDATE SET seq = 0, last_used_at = now(), vacant_until = NULL, caller_floor = NULL,
+						                 epoch = CASE WHEN ${seqTable}.vacant_until > now() OR (${seqTable}.seq = 0 AND ${seqTable}.vacant_until IS NULL) THEN ${seqTable}.epoch
 						                      WHEN ${seqTable}.epoch = EXCLUDED.epoch
 						                              THEN EXCLUDED.epoch % 4294967295 + 1
 						                              ELSE EXCLUDED.epoch END

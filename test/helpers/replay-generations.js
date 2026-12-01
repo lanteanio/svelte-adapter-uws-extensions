@@ -1,5 +1,15 @@
 import { expect, it } from 'vitest';
 
+/** Interpose at exactly one atomic read, whether it runs directly or in a pipeline. */
+export function interceptReplayRead(client, around) {
+	const original = client.redis.eval.bind(client.redis);
+	client.redis.eval = (...args) => {
+		if (!/-- REPLAY_(?:STREAM_)?READ_V1/.test(args[0])) return original(...args);
+		client.redis.eval = original;
+		return around(() => original(...args));
+	};
+}
+
 /** Run against each durable store and its mock through the public API. */
 export function replayGenerationCases(fixture) {
 	it('pairs events with their generation and refuses a stale wire cursor', async () => {
@@ -33,6 +43,7 @@ export function replayGenerationCases(fixture) {
 		const topic = 'generation-retention';
 		const epoch = await replay.currentEpoch(topic);
 		await replay.clearTopic(topic);
+		await replay.clearTopic(topic);
 		expect(await replay.currentEpoch(topic)).toBe(epoch);
 		const writes = Array.from({ length: 7 }, (_, i) => replay.publish(platform, topic, 'change', i));
 		await Promise.all(writes);
@@ -42,4 +53,61 @@ export function replayGenerationCases(fixture) {
 		expect(result.complete).toBe(result.events.length === 7);
 		expect((await replay.read(topic, 6, epoch)).complete).toBe(true);
 	});
+	it('stores caller numbering exactly, rejects mixed writes and distinguishes gaps from loss', async () => {
+		const { replay, platform } = fixture();
+		const name = 'caller-seq';
+		const base = Number.MAX_SAFE_INTEGER - 20;
+		await replay.publish(platform, name, 'msg', 'first', { seq: BigInt(base) });
+		const epoch = await replay.currentEpoch(name);
+		for (const seq of [base + 2, base + 4, base + 6, base + 8, base + 14, Number.MAX_SAFE_INTEGER]) {
+			await replay.publish(platform, name, 'msg', seq, { seq });
+		}
+		expect(await replay.seq(name)).toBe(Number.MAX_SAFE_INTEGER);
+		const expected = [base + 4, base + 6, base + 8, base + 14, Number.MAX_SAFE_INTEGER];
+		expect((await replay.since(name, 0, epoch)).map(m => m.seq)).toEqual(expected);
+		for (const supplied of [undefined, epoch + 1]) {
+			const older = await replay.read(name, base, supplied);
+			expect(older).toMatchObject({ seq: Number.MAX_SAFE_INTEGER, epoch, complete: false });
+			const current = await replay.read(name, base + 2, supplied);
+			expect(current.complete).toBe(true);
+			expect(current.events.map(m => m.seq)).toEqual(expected);
+		}
+		expect(await replay.since(name, 0, epoch + 1)).toBeNull();
+		expect(await replay.gap(name, base + 2)).toEqual({ truncated: false, missingFrom: null });
+		expect(await replay.gap(name, base)).toEqual({ truncated: true, missingFrom: base + 1 });
+		await expect(replay.publish(platform, name, 'msg', 1)).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
+		await expect(replay.publish(platform, name, 'msg', 1, { seq: base })).rejects.toMatchObject({ code: 'REPLAY_SEQ_NOT_INCREASING', name: 'RangeError' });
+		await expect(replay.publish(platform, name, 'msg', 1, { seq: 2n ** 53n })).rejects.toThrow("9007199254740992n exceeds the wire's safe-integer range");
+		await expect(replay.publish(platform, name, 'msg', 1, { relay: false })).rejects.toThrow('a platform.publish option');
+		await expect(replay.publish(platform, name, 'msg', 1, [1])).rejects.toThrow('options must be a plain object');
+		platform.reset();
+		await replay.replay({}, name, base + 2, platform, 'req');
+		expect(platform.sent.filter(frame => frame.event === 'msg').map(frame => frame.data.seq)).toEqual(expected);
+		expect(platform.sent.at(-1).data).toEqual({ reqId: 'req' });
+		await replay.clearTopic(name);
+		platform.reset();
+		await replay.replay({}, name, base, platform, 'empty');
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'empty' } }]);
+		platform.reset();
+		await replay.replay({}, name, base, platform, 'stale', epoch);
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'stale', truncated: true } }]);
+
+		await replay.publish(platform, name, 'msg', 1);
+		await expect(replay.publish(platform, name, 'msg', 1, { seq: 9 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
+	});
+
+	it('lets exactly one publisher claim a caller sequence and refuses all competing writes', async () => {
+		const { replay, platform } = fixture();
+		const name = 'caller-race';
+		await replay.publish(platform, name, 'created', 'first', { seq: 100 });
+		const attempts = await Promise.allSettled(Array.from({ length: 10 }, (_, n) =>
+			replay.publish(platform, name, 'created', n, { seq: 301 })));
+		expect(attempts.filter(x => x.status === 'fulfilled')).toHaveLength(1);
+		for (const attempt of attempts.filter(x => x.status === 'rejected')) {
+			expect(attempt.reason).toMatchObject({ name: 'RangeError', code: 'REPLAY_SEQ_NOT_INCREASING' });
+			expect(attempt.reason.message).toContain("current seq 301");
+		}
+		expect((await replay.since(name, 0)).map(x => x.seq)).toEqual([100, 301]);
+	});
+
 }

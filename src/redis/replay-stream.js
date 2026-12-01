@@ -25,13 +25,16 @@ import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topic
 import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
+import { CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
+import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
+export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
-import { decodeStreamFields, replayHasHole } from '../shared/replay-envelope.js';
+import { decodeStreamFields, replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -40,10 +43,10 @@ import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
-const wroteSeq = (reply) => Number(reply) !== -1;
+const wroteSeq = (reply) => !Array.isArray(reply) && Number(reply) !== -1;
 
 /** The idempotent script writes on a fresh entry and, when confirming, on a duplicate. */
-const wroteIdempotent = (reply) => Number(reply?.[0]) !== -1;
+const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !== -1;
 
 /**
  * Lua script for atomic idempotent publish.
@@ -112,6 +115,7 @@ end
 ${FRESH_EPOCH}
 
 local live = redis.call('exists', seqKey) == 1
+if live and redis.call('exists', KEYS[7]) == 1 then return {'mode', redis.call('get', seqKey)} end
 -- The epoch stays text for the dedup value: number formatting of a large
 -- epoch is not something the stored value should depend on.
 local epochText = redis.call('get', epochKey) or '0'
@@ -141,7 +145,7 @@ if not live then
   if drawn == 0 then
     return {-1, 0}
   end
-  redis.call('unlink', bufKey)
+  redis.call('unlink', bufKey, KEYS[7])
   epochText = redis.call('get', vacantKey) or freshEpoch(epochKey, ARGV[8])
   redis.call('unlink', vacantKey)
   redis.call('set', epochKey, epochText)
@@ -207,6 +211,7 @@ local bufKey = KEYS[2]
 local epochKey = KEYS[3]
 local usedKey = KEYS[4]
 local vacantKey = KEYS[5]
+local floorKey = KEYS[6]
 local maxSize = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local event = ARGV[3]
@@ -216,11 +221,12 @@ if maxSize == nil or ttl == nil or drawn == nil then
   return redis.error_reply('REPLAY_PUBLISH: maxSize/ttl/epoch must be numeric')
 end
 ${FRESH_EPOCH}
+${CHECK_SEQUENCE}
 if redis.call('exists', seqKey) == 0 then
   if drawn == 0 then
     return -1
   end
-  redis.call('unlink', bufKey)
+  redis.call('unlink', bufKey, floorKey)
   -- The new seq space adopts the topic's vacant generation, so a cursor read
   -- while it was empty stays current.
   local adopted = redis.call('get', vacantKey)
@@ -231,9 +237,22 @@ if redis.call('exists', seqKey) == 0 then
     redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
   end
 end
-local seq = redis.call('incr', seqKey)
-local id = seq .. '-0'
-redis.call('xadd', bufKey, 'MAXLEN', '~', maxSize, id, 'v', '1', 'event', event, 'data', data)
+${ALLOCATE_SEQUENCE}
+local id = seqText .. '-0'
+if given == '' then
+  redis.call('xadd', bufKey, 'MAXLEN', '~', maxSize, id, 'v', '1', 'event', event, 'data', data)
+else
+  -- Caller numbering can skip arbitrary values. Record the last actual
+  -- eviction instead of treating gaps before the first survivor as losses.
+  local count = redis.call('xlen', bufKey)
+  if count >= maxSize then
+    local old = redis.call('xrange', bufKey, '-', '+', 'COUNT', count - maxSize + 1)
+    local removedId = old[#old][1]
+    local removed = string.sub(removedId, 1, string.find(removedId, '-', 1, true) - 1)
+    if tonumber(removed) > tonumber(redis.call('get', floorKey)) then redis.call('set', floorKey, removed) end
+  end
+  redis.call('xadd', bufKey, 'MAXLEN', '=', maxSize, id, 'v', '1', 'event', event, 'data', data)
+end
 
 local serverTime = redis.call('time')
 redis.call('set', usedKey, tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000))
@@ -242,21 +261,11 @@ if ttl > 0 then
   redis.call('expire', bufKey, ttl)
   redis.call('expire', epochKey, ttl)
   redis.call('expire', usedKey, ttl)
+  if given ~= '' then redis.call('expire', floorKey, ttl) end
 end
 
-return seq
+return tonumber(seqText)
 `;
-
-/**
- * An epoch-aware read, as the sorted-set buffer's READ_SCRIPT: the seq counter,
- * the topic's current generation and the entries after ARGV[1] in one call.
- *
- * KEYS[1] = seq, KEYS[2] = stream, KEYS[3] = epoch, KEYS[4] = vacant token
- * ARGV[1] = sinceSeq, ARGV[2] = presented epoch ('' for none), ARGV[3] = drawn
- * epoch, ARGV[4] = vacant token TTL seconds, ARGV[5] = '1' to create
- * Returns {seq, epoch, stale (0|1), entries}.
- */
-
 
 function fieldsToObject(arr) {
 	const obj = {};
@@ -492,7 +501,7 @@ export function createStreamReplay(client, options = {}) {
 					// A duplicate writes the seq counter back unchanged, so the
 					// WAIT behind it confirms the entry the dedup cache answers
 					// rather than nothing.
-					const keys = [ik, sk, bk, ek, uk, vacantKey(topic)];
+					const keys = [ik, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic)];
 					replication = await writer.run(b, IDMP_PUBLISH_SCRIPT, keys,
 						[requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '1'], wroteIdempotent);
 					result = replication.reply;
@@ -504,7 +513,7 @@ export function createStreamReplay(client, options = {}) {
 					}
 				} else {
 					result = await withBreaker(b, () =>
-						evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
+						evalCached(redis, IDMP_PUBLISH_SCRIPT, 7, ik, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic),
 							requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', 0, '0')
 					);
 					// A fresh seq space answers -1 without writing; register the
@@ -513,7 +522,7 @@ export function createStreamReplay(client, options = {}) {
 						await topics.reserve(topic);
 						const epoch = topics.drawEpoch();
 						result = await withBreaker(b, () =>
-							evalCached(redis, IDMP_PUBLISH_SCRIPT, 6, ik, sk, bk, ek, uk, vacantKey(topic),
+							evalCached(redis, IDMP_PUBLISH_SCRIPT, 7, ik, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic),
 								requestId, maxSize, ttl, idmpTtl, event, payload, hexOk ? '1' : '0', epoch, '0')
 						);
 					}
@@ -522,6 +531,7 @@ export function createStreamReplay(client, options = {}) {
 				if (err?.code === REPLICATION_CAPACITY) throw err;
 				throw new ReplayStorageError('publishIdempotent', err);
 			}
+			if (result[0] === 'mode') publishedSeq(result, undefined);
 			const isDuplicate = Number(result[0]) === 1;
 			const seq = Number(result[1]);
 
@@ -546,7 +556,10 @@ export function createStreamReplay(client, options = {}) {
 			return { seq, isDuplicate: false };
 		},
 
-		async publish(platform, topic, event, data) {
+		async publish(platform, topic, event, data, options) {
+			const given = publishSeq(options);
+			assertPublishNames(topic, event);
+			const seqArg = given === undefined ? '' : String(given);
 			const sk = seqKey(topic);
 			const bk = bufKey(topic);
 			const ek = epochKey(topic);
@@ -557,7 +570,8 @@ export function createStreamReplay(client, options = {}) {
 			// that must bypass localFanoutOnStorageFailure.
 			let payload;
 			try {
-				payload = JSON.stringify(data ?? null);
+				payload = JSON.stringify(data);
+				if (payload === undefined) throw new TypeError(`replay: data has no JSON representation (${typeof data})`);
 			} catch (err) {
 				throw new ReplaySerializationError('publish', err);
 			}
@@ -574,23 +588,23 @@ export function createStreamReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0], wroteSeq);
-					seq = Number(replication.reply);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq);
+					seq = replication.reply;
 					if (seq === -1) {
 						await topics.reserve(topic);
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch()], wroteSeq);
-						seq = Number(replication.reply);
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq);
+						seq = replication.reply;
 					}
 				} else {
-					seq = Number(await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0)
-					));
+					seq = await withBreaker(b, () =>
+						evalCached(redis, PUBLISH_SCRIPT, 6, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic), maxSize, ttl, event, payload, 0, seqArg)
+					);
 					if (seq === -1) {
 						await topics.reserve(topic);
 						const epoch = topics.drawEpoch();
-						seq = Number(await withBreaker(b, () =>
-							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch)
-						));
+						seq = await withBreaker(b, () =>
+							evalCached(redis, PUBLISH_SCRIPT, 6, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic), maxSize, ttl, event, payload, epoch, seqArg)
+						);
 					}
 				}
 			} catch (err) {
@@ -610,6 +624,7 @@ export function createStreamReplay(client, options = {}) {
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			seq = publishedSeq(seq, given);
 			mPublishes?.inc({ topic: mt(topic) });
 
 			// The WAIT behind the write that stored the entry; its failure is
@@ -636,53 +651,9 @@ export function createStreamReplay(client, options = {}) {
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 
-			const target = lastSeenSeq + 1;
-			if (b) b.guard();
-
-			let entries;
-			try {
-				entries = await readStamped(topic, 'xrange', bufKey(topic), `${target}-0`, '+', 'COUNT', 1);
-			} catch (err) {
-				b?.failure(err);
-				throw err;
-			}
-
-			if (entries.length > 0) {
-				const [id, flat] = entries[0];
-				const seq = seqFromId(id);
-				b?.success();
-				if (seq > target) {
-					return { truncated: true, missingFrom: target };
-				}
-				// seq === target, but the entry must also decode: an unknown-version
-				// or field-missing entry is dropped by replay()/since(), so reporting
-				// it as present here would call a hole the client cannot fill
-				// contiguous. A corrupt entry at target is a gap - matches the
-				// sorted-set gap() and the strict replay read path, and is counted.
-				const decoded = decodeStreamFields(fieldsToObject(flat), seq, topic);
-				if (decoded === null) {
-					mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode');
-					return { truncated: true, missingFrom: target };
-				}
-				return { truncated: false, missingFrom: null };
-			}
-
-			let val;
-			try {
-				val = await redis.get(seqKey(topic));
-			} catch (err) {
-				b?.failure(err);
-				throw err;
-			}
-			b?.success();
-			const currentSeq = val ? parseInt(val, 10) : 0;
-			// A counter of 0 means the topic has no seq space (never published,
-			// cleared, expired or evicted): a nonzero position belongs to a
-			// numbering the store no longer holds.
-			if (currentSeq > lastSeenSeq || currentSeq === 0) {
-				return { truncated: true, missingFrom: target };
-			}
-			return { truncated: false, missingFrom: null };
+			const read = await withBreaker(b, () => readGeneration(topic, lastSeenSeq, null, false, false, true));
+			const first = decodeMembers(topic, read.raw);
+			return replayGap(lastSeenSeq, read.seq, read.floor, first[0]?.seq, read.raw.length > first.length);
 		},
 
 		async since(topic, since, epoch) {
@@ -693,7 +664,7 @@ export function createStreamReplay(client, options = {}) {
 			// but since() is a direct caller API; this gate protects
 			// against buggy host code that forwards client input
 			// unchecked.
-			if (!Number.isInteger(since) || since < 0) return [];
+			if (!Number.isSafeInteger(since) || since < 0) return [];
 			// A cursor from another generation points into a sequence that no
 			// longer exists: null is the gap answer, checked in the same read.
 			if (epoch !== undefined && epoch !== null) {
@@ -709,11 +680,13 @@ export function createStreamReplay(client, options = {}) {
 			// Every early answer is incomplete; with a generation the run is
 			// complete when the buffer holds every seq after the cursor.
 			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
-			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true));
+			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true));
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
 			if (!valid || sinceSeq > read.seq || read.stale) return answer;
 			answer.events = decodeMembers(topic, read.raw);
-			answer.complete = epoch !== undefined && epoch !== null && !replayHasHole(answer.events, sinceSeq, read.seq);
+			answer.complete = read.floor !== null
+				? sinceSeq >= read.floor && answer.events.length === read.raw.length
+				: epoch != null && !replayHasHole(answer.events, sinceSeq, read.seq);
 			return answer;
 		},
 
@@ -736,46 +709,14 @@ export function createStreamReplay(client, options = {}) {
 				return;
 			}
 			if (b) b.guard();
-
-			// The seq counter rides the same RTT as the range read: hole
-			// detection, the empty-gap-fill truncation check and the watermark
-			// confirmation (see the return below) all need it, and resume is the
-			// reconnect-storm hot path, so it must not cost a second round trip.
-			// Both keys share the {topic} hash tag, so the pipeline stays
-			// single-slot on a cluster. The counter is read FIRST: a publish
-			// increments it and adds its entry in one script, so every seq the
-			// counter reports is already visible to the range read that follows,
-			// and an in-flight publish cannot pass for a missing entry.
-			let missedRaw, seqRaw;
-			let stale = false;
+			let read;
 			try {
-				if (epoch !== undefined && epoch !== null) {
-					// A cursor with a generation is checked in the same read as the
-					// entries. The topic is named by a client, so a missing vacant
-					// token is not created: the cursor then reads as stale.
-					const read = await readGeneration(topic, sinceSeq, epoch, false);
-					stale = read.stale;
-					seqRaw = String(read.seq);
-					missedRaw = read.raw;
-				} else {
-					// A pipeline carries only the scripts defined before it was created.
-					const touch = topics.readStampDue(topic) ? topics.touchCommand() : null;
-					const pipe = redis.pipeline();
-					pipe.get(seqKey(topic));
-					pipe.xrange(bufKey(topic), '(' + sinceSeq + '-0', '+');
-					// The use stamp rides the same round trip (see readStamped).
-					if (touch) pipe[touch](2, seqKey(topic), usedKey(topic));
-					const results = await pipe.exec();
-					if (results[0][0]) throw results[0][0];
-					if (results[1][0]) throw results[1][0];
-					seqRaw = results[0][1];
-					missedRaw = results[1][1];
-				}
+				read = await readGeneration(topic, sinceSeq, epoch, false);
 			} catch (err) {
 				b?.failure(err);
 				throw err;
 			}
-			if (stale) {
+			if (read.stale) {
 				// The cursor belongs to a sequence that restarted since it was
 				// read: replaying the new one from its offset would splice a
 				// foreign history onto the client's view, so report the gap.
@@ -785,11 +726,11 @@ export function createStreamReplay(client, options = {}) {
 				return undefined;
 			}
 
-			const missed = decodeMembers(topic, missedRaw);
-			const currentSeq = seqRaw ? parseInt(seqRaw, 10) : 0;
-			const truncated = replayHasHole(missed, sinceSeq, currentSeq);
-			b?.success();
-
+			const missed = decodeMembers(topic, read.raw);
+			const currentSeq = read.seq;
+			const truncated = read.floor !== null
+				? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
+				: currentSeq > 0 && replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'truncated', null);
@@ -879,7 +820,11 @@ export function createStreamReplay(client, options = {}) {
 					if (uid === userId) toDel.push(id);
 				}
 				if (toDel.length > 0) {
-					try { n += await redis.xdel(bk, ...toDel); } catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
+					try {
+						for (let offset = 0; offset < toDel.length; offset += 256) {
+							n += await eraseReplayMembers(redis, bk, topics.keys.floor(topic), 'stream', toDel.slice(offset, offset + 256));
+						}
+					} catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
 				}
 			}
 			if (incomplete) throw incompleteReplayErasure(n);

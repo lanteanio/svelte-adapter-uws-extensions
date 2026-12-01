@@ -35,6 +35,18 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 	let replay;
 	replayGenerationCases(() => ({ replay, platform }));
 
+	it('raises the floor when caller-numbered history is erased', async () => {
+		const store = createReplay(client, { size: 5, storage: 'stream', forgetUserId: ({ data }) => data.user });
+		try {
+			for (const [seq, user] of [[4, 'one'], [18, 'two'], [25, 'one']]) {
+				await store.publish(platform, 'source', 'change', { user }, { seq });
+			}
+			expect(await store.purgeUser(null, 'two')).toBe(1);
+			expect(await store.read('source', 17)).toMatchObject({ complete: false });
+			expect(await store.read('source', 18)).toMatchObject({ complete: true, events: [{ seq: 25 }] });
+		} finally { store.destroy?.(); }
+	});
+
 	beforeAll(() => {
 		client = createBackendClient({
 			keyPrefix: 'inttest-replay-stream:'

@@ -84,6 +84,16 @@ export function mockPgSchema() {
 			}
 			return result([]);
 		}
+		if (sql.startsWith('CREATE OR REPLACE FUNCTION') && sql.includes('_next_seq(')) {
+			const match = /FUNCTION (\w+)\(.*? AS \$replay\$(.*?)\$replay\$/.exec(sql);
+			if (match) functions.set(match[1], { source: match[2].trim() });
+			return result([]);
+		}
+		if (sql.includes('FROM pg_proc p JOIN pg_language l')) {
+			const name = values[0].split('(')[0];
+			const fn = functions.get(name);
+			return result(fn ? [{ body: fn.source, allowed: true, compatible: true }] : []);
+		}
 		if (sql.includes('FROM pg_trigger t')) {
 			return result([...triggers.values()].filter(entry => entry.table === values[0]).map(({ table, ...entry }) => ({ ...entry, source: functions.get(entry.function)?.source ?? null, config: functions.get(entry.function)?.config ?? null, schema: 'public', function_schema: 'public' })));
 		}

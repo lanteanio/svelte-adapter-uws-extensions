@@ -119,7 +119,27 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 			`ALTER TABLE ${sequenceTable.name} ADD COLUMN IF NOT EXISTS ${columnSql(vacant)}`,
 			indexSql(sequenceTable.name, expiry)
 		]);
-		schema.checkpoints[4] = schema.tables;
+		schema.checkpoints[4] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns] }));
+		sequenceTable.columns = [...sequenceTable.columns, ['caller_floor', 'bigint', false]];
+		// The upsert evaluates this pure guard on the exact tuple PostgreSQL
+		// locked, including a concurrent first publisher's ON CONFLICT tuple.
+		// An exception rolls back an entire multi-topic batch.
+		sequenceTable.replayGuard = { name: table + '_next_seq', body: `BEGIN
+  IF prior > 0 AND ((floor_seq IS NULL) <> (given IS NULL)) THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0RS1', MESSAGE = 'replay sequence mode', DETAIL = prior::text;
+  END IF;
+  IF given IS NOT NULL AND given <= prior THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0RS2', MESSAGE = 'replay sequence order', DETAIL = prior::text;
+  END IF;
+  RETURN COALESCE(given, prior + step);
+END` };
+		versions.push([
+			`ALTER TABLE ${sequenceTable.name} ADD COLUMN IF NOT EXISTS caller_floor BIGINT`,
+			`CREATE OR REPLACE FUNCTION ${table}_next_seq(prior bigint, floor_seq bigint, given bigint, step bigint)
+				RETURNS bigint LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $replay$
+				${sequenceTable.replayGuard.body} $replay$`
+		]);
+		schema.checkpoints[5] = schema.tables;
 	}
 	if (store === 'jobs') {
 		// Version 3: per-claim ownership. Every claim writes a fresh token and

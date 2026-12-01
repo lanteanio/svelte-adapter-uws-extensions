@@ -1,3 +1,4 @@
+import { interceptReplayRead } from '../helpers/replay-generations.js';
 // End-to-end recovery-barrier contract: the REAL adapter message loop (a real
 // uWebSockets.js server + a real WS client via svelte-adapter-uws/testing)
 // wired to the REAL extensions resume hook over the Redis replay store. A
@@ -81,36 +82,21 @@ async function connectClient(url) {
 const settle = () => new Promise((r) => setTimeout(r, 40));
 
 // Gate the NEXT store read on the mock redis so the resume hook parks mid-read.
-// Both backends read through one pipeline (sorted-set: probe + range + counter;
-// stream: range + counter, all in one RTT), so a single gate on the pipeline
-// exec covers both. The gate resolves `entered` when the read is reached and
-// holds it until `release` fires - standing in for the real-world network
-// round trip to Redis, which is exactly where the recovery-barrier window
-// lives.
-function gateNextPipelineExec(client) {
+// Pause the atomic Redis read that decides the recovery watermark.
+function gateNextReplayRead(client) {
 	const entered = deferred();
 	const release = deferred();
-	const real = client.redis.pipeline.bind(client.redis);
-	let armed = true;
-	client.redis.pipeline = () => {
-		const p = real();
-		if (!armed) return p;
-		armed = false;
-		return new Proxy(p, {
-			get(target, prop) {
-				if (prop === 'exec') {
-					return async () => { entered.resolve(); await release.promise; return target.exec(); };
-				}
-				return target[prop];
-			}
-		});
-	};
+	interceptReplayRead(client, async execute => {
+		entered.resolve();
+		await release.promise;
+		return execute();
+	});
 	return { entered, release };
 }
 
 const BACKENDS = [
-	{ name: 'sorted-set', options: {}, gate: gateNextPipelineExec },
-	{ name: 'stream', options: { storage: 'stream' }, gate: gateNextPipelineExec }
+	{ name: 'sorted-set', options: {}, gate: gateNextReplayRead },
+	{ name: 'stream', options: { storage: 'stream' }, gate: gateNextReplayRead }
 ];
 
 describeUWS('resume covered watermark through the real adapter barrier', () => {
@@ -205,7 +191,7 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 		await replay.publish(server.platform, 'room', 'tick', { n: 1 });
 		await replay.publish(server.platform, 'room', 'tick', { n: 2 });
 
-		const gate = gateNextPipelineExec(client);
+		const gate = gateNextReplayRead(client);
 		c.send({ type: 'subscribe', topic: 'room', ref: 1, recover: { offset: 0 } });
 		await gate.entered.promise;
 		await replay.publish(server.platform, 'room', 'tick', { n: 3 });
@@ -238,7 +224,7 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 		// FIRST store read (topic a - fills start in lastSeenSeqs order), so a's
 		// read happens after the in-window publishes while b's read has already
 		// returned when they land.
-		const gate = gateNextPipelineExec(client);
+		const gate = gateNextReplayRead(client);
 		c.send({ type: 'subscribe-batch', topics: ['a', 'b'], ref: 1, recover: { a: { offset: 0 }, b: { offset: 1 } } });
 		await gate.entered.promise;
 		await replay.publish(server.platform, 'a', 'tick', { n: 3 }); // covered by a's late read -> skipped at flush
