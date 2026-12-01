@@ -156,7 +156,7 @@ export function scheduleCleanup({ client, table, kind, interval, metrics, ready,
 			runs?.inc({ store: kind, result: result.result });
 			if (result.rows) removed?.inc({ store: kind }, result.rows);
 			if (result.detail !== undefined) committed?.(result.detail);
-			if (result.result !== 'waiting' && result.result !== 'stopped') success?.();
+			if (result.result === 'complete' || result.result === 'budget') success?.();
 			if (result.result === 'contended' || result.result === 'waiting') followUp = backOff();
 			else {
 				retryDelay = RETRY_MS;

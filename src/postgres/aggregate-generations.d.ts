@@ -1,4 +1,4 @@
-import type { PgClient, PostgresStoreReadiness } from './index.js';
+import type { PgClient, PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 
 export interface PgAggregateGenerationStoreOptions {
 	/** Same 1-128 ASCII letters, digits, underscores or hyphens on every worker. */
@@ -18,6 +18,7 @@ export interface AggregateErasureToken {
 }
 
 export interface PgAggregateGenerationStore extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	readonly namespace: string;
 	/** Commit one new erasure identity. Refuses when the counter reaches 2^128-1. */
 	issueErasure(): Promise<AggregateErasureToken>;

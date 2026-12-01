@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redis presence supports reconnect `grace` and `releaseHeld(topic, key)`. Forward the complete close context through `presence.hooks.close` to use the installed peer's reconnect policy.
 - Redis presence and cursor honor per-instance `maxConnections`. Cursor also bounds local mover rooms with `maxTopics`. Redis presence `maxTopics` and the rate limiter's `maxBuckets`, `evictionSample` and `onEvict` emit specific in-memory-only option warnings.
-- PostgreSQL stores expose a read-only `recheck()` for schema drift after startup. Concurrent calls share a catalog pass. The task runner and idempotency store expose per-sweep errors through `sweepFailures()`, which clears each entry after its next successful pass.
+- PostgreSQL stores expose a read-only `recheck()` for schema drift after startup, and `postgresReadiness(client, components, { recheck })` accepts `{ recheck: true }` to compare live catalogs across selected stores; concurrent calls share one pass. The task runner and idempotency store expose `sweepFailures()`, returning fresh `{ name: 'PostgresSweepError', code }` summaries (fixed name and five-character SQLSTATE or `null`) per failing sweep, cleared only after that sweep completes a pass.
 - The PostgreSQL notification bridge sends a source-gap notice after reconnect or advisory leader acquisition. `multiListener: 'advisory'` requires `gapTopics`; in `'all'` mode without `gapTopics`, up to 8192 recently observed topics are retained with LRU eviction.
 
 - The circuit breaker returns a release function from `guard(key?)` so a caller can hand back a probe when an operation ends without a backend verdict.
@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `postgresReadiness(client, components)` now rejects when a selected store's last observed status is failed (for example after `recheck()` detects schema drift), rather than treating the latched `ready()` result as healthy.
 - Generate CI coverage from a dated Node, client and service support table, including real-server capability checks and scheduled version combinations.
 - `docs/releasing.md` describes publication as it is done: freeze after the version commit, one pack of the three packages into a `candidates.json`, joint qualification of those tarballs, `npm publish` from the main checkout in the order adapter, extensions, realtime with the candidate verification in `prepublishOnly`, then the ledger row from registry data. The hosted workflow is described as the tagged form of the same steps. The oracle guide's attestation example takes versions as placeholders.
 - `npm run check` refuses a workflow whose `run:` script contains a workflow expression (`scripts/check-workflow-expressions.js`): the value is passed through `env:` instead, as the integration workflow's job summary now does with its matrix tier.

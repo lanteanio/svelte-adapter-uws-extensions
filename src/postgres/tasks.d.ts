@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness, PostgresSweepFailure } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus, PostgresSweepFailure } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -326,6 +326,7 @@ export interface TaskAwaitOptions {
 }
 
 export interface TaskRunner extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	/** Latest failure for each affected sweep. A complete successful pass removes its entry. */
 	sweepFailures(): Partial<Record<'dispatch' | 'recovery' | 'cleanup', PostgresSweepFailure>>;
 	/**

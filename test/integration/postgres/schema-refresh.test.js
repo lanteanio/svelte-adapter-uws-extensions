@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { createPgClient, migrate, postgresReadiness } from '../../../src/postgres/index.js';
+import { createPgClient, migrate, postgresMigrations, postgresReadiness } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createReplay } from '../../../src/postgres/replay.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const table = 'status_refresh_idempotency';
@@ -114,4 +115,60 @@ it('shares an in-flight catalog pass and keeps ordinary ready and status calls c
 		await store.ready();
 		expect(checks).toBe(1);
 	} finally { release(); runtime.query = query; }
+});
+
+it('reports replay guard replacement and revoked EXECUTE through recheck as schema differences', async () => {
+	const replayTable = 'status_refresh_replay';
+	const role = 'status_refresh_replay_runtime';
+	const fnSig = `${replayTable}_next_seq(bigint,bigint,bigint,bigint)`;
+	await migrate(owner, { store: 'replay', table: replayTable });
+	const guardSql = postgresMigrations({ store: 'replay', table: replayTable })
+		.flatMap(entry => entry.statements)
+		.find(statement => statement.includes(`${replayTable}_next_seq`));
+	await owner.query(`DROP ROLE IF EXISTS ${role}`);
+	await owner.query(`CREATE ROLE ${role}`);
+	const roleClient = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { max: 1 } });
+	const replay = createReplay(roleClient, { table: replayTable, autoMigrate: false, cleanupInterval: 0 });
+	try {
+		const { rows: [{ seq }] } = await owner.query(`SELECT pg_get_serial_sequence($1, $2) AS seq`, [replayTable, `${replayTable}_id`]);
+		await owner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${replayTable}, ${replayTable}_seq TO ${role}`);
+		await owner.query(`GRANT SELECT ON svti_schema_migrations TO ${role}`);
+		await owner.query(`GRANT USAGE ON SEQUENCE ${seq} TO ${role}`);
+		await owner.query(`GRANT EXECUTE ON FUNCTION ${fnSig} TO ${role}`);
+		await roleClient.query(`SET ROLE ${role}`);
+		await replay.ready();
+		expect(replay.status()).toEqual({ state: 'ready', error: null });
+
+		await owner.query(`REVOKE EXECUTE ON FUNCTION ${fnSig} FROM PUBLIC, ${role}`);
+		const revoked = await replay.recheck();
+		expect(revoked.state).toBe('failed');
+		expect(revoked.error.message).toContain(`missing EXECUTE privilege on ${replayTable}_next_seq`);
+		expect(replay.status()).toEqual(revoked);
+		await expect(postgresReadiness(roleClient, [replay])).rejects.toBeInstanceOf(AggregateError);
+
+		await owner.query(`GRANT EXECUTE ON FUNCTION ${fnSig} TO ${role}`);
+		expect(await replay.recheck()).toEqual({ state: 'ready', error: null });
+
+		await owner.query(`DROP FUNCTION ${fnSig}`);
+		await owner.query(`CREATE FUNCTION ${fnSig} RETURNS bigint LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN 1; END $$`);
+		const replaced = await replay.recheck();
+		expect(replaced.state).toBe('failed');
+		expect(replaced.error.message).toContain(`missing or incompatible function ${replayTable}_next_seq`);
+		expect(replay.status()).toEqual(replaced);
+		await expect(postgresReadiness(roleClient, [replay])).rejects.toBeInstanceOf(AggregateError);
+
+		await owner.query(`DROP FUNCTION ${fnSig}`);
+		await owner.query(guardSql);
+		await owner.query(`GRANT EXECUTE ON FUNCTION ${fnSig} TO ${role}`);
+		expect(await replay.recheck()).toEqual({ state: 'ready', error: null });
+		await postgresReadiness(roleClient, [replay]);
+	} finally {
+		replay.destroy();
+		await roleClient.end();
+		await owner.query(`DROP FUNCTION IF EXISTS ${fnSig}`);
+		await owner.query(`DROP TABLE IF EXISTS ${replayTable}, ${replayTable}_seq`);
+		await forgetFixtureMigrations(owner, [replayTable]);
+		await owner.query(`DROP OWNED BY ${role}`);
+		await owner.query(`DROP ROLE IF EXISTS ${role}`);
+	}
 });

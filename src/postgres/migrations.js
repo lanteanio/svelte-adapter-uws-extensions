@@ -282,8 +282,8 @@ async function validateCatalog(client, schema, known = schema) {
 				WHERE p.oid = to_regprocedure($1) AND p.pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass($2))`,
 			[guard.name + '(bigint,bigint,bigint,bigint)', relation.name]);
 			const row = result.rows[0];
-			if (!row?.compatible || row.body.trim().replace(/\s+/g, ' ') !== guard.body.trim().replace(/\s+/g, ' ')) throw new Error(`postgres schema: missing or incompatible function ${guard.name}`);
-			if (!row.allowed) throw new Error(`postgres schema: missing EXECUTE privilege on ${guard.name}`);
+			if (!row?.compatible || row.body.trim().replace(/\s+/g, ' ') !== guard.body.trim().replace(/\s+/g, ' ')) throw new SchemaDifference(`postgres schema: missing or incompatible function ${guard.name}`);
+			if (!row.allowed) throw new SchemaDifference(`postgres schema: missing EXECUTE privilege on ${guard.name}`);
 		}
 		if (!relation.triggers?.length) continue;
 		// Statement triggers that maintain companion state: each must fire for

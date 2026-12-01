@@ -93,6 +93,7 @@ export interface PostgresSweepFailure {
 }
 export interface PostgresStoreStatus {
 	state: 'idle' | 'checking' | 'ready' | 'failed';
+	/** Latest initialization or schema-comparison error. Initialization errors can be raw driver errors; map to safe fields rather than serializing verbatim to an HTTP response. */
 	error: Error | null;
 }
 export interface PostgresStoreReadiness {
@@ -101,7 +102,7 @@ export interface PostgresStoreReadiness {
 	/** Last initialization or completed catalog comparison, read without a database query. */
 	status(): PostgresStoreStatus;
 	/** Read-only catalog comparison. Schema differences resolve as failed. An incomplete check rejects and preserves the last observation. */
-	recheck(): Promise<PostgresStoreStatus>;
+	recheck?(): Promise<PostgresStoreStatus>;
 }
 /** Ordered, checksummed SQL for the selected store. Does not access the database. */
 export function postgresMigrations(options: PostgresSchemaOptions): PostgresMigration[];

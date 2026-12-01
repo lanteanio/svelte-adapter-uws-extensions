@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -57,6 +57,7 @@ export interface PgAlarmStoreOptions {
 export interface PgAlarmStore extends PostgresStoreReadiness {
 	/** Migrate and validate, or validate read-only when autoMigrate is false. */
 	ready(): Promise<void>;
+	recheck(): Promise<PostgresStoreStatus>;
 	/** Reserve a durable generation without changing the scheduled row; rejects at signed-64-bit exhaustion. */
 	nextGeneration(topic: string): Promise<string>;
 	/** Return the current row with its generation, or null. */

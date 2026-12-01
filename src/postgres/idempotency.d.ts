@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness, PostgresSweepFailure } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus, PostgresSweepFailure } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -24,6 +24,7 @@ export interface PgIdempotencyOptions {
 }
 
 export interface PgIdempotencyStore extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	/**
 	 * Try to claim ownership of an idempotency key. Returns one of three slot
 	 * shapes. The optional `meta` records the committing user (denormalized into

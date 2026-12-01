@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -57,6 +57,7 @@ export interface DeadLetterRecord {
  * svelte-realtime >= 0.6.0-next.40.
  */
 export interface PgDeadLetterStore extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	/** `add` honors `key`: a repeat of a retained key returns its receipt. */
 	readonly keyedAdd: true;
 	/**

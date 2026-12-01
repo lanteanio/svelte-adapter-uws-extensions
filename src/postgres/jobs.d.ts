@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -87,6 +87,7 @@ export interface EnqueueOptions {
 export type JobIdInput = string | number | bigint;
 
 export interface JobQueue extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	/** Insert a job; returns the job id. */
 	enqueue(queue: string, payload: unknown, opts?: EnqueueOptions): Promise<string | number>;
 

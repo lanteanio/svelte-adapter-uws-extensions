@@ -198,4 +198,19 @@ describe('bounded PostgreSQL maintenance', () => {
 		} finally { cleanup.stop(); }
 	});
 
+	it('does not call success when another replica holds the cleanup advisory lock', async () => {
+		const { client, tx } = checkout({ acquired: false });
+		const success = vi.fn();
+		const failure = vi.fn();
+		const cleanup = scheduleCleanup({ client, table: 'cache', kind: 'tasks', interval: 0, ready: async () => {}, work: async () => {}, success, failure });
+		try {
+			expect(await cleanup.run()).toEqual({ result: 'contended', rows: 0 });
+			expect(success).not.toHaveBeenCalled();
+			expect(failure).not.toHaveBeenCalled();
+			tx.query.mockImplementation(async ({ text }) => ({ rows: text.includes('advisory') ? [{ acquired: true }] : [], rowCount: 0 }));
+			expect(await cleanup.run()).toEqual({ result: 'complete', rows: 0, detail: undefined });
+			expect(success).toHaveBeenCalledTimes(1);
+		} finally { cleanup.stop(); }
+	});
+
 });

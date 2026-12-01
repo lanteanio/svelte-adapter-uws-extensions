@@ -1,4 +1,4 @@
-import type { PostgresStoreReadiness } from './index.js';
+import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { Platform } from 'svelte-adapter-uws';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
@@ -145,6 +145,7 @@ export type ResumeHook = (
 ) => Promise<Record<string, number> | undefined>;
 
 export interface PgReplayBuffer extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	/**
 	 * Publish a message through the buffer. Stores it in Postgres with a
 	 * sequence number, then calls platform.publish() as normal.

@@ -1,4 +1,4 @@
-import type { PgClient, PostgresStoreReadiness } from './index.js';
+import type { PgClient, PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
 export interface ForgetJobIntent {
@@ -41,6 +41,7 @@ export interface PgForgetJobStoreOptions {
 	autoMigrate?: boolean;
 }
 export interface PgForgetJobStore extends PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
 	begin(intent: ForgetJobIntent): Promise<void>;
 	renew(req: { id: string; runId: string; leaseMs: number }): Promise<boolean | 'cancelled'>;
 	claim(req: { id: string; runId: string; leaseMs: number; exhausted?: boolean }): Promise<ForgetJobClaim | null>;
