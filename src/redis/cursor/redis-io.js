@@ -630,7 +630,7 @@ export function createRedisIo({
 	 * HDEL; a refused REMOVE publish still reaches the breaker but does not
 	 * undo the erasure (other instances age the entry out).
 	 */
-	async function removeKeysBatch(rows) {
+	async function removeEntriesBatch(rows) {
 		if (clustered) flushClusterMoves();
 		const commands = [];
 		for (const [t, key] of rows) {
@@ -707,7 +707,8 @@ export function createRedisIo({
 		dropTopicPending,
 		dropKeyPending,
 		eraseKey,
-		removeKeysBatch,
+		removeEntriesBatch,
+		removeKeysBatch(topics, key) { return removeEntriesBatch(topics.map(topic => [topic, key])); },
 		resetPending,
 		dispose
 	};

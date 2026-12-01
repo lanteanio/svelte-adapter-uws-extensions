@@ -541,7 +541,7 @@ export function createCursor(client, options = {}) {
 		try { b?.guard(); } catch { inputDropped('breaker_open', 'remove'); return; }
 		// Bound each Redis pipeline even when the oldest room has many movers.
 		for (let offset = 0; offset < rows.length; offset += 128) {
-			void removeKeysBatch(rows.slice(offset, offset + 128));
+			void removeEntriesBatch(rows.slice(offset, offset + 128));
 		}
 	}
 
@@ -790,6 +790,7 @@ export function createCursor(client, options = {}) {
 		dropTopicPending,
 		dropKeyPending,
 		eraseKey,
+		removeEntriesBatch,
 		removeKeysBatch,
 		resetPending,
 		dispose
@@ -1464,7 +1465,7 @@ export function createCursor(client, options = {}) {
 				// else would ever remove a closed connection's entry from the local
 				// maps. One Redis could not delete expires there with the cursor
 				// TTL, and catch-up never replays this instance's own keys.
-				if (redisUp) await removeKeysBatch(removedTopics.map(topic => [topic, state.key]));
+				if (redisUp) await removeKeysBatch(removedTopics, state.key);
 
 				for (const t of removedTopics) {
 					queueRemove(t, state.key, platform);
