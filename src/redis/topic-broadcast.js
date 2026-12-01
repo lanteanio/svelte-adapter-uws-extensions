@@ -187,6 +187,8 @@ export function createTopicBroadcast(client, options = {}) {
 	 * @type {Map<string, { collected: any[], remaining: Set<string>, finish: () => void }>}
 	 */
 	const pending = new Map();
+	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
+	const waitingPublishes = new Set();
 
 	let envelopeOversized = false;
 	function publish(obj, msg = JSON.stringify(obj)) {
@@ -203,16 +205,28 @@ export function createTopicBroadcast(client, options = {}) {
 		envelopeOversized = false;
 		let release;
 		try { release = guardBreaker(b); } catch { return; }
+		let cancelled = false;
+		const cancel = () => {
+			if (cancelled) return;
+			cancelled = true;
+			waitingPublishes.delete(cancel);
+			release();
+		};
 		const send = () => {
-			if (destroyed) { release(); return; }
+			waitingPublishes.delete(cancel);
+			if (destroyed || cancelled) { release(); return; }
 			try {
 				redis.publish(channel, msg).then(() => b?.success(), (err) => b?.failure(err));
 			} catch (err) {
 				b?.failure(err);
 			}
 		};
-		if (subscriberReady) subscriberReady.then(send, () => release());
-		else send();
+		if (subscriberReady) {
+			waitingPublishes.add(cancel);
+			subscriberReady.then(send, () => cancel());
+		} else {
+			send();
+		}
 	}
 
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
@@ -431,6 +445,7 @@ export function createTopicBroadcast(client, options = {}) {
 		async destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			for (const cancel of [...waitingPublishes]) cancel();
 			for (const slot of pending.values()) slot.finish();
 			pending.clear();
 			if (heartbeatTimer) {

@@ -9,6 +9,8 @@ import { createReplay, ReplayStorageError } from '../../src/redis/replay.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
 import { createGroup } from '../../src/redis/groups.js';
 import { createCursor } from '../../src/redis/cursor.js';
+import { createCrdtCluster } from '../../src/redis/crdt.js';
+import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 
 function mockWs(userData = {}) {
 	const subscriptions = new Set();
@@ -945,6 +947,68 @@ describe('cancelled breaker admissions', () => {
 		} finally {
 			cursor.destroy();
 			presence.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('releases parked CRDT and topic-broadcast probe slots synchronously on destroy while subscribe is pending', async () => {
+		const stallClient = (prefix) => {
+			const base = mockRedisClient(prefix);
+			const messageListeners = [];
+			return {
+				...base,
+				deliverMessage(channel, payload) {
+					for (const fn of messageListeners) fn(channel, payload);
+				},
+				duplicate() {
+					const dup = base.duplicate();
+					const origOn = dup.on.bind(dup);
+					dup.on = (event, fn) => {
+						if (event === 'message') messageListeners.push(fn);
+						return origOn(event, fn);
+					};
+					dup.subscribe = () => new Promise(() => {});
+					return dup;
+				}
+			};
+		};
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		const crdtClient = stallClient('crdt-destroy:');
+		const tbClient = stallClient('tb-destroy:');
+		const crdt = createCrdtCluster(crdtClient, { breaker });
+		const broadcast = createTopicBroadcast(tbClient, { breaker, requestTimeoutMs: 50 });
+		try {
+			crdt.onMessage({ onUpdate() {}, onSyncRequest() {}, onSyncReply() {} });
+			broadcast.onRequest(async () => []);
+
+			breaker.failure(new Error('offline'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			crdt.relayUpdate('doc', 'room', new Uint8Array([1, 2, 3]));
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			crdt.destroy();
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+
+			breaker.failure(new Error('still offline'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			// Deliver an inbound request so publish() takes the probe slot and parks on subscriberReady.
+			tbClient.deliverMessage('tb-destroy:topic-broadcast:events', JSON.stringify({
+				i: 'peer', k: 'treq', ref: 'r1', t: 'room', e: 'ping', d: {}, ms: 50
+			}));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			// Release must happen synchronously inside destroy(), before zrem or quit settles.
+			const destroying = broadcast.destroy();
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+			await destroying;
+		} finally {
+			crdt.destroy();
+			await broadcast.destroy();
 			breaker.destroy();
 		}
 	});

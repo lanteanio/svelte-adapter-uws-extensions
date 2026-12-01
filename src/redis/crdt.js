@@ -294,6 +294,8 @@ export function createCrdtCluster(client, options = {}) {
 	let activeRounds = 0;
 	/** @type {Map<string, any>} topic -> the resync round in flight */
 	const rounds = new Map();
+	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
+	const waitingPublishes = new Set();
 	/** @type {any} */
 	let retryTimer = null;
 	let retryMs = 0;
@@ -482,8 +484,18 @@ export function createCrdtCluster(client, options = {}) {
 		if (b && verdict === null) {
 			try { release = guardBreaker(b); } catch (err) { breakerRefusals++; relayLost(obj, err); return Promise.resolve(null); }
 		}
+		let cancelled = false;
+		let resolveCancelled = null;
+		const cancel = () => {
+			if (cancelled) return;
+			cancelled = true;
+			waitingPublishes.delete(cancel);
+			release();
+			resolveCancelled?.(null);
+		};
 		const send = () => {
-			if (destroyed) { release(); return Promise.resolve(null); }
+			waitingPublishes.delete(cancel);
+			if (destroyed || cancelled) { release(); return Promise.resolve(null); }
 			let pending;
 			try { pending = Promise.all(msgs.map((msg) => redis.publish(channel, msg))); }
 			catch (err) {
@@ -503,7 +515,20 @@ export function createCrdtCluster(client, options = {}) {
 				return null;
 			});
 		};
-		const sent = subscriberReady ? subscriberReady.then(send, () => { release(); return null; }) : send();
+		let sent;
+		if (subscriberReady) {
+			waitingPublishes.add(cancel);
+			sent = new Promise((resolve) => {
+				resolveCancelled = resolve;
+				subscriberReady.then(send, () => {
+					waitingPublishes.delete(cancel);
+					release();
+					return null;
+				}).then(resolve);
+			});
+		} else {
+			sent = send();
+		}
 		if (obj.k === KIND_UPDATE && typeof obj.t === 'string') {
 			// Persistence waits for these: an edit is not safe to unload
 			// until Redis confirmed its relay.
@@ -1034,7 +1059,8 @@ export function createCrdtCluster(client, options = {}) {
 		const round = {
 			id: randomBytes(6).toString('hex'), topic, mark, digest: digestOf(full), peerDigest: undefined,
 			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
-			done: false, timer: null, resolve: null, promise: null, sent: null
+			done: false, timer: null, resolve: null, promise: null, sent: null,
+			release, admissionSettled: false
 		};
 		round.promise = new Promise((resolve) => { round.resolve = resolve; });
 		rounds.set(topic, round);
@@ -1070,9 +1096,12 @@ export function createCrdtCluster(client, options = {}) {
 			})));
 		round.sent = Promise.all([pushed, asked]).then(([p, n]) => {
 			// The round's one admission gets one outcome.
-			if (verdict.err !== null) b?.failure(verdict.err);
-			else if (verdict.reached) b?.success();
-			else release();
+			if (!round.admissionSettled) {
+				round.admissionSettled = true;
+				if (verdict.err !== null) b?.failure(verdict.err);
+				else if (verdict.reached) b?.success();
+				else release();
+			}
 			// A topic that cannot be asked about has nothing to wait for.
 			if (n !== null || oversize.has(topic)) round.asked = true;
 			if (n === null || (p === null && unrelayed.has(topic) && round.unpushable === null)) {
@@ -1326,7 +1355,14 @@ export function createCrdtCluster(client, options = {}) {
 			handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null };
 			if (unsubscribeBreaker) unsubscribeBreaker();
 			if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; }
-			for (const round of [...rounds.values()]) finishRound(round);
+			for (const cancel of [...waitingPublishes]) cancel();
+			for (const round of [...rounds.values()]) {
+				if (!round.admissionSettled) {
+					round.admissionSettled = true;
+					round.release?.();
+				}
+				finishRound(round);
+			}
 			queue.clear();
 			unrelayed.clear();
 			inflight.clear();

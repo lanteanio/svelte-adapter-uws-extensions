@@ -594,17 +594,21 @@ export function createPresence(client, options = {}) {
 		settleActiveTopic(topic);
 		// Issued before the first await, as every leave is, so a later join on
 		// this instance reaches Redis after it.
+		let leaving = null;
 		let release = null;
 		try { release = guardBreaker(b); } catch { /* breaker open */ }
-		let leaving = null;
 		if (release !== null) {
-			try {
-				leaving = evalCached(redis, LEAVE_SCRIPT, 3,
-					userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
-					...leaveArgs(topic, key, data)
-				);
-			} catch (err) {
-				b?.failure(err);
+			let args;
+			try { args = leaveArgs(topic, key, data); } catch { release(); args = null; }
+			if (args !== null) {
+				try {
+					leaving = evalCached(redis, LEAVE_SCRIPT, 3,
+						userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
+						...args
+					);
+				} catch (err) {
+					b?.failure(err);
+				}
 			}
 		}
 		if (!leaving) return;
@@ -816,18 +820,22 @@ export function createPresence(client, options = {}) {
 					// cut short by a shutdown still reaches Redis; the channel
 					// unsubscribe runs alongside it.
 					let userGone = -1;
+					let leaving = null;
 					let release = null;
 					try { release = guardBreaker(b); } catch { /* breaker open */ }
-					let leaving = null;
 					if (release !== null) {
-						try {
-							leaving = evalCached(redis,
-								LEAVE_SCRIPT, 3,
-								userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
-								...leaveArgs(topic, key, data)
-							);
-						} catch (err) {
-							b?.failure(err);
+						let args;
+						try { args = leaveArgs(topic, key, data); } catch { release(); args = null; }
+						if (args !== null) {
+							try {
+								leaving = evalCached(redis,
+									LEAVE_SCRIPT, 3,
+									userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
+									...args
+								);
+							} catch (err) {
+								b?.failure(err);
+							}
 						}
 					}
 					const released = releaseChannel ? unsubscribeFromTopic(topic) : null;
@@ -1023,9 +1031,9 @@ export function createPresence(client, options = {}) {
 
 		let leaving = null;
 		if (commands.length > 0) {
-			let release = null;
-			try { release = guardBreaker(b); } catch { /* breaker open */ }
-			if (release !== null) {
+			let admitted = true;
+			try { guardBreaker(b); } catch { admitted = false; }
+			if (admitted) {
 				try { leaving = execMultiSlotNow(redis, commands); }
 				catch (err) { b?.failure(err); }
 			}

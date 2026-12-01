@@ -492,25 +492,20 @@ export function createRedisIo({
 		const batch = pendingMoves;
 		if (!batch) return;
 		pendingMoves = null;
-		const { topic, header, moves, releases } = batch;
-		if (disposed) {
-			for (const release of releases) release();
-			return;
-		}
+		const { topic, header, moves } = batch;
 		const message = moves.length === 1
 			? header + ',"event":"update","payload":' + moves[0] + '}'
 			: header + ',"event":"bulk","payload":[' + moves.join(',') + ']}';
 		publishCluster(topic, message, moves.length);
 	}
 
-	function queueClusterMove(topic, json, release) {
+	function queueClusterMove(topic, json) {
 		if (pendingMoves && (pendingMoves.topic !== topic || pendingMoves.chars + json.length + 1 > maxMoveChars)) flushClusterMoves();
 		if (!pendingMoves) {
 			const header = JSON.stringify({ instanceId, topic }).slice(0, -1);
-			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [], releases: [] };
+			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [] };
 		}
 		pendingMoves.moves.push(json);
-		pendingMoves.releases.push(release);
 		pendingMoves.chars += json.length + 1;
 		if (pendingMoves.moves.length >= 64 || pendingMoves.chars >= maxMoveChars) flushClusterMoves();
 		else if (!moveFlushQueued) {
@@ -559,10 +554,9 @@ export function createRedisIo({
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
 		const publish = (msg) => {
 			if (disposed) return;
-			let release;
-			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
+			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
 			if (clustered) {
-				if (move) queueClusterMove(topic, msg, release);
+				if (move) queueClusterMove(topic, msg);
 				else {
 					flushClusterMoves();
 					publishCluster(topic, msg, 1);

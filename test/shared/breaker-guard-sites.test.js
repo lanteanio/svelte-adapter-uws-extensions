@@ -1,7 +1,8 @@
 // Internal circuit-breaker admissions go through guardBreaker() so every call
 // site receives the release function for its probe slot and cannot drop it on
 // an early return, validation error or cancelled operation. This AST scan
-// catches any new bare .guard(...) call in src outside breaker-admission.js.
+// catches any direct .guard access or { guard } destructuring in src outside
+// shared/breaker-admission.js.
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -39,21 +40,32 @@ function walk(node, visit) {
 	}
 }
 
-function isBareGuardCall(node) {
-	if (node.type !== 'CallExpression') return false;
-	const callee = node.callee;
-	if (callee.type !== 'MemberExpression') return false;
-	if (!callee.computed) return callee.property.type === 'Identifier' && callee.property.name === 'guard';
-	return callee.property.type === 'Literal' && callee.property.value === 'guard';
+function isStaticGuardKey(node, computed) {
+	if (!computed) return node.type === 'Identifier' && node.name === 'guard';
+	if (node.type === 'Literal') return node.value === 'guard';
+	if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+		return node.quasis[0]?.value?.cooked === 'guard';
+	}
+	return false;
 }
 
 function failuresIn(source, label) {
 	const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
 	const failures = [];
-	walk(ast, (node) => {
-		if (!isBareGuardCall(node)) return;
+	const report = (node, reason) => {
 		const snippet = source.slice(node.start, node.end).replace(/\s+/g, ' ').slice(0, 110);
-		failures.push(`${label}:${node.loc.start.line} bare guard() call: ${snippet}`);
+		failures.push(`${label}:${node.loc.start.line} ${reason}: ${snippet}`);
+	};
+	walk(ast, (node) => {
+		if (node.type === 'MemberExpression' && isStaticGuardKey(node.property, node.computed)) {
+			report(node, 'direct guard member access');
+		} else if (node.type === 'ObjectPattern') {
+			for (const prop of node.properties) {
+				if (prop.type === 'Property' && isStaticGuardKey(prop.key, prop.computed)) {
+					report(prop, 'direct guard destructuring');
+				}
+			}
+		}
 	});
 	return failures;
 }
@@ -71,13 +83,21 @@ describe('breaker guard sites in src', () => {
 		expect(failures).toEqual([]);
 	});
 
-	it('the scan itself catches bare guard() forms and allows guardBreaker()', () => {
+	it('the scan itself catches direct guard() forms, aliases, and destructuring while allowing guardBreaker()', () => {
 		const bad = (code) => failuresIn(code, 'synthetic').length;
 		expect(bad('b.guard();')).toBe(1);
 		expect(bad('b?.guard();')).toBe(1);
+		expect(bad('(b?.guard)();')).toBe(1);
 		expect(bad('breaker.guard(key);')).toBe(1);
 		expect(bad('this.breaker?.guard(k);')).toBe(1);
 		expect(bad("b['guard']();")).toBe(1);
+		expect(bad('b[`guard`]();')).toBe(1);
+		expect(bad('b.guard.call(b);')).toBe(1);
+		expect(bad('b.guard.apply(b, []);')).toBe(1);
+		expect(bad('const g = b.guard; g();')).toBe(1);
+		expect(bad('const { guard } = b; guard();')).toBe(1);
+		expect(bad('const { guard: g } = b; g();')).toBe(1);
+		expect(bad('function f({ guard }) { guard(); }')).toBe(1);
 		expect(bad('const release = guardBreaker(b); release();')).toBe(0);
 		expect(bad('const obj = { guard(key) { return () => {}; } };')).toBe(0);
 	});

@@ -575,8 +575,7 @@ export function createConnectionRegistry(client, options) {
 		const command = localRefresh.get(userId);
 		if (destroyed || command === undefined) return;
 		// A refused restore is retried by the next heartbeat.
-		const release = tryGuardBreaker();
-		if (!release) return;
+		if (!tryGuardBreaker()) return;
 		applyOpenEvent(userId, instanceId, parseAttrsField(command[6]));
 		const lease = { owner: instanceId, expiresAt: Infinity };
 		remoteIndex.set(userId, lease);
