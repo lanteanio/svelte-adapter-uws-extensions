@@ -1649,7 +1649,7 @@ export function createCursor(client, options = {}) {
 				const prior = fields.get(field);
 				// The first local observation fixes the generation this call selected.
 				// A later scan can find B after A was forgotten and the socket moved.
-				if (prior?.activation && evidence.activation > prior.activation) return;
+				if (prior?.activation && (evidence.activation > prior.activation || evidence.receiptActivation > prior.activation)) return;
 				if (prior) {
 					const activation = prior.activation ?? evidence.activation;
 					Object.assign(prior, evidence, { activation });
@@ -1685,7 +1685,11 @@ export function createCursor(client, options = {}) {
 					if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('corrupt_entry', 'erase'); continue; }
 					if (field.startsWith(ERASE_FIELD)) {
 						if (parsed.subject === subject && (parsed.state === 'prepared' || parsed.state === 'deleted')) {
-							selectField(topic, field.slice(ERASE_FIELD.length), { receipt: raw });
+							const receiptActivation = Number(parsed.activation);
+							selectField(topic, field.slice(ERASE_FIELD.length), {
+								receipt: raw,
+								receiptActivation: Number.isSafeInteger(receiptActivation) && receiptActivation > 0 ? receiptActivation : undefined
+							});
 						}
 					} else if (matches(parsed.user)) selectField(topic, field, { observed: raw, activation: Number.isSafeInteger(parsed.activation) && parsed.activation > 0 ? parsed.activation : undefined });
 				}

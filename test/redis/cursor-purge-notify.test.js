@@ -305,4 +305,57 @@ describe('cursor erasure notifications', () => {
 		expect(await tracker.purgeUser(null, 'mover')).toBe(1);
 		expect(await client.redis.hget(room, 'same-field')).toBeNull();
 	});
+
+	it('does not delete a live newer-activation incomplete receipt when an older purge resumes', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const origin = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 }); trackers.push(origin);
+		const workerB = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 }); trackers.push(workerB);
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'mover' });
+		await origin.attach(ws, 'room', platform);
+		origin.update(ws, 'room', { x: 1 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const room = client.key('cursor:{room}');
+		const field = Object.keys(await client.redis.hgetall(room)).find(k => !k.startsWith(ERASE_FIELD));
+		const marker = ERASE_FIELD + field;
+
+		const scanGate = Promise.withResolvers();
+		const scanStarted = Promise.withResolvers();
+		const realScan = client.redis.scan.bind(client.redis);
+		let held = false;
+		const scanSpy = vi.spyOn(client.redis, 'scan').mockImplementation(async (...args) => {
+			if (!held) {
+				held = true;
+				scanStarted.resolve();
+				await scanGate.promise;
+			}
+			return realScan(...args);
+		});
+		const workerAPurge = origin.purgeUser(null, 'mover');
+		await scanStarted.promise;
+		scanSpy.mockRestore();
+
+		// Mover advances to activation 2 and worker B leaves an incomplete prepared receipt for it.
+		origin.update(ws, 'room', { x: 2 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const value2 = await client.redis.hget(room, field);
+		const refused = refuseEraseCommand(client, 'HDEL');
+		await expect(workerB.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+		refused.mockRestore();
+		const receipt2 = await client.redis.hget(room, marker);
+		expect(JSON.parse(receipt2)).toMatchObject({ state: 'prepared', activation: '2' });
+
+		// Worker A resumes with its activation 1 selection and must fail closed without touching receipt2.
+		scanGate.resolve();
+		await expect(workerAPurge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+		expect(await client.redis.hget(room, field)).toBe(value2);
+		expect(await client.redis.hget(room, marker)).toBe(receipt2);
+
+		// Direct ERASE_SCRIPT call with receipt.activation > activation also fails closed.
+		const parsedReceipt2 = JSON.parse(receipt2);
+		expect(await client.redis.eval(ERASE_SCRIPT, 1, room, field, marker,
+			parsedReceipt2.subject, '', receipt2, 'mover', '1', String(Date.now()), 60,
+			client.key('cursor:events'), JSON.stringify({ payload: { key: field } }), 'retry-old', '1')).toBe(-1);
+		expect(await client.redis.hget(room, marker)).toBe(receipt2);
+	});
 });

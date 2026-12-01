@@ -1617,6 +1617,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				retry = '';
 			}
 			if (retry) {
+				if (activation && receipt.activation && Number(receipt.activation) > Number(activation)) return -1;
 				if (receipt.state === 'deleted' && value !== null && !selected && !expected) { commands.hdel(key, marker); return 0; }
 				if (!activation) activation = receipt.activation ?? '';
 			} else if (receipt && receipt.state !== 'done') return -1;

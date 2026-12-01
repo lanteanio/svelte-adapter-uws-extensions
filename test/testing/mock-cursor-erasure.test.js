@@ -29,5 +29,11 @@ it.each([false, true])('returns and relays the selected generation without a Lua
 		await client.redis.hset(key, field, nextValue, ERASE_FIELD + field, incomplete);
 		expect(await erase(nextValue, '3')).toBe(-1);
 		expect(await client.redis.hget(key, field)).toBe(nextValue);
+
+		// A retry for an older activation never deletes a live newer-activation incomplete receipt.
+		expect(await client.redis.eval(ERASE_SCRIPT, 1, key, field, ERASE_FIELD + field,
+			'subject', '', incomplete, 'user', '1', '260', 60, 'cursor:events',
+			JSON.stringify({ payload: { key: field } }), 'old-retry', '2')).toBe(-1);
+		expect(await client.redis.hget(key, ERASE_FIELD + field)).toBe(incomplete);
 	} finally { await peer.quit(); await client.quit(); }
 });

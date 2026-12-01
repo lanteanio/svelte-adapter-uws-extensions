@@ -30,6 +30,10 @@ if retry and prior ~= ARGV[5] then
   retry = false
 end
 if retry then
+  if activation ~= '' and receipt.activation and receipt.activation ~= '' then
+    local ra, ea = tonumber(receipt.activation), tonumber(activation)
+    if ra and ea and ra > ea then return -1 end
+  end
   if receipt.state == 'deleted' and value and not selected and ARGV[4] == '' then
     redis.call('HDEL', KEYS[1], marker)
     return 0
