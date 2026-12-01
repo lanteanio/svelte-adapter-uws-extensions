@@ -275,6 +275,52 @@ it.each(['client', 'duplicate'])('disconnect() between reconnect attempts ends t
 });
 
 
+// A protocol fixture admits PING only after its explicit authentication decision.
+it.each(['client', 'duplicate'])('releases the %s queue in order after authentication', async kind => {
+	const sockets = new Set(), received = [];
+	let accept;
+	const server = createServer(socket => {
+		sockets.add(socket);
+		socket.on('close', () => sockets.delete(socket));
+		socket.on('error', () => {});
+		let buffer = '', authenticated = false;
+		socket.on('data', chunk => {
+			buffer += chunk.toString('latin1');
+			for (let parsed; (parsed = parseCommand(buffer));) {
+				buffer = buffer.slice(parsed.length);
+				const name = parsed.args[0].toLowerCase();
+				received.push(name);
+				if (name === 'auth') accept = () => { authenticated = true; socket.write('+OK' + CRLF); };
+				else if (!authenticated) socket.write('-NOAUTH Authentication required' + CRLF);
+				else socket.write((name === 'ping' ? '+PONG' : '+OK') + CRLF);
+			}
+		});
+	});
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	const client = createRedisClient({
+		url: 'redis://127.0.0.1:' + server.address().port, autoShutdown: false,
+		options: { lazyConnect: true, password: 'fixture', disableClientInfo: true, enableReadyCheck: false }
+	});
+	const connection = kind === 'client' ? client.redis : client.duplicate();
+	try {
+		const ready = connection.connect();
+		await vi.waitFor(() => expect(received).toEqual(['auth']));
+		const ping = connection.ping();
+		const replies = connection.pipeline().ping().ping().exec();
+		expect(connection.status).toBe('connect');
+		accept();
+		await ready;
+		expect(await ping).toBe('PONG');
+		expect(await replies).toEqual([[null, 'PONG'], [null, 'PONG']]);
+		expect(received.filter(name => name === 'ping')).toHaveLength(3);
+	} finally {
+		connection.disconnect();
+		for (const socket of sockets) socket.destroy();
+		await client.quit();
+		await new Promise(resolve => server.close(resolve));
+	}
+});
+
 it.each(['client', 'duplicate'])('holds setup and caller commands until the %s connection authenticates', async (kind) => {
 	const sockets = new Set();
 	const server = createServer(socket => {

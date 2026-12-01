@@ -8,6 +8,11 @@ client, its subscriber duplicates, a PostgreSQL pool, or a dedicated notificatio
 session. Treat rotation as a deployment with an overlap window and a measured
 rollback path.
 
+For application-built Redis connections, disable or restrict the server's default
+user. If it is open, a driver that sends commands before checking the AUTH reply
+can execute them with the default user's permissions. Package-created clients and
+their duplicates wait for successful authentication on each new socket.
+
 ## Prepare the replacement
 
 1. Inventory every credential consumer: application replicas and workers, Redis

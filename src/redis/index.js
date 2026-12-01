@@ -86,7 +86,10 @@ function trackHandshake(redis) {
 		}
 		auth = null;
 		if (attempt.ready) setStatus.call(redis, 'ready');
-		for (const { command, stream } of attempt.waiting) base.call(redis, command, stream);
+		for (const { command, stream } of attempt.waiting) {
+			try { base.call(redis, command, stream); }
+			catch (error) { command.reject(error); }
+		}
 	}
 
 	function sendNoting(command, stream) {
@@ -99,8 +102,19 @@ function trackHandshake(redis) {
 				reply.then(value => settleAuth(attempt, String(value) === 'OK'), () => settleAuth(attempt, false));
 				return reply;
 			}
-			if (attempt.error || attempt.waiting.length >= MAX_REDIS_QUEUED_COMMANDS) {
-				command.reject(attempt.error ?? new ConnectionError('redis', 'authentication command queue capacity exceeded'));
+			const pipeline = stream?.isPipeline ? stream : null;
+			const refused = pipeline && attempt.rejected.get(pipeline);
+			if (attempt.error || refused || attempt.waiting.length >= MAX_REDIS_QUEUED_COMMANDS) {
+				const error = attempt.error || refused || new ConnectionError('redis', 'authentication command queue capacity exceeded');
+				if (pipeline && !refused) {
+					attempt.rejected.set(pipeline, error);
+					attempt.waiting = attempt.waiting.filter(entry => {
+						if (entry.stream !== pipeline) return true;
+						entry.command.reject(error);
+						return false;
+					});
+				}
+				command.reject(error);
 			} else {
 				attempt.waiting.push({ command, stream });
 			}
@@ -113,7 +127,7 @@ function trackHandshake(redis) {
 		inConnect = this.status === 'connect';
 		if (auth) rejectWaiting(auth);
 		auth = inConnect && this.condition?.auth
-			? { socket: this.stream, started: false, waiting: [], ready: false, error: null }
+			? { socket: this.stream, started: false, waiting: [], rejected: new WeakMap(), ready: false, error: null }
 			: null;
 		if (this.sendCommand !== sendNoting) {
 			base = this.sendCommand;
@@ -160,6 +174,11 @@ function trackHandshake(redis) {
 function boundOfflineQueue(redis, keepOfflineQueue) {
 	const rejectedPipelines = new WeakMap();
 	const send = redis.sendCommand;
+	const handshake = typeof send === 'function' && trackHandshake(redis);
+	if (!handshake && (redis.options?.username || redis.options?.password)) {
+		redis.disconnect();
+		throw new ConnectionError('redis', 'cannot guard authentication on this Redis driver');
+	}
 	if (typeof send !== 'function') return;
 	// One timer per connection, including pipelines. Native per-command timers
 	// materially slow large pipelines; their completion hook removes entries
@@ -210,7 +229,6 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	// connection starts, so they are rejected here even when unanswered-command
 	// resend is enabled; otherwise they never settle.
 	const Command = Redis.Command;
-	const handshake = trackHandshake(redis);
 	let connectionReady = false;
 	redis.on('ready', () => { connectionReady = true; });
 	redis.on('close', () => {
