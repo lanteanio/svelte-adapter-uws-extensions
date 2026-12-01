@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { BACKGROUND_METRICS } from '../../src/shared/background-metrics.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
@@ -9,6 +12,9 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 const NAME = 'svelte_realtime_background_';
+const leadMetrics = process.env.SVELTE_REALTIME_DIR
+	? pathToFileURL(resolve(process.env.SVELTE_REALTIME_DIR, 'src/server/background-metrics.js'))
+	: new URL('../../../svelte-realtime/src/server/background-metrics.js', import.meta.url);
 async function flush() { for (let i = 0; i < 300; i++) await Promise.resolve(); }
 function sample(registry, suffix, kind) {
 	const line = registry.serialize().split('\n').find(line => line.startsWith(`${NAME}${suffix}{kind="${kind}"}`));
@@ -40,8 +46,8 @@ describe('durable background metrics', () => {
 	// The integration tier supplies the pinned realtime checkout, whose server
 	// export is the authority for compatibility. Both producers register on the
 	// same real registry to verify all bounded-series defaults as well.
-	it.runIf(process.env.SVELTE_REALTIME_BACKGROUND_SOURCE)('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
-		const { BACKGROUND_METRICS: lead } = await import(process.env.SVELTE_REALTIME_BACKGROUND_SOURCE);
+	it.runIf(existsSync(leadMetrics))('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
+		const { BACKGROUND_METRICS: lead } = await import(leadMetrics.href);
 		const registry = createMetrics();
 		for (const [field, descriptor] of Object.entries(BACKGROUND_METRICS)) {
 			expect(descriptor).toEqual(lead[field]);
@@ -295,6 +301,9 @@ describe('durable background metrics', () => {
 
 	it('retains a single physical checkout for a blocked owner probe and releases it after destruction', async () => {
 		const client = mockPgClient(), metrics = createMetrics();
+		const bootstrap = createJobQueue(client);
+		await bootstrap.ready();
+		bootstrap.destroy();
 		const parked = Promise.withResolvers();
 		const connect = vi.fn(() => parked.promise);
 		client.connect = connect;
