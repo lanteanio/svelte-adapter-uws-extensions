@@ -699,7 +699,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | `storage` | `'sortedset'` | Backend: `'sortedset'` (default) uses ZADD; `'stream'` uses XADD. See [Stream backend](#stream-backend). |
 | `size` | `1000` | Max messages per topic |
 | `ttl` | `0` | Key expiry in seconds (0 = never). Every per-topic key, the epoch included, expires together after `ttl` seconds without a publish. |
-| `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. The optional fifth argument `{ seq }` uses the application's sequence. See [topic limits, epochs and caller numbering](docs/replay-topics.md). |
+| `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](docs/replay-topics.md). |
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
 | `minReplicas` | `1` | Minimum replicas that must ack (only with `durability: 'replicated'`). |
@@ -767,9 +767,7 @@ const { seq, isDuplicate } = await replay.publishIdempotent(platform, 'orders', 
 });
 ```
 
-On a fresh `(producerId, requestId)` tuple, the call performs the same INCR + XADD + broadcast as `publish()` and stashes `seq` in a per-(producer, topic) dedup hash. On a repeat tuple within `idempotencyTtl` (default 48 hours), the call returns the cached seq, skips the XADD, and skips the local broadcast - the original publish already broadcast to live consumers, and reconnecting consumers pick the entry up via `replay()` from the buffer.
-
-The `seq` counter only advances on fresh writes, so duplicate retries do not introduce gaps that would trigger false-positive truncation events on consumers.
+On a fresh `(producerId, requestId)` tuple, the call performs the same INCR + XADD + broadcast as `publish()` and stashes `seq` in a per-(producer, topic) dedup hash. On a repeat tuple within `idempotencyTtl` (default 48 hours), the call returns the cached seq, skips the XADD, and skips the local broadcast - the original publish already broadcast to live consumers, and reconnecting consumers pick the entry up via `replay()` from the buffer. The `seq` counter only advances on fresh writes, so duplicate retries do not introduce gaps that would trigger false-positive truncation events on consumers.
 
 The dedup cache key is `{prefix}replay:idmp:{producerId}:{topic}` - topic-scoped so the same `requestId` can be reused across topics without collision. Override the TTL per call via `opts.idempotencyTtl`, or globally via `idempotencyTtl` on `createReplay`.
 
@@ -805,17 +803,18 @@ The data is in the buffer on the master regardless of the WAIT outcome - other i
 
 #### API
 
-All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `publish` / `seq` / `since` / `replay` / `clear` / `clearTopic` keep their names and arguments; `gap`, `purgeUser`, `resumeHook`, the epoch reads and, on the stream backend, `publishIdempotent` are additions:
+All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `publish` / `seq` / `read` / `since` / `replay` / `clear` / `clearTopic` / `currentEpoch` keep their names and arguments (including optional `{ seq }` on `publish` and `epoch` on `read`/`since`/`replay`); `gap`, `purgeUser`, `resumeHook`, `cachedEpoch` and, on the stream backend, `publishIdempotent` are additions:
 
 | Method | Description |
 |---|---|
-| `publish(platform, topic, event, data)` | Store + broadcast. May throw `ReplicationTimeoutError` when `durability: 'replicated'`. |
+| `publish(platform, topic, event, data, options?)` | Store + broadcast; optional `{ seq }` uses caller numbering ([caller numbering](docs/replay-topics.md#caller-numbered-topics)). May throw `ReplicationTimeoutError` when `durability: 'replicated'`. |
 | `seq(topic)` | Current sequence number |
 | `gap(topic, lastSeenSeq)` | Probe for a buffer gap. Returns `{ truncated, missingFrom }` |
-| `since(topic, seq)` | Messages after a sequence |
-| `replay(ws, topic, sinceSeq, platform)` | Send missed messages to one client |
-| `currentEpoch(topic)` | Stored seq-space epoch, an opaque random 32-bit integer (baseline `0`); drawn anew on every reset |
-| `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache |
+| `read(topic, sinceSeq, epoch?)` | Atomic `{ events, seq, epoch, complete }` snapshot; establishes an expiring vacant generation when empty (pass validated topic names) |
+| `since(topic, seq, epoch?)` | Messages after a sequence, or `null` when `epoch` does not match the topic's generation |
+| `replay(ws, topic, sinceSeq, platform, reqId?, epoch?)` | Send missed messages to one client; a stale `epoch` emits a single `end` with `truncated: true` |
+| `currentEpoch(topic)` | Stored seq-space generation, an opaque random 32-bit integer; an empty topic receives an expiring vacant generation adopted by its first publish |
+| `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache (`0` until observed in this process) |
 | `clear()` | Delete all replay data, epochs and the topic registry; a republished topic draws a new epoch |
 | `clearTopic(topic)` | Clear one topic. A written topic starts a new epoch. An empty topic keeps its current epoch |
 | `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed |
@@ -1779,7 +1778,7 @@ Gap detection is the Redis buffer's: any seq between the client's last-seen sequ
 
 The aggregate-vs-broadcast guidance from the [Redis replay section](#aggregate-vs-broadcast-topics) applies equally here - one topic per aggregate keeps the buffer size budget meaningful and gap detection actionable.
 
-`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space restarts (`clearTopic`, or a publish creating the topic's row), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). An already-deployed table upgrades in place with no manual step. `maxTopics` bounds the topic rows as on Redis, and with a `ttl` the cleanup deletes the row of a topic idle for longer; see [topic limit and epochs](docs/replay-topics.md).
+`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](MIGRATION.md#redis-acls-must-cover-the-06-key-families-and-channels)). `maxTopics` bounds the topic rows as on Redis, and with a `ttl` the cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](docs/replay-topics.md).
 
 #### Setup
 
@@ -1818,7 +1817,7 @@ CREATE TABLE IF NOT EXISTS svti_replay_seq (
 );
 ```
 
-The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` for reset detection. Schema version 1 adds it to a table from before it existed; version 3 adds `last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()`, seeded from each topic's newest event. `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](docs/postgres-support.md#schema-transitions-and-readiness) lists the historical additions.
+The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 5 add `epoch` (v1), `user_id` for erasure (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations (v4), and `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](docs/postgres-support.md#schema-transitions-and-readiness) lists the full additions.
 
 #### Options
 
@@ -1837,6 +1836,7 @@ Same as [Replay buffer (Redis)](#api-3) - including `currentEpoch(topic)` / `cac
 
 | Method | Description |
 |---|---|
+| `recheck()` | Re-validate the live PostgreSQL schema against the expected contract |
 | `destroy()` | Stop the cleanup timer |
 
 `clearTopic(topic)` deletes the topic's data rows and resets the `svti_replay_seq` row to `0`. A written topic receives a new epoch. Repeated clears of an empty topic keep its current epoch, and the next publish continues under it. `seq(topic)` returns `0` for a cleared topic. The Redis backends behave the same way. `clear()` deletes every row of both tables; a republished topic draws a new epoch.

@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { createReplay } from '../../src/redis/replay.js';
 import { createStreamReplay } from '../../src/redis/replay-stream.js';
+import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
+import { mockPgClient } from '../../src/testing/mock-pg.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 
@@ -14,7 +16,8 @@ import { mockPlatform } from '../../src/testing/mock-platform.js';
  */
 const STORES = [
 	{ name: 'redis replay', make: (c) => createReplay(c, {}) },
-	{ name: 'redis replay-stream', make: (c) => createStreamReplay(c, {}) }
+	{ name: 'redis replay-stream', make: (c) => createStreamReplay(c, {}) },
+	{ name: 'postgres replay', make: () => createPgReplay(mockPgClient(), { cleanupInterval: 0 }) }
 ];
 
 for (const store of STORES) {
@@ -83,11 +86,11 @@ for (const store of STORES) {
 			platform.reset();
 			platform.checkSubscribe = async () => 'FORBIDDEN';
 
-			// `replay` is public. If the "already authorized" argument were a
+			// `replay` is public. If the "already authorized" argument (7th) were a
 			// plain boolean, this call would read the buffer of a topic the
 			// gate just refused.
 			const ws = mockWs({ id: 'mallory' });
-			await tracker.replay(ws, 'secret', 0, platform, 'req-1', true);
+			await tracker.replay(ws, 'secret', 0, platform, 'req-1', undefined, true);
 
 			expect(platform.sent.some((s) => s.event === 'msg')).toBe(false);
 			expect(platform.sent.some((s) => s.event === 'denied')).toBe(true);

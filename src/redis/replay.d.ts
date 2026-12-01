@@ -180,6 +180,18 @@ export interface BufferedMessage {
 	data: unknown;
 }
 
+/** The answer of `RedisReplayBuffer.read()`. */
+export interface ReplayRead {
+	/** Buffered messages after the cursor, oldest first. */
+	events: BufferedMessage[];
+	/** The topic's current sequence number. */
+	seq: number;
+	/** The topic's current generation, as `currentEpoch()` reports it. */
+	epoch: number;
+	/** True only when `events` is every message after the cursor, in the cursor's generation. */
+	complete: boolean;
+}
+
 export interface ReplayGap {
 	/** True when the buffer no longer holds the next sequence the consumer needs. */
 	truncated: boolean;
@@ -267,9 +279,7 @@ export interface RedisReplayBuffer {
 	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;
 
 	/** Read events and their sequence generation from a single store snapshot. */
-	read(topic: string, sinceSeq: number, epoch?: number | null): Promise<{
-		events: BufferedMessage[]; seq: number; epoch: number; complete: boolean;
-	}>;
+	read(topic: string, sinceSeq: number, epoch?: number | null): Promise<ReplayRead>;
 
 	/**
 	 * Send buffered messages to a single connection. Sends each missed

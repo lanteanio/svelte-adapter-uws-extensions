@@ -104,6 +104,18 @@ export interface BufferedMessage {
 	data: unknown;
 }
 
+/** The answer of `PgReplayBuffer.read()`. */
+export interface ReplayRead {
+	/** Buffered messages after the cursor, oldest first. */
+	events: BufferedMessage[];
+	/** The topic's current sequence number. */
+	seq: number;
+	/** The topic's current generation, as `currentEpoch()` reports it. */
+	epoch: number;
+	/** True only when `events` is every message after the cursor, in the cursor's generation. */
+	complete: boolean;
+}
+
 /** One message in a `publishBatch()` burst. */
 export interface ReplayBatchMessage {
 	topic: string;
@@ -190,9 +202,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	since(topic: string, since: number, epoch: number | null | undefined): Promise<BufferedMessage[] | null>;
 
 	/** Read events and their sequence generation from a single store snapshot. */
-	read(topic: string, sinceSeq: number, epoch?: number | null): Promise<{
-		events: BufferedMessage[]; seq: number; epoch: number; complete: boolean;
-	}>;
+	read(topic: string, sinceSeq: number, epoch?: number | null): Promise<ReplayRead>;
 
 	/**
 	 * Send buffered messages to a single connection. Sends each missed

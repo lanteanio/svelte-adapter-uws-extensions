@@ -67,13 +67,16 @@ export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
  * @typedef {Object} RedisReplayBuffer
- * @property {(platform: import('svelte-adapter-uws').Platform, topic: string, event: string, data?: unknown) => Promise<boolean>} publish
+ * @property {(platform: import('svelte-adapter-uws').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<boolean>} publish
  * @property {(topic: string) => Promise<number>} seq
  * @property {(topic: string, lastSeenSeq: number) => Promise<{truncated: boolean, missingFrom: number | null}>} gap
- * @property {(topic: string, since: number) => Promise<Array<{seq: number, topic: string, event: string, data: unknown}>>} since
- * @property {(ws: any, topic: string, sinceSeq: number, platform: import('svelte-adapter-uws').Platform) => Promise<number | undefined>} replay
+ * @property {(topic: string, since: number, epoch?: number | null) => Promise<Array<{seq: number, topic: string, event: string, data: unknown}> | null>} since
+ * @property {(topic: string, sinceSeq: number, epoch?: number | null) => Promise<{events: Array<{seq: number, topic: string, event: string, data: unknown}>, seq: number, epoch: number, complete: boolean}>} read
+ * @property {(ws: any, topic: string, sinceSeq: number, platform: import('svelte-adapter-uws').Platform, reqId?: string | number, epoch?: number | null) => Promise<number | undefined>} replay
  * @property {() => Promise<void>} clear
  * @property {(topic: string) => Promise<void>} clearTopic
+ * @property {(topic: string) => Promise<number>} currentEpoch - Stored or newly drawn vacant generation; changes on reset
+ * @property {(topic: string) => number} cachedEpoch - Synchronous best-effort read of the generation from the in-process cache (0 until observed)
  */
 
 /**
@@ -630,9 +633,9 @@ export function createReplay(client, options = {}) {
 		},
 
 		/**
-		 * Current stored epoch of a topic's seq space. A topic whose seq
-		 * space has never reset reads as the baseline 0. Used by the resume
-		 * hook to compare against the client's presented epoch.
+		 * Current stored generation of a topic's seq space. An empty topic
+		 * receives a drawn expiring vacant generation that its first publish
+		 * adopts; legacy pre-epoch topics read as 0.
 		 * @param {string} topic
 		 * @returns {Promise<number>}
 		 */

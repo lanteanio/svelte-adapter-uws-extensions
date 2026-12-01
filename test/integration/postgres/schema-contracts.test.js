@@ -42,7 +42,7 @@ describe('PostgreSQL schema contracts', () => {
 			expect(await component.recheck()).toEqual({ state: 'ready', error: null });
 			expect(component.status()).toEqual({ state: 'ready', error: null });
 		} finally { await runtime.end(); }
-		expect((await client.query('SELECT version FROM svti_schema_migrations WHERE table_name = $1 ORDER BY version', [table])).rows).toEqual((store === 'dead-letter' ? [1, 2, 3, 4, 5, 6, 7] : store === 'tasks' ? [1, 2, 3, 4, 5, 6] : store === 'alarm-store' ? [1, 2, 3, 4] : store === 'replay' || store === 'jobs' ? [1, 2, 3] : [1, 2]).map(version => ({ version })));
+		expect((await client.query('SELECT version FROM svti_schema_migrations WHERE table_name = $1 ORDER BY version', [table])).rows).toEqual((store === 'dead-letter' ? [1, 2, 3, 4, 5, 6, 7] : store === 'tasks' ? [1, 2, 3, 4, 5, 6] : store === 'replay' ? [1, 2, 3, 4, 5] : store === 'alarm-store' ? [1, 2, 3, 4] : store === 'jobs' ? [1, 2, 3] : [1, 2]).map(version => ({ version })));
 	});
 
 	it('serializes independent cold starts without duplicate ledger entries', async () => {

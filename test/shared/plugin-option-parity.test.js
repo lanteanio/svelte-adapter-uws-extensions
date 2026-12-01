@@ -18,6 +18,7 @@ import * as pgReplay from '../../src/postgres/replay.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { mockWs } from '../../src/testing/mock-ws.js';
 import { ODD_VALUES, describeValue } from '../helpers/plugin-option-values.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -102,6 +103,83 @@ const callerStores = [
 	['stream', () => redisReplay.createReplay(mockRedisClient(), { storage: 'stream', size: 2 })],
 	['postgres', () => pgReplay.createReplay(mockPgClient(), { size: 2, cleanupInterval: 0 })]
 ];
+
+describe('counter-topic replay parity with the lead replay server', () => {
+	it.each(callerStores)('%s matches the lead read(), since() and replay() generation contract', async (_label, factory) => {
+		const leaderPlatform = mockPlatform();
+		const followerPlatform = mockPlatform();
+		const ws = mockWs({ id: 'u1' });
+		const leader = leadReplay.createReplay({ size: 2 });
+		const follower = factory();
+		const wire = (p) => p.sent.filter((s) => s.event !== 'truncated').map(({ topic, event, data }) => ({ topic, event, data }));
+		const compareWire = async (topic, sinceSeq, reqId, leaderEpoch, followerEpoch, expectedWatermark) => {
+			leaderPlatform.reset();
+			followerPlatform.reset();
+			await leader.replay(ws, topic, sinceSeq, leaderPlatform, reqId, leaderEpoch);
+			const actual = await follower.replay(ws, topic, sinceSeq, followerPlatform, reqId, followerEpoch);
+			expect(actual).toBe(expectedWatermark);
+			expect(wire(followerPlatform)).toEqual(wire(leaderPlatform));
+		};
+		try {
+			// Vacant topic: read() draws an expiring generation adopted by the first publish.
+			const lVacant = leader.read('room', 0);
+			const fVacant = await follower.read('room', 0);
+			expect(fVacant).toEqual({ ...lVacant, epoch: fVacant.epoch });
+			expect(fVacant.epoch).toBeGreaterThan(0);
+			expect(await follower.read('room', 0, fVacant.epoch)).toEqual({ ...leader.read('room', 0, lVacant.epoch), epoch: fVacant.epoch });
+			expect(await follower.read('room', 1, fVacant.epoch)).toEqual({ ...leader.read('room', 1, lVacant.epoch), epoch: fVacant.epoch });
+			expect(await follower.read('room', 0, fVacant.epoch + 1)).toEqual({ ...leader.read('room', 0, lVacant.epoch + 1), epoch: fVacant.epoch });
+			// clearTopic on an empty topic keeps its vacant generation.
+			leader.clearTopic('room');
+			await follower.clearTopic('room');
+			expect(await follower.currentEpoch('room')).toBe(fVacant.epoch);
+			expect(leader.currentEpoch('room')).toBe(lVacant.epoch);
+
+			// First publish adopts the vacant generation; ring trim drops seq 1 on the third publish.
+			for (const n of [1, 2, 3]) {
+				leader.publish(leaderPlatform, 'room', 'msg', { n });
+				await follower.publish(followerPlatform, 'room', 'msg', { n });
+			}
+			const lEpoch = leader.currentEpoch('room');
+			const fEpoch = await follower.currentEpoch('room');
+			expect(lEpoch).toBe(lVacant.epoch);
+			expect(fEpoch).toBe(fVacant.epoch);
+
+			// read() across valid, trimmed, out-of-range and malformed cursors, with matching, omitted and stale epochs.
+			for (const cursor of [0, 1, 2, 3, 4, -1, 1.5, NaN]) {
+				expect(await follower.read('room', cursor, fEpoch)).toEqual({ ...leader.read('room', cursor, lEpoch), epoch: fEpoch });
+				expect(await follower.read('room', cursor)).toEqual({ ...leader.read('room', cursor), epoch: fEpoch });
+				expect(await follower.read('room', cursor, fEpoch + 1)).toEqual({ ...leader.read('room', cursor, lEpoch + 1), epoch: fEpoch });
+			}
+
+			// since() honours matching, omitted and stale epochs.
+			for (const cursor of [0, 1, 2, 3, -1]) {
+				expect(await follower.since('room', cursor, fEpoch)).toEqual(leader.since('room', cursor, lEpoch));
+				expect(await follower.since('room', cursor)).toEqual(leader.since('room', cursor));
+				expect(await follower.since('room', cursor, fEpoch + 1)).toEqual(leader.since('room', cursor, lEpoch + 1));
+			}
+
+			// replay() wire frames and watermarks for matching, stale, trimmed, omitted and malformed cursors.
+			await compareWire('room', 1, 'r1', lEpoch, fEpoch, 3);
+			await compareWire('room', 2, 'r2', lEpoch, fEpoch, 3);
+			await compareWire('room', 3, 'r3', lEpoch, fEpoch, 3);
+			await compareWire('room', 0, 'r4', lEpoch, fEpoch, 3);
+			await compareWire('room', 1, 'r5', lEpoch + 1, fEpoch + 1, undefined);
+			await compareWire('room', 2, 'r6', undefined, undefined, 3);
+			await compareWire('room', -1, 'r7', lEpoch, fEpoch, undefined);
+
+			// clearTopic on a written topic bumps the epoch so old cursors become stale.
+			leader.clearTopic('room');
+			await follower.clearTopic('room');
+			const lAfter = leader.currentEpoch('room');
+			const fAfter = await follower.currentEpoch('room');
+			expect(fAfter).not.toBe(fEpoch);
+			expect(await follower.read('room', 0, fEpoch)).toEqual({ ...leader.read('room', 0, lEpoch), epoch: fAfter });
+			expect(await follower.since('room', 0, fEpoch)).toEqual(leader.since('room', 0, lEpoch));
+			await compareWire('room', 2, 'r8', lEpoch, fEpoch, undefined);
+		} finally { follower.destroy?.(); }
+	});
+});
 
 describe.skipIf(!leadReplay.features?.callerSeq)('caller sequence parity with the lead replay server', () => {
 	it.each(callerStores)('%s follows the lead refusal order and durable read contract', async (_label, factory) => {
