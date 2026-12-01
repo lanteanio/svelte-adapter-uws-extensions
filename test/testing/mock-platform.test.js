@@ -362,6 +362,17 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		} finally { client.close(); await local.close(); }
 	});
 
+	it.each(['batch', 'publishBatched'])('retains the original %s recorder options while validating each sequence once', method => {
+		const p = mockPlatform();
+		let reads = 0;
+		const options = { get seq() { return ++reads === 1 ? 17 : 0; }, relay: false, annotation: Symbol('caller') };
+		p[method]([{ topic: ROOM, event: 'record', data: 1, options }]);
+		expect(reads).toBe(1);
+		expect(p.published).toHaveLength(1);
+		expect(p.published[0].options).toBe(options);
+		expect(p.published[0].options.annotation).toBe(options.annotation);
+	});
+
 	it('preflights the full batch for legacy subscribers before sending its first envelope', async () => {
 		const mock = mockPlatform();
 		const issue = (p) => p.publishBatched([

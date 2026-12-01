@@ -92,7 +92,7 @@ function batchOptions(messages) {
 			seq: options.seq, relay: options.relay, compress: options.compress, jitterMs: options.jitterMs
 		};
 		publishSequence(snap?.seq);
-		return snap;
+		return { original: options, checked: snap };
 	});
 }
 
@@ -111,6 +111,9 @@ export function mockPlatform() {
 	// Each wire call forwards its verified value with a fresh options object.
 	// A spy may make other calls before forwarding the original arguments.
 	const serializedValues = new WeakMap();
+	// Batch delivery uses the captured options, while the public recorder
+	// retains the options object passed by the caller, including annotations.
+	const recordedBatchOptions = new WeakMap();
 	function takeSerialized(options, data) {
 		if (!serializedValues.has(options) || !Object.is(serializedValues.get(options), data)) return false;
 		serializedValues.delete(options);
@@ -343,7 +346,7 @@ export function mockPlatform() {
 			const serialized = takeSerialized(options, data);
 			assertNames(topic, event, options);
 			if (!serialized) assertJsonData(data);
-			p.published.push({ topic, event, data, options });
+			p.published.push({ topic, event, data, options: recordedBatchOptions.get(options) ?? options });
 			return true;
 		},
 		publishBatched(messages, options) {
@@ -366,7 +369,7 @@ export function mockPlatform() {
 					topic: m.topic,
 					event: m.event,
 					data: m.data,
-					options: snapshots[i],
+					options: snapshots[i].original,
 					batched: true
 				});
 			}
@@ -521,7 +524,13 @@ export function mockPlatform() {
 		},
 		batch(messages) {
 			const snapshots = batchOptions(messages);
-			return messages.map((m, i) => p.publish(m.topic, m.event, m.data, snapshots[i]));
+			return messages.map((m, i) => {
+				const { original, checked } = snapshots[i];
+				if (checked == null) return p.publish(m.topic, m.event, m.data, checked);
+				recordedBatchOptions.set(checked, original);
+				try { return p.publish(m.topic, m.event, m.data, checked); }
+				finally { recordedBatchOptions.delete(checked); }
+			});
 		},
 		// The envelope is built, and so refused, before the filter is asked.
 		sendTo(filter, topic, event, data) {

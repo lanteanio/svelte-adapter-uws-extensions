@@ -419,7 +419,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it('decides the relay per batch entry', async () => {
-		const { busA, busB, a, wrapped } = await pair('cw-bus9:');
+		const { busA, busB, a, b, wrapped } = await pair('cw-bus9:');
 		const kept = { seq: false };
 		try {
 			wrapped.publishBatched([
@@ -427,11 +427,14 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 				{ topic: 'chat', event: 'relayed', data: 1, options: { seq: false } }
 			]);
 			wrapped.batch([{ topic: '__internal', event: 'kept-too', data: 2, options: kept }]);
+			await until(() => b.published.some(frame => frame.event === 'relayed'));
 		} finally {
 			await busA.deactivate();
 			await busB.deactivate();
 		}
 		expect(a.refused).toEqual([]);
+		expect(b.refused).toEqual([]);
+		expect(b.published.map(frame => [frame.event, frame.options])).toEqual([['relayed', { seq: false, relay: false }]]);
 		const byEvent = Object.fromEntries(a.published.map((f) => [f.event, f.options]));
 		expect(byEvent.kept).toBe(kept);
 		expect(byEvent['kept-too']).toBe(kept);
