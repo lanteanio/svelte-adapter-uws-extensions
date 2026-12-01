@@ -367,6 +367,131 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		expect(backend.writes).toEqual([]);
 	});
 
+	it('converges when a peer resync reply arrives after the sync window closed', async () => {
+		vi.useFakeTimers();
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const flushFake = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+		try {
+			const a = instance({ persistLeaseMs: 600 }, quiet);
+			const b = instance({ persistLeaseMs: 600 }, quiet);
+			await a.join(TOPIC);
+			await b.join(TOPIC);
+			await vi.advanceTimersByTimeAsync(0);
+			await flushFake();
+
+			await deaf(a, async () => {
+				await deaf(b, async () => {
+					a.edit(TOPIC, 'u1', 1);
+					b.edit(TOPIC, 'u2', 2);
+					await flushFake();
+				});
+				b.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await vi.advanceTimersByTimeAsync(250);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1 });
+				expect(b.items(TOPIC)).toEqual({ u2: 2 });
+			});
+
+			// Hold b's resync reply until after a's sync window (200 ms) closes.
+			const publish = client.redis.publish.bind(client.redis);
+			let heldReply = null;
+			const spy = vi.spyOn(client.redis, 'publish').mockImplementation((ch, raw) => {
+				const env = JSON.parse(raw);
+				if (env.k === 'srep' && env.i === b.crdt.instanceId && env.to === a.crdt.instanceId && heldReply === null) {
+					heldReply = () => publish(ch, raw);
+					return Promise.resolve(1);
+				}
+				return publish(ch, raw);
+			});
+			try {
+				a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await flushFake();
+				expect(heldReply).not.toBeNull();
+				// Close a's round before b's reply arrives.
+				await vi.advanceTimersByTimeAsync(250);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1 });
+				expect(b.items(TOPIC)).toEqual({ u2: 2 });
+
+				// Deliver b's late reply outside the closed round.
+				await heldReply();
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+				expect(b.items(TOPIC)).toEqual({ u2: 2 });
+
+				// The retry round pushes the merged state so b receives u1 as well.
+				await vi.advanceTimersByTimeAsync(1500);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+				expect(b.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+			} finally { spy.mockRestore(); }
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('converges when a failed resync reply is re-sent after the requester round ended', async () => {
+		vi.useFakeTimers();
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const flushFake = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+		try {
+			const a = instance({ persistLeaseMs: 600 }, quiet);
+			const b = instance({ persistLeaseMs: 600 }, quiet);
+			await a.join(TOPIC);
+			await b.join(TOPIC);
+			await vi.advanceTimersByTimeAsync(0);
+			await flushFake();
+
+			await deaf(a, async () => {
+				await deaf(b, async () => {
+					a.edit(TOPIC, 'u1', 1);
+					b.edit(TOPIC, 'u2', 2);
+					await flushFake();
+				});
+				b.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await vi.advanceTimersByTimeAsync(250);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1 });
+				expect(b.items(TOPIC)).toEqual({ u2: 2 });
+			});
+
+			// Fail b's first resync reply so b queues it in owed and re-sends it with the old round id.
+			const publish = client.redis.publish.bind(client.redis);
+			let failedOnce = false;
+			const spy = vi.spyOn(client.redis, 'publish').mockImplementation((ch, raw) => {
+				const env = JSON.parse(raw);
+				if (!failedOnce && env.k === 'srep' && env.i === b.crdt.instanceId && env.to === a.crdt.instanceId) {
+					failedOnce = true;
+					return Promise.reject(new Error('transient reply publish failure'));
+				}
+				return publish(ch, raw);
+			});
+			try {
+				a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await flushFake();
+				expect(failedOnce).toBe(true);
+				// Close a's round while b's reply is still owed.
+				await vi.advanceTimersByTimeAsync(250);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1 });
+				expect(b.items(TOPIC)).toEqual({ u2: 2 });
+
+				// b's retry re-sends the owed reply with the old round id; a merges and schedules a push.
+				await vi.advanceTimersByTimeAsync(1100);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+
+				// a's retry pushes the converged state so b converges too.
+				await vi.advanceTimersByTimeAsync(1500);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+				expect(b.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+			} finally { spy.mockRestore(); }
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('keeps a replica holding edits the peers lack loaded until the relay delivered them', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const a = instance({ breaker });

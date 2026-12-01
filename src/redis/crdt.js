@@ -23,22 +23,31 @@
  *     own subscribers. Because the merge is commutative and idempotent, order
  *     and overlap do not matter, so every replica converges to the same value.
  *   - **Repair after a lost relay.** Pub/sub is fire-and-forget: a relay the
- *     breaker refused or Redis failed, and a message published while this
- *     instance's subscriber was reconnecting, never arrive. Each of those marks
- *     the topic, and once the relay works again the coordinator runs a two-way
- *     resync for it: it broadcasts the replica's full state when peers may
+ *     breaker refused or Redis failed, and a message published while a peer's
+ *     or this instance's subscriber was reconnecting, never arrive. When Redis
+ *     accepts a publish while subscribers are offline, the publish resolves as
+ *     a success and nothing marks the topic as unrelayed on the editor. Once
+ *     the relay works again the coordinator runs a two-way resync for each
+ *     affected topic: it broadcasts the replica's full state when peers may
  *     lack local edits (peers merge it) and asks every peer for its full state
  *     (this instance merges the replies). The request carries a digest of
  *     this replica's full state, and a peer whose state encodes to the same
  *     digest answers empty, so a round over converged replicas moves no
- *     document bytes. Merging is idempotent, so a resync never harms a
- *     replica that lost nothing. Triggers: the breaker closing
- *     or probing, the subscriber restoring its channel, a failed or refused
- *     publish (retried with a backoff when nothing else signals recovery), and
- *     a freshly acquired persist lease. A lost sync reply is not a resync:
- *     the coordinator answers that requester again on recovery. A receiver
- *     that has to drop an envelope arriving in parts (its reassembly buffer is
- *     full, or the parts stopped arriving) resyncs that topic too.
+ *     document bytes. Because a peer may have missed edits Redis accepted while
+ *     subscribers were down, the round tracks the peers' digests and broadcasts
+ *     the final merged state once when the round ends if any peer differed; if
+ *     a non-empty resync reply arrives after its round has ended (delayed past
+ *     the window or re-sent after a failed reply publish) and the post-merge
+ *     local state differs from what the peer sent, the topic is marked
+ *     unrelayed and retried so the next round pushes the converged state.
+ *     Merging is idempotent, so a resync never harms a replica that lost
+ *     nothing. Triggers: the breaker closing or probing, the subscriber
+ *     restoring its channel, a failed or refused publish (retried with a
+ *     backoff when nothing else signals recovery), and a freshly acquired
+ *     persist lease. A lost sync reply is not a resync: the coordinator answers
+ *     that requester again on recovery. A receiver that has to drop an envelope
+ *     arriving in parts (its reassembly buffer is full, or the parts stopped
+ *     arriving) resyncs that topic too.
  *   - **One writer per topic.** Snapshot persistence is gated by a per-topic
  *     lease (`acquirePersist`): the lease holder is the sole persister for that
  *     topic, so two instances can never write divergent snapshots to the same
@@ -761,6 +770,16 @@ export function createCrdtCluster(client, options = {}) {
 					// Keep just the common peer digest, or null once peers differ.
 					const digest = parsed.b.length > 0 ? digestOf(parsed.b) : round.digest;
 					round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
+				} else if (parsed.b.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
+					// A resync reply arrived after its round ended (delayed past the
+					// window or re-sent after its original publish failed). If the
+					// merged local state differs from what the peer sent, push it on
+					// the next retry round so that peer converges too.
+					const merged = readState(declKey, topic);
+					if (merged !== null && digestOf(merged) !== digestOf(parsed.b)) {
+						unrelayed.set(topic, ++marks);
+						scheduleRetry();
+					}
 				}
 			}
 			noteReply(topic, parsed.i, parsed.c);
@@ -930,7 +949,13 @@ export function createCrdtCluster(client, options = {}) {
 		round.resolve(ok);
 	}
 
-	/** Send at most one final state, after the round has merged its peers' replies. */
+	/**
+	 * Send at most one final state after a round has merged its peers' replies.
+	 * An update accepted by Redis while peer subscribers were offline resolved
+	 * as a success (so the topic was not marked unrelayed); broadcasting the
+	 * merged state whenever any respondent differed ensures peers whose earlier
+	 * resync ran before this replica restored still receive local edits.
+	 */
 	function shareMergedState(round) {
 		if (destroyed || round.peerDigest === undefined || round.peerDigest === round.digest || oversize.has(round.topic)) return;
 		const declKey = known.get(round.topic);
