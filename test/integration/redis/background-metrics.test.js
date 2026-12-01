@@ -49,6 +49,21 @@ describe('Redis background queue metrics', () => {
 		expect(gauge(nextMetrics, 'oldest_age_seconds')).toBe(0);
 	});
 
+	it('clears a live process after its Redis lease is lost and preserves the successor lease on shutdown', async () => {
+		const metrics = createMetrics();
+		const store = createDeadLetter(client, { metrics, ttlMs: 60000 });
+		stores.push(store);
+		const failedAt = (await redisNowMs(client)) - 2000;
+		await store.add({ webhookId: 'hook', topic: 'orders', event: 'created', data: 1, attempts: 1, error: 'failed', failedAt });
+		await until(() => gauge(metrics, 'queued') === 1);
+		const lease = client.key('dlq:metrics-owner:{dlq}');
+		await client.redis.set(lease, 'successor', 'PX', 15000);
+		await until(() => gauge(metrics, 'queued') === 0);
+		expect(gauge(metrics, 'oldest_age_seconds')).toBe(0);
+		store.destroy();
+		expect(await client.redis.get(lease)).toBe('successor');
+	});
+
 	it('excludes expired records using the server clock without reading their payloads', async () => {
 		const m = createMetrics();
 		const dlq = createDeadLetter(client, { metrics: m, ttlMs: 3500 });
