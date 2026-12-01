@@ -159,10 +159,11 @@ export function createRedisIo({
 		const topicList = [...new Set([...activeTopics, ...watchedTopics()])];
 		if (topicList.length === 0) { recoveryNeeded = false; return Promise.resolve(); }
 		const run = (async () => {
-			try { b?.guard(); } catch { inputDropped('breaker_open', 'catch_up'); return; }
+			const commands = topicList.map((topic) => ['hgetall', hashKey(topic)]);
+			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
 			let results;
 			try {
-				results = await execMultiSlot(redis, topicList.map((topic) => ['hgetall', hashKey(topic)]));
+				results = await execMultiSlot(redis, commands);
 				const error = firstCommandError(results);
 				if (error) throw error;
 				b?.success();
@@ -191,10 +192,11 @@ export function createRedisIo({
 		if (topicList.length === 0) return true;
 		if (disposed || !relayOnline || !activePlatform) return false;
 		const generation = recoveryGeneration;
-		try { b?.guard(); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
+		const commands = topicList.map(topic => ['hgetall', hashKey(topic)]);
+		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
 		let results;
 		try {
-			results = await execMultiSlot(redis, topicList.map(topic => ['hgetall', hashKey(topic)]));
+			results = await execMultiSlot(redis, commands);
 			const error = firstCommandError(results);
 			if (error) throw error;
 			b?.success();
@@ -430,13 +432,20 @@ export function createRedisIo({
 	function queueSnapshot(topic, key, user, data) {
 		const activation = activationOf?.(topic, key);
 		if (snapshotIntervalMs === 0) {
-			if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; } }
+			let release;
+			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			let value;
-			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { inputDropped('serialization_failed', 'snapshot_write'); return; }
-			const pipe = redis.pipeline();
-			pipe.hset(hashKey(topic), key, value);
-			pipe.expire(hashKey(topic), cursorTtl);
-			pipe.exec().then(settleSnapshot).catch((err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
+			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
+			try {
+				const pipe = redis.pipeline();
+				pipe.hset(hashKey(topic), key, value);
+				pipe.expire(hashKey(topic), cursorTtl);
+				pipe.exec().then(settleSnapshot, (err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
+			} catch (err) {
+				inputDropped('redis_failure', 'snapshot_write');
+				b?.failure(err);
+				retryLocalRestore();
+			}
 			return;
 		}
 		let topicPending = redisPending.get(topic);
@@ -483,20 +492,25 @@ export function createRedisIo({
 		const batch = pendingMoves;
 		if (!batch) return;
 		pendingMoves = null;
-		const { topic, header, moves } = batch;
+		const { topic, header, moves, releases } = batch;
+		if (disposed) {
+			for (const release of releases) release();
+			return;
+		}
 		const message = moves.length === 1
 			? header + ',"event":"update","payload":' + moves[0] + '}'
 			: header + ',"event":"bulk","payload":[' + moves.join(',') + ']}';
 		publishCluster(topic, message, moves.length);
 	}
 
-	function queueClusterMove(topic, json) {
+	function queueClusterMove(topic, json, release) {
 		if (pendingMoves && (pendingMoves.topic !== topic || pendingMoves.chars + json.length + 1 > maxMoveChars)) flushClusterMoves();
 		if (!pendingMoves) {
 			const header = JSON.stringify({ instanceId, topic }).slice(0, -1);
-			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [] };
+			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [], releases: [] };
 		}
 		pendingMoves.moves.push(json);
+		pendingMoves.releases.push(release);
 		pendingMoves.chars += json.length + 1;
 		if (pendingMoves.moves.length >= 64 || pendingMoves.chars >= maxMoveChars) flushClusterMoves();
 		else if (!moveFlushQueued) {
@@ -545,9 +559,10 @@ export function createRedisIo({
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
 		const publish = (msg) => {
 			if (disposed) return;
-			try { b?.guard(); } catch { inputDropped('breaker_open', 'relay_send'); return; }
+			let release;
+			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
 			if (clustered) {
-				if (move) queueClusterMove(topic, msg);
+				if (move) queueClusterMove(topic, msg, release);
 				else {
 					flushClusterMoves();
 					publishCluster(topic, msg, 1);
@@ -566,8 +581,8 @@ export function createRedisIo({
 	}
 
 	async function broadcastRemove(topic, key, platform) {
-		if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'remove'); return false; } }
 		discardParked(topic, key);
+		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return false; }
 
 		try {
 			await redis.hdel(hashKey(topic), key);

@@ -23,6 +23,7 @@ import { randomBytes, wallEpoch, monotonicNow, setTimer, clearTimer, setInterval
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, COUNT_SCRIPT } from '../shared/scripts.js';
 import { withBreaker } from '../shared/breaker.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
 import { addWsSubscription, removeWsSubscription, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
@@ -635,15 +636,15 @@ export function createGroup(client, name, options = {}) {
 	 * @param {string} memberId
 	 */
 	async function removeMember(memberId) {
-		if (b) {
-			try { b.guard(); } catch {
-				queueRemoval(memberId);
-				return null;
-			}
+		let release;
+		try { release = guardBreaker(b); } catch {
+			queueRemoval(memberId);
+			return null;
 		}
 		if (beatsInFlight.size > 0) {
 			const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
 			if (remaining <= 0 || !(await settlesWithin(Promise.allSettled([...beatsInFlight.keys()]), remaining))) {
+				release();
 				queueRemoval(memberId);
 				return null;
 			}
@@ -687,8 +688,10 @@ export function createGroup(client, name, options = {}) {
 		get maxMembers() { return maxMembers; },
 
 		async getMeta() {
-			if (b) b.guard();
-			if (pendingMeta) await pendingMeta;
+			const release = guardBreaker(b);
+			if (pendingMeta) {
+				try { await pendingMeta; } catch (err) { release(); throw err; }
+			}
 			if (metaInitError && hasInitialMeta) {
 				try {
 					await redis.hmset(metaKey, initialMeta);
@@ -784,7 +787,7 @@ export function createGroup(client, name, options = {}) {
 			}
 
 			const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
-			b?.guard();
+			guardBreaker(b);
 			let result;
 			try {
 				result = await evalCached(redis,
@@ -956,7 +959,7 @@ export function createGroup(client, name, options = {}) {
 		},
 
 		async close(platform) {
-			b?.guard();
+			guardBreaker(b);
 			try {
 				const alreadyClosed = await redis.get(closedKey);
 				if (alreadyClosed === '1') {

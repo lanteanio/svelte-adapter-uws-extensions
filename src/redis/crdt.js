@@ -105,7 +105,7 @@
 
 import { createHash } from 'node:crypto';
 import { randomBytes, setTimer, clearTimer, setImmediateTimer, monotonicNow } from '../shared/runtime.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { guardBreaker, noCancellation } from '../shared/breaker-admission.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
@@ -478,20 +478,32 @@ export function createCrdtCluster(client, options = {}) {
 			relayImpossible(obj, operationError('RELAY_ENVELOPE_TOO_LARGE', 'crdt: the envelope exceeds the relay size limit even when sent in parts'));
 			return Promise.resolve(null);
 		}
+		let release = noCancellation;
 		if (b && verdict === null) {
-			try { b.guard(); } catch (err) { breakerRefusals++; relayLost(obj, err); return Promise.resolve(null); }
+			try { release = guardBreaker(b); } catch (err) { breakerRefusals++; relayLost(obj, err); return Promise.resolve(null); }
 		}
-		const send = () => Promise.all(msgs.map((msg) => redis.publish(channel, msg))).then((counts) => {
-			if (verdict) verdict.reached = true;
-			else b?.success();
-			return Number(counts[0]);
-		}, (err) => {
-			if (verdict) { if (verdict.err === null) verdict.err = err; }
-			else b?.failure(err);
-			relayLost(obj, err);
-			return null;
-		});
-		const sent = subscriberReady ? subscriberReady.then(send) : send();
+		const send = () => {
+			if (destroyed) { release(); return Promise.resolve(null); }
+			let pending;
+			try { pending = Promise.all(msgs.map((msg) => redis.publish(channel, msg))); }
+			catch (err) {
+				if (verdict) { if (verdict.err === null) verdict.err = err; }
+				else b?.failure(err);
+				relayLost(obj, err);
+				return Promise.resolve(null);
+			}
+			return pending.then((counts) => {
+				if (verdict) verdict.reached = true;
+				else b?.success();
+				return Number(counts[0]);
+			}, (err) => {
+				if (verdict) { if (verdict.err === null) verdict.err = err; }
+				else b?.failure(err);
+				relayLost(obj, err);
+				return null;
+			});
+		};
+		const sent = subscriberReady ? subscriberReady.then(send, () => { release(); return null; }) : send();
 		if (obj.k === KIND_UPDATE && typeof obj.t === 'string') {
 			// Persistence waits for these: an edit is not safe to unload
 			// until Redis confirmed its relay.

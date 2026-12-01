@@ -594,10 +594,10 @@ export function createPresence(client, options = {}) {
 		settleActiveTopic(topic);
 		// Issued before the first await, as every leave is, so a later join on
 		// this instance reaches Redis after it.
-		let skipLeaveRedis = false;
-		if (b) { try { b.guard(); } catch { skipLeaveRedis = true; } }
+		let release = null;
+		try { release = guardBreaker(b); } catch { /* breaker open */ }
 		let leaving = null;
-		if (!skipLeaveRedis) {
+		if (release !== null) {
 			try {
 				leaving = evalCached(redis, LEAVE_SCRIPT, 3,
 					userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic),
@@ -816,10 +816,10 @@ export function createPresence(client, options = {}) {
 					// cut short by a shutdown still reaches Redis; the channel
 					// unsubscribe runs alongside it.
 					let userGone = -1;
-					let skipLeaveRedis = false;
-					if (b) { try { b.guard(); } catch { skipLeaveRedis = true; } }
+					let release = null;
+					try { release = guardBreaker(b); } catch { /* breaker open */ }
 					let leaving = null;
-					if (!skipLeaveRedis) {
+					if (release !== null) {
 						try {
 							leaving = evalCached(redis,
 								LEAVE_SCRIPT, 3,
@@ -1022,9 +1022,14 @@ export function createPresence(client, options = {}) {
 		}
 
 		let leaving = null;
-		let skipPipeline = false;
-		if (b) { try { b.guard(); } catch { skipPipeline = true; } }
-		if (!skipPipeline) leaving = execMultiSlotNow(redis, commands);
+		if (commands.length > 0) {
+			let release = null;
+			try { release = guardBreaker(b); } catch { /* breaker open */ }
+			if (release !== null) {
+				try { leaving = execMultiSlotNow(redis, commands); }
+				catch (err) { b?.failure(err); }
+			}
+		}
 
 		const unsubPromises = [];
 		for (const { needsUnsub, topic } of pendingLeaves) {
@@ -1158,7 +1163,7 @@ export function createPresence(client, options = {}) {
 			if (denial === false) return 'FORBIDDEN';
 			if (denial) return denial;
 		}
-		b?.guard();
+		guardBreaker(b);
 		pendingObservers.set(topic, (pendingObservers.get(topic) || 0) + 1);
 		let pending = true;
 		const settlePending = () => {
@@ -1678,18 +1683,22 @@ export function createPresence(client, options = {}) {
 			// the field still relays + buffers locally if the write is skipped, and
 			// a later durable update reconciles the cross-instance read.
 			if (changedDurable) {
-				let skip = false;
-				if (b) { try { b.guard(); } catch { skip = true; } }
-				if (!skip) {
-					try {
-						const ts = wallEpoch();
-						await evalCached(redis,
-							UPDATE_SCRIPT, 1, topicHashKey(topic),
-							key, JSON.stringify(changedDurable), ts, presenceTtlMs
-						);
-						b?.success();
-					} catch (err) {
-						b?.failure(err);
+				let release = null;
+				try { release = guardBreaker(b); } catch { /* breaker open */ }
+				if (release !== null) {
+					let encoded;
+					try { encoded = JSON.stringify(changedDurable); } catch { release(); encoded = null; }
+					if (encoded !== null) {
+						try {
+							const ts = wallEpoch();
+							await evalCached(redis,
+								UPDATE_SCRIPT, 1, topicHashKey(topic),
+								key, encoded, ts, presenceTtlMs
+							);
+							b?.success();
+						} catch (err) {
+							b?.failure(err);
+						}
 					}
 				}
 			}

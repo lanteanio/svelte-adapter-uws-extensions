@@ -22,6 +22,7 @@
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { parseRedisVersion } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { isCluster } from '../shared/cluster.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -100,7 +101,7 @@ export function createFunctionLibrary(client, code, options = {}) {
 
 	async function ensureVersion() {
 		if (versionChecked) return;
-		b?.guard();
+		guardBreaker(b);
 		let info;
 		try {
 			info = await client.redis.info('server');

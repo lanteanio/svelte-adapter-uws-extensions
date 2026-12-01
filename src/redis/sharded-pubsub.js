@@ -667,13 +667,11 @@ export function createShardedBus(client, options = {}) {
 
 	function flushRelay(batch) {
 		const submitted = gapNotices.generation;
-		if (b) {
-			try { b.guard(); } catch {
-				hints?.lostOutbound();
-				if (relayMetrics) relayMetrics.dropped('breaker_open', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
-				for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
-				return;
-			}
+		try { guardBreaker(b); } catch {
+			hints?.lostOutbound();
+			if (relayMetrics) relayMetrics.dropped('breaker_open', batch.length, batch.reduce((sum, entry) => sum + entry.count, 0));
+			for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
+			return;
 		}
 		// Submit one bounded FIFO chunk; the next waits for its actual outcome.
 		const commands = new Array(batch.length);

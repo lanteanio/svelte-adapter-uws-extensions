@@ -575,14 +575,23 @@ export function createConnectionRegistry(client, options) {
 		const command = localRefresh.get(userId);
 		if (destroyed || command === undefined) return;
 		// A refused restore is retried by the next heartbeat.
-		if (!withBreakerGuard()) return;
+		const release = tryGuardBreaker();
+		if (!release) return;
 		applyOpenEvent(userId, instanceId, parseAttrsField(command[6]));
 		const lease = { owner: instanceId, expiresAt: Infinity };
 		remoteIndex.set(userId, lease);
 		const withdraw = () => {
 			if (remoteIndex.get(userId) === lease) removeIndex(userId);
 		};
-		/** @type {Promise<any>} */ (redis[command[0]](...command.slice(1), '1')).then(
+		let pending;
+		try {
+			pending = /** @type {Promise<any>} */ (redis[command[0]](...command.slice(1), '1'));
+		} catch (err) {
+			breaker?.failure(err);
+			withdraw();
+			return;
+		}
+		pending.then(
 			(result) => {
 				breaker?.success();
 				if (result === 0) withdraw();
@@ -685,9 +694,8 @@ export function createConnectionRegistry(client, options) {
 	let heartbeatTimer = null;
 	let destroyed = false;
 
-	function withBreakerGuard() {
-		if (!breaker) return true;
-		try { breaker.guard(); return true; } catch { return false; }
+	function tryGuardBreaker() {
+		try { return guardBreaker(breaker); } catch { return null; }
 	}
 
 	async function setEntry(userId, sessionId, attrs) {
@@ -815,7 +823,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function lookupSession(sessionId) {
-		if (!withBreakerGuard()) return null;
+		if (!tryGuardBreaker()) return null;
 		try {
 			const result = await redis.hgetall(sessionKey(sessionId));
 			breaker?.success();
@@ -940,7 +948,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function lookupUser(userId) {
-		if (!withBreakerGuard()) return null;
+		if (!tryGuardBreaker()) return null;
 		const observed = userIdAttrs.get(userId);
 		try {
 			const result = await redis.hgetall(userKey(userId));
@@ -1101,12 +1109,17 @@ export function createConnectionRegistry(client, options) {
 		}
 		if (due.length === 0) return null;
 		indexRefresh = (async () => {
+			let release = null;
+			let settled = false;
 			try {
-				if (!withBreakerGuard()) { bootstrapped = false; return; }
+				if (destroyed) { bootstrapped = false; return; }
+				release = tryGuardBreaker();
+				if (!release) { bootstrapped = false; return; }
 				for (let offset = 0; offset < due.length && !destroyed; offset += 100) {
 					const batch = due.slice(offset, offset + 100);
 					const results = await execMultiSlot(redis, batch.map(([userId]) => ['hgetall', userKey(userId)]));
 					const error = firstCommandError(results);
+					settled = true;
 					if (error) { breaker?.failure(error); bootstrapped = false; }
 					else breaker?.success();
 					for (let i = 0; i < batch.length; i++) {
@@ -1120,9 +1133,11 @@ export function createConnectionRegistry(client, options) {
 					}
 				}
 			} catch (err) {
+				settled = true;
 				breaker?.failure(err);
 				bootstrapped = false;
 			} finally {
+				if (release && !settled) release();
 				for (const [userId, record] of due) {
 					if (indexChecks.get(userId) === record) indexChecks.delete(userId);
 				}
@@ -1132,15 +1147,23 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function bootstrapIndex() {
-		if (!withBreakerGuard()) { bootstrapped = false; return; }
+		const release = tryGuardBreaker();
+		if (!release) { bootstrapped = false; return; }
 		const pattern = userKeyPattern();
 		// Cluster-aware iteration mirrors shared/redis-scan.js. On a Cluster
 		// client, SCAN routes to a randomly-sampled node and the remaining
 		// masters are silently skipped; iterating `nodes('master')` covers
 		// the full keyspace. On standalone the targets array is just [redis].
-		const targets = typeof /** @type {any} */ (redis).nodes === 'function'
-			? /** @type {any} */ (redis).nodes('master')
-			: [redis];
+		let targets;
+		try {
+			targets = typeof /** @type {any} */ (redis).nodes === 'function'
+				? /** @type {any} */ (redis).nodes('master')
+				: [redis];
+		} catch (err) {
+			release();
+			throw err;
+		}
+		if (targets.length === 0) { release(); return; }
 		const seen = new Set();
 		for (const node of targets) {
 			await bootstrapFromNode(node, pattern, seen);
@@ -1986,18 +2009,23 @@ export function createConnectionRegistry(client, options) {
 		let removed = 0;
 		let failure = null;
 		let residue = false;
-		if (!withBreakerGuard()) failure = operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure');
+		if (!tryGuardBreaker()) failure = operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure');
 		else {
-			const [row, legacy] = await Promise.allSettled([
-				redis.del(userKey(userId)),
-				redis.exists(client.key(keyPrefix + 'conns:' + identity.userId))
-			]);
-			if (row.status === 'rejected') failure = row.reason;
-			else removed = Number(row.value) > 0 ? 1 : 0;
-			if (legacy.status === 'rejected') failure ??= legacy.reason;
-			else residue = Number(legacy.value) > 0;
-			if (failure) breaker?.failure(failure);
-			else breaker?.success();
+			try {
+				const [row, legacy] = await Promise.allSettled([
+					redis.del(userKey(userId)),
+					redis.exists(client.key(keyPrefix + 'conns:' + identity.userId))
+				]);
+				if (row.status === 'rejected') failure = row.reason;
+				else removed = Number(row.value) > 0 ? 1 : 0;
+				if (legacy.status === 'rejected') failure ??= legacy.reason;
+				else residue = Number(legacy.value) > 0;
+				if (failure) breaker?.failure(failure);
+				else breaker?.success();
+			} catch (err) {
+				failure = err;
+				breaker?.failure(err);
+			}
 		}
 		await publishEvent(userEvent('forget', userId), userId);
 		if (failure) {
@@ -2047,7 +2075,7 @@ export function createConnectionRegistry(client, options) {
 			if (qualified) return purgeIdentityUser(purgeIdentity(tenantId, userId, 'registry: purgeUser'));
 			applyForgetEvent(userId);
 			let n = 0;
-			if (withBreakerGuard()) {
+			if (tryGuardBreaker()) {
 				try {
 					const removed = await redis.del(userKey(userId));
 					n = typeof removed === 'number' && removed > 0 ? removed : 0;

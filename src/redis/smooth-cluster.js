@@ -1066,7 +1066,7 @@ export function createSmoothCluster(client, options = {}) {
 		 */
 		async readSnapshot(wireTopic) {
 			if (destroyed) return null;
-			if (b) { try { b.guard(); } catch { return null; } }
+			try { guardBreaker(b); } catch { return null; }
 			let raw;
 			try {
 				raw = await redis.get(snapKey(leaseTopicOf(wireTopic)));

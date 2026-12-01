@@ -641,13 +641,11 @@ export function createPubSubBus(client, options = {}) {
 		const submitted = gapNotices.generation;
 		let totalMessages = 0;
 		for (let i = 0; i < batch.length; i++) totalMessages += batch[i].count;
-		if (b) {
-			try { b.guard(); } catch {
-				hints?.lostOutbound();
-				relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
-				lostEntries(batch, submitted);
-				return;
-			}
+		try { guardBreaker(b); } catch {
+			hints?.lostOutbound();
+			relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
+			lostEntries(batch, submitted);
+			return;
 		}
 		const started = relayMetrics?.start();
 		const failed = (err) => {

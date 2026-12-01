@@ -57,6 +57,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, interval, option } from '../shared/options.js';
 
 /** Relay message kinds (the `k` field on every envelope). */
@@ -200,9 +201,18 @@ export function createTopicBroadcast(client, options = {}) {
 			return;
 		}
 		envelopeOversized = false;
-		if (b) { try { b.guard(); } catch { return; } }
-		if (subscriberReady) subscriberReady.then(() => redis.publish(channel, msg).then(() => b?.success()).catch((err) => b?.failure(err)));
-		else redis.publish(channel, msg).then(() => b?.success()).catch((err) => b?.failure(err));
+		let release;
+		try { release = guardBreaker(b); } catch { return; }
+		const send = () => {
+			if (destroyed) { release(); return; }
+			try {
+				redis.publish(channel, msg).then(() => b?.success(), (err) => b?.failure(err));
+			} catch (err) {
+				b?.failure(err);
+			}
+		};
+		if (subscriberReady) subscriberReady.then(send, () => release());
+		else send();
 	}
 
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
@@ -211,7 +221,7 @@ export function createTopicBroadcast(client, options = {}) {
 	// absorb.
 	async function refreshPresence() {
 		if (destroyed) return;
-		if (b) { try { b.guard(); } catch { return; } }
+		try { guardBreaker(b); } catch { return; }
 		try {
 			await redis.zadd(presenceKey, wallEpoch(), instanceId);
 			// Inclusive cutoff (1ms of TTL slack is immaterial against a multi-second window).

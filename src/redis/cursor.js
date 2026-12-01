@@ -68,6 +68,7 @@ import { createRemoveBuffer } from './cursor/remove-buffer.js';
 import { createRedisIo } from './cursor/redis-io.js';
 import { createRoster } from './cursor/roster.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { createScheduler } from './cursor/scheduler.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
@@ -540,7 +541,8 @@ export function createCursor(client, options = {}) {
 			queueRemove(topic, key, entry.platform);
 		}
 		stopCleanupTimer();
-		try { b?.guard(); } catch { inputDropped('breaker_open', 'remove'); return; }
+		if (rows.length === 0) return;
+		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return; }
 		// Bound each Redis pipeline even when the oldest room has many movers.
 		for (let offset = 0; offset < rows.length; offset += 128) {
 			void removeEntriesBatch(rows.slice(offset, offset + 128));
@@ -1041,7 +1043,7 @@ export function createCursor(client, options = {}) {
 	 * @returns {Promise<Record<string, string>>}
 	 */
 	async function readPersisted(topic) {
-		try { b?.guard(); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
+		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
 			const all = await redis.hgetall(hashKey(topic));
 			b?.success();
@@ -1459,9 +1461,6 @@ export function createCursor(client, options = {}) {
 			// socket would keep reading it as a member.
 			for (const t of state.member) removeWsSubscription(ws, '__cursor:' + t);
 			try {
-				let redisUp = true;
-				if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'remove'); redisUp = false; } }
-
 				const removedTopics = [];
 				for (const t of state.topics) {
 					const topicMap = topics.get(t);
@@ -1479,7 +1478,11 @@ export function createCursor(client, options = {}) {
 				// else would ever remove a closed connection's entry from the local
 				// maps. One Redis could not delete expires there with the cursor
 				// TTL, and catch-up never replays this instance's own keys.
-				if (redisUp) await removeKeysBatch(removedTopics, state.key);
+				if (removedTopics.length > 0) {
+					let redisUp = true;
+					try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); redisUp = false; }
+					if (redisUp) await removeKeysBatch(removedTopics, state.key);
+				}
 
 				for (const t of removedTopics) {
 					queueRemove(t, state.key, platform);
@@ -1706,7 +1709,7 @@ export function createCursor(client, options = {}) {
 		},
 
 		async clear() {
-			b?.guard();
+			guardBreaker(b);
 			try {
 				await scanAndUnlink(redis, client.key('cursor:*'));
 				b?.success();

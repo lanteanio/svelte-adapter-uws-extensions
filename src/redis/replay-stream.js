@@ -30,6 +30,7 @@ import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-s
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
@@ -695,10 +696,11 @@ export function createStreamReplay(client, options = {}) {
 				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined });
 				return;
 			}
-			if (b) b.guard();
+			guardBreaker(b);
 			let read;
 			try {
 				read = await readGeneration(topic, sinceSeq, epoch, false);
+				b?.success();
 			} catch (err) {
 				b?.failure(err);
 				throw err;
@@ -707,7 +709,6 @@ export function createStreamReplay(client, options = {}) {
 				// The cursor belongs to a sequence that restarted since it was
 				// read: replaying the new one from its offset would splice a
 				// foreign history onto the client's view, so report the gap.
-				b?.success();
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
 				return undefined;

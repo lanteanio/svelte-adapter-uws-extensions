@@ -1,4 +1,4 @@
-import { noCancellation } from './breaker-admission.js';
+import { guardBreaker, noCancellation } from './breaker-admission.js';
 import { breakerStates } from './breaker-observation.js';
 /**
  * Circuit breaker for svelte-adapter-uws-extensions.
@@ -85,7 +85,7 @@ export class CircuitBrokenError extends Error {
  */
 export async function withBreaker(b, fn, key) {
 	if (!b) return fn();
-	b.guard(key);
+	guardBreaker(b, key);
 	try {
 		const result = await fn();
 		b.success(key);

@@ -1,0 +1,84 @@
+// Internal circuit-breaker admissions go through guardBreaker() so every call
+// site receives the release function for its probe slot and cannot drop it on
+// an early return, validation error or cancelled operation. This AST scan
+// catches any new bare .guard(...) call in src outside breaker-admission.js.
+
+import { describe, it, expect } from 'vitest';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as acorn from 'acorn';
+
+const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
+const ALLOWED = new Set([
+	path.join(srcDir, 'shared', 'breaker-admission.js')
+]);
+const EXCLUDED = [
+	path.join(srcDir, 'testing'),
+	path.join(srcDir, 'sim.js')
+];
+
+function sourceFiles(dir) {
+	const out = [];
+	for (const name of readdirSync(dir)) {
+		const full = path.join(dir, name);
+		if (EXCLUDED.some((x) => full === x || full.startsWith(x + path.sep))) continue;
+		if (statSync(full).isDirectory()) out.push(...sourceFiles(full));
+		else if (name.endsWith('.js')) out.push(full);
+	}
+	return out;
+}
+
+function walk(node, visit) {
+	if (!node || typeof node.type !== 'string') return;
+	visit(node);
+	for (const key in node) {
+		const value = node[key];
+		if (Array.isArray(value)) for (const child of value) walk(child, visit);
+		else if (value && typeof value.type === 'string') walk(value, visit);
+	}
+}
+
+function isBareGuardCall(node) {
+	if (node.type !== 'CallExpression') return false;
+	const callee = node.callee;
+	if (callee.type !== 'MemberExpression') return false;
+	if (!callee.computed) return callee.property.type === 'Identifier' && callee.property.name === 'guard';
+	return callee.property.type === 'Literal' && callee.property.value === 'guard';
+}
+
+function failuresIn(source, label) {
+	const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
+	const failures = [];
+	walk(ast, (node) => {
+		if (!isBareGuardCall(node)) return;
+		const snippet = source.slice(node.start, node.end).replace(/\s+/g, ' ').slice(0, 110);
+		failures.push(`${label}:${node.loc.start.line} bare guard() call: ${snippet}`);
+	});
+	return failures;
+}
+
+describe('breaker guard sites in src', () => {
+	it('uses guardBreaker() everywhere outside shared/breaker-admission.js', () => {
+		const failures = [];
+		let files = 0;
+		for (const file of sourceFiles(srcDir)) {
+			if (ALLOWED.has(file)) continue;
+			files++;
+			failures.push(...failuresIn(readFileSync(file, 'utf8'), path.relative(srcDir, file)));
+		}
+		expect(files).toBeGreaterThan(90);
+		expect(failures).toEqual([]);
+	});
+
+	it('the scan itself catches bare guard() forms and allows guardBreaker()', () => {
+		const bad = (code) => failuresIn(code, 'synthetic').length;
+		expect(bad('b.guard();')).toBe(1);
+		expect(bad('b?.guard();')).toBe(1);
+		expect(bad('breaker.guard(key);')).toBe(1);
+		expect(bad('this.breaker?.guard(k);')).toBe(1);
+		expect(bad("b['guard']();")).toBe(1);
+		expect(bad('const release = guardBreaker(b); release();')).toBe(0);
+		expect(bad('const obj = { guard(key) { return () => {}; } };')).toBe(0);
+	});
+});

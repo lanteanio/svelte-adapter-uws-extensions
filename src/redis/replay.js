@@ -32,6 +32,7 @@ import { createLruMap } from '../shared/lru-map.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
+import { guardBreaker } from '../shared/breaker-admission.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
@@ -496,10 +497,11 @@ export function createReplay(client, options = {}) {
 				return;
 			}
 			const replayTopic = '__replay:' + topic;
-			if (b) b.guard();
+			guardBreaker(b);
 			let read;
 			try {
 				read = await readGeneration(topic, sinceSeq, epoch, false);
+				b?.success();
 			} catch (err) {
 				b?.failure(err);
 				throw err;
@@ -508,7 +510,6 @@ export function createReplay(client, options = {}) {
 				// The cursor belongs to a sequence that restarted since it was
 				// read: replaying the new one from its offset would splice a
 				// foreign history onto the client's view, so report the gap.
-				b?.success();
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
 				return undefined;
@@ -523,7 +524,6 @@ export function createReplay(client, options = {}) {
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'truncated', null);
 			}
-			b?.success();
 
 			for (let i = 0; i < missed.length; i++) {
 				const msg = missed[i];

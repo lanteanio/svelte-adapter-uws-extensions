@@ -853,4 +853,99 @@ describe('cancelled breaker admissions', () => {
 			breaker.destroy();
 		}
 	});
+
+	it('releases the probe slot when cursor snapshot serialization fails with snapshotIntervalMs: 0', async () => {
+		const client = mockRedisClient('cursor-probe:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		const platform = mockPlatform();
+		const ws = mockWs({ name: 'alice' });
+		const user = { name: 'alice' };
+		const cursor = createCursor(client, {
+			breaker,
+			snapshotIntervalMs: 0,
+			throttle: 0,
+			topicThrottle: 0,
+			select: () => user
+		});
+		try {
+			await cursor.attach(ws, 'board', platform);
+			cursor.update(ws, 'board', { x: 1, y: 2 }, platform);
+
+			breaker.failure(new Error('offline'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			// Make the cached user object circular so queueSnapshot's JSON.stringify
+			// throws after taking the probe slot, and fail relay's own JSON.stringify
+			// (call #3, after update's size check and mockPlatform.publishWire) so
+			// nothing else touches the breaker afterwards.
+			user.self = user;
+			let calls = 0;
+			const data = {
+				x: 3,
+				y: 4,
+				toJSON() {
+					calls++;
+					if (calls <= 2) return { x: 3, y: 4 };
+					throw new Error('cannot serialize relay');
+				}
+			};
+			cursor.update(ws, 'board', data, platform);
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			cursor.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('settles a probing breaker on non-stale stream replay reads', async () => {
+		const client = mockRedisClient('stream-probe:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		const platform = mockPlatform();
+		const ws = mockWs();
+		const replay = createReplay(client, { storage: 'stream', breaker });
+		try {
+			await replay.publish(platform, 'room', 'msg', { n: 1 });
+			breaker.failure(new Error('offline'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			await replay.replay(ws, 'room', 0, platform);
+			expect(breaker.state).toBe('healthy');
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			breaker.destroy();
+		}
+	});
+
+	it('does not leak or falsely heal a probing breaker when closing an idle cursor spectator or redundant presence socket', async () => {
+		const client = mockRedisClient('idle-probe:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		const platform = mockPlatform();
+		const spectator = mockWs({ name: 'viewer' });
+		const wsA = mockWs({ id: 'u1', name: 'alice' });
+		const wsB = mockWs({ id: 'u1', name: 'alice' });
+		const cursor = createCursor(client, { breaker, select: (u) => ({ name: u.name }) });
+		const presence = createPresence(client, { breaker, key: 'id', select: (u) => ({ id: u.id, name: u.name }) });
+		try {
+			await cursor.attach(spectator, 'board', platform);
+			await presence.join(wsA, 'room', platform);
+			await presence.join(wsB, 'room', platform);
+
+			breaker.failure(new Error('offline'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			await cursor.hooks.close(spectator, { platform });
+			expect(breaker.state).toBe('probing');
+			await presence.hooks.close(wsA, { platform });
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			cursor.destroy();
+			presence.destroy();
+			breaker.destroy();
+		}
+	});
 });
