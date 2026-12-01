@@ -1208,6 +1208,10 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (hasLua && /PRESENCE_|SESSION_(?:ADOPT|ERASE|SETTLE)|DLQ_|REPLAY_(?:TOPIC|SEED|CLEAR)_|IDEM_|local v = redis\.call\('GET', KEYS\[1\]\)/.test(script)) {
 					return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 				}
+				if (script.includes('-- CURSOR_ERASE_V1')) {
+					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
+					return runAtomic(() => evalCursorErase(args));
+				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
 				if (script.includes('-- WEBHOOK_ADMISSION_')) return evalWebhookAdmission(script, args);
@@ -1583,6 +1587,37 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		}
 
 		// Rate limit Lua script simulation
+		// Published test helpers keep the built-in storage scripts available
+		// when the development Lua interpreter is absent.
+		function evalCursorErase([key, field, marker, subject, expected, retry, userId, local, ts, ttl, channel, message, nonce]) {
+			const value = commands.hget(key, field);
+			const prior = commands.hget(key, marker);
+			const receipt = prior && JSON.parse(prior);
+			if (retry) {
+				if (retry !== prior) return 0;
+				if (receipt.state === 'deleted' && value !== null) { commands.hdel(key, marker); return 0; }
+			} else if (receipt && receipt.state !== 'done') return -1;
+			if (value !== null) {
+				if (expected && value !== expected) return -1;
+				let entry;
+				try { entry = JSON.parse(value); } catch { return -1; }
+				if (!entry || typeof entry !== 'object') return -1;
+				const user = entry.user;
+				if (user !== userId && user?.id !== userId && user?.userId !== userId) {
+					if (retry) commands.hdel(key, marker);
+					return 0;
+				}
+			} else if (!retry && (local !== '1' || expected || receipt?.subject === subject)) return 0;
+			const save = state => commands.hset(key, marker, JSON.stringify({ subject, nonce, state, ts }));
+			save('prepared');
+			if (commands.pttl(key) < 0) commands.pexpire(key, Number(ttl) * 1000);
+			commands.hdel(key, field);
+			save('deleted');
+			commands.publish(channel, message);
+			save('done');
+			return 1;
+		}
+
 		function evalRateLimit(args) {
 			const key = args[0];
 			let maxPoints = Number(args[1]);

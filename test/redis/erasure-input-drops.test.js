@@ -38,7 +38,7 @@ const privateError = () => Object.assign(new Error(secret), { name: secret, code
 
 for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure observations', () => {
 	const read = kind === 'cursor' ? 'hgetall' : kind === 'sortedset' ? 'zrange' : 'xrange';
-	const remove = kind === 'cursor' ? 'hdel' : 'eval';
+	const remove = 'eval';
 	for (const [method, reason] of [['scan', 'scan_failed'], [read, 'read_failed'], [remove, 'delete_failed']]) {
 		it('reports ' + reason + ' repeatedly without identifying data, then recovers', async () => {
 			const { client, tracker, seed, count } = setup(kind);
@@ -46,8 +46,7 @@ for (const kind of ['cursor', 'sortedset', 'stream']) describe(kind + ' erasure 
 			const failure = vi.spyOn(client.redis, method).mockRejectedValue(privateError());
 			for (let i = 0; i < 2; i++) {
 				const purge = tracker.purgeUser(null, secret);
-				if (kind === 'cursor') await expect(purge).resolves.toBe(0);
-				else await expect(purge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+				await expect(purge).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
 			}
 			expect(count(reason)).toBe(2);
 			expect(drops()).toHaveLength(1);

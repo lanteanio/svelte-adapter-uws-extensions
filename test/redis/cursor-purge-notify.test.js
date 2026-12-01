@@ -13,8 +13,22 @@ afterEach(async () => {
 	releaseRuntimeClock(); vi.useRealTimers();
 });
 
+// Redis preserves writes before a failing Lua command. Run the same script
+// with just that command refused, so the retry observes the real receipt.
+function refuseEraseCommand(client, command) {
+	const original = client.redis.eval.bind(client.redis);
+	return vi.spyOn(client.redis, 'eval').mockImplementation((script, ...args) => {
+		if (script.includes('-- CURSOR_ERASE_V1')) {
+			const line = script.split('\n').find(statement => statement.startsWith("redis.call('" + command + "'"));
+			if (!line) throw new Error('erase command fixture is out of date');
+			script = script.replace(line, "error('command refused')");
+		}
+		return original(script, ...args);
+	});
+}
+
 describe('cursor erasure notifications', () => {
-	it.each(['local', 'peer', 'deferred'])('notifies local and remote observers once when erasing a %s mover', async origin => {
+	it.each(['local', 'peer', 'deferred', 'peer-deferred'])('notifies local and remote observers once when erasing a %s mover', async origin => {
 		const client = mockRedisClient(); clients.push(client);
 		const make = () => { const t = createCursor(client, { binary: false, throttle: 0, topicThrottle: 16, maxMovers: 1, snapshotIntervalMs: 0 }); trackers.push(t); return t; };
 		const a = make(), b = make();
@@ -22,9 +36,9 @@ describe('cursor erasure notifications', () => {
 		await a.attach(mockWs({ id: 'observer-a' }), 'room', p);
 		await b.attach(mockWs({ id: 'observer-b' }), 'room', q);
 		const victim = mockWs({ id: 'erased' });
-		const source = origin === 'peer' ? b : a, output = origin === 'peer' ? q : p;
+		const source = origin.startsWith('peer') ? b : a, output = origin.startsWith('peer') ? q : p;
 		await source.attach(victim, 'room', output);
-		if (origin === 'deferred') {
+		if (origin.endsWith('deferred')) {
 			const other = mockWs({ id: 'other' }); await source.attach(other, 'room', output);
 			source.update(other, 'room', { x: 0 }, output);
 		}
@@ -54,17 +68,19 @@ describe('cursor erasure notifications', () => {
 		origin.update(victim, 'room', { x: 10 }, p);
 		await vi.advanceTimersByTimeAsync(0);
 		const key = p.sent.find(frame => frame.ws === victim && frame.event === 'you').data.key;
-		const bus = vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(new Error('publication refused'));
+		const bus = refuseEraseCommand(client, 'PUBLISH');
 		p.reset(); q.reset();
-		expect(await origin.purgeUser(null, 'erased')).toBe(0);
-		expect(await client.redis.hgetall(client.key('cursor:{room}'))).toEqual({});
+		await expect(origin.purgeUser(null, 'erased')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+		expect(await client.redis.hget(client.key('cursor:{room}'), key)).toBeNull();
+		expect(await origin.list('room')).toEqual([]);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(q.published.filter(frame => frame.event === 'remove')).toEqual([]);
 		bus.mockRestore();
 		const retry = make();
 		expect(await retry.purgeUser(null, 'other')).toBe(0);
 		expect(await retry.purgeUser('other-tenant', 'erased')).toBe(0);
-		expect(await retry.purgeUser(null, 'erased')).toBe(1);
+		const results = await Promise.all([retry.purgeUser(null, 'erased'), make().purgeUser(null, 'erased')]);
+		expect(results.sort()).toEqual([0, 1]);
 		await vi.advanceTimersByTimeAsync(1);
 		for (const platform of [p, q]) {
 			expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === key)).toHaveLength(1);
@@ -72,13 +88,42 @@ describe('cursor erasure notifications', () => {
 		expect(await retry.purgeUser(null, 'erased')).toBe(0);
 	});
 
+	it('keeps a replacement occupant when a delayed receipt is retried', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false }); trackers.push(tracker);
+		const room = client.key('cursor:{odd}room}');
+		await client.redis.hset(room, 'same-field', JSON.stringify({ user: 'before', ts: Date.now(), data: { x: 1 } }));
+		const refused = refuseEraseCommand(client, 'PUBLISH');
+		await expect(tracker.purgeUser(null, 'before')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+		refused.mockRestore();
+		const replacement = JSON.stringify({ user: 'after', ts: Date.now(), data: { x: 2 } });
+		await client.redis.hset(room, 'same-field', replacement);
+		expect(await tracker.purgeUser(null, 'before')).toBe(0);
+		expect(await client.redis.hget(room, 'same-field')).toBe(replacement);
+	});
+
+	it('finishes known local work and reports an incomplete scan', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		trackers.push(tracker);
+		const platform = mockPlatform(), ws = mockWs({ id: 'mover' });
+		await tracker.attach(ws, 'room', platform);
+		tracker.update(ws, 'room', { x: 3 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const failed = vi.spyOn(client.redis, 'scan').mockRejectedValue(new Error('scan unavailable'));
+		await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
+		failed.mockRestore();
+		expect(await tracker.purgeUser(null, 'mover')).toBe(0);
+		expect(await tracker.list('room')).toEqual([]);
+	});
+
 	it('does not announce a durable erasure that Redis refused', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const t = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 }); trackers.push(t);
 		const p = mockPlatform(), victim = mockWs({ id: 'erased' });
 		await t.attach(victim, 'room', p); t.update(victim, 'room', { x: 10 }, p); await vi.advanceTimersByTimeAsync(0); p.reset();
-		vi.spyOn(client.redis, 'hdel').mockRejectedValue(new Error('denied'));
-		expect(await t.purgeUser(null, 'erased')).toBe(0);
+		refuseEraseCommand(client, 'HDEL');
+		await expect(t.purgeUser(null, 'erased')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
 		await vi.advanceTimersByTimeAsync(1);
 		expect(p.published.filter(frame => frame.event === 'remove')).toHaveLength(0);
 	});

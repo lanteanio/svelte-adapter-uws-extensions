@@ -15,11 +15,12 @@
  */
 
 import Redis from 'ioredis';
-import { microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
-import { evalCachedName } from '../../shared/eval-cached.js';
+import { randomUuid, microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
+import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
+import { ERASE_FIELD, ERASE_SCRIPT } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -81,6 +82,15 @@ export function createRedisIo({
 	inUse
 }) {
 	const cursorTtlMs = cursorTtl * 1000;
+	const erasureEchoes = new Map();
+	function finishErasure(id, delivered) {
+		const pending = erasureEchoes.get(id);
+		if (!pending) return;
+		erasureEchoes.delete(id);
+		clearTimer(pending.timer);
+		if (delivered && activePlatform) queueRemove(pending.topic, pending.key, activePlatform);
+	}
+
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
 	const hashKeyPrefix = client.key('cursor:{');
 	const clustered = isCluster(redis);
@@ -249,7 +259,10 @@ export function createRedisIo({
 			try { parsed = JSON.parse(message); } catch { inputDropped('invalid_json', 'relay_receive'); return; }
 			try {
 				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('invalid_envelope', 'relay_receive'); return; }
-				if (parsed.instanceId === instanceId) return;
+				if (parsed.instanceId === instanceId) {
+					if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string') finishErasure(parsed.eraseId, true);
+					return;
+				}
 				if (!validator.acceptEnvelope(parsed.topic, parsed.event)) { inputDropped('invalid_envelope', 'relay_receive'); return; }
 				if (!activePlatform) return;
 				onMessage(parsed, activePlatform);
@@ -569,28 +582,32 @@ export function createRedisIo({
 		}
 	}
 
-	// Keep the receipt across a successful HDEL and a refused publication.
-	// It expires with the cursor retention window even when nobody retries.
-	async function eraseKey(topic, key, receipt) {
+	async function eraseKey(topic, key, subject, userId, selected) {
 		if (clustered) {
 			flushClusterMoves();
 			discardParked(topic, key);
 		}
-		const ownerKey = hashKey(topic);
-		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key } });
+		const eraseId = randomUuid();
+		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key }, eraseId });
+		// The subscriber may confirm a committed removal even if the command
+		// connection loses its reply. Either confirmation wakes local observers once.
+		const pending = { topic, key, timer: null };
+		erasureEchoes.set(eraseId, pending);
 		try {
-			await redis.set(receipt, JSON.stringify([topic, key]), 'EX', cursorTtl);
-			await redis.hdel(ownerKey, key);
-			if (clustered) await redis.eval(PUBLISH_ON_TOPIC, 1, ownerKey, channel, message);
-			else await redis.publish(channel, message);
-			if (activePlatform) queueRemove(topic, key, activePlatform);
-			await redis.del(receipt);
+			const result = Number(await evalCached(redis, ERASE_SCRIPT, 1, hashKey(topic),
+				key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
+				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId));
+			finishErasure(eraseId, result === 1);
 			b?.success();
-			return true;
+			return result;
 		} catch (error) {
+			if (erasureEchoes.has(eraseId)) {
+				pending.timer = setTimer(() => finishErasure(eraseId, false), Math.min(cursorTtlMs, 30_000));
+				pending.timer?.unref?.();
+			}
 			inputDropped('redis_failure', 'remove');
 			b?.failure(error);
-			return false;
+			return -1;
 		}
 	}
 
@@ -636,6 +653,8 @@ export function createRedisIo({
 
 	/** Terminal teardown (tracker destroy()): stop timers, quit the subscriber. */
 	function dispose() {
+		for (const pending of erasureEchoes.values()) clearTimer(pending.timer);
+		erasureEchoes.clear();
 		flushClusterMoves();
 		for (const parked of parkedByTopic.values()) {
 			for (const entry of parked) entry.message = null;

@@ -257,6 +257,8 @@ export interface RedisCursorTracker {
 	 * entries removed.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
 	 * outside the tenant namespace.
+	 * A failed scan, deletion or relay rejects with code ERASURE_INCOMPLETE and
+	 * a removed count for confirmed deliveries. Retry with the same identity.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 

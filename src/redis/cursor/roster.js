@@ -1,3 +1,4 @@
+import { ERASE_FIELD } from './erase.js';
 import { wallEpoch, monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
 import { EVENTS } from './events.js';
 
@@ -73,7 +74,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		const result = new Map();
 		const cutoff = wallEpoch() - ttlMs;
 		for (const [key, value] of Object.entries(all)) {
-			if (key.startsWith(instanceId + ':')) continue;
+			if (key.startsWith(instanceId + ':') || key.startsWith(ERASE_FIELD)) continue;
 			try {
 				const entry = JSON.parse(value);
 				if (!entry || !Number.isFinite(entry.ts) || !entry.ts) { inputDropped('corrupt_entry', 'snapshot_read'); continue; }

@@ -59,6 +59,7 @@ import { isFramableTopic } from '../shared/frame-topic.js';
 import { addWsSubscription, removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
+import { ERASE_FIELD } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
 import { exceedsDepth, MAX_PROJECTION_DEPTH } from '../shared/sensitive-names.js';
@@ -576,7 +577,36 @@ export function createCursor(client, options = {}) {
 		}
 	});
 
+	function forgetPosition(topic, field, state) {
+		// Erasure covers queued delivery as well as pending persistence.
+		// Drop both origins before any I/O can let the next tick run.
+		const pending = topicFlush.get(topic);
+		if (pending) {
+			pending.order.delete(pending.dirty.get(field));
+			pending.order.delete(pending.inboundDirty.get(field));
+			pending.dirty.delete(field);
+			pending.inboundDirty.delete(field);
+		}
+		dropKeyPending(topic, field);
+		const entries = topics.get(topic);
+		const entry = entries?.get(field);
+		if (entry?.timer) clearTimer(entry.timer);
+		if (entry?.settleTimer) clearTimer(entry.settleTimer);
+		entries?.delete(field);
+		if (entries?.size === 0) { topics.delete(topic); activeTopics.delete(topic); }
+		state?.topics.delete(topic);
+		roster.record(topic, EVENTS.REMOVE, { key: field });
+	}
+
 	function onPeerMessage(parsed, platform) {
+		if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string' && typeof parsed.payload?.key === 'string') {
+			const field = parsed.payload.key;
+			let state;
+			if (field.startsWith(instanceId + ':')) {
+				for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
+			}
+			forgetPosition(parsed.topic, field, state);
+		}
 		if (!hasLocalInterest(parsed.topic, platform)) return;
 		roster.record(parsed.topic, parsed.event, parsed.payload);
 		// Receiver-side coalescing for high-frequency cursor-position
@@ -1452,6 +1482,7 @@ export function createCursor(client, options = {}) {
 			const nowTs = wallEpoch();
 			const ttlMs = cursorTtl * 1000;
 			for (const key of Object.keys(all)) {
+				if (key.startsWith(ERASE_FIELD)) continue;
 				try {
 					const parsed = JSON.parse(all[key]);
 					if (!parsed || !Number.isFinite(parsed.ts) || !parsed.ts) { inputDropped('corrupt_entry', 'snapshot_read'); continue; }
@@ -1498,78 +1529,56 @@ export function createCursor(client, options = {}) {
 			for (const state of wsState.values()) states.set(state.key, state);
 			const matches = user => typeof user === 'string' ? user === userId :
 				!!(user && typeof user === 'object' && (user.id === userId || user.userId === userId));
-			const selectField = (topic, field) => {
+			const selectField = (topic, field, evidence) => {
 				let fields = selected.get(topic);
-				if (!fields) selected.set(topic, fields = new Set());
-				if (fields.has(field)) return;
-				fields.add(field);
-				// Erasure covers queued delivery as well as pending persistence.
-				// Drop both origins before any I/O can let the next tick run.
-				const pending = topicFlush.get(topic);
-				if (pending) {
-					pending.order.delete(pending.dirty.get(field));
-					pending.order.delete(pending.inboundDirty.get(field));
-					pending.dirty.delete(field);
-					pending.inboundDirty.delete(field);
-				}
-				dropKeyPending(topic, field);
-				const entries = topics.get(topic);
-				const entry = entries?.get(field);
-				if (entry?.timer) clearTimer(entry.timer);
-				if (entry?.settleTimer) clearTimer(entry.settleTimer);
-				entries?.delete(field);
-				if (entries?.size === 0) { topics.delete(topic); activeTopics.delete(topic); }
-				states.get(field)?.topics.delete(topic);
-				roster.record(topic, EVENTS.REMOVE, { key: field });
+				if (!fields) selected.set(topic, fields = new Map());
+				const prior = fields.get(field);
+				if (prior) Object.assign(prior, evidence);
+				else fields.set(field, evidence);
+				// A retry receipt alone cannot establish that the current local
+				// occupant still belongs to the identity that was erased.
+				if (!evidence.receipt) forgetPosition(topic, field, states.get(field));
 			};
 			// A mover waiting for its first tick may have no Redis field yet.
 			roster.visitKnown((topic, field, user) => {
-				if (topicInTenant(tenantId, topic) && matches(user)) selectField(topic, field);
+				if (topicInTenant(tenantId, topic) && matches(user)) selectField(topic, field, { local: true });
 			});
 			for (const [topic, entries] of topics) {
 				if (!topicInTenant(tenantId, topic)) continue;
-				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field);
+				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field, { local: true });
 			}
-			// Store only the topic and opaque connection key while a REMOVE awaits
-			// delivery. A different worker can retry after the cursor row is gone.
 			const subject = createHash('sha256').update(JSON.stringify([tenantId, userId])).digest('hex');
-			const receiptPrefix = client.key('cursor:erase:' + subject + ':');
-			const receiptKey = (topic, field) => receiptPrefix +
-				createHash('sha256').update(JSON.stringify([topic, field])).digest('hex');
-			let receipts;
-			try { receipts = await scanKeys(redis, receiptPrefix + '*'); }
-			catch { inputDropped('scan_failed', 'erase'); return 0; }
-			for (const key of receipts) {
-				try {
-					const raw = await redis.get(key);
-					if (raw === null) continue;
-					const pair = JSON.parse(raw);
-					if (Array.isArray(pair) && pair.length === 2 && pair.every(v => typeof v === 'string') &&
-						topicInTenant(tenantId, pair[0]) && receiptKey(...pair) === key) selectField(...pair);
-				} catch { inputDropped('read_failed', 'erase'); }
-			}
+			let incomplete = false;
 			const prefix = client.key('cursor:{');
-			let keys;
-			try { keys = await scanKeys(redis, hashKey('*')); } catch { inputDropped('scan_failed', 'erase'); return 0; }
+			let keys = [];
+			try { keys = await scanKeys(redis, hashKey('*')); }
+			catch { inputDropped('scan_failed', 'erase'); incomplete = true; }
 			for (const fullKey of keys) {
 				if (!fullKey.startsWith(prefix) || !fullKey.endsWith('}')) continue;
 				const topic = fullKey.slice(prefix.length, fullKey.length - 1);
 				if (!topicInTenant(tenantId, topic)) continue;
 				let all;
-				try { all = await redis.hgetall(fullKey); } catch { inputDropped('read_failed', 'erase'); continue; }
+				try { all = await redis.hgetall(fullKey); }
+				catch { inputDropped('read_failed', 'erase'); incomplete = true; continue; }
 				for (const [field, raw] of Object.entries(all || {})) {
 					let parsed;
 					try { parsed = JSON.parse(raw); } catch { inputDropped('corrupt_entry', 'erase'); continue; }
 					if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('corrupt_entry', 'erase'); continue; }
-					if (matches(parsed.user)) selectField(topic, field);
+					if (field.startsWith(ERASE_FIELD)) {
+						if (parsed.subject === subject && (parsed.state === 'prepared' || parsed.state === 'deleted')) {
+							selectField(topic, field.slice(ERASE_FIELD.length), { receipt: raw });
+						}
+					} else if (matches(parsed.user)) selectField(topic, field, { observed: raw });
 				}
 			}
 			let removed = 0;
-			for (const [topic, fields] of selected) for (const field of fields) {
-				if (await eraseKey(topic, field, receiptKey(topic, field))) removed++;
-				else inputDropped('delete_failed', 'erase');
+			for (const [topic, fields] of selected) for (const [field, evidence] of fields) {
+				const result = await eraseKey(topic, field, subject, userId, evidence);
+				if (result === 1) removed++;
+				if (result < 0) { incomplete = true; inputDropped('delete_failed', 'erase'); }
 			}
 			stopCleanupTimer();
+			if (incomplete) throw Object.assign(operationError('ERASURE_INCOMPLETE', 'redis cursor: could not confirm complete erasure'), { removed });
 			return removed;
 		},
 

@@ -81,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis cursor erasure cancels pending local and peer moves. A failure during discovery, durable removal or relay rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. A retry on any worker resumes pending notifications without retaining cursor data.
+- Redis clients and their duplicates wait for successful socket authentication before sending subsequent setup or application commands.
+
 - Replicated Redis replay and aggregate generation writes bound queued and in-flight work, including writes awaiting replica acknowledgement. Local saturation rejects with `REDIS_REPLICATION_CAPACITY`. A lost Cluster pipeline reply can no longer make ioredis automatically apply a non-idempotent write twice.
 - Redis cursor attach participates in the adapter pending-subscription lifecycle when available. It rejects a full subscription registry with `SubscribeDeniedError` and reason `RATE_LIMITED`. A platform-free detach also withdraws a pending attach.
 
