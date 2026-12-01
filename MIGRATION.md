@@ -1585,6 +1585,12 @@ Upgrade every Redis writer and await `store.ready()` before serving pages or top
 
 Both stores return a legacy payload with unknown byte length alone. A full or byte-limited page can have a continuation whose next page is empty. Continue until `next === null`.
 
+### Dead-letter trace context
+
+Redis and PostgreSQL dead-letter stores persist validated W3C `traceContext` (`{ traceparent, tracestate? }`) on each capture and return it from `get()`, `list()`, and `page()` (with `null` for records written before this release or captures without a valid context). `traceContext` is excluded from keyed-capture receipt identity and omitted from diagnostics.
+
+PostgreSQL dead-letter migration 7 adds nullable `traceparent TEXT` and `tracestate TEXT` columns to `svti_dead_letter`. With `autoMigrate: false`, run `migrate(client, { store: 'dead-letter' })` with the deployment role before deploying; captures write those columns and fail until version 7 is applied.
+
 ### Replay and dead-letter erasure uses the tenant topic namespace
 
 Redis and Postgres replay buffers and dead-letter queues now restrict deletion

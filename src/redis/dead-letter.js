@@ -86,6 +86,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 import { boundedDeadLetterWrite } from '../shared/dead-letter-writes.js';
+import { carriedTraceContext, normalizeTraceContext } from '../shared/trace-context.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
 // already in flight when `live.forget` ran and only fails (and would be
@@ -494,7 +495,7 @@ export function createDeadLetter(client, options = {}) {
 		let rec;
 		try { rec = JSON.parse(json); } catch { return null; }
 		if (rec == null || typeof rec !== 'object') return null;
-		return { id: String(id), ...rec, key: rec.key ?? null };
+		return { id: String(id), ...rec, traceContext: carriedTraceContext(rec.traceContext), key: rec.key ?? null };
 	}
 
 	/** Remove records from every structure in one script; resolves how many existed. */
@@ -519,6 +520,7 @@ export function createDeadLetter(client, options = {}) {
 		const parts = [];
 		let dataBytes = 0;
 		const fields = [['webhookId', snap.webhookId], ['topic', snap.topic], ['event', snap.event], ['data', snap.data], ['attempts', snap.attempts | 0], ['error', snap.error]];
+		if (snap.traceContext !== null) fields.push(['traceContext', snap.traceContext]);
 		if (snap.key !== null) fields.push(['key', snap.key]);
 		for (const [name, value] of fields) {
 			const text = JSON.stringify({ [name]: value });
@@ -617,7 +619,7 @@ export function createDeadLetter(client, options = {}) {
 		 * monotonic stamp (threaded by svelte-realtime's `_fireWebhookOut`); used
 		 * only for the forget-race check, never stored. Settles within five
 		 * seconds.
-		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, key?: string | null }} rec
+		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, traceContext?: { traceparent: string, tracestate?: string } | null, key?: string | null }} rec
 		 * @returns {Promise<string | null>}
 		 */
 		add(rec) {
@@ -629,7 +631,8 @@ export function createDeadLetter(client, options = {}) {
 			// snapshot whatever the caller does with the record meanwhile.
 			const snap = {
 				webhookId: rec.webhookId, topic: rec.topic, event: rec.event, data: rec.data,
-				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt, key
+				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
+				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
 			return boundedDeadLetterWrite('redis dead-letter', (assertOpen) => capture(snap, assertOpen));
 		},

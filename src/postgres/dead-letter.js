@@ -21,6 +21,7 @@
  *     user_id    TEXT,
  *     scope      TEXT   NOT NULL DEFAULT '',
  *     capture_key TEXT, capture_identity TEXT, capture_hash TEXT,
+ *     traceparent TEXT, tracestate TEXT,
  *     data_bytes BIGINT
  *   )
  *   + index on (topic), (failed_at), (user_id) and (scope, svti_dead_letter_id)
@@ -88,6 +89,7 @@ import { samplePgBackgroundQueue } from '../shared/background-queue.js';
 import { assertPgOpen } from './_client-lifecycle.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { withTransaction } from '../shared/pg-tx.js';
+import { carriedTraceContext, normalizeTraceContext } from '../shared/trace-context.js';
 
 // How long a purge fences captures of deliveries that started before it. The
 // in-memory store's window; a delivery whose retries outlast it is the
@@ -212,6 +214,7 @@ export function createDeadLetter(client, options = {}) {
 			attempts: row.attempts | 0,
 			error: row.error,
 			failedAt: Number(row.failed_at),
+			traceContext: carriedTraceContext(row),
 			key: row.capture_key == null ? null : JSON.parse(row.capture_key)
 		};
 	}
@@ -418,7 +421,9 @@ export function createDeadLetter(client, options = {}) {
 		// No fence can apply and no receipt can answer: an unserializable
 		// unkeyed capture fails here, as it does in the Redis store.
 		if (serializationError && snap.key === null && scope === null) throw serializationError.error;
-		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? ''];
+		const traceparent = snap.traceContext?.traceparent ?? null;
+		const tracestate = snap.traceContext?.tracestate ?? null;
+		const values = [snap.webhookId, snap.topic, snap.event, data, snap.attempts | 0, snap.error, failedAt, userId, tenantScope ?? '', traceparent, tracestate];
 		const dataBytes = serializationError ? 0 : Buffer.byteLength(data);
 		const res = await withBreaker(b, () => withTransaction(client, async (tx) => {
 			// Pool checkout and BEGIN can both wait past the caller's deadline.
@@ -429,10 +434,10 @@ export function createDeadLetter(client, options = {}) {
 			if (serializationError) return (await fenceHolds(tx, snap, scope, userId)) ? DROPPED : serializationError;
 			if (scope === null) {
 				return { row: (await tx.query(
-					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
+					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes)
 					 VALUES ($1, $2, $3, $4, $5, $6,
 					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-					         $8, $9, $10) RETURNING ${pkCol}`,
+					         $8, $9, $10, $11, $12) RETURNING ${pkCol}`,
 					[...values, dataBytes]
 				)).rows[0], added: true };
 			}
@@ -442,14 +447,14 @@ export function createDeadLetter(client, options = {}) {
 			assertOpen();
 			// $9 is the record's scope, which is also the fence scope here.
 			return { row: (await tx.query(
-				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes)
+				`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes)
 				 SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
-				        LEAST(NULLIF($7::bigint, 0), $11::bigint), $8::text, $9::text, $12::bigint
+				        LEAST(NULLIF($7::bigint, 0), $13::bigint), $8::text, $9::text, $10::text, $11::text, $14::bigint
 				  WHERE NOT EXISTS (
 				        SELECT 1 FROM ${purgeTable} p
 				         WHERE p.scope = $9 AND p.user_id = $8
-				           AND p.purged_at >= $10::bigint
-				           AND p.purged_at >= $11::bigint - ${FORGET_TOMBSTONE_MS}
+				           AND p.purged_at >= $12::bigint
+				           AND p.purged_at >= $13::bigint - ${FORGET_TOMBSTONE_MS}
 				  ) RETURNING ${pkCol}`,
 				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
 			)).rows[0], added: true };
@@ -491,10 +496,10 @@ export function createDeadLetter(client, options = {}) {
 			assertOpen();
 			if (!serializationError) {
 				const inserted = await tx.query(
-					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash)
+					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes, capture_key, capture_identity, capture_hash)
 					 VALUES ($1, $2, $3, $4, $5, $6,
 					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-					         $8, $9, $10, $11, $12, $13)
+					         $8, $9, $10, $11, $12, $13, $14, $15)
 					 ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING
 					 RETURNING ${pkCol}`,
 					[...values, dataBytes, JSON.stringify(snap.key), identity, digest]
@@ -527,7 +532,7 @@ export function createDeadLetter(client, options = {}) {
 		 * delivery start as a monotonic stamp (threaded by svelte-realtime's
 		 * `_fireWebhookOut`), used only for that check and never stored. Settles
 		 * within five seconds.
-		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, key?: string | null }} rec
+		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, traceContext?: { traceparent: string, tracestate?: string } | null, key?: string | null }} rec
 		 * @returns {Promise<string | null>}
 		 */
 		add(rec) {
@@ -539,7 +544,8 @@ export function createDeadLetter(client, options = {}) {
 			// snapshot whatever the caller does with the record meanwhile.
 			const snap = {
 				webhookId: rec.webhookId, topic: rec.topic, event: rec.event, data: rec.data,
-				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt, key
+				attempts: rec.attempts, error: rec.error, failedAt: rec.failedAt, startedAt: rec.startedAt,
+				traceContext: normalizeTraceContext(rec.traceContext), key
 			};
 			return boundedDeadLetterWrite('postgres dead-letter', (assertOpen, commit) => capture(snap, assertOpen, commit));
 		},

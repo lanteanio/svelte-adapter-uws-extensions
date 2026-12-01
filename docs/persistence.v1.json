@@ -208,6 +208,8 @@
 				"capture_key": "text",
 				"capture_identity": "text",
 				"capture_hash": "text",
+				"traceparent": "text",
+				"tracestate": "text",
 				"data_bytes": "bigint"
 			},
 			"indexColumns": [

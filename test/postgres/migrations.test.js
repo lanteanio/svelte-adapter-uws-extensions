@@ -49,7 +49,11 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds bounded dead-letter erasure fences as version 3', () => {
 		const versions = postgresMigrations({ store: 'dead-letter' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+		expect(versions[6].statements).toEqual([
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS traceparent TEXT',
+			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS tracestate TEXT'
+		]);
 		expect(versions[2].checksum).toBe('5552bd3f6e44ed8eadfe658ff62d7fcaaa44aee25e51cdb87aa2e7f90599fe1b');
 		expect(versions[2].statements).toEqual([
 			'CREATE TABLE IF NOT EXISTS svti_dead_letter_purges (scope TEXT NOT NULL, user_id TEXT NOT NULL, purged_at BIGINT NOT NULL, PRIMARY KEY (scope, user_id))',

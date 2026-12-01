@@ -105,7 +105,8 @@
 				"version 3: tenant/user erasure tombstones with bounded purged_at pruning",
 				"version 4: scope TEXT NOT NULL DEFAULT '' (derived from the topic of existing rows); svti_dead_letter_scopes per-scope record count and oldest id kept by statement triggers for INSERT, UPDATE, DELETE and TRUNCATE (function in the table's schema, search_path pinned); idx_svti_dead_letter_scope(scope,svti_dead_letter_id)",
 				"version 5: nullable capture_key, capture_identity and capture_hash TEXT, all three present or absent together, a unique capture_hash index over keyed rows; nullable data_bytes BIGINT, the UTF-8 length of the data JSON text written with each new row",
-				"version 6: stable cursor identity in svti_dead_letter_pages and ordered indexes on (failed_at, id) and (topic, failed_at, id)"
+				"version 6: stable cursor identity in svti_dead_letter_pages and ordered indexes on (failed_at, id) and (topic, failed_at, id)",
+				"version 7: nullable traceparent and tracestate TEXT columns for replay trace parenting"
 			],
 			"rollbackLimit": "Old writers do not fence racing captures and store their rows in the '' scope. Grant the runtime role its privileges on svti_dead_letter_scopes in the same step as version 4, or every write fails. Stop old writers and drain deliveries before downgrade; preserve captures, tombstones and scope counts together."
 		},
@@ -177,7 +178,8 @@
 			3,
 			4,
 			5,
-			6
+			6,
+			7
 		],
 		"version3Stores": [
 			"postgres/replay",
@@ -199,6 +201,9 @@
 		],
 		"version6Stores": [
 			"postgres/tasks",
+			"postgres/dead-letter"
+		],
+		"version7Stores": [
 			"postgres/dead-letter"
 		],
 		"checksum": "sha256",

@@ -13,7 +13,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 		store?.destroy();
 		breaker?.destroy();
 		breaker = undefined;
-		await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_purges, ${table}_scopes`);
+		await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_purges, ${table}_scopes, ${table}_pages`);
 		await client.query(`DROP FUNCTION IF EXISTS ${table}_scopes_sync()`);
 		await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1', [table]);
 		await client.query('DROP FUNCTION IF EXISTS svti_dlq_trim_failure()');
@@ -87,5 +87,36 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 		expect(await purging).toBe(1);
 		expect(await store.count()).toBe(0);
 		expect(await store.add(record({ data: { user: 'alice', private: true }, startedAt }))).toBeNull();
+	});
+	it('persists and returns validated traceContext through get(), list() and page(), with null for legacy rows', async () => {
+		const valid = { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', tracestate: 'vendor=1' };
+		const other = { traceparent: '00-11111111111111111111111111111111-2222222222222222-01' };
+		store = createDeadLetter(client, { table, cleanupInterval: 0 });
+		const id1 = await store.add(record({ key: 'k1', traceContext: valid }));
+		expect(await store.add(record({ key: 'k1', traceContext: other }))).toBe(id1);
+		const id2 = await store.add(record({ traceContext: other }));
+		const id3 = await store.add(record());
+		// Simulate a legacy row written before migration 7 (NULL traceparent/tracestate).
+		const legacyId = (await client.query(
+			`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, scope, data_bytes)
+			 VALUES ('hook', 'room', 'legacy', '{"old":true}', 1, 'err', 1000, '~', 12) RETURNING ${table}_id::text AS id`
+		)).rows[0].id;
+
+		expect((await store.get(id1)).traceContext).toEqual(valid);
+		expect((await store.get(id2)).traceContext).toEqual(other);
+		expect((await store.get(id3)).traceContext).toBeNull();
+		expect((await store.get(legacyId)).traceContext).toBeNull();
+
+		const listed = new Map((await store.list({ limit: 10 })).map(r => [r.id, r.traceContext]));
+		expect(listed.get(id1)).toEqual(valid);
+		expect(listed.get(id2)).toEqual(other);
+		expect(listed.get(id3)).toBeNull();
+		expect(listed.get(legacyId)).toBeNull();
+
+		const paged = new Map((await store.page({ limit: 10 })).records.map(r => [r.id, r.traceContext]));
+		expect(paged.get(id1)).toEqual(valid);
+		expect(paged.get(id2)).toEqual(other);
+		expect(paged.get(id3)).toBeNull();
+		expect(paged.get(legacyId)).toBeNull();
 	});
 });

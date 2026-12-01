@@ -1,6 +1,7 @@
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
+import type { TraceContext } from '../shared/trace-context.js';
 
 export interface RedisDeadLetterOptions {
 	/**
@@ -41,6 +42,8 @@ export interface DeadLetterRecord {
 	attempts: number;
 	error: string;
 	failedAt: number;
+	/** Validated W3C trace context captured for replay, or null when absent. */
+	traceContext: TraceContext | null;
 	/** The capture key the record was added under, or null for an unkeyed add. */
 	key: string | null;
 }
@@ -66,7 +69,7 @@ export interface RedisDeadLetterStore {
 	 * never stored. Settles within five seconds, with a `TimeoutError` if Redis
 	 * has not answered by then.
 	 */
-	add(rec: Omit<DeadLetterRecord, 'id' | 'key'> & { key?: string | null; startedAt?: number }): Promise<string | null>;
+	add(rec: Omit<DeadLetterRecord, 'id' | 'key' | 'traceContext'> & { key?: string | null; startedAt?: number; traceContext?: TraceContext | null }): Promise<string | null>;
 	/** Build missing indexes for an existing Redis collection before serving page and topic count. */
 	ready(): Promise<void>;
 	/** Descending failure time and numeric ID. Follow next until it is null, including after an empty page. */

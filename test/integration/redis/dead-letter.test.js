@@ -250,4 +250,45 @@ describe('redis dead-letter (integration)', () => {
 		expect((await dlq.list()).map(r => r.id)).toEqual([fresh]);
 		expect((await dlq.summary()).byTopic).toEqual({ fresh: 1 });
 	});
+
+	it('persists and returns validated traceContext via get(), list() and page(), with null for legacy records', async () => {
+		const valid = { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', tracestate: 'vendor=1' };
+		const other = { traceparent: '00-11111111111111111111111111111111-2222222222222222-01' };
+		const dlq = createDeadLetter(client);
+		try {
+			const now = await redisNowMs(client);
+			const id1 = await dlq.add(rec({ key: 'k1', failedAt: now - 20, traceContext: valid }));
+			expect(await dlq.add(rec({ key: 'k1', failedAt: now - 10, traceContext: other }))).toBe(id1);
+			const id2 = await dlq.add(rec({ failedAt: now - 5, traceContext: other }));
+			const id3 = await dlq.add(rec({ failedAt: now }));
+			await client.redis.hset(client.key('dlq:recs:{dlq}'), '99', JSON.stringify({ ...rec({ event: 'legacy' }), failedAt: now - 100 }));
+			await client.redis.zadd(client.key('dlq:order:{dlq}'), now - 100, '99');
+			await dlq.ready();
+
+			expect((await dlq.get(id1)).traceContext).toEqual(valid);
+			expect((await dlq.get(id2)).traceContext).toEqual(other);
+			expect((await dlq.get(id3)).traceContext).toBeNull();
+			expect((await dlq.get('99')).traceContext).toBeNull();
+
+			const listed = new Map((await dlq.list({ limit: 10 })).map(r => [r.id, r.traceContext]));
+			expect(listed.get(id1)).toEqual(valid);
+			expect(listed.get(id2)).toEqual(other);
+			expect(listed.get(id3)).toBeNull();
+			expect(listed.get('99')).toBeNull();
+
+			const paged = new Map();
+			for (let after = null; ;) {
+				const page = await dlq.page({ limit: 10, after });
+				for (const r of page.records) paged.set(r.id, r.traceContext);
+				if (!page.next) break;
+				after = page.next;
+			}
+			expect(paged.get(id1)).toEqual(valid);
+			expect(paged.get(id2)).toEqual(other);
+			expect(paged.get(id3)).toBeNull();
+			expect(paged.get('99')).toBeNull();
+		} finally {
+			dlq.destroy();
+		}
+	});
 });

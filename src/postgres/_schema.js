@@ -367,7 +367,12 @@ END` };
 			`INSERT INTO ${identity.name} (slot, identity) VALUES ('store', gen_random_uuid()::text) ON CONFLICT (slot) DO UPDATE SET identity=EXCLUDED.identity`,
 			indexSql(table, globalPage), indexSql(table, topicPage)
 		]);
-		schema.checkpoints[6] = schema.tables;
+		schema.checkpoints[6] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+		// Version 7: nullable W3C trace context columns for replay parenting.
+		const traceColumns = [text('traceparent'), text('tracestate')];
+		main.columns = [...main.columns, ...traceColumns];
+		versions.push(traceColumns.map(column => `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(column)}`));
+		schema.checkpoints[7] = schema.tables;
 	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;

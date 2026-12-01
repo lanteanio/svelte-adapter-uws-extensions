@@ -559,3 +559,70 @@ describe('redis dead-letter forget tombstone (right-to-erasure completeness)', (
 		expect(await s.count()).toBe(0);
 	});
 });
+
+describe('redis dead-letter traceContext persistence', () => {
+	const valid = {
+		traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+		tracestate: 'vendor=value,other=2'
+	};
+	const other = {
+		traceparent: '00-11111111111111111111111111111111-2222222222222222-01'
+	};
+
+	it('persists and returns validated traceContext via get(), list() and page(), and null for legacy/absent records', async () => {
+		const client = mockRedisClient('dlq-trace:');
+		const store = createDeadLetter(client);
+		try {
+			const withBoth = await store.add(rec({ failedAt: 10, traceContext: valid }));
+			const withParentOnly = await store.add(rec({ failedAt: 20, traceContext: other }));
+			const without = await store.add(rec({ failedAt: 30 }));
+			const invalid = await store.add(rec({ failedAt: 40, traceContext: { traceparent: 'bad', tracestate: 'a=1' } }));
+			const oversizedState = await store.add(rec({ failedAt: 50, traceContext: { traceparent: valid.traceparent, tracestate: 'a=' + 'x'.repeat(600) } }));
+
+			// Legacy raw record stored without a traceContext property.
+			await client.redis.hset(client.key('dlq:recs:{dlq}'), '99', JSON.stringify({ webhookId: 'w1', topic: 'orders', event: 'legacy', data: { n: 99 }, attempts: 1, error: 'boom', failedAt: 5 }));
+			await client.redis.zadd(client.key('dlq:order:{dlq}'), 5, '99');
+			await store.ready();
+
+			expect((await store.get(withBoth)).traceContext).toEqual(valid);
+			expect((await store.get(withParentOnly)).traceContext).toEqual(other);
+			expect((await store.get(without)).traceContext).toBeNull();
+			expect((await store.get(invalid)).traceContext).toBeNull();
+			expect((await store.get(oversizedState)).traceContext).toEqual({ traceparent: valid.traceparent });
+			expect((await store.get('99')).traceContext).toBeNull();
+
+			const listed = new Map((await store.list({ limit: 10 })).map(r => [r.id, r.traceContext]));
+			expect(listed.get(withBoth)).toEqual(valid);
+			expect(listed.get(withParentOnly)).toEqual(other);
+			expect(listed.get(without)).toBeNull();
+			expect(listed.get('99')).toBeNull();
+
+			const paged = new Map();
+			for (let after = null; ;) {
+				const page = await store.page({ limit: 10, after });
+				for (const r of page.records) paged.set(r.id, r.traceContext);
+				if (!page.next) break;
+				after = page.next;
+			}
+			expect(paged.get(withBoth)).toEqual(valid);
+			expect(paged.get(withParentOnly)).toEqual(other);
+			expect(paged.get(without)).toBeNull();
+			expect(paged.get('99')).toBeNull();
+		} finally {
+			store.destroy();
+		}
+	});
+
+	it('excludes traceContext from keyed capture receipt identity', async () => {
+		const client = mockRedisClient('dlq-trace-key:');
+		const store = createDeadLetter(client);
+		try {
+			const first = await store.add(rec({ failedAt: 10, key: 'k1', traceContext: valid }));
+			const repeat = await store.add(rec({ failedAt: 20, key: 'k1', traceContext: other }));
+			expect(repeat).toBe(first);
+			expect((await store.get(first)).traceContext).toEqual(valid);
+		} finally {
+			store.destroy();
+		}
+	});
+});

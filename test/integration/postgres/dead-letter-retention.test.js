@@ -18,7 +18,20 @@ function store(connection, options = {}) {
 }
 function timers() {
 	const ticks = [];
-	setRuntimeEnv({ rng: { float: () => 1 }, timers: { set(cb, ms) { const handle = { cb, ms }; if (ms === 10000) ticks.push(handle); return handle; }, clear() {} } });
+	setRuntimeEnv({
+		rng: { float: () => 1 },
+		timers: {
+			set(cb, ms) {
+				if (ms === 10) return setTimeout(cb, ms);
+				const handle = { cb, ms };
+				if (ms === 10000) ticks.push(handle);
+				return handle;
+			},
+			clear(handle) {
+				if (handle && typeof handle === 'object' && !('cb' in handle)) clearTimeout(handle);
+			}
+		}
+	});
 	return ticks;
 }
 async function physicalCount() { return (await client.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n; }
@@ -37,7 +50,7 @@ beforeAll(() => { client = createPgClient({ connectionString: process.env.INTEGR
 afterEach(async () => {
 	for (const item of stores.splice(0)) item.destroy();
 	resetRuntimeEnv();
-	await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_purges, ${table}_scopes`);
+	await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_purges, ${table}_scopes, ${table}_pages`);
 	await client.query(`DROP FUNCTION IF EXISTS ${table}_scopes_sync()`);
 	await client.query('DELETE FROM svti_schema_migrations WHERE table_name = $1', [table]);
 	await client.query('DROP FUNCTION IF EXISTS svti_dlq_slow_delete()');

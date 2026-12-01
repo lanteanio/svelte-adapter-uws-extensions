@@ -40,6 +40,8 @@ function fakePg(nowFn = () => Date.now()) {
 			user_id: values[7] ?? null,
 			// The column default covers a row written without a scope.
 			scope: values[8] ?? '',
+			traceparent: values[9] ?? null,
+			tracestate: values[10] ?? null,
 			data_bytes: extra.dataBytes ?? null,
 			capture_key: extra.key ?? null, capture_identity: extra.identity ?? null, capture_hash: extra.hash ?? null
 		});
@@ -107,11 +109,11 @@ function fakePg(nowFn = () => Date.now()) {
 			// The fenced capture, INSERT ... SELECT ... WHERE <predicate>. The
 			// predicate is evaluated from the SQL text against the fence rows, so
 			// a capture statement without a working fence keeps the payload.
-			const fenced = /^INSERT INTO svti_dead_letter \(webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes\) SELECT \$1::text, \$2::text, \$3::text, \$4::jsonb, \$5::integer, \$6::text, LEAST\(NULLIF\(\$7::bigint, 0\), \$(\d+)::bigint\), \$8::text, \$9::text, \$12::bigint WHERE (.+) RETURNING svti_dead_letter_id$/.exec(s);
+			const fenced = /^INSERT INTO svti_dead_letter \(webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes\) SELECT \$1::text, \$2::text, \$3::text, \$4::jsonb, \$5::integer, \$6::text, LEAST\(NULLIF\(\$7::bigint, 0\), \$(\d+)::bigint\), \$8::text, \$9::text, \$10::text, \$11::text, \$14::bigint WHERE (.+) RETURNING svti_dead_letter_id$/.exec(s);
 			if (fenced) {
-				int8(values[6]); int8(values[9]); int8(values[10]); int8(values[11]);
+				int8(values[6]); int8(values[11]); int8(values[12]); int8(values[13]);
 				if (!capturePredicate(fenced[2], values)) return { rows: [], rowCount: 0 };
-				return insert(values, Number(values[Number(fenced[1]) - 1]), { dataBytes: values[11] });
+				return insert(values, Number(values[Number(fenced[1]) - 1]), { dataBytes: values[13] });
 			}
 			// Keyed capture: the fence read, an expired holder's removal, the
 			// insert the unique receipt index turns into a no-op, the holder read.
@@ -126,9 +128,9 @@ function fakePg(nowFn = () => Date.now()) {
 				rows = rows.filter(r => !(r.capture_hash === values[0] && r.failed_at < nowFn() - Number(expiredHolder[1])));
 				return { rows: [], rowCount: before - rows.length };
 			}
-			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes, capture_key, capture_identity, capture_hash) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10, $11, $12, $13) ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING RETURNING svti_dead_letter_id') {
-				if (rows.some(r => r.capture_hash === values[12])) return { rows: [], rowCount: 0 };
-				return insert(values, nowFn(), { dataBytes: values[9], key: values[10], identity: values[11], hash: values[12] });
+			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes, capture_key, capture_identity, capture_hash) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING RETURNING svti_dead_letter_id') {
+				if (rows.some(r => r.capture_hash === values[14])) return { rows: [], rowCount: 0 };
+				return insert(values, nowFn(), { dataBytes: values[11], key: values[12], identity: values[13], hash: values[14] });
 			}
 			if (s === 'SELECT svti_dead_letter_id, capture_identity FROM svti_dead_letter WHERE capture_hash = $1') {
 				const holder = rows.filter(r => r.capture_hash === values[0]);
@@ -136,8 +138,8 @@ function fakePg(nowFn = () => Date.now()) {
 			}
 			// Seeding shorthand some tests use to fill the table directly.
 			if (s === 'INSERT INTO svti_dead_letter') return insert(values, nowFn());
-			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, data_bytes) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10) RETURNING svti_dead_letter_id') {
-				return insert(values, nowFn(), { dataBytes: values[9] });
+			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10, $11, $12) RETURNING svti_dead_letter_id') {
+				return insert(values, nowFn(), { dataBytes: values[11] });
 			}
 			// The per-scope counts the triggers keep equal the rows grouped by
 			// scope, with the lowest id as `oldest`; ranked by count, then the
@@ -217,6 +219,20 @@ function fakePg(nowFn = () => Date.now()) {
 			if (s === 'SELECT * FROM svti_dead_letter WHERE svti_dead_letter_id = $1') {
 				const r = visible.find((x) => x.svti_dead_letter_id === Number(values[0]));
 				return { rows: r ? [hydrate(r)] : [], rowCount: r ? 1 : 0 };
+			}
+			if (s === "SELECT identity FROM svti_dead_letter_pages WHERE slot = 'store'") {
+				return { rows: [{ identity: 'fake-page-identity' }], rowCount: 1 };
+			}
+			if (s.startsWith('SELECT svti_dead_letter_id AS id, failed_at AS at, data_bytes AS bytes FROM svti_dead_letter')) {
+				const out = [...visible]
+					.sort((a, b) => b.failed_at - a.failed_at || b.svti_dead_letter_id - a.svti_dead_letter_id)
+					.slice(0, Number(values.at(-1)));
+				return { rows: out.map(r => ({ id: String(r.svti_dead_letter_id), at: String(r.failed_at), bytes: r.data_bytes })), rowCount: out.length };
+			}
+			if (s === 'SELECT * FROM svti_dead_letter WHERE svti_dead_letter_id = ANY($1::bigint[])') {
+				const want = new Set(values[0].map(Number));
+				const out = visible.filter(r => want.has(r.svti_dead_letter_id));
+				return { rows: out.map(hydrate), rowCount: out.length };
 			}
 			if (s.startsWith('SELECT count(*)::int AS n FROM svti_dead_letter WHERE topic = $1')) {
 				return { rows: [{ n: visible.filter((r) => r.topic === values[0]).length }], rowCount: 1 };
@@ -1059,4 +1075,55 @@ it('keeps dead-letter topics private when a registry omits the mapper', async ()
 	await store.add({ webhookId: 'webhook', topic: 'alice@example.com', event: 'event', data: {}, attempts: 1, error: 'offline', failedAt: 1 });
 	expect(metrics.serialize()).toContain('dead_letter_added_total{topic="all"} 1');
 	expect(metrics.serialize()).not.toContain('alice@example.com');
+});
+
+describe('postgres dead-letter traceContext persistence', () => {
+	const valid = {
+		traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+		tracestate: 'vendor=value,other=2'
+	};
+	const other = {
+		traceparent: '00-11111111111111111111111111111111-2222222222222222-01'
+	};
+
+	it('persists and returns validated traceContext via get(), list() and page(), and null for legacy/absent rows', async () => {
+		const client = fakePg();
+		const store = createDeadLetter(client, { autoMigrate: false, cleanupInterval: 0 });
+		const withBoth = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 1 }, attempts: 1, error: 'err', failedAt: 10, traceContext: valid });
+		const withParentOnly = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 2 }, attempts: 1, error: 'err', failedAt: 20, traceContext: other });
+		const without = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 3 }, attempts: 1, error: 'err', failedAt: 30 });
+		const invalid = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 4 }, attempts: 1, error: 'err', failedAt: 40, traceContext: { traceparent: 'not-valid', tracestate: 'x=1' } });
+		const oversizedState = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 5 }, attempts: 1, error: 'err', failedAt: 50, traceContext: { traceparent: valid.traceparent, tracestate: 'a=' + 'x'.repeat(600) } });
+
+		// Legacy row without traceparent/tracestate columns populated.
+		client._rows().push({ svti_dead_letter_id: 99, webhook_id: 'w1', topic: 'orders', event: 'legacy', data: '{"n":99}', attempts: 1, error: 'err', failed_at: 5, user_id: null, scope: '~', data_bytes: 8 });
+
+		expect((await store.get(withBoth)).traceContext).toEqual(valid);
+		expect((await store.get(withParentOnly)).traceContext).toEqual(other);
+		expect((await store.get(without)).traceContext).toBeNull();
+		expect((await store.get(invalid)).traceContext).toBeNull();
+		expect((await store.get(oversizedState)).traceContext).toEqual({ traceparent: valid.traceparent });
+		expect((await store.get('99')).traceContext).toBeNull();
+
+		const listed = new Map((await store.list({ limit: 10 })).map(r => [r.id, r.traceContext]));
+		expect(listed.get(withBoth)).toEqual(valid);
+		expect(listed.get(withParentOnly)).toEqual(other);
+		expect(listed.get(without)).toBeNull();
+		expect(listed.get('99')).toBeNull();
+
+		const paged = new Map((await store.page({ limit: 10 })).records.map(r => [r.id, r.traceContext]));
+		expect(paged.get(withBoth)).toEqual(valid);
+		expect(paged.get(withParentOnly)).toEqual(other);
+		expect(paged.get(without)).toBeNull();
+		expect(paged.get('99')).toBeNull();
+	});
+
+	it('excludes traceContext from keyed capture receipt identity', async () => {
+		const client = fakePg();
+		const store = createDeadLetter(client, { autoMigrate: false, cleanupInterval: 0 });
+		const first = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 1 }, attempts: 1, error: 'err', failedAt: 10, key: 'k1', traceContext: valid });
+		const repeat = await store.add({ webhookId: 'w1', topic: 'orders', event: 'created', data: { n: 1 }, attempts: 2, error: 'err', failedAt: 20, key: 'k1', traceContext: other });
+		expect(repeat).toBe(first);
+		expect((await store.get(first)).traceContext).toEqual(valid);
+	});
 });

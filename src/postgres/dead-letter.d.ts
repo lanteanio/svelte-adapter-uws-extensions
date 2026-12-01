@@ -2,6 +2,7 @@ import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
+import type { TraceContext } from '../shared/trace-context.js';
 
 export interface PgDeadLetterOptions {
 	/** Table name. @default 'svti_dead_letter' */
@@ -46,6 +47,8 @@ export interface DeadLetterRecord {
 	attempts: number;
 	error: string;
 	failedAt: number;
+	/** Validated W3C trace context captured for replay, or null when absent. */
+	traceContext: TraceContext | null;
 	/** The capture key the record was added under, or null for an unkeyed add. */
 	key: string | null;
 }
@@ -72,7 +75,7 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	 * add to learn it. Settles within five seconds, with a `TimeoutError` if the
 	 * database has not answered by then.
 	 */
-	add(rec: Omit<DeadLetterRecord, 'id' | 'key'> & { key?: string | null; startedAt?: number }): Promise<string | null>;
+	add(rec: Omit<DeadLetterRecord, 'id' | 'key' | 'traceContext'> & { key?: string | null; startedAt?: number; traceContext?: TraceContext | null }): Promise<string | null>;
 	get(id: string): Promise<DeadLetterRecord | null>;
 	remove(id: string): Promise<boolean>;
 	count(filter?: { topic?: string }): Promise<number>;
