@@ -1012,4 +1012,187 @@ describe('cancelled breaker admissions', () => {
 			breaker.destroy();
 		}
 	});
+
+	it('invokes custom breaker release() at most once when destroy() rejects pending subscribe on CRDT and topic-broadcast', async () => {
+		const rejectingClient = (prefix) => {
+			const base = mockRedisClient(prefix);
+			const messageListeners = [];
+			let rejectSub = null;
+			return {
+				...base,
+				deliverMessage(channel, payload) {
+					for (const fn of messageListeners) fn(channel, payload);
+				},
+				duplicate() {
+					const dup = base.duplicate();
+					const origOn = dup.on.bind(dup);
+					dup.on = (event, fn) => {
+						if (event === 'message') messageListeners.push(fn);
+						return origOn(event, fn);
+					};
+					dup.subscribe = () => new Promise((_, reject) => { rejectSub = reject; });
+					dup.quit = () => {
+						rejectSub?.(new Error('Connection is closed'));
+						return Promise.resolve('OK');
+					};
+					return dup;
+				}
+			};
+		};
+		const countingBreaker = () => {
+			let guards = 0;
+			let releases = 0;
+			return {
+				get guards() { return guards; },
+				get releases() { return releases; },
+				guard() {
+					guards++;
+					return () => { releases++; };
+				},
+				success() {},
+				failure() {}
+			};
+		};
+
+		const crdtBreaker = countingBreaker();
+		const tbBreaker = countingBreaker();
+		const crdt = createCrdtCluster(rejectingClient('crdt-once:'), { breaker: crdtBreaker });
+		const tbClient = rejectingClient('tb-once:');
+		const broadcast = createTopicBroadcast(tbClient, { breaker: tbBreaker, requestTimeoutMs: 50 });
+		try {
+			crdt.onMessage({ onUpdate() {}, onSyncRequest() {}, onSyncReply() {} });
+			broadcast.onRequest(async () => []);
+
+			crdt.relayUpdate('doc', 'room', new Uint8Array([1, 2, 3]));
+			expect(crdtBreaker.guards).toBe(1);
+			crdt.destroy();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(crdtBreaker.releases).toBe(1);
+
+			tbClient.deliverMessage('tb-once:topic-broadcast:events', JSON.stringify({
+				i: 'peer', k: 'treq', ref: 'r1', t: 'room', e: 'ping', d: {}, ms: 50
+			}));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			// 1 guard from refreshPresence on onRequest() + 1 guard from the parked publish reply.
+			expect(tbBreaker.guards).toBe(2);
+			await broadcast.destroy();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(tbBreaker.releases).toBe(1);
+		} finally {
+			crdt.destroy();
+			await broadcast.destroy();
+		}
+	});
+
+	it('releases CRDT resync round probes after round timeout on stalled publish or subscribe and synchronously on destroy', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
+		let stallPublish = false;
+		// Case 1: stalled redis.publish + syncWindowMs timeout + destroy()
+		const pubStallBase = mockRedisClient('crdt-round-pub:');
+		const pubStallClient = {
+			...pubStallBase,
+			redis: {
+				...pubStallBase.redis,
+				publish: (...args) => (stallPublish ? new Promise(() => {}) : pubStallBase.redis.publish(...args))
+			}
+		};
+		const crdtPub = createCrdtCluster(pubStallClient, { breaker, persistLeaseMs: 90 });
+		// Case 2: stalled subscriberReady + syncWindowMs timeout
+		const subStallBase = mockRedisClient('crdt-round-sub:');
+		const subStallClient = {
+			...subStallBase,
+			duplicate() {
+				const dup = subStallBase.duplicate();
+				dup.subscribe = () => new Promise(() => {});
+				return dup;
+			}
+		};
+		const crdtSub = createCrdtCluster(subStallClient, { breaker, persistLeaseMs: 90 });
+		try {
+			crdtPub.onMessage({
+				onUpdate() {},
+				onSyncRequest(declKey, topic, _sv, from) { crdtPub.sendSyncReply(declKey, topic, [9], from); },
+				onSyncReply() {}
+			});
+			await new Promise((resolve) => setTimeout(resolve, 10));
+
+			breaker.failure(new Error('offline'));
+			// Refused while breaker is open: marks 'room' known + stale (no KIND_UPDATE in inflight).
+			crdtPub.requestSync('doc', 'room', []);
+			stallPublish = true;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			const persistPub = crdtPub.acquirePersist('room').catch((e) => e);
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			const pubErr = await persistPub;
+			expect(pubErr).toBeInstanceOf(Error);
+			// Round timed out and left `rounds`, while stalled redis.publish still holds the probe.
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			crdtPub.destroy();
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+
+			breaker.failure(new Error('still offline'));
+			crdtSub.onMessage({
+				onUpdate() {},
+				onSyncRequest(declKey, topic, _sv, from) { crdtSub.sendSyncReply(declKey, topic, [9], from); },
+				onSyncReply() {}
+			});
+			crdtSub.requestSync('doc', 'room', []);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			const persistSub = crdtSub.acquirePersist('room').catch((e) => e);
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			const subErr = await persistSub;
+			expect(subErr).toBeInstanceOf(Error);
+			// Once the round timed out on a stalled subscribe, its parked publishes were cancelled
+			// and the probe slot is released instead of wedging subsequent retries.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			crdtPub.destroy();
+			crdtSub.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('presence leaveTopic releases probing slot without tripping breaker if leaveArgs serialization throws', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 0 });
+		const client = mockRedisClient('presence-ser:');
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'u1', name: 'alice' });
+		const presence = createPresence(client, { breaker, key: 'id', select: (u) => ({ id: u.id, name: u.name }) });
+		try {
+			await presence.join(ws, 'room', platform);
+			expect(await presence.count('room')).toBe(1);
+
+			breaker.failure(new Error('err1'));
+			breaker.failure(new Error('err2'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+
+			// Inject a JSON.stringify failure on leaveArgs so leaveTopic cancels its probe cleanly.
+			const origStringify = JSON.stringify;
+			let thrown = false;
+			JSON.stringify = (...args) => {
+				if (!thrown) { thrown = true; throw new TypeError('Converting circular structure to JSON'); }
+				return origStringify(...args);
+			};
+			try {
+				await presence.leave(ws, platform, 'room');
+			} finally {
+				JSON.stringify = origStringify;
+			}
+			expect(thrown).toBe(true);
+			expect(breaker.state).toBe('probing');
+			expect(breaker.failures).toBe(2);
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			presence.destroy();
+			breaker.destroy();
+		}
+	});
 });

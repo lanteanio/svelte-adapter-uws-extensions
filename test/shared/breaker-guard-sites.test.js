@@ -41,8 +41,8 @@ function walk(node, visit) {
 }
 
 function isStaticGuardKey(node, computed) {
-	if (!computed) return node.type === 'Identifier' && node.name === 'guard';
 	if (node.type === 'Literal') return node.value === 'guard';
+	if (!computed) return node.type === 'Identifier' && node.name === 'guard';
 	if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
 		return node.quasis[0]?.value?.cooked === 'guard';
 	}
@@ -94,9 +94,12 @@ describe('breaker guard sites in src', () => {
 		expect(bad('b[`guard`]();')).toBe(1);
 		expect(bad('b.guard.call(b);')).toBe(1);
 		expect(bad('b.guard.apply(b, []);')).toBe(1);
+		expect(bad('b.guard.bind(b);')).toBe(1);
 		expect(bad('const g = b.guard; g();')).toBe(1);
 		expect(bad('const { guard } = b; guard();')).toBe(1);
 		expect(bad('const { guard: g } = b; g();')).toBe(1);
+		expect(bad("const { 'guard': g } = b; g();")).toBe(1);
+		expect(bad('const { "guard": g } = b; g();')).toBe(1);
 		expect(bad('function f({ guard }) { guard(); }')).toBe(1);
 		expect(bad('const release = guardBreaker(b); release();')).toBe(0);
 		expect(bad('const obj = { guard(key) { return () => {}; } };')).toBe(0);

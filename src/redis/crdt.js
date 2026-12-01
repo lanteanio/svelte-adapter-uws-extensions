@@ -294,6 +294,8 @@ export function createCrdtCluster(client, options = {}) {
 	let activeRounds = 0;
 	/** @type {Map<string, any>} topic -> the resync round in flight */
 	const rounds = new Map();
+	/** @type {Set<any>} resync rounds whose breaker admission has not settled yet */
+	const unsettledRounds = new Set();
 	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
 	const waitingPublishes = new Set();
 	/** @type {any} */
@@ -484,18 +486,19 @@ export function createCrdtCluster(client, options = {}) {
 		if (b && verdict === null) {
 			try { release = guardBreaker(b); } catch (err) { breakerRefusals++; relayLost(obj, err); return Promise.resolve(null); }
 		}
-		let cancelled = false;
+		let settled = false;
 		let resolveCancelled = null;
 		const cancel = () => {
-			if (cancelled) return;
-			cancelled = true;
+			if (settled) return;
+			settled = true;
 			waitingPublishes.delete(cancel);
 			release();
 			resolveCancelled?.(null);
 		};
 		const send = () => {
 			waitingPublishes.delete(cancel);
-			if (destroyed || cancelled) { release(); return Promise.resolve(null); }
+			if (destroyed || settled) { cancel(); return Promise.resolve(null); }
+			settled = true;
 			let pending;
 			try { pending = Promise.all(msgs.map((msg) => redis.publish(channel, msg))); }
 			catch (err) {
@@ -518,11 +521,11 @@ export function createCrdtCluster(client, options = {}) {
 		let sent;
 		if (subscriberReady) {
 			waitingPublishes.add(cancel);
+			verdict?.cancels?.push(cancel);
 			sent = new Promise((resolve) => {
 				resolveCancelled = resolve;
 				subscriberReady.then(send, () => {
-					waitingPublishes.delete(cancel);
-					release();
+					cancel();
 					return null;
 				}).then(resolve);
 			});
@@ -973,6 +976,8 @@ export function createCrdtCluster(client, options = {}) {
 		round.done = true;
 		if (round.timer !== null) { clearTimer(round.timer); round.timer = null; }
 		if (rounds.get(round.topic) === round) rounds.delete(round.topic);
+		for (const cancel of round.cancels) cancel();
+		round.cancels.length = 0;
 		// A request not known to have reached the peers leaves the replica
 		// unsynced: the next write runs another round.
 		if (!round.asked && !destroyed && known.has(round.topic)) stale.add(round.topic);
@@ -1055,18 +1060,20 @@ export function createCrdtCluster(client, options = {}) {
 		// The mark stays until Redis confirmed the push, and a loss recorded
 		// meanwhile keeps it.
 		const mark = unrelayed.get(topic);
+		const cancels = [];
 		/** @type {any} */
 		const round = {
 			id: randomBytes(6).toString('hex'), topic, mark, digest: digestOf(full), peerDigest: undefined,
 			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
 			done: false, timer: null, resolve: null, promise: null, sent: null,
-			release, admissionSettled: false
+			release, admissionSettled: false, cancels
 		};
 		round.promise = new Promise((resolve) => { round.resolve = resolve; });
 		rounds.set(topic, round);
+		unsettledRounds.add(round);
 		round.timer = setTimer(() => { round.timer = null; finishRound(round); }, syncWindowMs);
 		if (round.timer && round.timer.unref) round.timer.unref();
-		const verdict = { reached: false, err: /** @type {unknown} */ (null) };
+		const verdict = { reached: false, err: /** @type {unknown} */ (null), cancels };
 		unpushable.delete(topic);
 		const pushed = mark === undefined
 			? Promise.resolve(0)
@@ -1098,6 +1105,7 @@ export function createCrdtCluster(client, options = {}) {
 			// The round's one admission gets one outcome.
 			if (!round.admissionSettled) {
 				round.admissionSettled = true;
+				unsettledRounds.delete(round);
 				if (verdict.err !== null) b?.failure(verdict.err);
 				else if (verdict.reached) b?.success();
 				else release();
@@ -1356,13 +1364,14 @@ export function createCrdtCluster(client, options = {}) {
 			if (unsubscribeBreaker) unsubscribeBreaker();
 			if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; }
 			for (const cancel of [...waitingPublishes]) cancel();
-			for (const round of [...rounds.values()]) {
+			for (const round of [...unsettledRounds]) {
+				unsettledRounds.delete(round);
 				if (!round.admissionSettled) {
 					round.admissionSettled = true;
 					round.release?.();
 				}
-				finishRound(round);
 			}
+			for (const round of [...rounds.values()]) finishRound(round);
 			queue.clear();
 			unrelayed.clear();
 			inflight.clear();

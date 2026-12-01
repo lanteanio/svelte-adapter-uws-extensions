@@ -205,16 +205,17 @@ export function createTopicBroadcast(client, options = {}) {
 		envelopeOversized = false;
 		let release;
 		try { release = guardBreaker(b); } catch { return; }
-		let cancelled = false;
+		let settled = false;
 		const cancel = () => {
-			if (cancelled) return;
-			cancelled = true;
+			if (settled) return;
+			settled = true;
 			waitingPublishes.delete(cancel);
 			release();
 		};
 		const send = () => {
 			waitingPublishes.delete(cancel);
-			if (destroyed || cancelled) { release(); return; }
+			if (destroyed || settled) { cancel(); return; }
+			settled = true;
 			try {
 				redis.publish(channel, msg).then(() => b?.success(), (err) => b?.failure(err));
 			} catch (err) {
