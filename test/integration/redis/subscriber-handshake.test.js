@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { createRedisClient } from '../../../src/redis/index.js';
 import { it, expect } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
 import { guardSubscriber } from '../../../src/shared/redis-subscriber.js';
@@ -65,4 +67,34 @@ it.each([false, true])('keeps an unsubscribe across a closed handshake behind an
 		expect(Number((await source.pubsub('NUMSUB', topic))[1])).toBe(0);
 		expect(await source.publish(topic, 'after release')).toBe(0);
 	} finally { subscriber.disconnect(); await admin.quit(); }
+});
+
+it('runs startup work under the configured ACL identity on both package connections', async () => {
+	const admin = createBackendClient();
+	const username = 'inttest-startup-' + randomUUID(), password = randomUUID();
+	let client, owner;
+	try {
+		await admin.redis.ping();
+		owner = typeof admin.redis.nodes === 'function' ? admin.redis.nodes('master')[0] : admin.redis;
+		await owner.acl('SETUSER', username, 'reset', 'on', '>' + password, '+ping', '+acl|whoami', '+quit');
+		client = createRedisClient({
+			url: 'redis://' + owner.options.host + ':' + owner.options.port, autoShutdown: false,
+			options: { username, password, lazyConnect: true, enableReadyCheck: false, disableClientInfo: true }
+		});
+		const connections = [client.redis, client.duplicate()];
+		await Promise.all(connections.map(async connection => {
+			const ready = connection.connect();
+			const identity = connection.acl('WHOAMI');
+			const liveness = connection.ping();
+			await ready;
+			expect(await identity).toBe(username);
+			expect(await liveness).toBe('PONG');
+		}));
+	} finally {
+		try { await client?.quit(); }
+		finally {
+			try { if (owner) await owner.acl('DELUSER', username); }
+			finally { await admin.quit(); }
+		}
+	}
 });
