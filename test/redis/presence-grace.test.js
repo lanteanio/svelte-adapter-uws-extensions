@@ -207,6 +207,25 @@ describe('presence grace', () => {
 		expect(evals).not.toHaveBeenCalled();
 		expect(aliceDiffs(c)).toEqual([]);
 	});
+
+	it('holds an escaped __conn:-prefixed selected key across a drop and lets a reconnect reclaim it', async () => {
+		const c = await cluster();
+		const dropped = mockWs({ id: '__conn:1' });
+		await c.a.join(dropped, 'room', c.pa);
+		reset(c);
+		await c.a.hooks.close(dropped, { platform: c.pa, code: 1006 });
+		await vi.advanceTimersByTimeAsync(2000);
+		expect((await c.b.list('room')).some((entry) => entry.id === '__conn:1')).toBe(true);
+		await c.a.join(mockWs({ id: '__conn:1' }), 'room', c.pa);
+		await vi.advanceTimersByTimeAsync(10000);
+		c.a.flushDiffs();
+		c.b.flushDiffs();
+		const escapedDiffs = [...c.pa.published, ...c.pb.published].filter(
+			(frame) => frame.event === 'diff' && ('__conn:user:__conn:1' in frame.data.joins || '__conn:user:__conn:1' in frame.data.leaves)
+		);
+		expect(escapedDiffs).toEqual([]);
+		expect((await c.b.list('room')).some((entry) => entry.id === '__conn:1')).toBe(true);
+	});
 });
 
 describe('the hold rule', () => {

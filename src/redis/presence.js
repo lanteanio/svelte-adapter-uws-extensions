@@ -215,11 +215,18 @@ export function createPresence(client, options = {}) {
 	// reported once; a heartbeat with no failure clears it.
 	let heartbeatPublishReported = false;
 	let staleCleanedTotal = 0;
-	// Public anonymous keys get their own factory scope, independent of the relay identity.
-	const connectionKeyPrefix = '__conn:' + Buffer.from(randomBytes(16)).toString('hex') + ':';
+	// Public anonymous keys get their own 8-byte factory scope, independent of the relay identity.
+	const connectionKeyPrefix = '__conn:' + Buffer.from(randomBytes(8)).toString('hex') + ':';
 	let connCounter = 0;
 
-	function resolveKey(data) {
+	function escapeSelectedKey(key) {
+		// Generated keys use __conn:<scope>:<counter>. Escape the __conn:
+		// prefix on all selected keys, including ones already starting with
+		// __conn:user:, so a selected key can never equal a generated one.
+		return key.startsWith('__conn:') ? '__conn:user:' + key : key;
+	}
+
+	function resolveSelectedKey(data) {
 		if (data && (typeof data === 'object' || typeof data === 'function') && Object.prototype.hasOwnProperty.call(data, keyField) && data[keyField] != null) {
 			const key = String(data[keyField]);
 			// A roster key is a plain-object property name in every snapshot,
@@ -228,9 +235,11 @@ export function createPresence(client, options = {}) {
 			// from state and diffs), so a user whose keyField carries one of
 			// these falls back to a connection-scoped key, exactly as the
 			// adapter's presence plugin does.
-			if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') return key;
+			if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+				return escapeSelectedKey(key);
+			}
 		}
-		return connectionKeyPrefix + (++connCounter);
+		return null;
 	}
 
 	// Local reverse index (topic, key) -> ws connections; reads the shared wsTopics map.
@@ -1230,7 +1239,8 @@ export function createPresence(client, options = {}) {
 			// A default-dropped email/session/ip therefore falls back to an anonymous connection key
 			// instead of leaking as the roster property name. An explicit select is
 			// the deliberate opt-in path for a non-secret custom key.
-			const key = resolveKey(data);
+			const selectedKey = resolveSelectedKey(data);
+			const key = selectedKey ?? (connectionKeyPrefix + (++connCounter));
 			let serializedData;
 			try { serializedData = JSON.stringify(data); } catch {
 				throw new Error('redis presence: select() must return JSON-serializable data');
@@ -1267,7 +1277,7 @@ export function createPresence(client, options = {}) {
 			}
 			// Only a key read from the key field names the same user on the next
 			// connection; a per-connection fallback key is never held.
-			const matchable = Object.prototype.hasOwnProperty.call(data, keyField) && data[keyField] != null && String(data[keyField]) === key;
+			const matchable = selectedKey !== null;
 			const reservation = { key, data, committed: false, matchable };
 			connTopics.set(topic, reservation);
 			indexAdd(topic, key, ws);
@@ -1759,9 +1769,10 @@ export function createPresence(client, options = {}) {
 			if (/[\0*?[\]\\]/.test(userId)) {
 				throw new Error('redis presence: purgeUser user id must not contain NUL or glob metacharacters (* ? [ ] \\)');
 			}
+			const presenceKey = escapeSelectedKey(userId);
 			const prefix = client.key('presence:user:{');
 			const pendingPrefix = client.key('presence:pending:{');
-			const suffix = '}:' + userId;
+			const suffix = '}:' + presenceKey;
 			let keys;
 			try {
 				const pendingKeys = await scanKeys(redis, pendingPrefix + '*}');
@@ -1770,8 +1781,8 @@ export function createPresence(client, options = {}) {
 				for (const pending of pendingKeys) {
 					if (!pending.startsWith(pendingPrefix) || !pending.endsWith('}')) continue;
 					const topic = pending.slice(pendingPrefix.length, -1);
-					if (!topicInTenant(tenantId, topic) || !(await redis.hget(pending, userId))) continue;
-					const member = userHashKey(topic, userId);
+					if (!topicInTenant(tenantId, topic) || !(await redis.hget(pending, presenceKey))) continue;
+					const member = userHashKey(topic, presenceKey);
 					if (!seen.has(member)) { seen.add(member); keys.push(member); }
 				}
 			} catch { return 0; }
@@ -1784,9 +1795,9 @@ export function createPresence(client, options = {}) {
 					// A refused DEL or HDEL resolves as a per-command error; the user's
 					// data is still there, so the topic is not counted as erased.
 					const err = firstCommandError(await execMultiSlot(redis, [
-						['del', userHashKey(topic, userId)],
-						['hdel', topicHashKey(topic), userId],
-						['hdel', pendingHashKey(topic), userId]
+						['del', userHashKey(topic, presenceKey)],
+						['hdel', topicHashKey(topic), presenceKey],
+						['hdel', pendingHashKey(topic), presenceKey]
 					]));
 					if (err) throw err;
 					b?.success();
@@ -1796,15 +1807,15 @@ export function createPresence(client, options = {}) {
 				}
 				// Drop local-instance state for the user on this topic, a held
 				// member included: an erased user is not held.
-				releaseHeld(topic, userId);
+				releaseHeld(topic, presenceKey);
 				const counts = localCounts.get(topic);
-				if (counts) { counts.delete(userId); if (counts.size === 0) localCounts.delete(topic); }
+				if (counts) { counts.delete(presenceKey); if (counts.size === 0) localCounts.delete(topic); }
 				settleActiveTopic(topic);
 				const td = localData.get(topic);
-				if (td) { td.delete(userId); if (td.size === 0) localData.delete(topic); }
+				if (td) { td.delete(presenceKey); if (td.size === 0) localData.delete(topic); }
 				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
 				// not per-user state - purging a user must leave it untouched.
-				try { await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key: userId, data: null }); } catch { /* leave broadcast best-effort */ }
+				try { await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null }); } catch { /* leave broadcast best-effort */ }
 				n++;
 			}
 			return n;

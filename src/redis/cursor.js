@@ -1734,7 +1734,6 @@ export function createCursor(client, options = {}) {
 			activeTopics.clear();
 			resetPending();
 			stopCleanupTimer();
-			connCounter = 0;
 		},
 
 		destroy() {

@@ -1118,6 +1118,21 @@ describe('redis cursor', () => {
 			vi.advanceTimersByTime(100);
 			expect(platform.published).toHaveLength(0);
 		});
+
+		it('does not reuse earlier connection keys after clear()', async () => {
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			try {
+				c.update(mockWs({ id: 'a' }), 'canvas', { x: 1 }, platform);
+				const firstKey = platform.sent.find((f) => f.event === 'you').data.key;
+				platform.reset();
+				await c.clear();
+				c.update(mockWs({ id: 'b' }), 'canvas', { x: 2 }, platform);
+				const secondKey = platform.sent.find((f) => f.event === 'you').data.key;
+				expect(secondKey).not.toBe(firstKey);
+			} finally {
+				c.destroy();
+			}
+		});
 	});
 
 	describe('cross-instance relay', () => {

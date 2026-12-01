@@ -1489,7 +1489,10 @@ configured `key` field) and a zero-config cursor catalog user is just
 `{ id }`: `name`, `avatarUrl`, `role` and every other field the upgrade
 hook returned are gone. If `presence.key` names a credential-shaped or
 transport field such as `sessionId` or `email`, the tracker warns and uses one
-`__conn:N` entry per connection instead of multi-tab dedup.
+opaque per-instance anonymous entry (`__conn:<scope>:<n>`) per connection
+instead of multi-tab dedup. Selected presence keys starting with `__conn:` are
+escaped as `__conn:user:<key>` so they cannot collide with generated connection
+keys.
 
 **Why.** Whatever the upgrade hook returned reached every topic peer and the
 Redis presence/cursor hashes, minus a denylist of names. A denylist cannot know

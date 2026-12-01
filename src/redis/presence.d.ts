@@ -38,13 +38,16 @@ export interface RedisPresenceOptions {
 	/**
 	 * Field in the selected data that identifies a user, for multi-tab dedup:
 	 * connections whose value matches count as one presence entry. If the
-	 * field is missing from the data, each connection is tracked separately.
+	 * field is missing from the data, each connection receives an opaque
+	 * generated key unique per tracker instance.
 	 *
 	 * The resolved key is the roster property name in every frame and in
 	 * Redis, so the default `select` refuses a credential-shaped or transport
 	 * name here (`key: 'sessionId'`, `key: 'email'`): it warns at construction
-	 * and each connection gets its own entry. Dedup on a non-secret
-	 * identifier, or pass an explicit `select` that returns the field.
+	 * and each connection gets its own entry. Any selected key starting with
+	 * `__conn:` is escaped as `__conn:user:<key>` so it can never collide with
+	 * a generated connection key. Dedup on a non-secret identifier, or pass an
+	 * explicit `select` that returns the field.
 	 * @default 'id'
 	 */
 	key?: string;

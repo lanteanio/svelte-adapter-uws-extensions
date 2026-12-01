@@ -1310,7 +1310,7 @@ describe('redis presence', () => {
 			expect(await local.count('room')).toBe(2);
 			expect(
 				[...client._hashes.get(client.key('presence:topic:{room}')).keys()]
-			).toEqual([expect.stringMatching(/^__conn:[a-f0-9]{32}:1$/), expect.stringMatching(/^__conn:[a-f0-9]{32}:2$/)]);
+			).toEqual([expect.stringMatching(/^__conn:[a-f0-9]{16}:1$/), expect.stringMatching(/^__conn:[a-f0-9]{16}:2$/)]);
 			local.destroy();
 		});
 
@@ -1325,7 +1325,42 @@ describe('redis presence', () => {
 			try {
 				await tracker.join(mockWs({}), 'room', platform);
 				const keys = [...client._hashes.get(client.key('presence:topic:{room}')).keys()];
-				expect(keys).toEqual(['__conn:' + 'a5'.repeat(16) + ':1']);
+				expect(keys).toEqual(['__conn:' + 'a5'.repeat(8) + ':1']);
+			} finally {
+				tracker.destroy();
+			}
+		});
+
+		it('keeps anonymous and __conn:-prefixed selected keys distinct and deduplicates escaped tabs', async () => {
+			const tracker = createPresence(client, {});
+			const anon = mockWs({});
+			const named = mockWs({ id: '__conn:1' });
+			const otherTab = mockWs({ id: '__conn:1' });
+			const nested = mockWs({ id: '__conn:user:__conn:1' });
+			try {
+				await tracker.join(anon, 'room', platform);
+				const anonKey = [...client._hashes.get(client.key('presence:topic:{room}')).keys()][0];
+				expect(anonKey).toMatch(/^__conn:[a-f0-9]{16}:1$/);
+				const spoof = mockWs({ id: anonKey });
+				for (const ws of [named, otherTab, nested, spoof]) await tracker.join(ws, 'room', platform);
+				const roster = platform.sent.at(-1).data;
+				expect(roster[anonKey]).toEqual({});
+				expect(roster['__conn:user:__conn:1']).toEqual({ id: '__conn:1' });
+				expect(roster['__conn:user:__conn:user:__conn:1']).toEqual({ id: '__conn:user:__conn:1' });
+				expect(roster['__conn:user:' + anonKey]).toEqual({ id: anonKey });
+				expect(await tracker.count('room')).toBe(4);
+				await tracker.leave(named, platform, 'room');
+				expect(await tracker.count('room')).toBe(4);
+				await tracker.leave(otherTab, platform, 'room');
+				expect(await tracker.count('room')).toBe(3);
+				await tracker.leave(anon, platform, 'room');
+				expect(await tracker.count('room')).toBe(2);
+				expect(client._hashes.get(client.key('presence:topic:{room}')).has(anonKey)).toBe(false);
+				expect(client._hashes.get(client.key('presence:topic:{room}')).has('__conn:user:' + anonKey)).toBe(true);
+				expect(await tracker.purgeUser(null, anonKey)).toBe(1);
+				expect(client._hashes.get(client.key('presence:topic:{room}')).has('__conn:user:' + anonKey)).toBe(false);
+				expect(await tracker.purgeUser(null, '__conn:user:__conn:1')).toBe(1);
+				expect(await tracker.count('room')).toBe(0);
 			} finally {
 				tracker.destroy();
 			}
@@ -1363,7 +1398,7 @@ describe('redis presence', () => {
 			warn.mockRestore();
 
 			expect(warnings).toBe(1);
-			expect(storedKey).toMatch(/^__conn:[a-f0-9]{32}:1$/);
+			expect(storedKey).toMatch(/^__conn:[a-f0-9]{16}:1$/);
 			expect(JSON.parse(storedValue).data).toEqual({});
 		});
 
