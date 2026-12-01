@@ -332,18 +332,10 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
 				let hostEnd = lastAt >= start ? lastAt + 1 : -1;
 				while (hostEnd !== -1 && hostEnd < authorityEnd && !/\s/.test(scan[hostEnd])) hostEnd++;
-				const wordHasControl = offsets !== null && lastAt > wordBeforeAt &&
-					(offsets[lastAt] - offsets[wordBeforeAt] !== lastAt - wordBeforeAt);
-				const mailHasControl = offsets !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
+				const hasControl = offsets !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
 					(offsets[hostEnd - 1] - offsets[wordBeforeAt] !== (hostEnd - 1) - wordBeforeAt);
 				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
-				const word = lastAt > wordBeforeAt ? scan.slice(wordBeforeAt, lastAt) : '';
-				const wordColon = word.indexOf(':');
-				separateAddress = !earlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
-					/^[('"=,;{<>|]*[^('"=,;{<>|)}\]\[\\:/?#\s\x00-\x1f\x7f]*$/.test(word.slice(0, wordColon));
-				mailHost = !earlierAt && !mailHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
-					/^[('"<]*[\w.%+-]*[A-Za-z0-9][\w.%+-]*$/.test(word) &&
-					/^[\w-]+\.[\w-]/.test(scan.slice(lastAt + 1, hostEnd));
+				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, earlierAt, hasControl));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
@@ -450,6 +442,39 @@ function rangeHasUrlControl(raw, scanStart, scanEnd) {
 	return false;
 }
 
+const SEPARATE_ADDRESS_USER_RE = /^[('"<]*(?:[._%+-]*[A-Za-z0-9][\w.%+-]*)?$/;
+const MAIL_LOCAL_RE = /^[('"<]*[._%+-]*[A-Za-z0-9][\w.%+-]*$/;
+const MAIL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+[)'">]*[.,;]?$/;
+const SEPARATE_ADDRESS_HOST_RE = /^(?:\[[\da-f:.]+\](?::\d+)?[)'">]*[.,;]?|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+(?::\d+)?[)'">]*[.,;]?|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?::\d+)?[)'">]*[,;]?)$/i;
+const TRAILER_HOST_RE = /^(?:\[[\da-f:.]+\]|localhost|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+)(?::\d+)?$/i;
+
+/**
+ * Shared classifier for prose-preceded addresses (`user:pass@host`) and emails
+ * (`ops@example.org`) used by both the core diagnostic label rule and Lua
+ * header stripping so both enforce identical control, delimiter and host bounds.
+ * @param {string} scan
+ * @param {number} wordBeforeAt
+ * @param {number} lastAt
+ * @param {number} hostEnd
+ * @param {boolean} hasEarlierAt
+ * @param {boolean} hasControl
+ */
+function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl) {
+	if (hasEarlierAt || hasControl || lastAt <= wordBeforeAt || hostEnd <= lastAt + 1) {
+		return { separateAddress: false, mailHost: false };
+	}
+	const word = scan.slice(wordBeforeAt, lastAt);
+	const host = scan.slice(lastAt + 1, hostEnd);
+	const wordColon = word.indexOf(':');
+	const separateAddress = wordColon !== -1 && wordColon + 1 < word.length &&
+		SEPARATE_ADDRESS_USER_RE.test(word.slice(0, wordColon)) &&
+		SEPARATE_ADDRESS_HOST_RE.test(host);
+	const mailHost = wordColon === -1 &&
+		MAIL_LOCAL_RE.test(word) &&
+		MAIL_HOST_RE.test(host);
+	return { separateAddress, mailHost };
+}
+
 /**
  * Verify that stripping a Lua error header before `rest` cannot expose a bare
  * ioredis credential (`<secret>@host`, `@host?password=`), a query password
@@ -496,18 +521,11 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			while (hostEnd < authEnd && !/\s/.test(scanRest[hostEnd])) hostEnd++;
 			const beforeWord = scanRest.slice(0, wordBeforeAt);
 			// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
-			// and any stripped control or embedded delimiter inside `word` / host so
-			// credentials cannot fuse into or impersonate an email or separate address.
+			// and any stripped control or invalid delimiter/host inside `[wordBeforeAt, hostEnd - 1]`
+			// so credentials cannot fuse into or impersonate an email or separate address.
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
-			const wordHasControl = rangeHasUrlControl(rest, wordBeforeAt, lastAt);
-			const mailHasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, hostEnd - 1);
-			const word = scanRest.slice(wordBeforeAt, lastAt);
-			const wordColon = word.indexOf(':');
-			const separateAddress = !hasEarlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
-				/^[('"=,;{<>|]*[^('"=,;{<>|)}\]\[\\:/?#\s\x00-\x1f\x7f]*$/.test(word.slice(0, wordColon));
-			const mailHost = !hasEarlierAt && !mailHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
-				/^[('"<]*[\w.%+-]*[A-Za-z0-9][\w.%+-]*$/.test(word) &&
-				/^[\w-]+\.[\w-]/.test(scanRest.slice(lastAt + 1, hostEnd));
+			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, hostEnd - 1);
+			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl);
 			const hasProseBefore = /\S/.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
@@ -587,7 +605,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 				// characters cannot fuse a trailing secret into the hostname.
 				const rawAt = detail.lastIndexOf('@');
 				const host = rawAt === -1 ? '' : detail.slice(rawAt + 1);
-				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !/^(?:\[[\da-f:.]+\]|localhost|[\w-]+\.[\w.-]+)(?::\d+)?$/i.test(host)) {
+				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !TRAILER_HOST_RE.test(host)) {
 					return false;
 				}
 			}
