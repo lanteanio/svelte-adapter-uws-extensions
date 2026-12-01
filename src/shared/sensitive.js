@@ -227,12 +227,23 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 
 	const addressField = typeof propertyName === 'string' &&
 		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
-	// A Redis Lua error includes its SHA and source location. The @ in the
-	// trailer marks a Lua source line. Scan the actual error detail separately
-	// so any connection credentials it contains still receive normal redaction.
-	if (!addressField && !insideLuaReport && url.includes(', on @user_script:')) {
-		const frame = /^((?:[\w.]*Error: )?ERR user_script:\d+: )([^\r\n]*?)( script: [\da-f]{40}, on @user_script:\d+\.)(?=$|\r?\n)/i.exec(url);
-		if (frame) return frame[1] + redactConnectionUrl(frame[2], undefined, true) + frame[3] + redactConnectionUrl(url.slice(frame[0].length), undefined, true);
+	// A Redis or Valkey Lua error (EVAL/EVALSHA on 6.2 or 7+, or Functions)
+	// carries a `@<chunk>:<line>` source marker. Split out the fixed framing
+	// and scan the actual error detail and any trailing stack lines separately
+	// so any connection credentials they contain still receive normal redaction.
+	if (!addressField && !insideLuaReport) {
+		if (url.includes(', on @')) {
+			const frame = /^((?:[\w.]*Error: )?ERR (?:@?[A-Za-z0-9_]+:\d+: )?)([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @[A-Za-z0-9_]+:\d+\.)(?=$|\r?\n)/.exec(url);
+			if (frame) return frame[1] + redactConnectionUrl(frame[2], undefined, true) + frame[3] + redactConnectionUrl(url.slice(frame[0].length), undefined, true);
+		}
+		if (url.includes('@user_script:')) {
+			const legacy = /^((?:[\w.]*Error: )?ERR Error running script \(call to f_[\da-f]{40}\): @user_script:\d+: )([^\r\n]*)(?=$|\r?\n)/.exec(url);
+			if (legacy) return legacy[1] + redactConnectionUrl(legacy[2], undefined, true) + redactConnectionUrl(url.slice(legacy[0].length), undefined, true);
+		}
+		if (url.includes('ERR @')) {
+			const fnFrame = /^((?:[\w.]*Error: )?ERR @[A-Za-z0-9_]+:\d+: )([^\r\n]*)(?=$|\r?\n)/.exec(url);
+			if (fnFrame) return fnFrame[1] + redactConnectionUrl(fnFrame[2], undefined, true) + redactConnectionUrl(url.slice(fnFrame[0].length), undefined, true);
+		}
 	}
 
 	// WHATWG parsing removes these controls even inside schemes and keys.

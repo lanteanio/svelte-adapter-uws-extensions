@@ -3,8 +3,11 @@
 // error when there is nothing to remove, otherwise a real Error of the same
 // class with the command's name and none of its arguments.
 import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { inspect, types } from 'node:util';
 import Redis from 'ioredis';
+import { createRedisClient } from '../../src/redis/index.js';
+import { createDistributedSession } from '../../src/redis/session.js';
 import {
 	cutEchoedData,
 	keepCommandDataOutOfErrors,
@@ -205,6 +208,41 @@ describe('withoutCommandData', () => {
 		revoked.revoke();
 		expect(() => withoutCommandData(revoked.proxy)).not.toThrow();
 	});
+
+	it('preserves readable name, message and code when copying a DOMException or private-field error', () => {
+		const dom = new DOMException('aborted', 'AbortError');
+		dom.stack = 'AbortError: aborted\n    at connect (C:\\repo\\node_modules\\.pnpm\\ioredis@5.11.1\\node_modules\\ioredis\\built\\Redis.js:12:3)';
+		const copied = withoutCommandData(dom);
+		expect(copied).toBeInstanceOf(DOMException);
+		expect(copied.name).toBe('AbortError');
+		expect(copied.message).toBe('aborted');
+		expect(copied.code).toBe(DOMException.ABORT_ERR);
+		expect(() => inspect(copied, { depth: 4 })).not.toThrow();
+
+		const secretDom = new DOMException(`connect failed for redis://app:${PASSWORD}@cache.internal/0`, 'NetworkError');
+		for (const result of [withoutCommandData(secretDom), stripCommandData(new DOMException(`connect failed for redis://app:${PASSWORD}@cache.internal/0`, 'NetworkError'))]) {
+			expect(result).toBeInstanceOf(DOMException);
+			expect(result.name).toBe('NetworkError');
+			expect(result.message).toBe('connect failed for redis://app:***@cache.internal/0');
+			expect(result.stack).not.toContain(PASSWORD);
+			expectClean(result);
+		}
+
+		class BrandedError extends Error {
+			#text;
+			constructor(text) { super(); this.#text = text; }
+			get name() { return this.#text ? 'BrandedError' : 'BrandedError'; }
+			get message() { return this.#text; }
+		}
+		const branded = Object.assign(new BrandedError('failed'), { command: { name: 'auth', args: ['app', PASSWORD] } });
+		const safeBranded = withoutCommandData(branded);
+		expect(safeBranded).toBeInstanceOf(Error);
+		expect(() => safeBranded.name).not.toThrow();
+		expect(() => safeBranded.message).not.toThrow();
+		expect(() => inspect(safeBranded, { depth: 4 })).not.toThrow();
+		expect(safeBranded.command).toEqual({ name: 'auth' });
+		expectClean(safeBranded);
+	});
 });
 
 describe('rethrowWithoutCommandData', () => {
@@ -313,6 +351,97 @@ describe('keepCommandDataOutOfErrors', () => {
 		const bare = { setStatus(status) { return status; } };
 		keepCommandDataOutOfErrors(bare);
 		expect(bare.setStatus('close')).toBe('close');
+	});
+
+	it('cleans Command queue state errors in place before application error listeners run', async () => {
+		const managed = createRedisClient({ options: { lazyConnect: true }, autoShutdown: false });
+		const dup = managed.duplicate();
+		const appRedis = new Redis({ lazyConnect: true });
+		createDistributedSession({ redis: appRedis, keyPrefix: 'app:', key: (k) => 'app:' + k, duplicate: () => appRedis.duplicate() });
+		try {
+			for (const connection of [managed.redis, dup, appRedis]) {
+				const seen = [];
+				connection.on('error', (err) => { seen.push(err); });
+				const lateReply = new Error(`Command queue state error. If you can reproduce this, please report it. Last reply: message,chat:${TOKEN},{"secret":"${PASSWORD}"}`);
+				const lateErr = new Error(`Command queue state error. If you can reproduce this, please report it. Last error: ERR unknown command 'AUTH', with args beginning with: 'app' '${PASSWORD}'`);
+				connection.emit('error', lateReply);
+				connection.emit('error', lateErr);
+				expect(seen).toEqual([lateReply, lateErr]);
+				expect(lateReply.message).toBe('Command queue state error. If you can reproduce this, please report it. Last reply: message <redacted>');
+				expect(lateErr.message).toBe('Command queue state error. If you can reproduce this, please report it. Last error: ERR <redacted>');
+				for (const err of seen) {
+					expect(err.stack).not.toContain(PASSWORD);
+					expect(err.stack).not.toContain(TOKEN);
+					expectClean(err);
+				}
+			}
+		} finally {
+			appRedis.disconnect();
+			await managed.quit();
+		}
+	});
+
+	it('hooks Cluster shardedSubscribers on registration, subscriber reselection, and Cluster error events', () => {
+		const cluster = new EventEmitter();
+		cluster.nodes = () => [];
+		let selectedInstance = null;
+		cluster.subscriber = {
+			getInstance: () => selectedInstance,
+			selectSubscriber() {
+				const sub = new EventEmitter();
+				sub.handleReconnection = (err) => err;
+				selectedInstance = sub;
+			}
+		};
+		const shardMap = new Map();
+		cluster.shardedSubscribers = {
+			shardedSubscribers: shardMap,
+			getResponsibleSubscriber: () => shardMap.get('127.0.0.1:7001')
+		};
+		keepCommandDataOutOfErrors(cluster);
+
+		// Sharded subscriber created during ClusterSubscriberGroup.reset before getResponsibleSubscriber runs.
+		const shardInstance = new EventEmitter();
+		shardInstance.handleReconnection = (err) => err;
+		shardInstance.on('error', (err) => cluster.emit('nodeError', err, '127.0.0.1:7001'));
+		shardMap.set('127.0.0.1:7001', { getInstance: () => shardInstance });
+
+		const nodeErrors = [];
+		const spacedNodeErrors = [];
+		const clusterErrors = [];
+		cluster.on('nodeError', (err, key) => nodeErrors.push([err, key]));
+		cluster.on('node error', (err, key) => spacedNodeErrors.push([err, key]));
+		cluster.on('error', (err) => clusterErrors.push(err));
+
+		const shardAuth = authRefusal();
+		shardInstance.handleReconnection(shardAuth);
+		expect(shardAuth.command).toEqual({ name: 'auth' });
+		expectClean(shardAuth);
+
+		const shardQueueErr = new Error(`Command queue state error. If you can reproduce this, please report it. Last reply: smessage,room:${TOKEN},${PASSWORD}`);
+		shardInstance.emit('error', shardQueueErr);
+		expect(nodeErrors).toHaveLength(1);
+		expect(nodeErrors[0][1]).toBe('127.0.0.1:7001');
+		expect(nodeErrors[0][0].message).toBe('Command queue state error. If you can reproduce this, please report it. Last reply: smessage <redacted>');
+		expectClean(nodeErrors[0][0]);
+
+		// Direct Cluster error / nodeError / 'node error' events also scrub errors.
+		cluster.emit('nodeError', authRefusal(), '127.0.0.1:7002');
+		cluster.emit('node error', authRefusal(), '127.0.0.1:7003');
+		cluster.emit('error', Object.assign(new Error('Failed to refresh slots cache.'), { lastNodeError: authRefusal() }));
+		expect(nodeErrors[1][0].command).toEqual({ name: 'auth' });
+		expectClean(nodeErrors[1][0]);
+		expect(spacedNodeErrors[0][0].command).toEqual({ name: 'auth' });
+		expectClean(spacedNodeErrors[0][0]);
+		expect(clusterErrors[0].lastNodeError.command).toEqual({ name: 'auth' });
+		expectClean(clusterErrors[0]);
+
+		// Reselected non-sharded subscriber connection is cleaned immediately.
+		cluster.subscriber.selectSubscriber();
+		const reselectedErr = authRefusal();
+		selectedInstance.handleReconnection(reselectedErr);
+		expect(reselectedErr.command).toEqual({ name: 'auth' });
+		expectClean(reselectedErr);
 	});
 });
 

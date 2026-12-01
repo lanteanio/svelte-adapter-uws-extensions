@@ -278,7 +278,8 @@ describe('connection password delimiters', () => {
 });
 
 it('preserves Redis Lua source locations while scrubbing credentials inside the reported detail', () => {
-	const source = ' script: ' + 'c'.repeat(40) + ', on @user_script:12.';
+	const sha = 'c'.repeat(40);
+	const source = ' script: ' + sha + ', on @user_script:12.';
 	const ordinary = 'ERR user_script:12: inconsistent generation authority' + source;
 	expect(redactConnectionUrl(ordinary)).toBe(ordinary);
 	const detail = 'ERR user_script:12: connection failed for worker:credential@cache.internal';
@@ -286,4 +287,25 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	expect(redactConnectionUrl(detail + source)).toBe(safe + source);
 	expect(redactConnectionUrl('ReplyError: ' + detail + source + '\n    at connect (redis://worker:credential@cache/0)'))
 		.toBe('ReplyError: ' + safe + source + '\n    at connect (redis://worker:***@cache/0)');
+
+	// Redis 6.2 EVAL/EVALSHA runtime error format.
+	const legacyHead = `ERR Error running script (call to f_${sha}): @user_script:1: `;
+	expect(redactConnectionUrl(legacyHead + 'user_script:1: attempt to index nil')).toBe(legacyHead + 'user_script:1: attempt to index nil');
+	expect(redactConnectionUrl('ReplyError: ' + legacyHead + 'attempt to index nil')).toBe('ReplyError: ' + legacyHead + 'attempt to index nil');
+	const legacyWithCred = redactConnectionUrl('ReplyError: ' + legacyHead + 'connect redis://worker:credential@cache.internal/0\n    at eval (redis://app:secret@cache/0)');
+	expect(legacyWithCred).toContain(legacyHead);
+	expect(legacyWithCred).not.toContain('credential');
+	expect(legacyWithCred).not.toContain('secret');
+
+	// Redis 7+ / Valkey Functions runtime error formats.
+	for (const fnErr of [
+		'ERR mylib:12: bad argument script: my_fn, on @mylib:12.',
+		'ERR @mylib:12: bad argument script: my_fn, on @mylib:12.',
+		'ERR user_function:7: invalid state script: run_task, on @user_function:7.',
+		'ReplyError: ERR @mylib:12: bad argument'
+	]) {
+		expect(redactConnectionUrl(fnErr)).toBe(fnErr);
+	}
+	const fnWithCred = redactConnectionUrl('ReplyError: ERR @mylib:12: connect redis://worker:credential@cache.internal/0 script: my_fn, on @mylib:12.');
+	expect(fnWithCred).toBe('ReplyError: ERR @mylib:12: connect redis://worker:***@cache.internal/0 script: my_fn, on @mylib:12.');
 });

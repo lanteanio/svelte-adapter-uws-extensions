@@ -1466,10 +1466,10 @@ export function createDistributedSession(client, options = {}) {
 	}
 
 	// A Redis error names the command it answers, and in this store the
-	// arguments are session tokens and records. A connection this package
-	// created removes them as the error is produced; a client the application
-	// built does not, so every rejection of the public surface goes through
-	// the same cut on its way out.
+	// arguments are session tokens and records. `keepClientCommandDataOutOfErrors`
+	// strips them at the driver as errors are produced, and every rejection of
+	// the public surface also passes through `rethrowWithoutCommandData` as a
+	// boundary guard for custom or unhooked clients.
 	return {
 		get: (token) => get(token).catch(rethrowWithoutCommandData),
 		set: (token, data) => set(token, data).catch(rethrowWithoutCommandData),

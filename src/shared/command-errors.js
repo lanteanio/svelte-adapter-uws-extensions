@@ -128,6 +128,8 @@ export function stripCommandData(error) {
 	if (error === null || typeof error !== 'object') return error;
 	const safe = withoutCommandData(error);
 	if (safe === error) return error;
+	const dom = readDomException(error);
+	if (dom && dom.message !== readDomException(safe)?.message) return safe;
 	try {
 		// The driver keeps references to this error. Replace its own report
 		// before it rejects the other commands queued behind the first one.
@@ -164,6 +166,48 @@ function isParserError(value) {
 	return false;
 }
 
+const CONNECTION_ERROR_EVENTS = new Set(['error']);
+const CLUSTER_ERROR_EVENTS = new Set(['error', 'nodeError', 'node error']);
+
+/**
+ * Clean errors emitted directly by an EventEmitter before any listener or
+ * ioredis's unhandled-error fallback sees them (such as `Command queue state
+ * error` emitted from DataHandler, or Cluster `nodeError` events).
+ *
+ * @param {any} emitter
+ * @param {Set<string>} events
+ */
+function cleanEmittedErrors(emitter, events) {
+	const emit = emitter.emit;
+	if (typeof emit === 'function') {
+		emitter.emit = function (event, error) {
+			if (events.has(event) && arguments.length > 1) {
+				const safe = stripCommandData(error);
+				if (safe !== error) {
+					const args = Array.from(arguments);
+					args[1] = safe;
+					return emit.apply(this, args);
+				}
+			}
+			return emit.apply(this, arguments);
+		};
+	}
+	const silentEmit = emitter.silentEmit;
+	if (typeof silentEmit === 'function') {
+		emitter.silentEmit = function (event, error) {
+			if (events.has(event) && arguments.length > 1) {
+				const safe = stripCommandData(error);
+				if (safe !== error) {
+					const args = Array.from(arguments);
+					args[1] = safe;
+					return silentEmit.apply(this, args);
+				}
+			}
+			return silentEmit.apply(this, arguments);
+		};
+	}
+}
+
 /**
  * Make a connection, or a Cluster with every connection it opens, clean its
  * command errors as it produces them. Applied by `createRedisClient` to the
@@ -186,12 +230,16 @@ function isParserError(value) {
  * - When the reply stream cannot be parsed, ioredis fails every queued command
  *   through `recoverFromFatalError` with the parser's error, whose `buffer`
  *   holds raw reply bytes. The bytes are removed before the queue is failed.
+ * - When a reply matches no queued command, ioredis builds a `Command queue
+ *   state error` and emits it directly on `'error'`. Wrapping `emit` (and
+ *   `silentEmit`) cleans it in place before any listener or fallback runs.
  *
  * A Cluster opens its connections itself: one per node, as it learns of them
  * (`nodes()` lists those it holds, `'+node'` announces each new one), one for
- * its subscriptions, one per shard subscriber, and short-lived duplicates of
- * a node to read the slot map. Each of them is cleaned, and so is every
- * duplicate made from a cleaned connection or Cluster.
+ * its subscriptions, one per shard subscriber (cleaned as each entry is
+ * registered in `shardedSubscribers`, before `start()`), and short-lived
+ * duplicates of a node to read the slot map. Each of them is cleaned, and so
+ * is every duplicate made from a cleaned connection or Cluster.
  *
  * Does nothing for a seam ioredis no longer has, or for an object that cannot
  * be marked; the boundaries that use {@link withoutCommandData} still apply.
@@ -209,6 +257,7 @@ export function keepCommandDataOutOfErrors(redis) {
 		cleanCluster(redis);
 		return;
 	}
+	cleanEmittedErrors(redis, CONNECTION_ERROR_EVENTS);
 	const recover = redis.recoverFromFatalError;
 	if (typeof recover === 'function') {
 		redis.recoverFromFatalError = function (commandError, error, options) {
@@ -261,12 +310,13 @@ function cleanDuplicates(redis) {
 
 /**
  * Clean the connections a Cluster holds and every one it opens later. The
- * subscriber connections are not among its nodes; they are cleaned when the
- * Cluster picks one for a command, before the command is written.
+ * subscriber connections are not among its nodes; they are cleaned as soon
+ * as they are selected or registered, as well as when picked for a command.
  *
  * @param {any} cluster
  */
 function cleanCluster(cluster) {
+	cleanEmittedErrors(cluster, CLUSTER_ERROR_EVENTS);
 	let nodes = [];
 	try { nodes = cluster.nodes('all'); } catch { /* no nodes yet */ }
 	for (const node of nodes) keepCommandDataOutOfErrors(node);
@@ -275,6 +325,7 @@ function cleanCluster(cluster) {
 	}
 	const subscriber = cluster.subscriber;
 	if (typeof subscriber?.getInstance === 'function') {
+		keepCommandDataOutOfErrors(subscriber.getInstance());
 		const getInstance = subscriber.getInstance;
 		subscriber.getInstance = function () {
 			const connection = getInstance.apply(this, arguments);
@@ -282,7 +333,26 @@ function cleanCluster(cluster) {
 			return connection;
 		};
 	}
+	if (typeof subscriber?.selectSubscriber === 'function') {
+		const selectSubscriber = subscriber.selectSubscriber;
+		subscriber.selectSubscriber = function () {
+			const result = selectSubscriber.apply(this, arguments);
+			if (typeof this.getInstance === 'function') keepCommandDataOutOfErrors(this.getInstance());
+			return result;
+		};
+	}
 	const shards = cluster.shardedSubscribers;
+	const shardMap = shards?.shardedSubscribers;
+	if (shardMap instanceof Map) {
+		for (const shard of shardMap.values()) {
+			if (typeof shard?.getInstance === 'function') keepCommandDataOutOfErrors(shard.getInstance());
+		}
+		const set = shardMap.set;
+		shardMap.set = function (key, shard) {
+			if (typeof shard?.getInstance === 'function') keepCommandDataOutOfErrors(shard.getInstance());
+			return set.call(this, key, shard);
+		};
+	}
 	if (typeof shards?.getResponsibleSubscriber === 'function') {
 		const responsible = shards.getResponsibleSubscriber;
 		shards.getResponsibleSubscriber = function () {
@@ -317,6 +387,54 @@ function isError(value) {
 const MAX_FIELDS = 512;
 const OMITTED = '<redacted>';
 const nativeStackGetter = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
+const domMessageGetter = typeof DOMException === 'function'
+	? Object.getOwnPropertyDescriptor(DOMException.prototype, 'message')?.get
+	: undefined;
+const domNameGetter = typeof DOMException === 'function'
+	? Object.getOwnPropertyDescriptor(DOMException.prototype, 'name')?.get
+	: undefined;
+
+/** Read a branded DOMException's internal message and name without calling custom accessors. */
+function readDomException(value) {
+	if (!domMessageGetter || !domNameGetter) return null;
+	try {
+		if (!(value instanceof DOMException)) return null;
+		return { message: domMessageGetter.call(value), name: domNameGetter.call(value) };
+	} catch { return null; }
+}
+
+/** Whether any prototype strictly below `stop` defines an accessor for `name`, `message` or `code`. */
+function hasBrandedErrorAccessor(prototype, stop) {
+	for (let current = prototype; current && current !== stop; current = Object.getPrototypeOf(current)) {
+		for (const key of ['name', 'message', 'code']) {
+			const desc = Object.getOwnPropertyDescriptor(current, key);
+			if (desc && typeof desc.get === 'function') return true;
+		}
+	}
+	return false;
+}
+
+/** Build an Error copy that keeps its class unless prototype getters require private internals. */
+function createErrorCopy(prototype, dom, cleaned) {
+	if (dom) {
+		const copy = new DOMException(cleaned, dom.name);
+		if (prototype && prototype !== DOMException.prototype && !hasBrandedErrorAccessor(prototype, DOMException.prototype)) {
+			try { Object.setPrototypeOf(copy, prototype); } catch { /* keep DOMException.prototype */ }
+		}
+		return copy;
+	}
+	const copy = Object.setPrototypeOf(new Error(), prototype);
+	if (hasBrandedErrorAccessor(prototype, Error.prototype)) {
+		try {
+			void copy.name;
+			void copy.message;
+			void copy.code;
+		} catch {
+			return new Error(cleaned);
+		}
+	}
+	return copy;
+}
 
 /** Read data fields and V8's native stack without calling custom accessors. */
 function readField(value, key, descriptor) {
@@ -361,11 +479,15 @@ function cleanValue(value, state, depth) {
 		return error ? new Error('error details omitted') : OMITTED;
 	}
 	state.remaining -= keys.length;
-	const copy = error ? Object.setPrototypeOf(new Error(), prototype) : array ? [] : Object.create(prototype);
-	state.copies.set(value, copy);
+	const dom = error ? readDomException(value) : null;
 	const messageField = error && Object.getOwnPropertyDescriptor(value, 'message');
-	const message = messageField && 'value' in messageField && typeof messageField.value === 'string' ? messageField.value : '';
+	const message = messageField && 'value' in messageField && typeof messageField.value === 'string'
+		? messageField.value
+		: (dom ? dom.message : '');
 	const cleaned = error ? cleanMessage(message) : '';
+	if (dom && cleaned !== dom.message) state.changed = true;
+	const copy = error ? createErrorCopy(prototype, dom, cleaned) : array ? [] : Object.create(prototype);
+	state.copies.set(value, copy);
 	const parser = error && isParserError(value);
 	for (const key of keys) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
