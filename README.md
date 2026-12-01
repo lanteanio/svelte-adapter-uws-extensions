@@ -817,7 +817,7 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 | `currentEpoch(topic)` | Stored seq-space epoch, an opaque random 32-bit integer (baseline `0`); drawn anew on every reset |
 | `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache |
 | `clear()` | Delete all replay data, epochs and the topic registry; a republished topic draws a new epoch |
-| `clearTopic(topic)` | Delete replay data for one topic and give it a new epoch, which its next publish continues under |
+| `clearTopic(topic)` | Clear one topic. A written topic starts a new epoch. An empty topic keeps its current epoch |
 | `purgeUser(tenantId, userId)` | Erase one user's buffered messages (needs `forgetUserId`); returns the count removed |
 | `resumeHook()` | Returns a hook for the WebSocket `resume` export; see [Session resumption](#session-resumption-resumehook) |
 | `publishIdempotent(platform, topic, event, data, options)` | Stream backend only: publish at most once per idempotency key; see above |
@@ -1839,7 +1839,7 @@ Same as [Replay buffer (Redis)](#api-3) - including `currentEpoch(topic)` / `cac
 |---|---|
 | `destroy()` | Stop the cleanup timer |
 
-`clearTopic(topic)` deletes the topic's data rows and gives it a new epoch, but keeps the `svti_replay_seq` row (seq reset to `0`), so the next publish continues under that epoch and a client that subscribed after the clear resumes by gap-fill. `seq(topic)` returns `0` for a cleared topic. The Redis backends behave the same way. `clear()` deletes every row of both tables; a republished topic draws a new epoch.
+`clearTopic(topic)` deletes the topic's data rows and resets the `svti_replay_seq` row to `0`. A written topic receives a new epoch. Repeated clears of an empty topic keep its current epoch, and the next publish continues under it. `seq(topic)` returns `0` for a cleared topic. The Redis backends behave the same way. `clear()` deletes every row of both tables; a republished topic draws a new epoch.
 
 ---
 

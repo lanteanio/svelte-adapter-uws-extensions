@@ -29,11 +29,19 @@ Two operations can wait, and nothing else does:
 
 ## Epochs
 
-As in the adapter, an epoch is an opaque random 32-bit integer (1 .. 2^32 - 1; 0 is the legacy generation and the local cache default), compared only for equality. It is drawn from the runtime RNG when a topic's seq space is created or recreated - when the topic is created, created again after expiry, eviction, `clear()` or a lossy reshard, and on `clearTopic` - and stored with it. It carries no time and no count, so a client learns nothing from it about when or how often topics are created. The creating script never keeps the epoch still stored for the topic: a draw equal to it is replaced by the next value. The accepted failure is a 2^-32 collision with an epoch the topic had before and no longer stores, which costs one missed reset, never corruption.
+As in the adapter, an epoch is an opaque random 32-bit integer (1 .. 2^32 - 1; 0 is the legacy generation and the local cache default), compared only for equality. It is drawn from the runtime RNG when a topic's seq space is created or recreated - when the topic is created, created again after expiry, eviction, `clear()` or a lossy reshard, and on `clearTopic` after a write - and stored with it. It carries no time and no count, so a client learns nothing from it about when or how often topics are created. The creating script never keeps the epoch still stored for the topic: a draw equal to it is replaced by the next value. The accepted failure is a 2^-32 collision with an epoch the topic had before and no longer stores, which costs one missed reset, never corruption.
 
 A server can read an empty topic before its first publish. `currentEpoch(topic)` and `read(topic, since, epoch?)` establish a vacant generation which the first publish adopts. Redis keeps this token at `replay:vacant:{topic}`. Once the first write adopts the epoch, that same key records the numbering mode and any caller retention floor. PostgreSQL keeps it in the topic sequence row, outside the live topic limit. Server reads refresh its expiry to the configured replay TTL, or 24 hours when replay has no TTL. The resume hook and a direct wire replay only look up existing generations. `cachedEpoch(topic)` reads the local cache and returns 0 until this process observes a generation.
 
-`await replay.read(topic, sinceSeq, epoch)` returns `{ events, seq, epoch, complete }` from one snapshot. Apply the events and adopt the returned cursor when `complete` is true. Otherwise reload a snapshot. Omitting the epoch returns the retained run with `complete: false`. A stale epoch, malformed position or position past the counter returns an empty run. A missing event within the requested range makes a counter-numbered run incomplete. `since(topic, seq, epoch)` returns `null` on an epoch mismatch. `replay(ws, topic, since, platform, reqId, epoch)` answers a mismatch with a single `end` carrying `truncated: true`.
+`await replay.read(topic, sinceSeq, epoch)` returns `{ events, seq, epoch, complete }` from one snapshot. Apply the events and adopt the returned cursor when `complete` is true. Otherwise reload a snapshot. On a counter-numbered topic, omitting the epoch returns the retained run with `complete: false`. A stale epoch on a counter-numbered topic, a malformed position or a position past the counter returns an empty run. A missing event within the requested range makes a counter-numbered run incomplete. `since(topic, seq, epoch)` returns `null` on an epoch mismatch. `replay(ws, topic, since, platform, reqId, epoch)` answers a mismatch with a single `end` carrying `truncated: true`.
+
+Because a recreated topic draws anew, its metadata can be deleted:
+
+- With a `ttl`, every Redis key of a topic, the epoch and use stamp included, expires after `ttl` seconds without a publish. The Postgres cleanup deletes the sequence row of a topic not used for longer than the `ttl`, whose events have expired anyway.
+- `clear()` deletes every topic's keys or rows, epochs and the Redis registry included.
+- `clearTopic(topic)` drops a written topic's events, resets its counter to 0 and assigns a new epoch. An empty topic keeps its existing epoch across repeated clears. The next publish continues under that epoch.
+
+All times the Redis scripts record, the use stamps and registry scores included, come from the server's `TIME`, so instance clock skew does not reorder topics.
 
 ## Caller-numbered topics
 
@@ -42,14 +50,6 @@ Each replay entry exports a frozen `features` object. Check `replayModule.featur
 The first publish of a generation selects its mode. A mixed write fails with `REPLAY_SEQ_MODE`. A caller sequence at or below the stored sequence fails with `REPLAY_SEQ_NOT_INCREASING`. The store commits an accepted write before calling the platform. Keep the same numbering authority and continue above all previously issued numbers across restarts, clear and eviction. Use a new topic name to restart an application's sequence.
 
 Caller numbering can skip values. `read` ignores the presented epoch for these topics and marks a valid cursor complete when it reaches the highest position the buffer cannot cover. This floor starts at the first stored sequence minus one and advances when storage removes history. Wire replay and `since` still honor a presented epoch. Stream idempotent publish and PostgreSQL batch publish are counter-numbered operations.
-
-Because a recreated topic draws anew, its metadata can be deleted:
-
-- With a `ttl`, every Redis key of a topic, the epoch and use stamp included, expires after `ttl` seconds without a publish. The Postgres cleanup deletes the sequence row of a topic not used for longer than the `ttl`, whose events have expired anyway.
-- `clear()` deletes every topic's keys or rows, epochs and the Redis registry included.
-- `clearTopic(topic)` drops the topic's events, resets its counter to 0 and sets a new epoch; the next publish continues under that epoch, so a client that subscribed after the clear resumes by gap-fill.
-
-All times the Redis scripts record, the use stamps and registry scores included, come from the server's `TIME`, so instance clock skew does not reorder topics.
 
 ## Topics stored before the limit
 
