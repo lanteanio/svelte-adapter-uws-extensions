@@ -55,7 +55,7 @@ function supportsSharedDeadlines() {
 // a ready connection pay nothing for it. Call this before installing a ready
 // listener that replaces `sendCommand`. Returns null when those private seams
 // are missing, so callers fall back to the command name alone.
-function trackHandshake(redis) {
+function trackHandshake(redis, startQueuedDeadline) {
 	const reset = redis.resetCommandQueue;
 	const readyCheck = redis._readyCheck;
 	const setStatus = redis.setStatus;
@@ -66,15 +66,37 @@ function trackHandshake(redis) {
 	let base = null;
 	let auth = null;
 
+	function releaseWaiter(attempt, command) {
+		const entry = attempt.waiting.get(command);
+		attempt.waiting.delete(command);
+		command.reject = entry.reject;
+		if (entry.stream?.isPipeline) {
+			const group = attempt.pipelines.get(entry.stream);
+			group.delete(command);
+			if (group.size === 0) attempt.pipelines.delete(entry.stream);
+		}
+		return entry;
+	}
+
+	function rejectPipeline(attempt, pipeline, error) {
+		attempt.rejected.set(pipeline, error);
+		const group = attempt.pipelines.get(pipeline);
+		if (!group) return;
+		for (const command of group) {
+			releaseWaiter(attempt, command);
+			command.reject(error);
+		}
+	}
+
 	function rejectWaiting(attempt) {
 		if (attempt.error) return;
 		attempt.error = new ConnectionError('redis', 'connection closed or authentication was not accepted before the command was sent');
-		for (const { command } of attempt.waiting.splice(0)) command.reject(attempt.error);
+		for (const command of attempt.waiting.keys()) command.reject(attempt.error);
 	}
 
 	function settleAuth(attempt, accepted) {
 		if (auth !== attempt || attempt.error) return;
-		if (!accepted || redis.stream !== attempt.socket || redis.status !== 'connect') {
+		if (!accepted || redis.stream !== attempt.socket || attempt.socket?.destroyed || redis.status !== 'connect') {
 			rejectWaiting(attempt);
 			// Some AUTH errors are warnings to the driver. This client was
 			// configured with credentials, so discard that unauthenticated socket.
@@ -86,7 +108,8 @@ function trackHandshake(redis) {
 		}
 		auth = null;
 		if (attempt.ready) setStatus.call(redis, 'ready');
-		for (const { command, stream } of attempt.waiting) {
+		for (const command of attempt.waiting.keys()) {
+			const { stream } = releaseWaiter(attempt, command);
 			try { base.call(redis, command, stream); }
 			catch (error) { command.reject(error); }
 		}
@@ -104,20 +127,28 @@ function trackHandshake(redis) {
 			}
 			const pipeline = stream?.isPipeline ? stream : null;
 			const refused = pipeline && attempt.rejected.get(pipeline);
-			if (attempt.error || refused || attempt.waiting.length >= MAX_REDIS_QUEUED_COMMANDS) {
+			if (attempt.error || refused || attempt.waiting.size >= MAX_REDIS_QUEUED_COMMANDS) {
 				const error = attempt.error || refused || new ConnectionError('redis', 'authentication command queue capacity exceeded');
-				if (pipeline && !refused) {
-					attempt.rejected.set(pipeline, error);
-					attempt.waiting = attempt.waiting.filter(entry => {
-						if (entry.stream !== pipeline) return true;
-						entry.command.reject(error);
-						return false;
-					});
-				}
+				if (pipeline && !refused) rejectPipeline(attempt, pipeline, error);
 				command.reject(error);
-			} else {
-				attempt.waiting.push({ command, stream });
+				return command.promise;
 			}
+			attempt.waiting.set(command, { stream, reject: command.reject });
+			if (pipeline) {
+				let group = attempt.pipelines.get(pipeline);
+				if (!group) { group = new Set(); attempt.pipelines.set(pipeline, group); }
+				group.add(command);
+			}
+			// A deadline may already be running from the offline queue. Withdraw
+			// synchronously from this new owner before a successful AUTH can drain it.
+			command.reject = function (error) {
+				if (pipeline) rejectPipeline(attempt, pipeline, error);
+				else {
+					releaseWaiter(attempt, command);
+					command.reject(error);
+				}
+			};
+			try { startQueuedDeadline(command); } catch (error) { command.reject(error); }
 			return command.promise;
 		}
 		return base.call(this, command, stream);
@@ -127,7 +158,7 @@ function trackHandshake(redis) {
 		inConnect = this.status === 'connect';
 		if (auth) rejectWaiting(auth);
 		auth = inConnect && this.condition?.auth
-			? { socket: this.stream, started: false, waiting: [], rejected: new WeakMap(), ready: false, error: null }
+			? { socket: this.stream, started: false, waiting: new Map(), pipelines: new WeakMap(), rejected: new WeakMap(), ready: false, error: null }
 			: null;
 		if (this.sendCommand !== sendNoting) {
 			base = this.sendCommand;
@@ -142,7 +173,11 @@ function trackHandshake(redis) {
 		// With ready checks and client metadata disabled, ioredis can finish
 		// startup before AUTH returns. Its offline queue still drains through
 		// sendNoting; expose readiness only once the socket has authenticated.
-		if (auth && status === 'ready') { auth.ready = true; return; }
+		if (status === 'ready') {
+			// A delayed metadata callback can finish after the socket has closed.
+			if (this.status !== 'connect' || !this.stream || this.stream.destroyed) return;
+			if (auth) { if (!auth.error && this.stream === auth.socket) auth.ready = true; return; }
+		}
 		if (auth && (status === 'close' || status === 'end')) rejectWaiting(auth);
 		if (status !== 'connect') return setStatus.apply(this, arguments);
 		const hadOwn = Object.hasOwn(this, 'emit');
@@ -163,7 +198,7 @@ function trackHandshake(redis) {
 		try { return readyCheck.apply(this, arguments); } finally { inReadyCheck = false; }
 	};
 	redis.on('ready', () => {
-		if (redis.sendCommand === sendNoting) redis.sendCommand = base;
+		if (redis.status === 'ready' && !redis.stream?.destroyed && !auth && redis.sendCommand === sendNoting) redis.sendCommand = base;
 	});
 	return { has(command) { return own.has(command); } };
 }
@@ -174,7 +209,7 @@ function trackHandshake(redis) {
 function boundOfflineQueue(redis, keepOfflineQueue) {
 	const rejectedPipelines = new WeakMap();
 	const send = redis.sendCommand;
-	const handshake = typeof send === 'function' && trackHandshake(redis);
+	const handshake = typeof send === 'function' && trackHandshake(redis, startQueuedDeadline);
 	if (!handshake && (redis.options?.username || redis.options?.password)) {
 		redis.disconnect();
 		throw new ConnectionError('redis', 'cannot guard authentication on this Redis driver');
@@ -230,7 +265,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	// resend is enabled; otherwise they never settle.
 	const Command = Redis.Command;
 	let connectionReady = false;
-	redis.on('ready', () => { connectionReady = true; });
+	redis.on('ready', () => { connectionReady = redis.status === 'ready' && !redis.stream?.destroyed; });
 	redis.on('close', () => {
 		const wasReady = connectionReady;
 		connectionReady = false;
@@ -285,20 +320,29 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		}
 		nativeClear.call(this);
 	}
-	function sendTimed(command, stream) {
+	function prepareDeadline(command) {
 		// A command that brings its own setTimeout keeps it, as the subscriber
 		// liveness PING does to opt out of the connection's deadline.
-		if (Object.hasOwn(command, 'setTimeout') && command.setTimeout !== setDeadline) return send.call(this, command, stream);
+		if (Object.hasOwn(command, 'setTimeout') && command.setTimeout !== setDeadline) return false;
 		if (sharedDeadlines && (command._clearTimers === nativeClear || command._clearTimers === clearDeadline)) {
 			command.setTimeout = setDeadline;
 			command._clearTimers = clearDeadline;
 		}
-		if (!sharedDeadlines) command.promise.catch(error => {
+		return true;
+	}
+	function startQueuedDeadline(command) {
+		if (typeof redis.options.commandTimeout !== 'number' || typeof command.setTimeout !== 'function') return;
+		prepareDeadline(command);
+		command.setTimeout(redis.options.commandTimeout);
+	}
+	function sendTimed(command, stream) {
+		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {
 			if (error?.message === 'Command timed out' && wasSent(command)) retireConnection(error);
 		});
 		return send.call(this, command, stream);
 	}
 	if (!keepOfflineQueue) redis.on('ready', () => {
+		if (redis.status !== 'ready' || redis.stream?.destroyed) return;
 		redis.options.enableOfflineQueue = false;
 		// Offline admission no longer needs checking after first ready.
 		redis.sendCommand = sendTimed;

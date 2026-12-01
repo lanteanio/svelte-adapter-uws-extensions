@@ -3,7 +3,7 @@ import Redis from 'ioredis';
 import { it, expect, vi } from 'vitest';
 import { createRedisClient } from '../../src/redis/index.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from '../../src/shared/caps.js';
-import { ConnectionError } from '../../src/shared/errors.js';
+import { ConnectionError, TimeoutError } from '../../src/shared/errors.js';
 import { openSubscriber } from '../../src/shared/redis-subscriber.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
@@ -276,9 +276,10 @@ it.each(['client', 'duplicate'])('disconnect() between reconnect attempts ends t
 
 
 // A protocol fixture admits PING only after its explicit authentication decision.
-it.each(['client', 'duplicate'])('releases the %s queue in order after authentication', async kind => {
+async function withAuthenticatedPeer(kind, run) {
 	const sockets = new Set(), received = [];
-	let accept;
+	let accept, sawAuth;
+	const authSeen = new Promise(resolve => { sawAuth = resolve; });
 	const server = createServer(socket => {
 		sockets.add(socket);
 		socket.on('close', () => sockets.delete(socket));
@@ -290,7 +291,10 @@ it.each(['client', 'duplicate'])('releases the %s queue in order after authentic
 				buffer = buffer.slice(parsed.length);
 				const name = parsed.args[0].toLowerCase();
 				received.push(name);
-				if (name === 'auth') accept = () => { authenticated = true; socket.write('+OK' + CRLF); };
+				if (name === 'auth' && parsed.args[1] === 'fixture') {
+					accept = () => { authenticated = true; socket.write('+OK' + CRLF); };
+					sawAuth();
+				}
 				else if (!authenticated) socket.write('-NOAUTH Authentication required' + CRLF);
 				else socket.write((name === 'ping' ? '+PONG' : '+OK') + CRLF);
 			}
@@ -303,22 +307,80 @@ it.each(['client', 'duplicate'])('releases the %s queue in order after authentic
 	});
 	const connection = kind === 'client' ? client.redis : client.duplicate();
 	try {
-		const ready = connection.connect();
-		await vi.waitFor(() => expect(received).toEqual(['auth']));
-		const ping = connection.ping();
-		const replies = connection.pipeline().ping().ping().exec();
-		expect(connection.status).toBe('connect');
-		accept();
-		await ready;
-		expect(await ping).toBe('PONG');
-		expect(await replies).toEqual([[null, 'PONG'], [null, 'PONG']]);
-		expect(received.filter(name => name === 'ping')).toHaveLength(3);
+		await run(connection, { authSeen, accept: () => accept(), received });
 	} finally {
 		connection.disconnect();
 		for (const socket of sockets) socket.destroy();
 		await client.quit();
 		await new Promise(resolve => server.close(resolve));
 	}
+}
+
+it.each(['client', 'duplicate'])('releases the %s queue in order after authentication', async kind => {
+	await withAuthenticatedPeer(kind, async (connection, peer) => {
+		const ready = connection.connect();
+		await peer.authSeen;
+		expect(peer.received).toEqual(['auth']);
+		const ping = connection.ping();
+		const replies = connection.pipeline().ping().ping().exec();
+		expect(connection.status).toBe('connect');
+		peer.accept();
+		await ready;
+		expect(await ping).toBe('PONG');
+		expect(await replies).toEqual([[null, 'PONG'], [null, 'PONG']]);
+		expect(peer.received.filter(name => name === 'ping')).toHaveLength(3);
+	});
+});
+
+it.each(['client', 'duplicate'])('withdraws expired offline and handshake waiters before valid authentication on the %s', async kind => {
+	let now = 0;
+	const timers = new Map();
+	setRuntimeEnv({ clock: { monotonic: () => now }, timers: {
+		set(callback, ms) { const handle = {}; timers.set(handle, { at: now + ms, callback }); return handle; },
+		clear(handle) { timers.delete(handle); }
+	} });
+	function advance(to) {
+		now = to;
+		for (const [handle, timer] of timers) if (timer.at <= now) { timers.delete(handle); timer.callback(); }
+	}
+	try {
+		await withAuthenticatedPeer(kind, async (connection, peer) => {
+			connection.options.commandTimeout = 20;
+			const offline = connection.ping().catch(error => error);
+			expect(connection.offlineQueue.length).toBe(1);
+			connection.options.commandTimeout = 1000;
+			await peer.authSeen;
+			expect(connection.offlineQueue.length).toBe(0);
+			advance(10);
+			connection.options.commandTimeout = 30;
+			const queued = connection.ping().catch(error => error);
+			const pipeline = connection.pipeline().ping().ping().exec();
+			advance(20);
+			expect(await offline).toBeInstanceOf(TimeoutError);
+			advance(40);
+			expect(await queued).toBeInstanceOf(TimeoutError);
+			const result = await pipeline;
+			expect(result).toHaveLength(2);
+			expect(result[0][0]).toBeInstanceOf(TimeoutError);
+			expect(result[1][0]).toBe(result[0][0]);
+			const healthy = connection.ping();
+			peer.accept();
+			expect(await healthy).toBe('PONG');
+			expect(peer.received).toEqual(['auth', 'ping']);
+		});
+	} finally { resetRuntimeEnv(); }
+});
+
+it.each(['close', 'destroyed'])('ignores a delayed ready callback on a %s socket', async state => {
+	const client = createRedisClient({ autoShutdown: false, options: { lazyConnect: true, password: 'fixture' } });
+	try {
+		const callbackTarget = Object.create(client.redis);
+		callbackTarget.status = state === 'close' ? 'close' : 'connect';
+		callbackTarget.stream = { destroyed: state === 'destroyed' };
+		const previous = callbackTarget.status;
+		callbackTarget.setStatus('ready');
+		expect(callbackTarget.status).toBe(previous);
+	} finally { await client.quit(); }
 });
 
 it.each([
