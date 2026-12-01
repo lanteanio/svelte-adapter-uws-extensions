@@ -57,8 +57,9 @@ export interface RedisDeadLetterStore {
 	/**
 	 * Retain an undeliverable event; resolves the new record id, the id of the
 	 * retained record already holding `key` for this webhook and tenant (the
-	 * repeat's content is not compared), or `null` when a forget tombstone
-	 * drops it (the delivery was in flight when `live.forget` ran). `key` is 1
+	 * repeat's content is not compared), or `null` when dropped by a forget
+	 * tombstone (the delivery was in flight when `live.forget` ran) or when
+	 * `ttlMs > 0` and `failedAt` is already older than `ttlMs`. `key` is 1
 	 * to 256 characters; another value throws a `TypeError` at once.
 	 * `startedAt` is the delivery start as a monotonic stamp (threaded by
 	 * svelte-realtime's `_fireWebhookOut`), used only for the forget-race check,

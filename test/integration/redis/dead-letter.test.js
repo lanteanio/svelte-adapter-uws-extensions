@@ -71,17 +71,30 @@ describe('redis dead-letter (integration)', () => {
 	});
 
 	it('evicts on the server clock: stale records swept, a future stamp cannot mass-evict', async () => {
-		const dlq = createDeadLetter(client, { ttlMs: 60_000 });
-		const now = await redisNowMs(client);
-		await dlq.add(rec({ webhookId: 'stale', failedAt: now - 120_000 }));
-		await dlq.add(rec({ webhookId: 'healthy', failedAt: now - 1_000 }));
-		// A producer stamping an hour ahead: under a stamp-clocked cutoff this
-		// would sweep everything older than future-ttl, i.e. the healthy record.
-		await dlq.add(rec({ webhookId: 'skewed', failedAt: now + 3_600_000 }));
+		const metrics = createMetrics();
+		const dlq = createDeadLetter(client, { ttlMs: 60_000, metrics });
+		try {
+			const now = await redisNowMs(client);
+			expect(await dlq.add(rec({ webhookId: 'stale', failedAt: now - 120_000 }))).toBeNull();
+			expect(await dlq.add(rec({ webhookId: 'stale-keyed', key: 'k-stale', failedAt: now - 120_000 }))).toBeNull();
+			expect(await dlq.add(rec({ webhookId: 'stale-keyed', key: 'k-stale', failedAt: now - 120_000 }))).toBeNull();
 
-		const kept = (await dlq.list()).map((r) => r.webhookId).sort();
-		expect(kept).toEqual(['healthy', 'skewed']);
-		expect(await dlq.count()).toBe(2);
+			const healthyId = await dlq.add(rec({ webhookId: 'healthy', key: 'k-live', failedAt: now - 1_000 }));
+			expect(healthyId).toBeTruthy();
+			expect(await dlq.add(rec({ webhookId: 'healthy', key: 'k-live', failedAt: now - 120_000 }))).toBe(healthyId);
+
+			// A producer stamping an hour ahead: under a stamp-clocked cutoff this
+			// would sweep everything older than future-ttl, i.e. the healthy record.
+			const skewedId = await dlq.add(rec({ webhookId: 'skewed', failedAt: now + 3_600_000 }));
+			expect(skewedId).toBeTruthy();
+
+			const kept = (await dlq.list()).map((r) => r.webhookId).sort();
+			expect(kept).toEqual(['healthy', 'skewed']);
+			expect(await dlq.count()).toBe(2);
+			expect(await metrics.serialize()).toMatch(/dead_letter_added_total\{topic="all"\}\s+2\b/);
+		} finally {
+			dlq.destroy();
+		}
 	});
 
 	it('arms a PEXPIRE backstop so an idle queue self-cleans within ttlMs', async () => {

@@ -108,12 +108,29 @@ describe('redis dead-letter store', () => {
 	});
 
 	it('drops records older than ttlMs on write, clocked by the server', async () => {
-		store = createDeadLetter(client, { ttlMs: 60_000 });
-		const now = Date.now();
-		await store.add(rec({ webhookId: 'stale', failedAt: now - 120_000 }));
-		await store.add(rec({ webhookId: 'fresh', failedAt: now - 1_000 }));
-		const kept = await store.list();
-		expect(kept.map((r) => r.webhookId)).toEqual(['fresh']);
+		for (const lua of [true, false]) {
+			const c = mockRedisClient(`ttl-${lua}:`, { lua });
+			const metrics = createMetrics();
+			const s = createDeadLetter(c, { ttlMs: 60_000, metrics });
+			const now = Date.now();
+			expect(await s.add(rec({ webhookId: 'stale', failedAt: now - 120_000 }))).toBeNull();
+			expect(await s.add(rec({ webhookId: 'stale-keyed', key: 'k-stale', failedAt: now - 120_000 }))).toBeNull();
+			expect(await s.add(rec({ webhookId: 'stale-keyed', key: 'k-stale', failedAt: now - 120_000 }))).toBeNull();
+
+			const freshId = await s.add(rec({ webhookId: 'fresh', key: 'k-live', failedAt: now - 1_000 }));
+			expect(freshId).toBeTruthy();
+			// A stale repeat of an already-retained live key still returns its live receipt.
+			expect(await s.add(rec({ webhookId: 'fresh', key: 'k-live', failedAt: now - 120_000 }))).toBe(freshId);
+			// A fresh capture for the previously dropped stale key inserts normally.
+			const recoveredId = await s.add(rec({ webhookId: 'stale-keyed', key: 'k-stale', failedAt: now - 500 }));
+			expect(recoveredId).toBeTruthy();
+
+			const kept = await s.list();
+			expect(kept.map((r) => r.webhookId).sort()).toEqual(['fresh', 'stale-keyed']);
+			const out = await metrics.serialize();
+			expect(out).toMatch(/dead_letter_added_total\{topic="all"\}\s+2\b/);
+			s.destroy();
+		}
 	});
 
 	it('a future producer stamp cannot mass-evict healthy records (server clock rules)', async () => {

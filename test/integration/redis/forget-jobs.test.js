@@ -59,6 +59,36 @@ describe('durable Redis erasure jobs', () => {
 		expect(await store.complete({ id: 'job', runId: 'run:job', rowsAffected: 9 })).toBe(false);
 	});
 
+	it('lets another run take over an expired pending lease without a prior fail', async () => {
+		const store = make();
+		await store.begin(intent('job', { leaseMs: 1 }));
+		await waitRedisMs(client, 10);
+		expect((await store.due({ limit: 10 })).map(row => row.id)).toEqual(['job']);
+		expect(await make().claim({ id: 'job', runId: 'replacement', leaseMs: 60000 })).toMatchObject({
+			userId: 'user',
+			userIdHash: 'audit',
+			tenantId: 'tenant',
+			attempts: 2,
+			shared: ['store', 'deadLetter']
+		});
+		expect(await store.renew({ id: 'job', runId: 'run:job', leaseMs: 60000 })).toBe(false);
+		expect(await store.complete({ id: 'job', runId: 'run:job', rowsAffected: 3 })).toBe(false);
+		expect(await store.fail(failure('job'))).toBe(false);
+		expect(await store.complete({ id: 'job', runId: 'replacement', rowsAffected: 4 })).toBe(true);
+		expect(await store.get({ id: 'job' })).toMatchObject({ status: 'completed', attempts: 2, rowsAffected: 4 });
+	});
+
+	it('returns no due jobs when due() receives a missing, non-positive or non-integer limit', async () => {
+		const store = make();
+		await store.begin(intent('job', { leaseMs: 1 }));
+		await waitRedisMs(client, 10);
+		expect(await store.due()).toEqual([]);
+		for (const limit of [undefined, null, 0, -5, 1.5, Number.NaN, Infinity, '5']) {
+			expect(await store.due({ limit })).toEqual([]);
+		}
+		expect((await store.due({ limit: 1 })).map(row => row.id)).toEqual(['job']);
+	});
+
 	it('persists remaining steps, accumulated rows and exact failure metadata', async () => {
 		const store = make(); await store.begin(intent('job'));
 		await store.fail(failure('job', { sharedDone: ['store'], rowsAffected: 3, retryAfterMs: 60000 }));

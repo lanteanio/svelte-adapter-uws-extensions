@@ -2962,6 +2962,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			}
 			const stamp = Number(failedAtArg);
 			const failedAt = stamp > 0 && stamp <= now ? stamp : now;
+			if (ttl > 0 && failedAt <= now - ttl) return ['', 0, 0];
 			const json = prefix + (prefix === '{' ? '' : ',') + '"failedAt":' + String(failedAt) + '}';
 			pruneExpiredString(seqKey);
 			if (!store.has(seqKey) || !store.has(epochKey)) store.set(epochKey, proposedEpoch);

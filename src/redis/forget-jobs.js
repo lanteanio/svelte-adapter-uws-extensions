@@ -97,8 +97,9 @@ export function createForgetJobStore(client, options = {}) {
 			const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 100;
 			return array(await run('list', { status: statuses.has(filter.status) ? filter.status : null, limit })).map(publicJob);
 		},
-		async due(request) {
-			return array(await run('due', { limit: request.limit, exhausted: request.exhausted === true })).map(publicJob);
+		async due(request = {}) {
+			const limit = Number.isInteger(request?.limit) && request.limit > 0 ? request.limit : 0;
+			return array(await run('due', { limit, exhausted: request?.exhausted === true })).map(publicJob);
 		},
 		async clear() { await run('clear'); },
 		destroy() {

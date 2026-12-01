@@ -183,8 +183,8 @@ return { now, prior, generation }
 // record could not be serialized, the data byte length, the previously observed
 // generation of the purge (KEYS[16]), the topic index prefix and a proposed cursor generation.
 // Returns { id, records evicted by the max cap, outcome }: outcome 1 stored,
-// 2 the retained receipt of the same key, 0 dropped by the tombstone, -1 not
-// serializable and no receipt to return.
+// 2 the retained receipt of the same key, 0 dropped by the tombstone or
+// already expired against ttlMs, -1 not serializable and no receipt to return.
 const ADD_SCRIPT = `-- DLQ_ADD
 ${PRELUDE}
 ${PAGE_INDEX}
@@ -256,6 +256,10 @@ end
 -- The caller's stamp is display data, clamped to (0, now].
 local failedAt = tonumber(ARGV[2])
 if not (failedAt > 0 and failedAt <= now) then failedAt = now end
+if ttl > 0 and failedAt <= now - ttl then
+	rearm_rank()
+	return { '', 0, 0 }
+end
 local separator = ARGV[1] == '{' and '' or ','
 local json = ARGV[1] .. separator .. '"failedAt":' .. string.format('%.0f', failedAt) .. '}'
 if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('SET', KEYS[14], ARGV[12])
@@ -607,8 +611,9 @@ export function createDeadLetter(client, options = {}) {
 		/**
 		 * Retain an undeliverable event. Resolves the new record id, the id of the
 		 * retained record that already holds `key` for this webhook and tenant,
-		 * or `null` when a forget tombstone drops it (its delivery was in flight
-		 * when `live.forget` ran). `startedAt` is the delivery start as a
+		 * or `null` when dropped by a forget tombstone (its delivery was in flight
+		 * when `live.forget` ran) or when `ttlMs > 0` and `failedAt` is already
+		 * older than `ttlMs`. `startedAt` is the delivery start as a
 		 * monotonic stamp (threaded by svelte-realtime's `_fireWebhookOut`); used
 		 * only for the forget-race check, never stored. Settles within five
 		 * seconds.
