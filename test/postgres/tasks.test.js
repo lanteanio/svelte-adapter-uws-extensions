@@ -842,10 +842,24 @@ describe('postgres tasks', () => {
 			r.register('bool-code', async () => {
 				throw Object.assign(new Error('bad code'), { code: true });
 			});
-			r.register('bad-result', async () => () => {});
+			r.register('num-code', async () => {
+				throw Object.assign(new Error('numeric code'), { code: 409 });
+			});
+			r.register('nonfinite-code', async () => {
+				throw Object.assign(new Error('inf code'), { code: Infinity });
+			});
+			r.register('nan-code', async () => {
+				throw Object.assign(new Error('nan code'), { code: Number.NaN });
+			});
+			r.register('bad-result', async () => ({
+				toJSON() { throw new Error('inner toJSON'); }
+			}));
 
 			await r.run('boom').catch(() => {});
 			await r.run('bool-code').catch(() => {});
+			await r.run('num-code').catch(() => {});
+			await r.run('nonfinite-code').catch(() => {});
+			await r.run('nan-code').catch(() => {});
 			await r.run('bad-result').catch(() => {});
 
 			const failedBoom = events.find((e) => e.name === 'boom' && e.newStatus === 'failed');
@@ -857,10 +871,22 @@ describe('postgres tasks', () => {
 			expect(failedBool.error).toEqual({ message: 'bad code', name: 'Error' });
 			expect('code' in failedBool.error).toBe(false);
 
+			const failedNum = events.find((e) => e.name === 'num-code' && e.newStatus === 'failed');
+			expect(failedNum.error).toEqual({ message: 'numeric code', name: 'Error', code: 409 });
+
+			const failedInf = events.find((e) => e.name === 'nonfinite-code' && e.newStatus === 'failed');
+			expect(failedInf.error).toEqual({ message: 'inf code', name: 'Error' });
+			expect('code' in failedInf.error).toBe(false);
+
+			const failedNan = events.find((e) => e.name === 'nan-code' && e.newStatus === 'failed');
+			expect(failedNan.error).toEqual({ message: 'nan code', name: 'Error' });
+			expect('code' in failedNan.error).toBe(false);
+
 			const failedResult = events.find((e) => e.name === 'bad-result' && e.newStatus === 'failed');
 			expect(failedResult.error.name).toBe('Error');
 			expect(failedResult.error.message).toMatch(/not JSON-serialisable/);
 			expect('stack' in failedResult.error).toBe(false);
+			expect('cause' in failedResult.error).toBe(false);
 
 			r.destroy();
 		});
@@ -877,16 +903,69 @@ describe('postgres tasks', () => {
 			r.register('boom', async () => {
 				throw Object.assign(new Error('nope'), { code: 'E_BOOM', cause: { detail: 'why' } });
 			});
+			r.register('bad-result', async () => ({
+				toJSON() { throw new Error('inner toJSON'); }
+			}));
 
 			await r.run('boom').catch(() => {});
+			await r.run('bad-result').catch(() => {});
 
-			const failed = events.find((e) => e.newStatus === 'failed');
+			const failed = events.find((e) => e.name === 'boom' && e.newStatus === 'failed');
 			expect(failed.error).toMatchObject({ message: 'nope', name: 'Error', code: 'E_BOOM', cause: { detail: 'why' } });
 			expect(typeof failed.error.stack).toBe('string');
+
+			const failedResult = events.find((e) => e.name === 'bad-result' && e.newStatus === 'failed');
+			expect(typeof failedResult.error.stack).toBe('string');
+			expect(failedResult.error.cause).toMatchObject({ message: 'inner toJSON', name: 'Error' });
 
 			// Runner includeStack does not change list()'s default safe view.
 			const [listed] = await r.list({ name: 'boom' });
 			expect(listed.error).toEqual({ message: 'nope', name: 'Error', code: 'E_BOOM' });
+
+			r.destroy();
+		});
+
+		it('encodes terminal errors once so stateful getters stay identical between row and onStateChange', async () => {
+			const events = [];
+			const r = createTaskRunner(client, {
+				recoveryInterval: 0,
+				cleanupInterval: 0,
+				maxPayloadBytes: 256,
+				onStateChange: (e) => events.push(e)
+			});
+			let reads = 0;
+			r.register('stateful', async () => {
+				const err = new Error('boom');
+				Object.defineProperty(err, 'code', {
+					enumerable: true,
+					get() { return `READ_${++reads}`; }
+				});
+				throw err;
+			});
+			let oversizedReads = 0;
+			r.register('oversized-stateful', async () => {
+				const err = new Error('x'.repeat(120));
+				Object.defineProperty(err, 'code', {
+					enumerable: true,
+					get() { return `BIG_${++oversizedReads}`; }
+				});
+				throw err;
+			});
+
+			await r.run('stateful').catch(() => {});
+			await r.run('oversized-stateful').catch(() => {});
+
+			expect(reads).toBe(1);
+			expect(oversizedReads).toBe(1);
+			const [row] = await r.list({ name: 'stateful' });
+			const ev = events.find((e) => e.name === 'stateful' && e.newStatus === 'failed');
+			expect(ev.error).toEqual(row.error);
+			expect(ev.error.code).toBe('READ_1');
+
+			const [bigRow] = await r.list({ name: 'oversized-stateful' });
+			const bigEv = events.find((e) => e.name === 'oversized-stateful' && e.newStatus === 'failed');
+			expect(bigEv.error).toEqual(bigRow.error);
+			expect(bigEv.error.truncated).toBe(true);
 
 			r.destroy();
 		});

@@ -2957,7 +2957,8 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 | `cleanupInterval` | `3600000` | Maximum jitter delay between bounded cleanup passes in ms. 0 disables; [retention limits](docs/postgres-retention.md). |
 | `rowTtl` | `604800` (7 days) | Seconds to keep terminal rows before deletion |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](docs/postgres-support.md#schema-transitions-and-readiness)). Migration is kicked off at construction; `await tasks.ready()` to block until it lands. |
-| `serializeErrorCause` | `false` | Persist `error.cause` alongside name/message/stack/code on a failed task. Off by default: handlers routinely attach config-bearing causes (a connection error carries its DSN) and the stored row is re-served to dashboards by `await()` / `list()`. |
+| `serializeErrorCause` | `false` | Persist `error.cause` alongside name/message/stack/code on a failed task. Off by default: handlers routinely attach config-bearing causes (a connection error carries its DSN) and the stored row is re-served by `await()`, `list({ includeStack: true })`, and `onStateChange` when `includeStack: true` is set. |
+| `includeStack` | `false` | Include the stored `stack` (and any saved `cause`) on failed `onStateChange` events instead of the default safe summary. Does not change `list()`, which takes its own `{ includeStack: true }`. |
 | `maxPayloadBytes` | `262144` (256KB) | Byte ceiling on an encoded task `input` and `result`, and the point at which a persisted error is truncated to fit. Minimum 80 bytes, so a failed row can retain a valid terminal error shape. Worth setting deliberately, because the two sides fail differently - see below. |
 | `onStateChange` | - | Local-worker callback fired AFTER each state-machine transition commits. See [Live observation](#live-observation) below. |
 | `platform` | - | Default structural Platform request/tracing surface for background dispatch and recovery. Per-call `platform` wins. |
@@ -2966,8 +2967,7 @@ With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the de
 
 **On `maxPayloadBytes`.** The input and result sides of the bound fail in different places, and only one of them is free:
 
-- An oversized **input** is refused by `enqueue` / `run` before a row exists.
-  Nothing has happened yet; the caller gets an error and can retry smaller.
+- An oversized **input** is refused by `enqueue` / `run` before a row exists. Nothing has happened yet; the caller gets an error and can retry smaller.
 - An oversized **result** is **terminal and not retried**. The result is
   deterministic, so a retry would produce the same bytes and the recovery sweep
   would hand the handler back to a worker once per fence expiry forever. By the

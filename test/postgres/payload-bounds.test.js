@@ -527,8 +527,15 @@ describe('unserialisable task error', () => {
 		});
 		await expect(runner.run('boom', { input: {} })).rejects.toThrow('charge failed');
 		const failed = events.find((e) => e.newStatus === 'failed');
+		const [row] = await runner.list({ name: 'boom' });
 		expect(failed).toBeDefined();
-		expect(failed.error.message).toBe('charge failed');
+		expect(failed.error).toEqual({
+			name: 'Error',
+			message: 'charge failed',
+			code: '7',
+			unserialisable: true
+		});
+		expect(failed.error).toEqual(row.error);
 		runner.destroy?.();
 	});
 });

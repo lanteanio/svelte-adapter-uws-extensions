@@ -103,10 +103,12 @@ export function encodeTaskPayload(value, what, maxBytes = MAX_STORE_PAYLOAD_BYTE
  */
 export function encodeTaskError(err, includeCause, maxBytes = MAX_STORE_PAYLOAD_BYTES) {
 	try {
-		const full = JSON.stringify(serialiseError(err, { includeCause }));
+		const serialized = serialiseError(err, { includeCause });
+		const full = JSON.stringify(serialized);
 		if (Buffer.byteLength(full) <= maxBytes) return full;
-		const lean = serialiseError(err, { includeCause: false });
+		const lean = { ...serialized };
 		delete lean.stack;
+		delete lean.cause;
 		if (typeof lean.message === 'string') {
 			lean.message = lean.message.slice(0, 2048);
 		}
@@ -266,7 +268,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return res.rowCount > 0;
 	}
 
-	async function failRow(taskId, fence, err) {
+	async function failRow(taskId, fence, err, encodedError = encodeTaskError(err, serializeErrorCause, maxPayloadBytes)) {
 		const res = await client.query({
 			name: 'tasks_fail_' + table,
 			text: `UPDATE ${table}
@@ -274,7 +276,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              error = $3::jsonb,
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
-			values: [taskId, fence, encodeTaskError(err, serializeErrorCause, maxPayloadBytes)]
+			values: [taskId, fence, encodedError]
 		});
 		return res.rowCount > 0;
 	}

@@ -135,16 +135,21 @@ export function serialiseError(err, opts) {
 		name: err.name || 'Error',
 		message: err.message || String(err)
 	};
-	if (err.stack) out.stack = err.stack;
+	const stack = err.stack;
+	if (stack) out.stack = stack;
 	// cause is opt-in: handlers routinely attach config-bearing
 	// causes (connection errors carry DSNs/credentials) and the persisted
 	// row is re-served to dashboards via await()/list().
-	if (opts && opts.includeCause === true && err.cause !== undefined) {
-		try {
-			out.cause = err.cause instanceof Error ? serialiseError(err.cause, opts) : err.cause;
-		} catch { /* skip un-serialisable cause */ }
+	if (opts && opts.includeCause === true) {
+		const cause = err.cause;
+		if (cause !== undefined) {
+			try {
+				out.cause = cause instanceof Error ? serialiseError(cause, opts) : cause;
+			} catch { /* skip un-serialisable cause */ }
+		}
 	}
-	if (err.code !== undefined) out.code = err.code;
+	const code = err.code;
+	if (code !== undefined) out.code = code;
 	return out;
 }
 

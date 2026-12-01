@@ -459,8 +459,8 @@ export function createTaskRunner(client, options = {}) {
 	// every listener would defeat the opt-in.
 	const serializeErrorCause = options.serializeErrorCause === true;
 	const includeStack = options.includeStack === true;
-	function eventError(err) {
-		const stored = JSON.parse(encodeTaskError(err, serializeErrorCause, maxPayloadBytes));
+	function eventError(encodedError) {
+		const stored = JSON.parse(encodedError);
 		return includeStack ? stored : summarizeTaskError(stored);
 	}
 
@@ -697,7 +697,8 @@ export function createTaskRunner(client, options = {}) {
 						encodeError = err;
 					}
 					if (encodeError !== undefined) {
-						const failed = await sql.failRow(taskId, fence, encodeError);
+						const encodedError = encodeTaskError(encodeError, serializeErrorCause, maxPayloadBytes);
+						const failed = await sql.failRow(taskId, fence, encodeError, encodedError);
 						if (fenceProvider) {
 							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 						}
@@ -708,7 +709,7 @@ export function createTaskRunner(client, options = {}) {
 							if (canonical) return canonical.result;
 							throw encodeError;
 						}
-						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodeError) });
+						if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
 						mRunFail?.inc({ name });
 						throw encodeError;
 					}
@@ -743,7 +744,8 @@ export function createTaskRunner(client, options = {}) {
 					(typeof retry.on !== 'function' || retry.on(handlerError) !== false);
 
 				if (!canRetry) {
-					const failed = await sql.failRow(taskId, fence, handlerError);
+					const encodedError = encodeTaskError(handlerError, serializeErrorCause, maxPayloadBytes);
+					const failed = await sql.failRow(taskId, fence, handlerError, encodedError);
 					if (fenceProvider) {
 						try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 					}
@@ -757,7 +759,7 @@ export function createTaskRunner(client, options = {}) {
 						return result;
 					}
 					if (retry && attempt >= retry.maxAttempts) background?.exhausted();
-					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(handlerError) });
+					if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
 					mRunFail?.inc({ name });
 					throw handlerError;
 				}
