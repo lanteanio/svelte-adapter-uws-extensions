@@ -1263,17 +1263,6 @@ export function mockPgClient(options = {}) {
 				return { rows: [{ removed: String(count) }], rowCount: 1 };
 			}
 		}
-		if (sql.startsWith('WITH removed_replay AS (')) {
-			const inner = sql.slice('WITH removed_replay AS ('.length, sql.indexOf(' RETURNING topic, seq), raised AS'));
-			const before = rows.slice();
-			const result = runQuery(inner, values, connId, conn, txState);
-			const kept = new Set(rows);
-			for (const row of before) {
-				if (!kept.has(row) && callerFloors.has(row.topic)) callerFloors.set(row.topic, Math.max(callerFloors.get(row.topic), row.seq));
-			}
-			return sql.includes(' AS removed FROM removed_replay')
-				? { rows: [{ removed: String(result.rowCount) }], rowCount: 1 } : result;
-		}
 		if (sql.includes('WITH owner AS') && sql.includes('caller_floor')) {
 			const [topic, size] = values;
 			if (!callerFloors.has(topic)) return { rows: [], rowCount: 0 };

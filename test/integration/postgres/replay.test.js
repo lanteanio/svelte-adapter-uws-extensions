@@ -927,57 +927,157 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('caller-numbered concurrency and lock ordering', () => {
-		it('runs concurrent caller-numbered publishes, size trims, TTL sweeps and purgeUser without deadlocks', async () => {
+		it('cleans up expired idle counter-numbered topics without self-deadlocking between trimExpired and trimTopics', async () => {
 			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
 			const breaker = createCircuitBreaker({ failureThreshold: 10 });
 			const r = createReplay(client, {
 				table: TABLE,
-				size: 3,
+				size: 10,
 				ttl: 1,
-				cleanupInterval: 50,
+				cleanupInterval: 30,
+				breaker
+			});
+			try {
+				await r.ready();
+				for (const topic of ['idle-a', 'idle-b']) {
+					for (let i = 0; i < 3; i++) await r.publish(platform, topic, 'e', { i });
+				}
+				// Make both counter-numbered topics simultaneously expired (for trimExpired)
+				// and idle (for trimTopics) so both policies target the same topics in one pass.
+				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '10 seconds'`);
+				await client.query(`UPDATE ${TABLE}_seq SET last_used_at = now() - interval '10 seconds'`);
+
+				const deadline = Date.now() + 5000;
+				let remainingEvents = 1;
+				let remainingSeqs = 1;
+				while (Date.now() < deadline && (remainingEvents > 0 || remainingSeqs > 0)) {
+					await new Promise((resolve) => setTimeout(resolve, 40));
+					remainingEvents = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}`)).rows[0].n);
+					remainingSeqs = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE}_seq`)).rows[0].n);
+				}
+				expect(remainingEvents).toBe(0);
+				expect(remainingSeqs).toBe(0);
+				expect(breaker.failures).toBe(0);
+			} finally {
+				r.destroy();
+				breaker.destroy();
+			}
+		});
+
+		it('runs concurrent caller-numbered publishes, publishBatch, trimSizes, trimExpired and purgeUser without deadlocks', async () => {
+			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
+			const breaker = createCircuitBreaker({ failureThreshold: 10 });
+			// Seed an over-size caller-numbered topic using a larger-size store so
+			// trimSizes genuinely has excess rows to trim while live writers run.
+			const seeder = createReplay(client, { table: TABLE, size: 20, cleanupInterval: 0 });
+			const r = createReplay(client, {
+				table: TABLE,
+				size: 5,
+				ttl: 60,
+				cleanupInterval: 40,
 				breaker,
 				forgetUserId: ({ data }) => data?.author
 			});
 			const errors = [];
 			try {
+				await seeder.ready();
+				for (let s = 10; s <= 100; s += 10) {
+					await seeder.publish(platform, 'gamma', 'e', { author: 'u2', s }, { seq: s });
+				}
+				seeder.destroy();
+
 				await r.ready();
-				// Seed two caller-numbered topics with old rows so TTL expiry, size trim
-				// and purgeUser contend with live caller-numbered publishes and trimCallerTopic.
+				// Seed rows within size (<= 5) and backdate them so trimExpired (not
+				// trimCallerTopic) deletes them: 'delta' receives no further publishes,
+				// proving trimExpired actually ran and advanced caller_floor.
 				for (const topic of ['alpha', 'beta']) {
-					for (let s = 10; s <= 50; s += 10) {
+					for (let s = 10; s <= 40; s += 10) {
 						await r.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
 					}
 				}
-				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '10 seconds' WHERE seq <= 30`);
+				for (const s of [10, 20, 30]) {
+					await r.publish(platform, 'delta', 'e', { author: 'u2', s }, { seq: s });
+				}
+				await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '120 seconds' WHERE topic IN ('alpha', 'beta', 'delta') AND seq <= 20`);
 
+				// Seed counter-numbered topics for concurrent publishBatch + purgeUser contention.
+				await r.publishBatch(platform, [
+					{ topic: 'z-counter', event: 'e', data: { author: 'u1', n: 1 } },
+					{ topic: 'a-counter', event: 'e', data: { author: 'u1', n: 1 } }
+				]);
+
+				let writing = true;
 				const publishers = ['alpha', 'beta'].map(async (topic) => {
-					for (let s = 60; s <= 180; s += 10) {
+					for (let s = 50; s <= 150; s += 10) {
 						try {
 							await r.publish(platform, topic, 'e', { author: s % 20 === 0 ? 'u1' : 'u2', s }, { seq: s });
 						} catch (err) {
 							errors.push(err);
 						}
+						await new Promise((resolve) => setTimeout(resolve, 15));
 					}
 				});
-				const purgers = Array.from({ length: 12 }, async () => {
-					try {
-						await r.purgeUser(null, 'u1');
-					} catch (err) {
-						errors.push(err);
+				const batcher = (async () => {
+					for (let i = 2; i <= 12; i++) {
+						try {
+							await r.publishBatch(platform, [
+								{ topic: 'z-counter', event: 'e', data: { author: i % 2 === 0 ? 'u1' : 'u2', i } },
+								{ topic: 'a-counter', event: 'e', data: { author: i % 2 === 0 ? 'u1' : 'u2', i } }
+							]);
+						} catch (err) {
+							errors.push(err);
+						}
+						await new Promise((resolve) => setTimeout(resolve, 15));
+					}
+				})();
+				const purgers = Array.from({ length: 4 }, async () => {
+					while (writing) {
+						try {
+							await r.purgeUser(null, 'u1');
+						} catch (err) {
+							errors.push(err);
+						}
 					}
 				});
-				await Promise.all([...publishers, ...purgers]);
+
+				await Promise.all([...publishers, batcher]);
+				writing = false;
+				await Promise.all(purgers);
 				await r.purgeUser(null, 'u1');
+
+				// Wait for background cleanup to finish trimming the over-size caller topic 'gamma'
+				// and expiring the backdated rows on 'delta'.
+				const deadline = Date.now() + 5000;
+				let gammaCount = 10;
+				let deltaCount = 3;
+				while (Date.now() < deadline && (gammaCount > 5 || deltaCount > 1)) {
+					await new Promise((resolve) => setTimeout(resolve, 40));
+					gammaCount = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE} WHERE topic = 'gamma'`)).rows[0].n);
+					deltaCount = Number((await client.query(`SELECT count(*)::int AS n FROM ${TABLE} WHERE topic = 'delta'`)).rows[0].n);
+				}
+
 				expect(errors).toEqual([]);
 				expect(breaker.failures).toBe(0);
+				expect(gammaCount).toBeLessThanOrEqual(5);
+				expect(deltaCount).toBe(1);
+				const gammaSeqRow = (await client.query(`SELECT caller_floor::int AS floor FROM ${TABLE}_seq WHERE topic = 'gamma'`)).rows[0];
+				const deltaSeqRow = (await client.query(`SELECT caller_floor::int AS floor FROM ${TABLE}_seq WHERE topic = 'delta'`)).rows[0];
+				expect(gammaSeqRow.floor).toBeGreaterThanOrEqual(50);
+				expect(deltaSeqRow.floor).toBeGreaterThanOrEqual(20);
 
 				for (const topic of ['alpha', 'beta']) {
 					const snap = await r.read(topic, 0);
-					expect(snap.seq).toBe(180);
+					expect(snap.seq).toBe(150);
 					expect(snap.complete).toBe(false);
 					expect(snap.events.every((e) => e.data?.author !== 'u1')).toBe(true);
 				}
+				for (const topic of ['a-counter', 'z-counter']) {
+					const snap = await r.read(topic, 0);
+					expect(snap.seq).toBe(12);
+					expect(snap.events.every((e) => e.data?.author !== 'u1')).toBe(true);
+				}
 			} finally {
+				seeder.destroy();
 				r.destroy();
 				breaker.destroy();
 			}

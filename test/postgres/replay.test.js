@@ -816,11 +816,14 @@ describe('postgres replay', () => {
 			expect(seen[seen.length - 1]).toBe('COMMIT');
 			// Both the data rows and the seq-table rows go. A republished topic
 			// draws a new random epoch.
-			const deletes = seen.filter((s) => s.startsWith('DELETE'));
-			expect(deletes).toEqual(['DELETE FROM svti_replay_seq', 'DELETE FROM svti_replay']);
-			// Lock order: the seq-counter delete (which locks the rows a publish
-			// contends on) must run BEFORE the data delete, so a concurrent publish
-			// cannot interleave between them and duplicate a (topic, seq).
+			const seqIdx = seen.findIndex((s) => s.includes('DELETE FROM svti_replay_seq'));
+			const dataIdx = seen.findIndex((s) => s === 'DELETE FROM svti_replay');
+			expect(seqIdx).toBeGreaterThan(0);
+			expect(dataIdx).toBeGreaterThan(seqIdx);
+			expect(seen[seqIdx]).toContain('ORDER BY topic FOR UPDATE');
+			// Lock order: the seq-counter delete (which locks the rows in topic
+			// order before deleting) must run BEFORE the data delete, so a concurrent
+			// publish cannot interleave between them or deadlock against purgeUser.
 		});
 
 		it('clearTopic deletes data and takes a new epoch inside one BEGIN/COMMIT transaction', async () => {

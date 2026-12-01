@@ -268,8 +268,9 @@ export function createReplay(client, options = {}) {
 
 	// Every operation that modifies both the sequence row and event rows locks
 	// `${seqTable}` in `ORDER BY topic` order BEFORE locking or deleting rows
-	// in `${table}` (matching `publish`, `clearTopic`, `trimCallerTopic` and
-	// `evict`), preventing lock-order deadlocks on caller-numbered topics.
+	// in `${table}` (matching `publish`, `publishBatch`, `clear`, `clearTopic`,
+	// `trimCallerTopic` and `evict`), preventing lock-order deadlocks and
+	// letting `trimTopics` skip any topic touched in the same cleanup pass.
 	let cleanupTopic = '';
 	async function trimExpired(budget) {
 		if (ttl <= 0) return;
@@ -280,15 +281,14 @@ export function createReplay(client, options = {}) {
 				 WHERE created_at < now() - interval '1 second' * $1
 				 ORDER BY created_at LIMIT $2
 			), locked AS MATERIALIZED (
-				SELECT s.topic FROM ${seqTable} s
+				SELECT s.topic, s.caller_floor FROM ${seqTable} s
 				 WHERE s.topic IN (SELECT DISTINCT topic FROM candidates)
-				   AND s.caller_floor IS NOT NULL
 				 ORDER BY s.topic FOR UPDATE SKIP LOCKED
 			), expired AS (
 				SELECT r.${pkCol} FROM ${table} r
 				  JOIN candidates c ON c.${pkCol} = r.${pkCol}
 				 WHERE c.topic IN (SELECT topic FROM locked)
-				    OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = c.topic AND s.caller_floor IS NOT NULL)
+				    OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = c.topic)
 				 FOR UPDATE OF r SKIP LOCKED
 			), removed_replay AS (
 				DELETE FROM ${table} r USING expired WHERE r.${pkCol} = expired.${pkCol}
@@ -296,7 +296,7 @@ export function createReplay(client, options = {}) {
 			), raised AS (
 				UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 				  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-				        JOIN locked l ON l.topic = r.topic GROUP BY r.topic) gone
+				        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
 				 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 			) SELECT 1 FROM removed_replay`, [ttl, limit]);
 			if (count < limit) break;
@@ -795,19 +795,26 @@ export function createReplay(client, options = {}) {
 						text: `WITH input AS (
 							SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[])
 							  WITH ORDINALITY AS t(topic, event, data, user_id, epoch, ord)
-						), counts AS (
-							SELECT topic, COUNT(*)::bigint AS n, min(epoch) AS epoch FROM input GROUP BY topic
+						), counts AS MATERIALIZED (
+							SELECT topic, COUNT(*)::bigint AS n, min(epoch) AS epoch
+							  FROM input GROUP BY topic ORDER BY topic
+						), locked AS MATERIALIZED (
+							SELECT s.topic FROM ${seqTable} s
+							  JOIN counts c ON c.topic = s.topic
+							 ORDER BY s.topic FOR NO KEY UPDATE
 						), updated AS (
 							UPDATE ${seqTable} s SET seq = ${table}_next_seq(s.seq, s.caller_floor, NULL, c.n), last_used_at = now(),
 							       epoch = CASE WHEN s.vacant_until <= now() THEN CASE WHEN s.epoch = c.epoch THEN c.epoch % 4294967295 + 1 ELSE c.epoch END ELSE s.epoch END,
 							       vacant_until = NULL
 							  FROM counts c
+							  JOIN locked l ON l.topic = c.topic
 							 WHERE s.topic = c.topic
 							RETURNING s.topic, s.seq AS new_high, s.epoch, (s.seq = c.n) AS created
 						), inserted AS (
 							INSERT INTO ${seqTable} (topic, seq, epoch)
 							SELECT c.topic, c.n, c.epoch FROM counts c
 							 WHERE NOT EXISTS (SELECT 1 FROM updated u WHERE u.topic = c.topic)
+							 ORDER BY c.topic
 							ON CONFLICT (topic)
 							  DO UPDATE SET seq = ${table}_next_seq(${seqTable}.seq, ${seqTable}.caller_floor, NULL, EXCLUDED.seq), last_used_at = now(),
 							                epoch = CASE WHEN ${seqTable}.vacant_until <= now() THEN CASE WHEN ${seqTable}.epoch = EXCLUDED.epoch THEN EXCLUDED.epoch % 4294967295 + 1 ELSE EXCLUDED.epoch END ELSE ${seqTable}.epoch END,
@@ -1110,14 +1117,17 @@ export function createReplay(client, options = {}) {
 				// required because the default `client.query()` may check out a
 				// different connection per call.
 				await withTransaction(client, async (tx) => {
-					// Lock/delete every seq-counter row FIRST - the same row a
-					// publish's UPDATE contends on. Deleting the data first left the
-					// counter unlocked, so a publish could interleave between the two
-					// deletes, bump the old counter, and persist a row whose seq the
-					// post-clear numbering then re-issues (a duplicate (topic, seq)).
-					// Holding the counter locks for the rest of the transaction
-					// serializes any concurrent publish behind COMMIT.
-					await tx.query(`DELETE FROM ${seqTable}`);
+					// Lock/delete every seq-counter row FIRST in deterministic topic
+					// order - the same order used by `publishBatch` and `purgeUser`.
+					// Deleting the data first left the counter unlocked, so a publish
+					// could interleave between the two deletes, bump the old counter,
+					// and persist a row whose seq the post-clear numbering then
+					// re-issues (a duplicate (topic, seq)). Holding the counter locks
+					// for the rest of the transaction serializes any concurrent
+					// publish behind COMMIT.
+					await tx.query(`WITH locked AS MATERIALIZED (
+						SELECT topic FROM ${seqTable} ORDER BY topic FOR UPDATE
+					) DELETE FROM ${seqTable} s USING locked l WHERE s.topic = l.topic`);
 					await tx.query(`DELETE FROM ${table}`);
 				});
 			});
