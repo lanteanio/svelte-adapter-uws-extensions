@@ -14,7 +14,7 @@ const quiet = { table: TABLE, recoveryInterval: 0, cleanupInterval: 0, dispatchI
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const forgetIdentity = (input) => input?.owner ?? null;
 
-let client;
+let client, strict;
 const runners = [];
 function runner(options = {}, pg = client) {
 	const r = createTaskRunner(pg, { ...quiet, ...options });
@@ -30,8 +30,14 @@ async function waitFor(check, timeout = 5000) {
 	}
 }
 
+async function blockedBy(holder) {
+	const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND $1::int=ANY(pg_blocking_pids(pid))", [holder]);
+	return rows[0]?.pid;
+}
+
 beforeAll(() => {
 	client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+	strict = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { options: '-c default_transaction_isolation=repeatable\\ read' } });
 });
 beforeEach(async () => {
 	while (runners.length) runners.pop().destroy();
@@ -43,7 +49,7 @@ afterAll(async () => {
 	while (runners.length) runners.pop().destroy();
 	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}`);
 	await forgetFixtureMigrations(client, [TABLE]);
-	await client.end();
+	await Promise.all([client.end(), strict.end()]);
 });
 
 describe('postgres tasks enqueueOnce (integration)', () => {
@@ -80,6 +86,28 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 		const { rows } = await client.query(`SELECT input FROM ${RECEIPTS} WHERE scope = $1`, [JSON.stringify(['t1', 'a', 'same'])]);
 		expect(rows).toEqual([{ input: '{"a":1,"b":2}' }]);
 		expect(await count(TABLE)).toBe(4);
+	});
+
+	it('starts a new receipt lifetime after the capacity lock wait', async () => {
+		const r = runner(), ttl = 50;
+		await r.ready();
+		const blocker = await client.connect();
+		let pending, beforeRelease;
+		try {
+			await blocker.query('BEGIN');
+			const { rows: [holder] } = await blocker.query("SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(hashtextextended('svti:tasks:pending:' || $1::regclass::oid::text,0))", [TABLE]);
+			pending = r.enqueueOnce('send', { tenantId: null, idempotencyKey: 'waited', dedupTtlMs: ttl });
+			await waitFor(() => blockedBy(holder.pid));
+			await wait(ttl + 20);
+			beforeRelease = Number((await blocker.query('SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')).rows[0].ms);
+		} finally {
+			try { await blocker.query('ROLLBACK'); }
+			finally { blocker.release(); }
+			await Promise.allSettled([pending]);
+		}
+		const receipt = await pending;
+		expect(receipt.dedupExpiresAt).toBeGreaterThanOrEqual(beforeRelease + ttl);
+		expect(await count(TABLE)).toBe(1);
 	});
 
 	it('rolls back the receipt when the task insert fails in the same statement', async () => {
@@ -196,8 +224,11 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 		expect(await count(TABLE)).toBe(4);
 	});
 
-	it('erases receipts with task rows and lets an insertion in flight commit before the erasure reads', async () => {
+	it('erases an in-flight producer and its charge under a repeatable-read default', async () => {
 		const r = runner({ forgetIdentity });
+		const eraser = runner({ forgetIdentity, autoMigrate: false }, strict);
+		expect((await strict.query('SHOW default_transaction_isolation')).rows[0].default_transaction_isolation).toBe('repeatable read');
+		await eraser.ready();
 		const submission = { tenantId: 'ta', idempotencyKey: 'k', input: { owner: { tenantId: 'ta', userId: 'u' } } };
 		const other = await r.enqueueOnce('send', { tenantId: 'tb', idempotencyKey: 'k', input: { owner: { tenantId: 'tb', userId: 'u' } } });
 		const blocker = await client.connect();
@@ -207,17 +238,19 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			// An uncommitted insert of the same scope holds the enqueue after it took its shared identity lock.
 			await blocker.query(`INSERT INTO ${RECEIPTS} (scope, svti_tasks_id, input, created_at, dedup_expires_at) VALUES ($1, gen_random_uuid(), 'null', 1, 2)`, [JSON.stringify(['ta', 'send', 'k'])]);
 			enqueued = r.enqueueOnce('send', submission);
-			await waitFor(async () => (await client.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH gate AS MATERIALIZED%' AND pid <> pg_backend_pid()`)).rows.length > 0);
-			let settled = false;
-			purged = r.purgeUser('ta', 'u').finally(() => { settled = true; });
-			await wait(200);
-			expect(settled).toBe(false);
-			await blocker.query('ROLLBACK');
+			const holderPid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+			let producerPid;
+			await waitFor(async () => Boolean(producerPid = await blockedBy(holderPid)));
+			purged = eraser.purgeUser('ta', 'u');
+			await waitFor(() => blockedBy(producerPid));
 		} finally {
-			blocker.release();
+			try { await blocker.query('ROLLBACK'); }
+			finally { blocker.release(); }
+			await Promise.allSettled([enqueued, purged]);
 		}
 		const receipt = await enqueued;
 		expect(await purged).toBe(2);
+		expect(await eraser.pendingStats()).toMatchObject({ pending: 1, inputBytes: Buffer.byteLength(JSON.stringify({ owner: { tenantId: 'tb', userId: 'u' } })) });
 		expect(await r.lookupEnqueueReceipt('send', { tenantId: 'ta', idempotencyKey: 'k' })).toBeNull();
 		expect((await client.query(`SELECT 1 FROM ${TABLE} WHERE svti_tasks_id = $1`, [receipt.taskId])).rows).toEqual([]);
 		expect(await r.lookupEnqueueReceipt('send', { tenantId: 'tb', idempotencyKey: 'k' })).toEqual(other);

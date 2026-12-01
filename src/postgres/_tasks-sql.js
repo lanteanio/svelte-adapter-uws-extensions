@@ -467,10 +467,11 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	 * a failure of either insert rolls back both. Concurrent producers of one
 	 * scope serialize on the receipts primary key. An expired receipt is
 	 * replaced in place by the ON CONFLICT update under the same row lock.
-	 * Times are database epoch milliseconds from the statement's now().
+	 * Receipt lifetimes start when the admission statement runs after the producer locks.
 	 */
 	const receipts = table + '_receipts';
 	const NOW_MS = 'floor(extract(epoch FROM now()) * 1000)::bigint';
+	const ADMISSION_MS = 'floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint';
 
 	async function insertReceiptTask(scope, taskId, name, encodedInput, idempotencyKey, requestId, stamp, traceContext, ttlMs) {
 		const fenced = stamp.version === 1 && stamp.userId !== null;
@@ -482,7 +483,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			text: `WITH ${gate}, receipt AS (
 			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
 			         SELECT $1::text, $2::uuid, $3::text, $4::integer, $5::text, $6::text, c.now_ms, c.now_ms + $7::bigint
-			           FROM (SELECT ${NOW_MS} AS now_ms) AS c
+			           FROM (SELECT ${ADMISSION_MS} AS now_ms) AS c
 			          WHERE (SELECT refused IS NULL FROM gate)
 			         ON CONFLICT (scope) DO UPDATE
 			            SET svti_tasks_id = EXCLUDED.svti_tasks_id, input = EXCLUDED.input,
@@ -499,7 +500,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			       )
 			       SELECT svti_tasks_id AS id, dedup_expires_at::text AS expires, NULL::text AS refused FROM receipt
 			       UNION ALL SELECT NULL::uuid, NULL::text, gate.refused FROM gate WHERE gate.refused IS NOT NULL
-			         AND (gate.refused='missing' OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope=$1 AND dedup_expires_at > ${NOW_MS}))`,
+			         AND (gate.refused='missing' OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope=$1 AND dedup_expires_at > ${ADMISSION_MS}))`,
 			values
 		}, stamp);
 		const row = res.rows[0];
@@ -774,7 +775,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 				values: [table, JSON.stringify([identity.tenantId, identity.userId])]
 			});
 			return deleteIdentityRows(tx, identity, untenanted);
-		});
+		}, { isolation: 'read committed' });
 	}
 
 	async function deleteIdentityRows(tx, identity, untenanted) {
