@@ -8,11 +8,13 @@ export const ERASE_FIELD = '\0cursor.erase:';
 export const ERASE_SCRIPT = `
 -- CURSOR_ERASE_V1
 local field, marker, subject = ARGV[1], ARGV[2], ARGV[3]
+local activation = ARGV[13]
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
 local receipt = prior and cjson.decode(prior)
 if ARGV[5] ~= '' then
   if prior ~= ARGV[5] then return 0 end
+  activation = receipt.activation or ''
   -- A replacement after an acknowledged HDEL owns this field now.
   if receipt.state == 'deleted' and value then
     redis.call('HDEL', KEYS[1], marker)
@@ -25,15 +27,16 @@ if value then
   if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
   local ok, entry = pcall(cjson.decode, value)
   if not ok or type(entry) ~= 'table' then return -1 end
+  if type(entry.activation) == 'number' then activation = tostring(entry.activation) end
   local user = entry.user
   if user ~= ARGV[6] and not (type(user) == 'table' and (user.id == ARGV[6] or user.userId == ARGV[6])) then
     if ARGV[5] ~= '' then redis.call('HDEL', KEYS[1], marker) end
     return 0
   end
-elseif ARGV[5] == '' and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.subject == subject)) then
+elseif ARGV[5] == '' and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.subject == subject and (activation == '' or receipt.activation == activation))) then
   return 0
 end
-local state = {subject=subject, nonce=ARGV[12], state='prepared', ts=ARGV[8]}
+local state = {subject=subject, activation=activation, nonce=ARGV[12], state='prepared', ts=ARGV[8]}
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
 if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[9]) * 1000) end
 redis.call('HDEL', KEYS[1], field)

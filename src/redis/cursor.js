@@ -253,6 +253,7 @@ export function createCursor(client, options = {}) {
 	} = resolveCursorOptions(options);
 
 	const instanceId = randomBytes(8).toString('hex');
+	let nextActivation = 0;
 	const redis = client.redis;
 	const channel = client.key('cursor:events');
 
@@ -477,7 +478,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, timer: any, lastSentPos?: { x: number, y: number }, settleTimer?: any }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, lastSentPos?: { x: number, y: number }, settleTimer?: any }>>}
 	 */
 	const topics = new Map();
 
@@ -608,7 +609,7 @@ export function createCursor(client, options = {}) {
 			forgetPosition(parsed.topic, field, state);
 		}
 		if (!hasLocalInterest(parsed.topic, platform)) return;
-		roster.record(parsed.topic, parsed.event, parsed.payload);
+		roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
 		// Receiver-side coalescing for high-frequency cursor-position
 		// events. UPDATE / BULK enqueue into the local topic's
 		// inboundDirty map so the NEXT local flush emits one combined
@@ -655,11 +656,12 @@ export function createCursor(client, options = {}) {
 		cursorTtl,
 		snapshotIntervalMs,
 		activeTopics,
+		activationOf: (topic, field) => topics.get(topic)?.get(field)?.activation,
 		mergeRoster: roster.merge,
 		restoreLocal(platform) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
 				queueSnapshot(topic, key, entry.user, entry.data);
-				emitJoin(topic, key, entry.user, platform);
+				emitJoin(topic, key, entry.user, platform, entry.activation);
 			}
 			redisIo.flushSnapshot();
 		},
@@ -1171,6 +1173,13 @@ export function createCursor(client, options = {}) {
 				topics.set(topic, topicMap);
 			}
 
+			let entry = topicMap.get(state.key);
+			const nowTs = monotonicNow();
+			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
+			if (!entry) {
+				entry = { user: state.user, data, activation: ++nextActivation, lastBroadcast: 0, timer: null };
+				topicMap.set(state.key, entry);
+			}
 			if (isFirstOnTopic) {
 				// Tell the mover which roster key is its own BEFORE the join
 				// broadcast announces that key to everyone (the mover included),
@@ -1183,18 +1192,8 @@ export function createCursor(client, options = {}) {
 				// merge ignores it as an unknown event. `state.topics` is the
 				// once-per-(ws, topic) gate, the same one that gates the join.
 				emitTo(ws, '__cursor:' + topic, EVENTS.YOU, { key: state.key }, platform);
-				emitJoin(topic, state.key, state.user, platform);
 			}
-
-			let entry = topicMap.get(state.key);
-			const nowTs = monotonicNow();
-			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
-			if (rejoining) emitJoin(topic, state.key, state.user, platform);
-
-			if (!entry) {
-				entry = { user: state.user, data, lastBroadcast: 0, timer: null };
-				topicMap.set(state.key, entry);
-			}
+			if (isFirstOnTopic || rejoining) emitJoin(topic, state.key, state.user, platform, entry.activation);
 
 			// Jitter filter: drop a sub-threshold wobble before it reaches the
 			// flush scheduler (and before any cross-instance relay). Measured
@@ -1532,7 +1531,7 @@ export function createCursor(client, options = {}) {
 		 * each topic hash, and matches the userId against `value.user` (the
 		 * select() output): a bare string equal to the userId, or an object whose
 		 * `id`/`userId` equals it. Matched fields are HDELeted and a REMOVE is
-		 * broadcast (via removeKeysBatch, cluster-correct) so subscribers drop the
+		 * broadcast atomically on their Redis slot so subscribers drop the
 		 * cursor. A select() output that does not surface the userId as a string or
 		 * an id/userId field is not addressable here (document your select shape).
 		 * A tenant matches only `@t/<tenantId>/` topics; null matches only
@@ -1559,12 +1558,12 @@ export function createCursor(client, options = {}) {
 				if (!evidence.receipt) forgetPosition(topic, field, states.get(field));
 			};
 			// A mover waiting for its first tick may have no Redis field yet.
-			roster.visitKnown((topic, field, user) => {
-				if (topicInTenant(tenantId, topic) && matches(user)) selectField(topic, field, { local: true });
+			roster.visitKnown((topic, field, user, activation) => {
+				if (topicInTenant(tenantId, topic) && matches(user)) selectField(topic, field, { local: true, activation });
 			});
 			for (const [topic, entries] of topics) {
 				if (!topicInTenant(tenantId, topic)) continue;
-				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field, { local: true });
+				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field, { local: true, activation: entry.activation });
 			}
 			const subject = createHash('sha256').update(JSON.stringify([tenantId, userId])).digest('hex');
 			let incomplete = false;

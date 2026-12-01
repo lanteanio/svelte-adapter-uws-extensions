@@ -88,6 +88,35 @@ describe('cursor erasure notifications', () => {
 		expect(await retry.purgeUser(null, 'erased')).toBe(0);
 	});
 
+	it.each(['origin', 'peer'])('erases a fresh move before its snapshot from the %s worker', async who => {
+		const client = mockRedisClient(); clients.push(client);
+		const make = () => {
+			const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 16, snapshotIntervalMs: 1000 });
+			trackers.push(tracker);
+			return tracker;
+		};
+		const origin = make(), peer = make(), p = mockPlatform(), q = mockPlatform();
+		const ws = mockWs({ id: 'mover' });
+		await origin.attach(ws, 'room', p);
+		await peer.attach(mockWs({ id: 'observer' }), 'room', q);
+		const eraser = who === 'origin' ? origin : peer;
+		for (const x of [1, 2]) {
+			origin.update(ws, 'room', { x }, p);
+			await vi.advanceTimersByTimeAsync(0);
+			const key = p.sent.find(frame => frame.event === 'you').data.key;
+			expect(await client.redis.hget(client.key('cursor:{room}'), key)).toBeNull();
+			expect(await eraser.purgeUser(null, 'mover')).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+			for (const platform of [p, q]) {
+				expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === key)).toHaveLength(1);
+				platform.reset();
+			}
+		}
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(await origin.list('room')).toEqual([]);
+		expect(await eraser.purgeUser(null, 'mover')).toBe(0);
+	});
+
 	it('keeps a replacement occupant when a delayed receipt is retried', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const tracker = createCursor(client, { binary: false }); trackers.push(tracker);

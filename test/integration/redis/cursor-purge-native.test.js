@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { ERASE_FIELD, ERASE_SCRIPT } from '../../../src/redis/cursor/erase.js';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
@@ -65,4 +66,23 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	await waitFor(() => removed(observer).length && removed(remote).length, 'erasure on both native observers');
 	expect(removed(observer)).toHaveLength(1); expect(removed(remote)).toHaveLength(1);
 	expect(await localClient.redis.hget(localClient.key('cursor:{' + topic + '}'), key)).toBeNull();
+});
+
+it('retries an interrupted removal exactly once from two workers on the real backend', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const topic = 'receipt', field = 'fixture:1', key = client.key('cursor:{' + topic + '}');
+	const user = 'fixture-user', subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
+	const value = JSON.stringify({ user, data: { x: 1 }, activation: 1, ts: Date.now() });
+	await client.redis.hset(key, field, value);
+	// Simulate failure after HDEL on the real Lua engine. Earlier Redis writes survive.
+	const interrupted = ERASE_SCRIPT.replace("redis.call('PUBLISH', ARGV[10], ARGV[11])", "error('injected publish refusal')");
+	expect(interrupted).not.toBe(ERASE_SCRIPT);
+	await expect(client.redis.eval(interrupted, 1, key, field, ERASE_FIELD + field, subject,
+		value, '', user, '0', String(Date.now()), 60, client.key('cursor:events'), '{}', randomUUID(), '1')
+	).rejects.toThrow('injected publish refusal');
+	expect(await client.redis.hget(key, field)).toBeNull();
+	const make = () => { const tracker = createCursor(client); trackers.push(tracker); return tracker; };
+	const results = await Promise.all([make().purgeUser(null, user), make().purgeUser(null, user)]);
+	expect(results.sort()).toEqual([0, 1]);
+	expect(await make().purgeUser(null, user)).toBe(0);
 });

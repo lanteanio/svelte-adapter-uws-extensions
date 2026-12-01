@@ -18,6 +18,21 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Redis cursor erasure receipts
+
+Cursor hashes now store a movement generation on newly written positions and
+reserve fields beginning with a NUL byte followed by `cursor.erase:` for
+erasure receipts. The public roster and `list()` omit these fields. A receipt
+holds a digest of the tenant and user, an operation identifier, the movement
+generation, a timestamp and the removal state. It contains no position or user
+projection. The cursor TTL and the ordinary stale-field cleanup age it out.
+
+After a partial Redis failure, retry `purgeUser` for the same tenant and user.
+The error's `removed` count identifies how many removals that call confirmed.
+Upgrade all cursor workers for immediate cancellation of queued movements on
+every replica. Older workers can still flush a position they queued before
+another worker erased it.
+
 ## PostgreSQL task list errors
 
 A failed task returned by `tasks.list()` exposes its error name, message, scalar code and any boolean flags for truncation or serialization failure. To read the stored diagnostic stack in an operator view, pass `includeStack: true`. The same option returns a saved cause when the runner used `serializeErrorCause: true`. Existing rows support both views.

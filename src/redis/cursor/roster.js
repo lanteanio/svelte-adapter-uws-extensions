@@ -48,26 +48,29 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		timer = setTimer(prune, ttlMs);
 		timer?.unref?.();
 	}
-	function recordOne(item, event, entries, ts) {
+	function recordOne(item, event, entries, ts, activation) {
 		if (!item || typeof item.key !== 'string') return;
 		let entry = entries.get(item.key);
 		if (!entry) entries.set(item.key, entry = {});
 		entry.removed = event === EVENTS.REMOVE;
 		if (entry.removed) { delete entry.user; delete entry.data; }
-		if (event === EVENTS.JOIN) entry.user = item.user;
+		if (event === EVENTS.JOIN) {
+			entry.user = item.user;
+			entry.activation = Number.isSafeInteger(activation) && activation > 0 ? activation : undefined;
+		}
 		if (event === EVENTS.UPDATE || event === EVENTS.BULK) entry.data = item.data;
 		entry.ts = ts;
 		entry.version = ++version;
 	}
-	function record(topic, event, payload) {
+	function record(topic, event, payload, activation = undefined) {
 		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE) return;
 		if (event === EVENTS.BULK && !Array.isArray(payload)) return;
 		let entries = live.get(topic);
 		if (!entries) live.set(topic, entries = new Map());
 		const ts = monotonicNow();
 
-		if (event === EVENTS.BULK) for (const item of payload) recordOne(item, event, entries, ts);
-		else recordOne(payload, event, entries, ts);
+		if (event === EVENTS.BULK) for (const item of payload) recordOne(item, event, entries, ts, undefined);
+		else recordOne(payload, event, entries, ts, activation);
 		arm();
 	}
 	function merge(topic, all, platform) {
@@ -135,7 +138,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 	function visitKnown(visit) {
 		const cutoff = monotonicNow() - ttlMs;
 		for (const [topic, entries] of live) for (const [key, entry] of entries) {
-			if (!entry.removed && entry.ts >= cutoff && 'user' in entry) visit(topic, key, entry.user);
+			if (!entry.removed && entry.ts >= cutoff && 'user' in entry) visit(topic, key, entry.user, entry.activation);
 		}
 	}
 	return { record, merge, visitKnown, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };

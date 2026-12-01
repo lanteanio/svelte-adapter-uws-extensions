@@ -709,7 +709,7 @@
 					"template": "cursor:{<topic>}"
 				}
 			],
-			"notes": "Transient cursor positions may contain user metadata; rebuild from live publishers."
+			"notes": "Transient cursor positions may contain user metadata. Rebuild them from live publishers. The hash also holds short-lived erasure receipts in reserved fields. Each receipt contains a tenant/user digest, activation number, operation identifier, state and timestamp."
 		},
 		{
 			"id": "groups",

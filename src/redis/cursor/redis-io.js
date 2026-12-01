@@ -15,6 +15,7 @@
  */
 
 import Redis from 'ioredis';
+import { MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
 import { randomUuid, microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
@@ -58,7 +59,7 @@ const SUBSCRIBE_RETRY_MAX_MS = 30000;
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf: Function,
  *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -74,6 +75,7 @@ export function createRedisIo({
 	snapshotIntervalMs,
 	activeTopics,
 	mergeRoster,
+	activationOf,
 	restoreLocal,
 	watchedTopics,
 	recoverTopic,
@@ -83,11 +85,14 @@ export function createRedisIo({
 }) {
 	const cursorTtlMs = cursorTtl * 1000;
 	const erasureEchoes = new Map();
+	const unconfirmedEchoes = new Set();
 	function finishErasure(id, delivered) {
 		const pending = erasureEchoes.get(id);
 		if (!pending) return;
 		erasureEchoes.delete(id);
+		unconfirmedEchoes.delete(id);
 		clearTimer(pending.timer);
+		pending.delivered = delivered;
 		if (delivered && activePlatform) queueRemove(pending.topic, pending.key, activePlatform);
 	}
 
@@ -101,7 +106,7 @@ export function createRedisIo({
 	 * `snapshotIntervalMs` timer into a single `pipe.hset(topic, f1, v1, ...)`
 	 * per topic per tick. The broadcast/relay path queues entries here but
 	 * does not await the write.
-	 * @type {Map<string, Map<string, { user: any, data: any }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, activation: number }>>}
 	 */
 	let redisPending = new Map();
 
@@ -372,7 +377,7 @@ export function createRedisIo({
 			const ts = wallEpoch();
 			const args = [];
 			for (const [field, entry] of entries) {
-				try { args.push(field, JSON.stringify({ user: entry.user, data: entry.data, ts })); }
+				try { args.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts })); }
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
 			}
 			if (args.length === 0) return;
@@ -402,10 +407,11 @@ export function createRedisIo({
 	}
 
 	function queueSnapshot(topic, key, user, data) {
+		const activation = activationOf(topic, key);
 		if (snapshotIntervalMs === 0) {
 			if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; } }
 			let value;
-			try { value = JSON.stringify({ user, data, ts: wallEpoch() }); } catch { inputDropped('serialization_failed', 'snapshot_write'); return; }
+			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { inputDropped('serialization_failed', 'snapshot_write'); return; }
 			const pipe = redis.pipeline();
 			pipe.hset(hashKey(topic), key, value);
 			pipe.expire(hashKey(topic), cursorTtl);
@@ -417,7 +423,7 @@ export function createRedisIo({
 			topicPending = new Map();
 			redisPending.set(topic, topicPending);
 		}
-		topicPending.set(key, { user, data });
+		topicPending.set(key, { user, data, activation });
 	}
 
 	// A snapshot write fails when Redis refuses any of its commands, not only
@@ -515,10 +521,10 @@ export function createRedisIo({
 		});
 	}
 
-	function relay(topic, event, payload) {
+	function relay(topic, event, payload, activation = undefined) {
 		const move = clustered && event === EVENTS.UPDATE && typeof payload?.key === 'string';
 		let msg;
-		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload }); }
+		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload, activation }); }
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
 		const publish = (msg) => {
 			if (disposed) return;
@@ -591,23 +597,28 @@ export function createRedisIo({
 		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key }, eraseId });
 		// The subscriber may confirm a committed removal even if the command
 		// connection loses its reply. Either confirmation wakes local observers once.
-		const pending = { topic, key, timer: null };
+		const pending = { topic, key, timer: null, delivered: false };
 		erasureEchoes.set(eraseId, pending);
 		try {
 			const result = Number(await evalCached(redis, ERASE_SCRIPT, 1, hashKey(topic),
 				key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
-				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId));
+				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId, String(selected.activation ?? '')));
 			finishErasure(eraseId, result === 1);
 			b?.success();
 			return result;
 		} catch (error) {
 			if (erasureEchoes.has(eraseId)) {
+				// Keep a bounded window for a subscriber acknowledgement after a lost reply.
+				if (unconfirmedEchoes.size >= MAX_REDIS_QUEUED_COMMANDS) {
+					finishErasure(unconfirmedEchoes.values().next().value, false);
+				}
+				unconfirmedEchoes.add(eraseId);
 				pending.timer = setTimer(() => finishErasure(eraseId, false), Math.min(cursorTtlMs, 30_000));
 				pending.timer?.unref?.();
 			}
 			inputDropped('redis_failure', 'remove');
 			b?.failure(error);
-			return -1;
+			return pending.delivered ? 1 : -1;
 		}
 	}
 
@@ -655,6 +666,7 @@ export function createRedisIo({
 	function dispose() {
 		for (const pending of erasureEchoes.values()) clearTimer(pending.timer);
 		erasureEchoes.clear();
+	unconfirmedEchoes.clear();
 		flushClusterMoves();
 		for (const parked of parkedByTopic.values()) {
 			for (const entry of parked) entry.message = null;

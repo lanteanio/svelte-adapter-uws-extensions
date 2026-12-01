@@ -1600,12 +1600,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		// Rate limit Lua script simulation
 		// Published test helpers keep the built-in storage scripts available
 		// when the development Lua interpreter is absent.
-		function evalCursorErase([key, field, marker, subject, expected, retry, userId, local, ts, ttl, channel, message, nonce]) {
+		function evalCursorErase([key, field, marker, subject, expected, retry, userId, local, ts, ttl, channel, message, nonce, activation]) {
 			const value = commands.hget(key, field);
 			const prior = commands.hget(key, marker);
 			const receipt = prior && JSON.parse(prior);
 			if (retry) {
 				if (retry !== prior) return 0;
+				activation = receipt.activation ?? '';
 				if (receipt.state === 'deleted' && value !== null) { commands.hdel(key, marker); return 0; }
 			} else if (receipt && receipt.state !== 'done') return -1;
 			if (value !== null) {
@@ -1613,13 +1614,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				let entry;
 				try { entry = JSON.parse(value); } catch { return -1; }
 				if (!entry || typeof entry !== 'object') return -1;
+				if (typeof entry.activation === 'number') activation = String(entry.activation);
 				const user = entry.user;
 				if (user !== userId && user?.id !== userId && user?.userId !== userId) {
 					if (retry) commands.hdel(key, marker);
 					return 0;
 				}
-			} else if (!retry && (local !== '1' || expected || receipt?.subject === subject)) return 0;
-			const save = state => commands.hset(key, marker, JSON.stringify({ subject, nonce, state, ts }));
+			} else if (!retry && (local !== '1' || expected || (receipt?.subject === subject && (!activation || receipt.activation === activation)))) return 0;
+			const save = state => commands.hset(key, marker, JSON.stringify({ subject, activation, nonce, state, ts }));
 			save('prepared');
 			if (commands.pttl(key) < 0) commands.pexpire(key, Number(ttl) * 1000);
 			commands.hdel(key, field);
