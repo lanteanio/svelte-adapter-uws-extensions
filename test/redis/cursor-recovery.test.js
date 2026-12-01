@@ -215,7 +215,7 @@ describe('cursor relay recovery', () => {
 		await flush();
 		await vi.advanceTimersByTimeAsync(21);
 		const rows = Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value));
-		expect(rows).toEqual([{ user: { id: 'local' }, data: { x: 2 }, ts: expect.any(Number) }]);
+		expect(rows).toEqual([{ user: { id: 'local' }, data: { x: 2 }, activation: 1, ts: expect.any(Number) }]);
 		expect(publishes.mock.calls.map(([, value]) => JSON.parse(value)).some(frame => frame.event === 'join' && frame.payload.user.id === 'local')).toBe(true);
 	});
 

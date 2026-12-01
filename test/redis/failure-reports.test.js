@@ -1,3 +1,5 @@
+import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
+import { ERASE_FIELD } from '../../src/redis/cursor/erase.js';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -2538,26 +2540,28 @@ describe('a command Redis refuses inside a batch is a failed command', () => {
 		try {
 			const entry = JSON.stringify({ user: 'u1', data: { x: 1 }, ts: Date.now() });
 			await client.redis.hset(client.key('cursor:{room}'), 'other:c1', entry);
-			const hdel = client.redis.hdel.bind(client.redis);
-			client.redis.hdel = async () => { throw readonly(); };
-			expect(await cursor.purgeUser(null, 'u1')).toBe(0);
-			client.redis.hdel = hdel;
+			const refusal = refuseEraseCommand(client, 'HDEL');
+			await expect(cursor.purgeUser(null, 'u1')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			expect(await client.redis.hget(client.key('cursor:{room}'), 'other:c1')).toBe(entry);
+			refusal.mockRestore();
 			expect(await cursor.purgeUser(null, 'u1')).toBe(1);
 		} finally {
 			cursor.destroy?.();
 		}
 	});
 
-	it('cursor erasure: a refused REMOVE publish fails the breaker but the erased cursor still counts', async () => {
+	it('cursor erasure: a refused REMOVE publication fails the breaker and leaves a retryable receipt', async () => {
 		const client = mockRedisClient('fr-cursor-erase-pub:');
 		const breaker = recordingBreaker();
 		const cursor = createCursor(client, { breaker });
 		try {
 			const entry = JSON.stringify({ user: 'u1', data: { x: 1 }, ts: Date.now() });
 			await client.redis.hset(client.key('cursor:{room}'), 'other:c1', entry);
-			client.redis.publish = async () => { throw noperm('channel'); };
-			expect(await cursor.purgeUser(null, 'u1')).toBe(1);
-			expect(await client.redis.hgetall(client.key('cursor:{room}'))).toEqual({});
+			refuseEraseCommand(client, 'PUBLISH');
+			await expect(cursor.purgeUser(null, 'u1')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			const key = client.key('cursor:{room}');
+			expect(await client.redis.hget(key, 'other:c1')).toBeNull();
+			expect(JSON.parse(await client.redis.hget(key, ERASE_FIELD + 'other:c1')).state).toBe('deleted');
 			expect(breaker.failure).toHaveBeenCalled();
 		} finally {
 			cursor.destroy?.();

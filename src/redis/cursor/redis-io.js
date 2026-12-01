@@ -59,7 +59,7 @@ const SUBSCRIBE_RETRY_MAX_MS = 30000;
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf?: Function,
  *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -407,7 +407,7 @@ export function createRedisIo({
 	}
 
 	function queueSnapshot(topic, key, user, data) {
-		const activation = activationOf(topic, key);
+		const activation = activationOf?.(topic, key);
 		if (snapshotIntervalMs === 0) {
 			if (b) { try { b.guard(); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; } }
 			let value;

@@ -47,7 +47,7 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	io = createRedisIo({ client, redis, channel, instanceId: 'publisher', cursorTtl: 1, activeTopics: new Set() });
 	const topics = ['left', 'right'];
 	for (const topic of topics) io.relay(topic, 'update', { key: 'socket' });
-	expect(await io.removeKeysBatch(topics, 'socket')).toBe(true);
+	expect(await io.removeKeysBatch(topics.map(topic => [topic, 'socket']))).toBe(true);
 	for (const topic of topics) io.relay(topic, 'join', { key: 'socket' });
 	for (const topic of topics) {
 		const messages = seen.filter(message => message.topic === topic);
@@ -57,7 +57,7 @@ it('routes moves and batched removals from each topic through the same Cluster s
 	}
 });
 
-it('erases on the writable Cluster master while subscribe is parked and keeps later and unrelated moves', async () => {
+it('removes a disconnected cursor on its Cluster master while subscribe is parked and keeps later and unrelated moves', async () => {
 	const client = mockRedisClient('test:');
 	const { redis } = client;
 	redis.nodes = () => [];
@@ -78,7 +78,7 @@ it('erases on the writable Cluster master while subscribe is parked and keeps la
 	io.relay('elsewhere', 'update', { key: 'gone', data: 'other room' });
 	await redis.hset(io.hashKey('room'), 'gone', 'stored');
 	let removed;
-	const erase = io.removeKeysBatch(['room'], 'gone').then(result => { removed = result; });
+	const erase = io.removeKeysBatch([['room', 'gone']]).then(result => { removed = result; });
 	try {
 		await flush();
 		expect(removed).toBe(true);

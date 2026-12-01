@@ -200,7 +200,7 @@ describe('cursor mover admission', () => {
 		await vi.advanceTimersByTimeAsync(32);
 		expect(positions(platform)).toEqual([0]);
 		expect((await tracker.list('room')).some(entry => entry.user.id === 'erased')).toBe(false);
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{room}'))).some(raw => JSON.parse(raw).user.id === 'erased')).toBe(false);
+		expect(Object.values(await client.redis.hgetall(client.key('cursor:{room}'))).some(raw => JSON.parse(raw).user?.id === 'erased')).toBe(false);
 	});
 
 	it('leaves topicThrottle: 0 synchronous and warns once about an explicit finite bound', async () => {

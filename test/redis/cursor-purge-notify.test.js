@@ -1,3 +1,4 @@
+import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -12,20 +13,6 @@ afterEach(async () => {
 	for (const client of clients.splice(0)) await client.quit();
 	releaseRuntimeClock(); vi.useRealTimers();
 });
-
-// Redis preserves writes before a failing Lua command. Run the same script
-// with just that command refused, so the retry observes the real receipt.
-function refuseEraseCommand(client, command) {
-	const original = client.redis.eval.bind(client.redis);
-	return vi.spyOn(client.redis, 'eval').mockImplementation((script, ...args) => {
-		if (script.includes('-- CURSOR_ERASE_V1')) {
-			const line = script.split('\n').find(statement => statement.startsWith("redis.call('" + command + "'"));
-			if (!line) throw new Error('erase command fixture is out of date');
-			script = script.replace(line, "error('command refused')");
-		}
-		return original(script, ...args);
-	});
-}
 
 describe('cursor erasure notifications', () => {
 	it.each(['local', 'peer', 'deferred', 'peer-deferred'])('notifies local and remote observers once when erasing a %s mover', async origin => {
