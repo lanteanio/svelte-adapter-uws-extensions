@@ -351,6 +351,10 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			client.close();
 			await close;
 			mock.close();
+			// A refused first payload reaches serialization. Only a transport
+			// abort arms the socket's pending drain and defers later calls.
+			const invalid = (p, ws) => p.sendCoalesced(ws, { key: 'first', topic: ROOM, event: 'x', data: Symbol('invalid') });
+			expect(await outcomeOf(() => invalid(platform, mock))).toEqual(await outcomeOf(() => invalid(local.platform, real)));
 			expect(sample(platform, mock)).toEqual(sample(local.platform, real));
 			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
 			expect(platform.sent).toHaveLength(4);

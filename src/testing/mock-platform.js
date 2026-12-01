@@ -104,6 +104,7 @@ export function mockPlatform() {
 	const pressureSubscribers = new Set();
 	const publishRateSubscribers = new Set();
 	const grants = new WeakMap();
+	const coalescedAwaitingDrain = new WeakSet();
 	const epochs = new Map();
 	const gameSequences = new Map();
 	let strictWireSubscribe = false;
@@ -450,13 +451,18 @@ export function mockPlatform() {
 		// `JSON.stringify` threw, or its own TypeError for anything else.
 		sendCoalesced(ws, payload) {
 			assertEnvelopeNames(payload?.topic, payload?.event);
-			if (ws?._closed) { p.closedWsAborts++; return; }
+			if (coalescedAwaitingDrain.has(ws)) return;
 			let json;
 			let failure;
 			try { json = JSON.stringify(payload.data ?? null); }
 			catch (err) { failure = err; }
 			if (typeof json !== 'string') {
 				throw isNativeError(failure) ? failure : new TypeError('sendCoalesced data has no JSON form');
+			}
+			if (ws?._closed) {
+				p.closedWsAborts++;
+				coalescedAwaitingDrain.add(ws);
+				return;
 			}
 			p.sentCoalesced.push({ ws, ...payload });
 		},
