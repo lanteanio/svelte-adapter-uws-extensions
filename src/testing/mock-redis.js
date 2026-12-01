@@ -2455,6 +2455,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			pruneExpiredString(args[0]);
 			if (!store.has(args[0])) {
 				r.del(args[1], args[2], args[3], args[4]);
+				if (replayVacantToken(args[5]) === undefined) r.del(args[5]);
 				return -2;
 			}
 			const expireAt = stringExpiry.get(args[0]);

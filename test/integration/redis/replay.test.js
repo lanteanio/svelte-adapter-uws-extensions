@@ -467,10 +467,14 @@ describeIntegration('redis replay (integration)', () => {
 				// ttl 600 s: 'aaa' published 10 s ago, 'zzz' 500 s ago.
 				await client.redis.set(client.key('replay:seq:{aaa}'), '3', 'PX', 590_000);
 				await client.redis.set(client.key('replay:seq:{zzz}'), '3', 'PX', 100_000);
+				await client.redis.set(client.key('replay:vacant:{lost-caller}'), 'f:7');
+				await client.redis.set(client.key('replay:vacant:{waiting}'), '27', 'EX', 30);
 				const r = createReplay(client, { storage, size: 5, maxTopics: 2, ttl: 600 });
 				await r.publish(platform, 'fresh', 'created', { id: 1 });
 				expect(await client.redis.exists(client.key('replay:epoch:{dead}'), client.key('replay:used:{dead}'))).toBe(0);
 				expect(await client.redis.zrange(client.key('replay:topics:{replay-topics}'), 0, -1)).not.toContain('dead');
+				expect(await client.redis.get(client.key('replay:vacant:{lost-caller}'))).toBeNull();
+				expect(await r.currentEpoch('waiting')).toBe(27);
 				expect(await r.seq('zzz')).toBe(0);
 				expect(await r.seq('aaa')).toBe(3);
 			});

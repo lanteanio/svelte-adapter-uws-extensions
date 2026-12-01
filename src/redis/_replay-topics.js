@@ -254,6 +254,8 @@ const SEED_PROBE_SCRIPT = `
 local pttl = redis.call('pttl', KEYS[1])
 if pttl == -2 then
   redis.call('unlink', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
+  local state = redis.call('get', KEYS[6])
+  if state and not tonumber(state) then redis.call('unlink', KEYS[6]) end
 end
 return pttl
 `;
@@ -455,6 +457,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	const registryKey = client.key('replay:topics:{replay-topics}');
 	const seqPrefix = client.key('replay:seq:{');
 	const epochPrefix = client.key('replay:epoch:{');
+	const statePrefix = client.key('replay:vacant:{');
 
 	const keys = {
 		seq: (topic) => client.key('replay:seq:{' + topic + '}'),
@@ -500,13 +503,14 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 					if (!key.endsWith('}')) continue;
 					if (key.startsWith(seqPrefix)) topics.add(key.slice(seqPrefix.length, -1));
 					else if (key.startsWith(epochPrefix)) topics.add(key.slice(epochPrefix.length, -1));
+					else if (key.startsWith(statePrefix)) topics.add(key.slice(statePrefix.length, -1));
 				}
 				const list = [...topics];
 				const pairs = [];
 				if (list.length > 0) {
 					const probe = evalCachedName(redis, SEED_PROBE_SCRIPT);
 					const results = await execMultiSlot(redis, list.map((t) =>
-						[probe, 5, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t)]));
+						[probe, 6, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t)]));
 					for (let i = 0; i < list.length; i++) {
 						const [err, pttl] = results[i];
 						if (err) throw err;
