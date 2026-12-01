@@ -237,7 +237,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			const head = prefix[1];
 			const rest = url.slice(head.length);
 			const safeRest = redactConnectionUrl(rest, undefined, true);
-			if (canStripLuaHeader(head, rest, safeRest, head.includes('Error compiling '))) {
+			if (canStripLuaHeader(head, rest, head.includes('Error compiling '), false)) {
 				return head + safeRest;
 			}
 		} else if (url.includes(', on @')) {
@@ -249,7 +249,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				const tail = url.slice(frame[0].length);
 				const safeDetail = redactConnectionUrl(detail, undefined, true);
 				const safeTail = tail.length > 0 ? redactConnectionUrl(tail, undefined, true) : '';
-				if (canStripLuaHeader(head, detail, safeDetail, false) && canSplitLuaTrailer(head, detail, trailer, tail, safeTail)) {
+				if (canStripLuaHeader(head, detail, false, true) && canSplitLuaTrailer(head, detail, trailer, tail, safeTail)) {
 					return head + safeDetail + trailer + safeTail;
 				}
 			}
@@ -259,7 +259,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				const head = fnPrefix[1];
 				const rest = url.slice(head.length);
 				const safeRest = redactConnectionUrl(rest, undefined, true);
-				if (canStripLuaHeader(head, rest, safeRest, false)) {
+				if (canStripLuaHeader(head, rest, false, false)) {
 					return head + safeRest;
 				}
 			}
@@ -330,8 +330,11 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				}
 				wordBeforeAt = lastAt;
 				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
-				separateAddress = scan.slice(wordBeforeAt, lastAt).includes(':');
-				mailHost = lastAt >= start && /^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
+				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
+				const word = lastAt > wordBeforeAt ? scan.slice(wordBeforeAt, lastAt) : '';
+				const wordColon = word.indexOf(':');
+				separateAddress = !earlierAt && wordColon !== -1 && wordColon + 1 < word.length;
+				mailHost = !earlierAt && wordColon === -1 && lastAt >= start && /^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
@@ -417,43 +420,18 @@ function isValidJsonContainer(text) {
 }
 
 /**
- * Verify that JSON-decoded redaction of `safeRest` did not leave any string
- * value with an unredacted bare `@` authority, query password, or open
- * password parameter that raw non-JSON scanning would have scrubbed.
- * @param {string} safeJson
- */
-function isSafeJsonLuaDetail(safeJson) {
-	const quotedRe = /"(?:[^"\\]|\\.)*"/g;
-	let match;
-	while ((match = quotedRe.exec(safeJson)) !== null) {
-		const value = JSON.parse(match[0]);
-		if (value.includes('@') && redactConnectionUrl('x: ' + value + 'h', undefined, true) !== 'x: ' + value + 'h') {
-			return false;
-		}
-		if (value.includes('?') || value.includes('&') || value.includes('=')) {
-			if (redactConnectionUrl('x://h/ ' + value, undefined, true) !== 'x://h/ ' + value) return false;
-			if (redactConnectionUrl('x://h/?a=1' + value, undefined, true) !== 'x://h/?a=1' + value) return false;
-			if (!value.endsWith('***') && redactConnectionUrl('x://h/ ' + value + 'x', undefined, true) !== 'x://h/ ' + value + 'x') {
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
-/**
- * Verify that stripping a colon-bearing Lua error header before `rest` cannot
- * expose a bare ioredis credential (`<secret>@host`, `@host?password=`) or a
- * query password that the header's own `@` marker would have activated.
+ * Verify that stripping a Lua error header before `rest` cannot expose a bare
+ * ioredis credential (`<secret>@host`, `@host?password=`), a query password
+ * that the header's own `@` marker would have activated, or any credential that
+ * raw non-JSON scanning would have scrubbed on a JSON-shaped detail.
  * @param {string} head
  * @param {string} rest
- * @param {string} safeRest
  * @param {boolean} isCompile
+ * @param {boolean} hasTrailer
  */
-function canStripLuaHeader(head, rest, safeRest, isCompile) {
+function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 	const isJson = isValidJsonContainer(rest);
-	if (isJson && !isSafeJsonLuaDetail(safeRest)) return false;
-	if (!head.includes(':')) return true;
+	const headColon = head.indexOf(':');
 	const scanRest = stripUrlControls(rest);
 	let authEnd = 0;
 	let lastAt = -1;
@@ -461,37 +439,58 @@ function canStripLuaHeader(head, rest, safeRest, isCompile) {
 		if (scanRest[authEnd] === '@') lastAt = authEnd;
 		authEnd++;
 	}
-	if (lastAt !== -1 && /[^\s/?#]/.test(scanRest[lastAt + 1] ?? '')) {
-		if (isJson) return false;
-		let wordBeforeAt = lastAt;
-		while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
-		const beforeWord = scanRest.slice(0, wordBeforeAt);
-		// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
-		// so multi-`@` passwords cannot impersonate an email or separate address.
-		const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
-		const separateAddress = !hasEarlierAt && scanRest.slice(wordBeforeAt, lastAt).includes(':');
-		const mailHost = !hasEarlierAt && lastAt > wordBeforeAt && /^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
-		const hasProseBefore = /\S/.test(beforeWord);
-		let compileNearAt = false;
-		if (isCompile) {
-			const nl = rest.search(/\r?\n/);
-			const firstLine = nl === -1 ? rest : rest.slice(0, nl);
-			const stackTail = nl === -1 ? '' : rest.slice(nl);
-			// Only allow closed-vocabulary Lua 5.1 compiler diagnostics before ` near '@'`,
-			// never arbitrary text that could carry a secret.
-			if (/^(?:unexpected symbol|syntax error|malformed number|unfinished (?:long )?(?:string|comment)|no loop to break|ambiguous syntax \(function call x new statement\)|cannot use '\.\.\.' outside a vararg function|'(?:<name>|<eof>|<number>|<string>|and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while|\.\.\.?|[^\w\s:@?])' expected(?: \(to close '(?:do|function|if|repeat|while|[(\[{])' at line \d+\))?) near '@'$/.test(firstLine)) {
-				if (stackTail.length === 0) {
-					compileNearAt = true;
-				} else {
-					const scanStack = stripUrlControls(stackTail);
-					const sep = scanStack.search(/[/?#]/);
-					compileNearAt = !(sep === -1 ? scanStack : scanStack.slice(0, sep)).includes('@');
-				}
+	if (isJson) {
+		// Validate the raw JSON bytes directly against the raw scanner so JSON
+		// decoding cannot hide bare colons, escapes, socket paths, or open queries.
+		if (redactConnectionUrl('_ ' + rest, undefined, true) !== '_ ' + rest) return false;
+		if (headColon !== -1) {
+			if (hasTrailer && lastAt !== -1) return false;
+			if (redactConnectionUrl('x: ' + rest, undefined, true) !== 'x: ' + rest) return false;
+			if (head.indexOf('@', headColon + 1) !== -1 && redactConnectionUrl('x://h/ ' + rest, undefined, true) !== 'x://h/ ' + rest) {
+				return false;
 			}
 		}
-		if (!(separateAddress || (mailHost && hasProseBefore) || compileNearAt)) return false;
+		return true;
 	}
-	if (!isJson && rest.includes('?') && redactConnectionUrl('x://h/ ' + rest, undefined, true).slice(7) !== redactConnectionUrl('_ ' + rest, undefined, true).slice(2)) {
+	if (headColon === -1) return true;
+	if (lastAt !== -1) {
+		if (!/[^\s/?#]/.test(scanRest[lastAt + 1] ?? '')) {
+			// A trailing `@` / `@ ` before a Lua trailer still reaches the
+			// trailer's `@chunk:line.` in the raw scanner, so never skip it.
+			if (hasTrailer) return false;
+		} else {
+			let wordBeforeAt = lastAt;
+			while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
+			const beforeWord = scanRest.slice(0, wordBeforeAt);
+			// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
+			// so multi-`@` passwords cannot impersonate an email or separate address.
+			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
+			const word = scanRest.slice(wordBeforeAt, lastAt);
+			const wordColon = word.indexOf(':');
+			const separateAddress = !hasEarlierAt && wordColon !== -1 && wordColon + 1 < word.length;
+			const mailHost = !hasEarlierAt && wordColon === -1 && lastAt > wordBeforeAt && /^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
+			const hasProseBefore = /\S/.test(beforeWord);
+			let compileNearAt = false;
+			if (isCompile) {
+				const nl = rest.search(/\r?\n/);
+				const firstLine = nl === -1 ? rest : rest.slice(0, nl);
+				const stackTail = nl === -1 ? '' : rest.slice(nl);
+				// Only allow closed-vocabulary Lua 5.1 compiler diagnostics before ` near '@'`,
+				// never arbitrary text that could carry a secret.
+				if (/^(?:unexpected symbol|syntax error|malformed number|unfinished (?:long )?(?:string|comment)|no loop to break|ambiguous syntax \(function call x new statement\)|cannot use '\.\.\.' outside a vararg function|'(?:<name>|<eof>|<number>|<string>|and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while|\.\.\.?|[^\w\s:@?])' expected(?: \(to close '(?:do|function|if|repeat|while|[(\[{])' at line \d+\))?) near '@'$/.test(firstLine)) {
+					if (stackTail.length === 0) {
+						compileNearAt = true;
+					} else {
+						const scanStack = stripUrlControls(stackTail);
+						const sep = scanStack.search(/[/?#]/);
+						compileNearAt = !(sep === -1 ? scanStack : scanStack.slice(0, sep)).includes('@');
+					}
+				}
+			}
+			if (!(separateAddress || (mailHost && hasProseBefore) || compileNearAt)) return false;
+		}
+	}
+	if (rest.includes('?') && redactConnectionUrl('x://h/ ' + rest, undefined, true).slice(7) !== redactConnectionUrl('_ ' + rest, undefined, true).slice(2)) {
 		return false;
 	}
 	return true;
@@ -578,7 +577,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		const firstSep = scanTail.search(/[/?#]/);
 		if ((firstSep === -1 ? scanTail : scanTail.slice(0, firstSep)).includes('@')) return false;
 		if (redactConnectionUrl('x://h/ ' + tail, undefined, true) !== 'x://h/ ' + safeTail) return false;
-		if (socketPath && redactConnectionUrl('/s ' + tail, undefined, true) !== '/s ' + safeTail) return false;
+		if (socketPath && (redactConnectionUrl('/s.' + tail, undefined, true) !== '/s.' + safeTail || redactConnectionUrl('/s ' + tail, undefined, true) !== '/s ' + safeTail)) return false;
 	}
 	return true;
 }
