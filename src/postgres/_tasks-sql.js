@@ -341,9 +341,9 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	async function pendingStats() {
 		const { rows } = await client.query({
 			name: 'tasks_pending_stats_' + table,
-			text: `SELECT records AS pending, input_bytes, coalesce((SELECT greatest(0, extract(epoch FROM statement_timestamp()-created_at))
+			text: `SELECT g.records-coalesce(d.records,0) AS pending, g.input_bytes-coalesce(d.input_bytes,0) AS input_bytes, coalesce((SELECT greatest(0, extract(epoch FROM statement_timestamp()-created_at))
 				FROM ${table} WHERE status='pending' ORDER BY created_at LIMIT 1),0) AS oldest_age
-				FROM ${table}_pending WHERE scope='g'`
+				FROM ${table}_pending g LEFT JOIN ${table}_pending d ON d.scope=pg_current_xact_id_if_assigned()::text || '/g' WHERE g.scope='g'`
 		});
 		if (!rows.length) throw new Error('postgres tasks: pending capacity accounting is missing');
 		return { pending: Number(rows[0].pending), inputBytes: Number(rows[0].input_bytes), oldestAgeSeconds: Number(rows[0].oldest_age) };
@@ -424,14 +424,17 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		const bound = value => add(value === Infinity ? null : value) + '::bigint';
 		const bytes = add(Buffer.byteLength(encodedInput)) + '::bigint';
 		return `gate AS MATERIALIZED (SELECT CASE WHEN g.scope IS NULL THEN 'missing'
-			WHEN g.records >= ${bound(capacity.maxPending)} THEN 'maxPending'
-			WHEN coalesce(t.records,0) >= ${bound(capacity.maxPendingPerTenant)} THEN 'maxPendingPerTenant'
-			WHEN u.records >= ${bound(capacity.maxPendingPerUser)} THEN 'maxPendingPerUser'
-			WHEN g.input_bytes > ${bound(capacity.maxPendingBytes)} - ${bytes} THEN 'maxPendingBytes'
+			WHEN g.records-coalesce(dg.records,0) >= ${bound(capacity.maxPending)} THEN 'maxPending'
+			WHEN coalesce(t.records,0)-coalesce(dt.records,0) >= ${bound(capacity.maxPendingPerTenant)} THEN 'maxPendingPerTenant'
+			WHEN u.records-coalesce(du.records,0) >= ${bound(capacity.maxPendingPerUser)} THEN 'maxPendingPerUser'
+			WHEN g.input_bytes-coalesce(dg.input_bytes,0) > ${bound(capacity.maxPendingBytes)} - ${bytes} THEN 'maxPendingBytes'
 			END AS refused FROM (SELECT 1) anchor
 			LEFT JOIN ${table}_pending g ON g.scope='g'
 			LEFT JOIN ${table}_pending t ON t.scope=${scope.tenant}
-			LEFT JOIN ${table}_pending u ON u.scope=${scope.user})`;
+			LEFT JOIN ${table}_pending u ON u.scope=${scope.user}
+			LEFT JOIN ${table}_pending dg ON dg.scope=pg_current_xact_id_if_assigned()::text || '/g'
+			LEFT JOIN ${table}_pending dt ON dt.scope=pg_current_xact_id_if_assigned()::text || '/' || t.scope
+			LEFT JOIN ${table}_pending du ON du.scope=pg_current_xact_id_if_assigned()::text || '/' || u.scope)`;
 	}
 
 	function refusal(row) {

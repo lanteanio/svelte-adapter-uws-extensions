@@ -79,6 +79,9 @@ export function mockPgSchema() {
 			for (const fn of sql.matchAll(/EXECUTE format\('CREATE OR REPLACE FUNCTION %s\.%I\(\) RETURNS trigger LANGUAGE plpgsql SET (search_path = [^A]+?) AS %L', target, '(\w+)', replace\(\$sync\$([\s\S]*?)\$sync\$, '@S@', target\)\);/g)) {
 				functions.set(fn[2], { source: fn[3].replaceAll('@S@', '"public"'), config: [fn[1].replace(' = ', '=')] });
 			}
+			for (const trigger of sql.matchAll(/EXECUTE format\('CREATE CONSTRAINT TRIGGER %I AFTER INSERT ON %s\.%I DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION %s\.%I\(\)', '(\w+)', target, '(\w+)', target, '(\w+)'\);/g)) {
+				triggers.set(trigger[1], { table: trigger[2], name: trigger[1], enabled: 'O', type: 5, old_table: null, new_table: null, function: trigger[3], deferrable: true, initially_deferred: true, unconditional: true });
+			}
 			for (const trigger of sql.matchAll(/EXECUTE format\('CREATE OR REPLACE TRIGGER %I AFTER (\w+) ON %s\.%I (?:REFERENCING (?:OLD TABLE AS (\w+) ?)?(?:NEW TABLE AS (\w+) )?)?FOR EACH STATEMENT EXECUTE FUNCTION %s\.%I\(\)', '(\w+)', target, '(\w+)', target, '(\w+)'\);/g)) {
 				triggers.set(trigger[4], { table: trigger[5], name: trigger[4], enabled: 'O', type: triggerTypes[trigger[1]], old_table: trigger[2] ?? null, new_table: trigger[3] ?? null, function: trigger[6] });
 			}

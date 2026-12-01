@@ -186,17 +186,29 @@ describe('postgres tasks per-tenant dispatch (integration)', () => {
 	it.each(['legacy', 'tenant'])('takes the next rows while another claim holds the oldest (%s scope)', async (scope) => {
 		const r = scope === 'legacy' ? runner({ forgetIdentity: undefined }) : runner();
 		for (let i = 0; i < 25; i++) await r.enqueue('job', { input: owner('ta', 'u' + i) });
-		const connection = await client.connect();
+		const connection = await client.connect(), other = await client.connect();
+		const on = session => createTaskSql({ client: session, table: TABLE, fenceTtl: 30, rowTtl: 3600, autoMigrate: false });
 		try {
 			await connection.query('BEGIN');
-			const first = await createTaskSql({ client: connection, table: TABLE, fenceTtl: 30, rowTtl: 3600, autoMigrate: false }).claimPending(10, ['job']);
+			const first = await on(connection).claimPending(10, ['job']);
 			expect(first).toHaveLength(10);
-			const second = await sql().claimPending(10, ['job']);
+			expect((await on(connection).pendingStats()).pending).toBe(15);
+			expect((await r.pendingStats()).pending).toBe(25);
+
+			await other.query('BEGIN');
+			await other.query("SET LOCAL lock_timeout = '2s'");
+			const second = await on(other).claimPending(10, ['job']);
 			expect(second).toHaveLength(10);
-			expect(second.filter((row) => first.some((held) => held.id === row.id))).toEqual([]);
+			expect(second.filter(row => first.some(held => held.id === row.id))).toEqual([]);
+			await other.query('COMMIT');
+			expect((await r.pendingStats()).pending).toBe(15);
+			expect((await on(connection).pendingStats()).pending).toBe(5);
 			await connection.query('COMMIT');
+			expect((await r.pendingStats()).pending).toBe(5);
 		} finally {
-			connection.release();
+			// Destroying a still-open test transaction also rolls back its locks if an assertion fails.
+			connection.release(true);
+			other.release(true);
 		}
 	});
 

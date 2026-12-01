@@ -223,7 +223,12 @@ END` };
 		main.triggers = capacity.triggers;
 		schema.tables.push(capacity.relation);
 		versions.push([...capacity.statements, indexSql(table, age)]);
-		schema.checkpoints[6] = schema.tables;
+		schema.checkpoints[6] = schema.tables.map(relation => ({ ...relation }));
+		const concurrent = taskCapacitySchema(table, true);
+		main.triggers = concurrent.triggers;
+		capacity.relation.triggers = [concurrent.releaseTrigger];
+		versions.push([concurrent.upgrade]);
+		schema.checkpoints[7] = schema.tables;
 	}
 	if (store === 'alarm-store') {
 		const authority = { name: `${table}_generations`, columns: [text('topic', true), ['reserved', 'bigint', true, '0'], ['committed', 'bigint', true, '0']], primary: ['topic'], indexes: [], checks: [check('authority', 'reserved >= 0 AND committed >= 0 AND reserved >= committed')], privileges: ['SELECT', 'INSERT', 'UPDATE'] };

@@ -98,6 +98,45 @@ it('places all unstamped work in one tenant bucket and keeps older inputs charge
 	expect(await r.pendingStats()).toEqual({ pending: 0, inputBytes: 0, oldestAgeSeconds: 0 });
 });
 
+it('upgrades populated version 6 counters without changing their balances', async () => {
+	const client = clients[0];
+	for (const version of postgresMigrations({ store: 'tasks', table }).slice(0, 6)) {
+		for (const statement of version.statements) await client.query(statement);
+	}
+	await client.query(`INSERT INTO ${table}(svti_tasks_id,name,input,status,fence,fence_expires_at,attempts,pending_input_bytes)
+		VALUES (gen_random_uuid(),'old','"old"','pending',gen_random_uuid(),now(),0,5)`);
+	const before = await client.query(`SELECT * FROM ${table}_pending ORDER BY scope`);
+	await migrate(client, { store: 'tasks', table });
+	expect((await client.query(`SELECT * FROM ${table}_pending ORDER BY scope`)).rows).toEqual(before.rows);
+	const producer = runner(1, { maxPendingBytes: 5 });
+	await expect(producer.enqueue('old', { input: 0 })).rejects.toMatchObject({ limit: 'maxPendingBytes' });
+	await client.query(`UPDATE ${table} SET status='running' WHERE name='old'`);
+	await producer.enqueue('new', { input: 'new' });
+	expect(await producer.pendingStats()).toMatchObject({ pending: 1, inputBytes: 5 });
+});
+
+it('rolls back claim debits and clears them when a transaction truncates then adds new work', async () => {
+	const producer = runner(0, { maxPending: 1, maxPendingBytes: 5, forgetIdentity: () => ({ tenantId: 't', userId: 'u' }) });
+	await producer.enqueue('old', { input: 'old' });
+	const session = await clients[1].connect();
+	try {
+		await session.query('BEGIN');
+		await session.query(`UPDATE ${table} SET status='running'`);
+		await expect(producer.enqueue('blocked', { input: 0 })).rejects.toMatchObject({ limit: 'maxPending' });
+		await session.query('ROLLBACK');
+		expect(await producer.pendingStats()).toMatchObject({ pending: 1, inputBytes: 5 });
+
+		await session.query('BEGIN');
+		await session.query(`UPDATE ${table} SET status='running'`);
+		await session.query(`TRUNCATE ${table}`);
+		await session.query(`INSERT INTO ${table}(svti_tasks_id,name,input,status,fence,fence_expires_at,attempts,pending_input_bytes)
+			VALUES (gen_random_uuid(),'after','0','pending',gen_random_uuid(),now(),0,1)`);
+		await session.query('COMMIT');
+		expect(await producer.pendingStats()).toMatchObject({ pending: 1, inputBytes: 1 });
+		expect((await clients[0].query(`SELECT scope FROM ${table}_pending ORDER BY scope`)).rows).toEqual([{ scope: 'g' }, { scope: 't' }]);
+	} finally { session.release(true); }
+});
+
 it('frees capacity on claim while slow and failing handlers retain terminal rows with cleanup disabled', async () => {
 	let release, started;
 	const hold = new Promise(resolve => { release = resolve; });
