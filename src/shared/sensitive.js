@@ -228,21 +228,33 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	const addressField = typeof propertyName === 'string' &&
 		/^(?:(?:redis|postgres|postgresql|database|connection)[_-]?)?(?:url|uri|dsn|address|connection[_-]?string)$|^input$/i.test(propertyName);
 	// A Redis or Valkey Lua error (EVAL/EVALSHA on 6.2 or 7+, or Functions)
-	// carries a `@<chunk>:<line>` source marker. Split out the fixed framing
-	// and scan the actual error detail and any trailing stack lines separately
-	// so any connection credentials they contain still receive normal redaction.
+	// carries a `@<chunk>:<line>` source marker. Strip only fixed framing so
+	// WHATWG control-byte stripping still spans newlines in the remainder, and
+	// never split out a trailing `, on @<chunk>:<line>.` when the detail leaves
+	// a URL authority or query password open or spans a credential across lines.
 	if (!addressField && !insideLuaReport) {
+		const prefix = url.includes('@')
+			? /^((?:[\w.]*Error: )?ERR (?:Error running script \(call to f_[\da-f]{40}\): @user_script:\d+: |Error compiling (?:script \(new function\)|function): @[A-Za-z0-9_]+:\d+: ))/.exec(url)
+			: null;
+		if (prefix) return prefix[1] + redactConnectionUrl(url.slice(prefix[1].length), undefined, true);
 		if (url.includes(', on @')) {
-			const frame = /^((?:[\w.]*Error: )?ERR (?:@?[A-Za-z0-9_]+:\d+: )?)([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @[A-Za-z0-9_]+:\d+\.)(?=$|\r?\n)/.exec(url);
-			if (frame) return frame[1] + redactConnectionUrl(frame[2], undefined, true) + frame[3] + redactConnectionUrl(url.slice(frame[0].length), undefined, true);
-		}
-		if (url.includes('@user_script:')) {
-			const legacy = /^((?:[\w.]*Error: )?ERR Error running script \(call to f_[\da-f]{40}\): @user_script:\d+: )([^\r\n]*)(?=$|\r?\n)/.exec(url);
-			if (legacy) return legacy[1] + redactConnectionUrl(legacy[2], undefined, true) + redactConnectionUrl(url.slice(legacy[0].length), undefined, true);
+			const frame = /^((?:[\w.]*Error: )?ERR @?([A-Za-z0-9_]+):\d+: )([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @\2:\d+\.)(?=$|\r?\n)/.exec(url);
+			if (frame) {
+				const detail = frame[3];
+				const tail = url.slice(frame[0].length);
+				const safeDetail = redactConnectionUrl(detail, undefined, true);
+				const safeTail = redactConnectionUrl(tail, undefined, true);
+				const openAuthority = /(?:^|[\s('"=,;{<>|])(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#@]*$/.test(detail.replaceAll('\t', ''));
+				const openQueryPassword = redactConnectionUrl(detail + 'probe&x=1', undefined, true) !== safeDetail + 'probe&x=1';
+				const crossesNewline = tail.length > 0 && redactConnectionUrl(detail + tail, undefined, true) !== safeDetail + safeTail;
+				if (!openAuthority && !openQueryPassword && !crossesNewline) {
+					return frame[1] + safeDetail + frame[4] + safeTail;
+				}
+			}
 		}
 		if (url.includes('ERR @')) {
-			const fnFrame = /^((?:[\w.]*Error: )?ERR @[A-Za-z0-9_]+:\d+: )([^\r\n]*)(?=$|\r?\n)/.exec(url);
-			if (fnFrame) return fnFrame[1] + redactConnectionUrl(fnFrame[2], undefined, true) + redactConnectionUrl(url.slice(fnFrame[0].length), undefined, true);
+			const fnPrefix = /^((?:[\w.]*Error: )?ERR @[A-Za-z0-9_]+:\d+: )/.exec(url);
+			if (fnPrefix) return fnPrefix[1] + redactConnectionUrl(url.slice(fnPrefix[1].length), undefined, true);
 		}
 	}
 

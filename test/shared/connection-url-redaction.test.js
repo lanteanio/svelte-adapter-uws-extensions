@@ -297,15 +297,35 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	expect(legacyWithCred).not.toContain('credential');
 	expect(legacyWithCred).not.toContain('secret');
 
-	// Redis 7+ / Valkey Functions runtime error formats.
+	// Redis 7+ / Valkey Functions runtime and compile error formats.
 	for (const fnErr of [
 		'ERR mylib:12: bad argument script: my_fn, on @mylib:12.',
 		'ERR @mylib:12: bad argument script: my_fn, on @mylib:12.',
 		'ERR user_function:7: invalid state script: run_task, on @user_function:7.',
-		'ReplyError: ERR @mylib:12: bad argument'
+		'ReplyError: ERR @mylib:12: bad argument',
+		"ERR Error compiling function: @user_function:3: unexpected symbol near '='"
 	]) {
 		expect(redactConnectionUrl(fnErr)).toBe(fnErr);
 	}
 	const fnWithCred = redactConnectionUrl('ReplyError: ERR @mylib:12: connect redis://worker:credential@cache.internal/0 script: my_fn, on @mylib:12.');
 	expect(fnWithCred).toBe('ReplyError: ERR @mylib:12: connect redis://worker:***@cache.internal/0 script: my_fn, on @mylib:12.');
+
+	// Lua framing must never allow credential smuggling across newlines or open URLs/queries.
+	for (const smuggled of [
+		'ERR @mylib:1: redis://user:credential\nsuffix@host/app',
+		`ERR Error running script (call to f_${sha}): @user_script:1: redis://user:credential\nsuffix@host/app`,
+		'ERR @mylib:1: redis://host/app?pass\nword=credential suffix&x=1',
+		'ERR @mylib:1: postgres:/\n/user:credential@host/app',
+		'ERR @mylib:1: redis://host/app?password=credential\nsuffix&x=1',
+		'ERR redis://app:credential script: suffix, on @localhost:6379.',
+		'ERR redis://host/app?password=credential script: suffix, on @localhost:6379.',
+		`ERR user_script:1: redis://app:credential script: ${sha}, on @user_script:1.\n@cache.internal/0`,
+		`ERR user_script:1: redis:/\t/app:credential script: ${sha}, on @user_script:1.`,
+		`ERR user_script:1: redis://host/app?password=credential script: suffix, on @user_script:1.`,
+		`ERR Error running script (call to f_${sha}): @user_script:1: redis://app:credential script: suffix, on @localhost:6379.`
+	]) {
+		const out = redactConnectionUrl(smuggled);
+		expect(out, smuggled).not.toContain('credential');
+		expect(out, smuggled).not.toContain('suffix');
+	}
 });
