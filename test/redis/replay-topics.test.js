@@ -210,7 +210,7 @@ for (const backend of BACKENDS) {
 			const replay = create({ maxTopics: 1, metrics });
 			await publishAt(replay, 1000, 'expired');
 			// Its keys expired; only the registry entry is left.
-			for (const kind of ['seq', backend.buf, 'epoch', 'used']) await client.redis.del(key(kind, 'expired'));
+			for (const kind of ['seq', backend.buf, 'epoch', 'used', 'vacant']) await client.redis.del(key(kind, 'expired'));
 			await publishAt(replay, 2000, 'next');
 			expect(await client.redis.zrange(registryKey(), 0, -1)).toEqual(['next']);
 			expect(await metrics.serialize()).not.toMatch(/replay_topic_evictions_total [1-9]/);
@@ -222,7 +222,7 @@ for (const backend of BACKENDS) {
 			const replay = create({ maxTopics: 1 });
 			await publishAt(replay, 1000, 'gone', 3);
 			await publishAt(replay, 2000, 'kept');
-			for (const kind of ['seq', backend.buf, 'epoch', 'used']) {
+			for (const kind of ['seq', backend.buf, 'epoch', 'used', 'vacant']) {
 				expect(await client.redis.exists(key(kind, 'gone'))).toBe(0);
 			}
 		});
