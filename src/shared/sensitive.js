@@ -302,14 +302,14 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	}
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, lastColon = -1, lastQuestion = -1;
-	let socketPath = false, socketQuery = false, socketField = -1, nextAmp = -1;
+	let socketPath = false, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
 	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
-		const relative = char === '/' && scan[i + 1] === '/' && (i === token || scan[i - 1] === '[');
+		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
 		if (char === '/' && i === token && !relative) socketPath = true;
 		// ioredis also accepts user:password@host without a scheme. An
 		// address can begin at a token boundary inside a driver message.
@@ -345,7 +345,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			// the address itself is still handled at its own colon.
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
-				(separateAddress || (mailHost && /[^\s\x00-\x1f\x7f]/.test(scan.slice(start, wordBeforeAt))));
+				(separateAddress || (mailHost && /[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
 			if (scheme || relative || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
@@ -365,12 +365,17 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			// socket path can all introduce Redis query options. Check the
 			// address immediately before ?, leaving standalone prose alone.
 			const address = lastQuestion < token ? scan.slice(token, i) : '';
-			if (socketPath) {
+			if (socketQuery && i === socketQueryStart) {
+				// URLSearchParams strips one leading '?' from the query slice.
+				socketField = i + 1;
+				socketQueryStart = -1;
+			} else if (socketPath) {
 				socketQuery = true;
 				socketField = i + 1;
+				socketQueryStart = i + 1;
 				socketPath = false;
 			}
-			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (addressField || /^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
@@ -604,7 +609,7 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
 			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, ctrlEnd);
 			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl, hasUrlTail);
-			const hasProseBefore = /[^\s\x00-\x1f\x7f]/.test(beforeWord);
+			const hasProseBefore = /[\p{L}\p{N}]/u.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
 				const nl = rest.search(/\r?\n/);
@@ -660,7 +665,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
-		const relative = char === '/' && scan[i + 1] === '/' && (i === token || scan[i - 1] === '[');
+		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
 		if (char === '/' && i === token && !relative) socketPath = true;
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
 			? scan.slice(token, i) : null;
