@@ -719,6 +719,108 @@ describe('redis presence', () => {
 			expect(statesOf(platform)).toHaveLength(1);
 		});
 
+		it('matches the adapter when a participant join is refused at the subscription cap and records reason="rate_limited"', async () => {
+			const metrics = createMetrics();
+			const local = createPresence(client, { key: 'id', metrics });
+			const memory = createMemoryPresence({ key: 'id' });
+			const memPlatform = mockPlatform();
+			const wsRedis = mockWs({ id: '1' });
+			const wsMem = mockWs({ id: '1' });
+			try {
+				const subsRedis = wsRedis.getUserData()[WS_SUBSCRIPTIONS];
+				const subsMem = wsMem.getUserData()[WS_SUBSCRIPTIONS];
+				for (let i = 0; subsRedis.size < 65536; i++) {
+					subsRedis.add('cap:' + i);
+					subsMem.add('cap:' + i);
+				}
+
+				await expect(local.join(wsRedis, 'room', platform)).resolves.toBeUndefined();
+				expect(() => memory.join(wsMem, 'room', memPlatform)).not.toThrow();
+				local.flushDiffs();
+				expect(wsRedis.isSubscribed('__presence:room')).toBe(false);
+				expect(wsMem.isSubscribed('__presence:room')).toBe(false);
+				expect(await local.count('room')).toBe(0);
+				expect(memory.count('room')).toBe(0);
+				expect(statesOf(platform)).toHaveLength(0);
+				expect(statesOf(memPlatform)).toHaveLength(0);
+				expect(diffsOf(platform)).toHaveLength(0);
+
+				const out = await metrics.serialize();
+				expect(out).toMatch(/presence_joins_aborted_total\{reason="rate_limited",topic="all"\}\s+1/);
+				expect(out).not.toMatch(/reason="ws_closed"/);
+
+				subsRedis.delete('cap:0');
+				subsMem.delete('cap:0');
+				await expect(local.join(wsRedis, 'room', platform)).resolves.toBeUndefined();
+				memory.join(wsMem, 'room', memPlatform);
+				expect(wsRedis.isSubscribed('__presence:room')).toBe(true);
+				expect(wsMem.isSubscribed('__presence:room')).toBe(true);
+				expect(await local.count('room')).toBe(1);
+				expect(memory.count('room')).toBe(1);
+			} finally {
+				local.destroy();
+				memory.clear?.();
+			}
+		});
+
+		it('rolls back and resolves with reason="rate_limited" when the subscription cap is reached during join()', async () => {
+			const metrics = createMetrics();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1 });
+			breaker.failure(new Error('down'));
+			await new Promise((r) => setTimeout(r, 5));
+			expect(breaker.state).toBe('probing');
+
+			const local = createPresence(client, { key: 'id', metrics, breaker });
+			const ws = mockWs({ id: '1' });
+			const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+			for (let i = 0; subs.size < 65535; i++) subs.add('cap:' + i);
+
+			const originalHgetall = client.redis.hgetall.bind(client.redis);
+			let filled = false;
+			client.redis.hgetall = async (...args) => {
+				const res = await originalHgetall(...args);
+				if (!filled) {
+					filled = true;
+					subs.add('cap:last');
+				}
+				return res;
+			};
+
+			try {
+				await expect(local.join(ws, 'room', platform)).resolves.toBeUndefined();
+				// Probe lease was returned without counting a Redis failure.
+				expect(breaker.state).toBe('probing');
+				local.flushDiffs();
+				expect(filled).toBe(true);
+				expect(ws.isSubscribed('__presence:room')).toBe(false);
+				expect(await local.count('room')).toBe(0);
+				expect(statesOf(platform)).toHaveLength(0);
+				expect(diffsOf(platform)).toHaveLength(0);
+
+				const out = await metrics.serialize();
+				expect(out).toMatch(/presence_joins_aborted_total\{reason="rate_limited",topic="all"\}\s+1/);
+				expect(out).not.toMatch(/reason="ws_closed"/);
+			} finally {
+				client.redis.hgetall = originalHgetall;
+				local.destroy();
+			}
+		});
+
+		it('allows a capped observer that already holds __presence:topic to join as a participant', async () => {
+			const local = createPresence(client, { key: 'id' });
+			const ws = mockWs({ id: '1' });
+			try {
+				await local.sync(ws, 'room', platform);
+				const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+				for (let i = 0; subs.size < 65536; i++) subs.add('cap:' + i);
+
+				await expect(local.join(ws, 'room', platform)).resolves.toBeUndefined();
+				expect(await local.count('room')).toBe(1);
+			} finally {
+				local.destroy();
+			}
+		});
+
 		it('close routes through leaveAll', async () => {
 			const ws = mockWs({ id: '1' });
 			await presence.join(ws, 'room', platform);

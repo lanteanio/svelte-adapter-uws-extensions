@@ -233,7 +233,7 @@ export function createPresenceState(client, options = {}) {
 	const m = options.metrics;
 	const mt = m?.mapTopic || (() => 'all');
 	const mJoins = m?.counter('presence_joins_total', 'Presence join events', ['topic']);
-	const mJoinsAborted = m?.counter('presence_joins_aborted_total', 'Presence join calls that aborted before commit because the websocket closed during an async gap. Server state was rolled back before the throw. Distinct from `presence_joins_total` (commits) and from generic RPC error metrics (which bucket all throws together regardless of cause).', ['topic', 'reason']);
+	const mJoinsAborted = m?.counter('presence_joins_aborted_total', 'Presence join calls that aborted before commit (such as websocket close during an async gap or reaching the per-connection subscription cap). Server state is rolled back on abort.', ['topic', 'reason']);
 	const mLeaves = m?.counter('presence_leaves_total', 'Presence leave events', ['topic']);
 	const mHeartbeats = m?.counter('presence_heartbeats_total', 'Heartbeat refresh cycles');
 	const mTotalOnline = m?.gauge('presence_total_online', 'Sum of per-topic online user counts by mapped class on this instance', ['topic']);

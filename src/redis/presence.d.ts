@@ -217,7 +217,10 @@ export class WsClosedError extends Error {
 export interface RedisPresenceTracker {
 	/**
 	 * Add a connection to a topic's presence.
-	 * Ignores `__`-prefixed topics. Idempotent.
+	 * Ignores `__`-prefixed topics. Idempotent. If an open connection is at
+	 * its per-connection subscription cap, server state is rolled back and the
+	 * call resolves without joining (matching the adapter's presence plugin)
+	 * while recording `presence_joins_aborted_total{reason="rate_limited"}`.
 	 *
 	 * @throws {TypeError} Topic contains quotes, backslashes, or control
 	 *   characters. The returned promise rejects before any state, Redis

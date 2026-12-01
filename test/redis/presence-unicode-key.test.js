@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
+import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
+import { createMetrics } from '../../src/prometheus/index.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createReservedFieldWarner } from '../../src/redis/presence/field-policy.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
@@ -101,6 +103,98 @@ describeUWS('wire subscription to a Redis presence tap', () => {
 		client.send({ type: 'subscribe', topic: TOPIC, ref: 2 });
 		expect(await client.waitFor(frame => frame.ref === 2)).toMatchObject({ type: 'subscribed' });
 		expect(socket.isSubscribed(TOPIC)).toBe(true);
+	});
+
+	it('reports participant cap refusal like the adapter on the wire and on direct join', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const redis = mockRedisClient('presence-join-cap:');
+		const metrics = createMetrics();
+		const tracker = createPresence(redis, { metrics, binary: false });
+		const memory = createMemoryPresence({ binary: false });
+		const directErrors = [];
+		let socket;
+		let fillDuringJoin = false;
+		const originalHgetall = redis.redis.hgetall.bind(redis.redis);
+		redis.redis.hgetall = async (...args) => {
+			const res = await originalHgetall(...args);
+			if (fillDuringJoin && socket) {
+				fillDuringJoin = false;
+				socket.getUserData()[WS_SUBSCRIPTIONS].add('cap:mid-join');
+			}
+			return res;
+		};
+		const server = await createTestServer({
+			handler: {
+				upgrade() { return { id: 'u1' }; },
+				async subscribe(ws, topic, context) {
+					socket = ws;
+					if (topic !== ROOM) return 'FORBIDDEN';
+					return await tracker.hooks.subscribe(ws, topic, context);
+				},
+				async message(ws, { data, platform }) {
+					socket = ws;
+					const msg = JSON.parse(Buffer.from(data).toString('utf8'));
+					if (msg.type === 'fill') {
+						const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+						for (let i = 0; subs.size < msg.count; i++) subs.add('cap:' + i);
+						ws.send(JSON.stringify({ type: 'ack', ref: msg.ref }));
+					} else if (msg.type === 'arm-mid-join') {
+						fillDuringJoin = true;
+						ws.send(JSON.stringify({ type: 'ack', ref: msg.ref }));
+					} else if (msg.type === 'direct-join') {
+						try {
+							await tracker.join(ws, ROOM, platform);
+							memory.join(ws, ROOM, platform);
+						} catch (err) {
+							directErrors.push(err);
+						}
+						ws.send(JSON.stringify({ type: 'ack', ref: msg.ref }));
+					} else if (msg.type === 'free') {
+						const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+						subs.delete('cap:0');
+						subs.delete('cap:1');
+						subs.delete('cap:mid-join');
+						ws.send(JSON.stringify({ type: 'ack', ref: msg.ref }));
+					}
+				},
+				close: tracker.hooks.close
+			}
+		});
+		cleanups.push(() => { redis.redis.hgetall = originalHgetall; }, () => tracker.destroy(), () => memory.clear?.(), () => server.close());
+
+		const client = await connect(server.wsUrl);
+		// 1. Direct join on an open socket already at the 65536 subscription cap matches the adapter (no WsClosedError).
+		client.send({ type: 'fill', count: 65536, ref: 10 });
+		await client.waitFor(frame => frame.ref === 10);
+		client.send({ type: 'direct-join', ref: 11 });
+		await client.waitFor(frame => frame.ref === 11);
+		expect(directErrors).toEqual([]);
+		expect(socket.isSubscribed(TOPIC)).toBe(false);
+		expect(await tracker.count(ROOM)).toBe(0);
+		expect(memory.count(ROOM)).toBe(0);
+
+		// 2. Wire subscribe to ROOM that hits the cap mid-join answers RATE_LIMITED (not INTERNAL_ERROR).
+		socket.getUserData()[WS_SUBSCRIPTIONS].delete('cap:0');
+		client.send({ type: 'arm-mid-join', ref: 12 });
+		await client.waitFor(frame => frame.ref === 12);
+		client.send({ type: 'subscribe', topic: ROOM, ref: 13 });
+		expect(await client.waitFor(frame => frame.ref === 13)).toMatchObject({ type: 'subscribe-denied', topic: ROOM, reason: 'RATE_LIMITED' });
+		expect(socket.isSubscribed(ROOM)).toBe(false);
+		expect(socket.isSubscribed(TOPIC)).toBe(false);
+		expect(await tracker.count(ROOM)).toBe(0);
+
+		const out = await metrics.serialize();
+		expect(out).toMatch(/presence_joins_aborted_total\{reason="rate_limited",topic="all"\}\s+2/);
+		expect(out).not.toMatch(/reason="ws_closed"/);
+
+		// 3. After freeing slots, subscribing to ROOM succeeds and joins presence.
+		client.send({ type: 'free', ref: 14 });
+		await client.waitFor(frame => frame.ref === 14);
+		client.send({ type: 'subscribe', topic: ROOM, ref: 15 });
+		expect(await client.waitFor(frame => frame.ref === 15)).toMatchObject({ type: 'subscribed', topic: ROOM });
+		expect(socket.isSubscribed(ROOM)).toBe(true);
+		expect(socket.isSubscribed(TOPIC)).toBe(true);
+		expect(await tracker.count(ROOM)).toBe(1);
 	});
 });
 

@@ -65,10 +65,10 @@ import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS } from '../shared/caps.js';
-import { WsClosedError, operationError } from '../shared/errors.js';
+import { WsClosedError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { addWsSubscription, removeWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { makeKeys } from './presence/keys.js';
@@ -85,6 +85,19 @@ import { checkRedisPresenceLocalIndex } from '../shared/invariants.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+
+const MAX_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
+
+function atSubscriptionCap(ws, presenceTopic) {
+	try {
+		const subs = ws.getUserData()[WS_SUBSCRIPTIONS];
+		if (!(subs instanceof Set) || subs.has(presenceTopic)) return false;
+		ws.getBufferedAmount?.();
+		return subs.size >= MAX_SUBSCRIPTIONS_PER_CONNECTION;
+	} catch {
+		return false;
+	}
+}
 
 const onlineMetricCollectors = new WeakMap();
 function collectOnlineMetric(gauge, mapTopic, counts) {
@@ -1245,6 +1258,11 @@ export function createPresence(client, options = {}) {
 			try { serializedData = JSON.stringify(data); } catch {
 				throw new Error('redis presence: select() must return JSON-serializable data');
 			}
+			const presenceTopic = '__presence:' + topic;
+			if (atSubscriptionCap(ws, presenceTopic)) {
+				mJoinsAborted?.inc({ topic: mt(topic), reason: 'rate_limited' });
+				return;
+			}
 
 			if (!connTopics) {
 				evictHeldForSlot();
@@ -1421,11 +1439,23 @@ export function createPresence(client, options = {}) {
 				throw err;
 			}
 
-			// Subscribe ws to presence channel (may have closed during async gap)
+			// Subscribe ws to presence channel (may have closed during async gap,
+			// or the connection may have reached its per-connection subscription cap).
+			let subscribed = false;
+			let subscribeThrew = false;
 			try {
-				if (!addWsSubscription(ws, '__presence:' + topic)) throw operationError('SUBSCRIBE_DENIED', 'presence subscription refused');
+				subscribed = addWsSubscription(ws, presenceTopic);
 			} catch {
+				subscribeThrew = true;
+			}
+			if (!subscribed) {
+				const rateLimited = !subscribeThrew && wsTopics.has(ws) && atSubscriptionCap(ws, presenceTopic);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
+				if (rateLimited) {
+					cancelAdmission();
+					mJoinsAborted?.inc({ topic: mt(topic), reason: 'rate_limited' });
+					return;
+				}
 				throwWsClosed(topic, cancelAdmission);
 			}
 
