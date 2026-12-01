@@ -353,6 +353,7 @@ export function createCursor(client, options = {}) {
 	// The native socket keeps its tap when a cursor identity is evicted. Relay
 	// recovery can still reach a live watcher without retaining that socket.
 	const watchRefs = new WeakMap();
+	const collectedWatchers = new FinalizationRegistry(releaseWatcher);
 	const snapshotWaiters = new Map();
 	const pendingSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
 	const legacyAdmissions = new WeakMap();
@@ -458,9 +459,14 @@ export function createCursor(client, options = {}) {
 			topicMembers.set(topic, members = new Set());
 			tapNames.set(topic, '__cursor:' + topic);
 		}
-		let ref = watchRefs.get(ws);
-		if (!ref) { ref = new WeakRef(ws); watchRefs.set(ws, ref); }
-		members.add(ref);
+		let watcher = watchRefs.get(ws);
+		if (!watcher?.topics.size) {
+			watcher = { socket: new WeakRef(ws), topics: new Set() };
+			watchRefs.set(ws, watcher);
+			collectedWatchers.register(ws, watcher, watcher);
+		}
+		watcher.topics.add(topic);
+		members.add(watcher);
 	}
 
 	function hasLocalInterest(topic, platform) {
@@ -468,8 +474,25 @@ export function createCursor(client, options = {}) {
 	}
 
 	function unwatchTopic(ws, topic) {
+		releaseWatchTopic(watchRefs.get(ws), topic);
+	}
+
+	function releaseWatcher(watcher) {
+		for (const topic of watcher.topics) releaseWatchTopic(watcher, topic);
+	}
+
+	function clearWatchers() {
+		for (const members of topicMembers.values()) for (const watcher of members) {
+			if (watcher.topics.size) { watcher.topics.clear(); collectedWatchers.unregister(watcher); }
+		}
+		topicMembers.clear();
+		tapNames.clear();
+	}
+
+	function releaseWatchTopic(watcher, topic) {
+		if (watcher?.topics.delete(topic) && !watcher.topics.size) collectedWatchers.unregister(watcher);
 		const members = topicMembers.get(topic);
-		if (members && members.delete(watchRefs.get(ws)) && members.size === 0) {
+		if (members && members.delete(watcher) && members.size === 0) {
 			topicMembers.delete(topic);
 			tapNames.delete(topic);
 		}
@@ -724,9 +747,9 @@ export function createCursor(client, options = {}) {
 			const positions = cursors.map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);
 			if (members) {
-				for (const handle of members) {
-					const ws = handle.deref();
-					if (!ws) { members.delete(handle); continue; }
+				for (const watcher of members) {
+					const ws = watcher.socket.deref();
+					if (!ws) { releaseWatcher(watcher); continue; }
 					const pending = snapshotWaiters.get(ws)?.get(topic);
 					const requests = pending === undefined ? [] : [...pending];
 					const live = requests.filter((request) => snapshotCurrent(ws, request));
@@ -743,7 +766,6 @@ export function createCursor(client, options = {}) {
 					// recovery found when it began delivering to this socket.
 					for (const request of requests) request.superseded = true;
 				}
-				if (!members.size) { topicMembers.delete(topic); tapNames.delete(topic); }
 			} else if (cursors.some((entry) => !entry.key.startsWith(instanceId + ':'))) {
 				emit('__cursor:' + topic, EVENTS.CATALOG, catalog, platform);
 				emit('__cursor:' + topic, EVENTS.BULK, positions, platform);
@@ -1347,9 +1369,8 @@ export function createCursor(client, options = {}) {
 				supersedeSnapshots(ws);
 				// Interest must not survive a closed connection, even if another
 				// path already dropped its idle per-socket record.
-				for (const [t, members] of topicMembers) {
-					if (members.has(watchRefs.get(ws))) unwatchTopic(ws, t);
-				}
+				const watcher = watchRefs.get(ws);
+				if (watcher) releaseWatcher(watcher);
 			}
 			const state = wsState.get(ws);
 			if (!state) return;
@@ -1681,8 +1702,7 @@ export function createCursor(client, options = {}) {
 			topics.clear();
 			topicFlush.clear();
 			wsState.clear();
-			topicMembers.clear();
-			tapNames.clear();
+			clearWatchers();
 			subViewport.clear();
 			topicReporters.clear();
 			activeTopics.clear();
@@ -1700,6 +1720,7 @@ export function createCursor(client, options = {}) {
 				}
 			}
 			roster.dispose();
+			clearWatchers();
 			resetScheduler();
 			clearRemoveBuffer();
 			dirtyTopics.clear();

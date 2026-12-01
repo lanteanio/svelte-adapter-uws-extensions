@@ -9,9 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Redis presence supports reconnect `grace` and `releaseHeld(topic, key)`. Forward the complete close context through `presence.hooks.close` to use the installed peer's reconnect policy.
-- Redis presence and cursor honor per-instance `maxConnections`. Cursor also bounds local mover rooms with `maxTopics`. Redis presence `maxTopics` and the rate limiter's `maxBuckets`, `evictionSample` and `onEvict` emit specific in-memory-only option warnings.
-
 ### Breaking Changes
 
 - Durable replay exposes an atomic `read(topic, sinceSeq, epoch?)` and checks the epoch supplied to `since` and wire replay. An empty topic gets a stable expiring generation that its first publish adopts. PostgreSQL replay migration 4 stores that generation's expiry. Redis and PostgreSQL replay also support the optional `{ seq }` caller numbering contract, including sparse safely representable sequences. Migration 5 installs PostgreSQL's corresponding write guard and retention floor.
@@ -43,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - PostgreSQL jobs and tasks and PostgreSQL/Redis dead-letter stores report the shared background work counters, execution times and leader-owned backlog gauges. [Background metrics](docs/background-metrics.md)
 
+- Redis presence supports reconnect `grace` and `releaseHeld(topic, key)`. Forward the complete close context through `presence.hooks.close` to use the installed peer's reconnect policy.
+- Redis presence and cursor honor per-instance `maxConnections`. Cursor also bounds local mover rooms with `maxTopics`. Redis presence `maxTopics` and the rate limiter's `maxBuckets`, `evictionSample` and `onEvict` emit specific in-memory-only option warnings.
 - PostgreSQL stores expose a read-only `recheck()` for schema drift after startup. Concurrent calls share a catalog pass. The task runner and idempotency store expose per-sweep errors through `sweepFailures()`, which clears each entry after its next successful pass.
 - The PostgreSQL notification bridge sends a source-gap notice after reconnect or advisory leader acquisition. Configure `gapTopics` on each worker to include topics only a peer serves.
 

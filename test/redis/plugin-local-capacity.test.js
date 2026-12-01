@@ -35,11 +35,16 @@ describe('per-instance plugin capacity', () => {
 			expect(await ids('first')).toEqual([]);
 			expect(await ids('third')).toEqual(['a']);
 		});
+		const previousKey = (await c.list('third'))[0].key;
 		c.update(d, 'second', { x: 4 }, p);
 		await vi.waitFor(async () => {
 			expect(await ids('second')).toEqual(['b', 'd']);
-			expect(await ids('third')).toEqual([]);
+			if (_name === 'Redis') expect(await ids('third')).toEqual([]);
 		});
+		// The published next.97 keeps an evicted identity's old positions. Both
+		// peers and the Redis tracker issue a fresh key when that socket returns.
+		c.update(a, 'fourth', { x: 5 }, p);
+		await vi.waitFor(async () => expect((await c.list('fourth'))[0].key).not.toBe(previousKey));
 	});
 
 	it.each([
@@ -59,6 +64,27 @@ describe('per-instance plugin capacity', () => {
 		});
 	});
 
+	it.each([
+		['adapter', options => memoryPresence(options)],
+		['Redis', options => createPresence(mockRedisClient(), options)]
+	])('%s charges a multi-room close per held entry before displacing a live participant', async (_name, factory) => {
+		const p = mockPlatform(), tracker = track(factory({ maxConnections: 2, grace: 10000, binary: false }));
+		const old = mockWs({ id: 'old' });
+		for (const room of ['one', 'two', 'three']) await tracker.join(old, room, p);
+		await tracker.hooks.close(old, { platform: p, code: 1006 });
+		await vi.waitFor(async () => {
+			expect(await tracker.count('one')).toBe(0);
+			expect(await tracker.count('two')).toBe(1);
+			expect(await tracker.count('three')).toBe(1);
+		});
+		await tracker.join(mockWs({ id: 'new' }), 'live', p);
+		await vi.waitFor(async () => {
+			expect(await tracker.count('two')).toBe(0);
+			expect(await tracker.count('three')).toBe(1);
+			expect(await tracker.count('live')).toBe(1);
+		});
+	});
+
 	it('preserves a native cursor watcher when its identity is displaced', async () => {
 		const c = track(createCursor(mockRedisClient(), { maxConnections: 1, binary: false, snapshotIntervalMs: 0 }));
 		const p = mockPlatform(), first = mockWs({ id: 'first' });
@@ -73,6 +99,53 @@ describe('per-instance plugin capacity', () => {
 			expect(rows.map(r => [r.user.id, r.data.x])).toEqual([['first', 3]]);
 			expect(rows[0].key).not.toBe(oldKey);
 		});
+	});
+
+	it('releases every watched room on close or detach after displacement of an observer-only identity', async () => {
+		const client = mockRedisClient(), c = track(createCursor(client, { maxConnections: 1, binary: false }));
+		const platform = { ...mockPlatform(), subscribers: () => 0 };
+		const observer = mockWs({ id: 'observer' });
+		for (let i = 0; i < 12; i++) {
+			const socket = mockWs({ id: String(i) }), topic = 'quiet-' + i;
+			await c.attach(socket, topic, platform);
+			await c.attach(socket, topic + '-extra', platform);
+			await c.attach(observer, 'live', platform);
+			if (i % 2 === 0) await c.hooks.close(socket, { platform });
+			else {
+				c.detach(socket, topic, platform);
+				c.detach(socket, topic + '-extra', platform);
+			}
+			for (const room of [topic, topic + '-extra', 'live']) {
+				await client.redis.publish(client.key('cursor:events'), JSON.stringify({
+					instanceId: 'peer', topic: room, event: 'join', payload: { key: 'p', user: {} }
+				}));
+			}
+		}
+		expect(platform.published.filter(row => row.event === 'join').map(row => row.topic)).toEqual(Array(12).fill('__cursor:live'));
+	});
+
+	it('releases a collected observer from every room on a quiet worker', async () => {
+		let collect;
+		const tokens = new WeakMap();
+		vi.stubGlobal('FinalizationRegistry', class {
+			constructor(callback) { collect = callback; }
+			register(socket, token) { tokens.set(socket, token); }
+			unregister() { return true; }
+		});
+		try {
+			const client = mockRedisClient(), c = track(createCursor(client, { maxConnections: 1, binary: false }));
+			const platform = { ...mockPlatform(), subscribers: () => 0 };
+			const gone = mockWs({ id: 'gone' });
+			for (const topic of ['quiet', 'elsewhere']) await c.attach(gone, topic, platform);
+			await c.attach(mockWs({ id: 'next' }), 'live', platform);
+			collect(tokens.get(gone));
+			for (const room of ['quiet', 'elsewhere', 'live']) {
+				await client.redis.publish(client.key('cursor:events'), JSON.stringify({
+					instanceId: 'peer', topic: room, event: 'join', payload: { key: 'p', user: {} }
+				}));
+			}
+			expect(platform.published.filter(row => row.event === 'join').map(row => row.topic)).toEqual(['__cursor:live']);
+		} finally { vi.unstubAllGlobals(); }
 	});
 
 	it('keeps a relayed rejoin that overtakes the local removal flush', async () => {
