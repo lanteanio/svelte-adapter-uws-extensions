@@ -4752,7 +4752,7 @@ describe('rate limiting', () => {
 |---|---|---|
 | `mockRedisClient(prefix?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua eval for all extension scripts |
 | `mockPlatform()` | Platform API | `publish()`, `send()`, `batch()`, `topic()` - records all calls in `.published` and `.sent`, and refuses the names and the values with no JSON form (a BigInt, a cycle, a function, a symbol) that the adapter refuses, with its errors |
-| `mockWs(userData?)` | uWS WebSocket | `subscribe()`, `unsubscribe()`, `getUserData()`, `getBufferedAmount()`, `close()` |
+| `mockWs(userData?)` | uWS WebSocket | `subscribe()`, `unsubscribe()`, `isSubscribed()`, `getTopics()`, `send()`, `cork()`, `getUserData()`, `getBufferedAmount()`, `close()` |
 | `mockPgClient()` | `createPgClient()` | SQL parsing for replay buffer operations, sequence counters |
 
 The circuit breaker (`createCircuitBreaker()`) is pure logic with no I/O - use it directly in tests, no mock needed.

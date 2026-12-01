@@ -4,6 +4,8 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { assertPlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { once } from 'node:events';
+import { mockWs } from '../../src/testing/mock-ws.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -33,22 +35,18 @@ const codec = { capability: 'oracle.codec', schemaVersion: 1, encode: () => null
 /**
  * `call` makes the same call on either platform. `counted: false` marks a
  * member whose deliveries the mock does not model (it has no connection for
- * `sendTo` to filter, and no sibling for `relayCoalesced`). `nativeTopic`
- * marks a member that asks uWS for the topic's subscriber count before it
- * reads the topic as a name: for a topic that is not a string the adapter
- * surfaces uWS's own error there, and the mock refuses it as a name.
+ * `sendTo` to filter, and no sibling for `relayCoalesced`).
  */
 const MEMBERS = {
 	publish: { call: (p, ws, t, e, d) => p.publish(t, e, d) },
 	'topic().publish': { call: (p, ws, t, e, d) => p.topic(t).publish(e, d) },
-	publishWire: { nativeTopic: true, call: (p, ws, t, e, d) => p.publishWire(t, e, d, codec) },
+	publishWire: { call: (p, ws, t, e, d) => p.publishWire(t, e, d, codec) },
 	publishWireBatch: { call: (p, ws, t, e, d) => p.publishWireBatch(t, e, [{ data: 1 }, { data: d }], codec) },
 	// One topic, so the adapter sends the batch as one frame to its
 	// batch-capable subscriber, which is the lane the mock stands for. A value
 	// is refused in the second entry, to show the first is not delivered; a
 	// name in the first, because both entries share the topic.
 	publishBatched: {
-		nativeTopic: true,
 		call: (p, ws, t, e, d) => p.publishBatched([{ topic: t, event: 'first', data: 1 }, { topic: t, event: e, data: d }]),
 		namesCall: (p, ws, t, e, d) => p.publishBatched([{ topic: t, event: e, data: d }, { topic: t, event: 'last', data: 1 }])
 	},
@@ -59,7 +57,7 @@ const MEMBERS = {
 	sendCoalesced: { call: (p, ws, t, e, d) => p.sendCoalesced(ws, { key: 'k', topic: t, event: e, data: d }) },
 	relayCoalesced: { counted: false, call: (p, ws, t, e, d) => p.relayCoalesced(t, e, d, 'k') },
 	sendTo: { counted: false, call: (p, ws, t, e, d) => p.sendTo(() => true, t, e, d) },
-	publishGame: { nativeTopic: true, call: (p, ws, t, e, d) => p.publishGame(null, t, e, d, 1) },
+	publishGame: { call: (p, ws, t, e, d) => p.publishGame(null, t, e, d, 1) },
 	request: { call: (p, ws, t, e, d) => p.request(ws, e, d) }
 };
 
@@ -87,6 +85,7 @@ function refusalCases() {
 		counter,
 		names: {
 			'a number as the topic': [5, 'event'],
+			'an ArrayBuffer view as the topic': [new Uint8Array([97]), 'event'],
 			'no event': [ROOM, undefined],
 			'a quote in the topic': ['say "hi"', 'event'],
 			'a lone surrogate in the event': [ROOM, LONE],
@@ -100,14 +99,17 @@ function refusalCases() {
 }
 
 /** How a call ended, in a form two platforms can be compared on. */
-async function outcomeOf(run) {
+async function outcomeOf(run, legacyGameError = false) {
 	const describeError = (error) => ({
 		type: error === null || typeof error !== 'object' ? typeof error : error.constructor.name,
 		message: error === null || typeof error !== 'object' ? String(error) : error.message
 	});
 	let returned;
 	try { returned = run(); }
-	catch (error) { return { ended: 'threw', ...describeError(error) }; }
+	catch (error) {
+		if (legacyGameError && error?.constructor.name === 'GameSerializationError') error = error.cause;
+		return { ended: 'threw', ...describeError(error) };
+	}
 	if (returned === null || typeof returned !== 'object' || typeof returned.then !== 'function') return { ended: 'returned' };
 	try { await returned; }
 	catch (error) { return { ended: 'rejected', ...describeError(error) }; }
@@ -118,6 +120,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 	let server;
 	let client;
 	let serverWs;
+	let preparedGames;
 	/** Messages the client has been delivered: an envelope or a request counts one, a batch frame its events. */
 	let delivered = 0;
 	let syncs = 0;
@@ -133,9 +136,13 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 	}
 
 	beforeAll(async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		server = await createTestServer({ handler: { open: (ws) => { serverWs = ws; } } });
+		// The installed next.97 predates the lead's GameSerializationError.
+		try { server.platform.publishGame(null, 'game-contract', 'input', 0n); }
+		catch (err) { preparedGames = err.constructor.name === 'GameSerializationError'; }
+		if (process.env.MOCK_PLATFORM_ORACLE) expect(preparedGames).toBe(true);
 		client = new WebSocket(server.wsUrl);
 		client.on('message', (raw, isBinary) => {
 			if (isBinary) return;
@@ -161,7 +168,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		// The reply follows the hello on the socket, so the capability is in
 		// place once this settles.
 		await server.platform.request(serverWs, 'ready', null);
-		server.platform.subscribe(serverWs, ROOM);
+		await server.platform.subscribe(serverWs, ROOM);
 		delivered = 0;
 	});
 
@@ -188,7 +195,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				const peer = {};
 				// The one subscriber of ROOM, as on the server.
 				mock.forEachSubscriber = (name, fn) => { if (name === ROOM) fn(peer); };
-				outcome = await outcomeOf(() => call(mock, peer, topic, event, data));
+				outcome = await outcomeOf(() => call(mock, peer, topic, event, data), member === MEMBERS.publishGame && !preparedGames);
 				count = mock.published.length + mock.sent.length + mock.sentCoalesced.length + mock.requested.length;
 			}
 			sides[side] = { ...outcome, serialized: cases.counter.runs };
@@ -215,10 +222,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		const mock = {};
 		for (const [label, [topic, event, data = 1]] of Object.entries(refusalCases().names)) {
 			const sides = await both(member, topic, event, () => data, member.namesCall);
-			if (member.nativeTopic && typeof topic !== 'string') {
-				sides.adapter = { ended: sides.adapter.ended, count: sides.adapter.count };
-				sides.mock = { ended: sides.mock.ended, count: sides.mock.count };
-			}
+
 			adapter[label] = sides.adapter;
 			mock[label] = sides.mock;
 		}
@@ -240,7 +244,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(rejected.adapter.ended).toBe('rejected');
 	});
 
-	it('publishGame spends the seq before it serializes the sender id, as the adapter does', () => {
+	it('publishGame refuses an unrepresentable sender id before allocating its sequence', () => {
 		const topic = 'game-id-order';
 		const mock = mockPlatform();
 		const seqs = (platform) => {
@@ -251,10 +255,140 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			}
 			return taken;
 		};
-		const adapter = seqs(server.platform);
-		expect(adapter).toEqual(['TypeError: Do not know how to serialize a BigInt', 2, 'Error: refused id', 4]);
-		expect(seqs(mock)).toEqual(adapter);
+		const refusal = 'GameSerializationError: game data or id has no wire representation';
+		const expected = [refusal, 1, refusal, 2];
+		expect(seqs(mock)).toEqual(expected);
+		// The installed next.97 predates the lead's atomic serialization change.
+		// The same public oracle is also run against that exact lead revision.
+		expect(seqs(server.platform)).toEqual(preparedGames ? expected : [
+			'TypeError: Do not know how to serialize a BigInt', 2, 'Error: refused id', 4
+		]);
+
 	});
+	it('matches the sequence spellings and the delivered prefix of each public member', async () => {
+		const members = {
+			publish: (p, ws, t, e, d) => p.publish(t, e, 1, { seq: d }),
+			scoped: (p, ws, t, e, d) => p.topic(t).publish(e, 1, { seq: d }),
+			wire: (p, ws, t, e, d) => p.publishWire(t, e, 1, codec, Object.create({ seq: d })),
+			wireEntry: (p, ws, t, e, d) => p.publishWireBatch(t, e, [{ data: 1 }, { data: 2, seq: d }], codec),
+			wireShared: (p, ws, t, e, d) => p.publishWireBatch(t, e, [{ data: 1 }], codec, { seq: d }),
+			emptyWire: (p, ws, t, e, d) => p.publishWireBatch(t, e, [], codec, Object.create({ seq: d })),
+			send: (p, ws, t, e, d) => p.send(ws, t, e, 1, { seq: d }),
+			sendWire: (p, ws, t, e, d) => p.sendWire(ws, t, e, 1, codec, { seq: d }),
+			sendWireBatch: (p, ws, t, e, d) => p.sendWireBatch(ws, t, e, [{ data: 1, seq: d }], codec, { seq: d }),
+			batch: (p, ws, t, e, d) => p.batch([{ topic: t, event: e, data: 1 }, { topic: t, event: e, data: 2, options: { seq: d } }]),
+			publishBatched: (p, ws, t, e, d) => p.publishBatched([{ topic: t, event: e, data: 1 }, { topic: t, event: e, data: 2, options: { seq: d } }])
+		};
+		for (const [member, call] of Object.entries(members)) {
+			for (const seq of [undefined, null, false, true, 1, 7n, 0, -1, 0.5, '7', 1n << 53n, Number.MAX_SAFE_INTEGER]) {
+				const sides = await both({ call }, ROOM, 'event', () => seq);
+				expect(sides.mock, member + ' seq ' + String(seq)).toEqual(sides.adapter);
+			}
+		}
+	});
+
+	it('reports resolved wire batch entries in original order after the batch commits', () => {
+		const exercise = (p) => {
+			const seen = [];
+			const result = p.publishWireBatch(ROOM, 'batch-commit', [
+				{ data: 'a', seq: 4n }, { data: 'b', seq: null }, { data: 'c' }
+			], codec, { seq: false, onCommit(entry) { seen.push(entry); } });
+			return { result, seen };
+		};
+		const expected = { result: true, seen: [
+			{ index: 0, data: 'a', seq: 4 }, { index: 1, data: 'b', seq: false }, { index: 2, data: 'c', seq: undefined }
+		] };
+		expect(exercise(mockPlatform())).toEqual(expected);
+		if (process.env.MOCK_PLATFORM_ORACLE) expect(exercise(server.platform)).toEqual(expected);
+		const mock = mockPlatform();
+		const real = mock.publishWire;
+		const delivered = [];
+		mock.publishWire = (...args) => {
+			if (args[2] === 'b') throw new Error('delivery stopped');
+			return real(...args);
+		};
+		try {
+			mock.publishWireBatch(ROOM, 'batch-commit', [{ data: 'a' }, { data: 'b' }], codec, {
+				onCommit(entry) { delivered.push(entry.index); throw new Error('hook stopped'); }
+			});
+			throw new Error('expected combined delivery and hook failure');
+		} catch (error) {
+			expect(error).toBeInstanceOf(AggregateError);
+			expect(error.errors.map(e => e.message)).toEqual(['delivery stopped', 'hook stopped']);
+		}
+		expect(delivered).toEqual([0]);
+	});
+
+	it('matches open and closed native socket operations and platform send returns', async () => {
+		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
+		const { WebSocket } = await import('ws');
+		let real;
+		let resolveClose;
+		const close = new Promise((resolve) => { resolveClose = resolve; });
+		const local = await createTestServer({ handler: { open(ws) { real = ws; }, close() { resolveClose(); } } });
+		const client = new WebSocket(local.wsUrl);
+		try {
+			await once(client, 'open');
+			const mock = mockWs();
+			const platform = mockPlatform();
+			function sample(p, ws) {
+				const observations = [];
+				for (const fn of [
+					() => ws.subscribe('checked'), () => ws.subscribe('checked'), () => ws.isSubscribed('checked'), () => ws.getTopics().includes('checked'),
+					() => ws.getBufferedAmount(), () => ws.send('hi'), () => { let calls = 0; const result = ws.cork(() => { calls++; }); return [result === ws, calls]; },
+					() => ws.unsubscribe('checked'), () => ws.unsubscribe('checked'), () => typeof ws.getUserData(),
+					() => p.send(ws, ROOM, 'x', 1), () => p.sendWire(ws, ROOM, 'x', 2, codec),
+					() => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }, { data: 2 }], codec),
+					() => p.sendCoalesced(ws, { key: 'k', topic: ROOM, event: 'x', data: 3 }),
+					() => p.sendCoalesced(ws, { key: 'bad', topic: ROOM, event: 'x', data: Symbol('no JSON') })
+				]) {
+					try { observations.push(['return', fn()]); }
+					catch (e) { observations.push([e.name, e.message]); }
+				}
+				return observations;
+			}
+			expect(sample(platform, mock)).toEqual(sample(local.platform, real));
+			client.close();
+			await close;
+			mock.close();
+			expect(sample(platform, mock)).toEqual(sample(local.platform, real));
+			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
+			expect(platform.sent).toHaveLength(4);
+			expect(platform.sentCoalesced).toHaveLength(1);
+		} finally { client.close(); await local.close(); }
+	});
+
+	it('preflights the full batch for legacy subscribers before sending its first envelope', async () => {
+		const mock = mockPlatform();
+		const issue = (p) => p.publishBatched([
+			{ topic: ROOM, event: 'first', data: 1 },
+			{ topic: ROOM, event: 'refused', data: { toJSON() { throw new Error('tail refused'); } } }
+		]);
+		expect(() => issue(mock)).toThrow('tail refused');
+		expect(mock.published).toHaveLength(0);
+		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
+		const { WebSocket } = await import('ws');
+		let ws;
+		const local = await createTestServer({ handler: { open(peer) { ws = peer; } } });
+		const client = new WebSocket(local.wsUrl);
+		try {
+			await once(client, 'open');
+			await local.platform.subscribe(ws, ROOM);
+			expect(ws.isSubscribed(ROOM)).toBe(true);
+			const events = [];
+			const marker = new Promise((resolve) => client.on('message', raw => {
+				const frame = JSON.parse(raw.toString());
+				if (frame.event === 'marker') resolve();
+				else if (frame.topic === ROOM) events.push(frame.event);
+			}));
+			local.platform.publish(ROOM, 'control', 1);
+			expect(() => issue(local.platform)).toThrow('tail refused');
+			local.platform.send(ws, SYNC, 'marker', null);
+			await marker;
+			expect(events).toEqual(preparedGames ? ['control'] : ['control', 'first']);
+		} finally { client.close(); await local.close(); }
+	});
+
 });
 
 describe('mockPlatform and the adapter test platform contract', () => {
@@ -359,9 +493,10 @@ describe('mockPlatform topic and event names', () => {
 		['sendWireBatch', (p, t, e) => p.sendWireBatch(ws, t, e, [{ data: 1 }], {})],
 		['sendCoalesced', (p, t, e) => p.sendCoalesced(ws, { key: 'k', topic: t, event: e, data: 1 })],
 		['sendTo', (p, t, e) => p.sendTo(() => true, t, e, 1)]
-	])('%s refuses what the adapter cannot frame and records nothing', (_member, call) => {
+	])('%s refuses what the adapter cannot frame and records nothing', (member, call) => {
 		const p = mockPlatform();
-		expect(() => call(p, 5, 'event')).toThrow(new TypeError('Topic/event names must be strings.'));
+		const topicError = member === 'publishWire' ? new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.') : new TypeError('Topic/event names must be strings.');
+		expect(() => call(p, 5, 'event')).toThrow(topicError);
 		expect(() => call(p, 'topic', undefined)).toThrow(new TypeError('Topic/event names must be strings.'));
 		expect(() => call(p, 'say "hi"', 'event')).toThrow('Names must not contain quotes, backslashes, or control characters.');
 		expect(() => call(p, 'topic', LONE)).toThrow(UNPAIRED);
@@ -383,6 +518,7 @@ describe('mockPlatform topic and event names', () => {
 			{ topic: 'room', event: 'move', data: 2, coalesceKey: 'pos' }
 		]);
 		expect(p.publishedBatches).toHaveLength(1);
+		expect(p.published.map(entry => entry.event)).toEqual(['move']);
 		expect(() => p.publishBatched([
 			{ topic: 'room', event: 'move', data: 1, coalesceKey: 'pos' },
 			{ topic: 'room', event: LONE, data: 2, coalesceKey: 'pos' }

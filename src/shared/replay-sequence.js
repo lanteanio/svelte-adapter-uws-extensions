@@ -12,7 +12,7 @@ function describeKind(value) {
 	return kind === 'object' ? 'an object' : 'a ' + kind;
 }
 
-function throwUncarryableSeq(value) {
+export function throwUncarryableSeq(value) {
 	throw new TypeError(
 		`seq ${typeof value === 'bigint' ? `${value}n` : value} exceeds the wire's safe-integer range ` +
 		`(at most 9007199254740991): the seq space is IEEE-754 double, which stops having a neighbour at ` +

@@ -1,4 +1,5 @@
-import { isNativeError } from 'node:util/types';
+import { isNativeError, isArrayBuffer } from 'node:util/types';
+import { throwUncarryableSeq } from '../shared/replay-sequence.js';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { assertEnvelopeName } from '../shared/frame-topic.js';
@@ -13,14 +14,10 @@ let mockProcesses = 0;
 const DELIVERY_OPTION_KEYS = new Set(['maxPendingBytes', 'timeoutMs']);
 const MAX_TIMER_MS = 2147483647;
 
-/**
- * Refuse a topic and event as the adapter's `publish` does: both are checked
- * for type before either for content.
- * @param {unknown} topic
- * @param {unknown} event
- */
-function assertNames(topic, event) {
+/** @param {unknown} topic @param {unknown} event @param {{seq?: unknown}} [options] */
+function assertNames(topic, event, options) {
 	if (typeof topic !== 'string' || typeof event !== 'string') throw new TypeError('Topic/event names must be strings.');
+	publishSequence(options?.seq);
 	assertEnvelopeName(topic);
 	assertEnvelopeName(event);
 }
@@ -50,6 +47,53 @@ function assertJsonData(data) {
 	if (typeof JSON.stringify(data ?? null) !== 'string') {
 		throw new TypeError('message data has no JSON form (a function or a symbol cannot be sent)');
 	}
+}
+
+class GameSerializationError extends TypeError {}
+
+function assertNativeTopic(topic) {
+	if (typeof topic !== 'string' && !isArrayBuffer(topic) && !ArrayBuffer.isView(topic)) {
+		throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
+	}
+}
+
+// The public adapter has different legal spellings for publishing, sending
+// history to one peer, and a single options object shared by a wire batch.
+function publishSequence(value) {
+	if (value === undefined || value === true || value === false) return value;
+	if (value === null) return false;
+	if (typeof value === 'number' || typeof value === 'bigint') {
+		const n = Number(value);
+		if (Number.isSafeInteger(n) && n >= 1) return n;
+		if (value > Number.MAX_SAFE_INTEGER && (typeof value === 'bigint' || Number.isInteger(n))) throwUncarryableSeq(value);
+	}
+	throw new TypeError("publish seq must be a positive integer number or bigint (an explicit authority's value), " +
+		'true (the in-memory counter), or false/null (no seq); received ' + (typeof value === 'string' ? JSON.stringify(value) : String(value)));
+}
+
+function assertSendSequence(seq) {
+	if (seq === undefined || seq === null || seq === false) return;
+	if (typeof seq === 'number' || typeof seq === 'bigint') { publishSequence(seq); return; }
+	throw new TypeError("send seq must be an explicit positive integer number or bigint (a replay authority's value), " +
+		'or false/null/absent for no seq; the send lanes never draw the in-memory counter');
+}
+
+function batchEntrySequence(value, index) {
+	try { return publishSequence(value); }
+	catch (err) {
+		if (!(err instanceof TypeError)) throw err;
+		throw new TypeError('batch entry ' + index + ': ' + err.message, { cause: err });
+	}
+}
+
+function batchOptions(messages) {
+	return messages.map(({ options }) => {
+		const snap = options == null ? options : {
+			seq: options.seq, relay: options.relay, compress: options.compress, jitterMs: options.jitterMs
+		};
+		publishSequence(snap?.seq);
+		return snap;
+	});
 }
 
 /**
@@ -235,15 +279,17 @@ export function mockPlatform() {
 			try { ws.getUserData(); } catch { return null; }
 			return grants.get(ws) ?? null;
 		},
-		// The names and the value are refused before the seq is taken. The
-		// sender's input id is serialized after it, as on the adapter, so an id
-		// `JSON.stringify` throws on refuses the call with that seq spent.
 		publishGame(senderWs, topic, event, data, id) {
+			assertNativeTopic(topic);
 			assertEnvelopeNames(topic, event);
-			assertJsonData(data);
+			try {
+				assertJsonData(data);
+				if (id != null) assertJsonData(id);
+			} catch (cause) {
+				throw new GameSerializationError('game data or id has no wire representation', { cause });
+			}
 			const seq = (gameSequences.get(topic) ?? 0) + 1;
 			gameSequences.set(topic, seq);
-			if (id != null) JSON.stringify(id);
 			let delivered = 0;
 			p.forEachSubscriber(topic, ws => {
 				if (ws !== senderWs) {
@@ -287,7 +333,7 @@ export function mockPlatform() {
 		// error production would throw.
 		publish(topic, event, data, options) {
 			const serialized = takeSerialized(options, data);
-			assertNames(topic, event);
+			assertNames(topic, event, options);
 			if (!serialized) assertJsonData(data);
 			p.published.push({ topic, event, data, options });
 			return true;
@@ -297,18 +343,22 @@ export function mockPlatform() {
 			// an earlier one under the same coalesce key, are all checked, each
 			// entry's names and then its value, before the call is recorded, so a
 			// refused batch leaves no partial record.
-			for (const m of collapseByCoalesceKey(messages)) {
+			if (!Array.isArray(messages) || messages.length === 0) return;
+			const retained = collapseByCoalesceKey(messages);
+			const snapshots = batchOptions(retained);
+			assertNativeTopic(retained[0].topic);
+			for (const m of retained) {
 				assertEnvelopeNames(m.topic, m.event);
 				assertJsonData(m.data);
 			}
 			p.publishedBatches.push({ messages, options });
-			for (let i = 0; i < messages.length; i++) {
-				const m = messages[i];
+			for (let i = 0; i < retained.length; i++) {
+				const m = retained[i];
 				p.published.push({
 					topic: m.topic,
 					event: m.event,
 					data: m.data,
-					options: m.options,
+					options: snapshots[i],
 					batched: true
 				});
 			}
@@ -316,37 +366,65 @@ export function mockPlatform() {
 		// Binary methods record their logical JSON fallback; no native encoder runs here.
 		publishWire(topic, event, data, wire, options) {
 			const serialized = takeSerialized(options, data);
+			assertNativeTopic(topic);
 			assertEnvelopeNames(topic, event);
 			if (!serialized) assertJsonData(data);
-			const { compress, ...otherOptions } = options ?? {};
+			const { seq, compress, ...otherOptions } = options ?? {};
+			if (seq !== undefined) otherOptions.seq = seq;
 			return publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
 		},
 		// An empty batch returns before any name is checked, as on the adapter.
 		// Every entry's value is read and serialized before the first is
 		// recorded, so a batch with one refused value records none.
 		publishWireBatch(topic, event, entries, wire, options) {
+			const opts = options == null ? options : {
+				seq: options.seq, relay: options.relay, compress: options.compress, excludeWs: options.excludeWs
+			};
+			const onCommit = options?.onCommit;
+			if (onCommit !== undefined && typeof onCommit !== 'function') throw new TypeError('publishWireBatch options.onCommit must be a function');
+			if (typeof opts?.seq === 'number' || typeof opts?.seq === 'bigint') {
+				throw new TypeError('publishWireBatch cannot take a numeric seq: one options object cannot carry one-seq-per-entry, so every entry would be stamped with the same value - a client that received only part of the batch reports it as a watermark and the resume floor then discards the rest. Put the seq on each entry instead ({ data, seq }, each an integer >= 1; in a multi-worker runtime with { seq: false, relay: false }), or use { seq: false }. { seq: true } keeps the single-worker counter, which already increments per entry');
+			}
+			publishSequence(opts?.seq);
 			if (!Array.isArray(entries) || entries.length === 0) return false;
+			const captured = entries.map((entry, index) => ({
+				data: entry.data, excludeWs: entry.excludeWs, seq: batchEntrySequence(entry.seq, index)
+			}));
 			assertEnvelopeNames(topic, event);
-			const datas = entries.map((entry) => entry.data);
-			for (const data of datas) assertJsonData(data);
+			for (const entry of captured) assertJsonData(entry.data);
 			let delivered = false;
-			for (let i = 0; i < entries.length; i++) {
-				const entry = entries[i];
-				const local = { ...options };
-				if (entry.seq !== undefined) local.seq = entry.seq;
-				if (entry.excludeWs != null) local.excludeWs = entry.excludeWs;
-				serializedValues.set(local, datas[i]);
+			let committed = 0;
+			let failed = false;
+			let failure;
+			try {
+				for (const { data, excludeWs, seq } of captured) {
+					const local = { ...opts };
+					if (seq !== undefined) local.seq = seq;
+					if (excludeWs != null) local.excludeWs = excludeWs;
+					serializedValues.set(local, data);
+					try { delivered = p.publishWire(topic, event, data, wire, local) || delivered; }
+					finally { serializedValues.delete(local); }
+					committed++;
+				}
+			} catch (error) { failed = true; failure = error; }
+			if (onCommit !== undefined) {
 				try {
-					delivered = p.publishWire(topic, event, datas[i], wire, local) || delivered;
-				} finally {
-					serializedValues.delete(local);
+					for (let index = 0; index < committed; index++) {
+						const { data, seq } = captured[index];
+						onCommit({ index, data, seq });
+					}
+				} catch (error) {
+					if (failed) throw new AggregateError([failure, error], 'publishWireBatch delivery failed and its onCommit threw');
+					throw error;
 				}
 			}
+			if (failed) throw failure;
 			return delivered;
 		},
 		sendWire(ws, topic, event, data, wire, options) {
-			const { compress, ...otherOptions } = options ?? {};
-			return p.send(ws, topic, event, data, { ...otherOptions, compress: compress === true });
+			const seq = options?.seq;
+			assertSendSequence(seq);
+			return p.send(ws, topic, event, data, { seq, compress: options?.compress === true });
 		},
 		// Entries are sent one by one, as the adapter sends them to a connection
 		// without the codec: the entries ahead of a refused value are recorded.
@@ -354,14 +432,16 @@ export function mockPlatform() {
 			if (!Array.isArray(entries) || entries.length === 0) return 1;
 			assertEnvelopeNames(topic, event);
 			let result = 1;
-			for (const entry of entries) result = p.sendWire(ws, topic, event, entry.data, wire, options);
+			for (const entry of entries) result = p.sendWire(ws, topic, event, entry.data, wire);
 			return result;
 		},
 		registerWireCodec() {},
 		requestTopic() { return Promise.resolve([]); },
 		send(ws, topic, event, data, options) {
+			assertSendSequence(options?.seq);
 			assertEnvelopeNames(topic, event);
 			assertJsonData(data);
+			if (ws?._closed) { p.closedWsAborts++; return 2; }
 			p.sent.push({ ws, topic, event, data, options });
 			return 1;
 		},
@@ -370,6 +450,7 @@ export function mockPlatform() {
 		// `JSON.stringify` threw, or its own TypeError for anything else.
 		sendCoalesced(ws, payload) {
 			assertEnvelopeNames(payload?.topic, payload?.event);
+			if (ws?._closed) { p.closedWsAborts++; return; }
 			let json;
 			let failure;
 			try { json = JSON.stringify(payload.data ?? null); }
@@ -378,7 +459,6 @@ export function mockPlatform() {
 				throw isNativeError(failure) ? failure : new TypeError('sendCoalesced data has no JSON form');
 			}
 			p.sentCoalesced.push({ ws, ...payload });
-			return 1;
 		},
 		// As the adapter's test platform: the names are checked in every mode,
 		// the key is recorded as the string the relay carries, and with no
@@ -427,7 +507,8 @@ export function mockPlatform() {
 			return Promise.resolve(undefined);
 		},
 		batch(messages) {
-			return messages.map((m) => p.publish(m.topic, m.event, m.data, m.options));
+			const snapshots = batchOptions(messages);
+			return messages.map((m, i) => p.publish(m.topic, m.event, m.data, snapshots[i]));
 		},
 		// The envelope is built, and so refused, before the filter is asked.
 		sendTo(filter, topic, event, data) {

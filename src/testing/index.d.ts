@@ -190,8 +190,11 @@ export interface MockWs<T extends Record<string, any> = Record<string, any>> {
 	subscribe(topic: string): boolean;
 	unsubscribe(topic: string): boolean;
 	isSubscribed(topic: string): boolean;
+	getTopics(): string[];
+	send(data: string | ArrayBuffer | ArrayBufferView, isBinary?: boolean, compress?: boolean): number;
+	cork(callback: () => void): this;
 	getBufferedAmount(): number;
-	/** Simulate socket close. After this, subscribe/unsubscribe/getBufferedAmount throw. */
+	/** Simulate socket close. After this, native socket operations throw. The user data remains available. */
 	close(): void;
 	/** Whether close() has been called. */
 	readonly _closed: boolean;
