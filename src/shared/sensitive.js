@@ -330,11 +330,16 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				}
 				wordBeforeAt = lastAt;
 				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
+				const wordHasControl = offsets !== null && lastAt >= wordBeforeAt &&
+					(offsets[lastAt] - offsets[wordBeforeAt] !== lastAt - wordBeforeAt);
 				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
 				const word = lastAt > wordBeforeAt ? scan.slice(wordBeforeAt, lastAt) : '';
 				const wordColon = word.indexOf(':');
-				separateAddress = !earlierAt && wordColon !== -1 && wordColon + 1 < word.length;
-				mailHost = !earlierAt && wordColon === -1 && lastAt >= start && /^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
+				separateAddress = !earlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
+					/^[('"=,;{<>|]*[^('"=,;{<>|:/?#\s]*$/.test(word.slice(0, wordColon));
+				mailHost = !earlierAt && !wordHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
+					/^[('"<]*[^('"=,;{<>|:/?#\s]+$/.test(word) &&
+					/^[\w-]+\./.test(scan.slice(lastAt + 1, authorityEnd));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
@@ -420,6 +425,28 @@ function isValidJsonContainer(text) {
 }
 
 /**
+ * Return `true` when removing `[\t\n\r]` controls from `raw` skipped at least
+ * one control byte between `scanStart` and `scanEnd` (inclusive indices in
+ * `stripUrlControls(raw)`).
+ * @param {string} raw
+ * @param {number} scanStart
+ * @param {number} scanEnd
+ */
+function rangeHasUrlControl(raw, scanStart, scanEnd) {
+	if (!/[\t\n\r]/.test(raw) || scanEnd <= scanStart) return false;
+	let pos = 0;
+	let origStart = -1;
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (code === 9 || code === 10 || code === 13) continue;
+		if (pos === scanStart) origStart = i;
+		if (pos === scanEnd) return (i - origStart) !== (scanEnd - scanStart);
+		pos++;
+	}
+	return false;
+}
+
+/**
  * Verify that stripping a Lua error header before `rest` cannot expose a bare
  * ioredis credential (`<secret>@host`, `@host?password=`), a query password
  * that the header's own `@` marker would have activated, or any credential that
@@ -463,12 +490,17 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
 			const beforeWord = scanRest.slice(0, wordBeforeAt);
 			// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
-			// so multi-`@` passwords cannot impersonate an email or separate address.
+			// and any stripped control or embedded token delimiter inside `word` so
+			// credentials cannot fuse into or impersonate an email or separate address.
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
+			const wordHasControl = rangeHasUrlControl(rest, wordBeforeAt, lastAt);
 			const word = scanRest.slice(wordBeforeAt, lastAt);
 			const wordColon = word.indexOf(':');
-			const separateAddress = !hasEarlierAt && wordColon !== -1 && wordColon + 1 < word.length;
-			const mailHost = !hasEarlierAt && wordColon === -1 && lastAt > wordBeforeAt && /^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
+			const separateAddress = !hasEarlierAt && !wordHasControl && wordColon !== -1 && wordColon + 1 < word.length &&
+				/^[('"=,;{<>|]*[^('"=,;{<>|:/?#\s]*$/.test(word.slice(0, wordColon));
+			const mailHost = !hasEarlierAt && !wordHasControl && wordColon === -1 && lastAt > wordBeforeAt &&
+				/^[('"<]*[^('"=,;{<>|:/?#\s]+$/.test(word) &&
+				/^[\w-]+\./.test(scanRest.slice(lastAt + 1, authEnd));
 			const hasProseBefore = /\S/.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {

@@ -443,7 +443,29 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		`ERR Error: credential@x worker:p@cache.internal script: ${sha}, on @user_script:1.`,
 		`ERR user_script:1: /a Error: credential@x ops@example.org script: ${sha}, on @user_script:1.`,
 		'ERR @mylib:1: credential :@cache.example',
-		'ERR @mylib:1: credential foo:@cache.example'
+		'ERR @mylib:1: credential foo:@cache.example',
+		// Empty local-part / space-after-colon label bypasses, token-delimiter & newline fusion smuggling.
+		`ERR Error: credential @cache.example script: ${sha}, on @user_script:1.`,
+		`ERR Error: credential foo: @cache.example script: ${sha}, on @user_script:1.`,
+		`ERR Error: credential : @cache.example script: ${sha}, on @user_script:1.`,
+		`ERR user_script:1: /a Error: credential @cache.example script: ${sha}, on @user_script:1.`,
+		'Error: credential @cache.example',
+		'Error: credential foo: @cache.example',
+		'Error: credential : @cache.example',
+		'ERR @mylib:1: credential(:x@cache.example)',
+		'ERR @mylib:1: credential=foo:x@cache.example',
+		`ERR Error running script (call to f_${sha}): @user_script:1: credential(:x@cache.example)`,
+		'ERR Error compiling script (new function): user_script:1: credential(:x@cache.example)',
+		'ERR Error compiling function: @user_function:3: credential(:x@cache.example)',
+		`ERR user_script:1: credential(:x@cache.example script: ${sha}, on @user_script:1.`,
+		`ERR Error: credential(:x@cache.example script: ${sha}, on @user_script:1.`,
+		'ERR @mylib:1: credential\n:x@cache.example',
+		'ERR @mylib:1: "credential"\n{"a":"credential","b":"@\\/"}',
+		'Error: credential(:x@cache.example)',
+		'Error: credential\n:x@cache.example',
+		'ERR @mylib:1: fail credential(ops@example.org)',
+		'ERR @mylib:1: fail credential\nops@example.org',
+		'Error: fail credential(ops@example.org)'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
