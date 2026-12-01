@@ -14,20 +14,24 @@ local prior = redis.call('HGET', KEYS[1], marker)
 local receipt = prior and cjson.decode(prior)
 if ARGV[5] ~= '' then
   if prior ~= ARGV[5] then return 0 end
-  activation = receipt.activation or ''
-  -- A replacement after an acknowledged HDEL owns this field now.
-  if receipt.state == 'deleted' and value then
+  -- An independently observed same-user replacement is a fresh erasure.
+  -- A receipt alone cannot establish that the replacement belongs to this user.
+  if receipt.state == 'deleted' and value and ARGV[4] == '' then
     redis.call('HDEL', KEYS[1], marker)
     return 0
   end
+  if activation == '' then activation = receipt.activation or '' end
 elseif receipt and receipt.state ~= 'done' then
   return -1
 end
 if value then
-  if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
   local ok, entry = pcall(cjson.decode, value)
   if not ok or type(entry) ~= 'table' then return -1 end
-  if type(entry.activation) == 'number' then activation = tostring(entry.activation) end
+  if type(entry.activation) == 'number' then
+    if activation ~= '' and entry.activation > tonumber(activation) then return 0 end
+    if activation == '' then activation = string.format('%.0f', entry.activation) end
+  end
+  if ARGV[4] ~= '' and value ~= ARGV[4] then return -1 end
   local user = entry.user
   if user ~= ARGV[6] and not (type(user) == 'table' and (user.id == ARGV[6] or user.userId == ARGV[6])) then
     if ARGV[5] ~= '' then redis.call('HDEL', KEYS[1], marker) end
@@ -42,8 +46,10 @@ if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(
 redis.call('HDEL', KEYS[1], field)
 state.state = 'deleted'
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
-redis.call('PUBLISH', ARGV[10], ARGV[11])
+local frame = cjson.decode(ARGV[11])
+frame.activation = activation
+redis.call('PUBLISH', ARGV[10], cjson.encode(frame))
 state.state = 'done'
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
-return 1
+return {1, activation}
 `;

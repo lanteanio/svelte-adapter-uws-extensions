@@ -59,7 +59,7 @@ const SUBSCRIBE_RETRY_MAX_MS = 30000;
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf?: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -80,20 +80,21 @@ export function createRedisIo({
 	watchedTopics,
 	recoverTopic,
 	onMessage,
+	erasureApplies,
 	queueRemove,
 	inUse
 }) {
 	const cursorTtlMs = cursorTtl * 1000;
 	const erasureEchoes = new Map();
 	const unconfirmedEchoes = new Set();
-	function finishErasure(id, delivered) {
+	function finishErasure(id, delivered, activation = undefined) {
 		const pending = erasureEchoes.get(id);
 		if (!pending) return;
 		erasureEchoes.delete(id);
 		unconfirmedEchoes.delete(id);
 		clearTimer(pending.timer);
 		pending.delivered = delivered;
-		if (delivered && activePlatform) queueRemove(pending.topic, pending.key, activePlatform);
+		if (delivered && activePlatform && erasureApplies(pending.topic, pending.key, activation)) queueRemove(pending.topic, pending.key, activePlatform);
 	}
 
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
@@ -265,7 +266,7 @@ export function createRedisIo({
 			try {
 				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('invalid_envelope', 'relay_receive'); return; }
 				if (parsed.instanceId === instanceId) {
-					if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string') finishErasure(parsed.eraseId, true);
+					if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string') finishErasure(parsed.eraseId, true, parsed.activation);
 					return;
 				}
 				if (!validator.acceptEnvelope(parsed.topic, parsed.event)) { inputDropped('invalid_envelope', 'relay_receive'); return; }
@@ -591,7 +592,7 @@ export function createRedisIo({
 	async function eraseKey(topic, key, subject, userId, selected) {
 		if (clustered) {
 			flushClusterMoves();
-			discardParked(topic, key);
+			if (erasureApplies(topic, key, selected.activation)) discardParked(topic, key);
 		}
 		const eraseId = randomUuid();
 		const message = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key }, eraseId });
@@ -600,10 +601,11 @@ export function createRedisIo({
 		const pending = { topic, key, timer: null, delivered: false };
 		erasureEchoes.set(eraseId, pending);
 		try {
-			const result = Number(await evalCached(redis, ERASE_SCRIPT, 1, hashKey(topic),
+			const reply = await evalCached(redis, ERASE_SCRIPT, 1, hashKey(topic),
 				key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
-				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId, String(selected.activation ?? '')));
-			finishErasure(eraseId, result === 1);
+				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
+			const result = Array.isArray(reply) ? Number(reply[0]) : Number(reply);
+			finishErasure(eraseId, result === 1, Array.isArray(reply) ? reply[1] : undefined);
 			b?.success();
 			return result;
 		} catch (error) {

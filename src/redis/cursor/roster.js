@@ -141,5 +141,5 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (!entry.removed && entry.ts >= cutoff && 'user' in entry) visit(topic, key, entry.user, entry.activation);
 		}
 	}
-	return { record, merge, visitKnown, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };
+	return { record, merge, visitKnown, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };
 }

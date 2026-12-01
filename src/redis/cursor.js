@@ -652,6 +652,13 @@ export function createCursor(client, options = {}) {
 		}
 	});
 
+	// The connection key is reusable after a purge. A removal of an earlier
+	// activation cannot withdraw its successor's pending snapshot or JOIN.
+	function erasureApplies(topic, field, activation) {
+		const latest = Math.max(topics.get(topic)?.get(field)?.activation ?? 0, roster.activationOf(topic, field) ?? 0);
+		const erased = Number(activation);
+		return latest === 0 || (Number.isSafeInteger(erased) && latest <= erased);
+	}
 	function forgetPosition(topic, field, state) {
 		// Erasure covers queued delivery as well as pending persistence.
 		// Drop both origins before any I/O can let the next tick run.
@@ -676,6 +683,7 @@ export function createCursor(client, options = {}) {
 	function onPeerMessage(parsed, platform) {
 		if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string' && typeof parsed.payload?.key === 'string') {
 			const field = parsed.payload.key;
+			if (!erasureApplies(parsed.topic, field, parsed.activation)) return;
 			let state;
 			if (field.startsWith(instanceId + ':')) {
 				for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
@@ -774,6 +782,7 @@ export function createCursor(client, options = {}) {
 			}
 		},
 		onMessage: onPeerMessage,
+		erasureApplies,
 		queueRemove,
 		inUse: () => wsState.size > 0 || topicMembers.size > 0
 	});
@@ -1262,6 +1271,9 @@ export function createCursor(client, options = {}) {
 				entry = { user: state.user, data, activation: ++nextActivation, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
 				topicMap.set(state.key, entry);
 				cancelRemove(topic, state.key);
+			} else if (rejoining) {
+				entry.activation = ++nextActivation;
+				cancelRemove(topic, state.key);
 			}
 			if (isFirstOnTopic) {
 				// Tell the mover which roster key is its own BEFORE the join
@@ -1633,11 +1645,16 @@ export function createCursor(client, options = {}) {
 				let fields = selected.get(topic);
 				if (!fields) selected.set(topic, fields = new Map());
 				const prior = fields.get(field);
-				if (prior) Object.assign(prior, evidence);
-				else fields.set(field, evidence);
+				// The first local observation fixes the generation this call selected.
+				// A later scan can find B after A was forgotten and the socket moved.
+				if (prior?.activation && evidence.activation > prior.activation) return;
+				if (prior) {
+					const activation = prior.activation ?? evidence.activation;
+					Object.assign(prior, evidence, { activation });
+				} else fields.set(field, evidence);
 				// A retry receipt alone cannot establish that the current local
 				// occupant still belongs to the identity that was erased.
-				if (!evidence.receipt) forgetPosition(topic, field, states.get(field));
+				if (!evidence.receipt && erasureApplies(topic, field, evidence.activation)) forgetPosition(topic, field, states.get(field));
 			};
 			// A mover waiting for its first tick may have no Redis field yet.
 			roster.visitKnown((topic, field, user, activation) => {
@@ -1668,7 +1685,7 @@ export function createCursor(client, options = {}) {
 						if (parsed.subject === subject && (parsed.state === 'prepared' || parsed.state === 'deleted')) {
 							selectField(topic, field.slice(ERASE_FIELD.length), { receipt: raw });
 						}
-					} else if (matches(parsed.user)) selectField(topic, field, { observed: raw });
+					} else if (matches(parsed.user)) selectField(topic, field, { observed: raw, activation: Number.isSafeInteger(parsed.activation) && parsed.activation > 0 ? parsed.activation : undefined });
 				}
 			}
 			let removed = 0;

@@ -1606,15 +1606,18 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const receipt = prior && JSON.parse(prior);
 			if (retry) {
 				if (retry !== prior) return 0;
-				activation = receipt.activation ?? '';
-				if (receipt.state === 'deleted' && value !== null) { commands.hdel(key, marker); return 0; }
+				if (!activation) activation = receipt.activation ?? '';
+				if (receipt.state === 'deleted' && value !== null && !expected) { commands.hdel(key, marker); return 0; }
 			} else if (receipt && receipt.state !== 'done') return -1;
 			if (value !== null) {
-				if (expected && value !== expected) return -1;
 				let entry;
 				try { entry = JSON.parse(value); } catch { return -1; }
 				if (!entry || typeof entry !== 'object') return -1;
-				if (typeof entry.activation === 'number') activation = String(entry.activation);
+				if (typeof entry.activation === 'number') {
+					if (activation && entry.activation > Number(activation)) return 0;
+					activation ||= String(entry.activation);
+				}
+				if (expected && value !== expected) return -1;
 				const user = entry.user;
 				if (user !== userId && user?.id !== userId && user?.userId !== userId) {
 					if (retry) commands.hdel(key, marker);
@@ -1626,9 +1629,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			if (commands.pttl(key) < 0) commands.pexpire(key, Number(ttl) * 1000);
 			commands.hdel(key, field);
 			save('deleted');
-			commands.publish(channel, message);
+			commands.publish(channel, JSON.stringify({ ...JSON.parse(message), activation }));
 			save('done');
-			return 1;
+			return [1, activation];
 		}
 
 		function evalRateLimit(args) {

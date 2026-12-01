@@ -118,6 +118,71 @@ describe('cursor erasure notifications', () => {
 		expect(await client.redis.hget(room, 'same-field')).toBe(replacement);
 	});
 
+	it('erases an independently observed same-user replacement while retiring an interrupted receipt', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false }); trackers.push(tracker);
+		const room = client.key('cursor:{room}');
+		const value = activation => JSON.stringify({ user: 'mover', activation, data: { x: activation }, ts: Date.now() });
+		await client.redis.hset(room, 'same-field', value(1));
+		const refused = refuseEraseCommand(client, 'PUBLISH');
+		await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+		refused.mockRestore();
+		await client.redis.hset(room, 'same-field', value(2));
+		expect(await tracker.purgeUser(null, 'mover')).toBe(1);
+		expect(await client.redis.hget(room, 'same-field')).toBeNull();
+		expect(await tracker.purgeUser(null, 'mover')).toBe(0);
+	});
+
+	it.each([['scan', 0], ['scan', 1000], ['eval', 0], ['eval', 1000]])(
+		'preserves a rejoin during the earlier purge %s at snapshot interval %i', async (step, snapshotIntervalMs) => {
+		const client = mockRedisClient(); clients.push(client);
+		const make = () => {
+			const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs });
+			trackers.push(tracker);
+			return tracker;
+		};
+		const origin = make(), peer = make();
+		const p = mockPlatform(), q = mockPlatform(), ws = mockWs({ id: 'mover' });
+		await origin.attach(ws, 'room', p);
+		await peer.attach(mockWs({ id: 'observer' }), 'room', q);
+		origin.update(ws, 'room', { x: 1 }, p);
+		await vi.advanceTimersByTimeAsync(1);
+		const key = p.sent.find(frame => frame.event === 'you').data.key;
+		const room = client.key('cursor:{room}');
+		let release, entered;
+		const gate = new Promise(resolve => { release = resolve; });
+		const scanning = new Promise(resolve => { entered = resolve; });
+		if (step === 'scan') {
+			const scan = client.redis.scan.bind(client.redis);
+			vi.spyOn(client.redis, 'scan').mockImplementationOnce(async (...args) => { entered(); await gate; return scan(...args); });
+		} else {
+			const evaluate = client.redis.eval.bind(client.redis);
+			let paused = false;
+			vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				if (!paused && script.includes('-- CURSOR_ERASE_V1')) { paused = true; entered(); await gate; }
+				return evaluate(script, ...args);
+			});
+		}
+		const purgeA = origin.purgeUser(null, 'mover');
+		await scanning;
+		p.reset(); q.reset();
+		origin.update(ws, 'room', { x: 2 }, p);
+		await vi.advanceTimersByTimeAsync(1);
+		for (const platform of [p, q]) expect(platform.published.some(frame => frame.event === 'join' && frame.data.key === key)).toBe(true);
+		release();
+		// If B already reached Redis, the old erase did not delete it. If B
+		// is still buffered, A can commit its removal without withdrawing B.
+		expect(await purgeA).toBe(snapshotIntervalMs ? 1 : 0);
+		await vi.advanceTimersByTimeAsync(snapshotIntervalMs + 2);
+		for (const platform of [p, q]) expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === key)).toHaveLength(0);
+		expect(JSON.parse(await client.redis.hget(room, key))).toMatchObject({ data: { x: 2 }, activation: 2 });
+		expect(await origin.list('room')).toContainEqual(expect.objectContaining({ key, data: { x: 2 } }));
+		expect(await peer.list('room')).toContainEqual(expect.objectContaining({ key, data: { x: 2 } }));
+		expect(await origin.purgeUser(null, 'mover')).toBe(1);
+		await vi.advanceTimersByTimeAsync(2);
+		for (const platform of [p, q]) expect(platform.published.filter(frame => frame.event === 'remove' && frame.data.key === key)).toHaveLength(1);
+	});
+
 	it('finishes known local work and reports an incomplete scan', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });

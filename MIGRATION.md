@@ -29,6 +29,9 @@ projection. The cursor TTL and the ordinary stale-field cleanup age it out.
 
 After a partial Redis failure, retry `purgeUser` for the same tenant and user.
 The error's `removed` count identifies how many removals that call confirmed.
+The retry also erases a newly observed position belonging to the same user.
+Workers use the erased movement generation to keep a delayed notification
+from withdrawing a later join for the same connection key.
 Upgrade all cursor workers for immediate cancellation of queued movements on
 every replica. Older workers can still flush a position they queued before
 another worker erased it.
