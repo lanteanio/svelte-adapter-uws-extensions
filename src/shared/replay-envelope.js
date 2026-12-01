@@ -103,8 +103,8 @@ export function replayHasHole(entries, sinceSeq, currentSeq) {
  * sequence can skip numbers, so its persisted floor decides coverage. */
 export function replayGap(since, current, floor, next, corrupt = false) {
 	const target = since + 1;
-	const truncated = floor !== null
-		? since < floor || since > current || corrupt
-		: next == null ? current > since || current === 0 : next !== target;
+	const truncated = corrupt || (floor !== null
+		? since < floor || since > current
+		: next == null ? current > since || current === 0 : next !== target);
 	return { truncated, missingFrom: truncated ? target : null };
 }
