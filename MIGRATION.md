@@ -402,8 +402,9 @@ identity generations and committed-identity fence that every join writes
 `<keyPrefix>byuser:` (`idem:byuser:v2...` and `sess:byuser:...` with the default
 prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 `v1:ratelimit-tenant:`, `v1:ratelimits-tenant:` and `v1:ratelimitg-tenant:` for
-`budget: 'tenant'` rate limits; and `v1:ratelimit-control:emergency` for the
-emergency scale.
+`budget: 'tenant'` rate limits; `v1:ratelimit-control:emergency` for the
+emergency scale; and `aggregate-generation:{<namespace>}:counter` and
+`aggregate-generation:{<namespace>}:marks` for aggregate reset generations.
 
 PostgreSQL replay migration 4 stores expiring vacant generations on the topic row. Migration 5 persists the caller floor and installs the four-bigint `<table>_next_seq` function. A restricted runtime role needs EXECUTE on that function. Redis writers and backups need the vacant key family above. This key also stores the active numbering mode and any caller retention floor. Stop earlier writers before switching to writers that adopt vacant generations. A client carrying the old empty-topic epoch of 0 rehydrates once.
 
@@ -425,6 +426,7 @@ is shown and a custom value replaces it:
 | Cluster clock, topic broadcast | `clock:leader-offset`, `{topic-broadcast}:instances` |
 | Rate limits | `v2:ratelimit:*`, `v2:ratelimits:*`, `v2:ratelimitg:*` (per principal), `v1:ratelimit-tenant:*`, `v1:ratelimits-tenant:*`, `v1:ratelimitg-tenant:*` (`budget: 'tenant'`), `v1:ratelimitc:*` (composite), `v1:ratelimit-control:*`, exact `v1:ratelimit:emergency` (legacy factor access), `v1:upgrade-bucket:*` |
 | Webhook controls | `whbudget:*`, `whbreaker:*`, `whadmission:*` |
+| Aggregate reset generations | `aggregate-generation:*` |
 
 Channels need their own `&` patterns. The bus `channel` (`uws:pubsub`), the
 sharded bus `channelPrefix` (`uws:sharded:*`) and the publish-rate aggregator's

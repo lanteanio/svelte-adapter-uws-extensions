@@ -25,7 +25,8 @@ export interface AggregateErasureToken {
  * The `AggregateGenerationStore` `svelte-realtime` takes as
  * `realtime({ aggregateGenerationStore })`. Operations reject with an `Error`
  * whose `code` is `'INVALID'`, `'NAMESPACE'`, `'UNISSUED'`, `'CAPACITY'`,
- * `'EXHAUSTED'`, `'CORRUPT'` or `'REPLICATION'`, or with the Redis error.
+ * `'EXHAUSTED'`, `'CORRUPT'`, `'REDIS_REPLICATION_CAPACITY'` or `'REPLICATION'`,
+ * or with the Redis error.
  */
 export interface RedisAggregateGenerationStore {
 	readonly namespace: string;

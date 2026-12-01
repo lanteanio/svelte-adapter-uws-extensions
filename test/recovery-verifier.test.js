@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { manifest, validateConfig, runVerification, postgresRecoveryConfig, connectPostgresRecovery } from '../docs/tools/recovery-verify.mjs';
+import { mockRedisClient } from './helpers/mock-redis.js';
+import { createAggregateGenerationStore } from '../src/redis/aggregate-generations.js';
 
 it('pins PostgreSQL driver deadlines despite URL overrides and retains connection options', async () => {
 	const { default: pg } = await import('pg');
@@ -406,4 +408,114 @@ it('counts undecodable and missing replay entries without reporting topics or pa
 	expect(report.redis.checks).toContainEqual({ scope: 'replay', name: 'sequence_authority', ok: true });
 	expect(report.redis.checks).toContainEqual({ scope: 'replay', name: 'decodable_entries', ok: false });
 	expect(JSON.stringify(report)).not.toMatch(/private-room|stream-room|private-payload/);
+});
+
+function aggregateFixture(namespaces, { ttl = -1, typeOverrides = {} } = {}) {
+	const strings = new Map();
+	const hashes = new Map();
+	for (const [namespace, { counter, marks }] of Object.entries(namespaces)) {
+		if (counter !== undefined) strings.set(`aggregate-generation:{${namespace}}:counter`, counter);
+		if (marks !== undefined) hashes.set(`aggregate-generation:{${namespace}}:marks`, new Map(marks));
+	}
+	const keys = [...strings.keys(), ...hashes.keys(), ...Object.keys(typeOverrides)];
+	return {
+		scan: async () => ['0', [...new Set(keys)]],
+		type: async key => typeOverrides[key] ?? (strings.has(key) ? 'string' : 'hash'),
+		pttl: async key => typeof ttl === 'function' ? ttl(key) : ttl,
+		get: async key => strings.get(key) ?? null,
+		hlen: async key => hashes.get(key)?.size ?? 0,
+		hkeys: async key => [...(hashes.get(key)?.keys() ?? [])],
+		hmget: async (key, ...fields) => fields.map(field => hashes.get(key)?.get(field) ?? null)
+	};
+}
+
+const MAX_U128 = '340282366920938463463374607431768211455';
+const OVER_U128 = '340282366920938463463374607431768211456';
+
+it.each([
+	[{ alpha: { counter: '10', marks: [['agg:orders', '9'], ['__proto__', '10']] }, beta: { counter: '1' } }, true],
+	[{ big: { counter: MAX_U128, marks: [['agg:max', MAX_U128]] } }, true],
+	[{ alpha: { counter: '2', marks: [['agg:orders', '3']] } }, false],
+	[{ alpha: { counter: '5', marks: [['agg:a', '5']] }, beta: { counter: '2', marks: [['agg:b', '3']] } }, false],
+	[{ orphan: { marks: [['agg:orders', '1']] } }, false],
+	[{ zero: { counter: '0' } }, false],
+	[{ padded: { counter: '01', marks: [['agg:orders', '1']] } }, false],
+	[{ overflow: { counter: OVER_U128 } }, false],
+	[{ badMark: { counter: '5', marks: [['agg:orders', '0']] } }, false],
+	[{ paddedMark: { counter: '5', marks: [['agg:orders', '02']] } }, false]
+])('verifies Redis aggregate generation authority %#', async (namespaces, ok) => {
+	const report = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'] } },
+		{ redis: aggregateFixture(namespaces) }
+	);
+	expect(report.complete).toBe(true);
+	expect(report.ok).toBe(ok);
+	expect(report.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok });
+	expect(JSON.stringify(report)).not.toMatch(/agg:orders|agg:max|agg:a|agg:b|alpha|beta|orphan/);
+});
+
+it('rejects expiring or mistyped Redis aggregate generation keys and bounds mark scans', async () => {
+	const expiringCounter = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'] } },
+		{ redis: aggregateFixture({ ns: { counter: '2', marks: [['agg:x', '1']] } }, { ttl: key => key.endsWith(':counter') ? 5000 : -1 }) }
+	);
+	expect(expiringCounter.ok).toBe(false);
+	expect(expiringCounter.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: false });
+
+	const expiringMarks = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'] } },
+		{ redis: aggregateFixture({ ns: { counter: '2', marks: [['agg:x', '1']] } }, { ttl: key => key.endsWith(':marks') ? 5000 : -1 }) }
+	);
+	expect(expiringMarks.ok).toBe(false);
+	expect(expiringMarks.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: false });
+
+	const wrongType = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'] } },
+		{ redis: aggregateFixture({}, { typeOverrides: { 'aggregate-generation:{ns}:counter': 'hash' } }) }
+	);
+	expect(wrongType.ok).toBe(false);
+	expect(wrongType.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'key_types', ok: false });
+
+	const topics = Array.from({ length: 300 }, (_, i) => ['agg:' + i, '2']);
+	const bounded = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'], maxMembers: 100 } },
+		{ redis: aggregateFixture({ ns: { counter: '2', marks: topics } }) }
+	);
+	expect(bounded).toMatchObject({ ok: false, complete: false, redis: { reason: 'member_limit_reached' } });
+
+	// Batched scan checks past the first 256-mark page.
+	topics[299][1] = '3';
+	const batched = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: '', families: ['aggregate-generations'] } },
+		{ redis: aggregateFixture({ ns: { counter: '2', marks: topics } }) }
+	);
+	expect(batched.complete).toBe(true);
+	expect(batched.ok).toBe(false);
+	expect(batched.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: false });
+});
+
+it('matches and verifies the actual keys written by createAggregateGenerationStore', async () => {
+	const client = mockRedisClient('agg:');
+	const store = createAggregateGenerationStore(client, { namespace: 'orders-prod' });
+	const first = await store.issueErasure();
+	await store.advanceGeneration('orders:summary', first);
+	const second = await store.issueErasure();
+	await store.advanceGeneration('orders:avg', second);
+	const keys = (await client.redis.scan('0', 'MATCH', 'agg:*', 'COUNT', 100))[1];
+	expect(keys.sort()).toEqual([
+		'agg:aggregate-generation:{orders-prod}:counter',
+		'agg:aggregate-generation:{orders-prod}:marks'
+	]);
+	const redis = Object.assign(Object.create(client.redis), {
+		type: async key => (await client.redis.hlen(key)) > 0 ? 'hash' : (await client.redis.get(key)) !== null ? 'string' : 'none'
+	});
+	const report = await runVerification(
+		{ schemaVersion: 1, redis: { keyPrefix: 'agg:', families: ['aggregate-generations'], minimumKeys: { 'aggregate-generations': 2 } } },
+		{ redis }
+	);
+	expect(report.complete).toBe(true);
+	expect(report.ok).toBe(true);
+	expect(report.redis.matchedKeys).toBe(2);
+	expect(report.redis.observations['aggregate-generations']).toEqual({ keys: 2, expiringKeys: 0, persistentKeys: 2, wrongTypes: 0 });
+	expect(report.redis.checks).toContainEqual({ scope: 'aggregate-generations', name: 'issuance_authority', ok: true });
 });

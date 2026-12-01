@@ -16,6 +16,9 @@ const sqlName = name => name.split('.').map(quote).join('.');
 const escapeRegex = text => text.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
 const escapeGlob = text => text.replace(/[\\*?\[\]]/g, '\\$&');
 const integer = text => typeof text === 'string' && /^\d+$/.test(text);
+const MAX_AGGREGATE_SEQUENCE = 340282366920938463463374607431768211455n;
+const aggregateSequence = text => typeof text === 'string' && text.length <= 39
+	&& /^[1-9][0-9]*$/.test(text) && BigInt(text) <= MAX_AGGREGATE_SEQUENCE;
 const generation = (text, zero = false) => typeof text === 'string' && text.length <= 19
 	&& ((zero && text === '0') || /^[1-9][0-9]*$/.test(text)) && BigInt(text) <= 9223372036854775807n;
 const attempt = text => typeof text === 'string' && /^[1-9][0-9]*$/.test(text) && Number.isSafeInteger(Number(text));
@@ -235,8 +238,8 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 						continue;
 					}
 					const values = pattern.regex.exec(key).slice(1);
-					const topic = values[pattern.names.indexOf('topic')] ?? '';
-					const groupId = spec.id + '\0' + topic;
+					const scope = values[pattern.names.indexOf('topic')] ?? values[pattern.names.indexOf('namespace')] ?? '';
+					const groupId = spec.id + '\0' + scope;
 					let group = groups.get(groupId);
 					if (!group) { group = { family: spec.id, roles: {} }; groups.set(groupId, group); }
 					group.roles[role.id] = key;
@@ -249,7 +252,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 			check(result, spec.id, 'minimum_keys', stats.keys >= (config.minimumKeys[spec.id] ?? 0));
 			if (spec.id === 'dead-letter') check(result, spec.id, 'metrics_owner_absent', !seen.has(config.keyPrefix + deadLetterMetricsLease));
 		}
-		let replayOk = true, pairOk = true, alarmOk = true, executionOk = true;
+		let replayOk = true, pairOk = true, alarmOk = true, executionOk = true, aggregateOk = true;
 		for (const { family, roles } of groups.values()) {
 			remaining();
 			if (family === 'replay') {
@@ -358,11 +361,36 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 					pairOk &&= integer(seq) && members.every(member => integer(member) && BigInt(member) <= BigInt(seq));
 				}
 			}
+			if (family === 'aggregate-generations') {
+				const counterKey = roles.counter;
+				const marksKey = roles.marks;
+				if (!counterKey) { aggregateOk = false; continue; }
+				const counterTtl = await read('pttl', counterKey);
+				const counter = await read('get', counterKey);
+				aggregateOk &&= counterTtl === -1 && aggregateSequence(counter);
+				if (marksKey) {
+					const marksTtl = await read('pttl', marksKey);
+					aggregateOk &&= marksTtl === -1;
+					const markCount = Number(await read('hlen', marksKey));
+					if (markCount > config.maxMembers) fail('member_limit_reached');
+					const topics = await read('hkeys', marksKey);
+					if (topics.length > config.maxMembers) fail('member_limit_reached');
+					const issued = aggregateSequence(counter) ? BigInt(counter) : null;
+					for (let offset = 0; offset < topics.length; offset += 256) {
+						const batch = topics.slice(offset, offset + 256);
+						const entries = await read('hmget', marksKey, ...batch);
+						for (const value of entries) {
+							aggregateOk &&= issued !== null && aggregateSequence(value) && BigInt(value) <= issued;
+						}
+					}
+				}
+			}
 		}
 		if (config.specs.some(spec => spec.id === 'alarms')) {
 			check(result, 'alarms', 'generation_authority', alarmOk);
 			check(result, 'alarms', 'execution_authority', executionOk);
 		}
+		if (config.specs.some(spec => spec.id === 'aggregate-generations')) check(result, 'aggregate-generations', 'issuance_authority', aggregateOk);
 		if (config.specs.some(spec => spec.id === 'replay')) check(result, 'replay', 'sequence_authority', replayOk);
 		if (config.specs.some(spec => spec.id === 'replay')) check(result, 'replay', 'decodable_entries', !(result.observations.replayEntries?.corruptEntries > 0));
 		if (config.specs.some(spec => spec.id === 'lock-fences')) check(result, 'lock-fences', 'counter_authority', fenceOk);

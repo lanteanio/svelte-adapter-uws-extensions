@@ -1097,6 +1097,23 @@
 				}
 			],
 			"notes": "Restore records, all indexes and the monotonic sequence together. Preserve cancellation run fences and terminal deadlines. Reconcile erasures and external side effects before resuming work."
+		},
+		{
+			"id": "aggregate-generations",
+			"restore": "together",
+			"roles": [
+				{
+					"id": "counter",
+					"type": "string",
+					"template": "aggregate-generation:{<namespace>}:counter"
+				},
+				{
+					"id": "marks",
+					"type": "hash",
+					"template": "aggregate-generation:{<namespace>}:marks"
+				}
+			],
+			"notes": "Restore each namespace's counter and marks together without expiry. Switch every worker to a fresh namespace if a restored counter or mark could predate acknowledged work."
 		}
 	],
 	"externalState": [
