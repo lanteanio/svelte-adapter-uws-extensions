@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createMetrics } from '../../src/prometheus/index.js';
-import { BACKGROUND_METRICS } from '../../src/shared/background-metrics.js';
+import { BACKGROUND_METRICS, createBackgroundMetrics } from '../../src/shared/background-metrics.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
 import { createTaskRunner } from '../../src/postgres/tasks.js';
 import { createDeadLetter as createRedisDeadLetter } from '../../src/redis/dead-letter.js';
@@ -57,6 +57,26 @@ describe('durable background metrics', () => {
 		}
 		runner(mockPgClient(), registry);
 		expect(registry.serialize()).toContain(NAME + 'retries_exhausted_total');
+	});
+
+	it('writes one handover zero, even when a queued flush and local activity follow the loss', async () => {
+		const m = createMetrics(), desc = BACKGROUND_METRICS.queued;
+		const set = vi.spyOn(m.gauge(desc.name, desc.help, desc.labelNames), 'set');
+		const background = createBackgroundMetrics(m, 'job');
+		await flush();
+		background.queue(3, 5);
+		await flush();
+		set.mockClear();
+		background.queue(4, 6);
+		background.queue(0, 0);
+		expect(set).toHaveBeenCalledTimes(1);
+		expect(set).toHaveBeenCalledWith({ kind: 'job' }, 0);
+		const attempt = background.start();
+		await flush();
+		background.finish(attempt, 'ok');
+		await flush();
+		background.stop();
+		expect(set).toHaveBeenCalledTimes(1);
 	});
 
 	it('registers byte-identical descriptors beside another producer of the schema', async () => {

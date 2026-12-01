@@ -222,14 +222,23 @@ export function createBackgroundMetrics(registry, kind, ownsRuns = true) {
 			queued += producer.queued;
 			age = Math.max(age, producer.oldestAge);
 		}
-		if (group.ownsRuns) instruments.inflight.set(group.labels, inflight);
-		instruments.queued.set(group.labels, queued);
-		instruments.oldestAge.set(group.labels, age);
+		if (group.ownsRuns && inflight !== group.lastInflight) {
+			instruments.inflight.set(group.labels, inflight);
+			group.lastInflight = inflight;
+		}
+		if (queued !== group.lastQueued) {
+			instruments.queued.set(group.labels, queued);
+			group.lastQueued = queued;
+		}
+		if (age !== group.lastAge) {
+			instruments.oldestAge.set(group.labels, age);
+			group.lastAge = age;
+		}
 	}
 	function schedule() {
 		if (group.pending) return;
 		group.pending = true;
-		microtask(flush);
+		microtask(() => { if (group.pending) flush(); });
 	}
 	schedule();
 	return {
