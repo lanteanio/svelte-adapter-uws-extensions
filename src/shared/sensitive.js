@@ -329,21 +329,23 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 					authorityEnd++;
 				}
 				wordBeforeAt = lastAt;
-				while (wordBeforeAt > start && !/\s/.test(scan[wordBeforeAt - 1])) wordBeforeAt--;
+				while (wordBeforeAt > start && scan[wordBeforeAt - 1] !== ' ') wordBeforeAt--;
 				let hostEnd = lastAt >= start ? lastAt + 1 : -1;
-				while (hostEnd !== -1 && hostEnd < authorityEnd && !/\s/.test(scan[hostEnd])) hostEnd++;
+				while (hostEnd !== -1 && hostEnd < authorityEnd && scan[hostEnd] !== ' ') hostEnd++;
+				const hasUrlTail = hostEnd !== -1 && hostEnd < scan.length && scan[hostEnd] !== ' ';
+				const ctrlEnd = hasUrlTail ? hostEnd : hostEnd - 1;
 				const hasControl = offsets !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
-					(offsets[hostEnd - 1] - offsets[wordBeforeAt] !== (hostEnd - 1) - wordBeforeAt);
+					(offsets[ctrlEnd] - offsets[wordBeforeAt] !== ctrlEnd - wordBeforeAt);
 				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
-				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, earlierAt, hasControl));
+				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, earlierAt, hasControl, hasUrlTail));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
 			// is later in the message. An empty or leading-space password in
 			// the address itself is still handled at its own colon.
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
-				/\s/.test(scan[start] ?? '') && wordBeforeAt > start &&
-				(separateAddress || (mailHost && /\S/.test(scan.slice(start, wordBeforeAt))));
+				scan[start] === ' ' && wordBeforeAt > start &&
+				(separateAddress || (mailHost && /[^ ]/.test(scan.slice(start, wordBeforeAt))));
 			if (scheme || relative || (lastAt >= start && !label && /[^\s/?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
@@ -444,9 +446,79 @@ function rangeHasUrlControl(raw, scanStart, scanEnd) {
 
 const SEPARATE_ADDRESS_USER_RE = /^[('"<]*(?:[._%+-]*[A-Za-z0-9][\w.%+-]*)?$/;
 const MAIL_LOCAL_RE = /^[('"<]*[._%+-]*[A-Za-z0-9][\w.%+-]*$/;
-const MAIL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+[)'">]*[.,;]?$/;
-const SEPARATE_ADDRESS_HOST_RE = /^(?:\[[\da-f:.]+\](?::\d+)?[)'">]*[.,;]?|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+(?::\d+)?[)'">]*[.,;]?|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?::\d+)?[)'">]*[,;]?)$/i;
-const TRAILER_HOST_RE = /^(?:\[[\da-f:.]+\]|localhost|[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+)(?::\d+)?$/i;
+const SINGLE_LABEL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*$/;
+const MULTI_LABEL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*)+$/;
+
+/** @param {string} text */
+function isValidIpv4Literal(text) {
+	const parts = text.split('.');
+	if (parts.length !== 4) return false;
+	for (const part of parts) {
+		if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return false;
+		if (Number(part) > 255) return false;
+	}
+	return true;
+}
+
+/** @param {string} inner */
+function isValidIpv6Literal(inner) {
+	if (inner.length < 2 || inner.length > 45 || !inner.includes(':') || !/^[\da-f:.]+$/i.test(inner)) return false;
+	if (inner.includes(':::') || inner.includes('..') || inner.startsWith('.') || inner.endsWith('.')) return false;
+	const halves = inner.split('::');
+	if (halves.length > 2) return false;
+	let groups = 0;
+	for (let h = 0; h < halves.length; h++) {
+		const half = halves[h];
+		if (half === '') continue;
+		const items = half.split(':');
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
+			if (item === '') return false;
+			if (item.includes('.')) {
+				if (h !== halves.length - 1 || i !== items.length - 1 || !isValidIpv4Literal(item)) return false;
+				groups += 2;
+			} else if (/^[\da-f]{1,4}$/i.test(item)) {
+				groups += 1;
+			} else {
+				return false;
+			}
+		}
+	}
+	return halves.length === 2 ? groups < 8 : groups === 8;
+}
+
+/**
+ * Validate an address or email hostname with optional port and trailing prose
+ * wrappers/punctuation. Never accepts trailing wrappers before `/`, `?`, `#`,
+ * never accepts trailing `.` on a single-label host, and validates bracketed
+ * IPv6 literals strictly.
+ * @param {string} rawHost
+ * @param {{ allowPort: boolean, allowSingleLabel: boolean, allowIpv6: boolean, allowTrailingPunct: boolean, allowLocalhost?: boolean }} opts
+ */
+function isValidProseHost(rawHost, opts) {
+	let host = rawHost;
+	let hadTrailingDot = false;
+	if (opts.allowTrailingPunct) {
+		const punct = /[.,;]$/.exec(host);
+		if (punct) {
+			hadTrailingDot = punct[0] === '.';
+			host = host.slice(0, -1);
+		}
+		host = host.replace(/[)'">]+$/, '');
+	}
+	if (host.length === 0) return false;
+	if (opts.allowPort) {
+		const port = /:\d+$/.exec(host);
+		if (port) host = host.slice(0, -port[0].length);
+	}
+	if (host.startsWith('[') && host.endsWith(']')) {
+		return opts.allowIpv6 && isValidIpv6Literal(host.slice(1, -1));
+	}
+	if (MULTI_LABEL_HOST_RE.test(host)) return true;
+	if (hadTrailingDot) return false;
+	if (opts.allowLocalhost && host.toLowerCase() === 'localhost') return true;
+	return opts.allowSingleLabel && SINGLE_LABEL_HOST_RE.test(host);
+}
 
 /**
  * Shared classifier for prose-preceded addresses (`user:pass@host`) and emails
@@ -458,8 +530,9 @@ const TRAILER_HOST_RE = /^(?:\[[\da-f:.]+\]|localhost|[A-Za-z0-9]+(?:[-_]+[A-Za-
  * @param {number} hostEnd
  * @param {boolean} hasEarlierAt
  * @param {boolean} hasControl
+ * @param {boolean} hasUrlTail
  */
-function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl) {
+function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl, hasUrlTail) {
 	if (hasEarlierAt || hasControl || lastAt <= wordBeforeAt || hostEnd <= lastAt + 1) {
 		return { separateAddress: false, mailHost: false };
 	}
@@ -468,10 +541,10 @@ function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt,
 	const wordColon = word.indexOf(':');
 	const separateAddress = wordColon !== -1 && wordColon + 1 < word.length &&
 		SEPARATE_ADDRESS_USER_RE.test(word.slice(0, wordColon)) &&
-		SEPARATE_ADDRESS_HOST_RE.test(host);
-	const mailHost = wordColon === -1 &&
+		isValidProseHost(host, { allowPort: true, allowSingleLabel: true, allowIpv6: true, allowTrailingPunct: !hasUrlTail });
+	const mailHost = !hasUrlTail && wordColon === -1 &&
 		MAIL_LOCAL_RE.test(word) &&
-		MAIL_HOST_RE.test(host);
+		isValidProseHost(host, { allowPort: false, allowSingleLabel: false, allowIpv6: false, allowTrailingPunct: true });
 	return { separateAddress, mailHost };
 }
 
@@ -516,17 +589,19 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			if (hasTrailer) return false;
 		} else {
 			let wordBeforeAt = lastAt;
-			while (wordBeforeAt > 0 && !/\s/.test(scanRest[wordBeforeAt - 1])) wordBeforeAt--;
+			while (wordBeforeAt > 0 && scanRest[wordBeforeAt - 1] !== ' ') wordBeforeAt--;
 			let hostEnd = lastAt + 1;
-			while (hostEnd < authEnd && !/\s/.test(scanRest[hostEnd])) hostEnd++;
+			while (hostEnd < authEnd && scanRest[hostEnd] !== ' ') hostEnd++;
 			const beforeWord = scanRest.slice(0, wordBeforeAt);
+			const hasUrlTail = hostEnd < scanRest.length && scanRest[hostEnd] !== ' ';
+			const ctrlEnd = hasUrlTail ? hostEnd : hostEnd - 1;
 			// Reject any earlier `@` anywhere before `lastAt` (inline or across a newline)
-			// and any stripped control or invalid delimiter/host inside `[wordBeforeAt, hostEnd - 1]`
+			// and any stripped control or invalid delimiter/host inside `[wordBeforeAt, ctrlEnd]`
 			// so credentials cannot fuse into or impersonate an email or separate address.
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
-			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, hostEnd - 1);
-			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl);
-			const hasProseBefore = /\S/.test(beforeWord);
+			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, ctrlEnd);
+			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl, hasUrlTail);
+			const hasProseBefore = /[^ ]/.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
 				const nl = rest.search(/\r?\n/);
@@ -605,7 +680,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 				// characters cannot fuse a trailing secret into the hostname.
 				const rawAt = detail.lastIndexOf('@');
 				const host = rawAt === -1 ? '' : detail.slice(rawAt + 1);
-				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !TRAILER_HOST_RE.test(host)) {
+				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !isValidProseHost(host, { allowPort: true, allowSingleLabel: false, allowIpv6: true, allowTrailingPunct: false, allowLocalhost: true })) {
 					return false;
 				}
 			}

@@ -327,6 +327,12 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	expect(redactConnectionUrl(jsonDetail)).toBe(`ERR user_script:1: {"dsn":"redis://user:***@host"} script: ${sha}, on @user_script:1.`);
 	const jsonQueryDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/host\\/0?password=credential"} script: ${sha}, on @user_script:1.`;
 	expect(redactConnectionUrl(jsonQueryDetail)).toBe(`ERR user_script:1: {"dsn":"redis://host/0?password=***"} script: ${sha}, on @user_script:1.`);
+	// Wrapped prose addresses, IPv6 hosts, and prose emails stay preserved.
+	expect(redactConnectionUrl('Error: connecting to (user:credential@cache.example/0)')).toBe('Error: connecting to (user:***@cache.example/0)');
+	expect(redactConnectionUrl('Error: connecting to user:credential@[::1]:6379')).toBe('Error: connecting to user:***@[::1]:6379');
+	expect(redactConnectionUrl('Error: (contact ops@example.org)')).toBe('Error: (contact ops@example.org)');
+	expect(redactConnectionUrl('Error: contact (ops@example.org).')).toBe('Error: contact (ops@example.org).');
+	expect(redactConnectionUrl('Error: contact <ops@example.org>,')).toBe('Error: contact <ops@example.org>,');
 
 	// Lua framing must never allow credential smuggling across authority, query, header or newline boundaries.
 	for (const smuggled of [
@@ -543,7 +549,47 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'Error: credential >:x@cache.example',
 		'ERR @mylib:1: credential >:x@cache.example',
 		'ERR @mylib:1: credential |:x@cache.example',
-		'ERR @mylib:1: credential !:x@cache.example'
+		'ERR @mylib:1: credential !:x@cache.example',
+		// mailHost URL-tail smuggling, C0/Unicode whitespace word splitting, pre-delimiter wrappers/controls, and bogus IPv6 brackets.
+		'Error: fail ops@example.org?password=credential',
+		'Error: fail ops@example.org/0?password=credential',
+		'Error: fail ops@example.org? &password=credential',
+		'Error: fail credential@cache.example?password=suffix',
+		'Warning: contact ops@example.org/0?password=credential',
+		`ERR Error: fail ops@example.org/0?password=credential script: ${sha}, on @user_script:1.`,
+		'Error: fail credential@cache.example/0',
+		'Error: fail credential@cache.example#frag',
+		'Error: fail credential@cache.example?db=0',
+		'ERR @mylib:1: fail credential@cache.example/0',
+		'ERR @mylib:1: fail credential@cache.example#frag',
+		'ERR @mylib:1: fail credential@cache.example?db=0',
+		`ERR user_script:1: fail credential@cache.example/0 script: ${sha}, on @user_script:1.`,
+		`ERR Error running script (call to f_${sha}): @user_script:1: fail credential@cache.example/0`,
+		'ERR Error compiling function: @user_function:3: fail credential@cache.example/0',
+		'Error: fail credential@a.b\x0bx',
+		'ERR @mylib:1: fail credential@a.b\x0bx',
+		'ERR @mylib:1: credential :x@a.b\x0bx',
+		'Error: credential\x0b:x@cache.example',
+		'ERR @mylib:1: credential\x0b:x@cache.example',
+		'ERR @mylib:1: fail\x0bcredential@cache.example',
+		'Error:\x0bcredential :x@cache.example',
+		'Error:\x0bfail credential@cache.example',
+		'Error: credential :x@a.b)/0',
+		'Error: credential :x@a.b./0',
+		'Error: credential :x@a.b,/0',
+		'ERR @mylib:1: credential :x@a.b)/0',
+		'Error: credential :x@a.b\t/0',
+		'Error: credential :x@a.b\n/0',
+		'ERR @mylib:1: credential :x@a.b\t/0',
+		'ERR @mylib:1: credential :x@a.b\n/0',
+		'Error: credential :x@[.]',
+		'Error: credential :x@[..]',
+		'Error: credential :x@[a]',
+		'Error: credential :x@[:::]',
+		'ERR @mylib:1: credential :x@[.]',
+		`ERR Error: credential u:x@[.] script: ${sha}, on @user_script:1.`,
+		`ERR Error: credential u:x@[..] script: ${sha}, on @user_script:1.`,
+		`ERR Error: credential u:x@[a] script: ${sha}, on @user_script:1.`
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
