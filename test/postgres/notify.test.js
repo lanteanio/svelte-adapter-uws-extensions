@@ -762,6 +762,18 @@ describe('postgres notify bridge', () => {
 				lockId: 42,
 				gapTopics: null
 			})).toThrow('gapTopics is required');
+			expect(() => createNotifyBridge(client, {
+				channel: 'changes',
+				multiListener: 'advisory',
+				lockId: 42,
+				gapTopics: /** @type {any} */ ('orders')
+			})).toThrow('gapTopics must be an array of application topics or a function');
+			expect(() => createNotifyBridge(client, {
+				channel: 'changes',
+				multiListener: 'advisory',
+				lockId: 42,
+				gapTopics: ['__sys']
+			})).toThrow('gapTopics must contain valid application topics');
 		});
 
 		it('rejects non-positive pollInterval', () => {

@@ -42,7 +42,7 @@ describe('Postgres dedicated notification sessions with the native driver', () =
 		// Startup sends its confirmation probe through the pool; that connection
 		// goes idle and closes, leaving only the dedicated sessions.
 		const first = owner({ options: { application_name, idleTimeoutMillis: 10 } }), second = owner({ options: { application_name, idleTimeoutMillis: 10 } });
-		const options = { multiListener: 'advisory', lockId: 171305, pollInterval: 20 };
+		const options = { multiListener: 'advisory', lockId: 171305, pollInterval: 20, gapTopics: [] };
 		await Promise.all([bridge(first, options).activate(mockPlatform()), bridge(second, options).activate(mockPlatform())]);
 		await until(() => first.pool.totalCount === 0 && second.pool.totalCount === 0);
 		const observer = admin();
