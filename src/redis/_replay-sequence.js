@@ -1,11 +1,20 @@
 import { evalCached } from '../shared/eval-cached.js';
 
-// Caller-mode floor and the counter share the same Redis cluster slot.
-// An active topic without a floor includes counters written by earlier releases.
+// Keep one state key per topic. A numeric token represents a vacant generation,
+// 'c' an active counter, and 'f:<decimal>' a caller-numbered retention floor.
+// A Cluster importing slot refuses EVAL when some declared keys are missing,
+// so a live topic must not carry a second key used only while it is vacant.
+export const CALLER_FLOOR = `
+local function callerFloor(state)
+  if state and string.sub(state, 1, 2) == 'f:' then return string.sub(state, 3) end
+  return false
+end
+`;
 export const CHECK_SEQUENCE = `
 local given = ARGV[6]
 local current = redis.call('get', seqKey)
-local floor = current and redis.call('get', floorKey)
+local state = redis.call('get', stateKey)
+local floor = current and callerFloor(state)
 if current and current ~= '0' then
   if (given ~= '') ~= (floor ~= false) then return {'mode', current} end
   if given ~= '' and tonumber(given) <= tonumber(current) then return {'order', current} end
@@ -16,9 +25,10 @@ export const ALLOCATE_SEQUENCE = `
 local seqText
 if given ~= '' then
   seqText = given
-  if not floor then redis.call('set', floorKey, string.format('%.0f', tonumber(given) - 1)) end
+  if not floor then redis.call('set', stateKey, 'f:' .. string.format('%.0f', tonumber(given) - 1)) end
   redis.call('set', seqKey, given)
 else
+  if state ~= 'c' then redis.call('set', stateKey, 'c') end
   redis.call('incr', seqKey)
   seqText = redis.call('get', seqKey)
 end
@@ -29,7 +39,8 @@ end
 const ERASE = `
 -- REPLAY_ERASE_WITH_FLOOR
 local stream = ARGV[1] == 'stream'
-local floor = redis.call('get', KEYS[2])
+${CALLER_FLOOR}
+local floor = callerFloor(redis.call('get', KEYS[2]))
 local high = tonumber(floor)
 local removed = 0
 for i = 2, #ARGV do
@@ -45,7 +56,7 @@ for i = 2, #ARGV do
   if n > 0 and score and tonumber(score) > high then high = tonumber(score) end
   removed = removed + n
 end
-if floor and high > tonumber(floor) then redis.call('set', KEYS[2], string.format('%.0f', high), 'KEEPTTL') end
+if floor and high > tonumber(floor) then redis.call('set', KEYS[2], 'f:' .. string.format('%.0f', high), 'KEEPTTL') end
 return removed
 `;
 

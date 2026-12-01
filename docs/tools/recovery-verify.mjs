@@ -243,11 +243,11 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 				const seq = roles.sequence ? await read('get', roles.sequence) : null;
 				if (roles.sequence) replayOk &&= integer(seq);
 				if (roles.epoch) replayOk &&= integer(await read('get', roles.epoch));
-				if (roles['vacant-epoch']) replayOk &&= integer(await read('get', roles['vacant-epoch']));
-				if (roles['caller-floor']) {
-					const floor = await read('get', roles['caller-floor']);
-					replayOk &&= integer(seq) && integer(floor) && BigInt(floor) <= BigInt(seq);
-				}
+				const state = roles['sequence-state'] ? await read('get', roles['sequence-state']) : null;
+				const floor = state?.startsWith('f:') ? state.slice(2) : null;
+				if (floor !== null) replayOk &&= integer(seq) && integer(floor) && BigInt(floor) <= BigInt(seq);
+				else if (state === 'c') replayOk &&= integer(seq);
+				else if (state !== null) replayOk &&= !roles.sequence && integer(state);
 				if (roles.buffer || roles.stream) {
 					replayOk &&= integer(seq);
 					if (roles.buffer) {
@@ -290,7 +290,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 							if (integer(ms)) seqs.push(BigInt(ms));
 						}
 					}
-					if (!roles['caller-floor'] && seqs.length && integer(seq)) {
+					if (floor === null && seqs.length && integer(seq)) {
 						seqs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 						let expected = seqs[0];
 						for (const value of seqs) {

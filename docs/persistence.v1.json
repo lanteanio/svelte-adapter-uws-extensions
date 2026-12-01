@@ -451,14 +451,9 @@
 					"template": "replay:epoch:{<topic>}"
 				},
 				{
-					"id": "vacant-epoch",
+					"id": "sequence-state",
 					"type": "string",
 					"template": "replay:vacant:{<topic>}"
-				},
-				{
-					"id": "caller-floor",
-					"type": "string",
-					"template": "replay:floor:{<topic>}"
 				},
 				{
 					"id": "last-use",

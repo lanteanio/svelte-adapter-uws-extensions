@@ -34,7 +34,7 @@ import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
 import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
@@ -114,8 +114,7 @@ local seqKey = KEYS[1]
 local bufKey = KEYS[2]
 local epochKey = KEYS[3]
 local usedKey = KEYS[4]
-local vacantKey = KEYS[5]
-local floorKey = KEYS[6]
+local stateKey = KEYS[5]
 local event = ARGV[1]
 local data = ARGV[2]
 local maxSize = tonumber(ARGV[3])
@@ -125,17 +124,17 @@ if maxSize == nil or ttl == nil or drawn == nil then
   return redis.error_reply('REPLAY_PUBLISH: maxSize/ttl/epoch must be numeric')
 end
 ${FRESH_EPOCH}
+${CALLER_FLOOR}
 ${CHECK_SEQUENCE}
 if redis.call('exists', seqKey) == 0 then
   if drawn == 0 then
     return -1
   end
-  redis.call('unlink', bufKey, floorKey)
+  redis.call('unlink', bufKey)
   -- The new seq space adopts the topic's vacant generation, so a cursor read
   -- while it was empty stays current.
-  local adopted = redis.call('get', vacantKey)
+  local adopted = tonumber(state) and state
   if adopted then
-    redis.call('unlink', vacantKey)
     redis.call('set', epochKey, adopted)
   else
     redis.call('set', epochKey, freshEpoch(epochKey, ARGV[5]))
@@ -151,7 +150,7 @@ if count > maxSize then
   local last = count - maxSize - 1
   if given ~= '' then
     local removed = redis.call('zrange', bufKey, last, last, 'WITHSCORES')[2]
-    if tonumber(removed) > tonumber(redis.call('get', floorKey)) then redis.call('set', floorKey, removed) end
+    if tonumber(removed) > tonumber(callerFloor(redis.call('get', stateKey))) then redis.call('set', stateKey, 'f:' .. removed) end
   end
   redis.call('zremrangebyrank', bufKey, 0, last)
 end
@@ -163,7 +162,7 @@ if ttl > 0 then
   redis.call('expire', bufKey, ttl)
   redis.call('expire', epochKey, ttl)
   redis.call('expire', usedKey, ttl)
-  if given ~= '' then redis.call('expire', floorKey, ttl) end
+  redis.call('expire', stateKey, ttl)
 end
 
 return tonumber(seqText)
@@ -388,22 +387,22 @@ export function createReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic)], [event, payload, maxSize, ttl, 0, seqArg], wroteSeq);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, 0, seqArg], wroteSeq);
 					seq = replication.reply;
 					if (seq === -1) {
 						await topics.reserve(topic);
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic)], [event, payload, maxSize, ttl, topics.drawEpoch(), seqArg], wroteSeq);
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, topics.drawEpoch(), seqArg], wroteSeq);
 						seq = replication.reply;
 					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 6, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic), event, payload, maxSize, ttl, 0, seqArg)
+						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, 0, seqArg)
 					);
 					if (seq === -1) {
 						await topics.reserve(topic);
 						const epoch = topics.drawEpoch();
 						seq = await withBreaker(b, () =>
-							evalCached(redis, PUBLISH_SCRIPT, 6, sk, bk, ek, uk, vacantKey(topic), topics.keys.floor(topic), event, payload, maxSize, ttl, epoch, seqArg)
+							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, epoch, seqArg)
 						);
 					}
 				}
@@ -637,7 +636,7 @@ export function createReplay(client, options = {}) {
 				if (toRemove.length > 0) {
 					try {
 						for (let offset = 0; offset < toRemove.length; offset += 256) {
-							n += await eraseReplayMembers(redis, bk, topics.keys.floor(topic), 'zset', toRemove.slice(offset, offset + 256));
+							n += await eraseReplayMembers(redis, bk, vacantKey(topic), 'zset', toRemove.slice(offset, offset + 256));
 						}
 					} catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
 				}

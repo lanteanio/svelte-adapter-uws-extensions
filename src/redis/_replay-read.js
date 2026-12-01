@@ -1,3 +1,4 @@
+import { CALLER_FLOOR } from './_replay-sequence.js';
 import { evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError } from '../shared/cluster.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -10,6 +11,7 @@ function readScript(stream) {
 -- ${stream ? 'REPLAY_STREAM_READ_V1' : 'REPLAY_READ_V1'}
 ${FRESH_EPOCH}
 ${VACANT_EPOCH}
+${CALLER_FLOOR}
 local live = redis.call('exists', KEYS[1]) == 1
 local seq = '0'
 local current
@@ -19,7 +21,7 @@ if live then
 else
   current = vacantEpoch(KEYS[3], KEYS[4], ARGV[3], tonumber(ARGV[4]), ARGV[5] == '1') or ''
 end
-local floor = live and redis.call('get', KEYS[5]) or ''
+local floor = live and callerFloor(redis.call('get', KEYS[4])) or ''
 if (floor == '' or ARGV[6] ~= '1') and ARGV[2] ~= '' and ARGV[2] ~= current then
   return {seq, current, 1, floor, {}}
 end
@@ -88,7 +90,7 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, r
 	async function readGeneration(topic, sinceSeq, epoch, create, callerCursor = false, firstOnly = false) {
 		const presented = epoch === undefined || epoch === null ? '' : Number.isInteger(epoch) ? String(epoch) : 'invalid';
 		const name = evalCachedName(redis, READ_SCRIPT);
-		const args = [5, keys.seq(topic), bufKey(topic), keys.epoch(topic), keys.vacant(topic), keys.floor(topic),
+		const args = [4, keys.seq(topic), bufKey(topic), keys.epoch(topic), keys.vacant(topic),
 			Number.isSafeInteger(sinceSeq) ? sinceSeq : Number.MAX_SAFE_INTEGER, presented, topics.drawEpoch(), vacantTtl, create ? '1' : '0', callerCursor ? '1' : '0', firstOnly ? '1' : '0'];
 		const reply = await readStamped(topic, name, ...args);
 		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };

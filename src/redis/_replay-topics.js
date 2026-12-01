@@ -94,7 +94,7 @@ end
 export const VACANT_EPOCH = `
 local function vacantEpoch(epochKey, vacantKey, drawn, ttl, create)
   local token = redis.call('get', vacantKey)
-  if token then
+  if tonumber(token) then
     if create then redis.call('expire', vacantKey, ttl) end
     return token
   end
@@ -236,7 +236,7 @@ local used = tonumber(redis.call('get', KEYS[5]) or '0') or 0
 if used > seen then
   return {1, used}
 end
-return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7])}
+return {0, redis.call('unlink', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6])}
 `;
 
 /**
@@ -399,9 +399,11 @@ end
 ${NOW_MS}
 ${FRESH_EPOCH}
 local seq = redis.call('get', KEYS[1])
-local epoch = (not seq and redis.call('get', KEYS[5])) or (seq == '0' and redis.call('get', KEYS[3]))
+local state = not seq and redis.call('get', KEYS[5])
+local epoch = (tonumber(state) and state) or (seq == '0' and redis.call('get', KEYS[3]))
 if not epoch then epoch = freshEpoch(KEYS[3], ARGV[1]) end
-redis.call('unlink', KEYS[2], KEYS[5], KEYS[6])
+redis.call('unlink', KEYS[2])
+redis.call('set', KEYS[5], 'c')
 redis.call('set', KEYS[1], '0')
 redis.call('set', KEYS[3], epoch)
 redis.call('set', KEYS[4], nowMs)
@@ -409,6 +411,7 @@ if ttl > 0 then
   redis.call('expire', KEYS[1], ttl)
   redis.call('expire', KEYS[3], ttl)
   redis.call('expire', KEYS[4], ttl)
+  redis.call('expire', KEYS[5], ttl)
 end
 return tonumber(epoch)
 `;
@@ -459,8 +462,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		streambuf: (topic) => client.key('replay:streambuf:{' + topic + '}'),
 		epoch: (topic) => client.key('replay:epoch:{' + topic + '}'),
 		used: (topic) => client.key('replay:used:{' + topic + '}'),
-		vacant: (topic) => client.key('replay:vacant:{' + topic + '}'),
-		floor: (topic) => client.key('replay:floor:{' + topic + '}')
+		vacant: (topic) => client.key('replay:vacant:{' + topic + '}')
 	};
 
 	// An epoch for a new seq space: random, 1 .. 2^32 - 1 (0 is the baseline
@@ -536,7 +538,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 			if (candidates.length === 0) return;
 			const name = evalCachedName(redis, EVICT_SCRIPT);
 			const results = await execMultiSlot(redis, candidates.map(([t, score]) =>
-				[name, 7, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t), keys.floor(t), score]));
+				[name, 6, keys.seq(t), keys.buf(t), keys.streambuf(t), keys.epoch(t), keys.used(t), keys.vacant(t), score]));
 			const settle = [];
 			let moved = false;
 			for (let i = 0; i < candidates.length; i++) {
@@ -619,8 +621,8 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 */
 	async function clearTopic(topic, bufKey, ttl) {
 		await reserve(topic);
-		return Number(await withBreaker(b, () => evalCached(redis, CLEAR_TOPIC_SCRIPT, 6,
-			keys.seq(topic), bufKey, keys.epoch(topic), keys.used(topic), keys.vacant(topic), keys.floor(topic), drawEpoch(), ttl)));
+		return Number(await withBreaker(b, () => evalCached(redis, CLEAR_TOPIC_SCRIPT, 5,
+			keys.seq(topic), bufKey, keys.epoch(topic), keys.used(topic), keys.vacant(topic), drawEpoch(), ttl)));
 	}
 
 	return {

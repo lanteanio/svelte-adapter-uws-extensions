@@ -249,6 +249,14 @@ describe.each([
 			const [src, dst] = masters;
 			const slot = keySlot(src.topic);
 			const target = addrById.get(dst.id);
+			// A counter and a caller-numbered topic move in the same slot.
+			let callerTopic;
+			for (let i = 0; ; i++) {
+				callerTopic = 'caller-ask-' + i;
+				if (keySlot(callerTopic) === slot) break;
+			}
+			await replay.publish(platform, callerTopic, 'created', 'before', { seq: 10 });
+			const callerEpoch = await replay.currentEpoch(callerTopic);
 			await dst.node.cluster('SETSLOT', slot, 'IMPORTING', src.id);
 			await src.node.cluster('SETSLOT', slot, 'MIGRATING', dst.id);
 			let published;
@@ -260,6 +268,10 @@ describe.each([
 				await src.node.migrate(target.host, target.port, '', 0, 5000, 'REPLACE', 'KEYS', ...keys);
 				before = await waitCalls(dst.node);
 				published = await replay.publish(platform, src.topic, 'created', { asked: true }).then(() => 'confirmed', (err) => err);
+				await replay.publish(platform, callerTopic, 'created', 'after', { seq: 17 });
+				expect(await replay.read(callerTopic, 9, callerEpoch)).toMatchObject({
+					seq: 17, epoch: callerEpoch, complete: true, events: [{ seq: 10 }, { seq: 17 }]
+				});
 			} finally {
 				// The destination first, then the source, then the rest.
 				for (const m of [dst, src, ...masters.filter((x) => x !== dst && x !== src)]) {
