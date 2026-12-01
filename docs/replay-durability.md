@@ -28,7 +28,7 @@
 
 In the first three rows the entry is stored on the master: other instances replay it, and only the local broadcast is held back. That is why a failed `WAIT` never takes the `localFanoutOnStorageFailure` fallback, which exists for writes that did not reach storage.
 
-A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic pipeline replay on failover. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
+A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic pipeline replay on failover. A custom `reconnectOnError` policy still reconnects the writer when requested. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
 
 ## Idempotent publish
 
