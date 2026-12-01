@@ -81,8 +81,8 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
 
 /**
  * @typedef {Object} RedisCursorOptions
- * @property {number} [maxConnections=Infinity] - Maximum tracked mover connections on this instance; oldest mover is evicted first.
- * @property {number} [maxTopics=Infinity] - Maximum active cursor topics on this instance; oldest topic is evicted first.
+ * @property {number} [maxConnections=1000000] - Local cursor identities retained by this instance, oldest first under pressure.
+ * @property {number} [maxTopics=1000000] - Local mover rooms retained by this instance. Peer-owned cursors survive local eviction.
  * @property {number} [maxDataBytes=8192] - Maximum JSON data size in UTF-8 bytes; invalid or oversized updates are dropped.
  * @property {number} [maxTopicLength=256] - Longest topic name, in UTF-16 code units, that
  *   `update()` accepts; a longer one is dropped. The cap keeps an oversized name from
