@@ -151,6 +151,7 @@ entries against a committed generation of their topic. Retained generation hashe
 all schedules are deleted. Legacy alarms without
 generation authority fail this package version's verification; use the matching
 pre-upgrade manifest when restoring an older artifact.
+For PostgreSQL tasks, `pending_triggers` checks the installed capacity triggers and their function definitions, and `pending_capacity` reconciles their counters against the restored rows.
 It also scrubs each retained replay buffer and reports, without topics or payloads,
 `observations.replayEntries`: buffers and entries read, `corruptEntries` (entries
 the replay readers cannot decode, sorted-set members whose seq differs from their

@@ -95,7 +95,7 @@ export function mockPgSchema() {
 			return result(fn ? [{ body: fn.source, allowed: true, compatible: true }] : []);
 		}
 		if (sql.includes('FROM pg_trigger t')) {
-			return result([...triggers.values()].filter(entry => entry.table === values[0]).map(({ table, ...entry }) => ({ ...entry, source: functions.get(entry.function)?.source ?? null, config: functions.get(entry.function)?.config ?? null, schema: 'public', function_schema: 'public' })));
+			return result([...triggers.values()].filter(entry => entry.table === values[0]).map(({ table, ...entry }) => ({ deferrable: false, initially_deferred: false, unconditional: true, ...entry, source: functions.get(entry.function)?.source ?? null, config: functions.get(entry.function)?.config ?? null, schema: 'public', function_schema: 'public' })));
 		}
 		if (sql.includes('FROM pg_attribute a')) return result(tables.get(values[0]) ?? []);
 		if (sql.startsWith('SELECT i.indisvalid')) { const entry = indexes.get(values[0]); return result(entry ? [{ indisvalid: entry.valid, owned: entry.table === values[1] }] : []); }

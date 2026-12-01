@@ -90,6 +90,13 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 				await expect(restoredTasks.enqueue('work')).rejects.toMatchObject({ code: 'TASK_ENQUEUE_CAPACITY', limit: 'maxPending' });
 			} finally { restoredTasks.destroy(); }
 			expect(report.postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_capacity', ok: true });
+			expect(report.postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_triggers', ok: true });
+			await restored.query('ALTER TABLE svti_tasks DISABLE TRIGGER svti_tasks_pending_insert');
+			const disabled = await runVerification(config, { postgres: reader });
+			expect(disabled.postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_capacity', ok: true });
+			expect(disabled.postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_triggers', ok: false });
+			expect(disabled.ok).toBe(false);
+			await restored.query('ALTER TABLE svti_tasks ENABLE TRIGGER svti_tasks_pending_insert');
 			await restored.query("UPDATE svti_tasks_pending SET input_bytes=0 WHERE scope='g'");
 			expect((await runVerification(config, { postgres: reader })).postgres.checks).toContainEqual({ scope: 'tasks', name: 'pending_capacity', ok: false });
 			await restored.query("UPDATE svti_tasks_pending SET input_bytes=4 WHERE scope='g'");

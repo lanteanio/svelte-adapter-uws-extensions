@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import Redis from 'ioredis';
-import { pendingCounts } from '../../src/postgres/_task-capacity.js';
 import { decodeSortedSetMember, decodeStreamFields } from '../../src/shared/replay-envelope.js';
 
 const bytes = readFileSync(new URL('../persistence.v1.json', import.meta.url));
@@ -125,8 +124,25 @@ export async function verifyPostgres(client, specs, remaining = () => {}) {
 		}
 		if (valid.has('tasks') && valid.has('task-pending')) {
 			remaining();
-			const tasks = sqlName(specs.find(item => item.id === 'tasks').table);
-			const counters = sqlName(specs.find(item => item.id === 'task-pending').table);
+			const [{ schemaFor }, { incompatibleTrigger }, { pendingCounts }] = await Promise.all([
+				import('../../src/postgres/_schema.js'), import('../../src/postgres/_schema-triggers.js'), import('../../src/postgres/_task-capacity.js')
+			]);
+			const taskTable = specs.find(item => item.id === 'tasks').table;
+			const counterTable = specs.find(item => item.id === 'task-pending').table;
+			const tasks = sqlName(taskTable), counters = sqlName(counterTable);
+			const base = taskTable.split('.').at(-1);
+			const schema = schemaFor({ store: 'tasks', table: base });
+			// The trigger's body writes the companion in the main table's schema.
+			// The configured counter table must resolve to that physical relation.
+			const { rows: [pair] } = await query(`SELECT to_regclass(format('%I.%I', n.nspname, c.relname || '_pending')) = to_regclass($2) AS matches
+				FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)`, [taskTable, counterTable]);
+			let triggersOk = pair.matches;
+			for (const relation of schema.tables) {
+				if (!triggersOk || !relation.triggers?.length) continue;
+				const table = relation.name === base ? taskTable : counterTable;
+				triggersOk = !(await incompatibleTrigger({ query }, table, relation.triggers));
+			}
+			check(result, 'tasks', 'pending_triggers', triggersOk);
 			const { rows: [state] } = await query(`WITH expected AS (${pendingCounts(tasks)}), required AS (
 				SELECT * FROM expected UNION ALL SELECT 'g',0,0 WHERE NOT EXISTS (SELECT 1 FROM expected WHERE scope='g'))
 				SELECT EXISTS(SELECT 1 FROM required r FULL JOIN ${counters} c USING(scope)
