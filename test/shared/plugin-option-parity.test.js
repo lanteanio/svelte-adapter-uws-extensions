@@ -111,14 +111,19 @@ describe('counter-topic replay parity with the lead replay server', () => {
 		const ws = mockWs({ id: 'u1' });
 		const leader = leadReplay.createReplay({ size: 2 });
 		const follower = factory();
-		const wire = (p) => p.sent.filter((s) => s.event !== 'truncated').map(({ topic, event, data }) => ({ topic, event, data }));
-		const compareWire = async (topic, sinceSeq, reqId, leaderEpoch, followerEpoch, expectedWatermark) => {
+		const wire = (p, stripLegacyTruncated = false) => p.sent
+			.filter((s) => !stripLegacyTruncated || s.event !== 'truncated')
+			.map(({ topic, event, data }) => ({ topic, event, data }));
+		const compareWire = async (topic, sinceSeq, reqId, leaderEpoch, followerEpoch, expectedWatermark, expectTruncatedEvent = false) => {
 			leaderPlatform.reset();
 			followerPlatform.reset();
 			await leader.replay(ws, topic, sinceSeq, leaderPlatform, reqId, leaderEpoch);
 			const actual = await follower.replay(ws, topic, sinceSeq, followerPlatform, reqId, followerEpoch);
 			expect(actual).toBe(expectedWatermark);
-			expect(wire(followerPlatform)).toEqual(wire(leaderPlatform));
+			const truncatedFrames = followerPlatform.sent.filter((s) => s.event === 'truncated');
+			expect(truncatedFrames).toHaveLength(expectTruncatedEvent ? 1 : 0);
+			expect(leaderPlatform.sent.filter((s) => s.event === 'truncated')).toHaveLength(0);
+			expect(wire(followerPlatform, expectTruncatedEvent)).toEqual(wire(leaderPlatform));
 		};
 		try {
 			// Vacant topic: read() draws an expiring generation adopted by the first publish.
@@ -163,7 +168,7 @@ describe('counter-topic replay parity with the lead replay server', () => {
 			await compareWire('room', 1, 'r1', lEpoch, fEpoch, 3);
 			await compareWire('room', 2, 'r2', lEpoch, fEpoch, 3);
 			await compareWire('room', 3, 'r3', lEpoch, fEpoch, 3);
-			await compareWire('room', 0, 'r4', lEpoch, fEpoch, 3);
+			await compareWire('room', 0, 'r4', lEpoch, fEpoch, 3, true);
 			await compareWire('room', 1, 'r5', lEpoch + 1, fEpoch + 1, undefined);
 			await compareWire('room', 2, 'r6', undefined, undefined, 3);
 			await compareWire('room', -1, 'r7', lEpoch, fEpoch, undefined);

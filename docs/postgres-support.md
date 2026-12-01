@@ -265,7 +265,7 @@ server for every store.
 
 | Store | Change from 0.5.10 | Initialization with `autoMigrate: true` | Startup gate |
 | --- | --- | --- | --- |
-| Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), and sequence `last_used_at`. | First store operation or `ready()`. | Await `store.ready()`. |
+| Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), sequence `last_used_at`, `vacant_until` for vacant topic generations, and `caller_floor` plus `<table>_next_seq` for caller-numbered topics. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
 | Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
 | Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers for atomic queue limits. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
@@ -342,7 +342,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 
 | Relation (default name) | Runtime table privileges |
 | --- | --- |
-| Replay events `svti_replay` and counters `svti_replay_seq` | SELECT, INSERT, UPDATE, DELETE |
+| Replay events `svti_replay` and counters `svti_replay_seq` | SELECT, INSERT, UPDATE, DELETE (plus EXECUTE on `svti_replay_next_seq` if `PUBLIC` execute is revoked) |
 | Jobs `svti_jobs` | SELECT, INSERT, UPDATE, DELETE |
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
@@ -377,7 +377,10 @@ The task runner and idempotency store also expose `sweepFailures()`. This return
 `postgresMigrations({ store, table })` returns the versioned SQL and SHA-256
 checksums. Version 1 establishes the existing baseline and additive columns;
 version 2 adds constraints and replay uniqueness. Replay version 3 adds the
-sequence table's `last_used_at`, seeded from each topic's newest event. Tasks
+sequence table's `last_used_at`, seeded from each topic's newest event; version 4
+adds `vacant_until` and partial index `idx_<table>_vacant_expiry` for expiring
+vacant topic generations; version 5 adds `caller_floor` and `<table>_next_seq`
+for caller-numbered topics. Tasks
 version 3 adds the
 pending-created index. Dead-letter version 3 adds the tenant/user erasure-fence
 table and its expiry index; version 5 adds the capture-key columns, their unique

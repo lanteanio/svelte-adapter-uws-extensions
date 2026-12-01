@@ -821,9 +821,9 @@ export function createStreamReplay(client, options = {}) {
 		},
 
 		/**
-		 * Current stored epoch of a topic's seq space (baseline 0 when it
-		 * has never reset). The resume hook compares this to the client's
-		 * presented epoch.
+		 * Current stored generation of a topic's seq space. An empty topic
+		 * receives a drawn expiring vacant generation that its first publish
+		 * adopts; legacy pre-epoch topics read as 0.
 		 * @param {string} topic
 		 * @returns {Promise<number>}
 		 */

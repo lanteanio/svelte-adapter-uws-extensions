@@ -803,7 +803,7 @@ The data is in the buffer on the master regardless of the WAIT outcome - other i
 
 #### API
 
-All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `publish` / `seq` / `read` / `since` / `replay` / `clear` / `clearTopic` / `currentEpoch` keep their names and arguments (including optional `{ seq }` on `publish` and `epoch` on `read`/`since`/`replay`); `gap`, `purgeUser`, `resumeHook`, `cachedEpoch` and, on the stream backend, `publishIdempotent` are additions:
+All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `publish` / `seq` / `read` / `since` / `replay` / `clear` / `clearTopic` / `currentEpoch` / `cachedEpoch` keep their names and arguments (including optional `{ seq }` on `publish` and `epoch` on `read`/`since`/`replay`); `gap`, `purgeUser`, `resumeHook` and, on the stream backend, `publishIdempotent` are additions:
 
 | Method | Description |
 |---|---|
@@ -1817,7 +1817,7 @@ CREATE TABLE IF NOT EXISTS svti_replay_seq (
 );
 ```
 
-The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 5 add `epoch` (v1), `user_id` for erasure (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations (v4), and `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](docs/postgres-support.md#schema-transitions-and-readiness) lists the full additions.
+The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 5 add `epoch` and `user_id` (v1), the unique `(topic, seq)` identity index (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations (v4), and `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](docs/postgres-support.md#schema-transitions-and-readiness) lists the full additions.
 
 #### Options
 
