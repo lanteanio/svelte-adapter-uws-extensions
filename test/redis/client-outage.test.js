@@ -371,6 +371,24 @@ it.each(['client', 'duplicate'])('withdraws expired offline and handshake waiter
 	} finally { resetRuntimeEnv(); }
 });
 
+it.each(['client', 'duplicate'])('releases the %s queue slots after a pipeline exceeds authentication capacity', async kind => {
+	await withAuthenticatedPeer(kind, async (connection, peer) => {
+		const ready = connection.connect();
+		await peer.authSeen;
+		const pipe = connection.pipeline();
+		for (let i = 0; i <= MAX_REDIS_QUEUED_COMMANDS; i++) pipe.ping();
+		const refused = await pipe.exec();
+		expect(refused).toHaveLength(MAX_REDIS_QUEUED_COMMANDS + 1);
+		expect(refused[0][0]).toBeInstanceOf(ConnectionError);
+		expect(refused.every(([error]) => error === refused[0][0])).toBe(true);
+		const healthy = connection.ping();
+		peer.accept();
+		await ready;
+		expect(await healthy).toBe('PONG');
+		expect(peer.received).toEqual(['auth', 'ping']);
+	});
+});
+
 it.each(['close', 'destroyed'])('ignores a delayed ready callback on a %s socket', async state => {
 	const client = createRedisClient({ autoShutdown: false, options: { lazyConnect: true, password: 'fixture' } });
 	try {
