@@ -946,6 +946,12 @@ export function createCrdtCluster(client, options = {}) {
 			if (ok && unrelayed.get(round.topic) === round.mark) unrelayed.delete(round.topic);
 		}
 		if (ok) shareMergedState(round);
+		// A retry firing while this round was open returns the active round
+		// without pushing a newer unrelayed mark (for example from a late
+		// reply to an earlier round). Re-arm the retry once the round clears.
+		if (!destroyed && !oversize.has(round.topic) && ((unrelayed.has(round.topic) && !unpushable.has(round.topic)) || stale.has(round.topic))) {
+			scheduleRetry();
+		}
 		round.resolve(ok);
 	}
 

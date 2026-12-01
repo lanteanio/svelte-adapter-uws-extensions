@@ -492,6 +492,79 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		}
 	});
 
+	it('converges when a late reply from round 1 arrives while round 2 is still open', async () => {
+		vi.useFakeTimers();
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const flushFake = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+		try {
+			// Default persistLeaseMs (6000ms) gives a 2000ms sync window, longer than the 1000ms first retry.
+			const a = instance({}, quiet);
+			const b = instance({}, quiet);
+			const c = instance({}, quiet);
+			await a.join(TOPIC);
+			await b.join(TOPIC);
+			await c.join(TOPIC);
+			await vi.advanceTimersByTimeAsync(0);
+			await flushFake();
+
+			await deaf(a, async () => {
+				await deaf(b, async () => {
+					await deaf(c, async () => {
+						a.edit(TOPIC, 'u1', 1);
+						c.edit(TOPIC, 'u1', 1);
+						b.edit(TOPIC, 'u2', 2);
+						await flushFake();
+					});
+				});
+			});
+
+			const publish = client.redis.publish.bind(client.redis);
+			let heldReply = null;
+			let bReplies = 0;
+			const spy = vi.spyOn(client.redis, 'publish').mockImplementation((ch, raw) => {
+				const env = JSON.parse(raw);
+				if (env.k === 'srep' && env.i === b.crdt.instanceId && env.to === a.crdt.instanceId) {
+					bReplies++;
+					if (bReplies === 1) {
+						heldReply = [ch, raw];
+						return Promise.resolve(1);
+					}
+					if (bReplies === 2) {
+						// Drop b's reply to round 2 so round 2 stays open until its 2000ms timeout.
+						return Promise.resolve(1);
+					}
+				}
+				return publish(ch, raw);
+			});
+			try {
+				// Round 1 opens and times out after 2000ms without b's reply.
+				a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await flushFake();
+				expect(heldReply).not.toBeNull();
+				await vi.advanceTimersByTimeAsync(2050);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1 });
+
+				// Round 2 opens (2000ms window); while it is open, b's delayed round-1 reply arrives.
+				a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await flushFake();
+				await publish(heldReply[0], heldReply[1]);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+
+				// First retry fires at +1000ms while round 2 is still open; round 2 closes at +2000ms
+				// and must re-arm the retry so the merged state still reaches b and c.
+				await vi.advanceTimersByTimeAsync(4000);
+				await flushFake();
+				expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+				expect(b.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+				expect(c.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
+			} finally { spy.mockRestore(); }
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('keeps a replica holding edits the peers lack loaded until the relay delivered them', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const a = instance({ breaker });
