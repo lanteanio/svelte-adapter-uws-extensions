@@ -37,10 +37,21 @@ return {seq, current, 0, floor, ${stream
 `;
 }
 
-export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, readStamped, stream = false }) {
+export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, stream = false }) {
 	const { keys } = topics;
 	const vacantTtl = ttl || VACANT_TTL_SECONDS;
 	const READ_SCRIPT = readScript(stream);
+	// The first read in each interval updates LRU use in the same round trip.
+	// execMultiSlot follows native per-command ASK/MOVED replies during resharding.
+	async function readStamped(topic, method, ...args) {
+		if (!topics.readStampDue(topic)) return redis[method](...args);
+		const replies = await execMultiSlot(redis, [
+			[method, ...args], [topics.touchCommand(), 2, keys.seq(topic), keys.used(topic)]
+		]);
+		const [error, value] = replies[0];
+		if (error) throw error;
+		return value;
+	}
 	// A topic's current generation (EPOCH_SCRIPT): its seq space's epoch, or
 	// its vacant token while it has none, drawn and kept when `create` is set.
 	// Without `create` a topic with no token answers null and gets no key: the
@@ -96,5 +107,5 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, r
 		return { seq: parseInt(reply[0], 10) || 0, epoch: parseEpoch(topic, reply[1]), stale: Number(reply[2]) === 1, floor: reply[3] === '' ? null : Number(reply[3]), raw: reply[4] };
 	}
 
-	return { currentEpoch, currentEpochs, readGeneration };
+	return { currentEpoch, currentEpochs, readGeneration, readStamped };
 }

@@ -417,23 +417,8 @@ export function createStreamReplay(client, options = {}) {
 		}
 	});
 
-	// One read command, with the topic's use stamp added to the same round
-	// trip when this process has not stamped it within
-	// REPLAY_READ_USE_INTERVAL_MS.
-	// Reads count as use for maxTopics, as in the core plugin; the stamp shares
-	// the topic's hash slot, so the pipeline stays single-slot on a cluster. A
-	// failed stamp does not fail the read.
-	async function readStamped(topic, method, ...args) {
-		if (!topics.readStampDue(topic)) return redis[method](...args);
-		// A pipeline carries only the scripts defined before it was created.
-		const touch = topics.touchCommand();
-		const results = await redis.pipeline()[method](...args)[touch](2, seqKey(topic), usedKey(topic)).exec();
-		if (results[0][0]) throw results[0][0];
-		return results[0][1];
-	}
-
-	const { currentEpoch, currentEpochs, readGeneration } = createReplayReads({
-		redis, topics, epochCache, ttl, b, bufKey, readStamped, stream: true
+	const { currentEpoch, currentEpochs, readGeneration, readStamped } = createReplayReads({
+		redis, topics, epochCache, ttl, b, bufKey, stream: true
 	});
 
 	function decodeMembers(topic, raw) {
