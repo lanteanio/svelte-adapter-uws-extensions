@@ -321,9 +321,13 @@ it.each(['client', 'duplicate'])('releases the %s queue in order after authentic
 	}
 });
 
-it.each(['client', 'duplicate'])('holds setup and caller commands until the %s connection authenticates', async (kind) => {
+it.each([
+	['client', 'close'], ['duplicate', 'close'], ['client', 'refuse'], ['duplicate', 'refuse']
+])('holds the %s queue when authentication ends in %s', async (kind, outcome) => {
 	const sockets = new Set();
+	let peer;
 	const server = createServer(socket => {
+		peer = socket;
 		sockets.add(socket);
 		socket.on('close', () => sockets.delete(socket));
 		socket.on('error', () => {});
@@ -344,7 +348,11 @@ it.each(['client', 'duplicate'])('holds setup and caller commands until the %s c
 		expect(connection.status).toBe('connect');
 		expect(connection.commandQueue.toArray().map(entry => entry.command.name)).toEqual(['auth']);
 		const closed = new Promise(resolve => connection.once('close', resolve));
-		connection.stream.destroy();
+		if (outcome === 'refuse') {
+			await vi.waitFor(() => expect(peer).toBeDefined());
+			// This fixture has no command executor. It returns only a credential rejection.
+			peer.write('-WRONGPASS Authentication refused' + CRLF);
+		} else connection.stream.destroy();
 		await closed;
 		expect((await answer).error).toBeInstanceOf(ConnectionError);
 	} finally {
