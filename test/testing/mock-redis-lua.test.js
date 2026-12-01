@@ -140,11 +140,11 @@ it('executes registry reserve, guarded eviction and orphan probe from the produc
 		expect(await redis.zrange('registry', 0, -1)).toEqual([mutant ? 'other' : 'topic']);
 		await redis.set('used', '100');
 		const changedEvict = evict.replace('if used > seen then', 'if false then');
-		const keys = ['seq', 'buf', 'stream', 'epoch', 'used'];
-		expect(await redis.eval(mutant ? changedEvict : evict, 5, ...keys, '50')).toEqual(mutant ? [0, 1] : [1, 100]);
+		const keys = ['seq', 'buf', 'stream', 'epoch', 'used', 'state'];
+		expect(await redis.eval(mutant ? changedEvict : evict, keys.length, ...keys, '50')).toEqual(mutant ? [0, 1] : [1, 100]);
 		await redis.set('buf', 'residue');
 		const changedProbe = probe.replace('if pttl == -2 then', 'if false then');
-		expect(await redis.eval(mutant ? changedProbe : probe, 5, ...keys)).toBe(-2);
+		expect(await redis.eval(mutant ? changedProbe : probe, keys.length, ...keys)).toBe(-2);
 		expect(await redis.get('buf')).toBe(mutant ? 'residue' : null);
 	}
 });
