@@ -16,5 +16,6 @@ pubsub-burst
 redis-duplicates
 redis-keyspace
 registry-index
+request-closed
 sharded-bus-burst
 userdata-sensitive
