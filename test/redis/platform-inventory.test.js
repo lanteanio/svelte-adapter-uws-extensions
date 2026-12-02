@@ -49,9 +49,10 @@ describe('canonical Platform inventory', () => {
 		});
 	}
 
-	it('records the logical wire fallback, preserving per-entry options', () => {
+	it('records the logical wire fallback, preserving per-entry options', async () => {
 		const platform = mockPlatform();
 		const socket = mockWs();
+		await platform.subscribe(socket, 'room');
 		const codec = { capability: 'fixture', schemaVersion: 1, encode: () => null };
 		const first = { value: 1 }, second = { value: 2 };
 		expect(platform.publishWireBatch('room', 'update', [
@@ -68,9 +69,10 @@ describe('canonical Platform inventory', () => {
 		expect(platform.published[0].options.excludeWs).toBe(socket);
 	});
 
-	it.each(['publishWire', 'sendWire', 'publishWireBatch', 'sendWireBatch'])('records the wire compression default and explicit choices for %s', method => {
+	it.each(['publishWire', 'sendWire', 'publishWireBatch', 'sendWireBatch'])('records the wire compression default and explicit choices for %s', async (method) => {
 		const platform = mockPlatform();
 		const socket = mockWs();
+		await platform.subscribe(socket, 'room');
 		const codec = { capability: 'fixture', schemaVersion: 1, encode: () => null };
 		const data = { value: 1 };
 		const invoke = options => {

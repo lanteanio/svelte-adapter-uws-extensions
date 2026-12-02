@@ -278,6 +278,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	it('publishes seq: false locally without the in-process relay, and the peer delivers it unsequenced', async () => {
 		const { busA, busB, a, b, wrapped } = await pair('cw-bus1:');
 		try {
+			a.subscribers = () => 1;
 			expect(wrapped.publish('chat', 'msg', { n: 1 }, { seq: false })).toBe(true);
 			await until(() => b.published.length === 1);
 		} finally {
@@ -355,6 +356,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	it('forwards options through topic() helpers, as the adapter\'s do', async () => {
 		const { busA, busB, a, b, wrapped } = await pair('cw-bus5:');
 		try {
+			a.subscribers = () => 1;
 			expect(wrapped.topic('chat').created({ id: 1 }, { seq: false })).toBe(true);
 			expect(wrapped.topic('chat').increment(undefined, { seq: false })).toBe(true);
 			await until(() => b.published.length === 2);

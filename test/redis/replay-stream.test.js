@@ -904,6 +904,7 @@ describe('redis replay (stream backend)', () => {
 		it('publish falls back to platform.publish when localFanoutOnStorageFailure: true', async () => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
 			client.redis.eval = async () => { throw new Error('redis down'); };
+			platform.subscribers = () => 1;
 
 			const result = await r.publish(platform, 'chat', 'msg', { id: 1 });
 

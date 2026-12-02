@@ -57,8 +57,9 @@ describe('redis replay', () => {
 		});
 
 		it('returns platform.publish result', async () => {
-			const result = await replay.publish(platform, 'chat', 'created', { id: 1 });
-			expect(result).toBe(true);
+			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toBe(false);
+			platform.subscribers = () => 1;
+			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toBe(true);
 		});
 
 		it('increments the sequence number', async () => {
@@ -1575,6 +1576,7 @@ describe('redis replay', () => {
 		it('falls back to platform.publish when localFanoutOnStorageFailure: true', async () => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true });
 			const { restore } = failEval(client);
+			platform.subscribers = () => 1;
 
 			const result = await r.publish(platform, 'chat', 'created', { id: 1 });
 

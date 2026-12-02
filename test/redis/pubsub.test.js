@@ -94,8 +94,10 @@ describe('redis pubsub bus', () => {
 			});
 		});
 
-		it('publish() returns the original platform.publish() result', () => {
+		it('publish() returns the original platform.publish() result', async () => {
 			const wrapped = bus.wrap(platform);
+			expect(wrapped.publish('chat', 'msg', { text: 'nobody' })).toBe(false);
+			await platform.subscribe(mockWs(), 'chat');
 			const result = wrapped.publish('chat', 'msg', { text: 'hello' });
 			expect(result).toBe(true);
 		});
@@ -137,8 +139,9 @@ describe('redis pubsub bus', () => {
 	});
 
 	describe('batch', () => {
-		it('wrapped platform exposes batch() that publishes multiple messages', () => {
+		it('wrapped platform exposes batch() that publishes multiple messages', async () => {
 			const wrapped = bus.wrap(platform);
+			await platform.subscribe(mockWs(), 'chat');
 			const results = wrapped.batch([
 				{ topic: 'chat', event: 'msg', data: { text: 'a' } },
 				{ topic: 'chat', event: 'msg', data: { text: 'b' } }

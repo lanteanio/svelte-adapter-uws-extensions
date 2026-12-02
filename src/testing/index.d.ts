@@ -84,11 +84,11 @@ interface MockPlatformState {
 	deliveryAuthorization: { callback: any; options?: any } | null;
 	/** A UUID, distinct per mock. Writable, so a test can give two mocks one process id, as sibling workers share one. */
 	processId: string;
-	/** All `subscribe()` calls recorded as `{ ws, topic }`. Returns `null` (allow) by default. */
+	/** All `subscribe()` calls recorded as `{ ws, topic }`. Resolves `null` (allow) on valid topics, `'INVALID_TOPIC'` or `'RATE_LIMITED'` when refused. */
 	subscribed: Array<{ ws: any; topic: string }>;
-	/** All `unsubscribe()` calls recorded as `{ ws, topic }`. Returns `false` (no-op) by default. */
+	/** All `unsubscribe()` calls recorded as `{ ws, topic }`. Returns `true` when the socket held the topic and `false` otherwise. */
 	unsubscribed: Array<{ ws: any; topic: string }>;
-	/** All `checkSubscribe()` calls recorded as `{ ws, topic }`. Returns `null` (allow) by default. */
+	/** All `checkSubscribe()` calls recorded as `{ ws, topic, options }`. Resolves `null` (allow) by default. */
 	/**
 	 * Every `checkSubscribe` call, including the third argument. `options`
 	 * is what distinguishes an OBSERVER lane (`{ requireGrant: true }` - may
@@ -142,9 +142,9 @@ interface MockPlatformState {
 	publishBatched(messages: Array<{ topic: string; event: string; data?: any; coalesceKey?: string; options?: any }>, options?: { compress?: boolean }): void;
 	sendTo(filter: any, topic: string, event: string, data?: any): number;
 	subscribers(topic: string): number;
-	subscribe(ws: any, topic: string): string | null;
+	subscribe(ws: any, topic: string): Promise<string | null>;
 	unsubscribe(ws: any, topic: string): boolean;
-	checkSubscribe(ws: any, topic: string): string | null;
+	checkSubscribe(ws: any, topic: string, options?: { requireGrant?: boolean }): Promise<string | null>;
 	/** Always returns 0 in the mock. Tests requiring backpressure simulation can override. */
 	bufferedAmount(ws: any): number;
 	/** Register a publish-rate listener. Returns an unsubscribe function. Drive callbacks via `_emitPublishRate(events)`. */
@@ -152,13 +152,13 @@ interface MockPlatformState {
 	/** Test-only: invoke every registered publish-rate listener with the given events. */
 	_emitPublishRate(events: Array<{ topic: string; messagesPerSec: number; bytesPerSec: number }>): void;
 	topic(t: string): {
-		publish(event: string, data?: any, options?: any): void;
-		created(data?: any, options?: any): void;
-		updated(data?: any, options?: any): void;
-		deleted(data?: any, options?: any): void;
-		set(value?: any, options?: any): void;
-		increment(amount?: number, options?: any): void;
-		decrement(amount?: number, options?: any): void;
+		publish(event: string, data?: any, options?: any): boolean;
+		created(data?: any, options?: any): boolean;
+		updated(data?: any, options?: any): boolean;
+		deleted(data?: any, options?: any): boolean;
+		set(value?: any, options?: any): boolean;
+		increment(amount?: number, options?: any): boolean;
+		decrement(amount?: number, options?: any): boolean;
 	};
 	/** Clear all recorded publish/send calls. */
 	reset(): void;

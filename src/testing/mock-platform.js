@@ -2,7 +2,8 @@ import { isNativeError, isArrayBuffer } from 'node:util/types';
 import { throwUncarryableSeq } from '../shared/replay-sequence.js';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
-import { assertEnvelopeName } from '../shared/frame-topic.js';
+import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
 
 /** Re-exported from the adapter. A member added there fails the parity test until the mock and both bus wraps provide it. */
@@ -13,6 +14,20 @@ let mockProcesses = 0;
 /** The options `authorizeDelivery` takes, as the adapter's test platform reads them. */
 const DELIVERY_OPTION_KEYS = new Set(['maxPendingBytes', 'timeoutMs']);
 const MAX_TIMER_MS = 2147483647;
+const MAX_TOPIC_UNITS = 256;
+const REQUEST_CLOSED_NEVER_SENT =
+	'connection closed; the request frame was never sent [ADAPTER-ERR-REQUEST-CLOSED] See: https://svti.me/request-closed';
+
+/** @param {unknown} topic @param {boolean} [allowNonAscii] */
+function isValidWireTopic(topic, allowNonAscii = false) {
+	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_TOPIC_UNITS) return false;
+	if (allowNonAscii) return isFramableTopic(topic);
+	for (let i = 0; i < topic.length; i++) {
+		const c = topic.charCodeAt(i);
+		if (c < 32 || c === 34 || c === 92 || c > 126) return false;
+	}
+	return true;
+}
 
 /** @param {unknown} topic @param {unknown} event @param {{seq?: unknown}} [options] */
 function assertNames(topic, event, options) {
@@ -49,8 +64,6 @@ function assertJsonData(data) {
 	}
 }
 
-class GameSerializationError extends TypeError {}
-
 function assertNativeTopic(topic) {
 	if (typeof topic !== 'string' && !isArrayBuffer(topic) && !ArrayBuffer.isView(topic)) {
 		throw new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.');
@@ -86,16 +99,6 @@ function batchEntrySequence(value, index) {
 	}
 }
 
-function batchOptions(messages) {
-	return messages.map(({ options }) => {
-		const snap = options == null ? options : {
-			seq: options.seq, relay: options.relay, compress: options.compress, jitterMs: options.jitterMs
-		};
-		publishSequence(snap?.seq);
-		return { original: options, checked: snap };
-	});
-}
-
 /**
  * Create a mock platform that records publish/send calls.
  * Matches the core svelte-adapter-uws Platform interface.
@@ -106,18 +109,68 @@ export function mockPlatform() {
 	const grants = new WeakMap();
 	const coalescedAwaitingDrain = new WeakSet();
 	const epochs = new Map();
-	const gameSequences = new Map();
+	const topicSeqs = new Map();
+	const topicSubscribers = new Map();
 	let strictWireSubscribe = false;
 	// Each wire call forwards its verified value with a fresh options object.
 	// A spy may make other calls before forwarding the original arguments.
 	const serializedValues = new WeakMap();
-	// Batch delivery uses the captured options, while the public recorder
-	// retains the options object passed by the caller, including annotations.
-	const recordedBatchOptions = new WeakMap();
 	function takeSerialized(options, data) {
 		if (!serializedValues.has(options) || !Object.is(serializedValues.get(options), data)) return false;
 		serializedValues.delete(options);
 		return true;
+	}
+	function stampTopicSeq(value, topic) {
+		const resolved = publishSequence(value);
+		if (resolved === undefined || resolved === true) {
+			const next = (topicSeqs.get(topic) ?? 0) + 1;
+			topicSeqs.set(topic, next);
+			return next;
+		}
+		return resolved === false ? null : resolved;
+	}
+	function addSubscriber(topic, ws) {
+		let set = topicSubscribers.get(topic);
+		if (!set) { set = new Set(); topicSubscribers.set(topic, set); }
+		set.add(ws);
+	}
+	function removeSubscriber(topic, ws) {
+		const set = topicSubscribers.get(topic);
+		if (!set) return;
+		set.delete(ws);
+		if (set.size === 0) topicSubscribers.delete(topic);
+	}
+	function walkSubscribers(topic, fn) {
+		const set = topicSubscribers.get(topic);
+		if (!set) return;
+		for (const ws of [...set]) {
+			if (ws?._closed) {
+				set.delete(ws);
+				continue;
+			}
+			if (typeof ws?.isSubscribed === 'function') {
+				let held = false;
+				try { held = ws.isSubscribed(topic); } catch { set.delete(ws); continue; }
+				if (!held) { set.delete(ws); continue; }
+			}
+			let ud;
+			try { ud = typeof ws?.getUserData === 'function' ? ws.getUserData() : undefined; }
+			catch { set.delete(ws); continue; }
+			fn(ws, ud);
+		}
+		if (set.size === 0) topicSubscribers.delete(topic);
+	}
+	function forEachLiveSubscriber(topic, fn) {
+		const walk = typeof p.forEachSubscriber === 'function' ? p.forEachSubscriber : walkSubscribers;
+		walk(topic, fn);
+	}
+	function hasRecipient(topic, excludeWs) {
+		if (excludeWs == null) return p.subscribers(topic) > 0;
+		let found = false;
+		forEachLiveSubscriber(topic, (ws) => {
+			if (ws !== excludeWs) found = true;
+		});
+		return found;
 	}
 	/**
 	 * Record through `publish` a value the caller has already serialized.
@@ -135,6 +188,9 @@ export function mockPlatform() {
 	function recordSend(ws, topic, event, data, options) {
 		assertEnvelopeNames(topic, event);
 		assertJsonData(data);
+		if (typeof ws?.getUserData === 'function') {
+			try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
+		}
 		if (ws?._closed) { p.closedWsAborts++; return 2; }
 		p.sent.push({ ws, topic, event, data, options });
 		return 1;
@@ -278,6 +334,7 @@ export function mockPlatform() {
 			};
 		},
 		grantPublish(ws, topic) {
+			if (!isValidWireTopic(topic, true)) return false;
 			try { ws.getUserData(); } catch { p.closedWsAborts++; return false; }
 			grants.set(ws, topic);
 			return true;
@@ -293,18 +350,17 @@ export function mockPlatform() {
 		publishGame(senderWs, topic, event, data, id) {
 			assertNativeTopic(topic);
 			assertEnvelopeNames(topic, event);
-			try {
-				assertJsonData(data);
-				if (id != null) assertJsonData(id);
-			} catch (cause) {
-				throw new GameSerializationError('game data or id has no wire representation', { cause });
-			}
-			const seq = (gameSequences.get(topic) ?? 0) + 1;
-			gameSequences.set(topic, seq);
+			assertJsonData(data);
+			const seq = stampTopicSeq(undefined, topic);
+			if (id != null) JSON.stringify(id);
 			let delivered = 0;
-			p.forEachSubscriber(topic, ws => {
+			forEachLiveSubscriber(topic, (ws) => {
 				if (ws !== senderWs) {
-					p.sent.push({ ws, topic, event, data, options: { seq }, id });
+					if (ws?._closed) {
+						p.closedWsAborts++;
+					} else {
+						p.sent.push({ ws, topic, event, data, options: { seq }, id });
+					}
 					delivered++;
 				}
 			});
@@ -346,8 +402,9 @@ export function mockPlatform() {
 			const serialized = takeSerialized(options, data);
 			assertNames(topic, event, options);
 			if (!serialized) assertJsonData(data);
-			p.published.push({ topic, event, data, options: recordedBatchOptions.get(options) ?? options });
-			return true;
+			stampTopicSeq(options == null ? undefined : options.seq, topic);
+			p.published.push({ topic, event, data, options });
+			return p.subscribers(topic) > 0;
 		},
 		publishBatched(messages, options) {
 			// The entries the adapter would send, after a later value replaced
@@ -356,20 +413,21 @@ export function mockPlatform() {
 			// refused batch leaves no partial record.
 			if (!Array.isArray(messages) || messages.length === 0) return;
 			const retained = collapseByCoalesceKey(messages);
-			const snapshots = batchOptions(retained);
+			if (retained.length === 0) return;
+			for (const m of retained) publishSequence(m.options == null ? undefined : m.options.seq);
 			assertNativeTopic(retained[0].topic);
 			for (const m of retained) {
 				assertEnvelopeNames(m.topic, m.event);
 				assertJsonData(m.data);
 			}
+			for (const m of retained) stampTopicSeq(m.options == null ? undefined : m.options.seq, m.topic);
 			p.publishedBatches.push({ messages, options });
-			for (let i = 0; i < retained.length; i++) {
-				const m = retained[i];
+			for (const m of retained) {
 				p.published.push({
 					topic: m.topic,
 					event: m.event,
 					data: m.data,
-					options: snapshots[i].original,
+					options: m.options,
 					batched: true
 				});
 			}
@@ -380,9 +438,13 @@ export function mockPlatform() {
 			assertNativeTopic(topic);
 			assertEnvelopeNames(topic, event);
 			if (!serialized) assertJsonData(data);
+			void wire.state;
+			void wire.capability;
 			const { seq, compress, ...otherOptions } = options ?? {};
 			if (seq !== undefined) otherOptions.seq = seq;
-			return publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
+			const excludeWs = otherOptions.excludeWs ?? null;
+			const delivered = publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
+			return excludeWs == null ? delivered : hasRecipient(topic, excludeWs);
 		},
 		// An empty batch returns before any name is checked, as on the adapter.
 		// Every entry's value is read and serialized before the first is
@@ -402,6 +464,7 @@ export function mockPlatform() {
 				data: entry.data, excludeWs: entry.excludeWs, seq: batchEntrySequence(entry.seq, index)
 			}));
 			assertEnvelopeNames(topic, event);
+			void wire.capability;
 			for (const entry of captured) assertJsonData(entry.data);
 			let delivered = false;
 			let committed = 0;
@@ -434,6 +497,11 @@ export function mockPlatform() {
 		},
 		sendWire(ws, topic, event, data, wire, options) {
 			const { seq, compress, ...recorded } = options ?? {};
+			assertSendSequence(seq);
+			if (typeof ws?.getUserData === 'function') {
+				try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
+			}
+			void wire.schemaVersion;
 			if (seq !== undefined) recorded.seq = seq;
 			return p.send(ws, topic, event, data, { ...recorded, compress: compress === true });
 		},
@@ -441,6 +509,9 @@ export function mockPlatform() {
 		// without the codec: the entries ahead of a refused value are recorded.
 		sendWireBatch(ws, topic, event, entries, wire, options) {
 			if (!Array.isArray(entries) || entries.length === 0) return 1;
+			if (typeof ws?.getUserData === 'function') {
+				try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
+			}
 			assertEnvelopeNames(topic, event);
 			// The batch JSON lane ignores seq. Preserve its options in the mock's
 			// call history without applying single-send authority validation.
@@ -451,7 +522,15 @@ export function mockPlatform() {
 			return result;
 		},
 		registerWireCodec() {},
-		requestTopic() { return Promise.resolve([]); },
+		requestTopic(topic, event, data, options) {
+			const targets = [];
+			forEachLiveSubscriber(topic, (ws) => { targets.push(ws); });
+			return Promise.all(targets.map((ws) =>
+				p.request(ws, event, data, options)
+					.then((reply) => ({ ok: true, reply }))
+					.catch((err) => ({ ok: false, error: err && err.message ? err.message : String(err) }))
+			));
+		},
 		send(ws, topic, event, data, options) {
 			assertSendSequence(options?.seq);
 			return recordSend(ws, topic, event, data, options);
@@ -460,6 +539,9 @@ export function mockPlatform() {
 		// that set it, and the adapter throws to that caller: the error
 		// `JSON.stringify` threw, or its own TypeError for anything else.
 		sendCoalesced(ws, payload) {
+			if (typeof ws?.getUserData === 'function') {
+				try { ws.getUserData(); } catch { p.closedWsAborts++; return; }
+			}
 			assertEnvelopeNames(payload?.topic, payload?.event);
 			if (coalescedAwaitingDrain.has(ws)) return;
 			let json;
@@ -517,20 +599,25 @@ export function mockPlatform() {
 		// it, a function or a symbol is left out of the frame without a refusal,
 		// and no event is refused for its characters.
 		request(ws, event, data, options) {
+			if (typeof ws?.getUserData === 'function') {
+				try { ws.getUserData(); }
+				catch {
+					p.closedWsAborts++;
+					return Promise.reject(new Error(REQUEST_CLOSED_NEVER_SENT));
+				}
+			}
 			try { JSON.stringify({ event, data: data ?? null }); }
 			catch (err) { return Promise.reject(err); }
+			if (ws?._closed) {
+				p.closedWsAborts++;
+				return Promise.reject(new Error(REQUEST_CLOSED_NEVER_SENT));
+			}
 			p.requested.push({ ws, event, data, options });
 			return Promise.resolve(undefined);
 		},
 		batch(messages) {
-			const snapshots = batchOptions(messages);
-			return messages.map((m, i) => {
-				const { original, checked } = snapshots[i];
-				if (checked == null) return p.publish(m.topic, m.event, m.data, checked);
-				recordedBatchOptions.set(checked, original);
-				try { return p.publish(m.topic, m.event, m.data, checked); }
-				finally { recordedBatchOptions.delete(checked); }
-			});
+			for (const m of messages) publishSequence(m.options == null ? undefined : m.options.seq);
+			return messages.map((m) => p.publish(m.topic, m.event, m.data, m.options));
 		},
 		// The envelope is built, and so refused, before the filter is asked.
 		sendTo(filter, topic, event, data) {
@@ -539,25 +626,67 @@ export function mockPlatform() {
 			return 0;
 		},
 		subscribers(topic) {
-			return 0;
+			let count = 0;
+			forEachLiveSubscriber(topic, () => { count++; });
+			return count;
 		},
-		// No local subscriber set in the mock, so the default walk yields
-		// nothing. Tests that exercise a per-subscriber walk reassign this
-		// with their own iteration over recorded subscribers.
-		forEachSubscriber(topic, fn) {},
+		// Walks live sockets subscribed through platform.subscribe(). Tests
+		// that drive custom membership sets may still reassign this directly.
+		forEachSubscriber(topic, fn) {
+			walkSubscribers(topic, fn);
+		},
 		// subscribe/unsubscribe mirror the connection's SUBSCRIPTION REGISTRY,
 		// as the adapter's own platform does. Recording the call without
 		// touching the registry makes a revoked socket still read as
 		// subscribed, so a membership gate that consults the registry looks
 		// correct here and fails open - or closed - in production.
-		subscribe(ws, topic) {
+		async subscribe(ws, topic) {
 			p.subscribed.push({ ws, topic });
-			return trackedSubscribe(ws, topic) ? null : 'INTERNAL_ERROR';
+			if (!isValidWireTopic(topic, true)) return 'INVALID_TOPIC';
+			let ud;
+			try { ud = ws.getUserData(); }
+			catch { p.closedWsAborts++; return null; }
+			const subs = ud?.[WS_SUBSCRIPTIONS];
+			if (!(subs instanceof Set)) return 'INVALID_TOPIC';
+			if (subs.has(topic)) {
+				if (!ws._closed) addSubscriber(topic, ws);
+				return null;
+			}
+			if (ws._closed) {
+				p.closedWsAborts++;
+				return null;
+			}
+			if (!trackedSubscribe(ws, topic)) {
+				if (ws._closed) { p.closedWsAborts++; return null; }
+				return 'RATE_LIMITED';
+			}
+			addSubscriber(topic, ws);
+			return null;
 		},
 		unsubscribe(ws, topic) {
 			p.unsubscribed.push({ ws, topic });
-			trackedUnsubscribe(ws, topic);
-			return false;
+			let ud;
+			try { ud = ws.getUserData(); }
+			catch { p.closedWsAborts++; return false; }
+			if (grants.get(ws) === topic) grants.delete(ws);
+			const subs = ud?.[WS_SUBSCRIPTIONS];
+			if (!(subs instanceof Set) || !subs.has(topic)) {
+				if (!ws._closed) trackedUnsubscribe(ws, topic);
+				removeSubscriber(topic, ws);
+				return false;
+			}
+			if (ws._closed) {
+				p.closedWsAborts++;
+				removeSubscriber(topic, ws);
+				return false;
+			}
+			const ok = trackedUnsubscribe(ws, topic);
+			removeSubscriber(topic, ws);
+			if (!ok) {
+				p.closedWsAborts++;
+				return false;
+			}
+			return true;
 		},
 		/**
 		 * Records `options` as well as `(ws, topic)`. Dropping the third
@@ -570,8 +699,15 @@ export function mockPlatform() {
 		 * @param {string} topic
 		 * @param {{ requireGrant?: boolean }} [options]
 		 */
-		checkSubscribe(ws, topic, options) {
+		async checkSubscribe(ws, topic, options) {
 			p.checkedSubscribe.push({ ws, topic, options });
+			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
+			if (options?.requireGrant && p.wireSubscribeAuthorized) {
+				let granted;
+				try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
+				catch { p.closedWsAborts++; return 'FORBIDDEN'; }
+				if (!(granted instanceof Set) || !granted.has(topic)) return 'FORBIDDEN';
+			}
 			return p.checkSubscribeDenial;
 		},
 		/** @param {'legacy' | 'strict'} [mode] */
@@ -622,6 +758,7 @@ export function mockPlatform() {
 			p.checkedSubscribe.length = 0;
 			p.wireSubscribeAuthorized = false;
 			strictWireSubscribe = false;
+			topicSeqs.clear();
 		}
 	};
 	return p;

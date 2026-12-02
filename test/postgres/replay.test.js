@@ -72,8 +72,9 @@ describe('postgres replay', () => {
 		});
 
 		it('returns platform.publish result', async () => {
-			const result = await replay.publish(platform, 'chat', 'created', { id: 1 });
-			expect(result).toBe(true);
+			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toBe(false);
+			platform.subscribers = () => 1;
+			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toBe(true);
 		});
 
 		it('increments the sequence number', async () => {

@@ -1844,6 +1844,43 @@ passed.
 
 ## 5. Test-only
 
+### `mockPlatform` and `mockWs` match the adapter test platform and uWS sockets
+
+Tests importing `mockPlatform` or `mockWs` from `svelte-adapter-uws-extensions/testing`
+may observe stricter refusals and updated return values that match `svelte-adapter-uws`
+`0.6.0-next.97` and native uWS sockets:
+
+- **Closed `mockWs` throws on socket access.** Calling `subscribe`, `unsubscribe`,
+  `isSubscribed`, `getTopics`, `send`, `cork`, or `getBufferedAmount` after `ws.close()`
+  now throws `Invalid access of closed uWS.WebSocket/SSLWebSocket.` (only `getUserData()`
+  remains callable). Guard calls on potentially closed sockets or inspect `ws._topics` /
+  `ws._closed` in test assertions instead of calling `ws.isSubscribed()` after `close()`.
+- **Closed-socket platform calls return abort results and record nothing.** `send`,
+  `sendWire`, and `sendWireBatch` to a closed `mockWs` return `2`, increment
+  `closedWsAborts`, and do not append to `sent`. `sendCoalesced` returns `undefined`
+  (previously `1`) and latches per socket after the first closed-socket abort. `request`
+  rejects with `ADAPTER-ERR-REQUEST-CLOSED` (`connection closed; the request frame was
+  never sent`), increments `closedWsAborts`, and does not append to `requested`.
+- **Sequence, topic, and codec refusals match the adapter.** `publish`, `send`,
+  `sendWire`, `batch`, `publishBatched`, and `publishWireBatch` now throw `TypeError`
+  on invalid `seq` values (and `publishWireBatch` validates `options` before returning
+  `false` for an empty batch). `publishWire`, `publishBatched`, and `publishGame` throw
+  the uWS topic `Error` for non-string topics. `publishWire`, non-empty
+  `publishWireBatch`, and `sendWire` throw `TypeError` when `wire` is `null` or
+  `undefined` (pass a codec object such as `{ capability: 'c', schemaVersion: 1, encode: () => null }`).
+- **Delivery, subscription, and sequence state.** `subscribe` and `checkSubscribe`
+  return `Promise<string | null>` and validate topic names (returning `'INVALID_TOPIC'`
+  for invalid names). `unsubscribe` returns `true` when the socket held the topic and
+  `false` otherwise (and clears a matching `grantPublish` binding). `subscribers()` and
+  `forEachSubscriber()` track live sockets subscribed via `subscribe()`. As on the
+  adapter, `publish`, `topic()` helpers, `publishWire`, `publishWireBatch`, and `batch`
+  now return `true` only when the topic has a live recipient (`false` with no
+  subscribers), while still appending every valid publish to `published`; subscribe a
+  `mockWs` to the topic (or override `subscribers` / `forEachSubscriber`) if a test
+  asserts a `true` return value. All publish lanes and `publishGame` now advance one
+  shared per-topic sequence counter (cleared by `reset()`), and `requestTopic` dispatches
+  through `request()` to each live subscriber.
+
 ### `mockRedisClient` SCAN matches the real matcher
 
 `MATCH` now runs a port of Redis's own `stringmatchlen()` rather than a

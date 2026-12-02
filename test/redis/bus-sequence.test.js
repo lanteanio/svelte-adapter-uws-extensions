@@ -273,6 +273,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	it('gives topic() the adapter\'s helpers: options forwarded, counters default to 1, results returned', async () => {
 		const { a, b, wrapped, close } = await pair('bs6:');
 		try {
+			a.subscribers = () => 1;
 			const chat = wrapped.topic('chat');
 			expect(chat.increment()).toBe(true);
 			expect(chat.decrement(2, { seq: false })).toBe(true);
@@ -299,6 +300,7 @@ describe('mockPlatform', () => {
 
 	it('gives topic() the adapter\'s helpers', () => {
 		const p = mockPlatform();
+		p.subscribers = () => 1;
 		expect(p.topic('t').increment()).toBe(true);
 		expect(p.topic('t').created({ id: 1 }, { seq: false })).toBe(true);
 		expect(p.published.map((f) => [f.event, f.data, f.options])).toEqual([

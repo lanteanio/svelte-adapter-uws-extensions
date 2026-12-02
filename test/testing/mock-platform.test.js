@@ -56,9 +56,10 @@ const MEMBERS = {
 	sendWireBatch: { call: (p, ws, t, e, d) => p.sendWireBatch(ws, t, e, [{ data: 1 }, { data: d }], codec) },
 	sendCoalesced: { call: (p, ws, t, e, d) => p.sendCoalesced(ws, { key: 'k', topic: t, event: e, data: d }) },
 	relayCoalesced: { counted: false, call: (p, ws, t, e, d) => p.relayCoalesced(t, e, d, 'k') },
-	sendTo: { counted: false, call: (p, ws, t, e, d) => p.sendTo(() => true, t, e, d) },
+	sendTo: { counted: false, call: (p, ws, t, e, d) => p.sendTo(() => false, t, e, d) },
 	publishGame: { call: (p, ws, t, e, d) => p.publishGame(null, t, e, d, 1) },
-	request: { call: (p, ws, t, e, d) => p.request(ws, e, d) }
+	request: { call: (p, ws, t, e, d) => p.request(ws, e, d) },
+	requestTopic: { call: (p, ws, t, e, d) => p.requestTopic(t, e, d) }
 };
 
 /** Values with no JSON form, and their neighbours that have one. Built per call: one of them counts its own serializations. */
@@ -98,8 +99,8 @@ function refusalCases() {
 	};
 }
 
-/** How a call ended, in a form two platforms can be compared on. */
-async function outcomeOf(run, legacyGameError = false) {
+/** How a call ended, including its return or resolved value, so two platforms can be compared directly. */
+async function outcomeOf(run) {
 	const describeError = (error) => ({
 		type: error === null || typeof error !== 'object' ? typeof error : error.constructor.name,
 		message: error === null || typeof error !== 'object' ? String(error) : error.message
@@ -107,20 +108,21 @@ async function outcomeOf(run, legacyGameError = false) {
 	let returned;
 	try { returned = run(); }
 	catch (error) {
-		if (legacyGameError && error?.constructor.name === 'GameSerializationError') error = error.cause;
 		return { ended: 'threw', ...describeError(error) };
 	}
-	if (returned === null || typeof returned !== 'object' || typeof returned.then !== 'function') return { ended: 'returned' };
-	try { await returned; }
+	if (returned === null || typeof returned !== 'object' || typeof returned.then !== 'function') {
+		return { ended: 'returned', value: returned };
+	}
+	try { return { ended: 'resolved', value: await returned }; }
 	catch (error) { return { ended: 'rejected', ...describeError(error) }; }
-	return { ended: 'resolved' };
 }
 
 describeUWS('mockPlatform against the adapter test platform: refused names and values', () => {
 	let server;
 	let client;
 	let serverWs;
-	let preparedGames;
+	let oracleMock;
+	let oracleWs;
 	/** Messages the client has been delivered: an envelope or a request counts one, a batch frame its events. */
 	let delivered = 0;
 	let syncs = 0;
@@ -136,13 +138,9 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 	}
 
 	beforeAll(async () => {
-		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		server = await createTestServer({ handler: { open: (ws) => { serverWs = ws; } } });
-		// The installed next.97 predates the lead's GameSerializationError.
-		try { server.platform.publishGame(null, 'game-contract', 'input', 0n); }
-		catch (err) { preparedGames = err.constructor.name === 'GameSerializationError'; }
-		if (process.env.MOCK_PLATFORM_ORACLE) expect(preparedGames).toBe(true);
 		client = new WebSocket(server.wsUrl);
 		client.on('message', (raw, isBinary) => {
 			if (isBinary) return;
@@ -150,7 +148,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			try { frame = JSON.parse(raw.toString()); } catch { return; }
 			if (frame.type === 'request') {
 				delivered++;
-				client.send(JSON.stringify({ type: 'reply', ref: frame.ref, data: null }));
+				client.send(JSON.stringify({ type: 'reply', ref: frame.ref }));
 			} else if (frame.type === 'batch') {
 				delivered += frame.events.length;
 			} else if (frame.topic === SYNC) {
@@ -169,6 +167,9 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		// place once this settles.
 		await server.platform.request(serverWs, 'ready', null);
 		await server.platform.subscribe(serverWs, ROOM);
+		oracleMock = mockPlatform();
+		oracleWs = mockWs();
+		await oracleMock.subscribe(oracleWs, ROOM);
 		delivered = 0;
 	});
 
@@ -177,7 +178,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		await server?.close();
 	});
 
-	/** One call on both platforms: `{ adapter, mock }`, each the outcome, the count it left and the toJSON runs. */
+	/** One call on both platforms: `{ adapter, mock }`, each the outcome, return value, count and toJSON runs. */
 	async function both(member, topic, event, pick, call = member.call) {
 		const sides = {};
 		for (const side of ['adapter', 'mock']) {
@@ -191,12 +192,15 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 				await drained();
 				count = delivered - before;
 			} else {
-				const mock = mockPlatform();
-				const peer = {};
-				// The one subscriber of ROOM, as on the server.
-				mock.forEachSubscriber = (name, fn) => { if (name === ROOM) fn(peer); };
-				outcome = await outcomeOf(() => call(mock, peer, topic, event, data), member === MEMBERS.publishGame && !preparedGames);
-				count = mock.published.length + mock.sent.length + mock.sentCoalesced.length + mock.requested.length;
+				// Keep oracleMock's topicSeqs and subscriptions in lockstep with
+				// server.platform across every call so returned seq values match.
+				oracleMock.published.length = 0;
+				oracleMock.publishedBatches.length = 0;
+				oracleMock.sent.length = 0;
+				oracleMock.sentCoalesced.length = 0;
+				oracleMock.requested.length = 0;
+				outcome = await outcomeOf(() => call(oracleMock, oracleWs, topic, event, data));
+				count = oracleMock.published.length + oracleMock.sent.length + oracleMock.sentCoalesced.length + oracleMock.requested.length;
 			}
 			sides[side] = { ...outcome, serialized: cases.counter.runs };
 			if (member.counted !== false) sides[side].count = count;
@@ -235,7 +239,10 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		const refused = await both(MEMBERS.publish, ROOM, 'event', (cases) => cases.values['a BigInt']);
 		expect(refused.adapter).toEqual({ ended: 'threw', type: 'TypeError', message: 'Do not know how to serialize a BigInt', serialized: 0, count: 0 });
 		const sent = await both(MEMBERS.publish, ROOM, 'event', (cases) => cases.values['a value that counts its serializations']);
-		expect(sent.adapter).toEqual({ ended: 'returned', serialized: 1, count: 1 });
+		expect(sent.adapter).toEqual({ ended: 'returned', value: true, serialized: 1, count: 1 });
+		const unsubscribed = await both({ ...MEMBERS.publish, counted: false }, 'no-subscribers', 'event', () => 1);
+		expect(unsubscribed.adapter.value).toBe(false);
+		expect(unsubscribed.mock).toEqual(unsubscribed.adapter);
 		const prefix = await both(MEMBERS.batch, ROOM, 'event', (cases) => cases.values['a symbol']);
 		expect(prefix.adapter.count).toBe(1);
 		const whole = await both(MEMBERS.publishBatched, ROOM, 'event', (cases) => cases.values['a symbol']);
@@ -244,26 +251,62 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(rejected.adapter.ended).toBe('rejected');
 	});
 
-	it('publishGame refuses an unrepresentable sender id before allocating its sequence', () => {
+	it('publishGame matches the installed adapter id serialization and sequence order', () => {
 		const topic = 'game-id-order';
 		const mock = mockPlatform();
 		const seqs = (platform) => {
 			const taken = [];
-			for (const id of [10n, 7, { toJSON() { throw new Error('refused id'); } }, 'input-9']) {
+			for (const id of [10n, 7, { toJSON() { throw new Error('refused id'); } }, () => {}, Symbol('s'), 'input-9']) {
 				try { taken.push(platform.publishGame(null, topic, 'input', { x: 1 }, id).seq); }
 				catch (error) { taken.push(error.constructor.name + ': ' + error.message); }
 			}
 			return taken;
 		};
-		const refusal = 'GameSerializationError: game data or id has no wire representation';
-		const expected = [refusal, 1, refusal, 2];
-		expect(seqs(mock)).toEqual(expected);
-		// The installed next.97 predates the lead's atomic serialization change.
-		// The same public oracle is also run against that exact lead revision.
-		expect(seqs(server.platform)).toEqual(preparedGames ? expected : [
-			'TypeError: Do not know how to serialize a BigInt', 2, 'Error: refused id', 4
+		const adapter = seqs(server.platform);
+		expect(seqs(mock)).toEqual(adapter);
+		expect(adapter).toEqual([
+			'TypeError: Do not know how to serialize a BigInt',
+			2,
+			'Error: refused id',
+			4,
+			5,
+			6
 		]);
+	});
 
+	it('shares one per-topic sequence counter across every publish lane', () => {
+		const topic = 'shared-seq-room';
+		const exercise = (p) => {
+			const taken = [];
+			p.publish(topic, 'e', 1);
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.topic(topic).created({ id: 1 });
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.publish(topic, 'e', 1, { seq: false });
+			p.publish(topic, 'e', 1, { seq: null });
+			p.publish(topic, 'e', 1, { seq: 99 });
+			try { p.publish(topic, 'e', 10n); } catch { /* refused before stamp */ }
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.publishWire(topic, 'e', 1, codec);
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.publishWireBatch(topic, 'e', [{ data: 1 }, { data: 2, seq: false }, { data: 3, seq: 88 }], codec);
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.batch([{ topic, event: 'a', data: 1 }, { topic, event: 'b', data: 2, options: { seq: false } }]);
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			p.publishBatched([
+				{ topic, event: 'a', data: 1, coalesceKey: 'k' },
+				{ topic, event: 'b', data: 2, coalesceKey: 'k' },
+				{ topic, event: 'c', data: 3 }
+			]);
+			taken.push(p.publishGame(null, topic, 'g', 1).seq);
+			return taken;
+		};
+		const adapter = exercise(server.platform);
+		const mock = mockPlatform();
+		expect(exercise(mock)).toEqual(adapter);
+		expect(adapter).toEqual([2, 4, 5, 7, 9, 11, 14]);
+		mock.reset();
+		expect(mock.publishGame(null, topic, 'g', 1).seq).toBe(1);
 	});
 	it('matches the sequence spellings and the delivered prefix of each public member', async () => {
 		const members = {
@@ -287,7 +330,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		}
 	});
 
-	it('reports resolved wire batch entries in original order after the batch commits', () => {
+	it('reports resolved wire batch entries in original order after the batch commits', async () => {
 		const exercise = (p) => {
 			const seen = [];
 			const result = p.publishWireBatch(ROOM, 'batch-commit', [
@@ -298,8 +341,12 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		const expected = { result: true, seen: [
 			{ index: 0, data: 'a', seq: 4 }, { index: 1, data: 'b', seq: false }, { index: 2, data: 'c', seq: undefined }
 		] };
-		expect(exercise(mockPlatform())).toEqual(expected);
-		if (process.env.MOCK_PLATFORM_ORACLE) expect(exercise(server.platform)).toEqual(expected);
+		const subscribedMock = mockPlatform();
+		await subscribedMock.subscribe(mockWs(), ROOM);
+		expect(exercise(subscribedMock)).toEqual(expected);
+		expect(exercise(server.platform)).toEqual(expected);
+		const emptyMock = mockPlatform();
+		expect(exercise(emptyMock)).toEqual({ result: false, seen: expected.seen });
 		const mock = mockPlatform();
 		const real = mock.publishWire;
 		const delivered = [];
@@ -319,89 +366,136 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(delivered).toEqual([0]);
 	});
 
-	it('matches open and closed native socket operations and platform send returns', async () => {
-		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
+	it('matches open and closed socket operations and return values across platform members', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		let real;
 		let resolveClose;
 		const close = new Promise((resolve) => { resolveClose = resolve; });
 		const local = await createTestServer({ handler: { open(ws) { real = ws; }, close() { resolveClose(); } } });
-		const client = new WebSocket(local.wsUrl);
+		const wsClient = new WebSocket(local.wsUrl);
+		wsClient.on('message', (raw, isBinary) => {
+			if (isBinary) return;
+			let frame;
+			try { frame = JSON.parse(raw.toString()); } catch { return; }
+			if (frame.type === 'request') wsClient.send(JSON.stringify({ type: 'reply', ref: frame.ref }));
+		});
 		try {
-			await once(client, 'open');
+			await once(wsClient, 'open');
 			const mock = mockWs();
 			const platform = mockPlatform();
-			function sample(p, ws) {
+			async function sample(p, ws) {
 				const observations = [];
 				for (const fn of [
-					() => ws.subscribe('checked'), () => ws.subscribe('checked'), () => ws.isSubscribed('checked'), () => ws.getTopics().includes('checked'),
-					() => ws.getBufferedAmount(), () => ws.send('hi'), () => { let calls = 0; const result = ws.cork(() => { calls++; }); return [result === ws, calls]; },
-					() => ws.unsubscribe('checked'), () => ws.unsubscribe('checked'), () => typeof ws.getUserData(),
-					() => p.send(ws, ROOM, 'x', 1), () => p.sendWire(ws, ROOM, 'x', 2, codec),
+					() => ws.subscribe('checked'),
+					() => ws.subscribe('checked'),
+					() => ws.isSubscribed('checked'),
+					() => ws.getTopics().includes('checked'),
+					() => ws.getBufferedAmount(),
+					() => ws.send('hi'),
+					() => { let calls = 0; const result = ws.cork(() => { calls++; }); return [result === ws, calls]; },
+					() => ws.unsubscribe('checked'),
+					() => ws.unsubscribe('checked'),
+					() => typeof ws.getUserData(),
+					() => p.bufferedAmount(ws),
+					() => p.unsubscribe(ws, 'unheld'),
+					() => p.subscribe(ws, 'bad"topic'),
+					() => p.subscribe(ws, 'room-sub'),
+					() => p.subscribe(ws, 'room-sub'),
+					() => p.subscribers('room-sub'),
+					() => p.publish('room-sub', 'x', 1),
+					() => p.publish('empty-sub', 'x', 1),
+					() => p.topic('room-sub').publish('x', 1),
+					() => p.topic('empty-sub').publish('x', 1),
+					() => p.publishWire('room-sub', 'x', 1, codec),
+					() => p.publishWire('room-sub', 'x', 1, codec, { excludeWs: ws }),
+					() => p.publishWire('room-sub', 'x', 1, null),
+					() => p.publishWireBatch('room-sub', 'x', [], null),
+					() => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], null),
+					() => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], codec),
+					() => p.publishWireBatch('empty-sub', 'x', [{ data: 1 }], codec),
+					() => p.batch([{ topic: 'room-sub', event: 'a', data: 1 }, { topic: 'empty-sub', event: 'b', data: 2 }]),
+					() => p.publishBatched([{ topic: 'room-sub', event: 'a', data: 1 }]),
+					() => p.requestTopic('room-sub', 'ping', { ok: true }),
+					() => p.requestTopic('empty-sub', 'ping', { ok: true }),
+					() => p.unsubscribe(ws, 'room-sub'),
+					() => p.unsubscribe(ws, 'room-sub'),
+					() => p.subscribers('room-sub'),
+					() => p.grantPublish(ws, 'bad"topic'),
+					() => p.grantPublish(ws, 'room-sub'),
+					() => p.publishGrant(ws),
+					() => p.revokePublish(ws),
+					() => p.revokePublish(ws),
+					() => p.checkSubscribe(ws, 'bad"topic'),
+					() => p.checkSubscribe(ws, 'room-sub'),
+					() => p.checkSubscribe(ws, 'room-sub', { requireGrant: true }),
+					() => p.request(ws, 'ping', { ok: true }),
+					() => p.request(ws, 'bad', 10n),
+					() => p.send(ws, ROOM, 'x', 1),
+					() => p.sendWire(ws, ROOM, 'x', 2, codec),
+					() => p.sendWire(ws, ROOM, 'x', 2, null),
 					() => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }, { data: 2 }], codec),
+					() => p.sendWireBatch(ws, ROOM, 'x', [{ data: 1 }], null),
 					() => p.sendCoalesced(ws, { key: 'k', topic: ROOM, event: 'x', data: 3 }),
 					() => p.sendCoalesced(ws, { key: 'bad', topic: ROOM, event: 'x', data: Symbol('no JSON') })
 				]) {
-					try { observations.push(['return', fn()]); }
-					catch (e) { observations.push([e.name, e.message]); }
+					observations.push(await outcomeOf(fn));
 				}
 				return observations;
 			}
-			expect(sample(platform, mock)).toEqual(sample(local.platform, real));
-			client.close();
+			expect(await sample(platform, mock)).toEqual(await sample(local.platform, real));
+			// Subscribe a topic before closing to test closed-socket held vs unheld branches.
+			expect(await outcomeOf(() => platform.subscribe(mock, 'held-before-close'))).toEqual(
+				await outcomeOf(() => local.platform.subscribe(real, 'held-before-close'))
+			);
+			wsClient.close();
 			await close;
 			mock.close();
 			// A refused first payload reaches serialization. Only a transport
 			// abort arms the socket's pending drain and defers later calls.
 			const invalid = (p, ws) => p.sendCoalesced(ws, { key: 'first', topic: ROOM, event: 'x', data: Symbol('invalid') });
 			expect(await outcomeOf(() => invalid(platform, mock))).toEqual(await outcomeOf(() => invalid(local.platform, real)));
-			expect(sample(platform, mock)).toEqual(sample(local.platform, real));
+			expect(await sample(platform, mock)).toEqual(await sample(local.platform, real));
+			expect(await outcomeOf(() => platform.subscribe(mock, 'held-before-close'))).toEqual(
+				await outcomeOf(() => local.platform.subscribe(real, 'held-before-close'))
+			);
+			expect(await outcomeOf(() => platform.unsubscribe(mock, 'held-before-close'))).toEqual(
+				await outcomeOf(() => local.platform.unsubscribe(real, 'held-before-close'))
+			);
 			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
-			expect(platform.sent).toHaveLength(4);
+			// Open sample recorded 5 sends (send + sendWire + 2 in sendWireBatch + 1 in null-wire sendWireBatch);
+			// closed sample added none. Open sample recorded 2 requests (requestTopic + request); closed added none.
+			expect(platform.sent).toHaveLength(5);
 			expect(platform.sentCoalesced).toHaveLength(1);
-		} finally { client.close(); await local.close(); }
+			expect(platform.requested).toHaveLength(2);
+		} finally { wsClient.close(); await local.close(); }
 	});
 
-	it.each(['batch', 'publishBatched'])('retains the original %s recorder options while validating each sequence once', method => {
+	it.each(['batch', 'publishBatched'])('retains caller %s options and matches adapter getter-seq validation', async (method) => {
 		const p = mockPlatform();
-		let reads = 0;
-		const options = { get seq() { return ++reads === 1 ? 17 : 0; }, relay: false, annotation: Symbol('caller') };
-		p[method]([{ topic: ROOM, event: 'record', data: 1, options }]);
-		expect(reads).toBe(1);
+		const validOptions = { seq: 17, relay: false, annotation: Symbol('caller') };
+		p[method]([{ topic: ROOM, event: 'record', data: 1, options: validOptions }]);
 		expect(p.published).toHaveLength(1);
-		expect(p.published[0].options).toBe(options);
-		expect(p.published[0].options.annotation).toBe(options.annotation);
+		expect(p.published[0].options).toBe(validOptions);
+		expect(p.published[0].options.annotation).toBe(validOptions.annotation);
+
+		const runGetter = async (target) => {
+			let reads = 0;
+			const opts = { get seq() { return ++reads === 1 ? 17 : 0; }, relay: false };
+			const outcome = await outcomeOf(() => target[method]([{ topic: 'getter-seq-' + method, event: 'record', data: 1, options: opts }]));
+			return { outcome, reads };
+		};
+		expect(await runGetter(mockPlatform())).toEqual(await runGetter(server.platform));
 	});
 
-	it('preflights the full batch for legacy subscribers before sending its first envelope', async () => {
+	it('preflights the full publishBatched batch before recording its first entry', () => {
 		const mock = mockPlatform();
-		const issue = (p) => p.publishBatched([
+		expect(() => mock.publishBatched([
 			{ topic: ROOM, event: 'first', data: 1 },
 			{ topic: ROOM, event: 'refused', data: { toJSON() { throw new Error('tail refused'); } } }
-		]);
-		expect(() => issue(mock)).toThrow('tail refused');
+		])).toThrow('tail refused');
 		expect(mock.published).toHaveLength(0);
-		const { createTestServer } = await import(process.env.MOCK_PLATFORM_ORACLE ?? 'svelte-adapter-uws/testing');
-		const { WebSocket } = await import('ws');
-		let ws;
-		const local = await createTestServer({ handler: { open(peer) { ws = peer; } } });
-		const client = new WebSocket(local.wsUrl);
-		try {
-			await once(client, 'open');
-			await local.platform.subscribe(ws, ROOM);
-			expect(ws.isSubscribed(ROOM)).toBe(true);
-			const events = [];
-			const marker = new Promise((resolve) => client.on('message', raw => {
-				const frame = JSON.parse(raw.toString());
-				if (frame.event === 'marker') resolve();
-				else if (frame.topic === ROOM) events.push(frame.event);
-			}));
-			local.platform.publish(ROOM, 'control', 1);
-			expect(() => issue(local.platform)).toThrow('tail refused');
-			local.platform.send(ws, SYNC, 'marker', null);
-			await marker;
-			expect(events).toEqual(preparedGames ? ['control'] : ['control', 'first']);
-		} finally { client.close(); await local.close(); }
+		expect(mock.publishedBatches).toHaveLength(0);
 	});
 
 });
@@ -573,13 +667,14 @@ describe('mockPlatform wire members recording through publish', () => {
 		};
 		let serialized = 0;
 		const data = { toJSON() { serialized++; return 1; } };
-		p.publishWireBatch('room', 'move', [{ data }], null);
+		p.publishWireBatch('room', 'move', [{ data }], { capability: 'spy.codec', schemaVersion: 1, encode: () => null });
 		expect(serialized).toBe(1);
 		expect(p.published).toHaveLength(1);
 	});
 
-	it('hand a spy on publish the four arguments the adapter publish takes, and serialize each value once', () => {
+	it('hand a spy on publish the four arguments the adapter publish takes, and serialize each value once', async () => {
 		const p = mockPlatform();
+		await p.subscribe(mockWs(), 'room');
 		const record = p.publish;
 		const calls = [];
 		p.publish = (...args) => {
