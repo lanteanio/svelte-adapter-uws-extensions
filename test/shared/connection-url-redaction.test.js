@@ -623,7 +623,27 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR Error compiling function: @user_function:3: \u0085 credential@cache.example',
 		`ERR user_script:1: \u0085 credential@cache.example script: ${sha}, on @user_script:1.`,
 		'/tmp/redis.sock??password=credential#suffix',
-		'/tmp/redis.sock??password=credential&db=2'
+		'/tmp/redis.sock??password=credential&db=2',
+		// Unix socket paths containing C0/ws/[ + '//', '://', '/\t/', Lua '\n\x0b//', and Hangul filler prose prefixes.
+		'/tmp/s\x0b//x?a=1#&password=credential',
+		'/tmp/s\x0b//x?password=credential#suffix',
+		'/tmp/s\x0b//x#?password=credential',
+		'/tmp/s\ufeff//x?a=1#&password=credential',
+		'/tmp/s\x0b//x??password=credential#suffix',
+		'{"dsn":"/tmp/s\\u000b//x?a=1#&password=credential"}',
+		'ERR /a script: my_fn, on @user_script:1.\n\x0b//x#?password=credential',
+		'ERR /a script: my_fn, on @user_script:1.\n\x0b//x?a=1#&password=credential',
+		'ERR user_script:1: /a\x0b//x#?password=credential script: suffix, on @user_script:1.',
+		'/tmp/s //x?a=1#&password=credential',
+		'/tmp/s[//x?a=1#&password=credential',
+		'/tmp/s://x?a=1#&password=credential',
+		'/tmp/s //x??password=credential#suffix',
+		'/tmp/s://x??password=credential#suffix',
+		'/\t/tmp/s?a=1#&password=credential',
+		'/\t/tmp/s?password=credential#suffix',
+		'/\t/tmp/s??password=credential#suffix',
+		'Error: \u3164 credential@cache.example',
+		'ERR @mylib:1: \u3164 credential@cache.example'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
@@ -635,10 +655,19 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'host\x0b?password=credential',
 		'\x0b//user:credential@host/app',
 		'/tmp/redis.sock??password=credential#suffix',
+		'/tmp/s\x0b//x?a=1#&password=credential',
+		'/tmp/s\x0b//x?password=credential#suffix',
+		'/tmp/s\x0b//x??password=credential#suffix',
+		'/tmp/s //x?a=1#&password=credential',
+		'/tmp/s://x?a=1#&password=credential',
+		'/\t/tmp/s?password=credential#suffix',
+		'/\t/tmp/s??password=credential#suffix',
 		'host/0 ?password=credential',
 		'host/a=?password=credential',
 		'?password=credential'
 	]) {
-		expect(redactConnectionUrl(dsnSmuggled, 'dsn'), dsnSmuggled).not.toContain('credential');
+		const out = redactConnectionUrl(dsnSmuggled, 'dsn');
+		expect(out, dsnSmuggled).not.toContain('credential');
+		expect(out, dsnSmuggled).not.toContain('suffix');
 	}
 });

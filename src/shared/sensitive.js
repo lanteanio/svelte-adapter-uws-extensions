@@ -300,9 +300,10 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
 		else ranges.push([start, end]);
 	}
+	const rootSocket = url[0] === '/' && !url.startsWith('//');
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, lastColon = -1, lastQuestion = -1;
-	let socketPath = false, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
+	let socketPath = rootSocket, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
 	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
@@ -345,7 +346,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			// the address itself is still handled at its own colon.
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
-				(separateAddress || (mailHost && /[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
+				(separateAddress || (mailHost && /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
 			if (scheme || relative || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
@@ -356,7 +357,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				pendingQuery = true;
 				fragment = false;
 				field = -1;
-				if (scheme || relative) socketPath = false;
+				if (!rootSocket && scheme && !scan.slice(token, i).includes('/')) socketPath = false;
 			}
 		}
 
@@ -609,7 +610,7 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 			const hasEarlierAt = scanRest.slice(0, lastAt).includes('@');
 			const hasControl = hostEnd > lastAt + 1 && rangeHasUrlControl(rest, wordBeforeAt, ctrlEnd);
 			const { separateAddress, mailHost } = classifyProseAddress(scanRest, wordBeforeAt, lastAt, hostEnd, hasEarlierAt, hasControl, hasUrlTail);
-			const hasProseBefore = /[\p{L}\p{N}]/u.test(beforeWord);
+			const hasProseBefore = /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(beforeWord);
 			let compileNearAt = false;
 			if (isCompile) {
 				const nl = rest.search(/\r?\n/);
@@ -696,7 +697,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
-				if (scheme || relative) socketPath = false;
+				if (scheme && !scan.slice(token, i).includes('/')) socketPath = false;
 			}
 		}
 		if (char === '?') {
