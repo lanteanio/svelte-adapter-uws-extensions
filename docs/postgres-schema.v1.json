@@ -205,6 +205,7 @@
 			"postgres/dead-letter"
 		],
 		"version7Stores": [
+			"postgres/tasks",
 			"postgres/dead-letter"
 		],
 		"checksum": "sha256",

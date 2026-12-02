@@ -669,7 +669,7 @@ export function mockPgClient(options = {}) {
 			return { rows: [{ refused: null }], rowCount: 1 };
 		}
 
-		if (sql.startsWith('SELECT records AS pending, input_bytes,')) {
+		if (sql.startsWith('SELECT records AS pending, input_bytes,') || sql.startsWith('SELECT g.records-coalesce(d.records,0) AS pending, g.input_bytes-coalesce(d.input_bytes,0) AS input_bytes,')) {
 			const pending = pendingRows();
 			const oldest = pending.reduce((time,row) => Math.min(time,row.created_at),now());
 			return { rows: [{ pending: pending.length, input_bytes: pending.reduce((total,row) => total + pendingBytes(row),0), oldest_age: Math.max(0,now()-oldest)/1000 }], rowCount: 1 };

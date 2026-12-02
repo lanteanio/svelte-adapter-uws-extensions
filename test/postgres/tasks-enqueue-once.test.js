@@ -347,7 +347,7 @@ describe('enqueueOnce reply loss', () => {
 describe('enqueue receipt schema', () => {
 	it('adds the receipts table, its checks and indexes as tasks version 5 without changing versions 1 to 4', () => {
 		const versions = postgresMigrations({ store: 'tasks' });
-		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions.map((entry) => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 		expect(versions[4].statements[0]).toBe('CREATE TABLE IF NOT EXISTS svti_tasks_receipts (scope TEXT NOT NULL, svti_tasks_id UUID NOT NULL, input TEXT NOT NULL, identity_version INTEGER, tenant_id TEXT, user_id TEXT, created_at BIGINT NOT NULL, dedup_expires_at BIGINT NOT NULL, PRIMARY KEY (scope))');
 		expect(versions[4].statements.slice(-2)).toEqual([
 			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_tasks_rcpt_expiry ON svti_tasks_receipts (dedup_expires_at)',

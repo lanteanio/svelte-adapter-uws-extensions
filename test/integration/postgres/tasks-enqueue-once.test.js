@@ -41,13 +41,15 @@ beforeAll(() => {
 });
 beforeEach(async () => {
 	while (runners.length) runners.pop().destroy();
-	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}`);
+	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}, ${TABLE}_pending`);
+	await client.query(`DROP FUNCTION IF EXISTS ${TABLE}_pending_sync(), ${TABLE}_pending_release()`);
 	await forgetFixtureMigrations(client, [TABLE]);
 	await migrate(client, { store: 'tasks', table: TABLE });
 });
 afterAll(async () => {
 	while (runners.length) runners.pop().destroy();
-	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}`);
+	await client.query(`DROP TABLE IF EXISTS ${TABLE}, ${RECEIPTS}, ${TABLE}_pending`);
+	await client.query(`DROP FUNCTION IF EXISTS ${TABLE}_pending_sync(), ${TABLE}_pending_release()`);
 	await forgetFixtureMigrations(client, [TABLE]);
 	await Promise.all([client.end(), strict.end()]);
 });
@@ -101,8 +103,10 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			await wait(ttl + 20);
 			beforeRelease = Number((await blocker.query('SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')).rows[0].ms);
 		} finally {
+			let rollbackError;
 			try { await blocker.query('ROLLBACK'); }
-			finally { blocker.release(); }
+			catch (error) { rollbackError = error; }
+			finally { blocker.release(Boolean(rollbackError)); }
 			await Promise.allSettled([pending]);
 		}
 		const receipt = await pending;
@@ -244,8 +248,10 @@ describe('postgres tasks enqueueOnce (integration)', () => {
 			purged = eraser.purgeUser('ta', 'u');
 			await waitFor(() => blockedBy(producerPid));
 		} finally {
+			let rollbackError;
 			try { await blocker.query('ROLLBACK'); }
-			finally { blocker.release(); }
+			catch (error) { rollbackError = error; }
+			finally { blocker.release(Boolean(rollbackError)); }
 			await Promise.allSettled([enqueued, purged]);
 		}
 		const receipt = await enqueued;

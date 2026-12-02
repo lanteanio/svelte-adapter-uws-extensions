@@ -268,7 +268,7 @@ server for every store.
 | Replay | Adds event `user_id`, unique identity and retention indexes, sequence `epoch` with default 0 (the store writes a random value per seq space), sequence `last_used_at`, `vacant_until` for vacant topic generations, and `caller_floor` plus `<table>_next_seq` for caller-numbered topics. | First store operation or `ready()`. | Await `store.ready()`. |
 | Idempotency | Adds `user_id`, `tenant_id`, `owner_token` and tenant/user index. | Starts at construction. | Await `store.ready()`. |
 | Jobs | Adds nullable trace columns, nonnegative attempts, consistent claim timestamps and the version 3 `claim_token`. Stop workers of an earlier release before version 3. | First store operation or `ready()`. | Await `queue.ready()`. |
-| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers for atomic queue limits. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
+| Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
 
@@ -346,7 +346,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Jobs `svti_jobs` | SELECT, INSERT, UPDATE, DELETE |
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
-| Tasks `svti_tasks` and enqueue receipts `svti_tasks_receipts` | SELECT, INSERT, UPDATE, DELETE |
+| Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts` and capacity counters `svti_tasks_pending` | SELECT, INSERT, UPDATE, DELETE |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
 | Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges` and scope counts `svti_dead_letter_scopes` | SELECT, INSERT, UPDATE, DELETE |
 | Alarm schedules `svti_alarms` | SELECT, INSERT, UPDATE, DELETE |
