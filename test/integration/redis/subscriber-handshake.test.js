@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import Redis from 'ioredis';
 import { createRedisClient } from '../../../src/redis/index.js';
+import { ConnectionError } from '../../../src/shared/errors.js';
 import { it, expect } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
-import { guardSubscriber } from '../../../src/shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber } from '../../../src/shared/redis-subscriber.js';
 
 it.each([false, true])('orders handshake unsubscribe after offline subscribe (all=%s)', async (all) => {
 	const admin = createBackendClient();
@@ -106,7 +108,7 @@ it('executes nothing as default on refused AUTH across primary and duplicate con
 	const keyA = `inttest-refused-auth:{${id}}:a`;
 	const keyB = `inttest-refused-auth:{${id}}:b`;
 	const chan = 'inttest-refused-auth:chan:' + id;
-	let clientA, clientB, owner;
+	let clientA, clientB, clientC, observer, openSub, owner;
 	try {
 		await admin.redis.ping();
 		if (typeof admin.redis.nodes === 'function') {
@@ -119,6 +121,14 @@ it('executes nothing as default on refused AUTH across primary and duplicate con
 		}
 		await owner.acl('SETUSER', username, 'reset', 'on', '>valid-' + id, '+ping');
 		const url = 'redis://' + owner.options.host + ':' + owner.options.port;
+
+		// Observe the target channel directly so any leaked PUBLISH is caught live.
+		const received = [];
+		observer = owner.duplicate({ lazyConnect: true });
+		observer.on('error', () => {});
+		observer.on('message', (_channel, message) => received.push(message));
+		await observer.connect();
+		await observer.subscribe(chan);
 
 		// 1) Restricted ACL user with wrong password, ready check disabled,
 		// plus duplicate subscribing during connect.
@@ -140,13 +150,18 @@ it('executes nothing as default on refused AUTH across primary and duplicate con
 		}));
 		const setErr = clientA.redis.set(keyA, 'leaked').then(() => null, (err) => err);
 		const dupConnErr = dup.connect().then(() => null, (err) => err);
-		expect(await setErr).toBeInstanceOf(Error);
-		expect(await primaryPubAttempt).toBeInstanceOf(Error);
-		expect(await dupConnErr).toBeInstanceOf(Error);
-		expect(await subAttempt).toBeInstanceOf(Error);
+		const [resolvedSetErr, resolvedPubErr, resolvedDupConnErr, resolvedSubErr] = await Promise.all([
+			setErr, primaryPubAttempt, dupConnErr, subAttempt
+		]);
+		expect(resolvedSetErr).toBeInstanceOf(ConnectionError);
+		expect(resolvedPubErr).toBeInstanceOf(ConnectionError);
+		expect(resolvedPubErr).not.toBeInstanceOf(Redis.ReplyError);
+		expect(resolvedDupConnErr).toBeInstanceOf(Error);
+		expect(resolvedSubErr).toBeInstanceOf(ConnectionError);
+		expect(resolvedSubErr).not.toBeInstanceOf(Redis.ReplyError);
 		dup.disconnect();
+		expect(received).toEqual([]);
 		expect(await admin.redis.get(keyA)).toBeNull();
-		expect(Number((await owner.pubsub('NUMSUB', chan))[1])).toBe(0);
 
 		// 2) Password-only against an open default user (nopass): must reject
 		// instead of treating the driver warning as authenticated.
@@ -158,11 +173,38 @@ it('executes nothing as default on refused AUTH across primary and duplicate con
 			}
 		});
 		const pwSetErr = await clientB.redis.set(keyB, 'leaked').then(() => null, (err) => err);
-		expect(pwSetErr).toBeInstanceOf(Error);
+		expect(pwSetErr).toBeInstanceOf(ConnectionError);
 		expect(await admin.redis.get(keyB)).toBeNull();
+
+		// 3) openSubscriber() on password-only against open default: held subscribe
+		// rejects promptly and retryStrategy advances to termination.
+		const subRetries = [];
+		clientC = createRedisClient({
+			url, autoShutdown: false,
+			options: {
+				password: 'wrong-' + id,
+				lazyConnect: true,
+				maxRetriesPerRequest: 1,
+				retryStrategy: (times) => { subRetries.push(times); return times >= 3 ? null : 20; }
+			}
+		});
+		openSub = openSubscriber(clientC, 'test');
+		openSub.on('error', () => {});
+		const subEnded = new Promise((resolve) => openSub.once('end', resolve));
+		const openSubAttempt = new Promise((resolve) => openSub.once('connect', () => {
+			openSub.subscribe(chan).then(() => 'subscribed', (err) => err).then(resolve);
+		}));
+		void openSub.connect().catch(() => {});
+		expect(await openSubAttempt).toBeInstanceOf(ConnectionError);
+		await subEnded;
+		expect(subRetries).toEqual([1, 2, 3]);
+		expect(received).toEqual([]);
 	} finally {
+		try { observer?.disconnect(); } catch {}
+		try { openSub?.disconnect(); } catch {}
 		try { await clientA?.quit(); } catch {}
 		try { await clientB?.quit(); } catch {}
+		try { await clientC?.quit(); } catch {}
 		try { await admin.redis.del(keyA, keyB); } catch {}
 		try { if (owner) await owner.acl('DELUSER', username); } catch {}
 		await admin.quit();

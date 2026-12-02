@@ -65,6 +65,23 @@ function trackHandshake(redis, startQueuedDeadline) {
 	let inReadyCheck = false;
 	let base = null;
 	let auth = null;
+	let attempts = redis.retryAttempts || 0;
+	let suppressRetryReset = false;
+	if (Object.getOwnPropertyDescriptor(redis, 'retryAttempts')?.configurable !== false) {
+		Object.defineProperty(redis, 'retryAttempts', {
+			configurable: true,
+			enumerable: true,
+			get() { return attempts; },
+			set(value) {
+				if (suppressRetryReset && value === 0) {
+					suppressRetryReset = false;
+					return;
+				}
+				suppressRetryReset = false;
+				attempts = value;
+			}
+		});
+	}
 
 	function releaseWaiter(attempt, command) {
 		const entry = attempt.waiting.get(command);
@@ -101,13 +118,17 @@ function trackHandshake(redis, startQueuedDeadline) {
 			// Some AUTH errors are warnings to the driver. This client was
 			// configured with credentials, so discard that unauthenticated socket.
 			if (redis.stream === attempt.socket && redis.status === 'connect') {
-				redis.flushQueue(attempt.error, { offlineQueue: true, commandQueue: false });
+				redis.flushQueue(attempt.error);
 				redis.disconnect(true);
 			}
 			return;
 		}
 		auth = null;
-		if (attempt.ready) setStatus.call(redis, 'ready');
+		suppressRetryReset = false;
+		if (attempt.ready) {
+			redis.retryAttempts = 0;
+			setStatus.call(redis, 'ready');
+		}
 		for (const command of attempt.waiting.keys()) {
 			const { stream } = releaseWaiter(attempt, command);
 			try { base.call(redis, command, stream); }
@@ -156,6 +177,7 @@ function trackHandshake(redis, startQueuedDeadline) {
 	redis.resetCommandQueue = function () {
 		const result = reset.apply(this, arguments);
 		inConnect = this.status === 'connect';
+		suppressRetryReset = false;
 		if (auth) rejectWaiting(auth);
 		auth = inConnect && this.condition?.auth
 			? { socket: this.stream, started: false, waiting: new Map(), pipelines: new WeakMap(), rejected: new WeakMap(), ready: false, error: null }
@@ -175,10 +197,22 @@ function trackHandshake(redis, startQueuedDeadline) {
 		// sendNoting; expose readiness only once the socket has authenticated.
 		if (status === 'ready') {
 			// A delayed metadata callback can finish after the socket has closed.
-			if (this.status !== 'connect' || !this.stream || this.stream.destroyed) return;
-			if (auth) { if (!auth.error && this.stream === auth.socket) auth.ready = true; return; }
+			if (this.status !== 'connect' || !this.stream || this.stream.destroyed) {
+				suppressRetryReset = true;
+				return;
+			}
+			if (auth) {
+				if (!auth.error && this.stream === auth.socket) auth.ready = true;
+				suppressRetryReset = true;
+				return;
+			}
 		}
-		if (auth && (status === 'close' || status === 'end')) rejectWaiting(auth);
+		suppressRetryReset = false;
+		if (auth && (status === 'close' || status === 'end')) {
+			const failed = auth;
+			auth = null;
+			rejectWaiting(failed);
+		}
 		if (status !== 'connect') return setStatus.apply(this, arguments);
 		const hadOwn = Object.hasOwn(this, 'emit');
 		const emit = this.emit;

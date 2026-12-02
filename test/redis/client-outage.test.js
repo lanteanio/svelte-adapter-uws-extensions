@@ -506,3 +506,52 @@ it('does not run a ready check for a connection that closed during its handshake
 		await new Promise(resolve => server.close(resolve));
 	}
 });
+
+it.each([
+	['WRONGPASS Authentication refused'],
+	['ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?']
+])('openSubscriber rejects held subscribe and advances retryStrategy on refused AUTH (%s)', async (replyError) => {
+	const sockets = new Set();
+	const server = createServer(socket => {
+		sockets.add(socket);
+		socket.on('close', () => sockets.delete(socket));
+		socket.on('error', () => {});
+		let responded = false;
+		socket.on('data', () => {
+			if (responded) return;
+			responded = true;
+			socket.write(`-${replyError}\r\n`);
+		});
+	});
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	const seen = [];
+	const client = createRedisClient({
+		url: 'redis://127.0.0.1:' + server.address().port,
+		autoShutdown: false,
+		options: {
+			password: 'wrong',
+			lazyConnect: true,
+			maxRetriesPerRequest: 1,
+			retryStrategy: times => { seen.push(times); return times >= 3 ? null : 20; }
+		}
+	});
+	const subscriber = openSubscriber(client, 'test');
+	subscriber.on('error', () => {});
+	const ended = new Promise(resolve => subscriber.once('end', resolve));
+	const held = new Promise(resolve => subscriber.once('connect', () => {
+		subscriber.subscribe('ch:refused').then(() => 'subscribed', error => error).then(resolve);
+	}));
+	try {
+		void subscriber.connect().catch(() => {});
+		const subError = await held;
+		expect(subError).toBeInstanceOf(Error);
+		expect(subError).not.toBe('subscribed');
+		await ended;
+		expect(seen).toEqual([1, 2, 3]);
+	} finally {
+		subscriber.disconnect();
+		for (const socket of sockets) socket.destroy();
+		await client.quit();
+		await new Promise(resolve => server.close(resolve));
+	}
+});
