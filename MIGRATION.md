@@ -1861,11 +1861,11 @@ may observe stricter refusals and updated return values that match `svelte-adapt
   (previously `1`) and latches per socket after the first closed-socket abort. `request`
   rejects with `ADAPTER-ERR-REQUEST-CLOSED` (`connection closed; the request frame was
   never sent`), increments `closedWsAborts`, and does not append to `requested`.
-- **Sequence, topic, and codec refusals match the adapter.** `publish`, `send`,
-  `sendWire`, `batch`, `publishBatched`, and `publishWireBatch` now throw `TypeError`
+- **Sequence, topic, and codec refusals match the adapter.** `publish`, `publishWire`,
+  `send`, `sendWire`, `batch`, `publishBatched`, and `publishWireBatch` now throw `TypeError`
   on invalid `seq` values (and `publishWireBatch` validates `options` before returning
-  `false` for an empty batch). `publishWire`, `publishBatched`, and `publishGame` throw
-  the uWS topic `Error` for non-string topics. `publishWire`, non-empty
+  `false` for an empty batch). `publishWire`, `publishBatched`, `publishGame`, and
+  `subscribers` throw the uWS topic `Error` for non-string topics. `publishWire`, non-empty
   `publishWireBatch`, and `sendWire` throw `TypeError` when `wire` is `null` or
   `undefined` (pass a codec object such as `{ capability: 'c', schemaVersion: 1, encode: () => null }`).
 - **Delivery, subscription, and sequence state.** `subscribe` and `checkSubscribe`
@@ -1873,13 +1873,13 @@ may observe stricter refusals and updated return values that match `svelte-adapt
   for invalid names). `unsubscribe` returns `true` when the socket held the topic and
   `false` otherwise (and clears a matching `grantPublish` binding). `subscribers()` and
   `forEachSubscriber()` track live sockets subscribed via `subscribe()`. As on the
-  adapter, `publish`, `topic()` helpers, `publishWire`, `publishWireBatch`, and `batch`
-  now return `true` only when the topic has a live recipient (`false` with no
-  subscribers), while still appending every valid publish to `published`; subscribe a
-  `mockWs` to the topic (or override `subscribers` / `forEachSubscriber`) if a test
-  asserts a `true` return value. All publish lanes and `publishGame` now advance one
-  shared per-topic sequence counter (cleared by `reset()`), and `requestTopic` dispatches
-  through `request()` to each live subscriber.
+  adapter, `publish`, `topic()` helpers, `publishWire`, and `publishWireBatch` now return
+  `true` only when the topic has a live recipient (`false` with no subscribers), and
+  `batch` returns the corresponding `boolean[]`, while still appending every valid publish
+  to `published`; subscribe a `mockWs` to the topic (or override `subscribers` /
+  `forEachSubscriber`) if a test asserts a `true` return value. All publish lanes and
+  `publishGame` now advance one shared per-topic sequence counter (cleared by `reset()`),
+  and `requestTopic` dispatches through `request()` to each live subscriber.
 
 ### `mockRedisClient` SCAN matches the real matcher
 

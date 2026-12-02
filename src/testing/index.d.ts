@@ -160,7 +160,7 @@ interface MockPlatformState {
 		increment(amount?: number, options?: any): boolean;
 		decrement(amount?: number, options?: any): boolean;
 	};
-	/** Clear all recorded publish/send calls. */
+	/** Clear recorded call logs, per-topic sequence counters, delivery authorization, and wire-subscribe authorization state. */
 	reset(): void;
 }
 

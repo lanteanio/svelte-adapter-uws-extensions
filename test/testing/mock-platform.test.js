@@ -403,12 +403,14 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 					() => p.subscribe(ws, 'room-sub'),
 					() => p.subscribe(ws, 'room-sub'),
 					() => p.subscribers('room-sub'),
+					() => p.subscribers(5),
 					() => p.publish('room-sub', 'x', 1),
 					() => p.publish('empty-sub', 'x', 1),
 					() => p.topic('room-sub').publish('x', 1),
 					() => p.topic('empty-sub').publish('x', 1),
 					() => p.publishWire('room-sub', 'x', 1, codec),
 					() => p.publishWire('room-sub', 'x', 1, codec, { excludeWs: ws }),
+					() => p.publishWire('room-sub', 'x', 1, codec, Object.create({ excludeWs: ws })),
 					() => p.publishWire('room-sub', 'x', 1, null),
 					() => p.publishWireBatch('room-sub', 'x', [], null),
 					() => p.publishWireBatch('room-sub', 'x', [{ data: 1 }], null),
@@ -416,6 +418,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 					() => p.publishWireBatch('empty-sub', 'x', [{ data: 1 }], codec),
 					() => p.batch([{ topic: 'room-sub', event: 'a', data: 1 }, { topic: 'empty-sub', event: 'b', data: 2 }]),
 					() => p.publishBatched([{ topic: 'room-sub', event: 'a', data: 1 }]),
+					() => p.publishGame(ws, 'room-sub', 'g', 1),
 					() => p.requestTopic('room-sub', 'ping', { ok: true }),
 					() => p.requestTopic('empty-sub', 'ping', { ok: true }),
 					() => p.unsubscribe(ws, 'room-sub'),
@@ -462,6 +465,14 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			expect(await outcomeOf(() => platform.unsubscribe(mock, 'held-before-close'))).toEqual(
 				await outcomeOf(() => local.platform.unsubscribe(real, 'held-before-close'))
 			);
+			platform.authorizeWireSubscribe('strict');
+			local.platform.authorizeWireSubscribe('strict');
+			expect(await outcomeOf(() => platform.checkSubscribe(mock, 'unheld', { requireGrant: true }))).toEqual(
+				await outcomeOf(() => local.platform.checkSubscribe(real, 'unheld', { requireGrant: true }))
+			);
+			expect(await outcomeOf(() => platform.checkSubscribe(mock, 'held-before-close', { requireGrant: true }))).toEqual(
+				await outcomeOf(() => local.platform.checkSubscribe(real, 'held-before-close', { requireGrant: true }))
+			);
 			expect(platform.closedWsAborts).toBe(local.platform.closedWsAborts);
 			// Open sample recorded 5 sends (send + sendWire + 2 in sendWireBatch + 1 in null-wire sendWireBatch);
 			// closed sample added none. Open sample recorded 2 requests (requestTopic + request); closed added none.
@@ -503,6 +514,24 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 describe('mockPlatform and the adapter test platform contract', () => {
 	it.each(['worker', 'connection'])('provides every declared member with its declared kind (%s context)', (context) => {
 		expect(() => assertPlatformContract(mockPlatform(), TEST_PLATFORM_CONTRACT, { context })).not.toThrow();
+	});
+});
+
+describe('mockWs after close()', () => {
+	it('throws the uWS closed-socket error on every socket member while keeping getUserData()', () => {
+		const ws = mockWs({ userId: 'u1' });
+		ws.subscribe('room');
+		ws.close();
+		const CLOSED = 'Invalid access of closed uWS.WebSocket/SSLWebSocket.';
+		expect(() => ws.subscribe('other')).toThrow(CLOSED);
+		expect(() => ws.unsubscribe('room')).toThrow(CLOSED);
+		expect(() => ws.isSubscribed('room')).toThrow(CLOSED);
+		expect(() => ws.getTopics()).toThrow(CLOSED);
+		expect(() => ws.send('hi')).toThrow(CLOSED);
+		expect(() => ws.cork(() => {})).toThrow(CLOSED);
+		expect(() => ws.getBufferedAmount()).toThrow(CLOSED);
+		expect(ws.getUserData()).toMatchObject({ userId: 'u1' });
+		expect(ws._closed).toBe(true);
 	});
 });
 

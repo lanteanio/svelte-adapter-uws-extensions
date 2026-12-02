@@ -440,11 +440,11 @@ export function mockPlatform() {
 			if (!serialized) assertJsonData(data);
 			void wire.state;
 			void wire.capability;
-			const { seq, compress, ...otherOptions } = options ?? {};
+			const { seq, compress, excludeWs, ...otherOptions } = options ?? {};
 			if (seq !== undefined) otherOptions.seq = seq;
-			const excludeWs = otherOptions.excludeWs ?? null;
+			if (excludeWs !== undefined) otherOptions.excludeWs = excludeWs;
 			const delivered = publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
-			return excludeWs == null ? delivered : hasRecipient(topic, excludeWs);
+			return excludeWs ? hasRecipient(topic, excludeWs) : delivered;
 		},
 		// An empty batch returns before any name is checked, as on the adapter.
 		// Every entry's value is read and serialized before the first is
@@ -626,6 +626,7 @@ export function mockPlatform() {
 			return 0;
 		},
 		subscribers(topic) {
+			assertNativeTopic(topic);
 			let count = 0;
 			forEachLiveSubscriber(topic, () => { count++; });
 			return count;
@@ -702,11 +703,11 @@ export function mockPlatform() {
 		async checkSubscribe(ws, topic, options) {
 			p.checkedSubscribe.push({ ws, topic, options });
 			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
-			if (options?.requireGrant && p.wireSubscribeAuthorized) {
+			if (options?.requireGrant) {
 				let granted;
 				try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
 				catch { p.closedWsAborts++; return 'FORBIDDEN'; }
-				if (!(granted instanceof Set) || !granted.has(topic)) return 'FORBIDDEN';
+				if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
 			}
 			return p.checkSubscribeDenial;
 		},
