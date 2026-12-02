@@ -74,6 +74,7 @@ describe('spectator viewport ownership', () => {
 	it('releases a report recorded while the connection closes', async () => {
 		const { cursor, platform, ws } = setup({ viewport: true });
 		await cursor.attach(ws, 'board', platform);
+		cursor.update(ws, 'board', { x: 1, y: 1 }, platform);
 		// The close awaits Redis; meanwhile the room is detached (dropping the
 		// now idle record) and a new report recreates one.
 		const closing = cursor.hooks.close(ws, { platform });
