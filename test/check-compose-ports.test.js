@@ -177,7 +177,9 @@ describe('check-compose-ports', () => {
 		['a host name instead of an address', 'localhost:6379:6379'],
 		['a public address', '203.0.113.7:6379:6379'],
 		['an octet out of range', '127.0.0.256:6379:6379'],
-		['a shortened IPv4 address', '127.1:6379:6379']
+		['a shortened IPv4 address', '127.1:6379:6379'],
+		['an IPv6 address missing its host port', '[::1]:6379'],
+		['a malformed IPv6 bracket suffix', '[::1]0.0.0.0:6379:6379']
 	])('refuses %s', (_, port) => {
 		const violations = violationsOf(port);
 		expect(violations).toHaveLength(1);
@@ -211,6 +213,12 @@ describe('check-compose-ports', () => {
 		expect(networks('hostnet:\n    external:\n      name: host')).toHaveLength(1);
 		expect(networks('hostnet:\n    name: ${NET:-bridge}')).toHaveLength(1);
 		expect(networks('host:\n    external: true')).toHaveLength(1);
+		expect(networks('host:\n    name: ""\n    external: true')).toHaveLength(1);
+		expect(networks('hostnet:\n    name: ""\n    external:\n      name: host')).toHaveLength(1);
+		expect(networks('host:\n    external:\n      name: ""')).toHaveLength(1);
+		expect(networks('hostnet:\n    driver: host')).toHaveLength(1);
+		expect(networks('hostnet:\n    driver: ${DRV:-bridge}')).toHaveLength(1);
+		expect(checkComposeText('networks: host\n').violations).toEqual(['networks is not a mapping']);
 		expect(networks('default:\n    external: true\n    name: host')).toHaveLength(1);
 		expect(networks('hostnet:\n    external: true\n    name: shared')).toEqual([]);
 		expect(networks('cluster:\n    driver: bridge')).toEqual([]);

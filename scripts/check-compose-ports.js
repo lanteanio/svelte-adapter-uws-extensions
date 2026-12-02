@@ -67,7 +67,8 @@ export function shortSyntaxHost(spec) {
 	const text = String(spec).replace(INTERPOLATION, 'VAR');
 	if (text.startsWith('[')) {
 		const close = text.indexOf(']');
-		return close === -1 ? null : text.slice(1, close);
+		if (close === -1 || text[close + 1] !== ':' || text.slice(close + 2).split(':').length !== 2) return null;
+		return text.slice(1, close);
 	}
 	const parts = text.split(':');
 	return parts.length === 3 ? parts[0] : null;
@@ -94,13 +95,15 @@ function hostNetworks(networks) {
 	if (!isMapping(networks)) return keys;
 	for (const [key, definition] of Object.entries(/** @type {Record<string, any>} */ (networks))) {
 		let name = null;
+		let driver = null;
 		if (isMapping(definition)) {
 			const external = definition.external;
-			if (typeof definition.name === 'string') name = definition.name;
-			else if (isMapping(external) && typeof external.name === 'string') name = external.name;
+			if (typeof definition.name === 'string' && definition.name !== '') name = definition.name;
+			else if (isMapping(external) && typeof external.name === 'string' && external.name !== '') name = external.name;
 			else if (external) name = key;
+			if (typeof definition.driver === 'string') driver = definition.driver;
 		}
-		if (name === 'host' || interpolated(name)) keys.push(key);
+		if (name === 'host' || interpolated(name) || driver === 'host' || interpolated(driver)) keys.push(key);
 	}
 	return keys;
 }
@@ -148,6 +151,9 @@ export function checkDocument(document) {
 	}
 	const doc = /** @type {any} */ (document);
 	const refs = references(doc);
+	if (doc.networks !== undefined && doc.networks !== null && !isMapping(doc.networks)) {
+		violations.push('networks is not a mapping');
+	}
 	for (const network of hostNetworks(doc.networks)) {
 		violations.push(`network ${network} is or could be the host network, which listens on every host interface`);
 	}
