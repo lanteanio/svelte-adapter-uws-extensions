@@ -81,7 +81,7 @@ function sampleQueue(background, backend, onSnapshot) {
 			stopped = true;
 			clearIntervalTimer(timer);
 			lost();
-			return Promise.resolve(backend.close()).catch(() => {});
+			return Promise.resolve().then(() => backend.close()).catch(() => {});
 		}
 	};
 }
@@ -97,11 +97,15 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 	function announce(current, channel, nonce) {
 		announcing = (async () => {
 			const sender = await client.connect();
+			let failure;
 			try {
 				if (entry === current && !current.failed) await sender.query({
 					text: 'SELECT pg_notify($1, $2)', values: [channel, nonce], query_timeout: DEADLINE_MS
 				});
-			} finally { sender.release(); }
+			} catch (error) {
+				failure = error;
+				throw error;
+			} finally { sender.release(failure); }
 		})().finally(() => { announcing = null; });
 		return announcing;
 	}

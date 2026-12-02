@@ -237,14 +237,14 @@ const validateOptions = defineOptions({
 	fence: option.known,
 	fenceTtl: option.known,
 	heartbeatInterval: option.known,
-	// These three feed setInterval / setTimeout directly.
+	// These four feed setInterval / setTimeout directly.
 	recoveryInterval: timerCeiling(),
 	recoveryBatchSize: option.known,
 	dispatchInterval: timerCeiling(),
 	dispatchBatchSize: option.known,
 	awaitPollInterval: timerCeiling(),
 	awaitTimeout: option.known,
-	cleanupInterval: option.known,
+	cleanupInterval: timerCeiling(),
 	rowTtl: option.known,
 	autoMigrate: option.boolean,
 	maxPayloadBytes: option.known,
@@ -434,7 +434,7 @@ export function createTaskRunner(client, options = {}) {
 	const mEnqueued = m?.counter('tasks_enqueued_total', 'Tasks enqueued', ['name']);
 	const mFenceLost = m?.counter('tasks_fence_lost_total', 'Attempts whose fence was taken over mid-run', ['name']);
 	const mIdemHit = m?.counter('tasks_idempotency_hits_total', 'Cached results returned without running');
-	const background = m ? createBackgroundMetrics(m, 'task') : null;
+	let background = null;
 	const pendingInputBytes = m?.gauge('tasks_pending_input_bytes', 'UTF-8 input bytes retained by pending tasks');
 	let lastReportedBytes = 0;
 	function reportPendingBytes(snapshot) {
@@ -465,13 +465,6 @@ export function createTaskRunner(client, options = {}) {
 	}
 
 	const sql = createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, serializeErrorCause, maxPayloadBytes, capacity });
-	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
-		`SELECT records AS queued, input_bytes,
-		        (SELECT extract(epoch from min(created_at)) * 1000 FROM ${table} WHERE status = 'pending') AS oldest,
-		        extract(epoch from clock_timestamp()) * 1000 AS observed
-		   FROM ${table}_pending WHERE scope = 'g'`, sql.ensureTable, background, reportPendingBytes) : null;
-
-	if (autoMigrate) sql.schema.ready().catch(() => {});
 
 
 	/**
@@ -935,6 +928,23 @@ export function createTaskRunner(client, options = {}) {
 			}
 		}
 	});
+
+	let backgroundQueue = null;
+	if (m) {
+		try {
+			background = createBackgroundMetrics(m, 'task');
+			backgroundQueue = samplePgBackgroundQueue(client, table,
+				`SELECT records AS queued, input_bytes,
+				        (SELECT extract(epoch from min(created_at)) * 1000 FROM ${table} WHERE status = 'pending') AS oldest,
+				        extract(epoch from clock_timestamp()) * 1000 AS observed
+				   FROM ${table}_pending WHERE scope = 'g'`, sql.ensureTable, background, reportPendingBytes);
+		} catch (error) {
+			cleanup.stop();
+			throw error;
+		}
+	}
+
+	if (autoMigrate) sql.schema.ready().catch(() => {});
 
 	if (recoveryInterval > 0) {
 		recoveryTimer = setIntervalTimer(recoveryTick, recoveryInterval);

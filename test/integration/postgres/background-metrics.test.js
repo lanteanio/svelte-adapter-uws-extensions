@@ -29,8 +29,8 @@ describe('PostgreSQL background queue metrics', () => {
 	});
 	afterEach(async () => {
 		for (const store of stores.splice(0)) store.destroy();
-		await client.query(`DROP TABLE IF EXISTS ${JOBS}, ${TASKS}, ${TASKS}_receipts, ${TASKS}_pending, ${TASKS_B}, ${TASKS_B}_receipts, ${TASKS_B}_pending, ${DLQ}, ${DLQ}_purges, ${DLQ}_scopes`);
-		await client.query(`DROP FUNCTION IF EXISTS ${DLQ}_scopes_sync()`);
+		await client.query(`DROP TABLE IF EXISTS ${JOBS}, ${TASKS}, ${TASKS}_receipts, ${TASKS}_pending, ${TASKS_B}, ${TASKS_B}_receipts, ${TASKS_B}_pending, ${DLQ}, ${DLQ}_purges, ${DLQ}_scopes, ${DLQ}_pages`);
+		await client.query(`DROP FUNCTION IF EXISTS ${DLQ}_scopes_sync(), ${TASKS}_pending_sync(), ${TASKS_B}_pending_sync()`);
 		await forgetFixtureMigrations(client, [JOBS, TASKS, TASKS_B, DLQ]);
 	});
 	afterAll(async () => { await client.end(); });

@@ -91,7 +91,7 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	clear(): Promise<void>;
-	/** Stop retention maintenance. */
+	/** Stop retention maintenance and background metrics sampling. */
 	destroy(): void;
 }
 

@@ -347,11 +347,20 @@ export function createDeadLetter(client, options = {}) {
 	}
 
 	const liveRows = ttlMs > 0 ? `failed_at >= (extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : 'TRUE';
-	const background = m ? createBackgroundMetrics(m, 'dlq', false) : null;
-	const backgroundQueue = background ? samplePgBackgroundQueue(client, table,
-		`SELECT count(*)::integer AS queued, min(failed_at) AS oldest,
-		        extract(epoch from clock_timestamp()) * 1000 AS observed
-		   FROM ${table} WHERE ${liveRows}`, ensureTable, background) : null;
+	let background = null;
+	let backgroundQueue = null;
+	if (m) {
+		try {
+			background = createBackgroundMetrics(m, 'dlq', false);
+			backgroundQueue = samplePgBackgroundQueue(client, table,
+				`SELECT count(*)::integer AS queued, min(failed_at) AS oldest,
+				        extract(epoch from clock_timestamp()) * 1000 AS observed
+				   FROM ${table} WHERE ${liveRows}`, ensureTable, background);
+		} catch (error) {
+			cleanup.stop();
+			throw error;
+		}
+	}
 
 	// The delivery start on the database clock: dbNow minus the delivery's
 	// monotonic duration, read after the lock reply. The reply's latency moves

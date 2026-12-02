@@ -6,19 +6,39 @@ describe('metric registration descriptors', () => {
 		const registry = createMetrics();
 		const a = registry.counter('first', 'First', ['kind']);
 		const b = registry.counter('second', 'Second', ['result']);
+		const g = registry.gauge('gauge_first', 'Gauge', ['kind']);
+		const h = registry.histogram('hist_first', 'Histogram', { labelNames: ['kind'], buckets: [0.5, 1] });
 		const frozen = Object.freeze({ kind: 'fixed' });
 		a.inc(frozen); a.inc(frozen);
+		g.set(frozen, 4);
+		h.observe(frozen, 0.25); h.observe(frozen, 0.75);
 		expect(() => b.inc(frozen)).toThrow('unexpected label');
 		let value = 'old';
 		const getter = Object.freeze({ get kind() { return value; } });
 		const coercion = Object.freeze({ kind: { toString() { return value; } } });
 		const mutable = { kind: value };
-		for (const labels of [getter, coercion, mutable]) a.inc(labels);
+		for (const labels of [getter, coercion, mutable]) {
+			a.inc(labels);
+			g.inc(labels);
+			h.observe(labels, 0.25);
+		}
 		value = mutable.kind = 'new';
-		for (const labels of [getter, coercion, mutable]) a.inc(labels);
-		expect(registry.serialize()).toContain('first{kind="fixed"} 2');
-		expect(registry.serialize()).toContain('first{kind="old"} 3');
-		expect(registry.serialize()).toContain('first{kind="new"} 3');
+		for (const labels of [getter, coercion, mutable]) {
+			a.inc(labels);
+			g.inc(labels);
+			h.observe(labels, 0.75);
+		}
+		const text = registry.serialize();
+		expect(text).toContain('first{kind="fixed"} 2');
+		expect(text).toContain('first{kind="old"} 3');
+		expect(text).toContain('first{kind="new"} 3');
+		expect(text).toContain('gauge_first{kind="fixed"} 4');
+		expect(text).toContain('gauge_first{kind="old"} 3');
+		expect(text).toContain('gauge_first{kind="new"} 3');
+		expect(text).toContain('hist_first_count{kind="fixed"} 2');
+		expect(text).toContain('hist_first_count{kind="old"} 3');
+		expect(text).toContain('hist_first_count{kind="new"} 3');
+		expect(text.match(/hist_first_count\{kind="new"\}/g)).toHaveLength(1);
 	});
 
 	it.each(['counter', 'gauge', 'histogram'])('%s refuses help and cap drift without changing existing samples', (kind) => {

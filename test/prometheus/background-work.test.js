@@ -48,15 +48,36 @@ describe('durable background metrics', () => {
 	// same real registry to verify all bounded-series defaults as well.
 	it.runIf(existsSync(leadMetrics))('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
 		const { BACKGROUND_METRICS: lead } = await import(leadMetrics.href);
-		const registry = createMetrics();
-		for (const [field, descriptor] of Object.entries(BACKGROUND_METRICS)) {
-			expect(descriptor).toEqual(lead[field]);
-			const { type, name, help, labelNames, buckets } = lead[field];
-			if (type === 'histogram') registry.histogram(name, help, { labelNames, buckets });
-			else registry[type](name, help, labelNames);
-		}
-		runner(mockPgClient(), registry);
-		expect(registry.serialize()).toContain(NAME + 'retries_exhausted_total');
+		const registerLead = (reg) => {
+			for (const [field, descriptor] of Object.entries(BACKGROUND_METRICS)) {
+				expect(descriptor).toEqual(lead[field]);
+				const { type, name, help, labelNames, buckets } = lead[field];
+				if (type === 'histogram') reg.histogram(name, help, { labelNames, buckets });
+				else reg[type](name, help, labelNames);
+			}
+		};
+		// Realtime first, then extensions.
+		const registryA = createMetrics();
+		registerLead(registryA);
+		runner(mockPgClient(), registryA);
+		expect(registryA.serialize()).toContain(NAME + 'retries_exhausted_total');
+		// Extensions first, then realtime.
+		const registryB = createMetrics();
+		runner(mockPgClient(), registryB);
+		registerLead(registryB);
+		expect(registryB.serialize()).toContain(NAME + 'retries_exhausted_total');
+	});
+
+	it('does not leak a background sampler when createTaskRunner rejects cleanupInterval', async () => {
+		const m = createMetrics();
+		const client = mockPgClient();
+		const createClient = vi.spyOn(client, 'createClient');
+		expect(() => createTaskRunner(client, { metrics: m, cleanupInterval: 2147483648, dispatchInterval: 0, recoveryInterval: 0 })).toThrow(/cleanupInterval/);
+		await flush();
+		vi.advanceTimersByTime(5000);
+		await flush();
+		expect(createClient).not.toHaveBeenCalled();
+		expect(m.serialize()).not.toContain(NAME);
 	});
 
 	it('writes one handover zero, even when a queued flush and local activity follow the loss', async () => {

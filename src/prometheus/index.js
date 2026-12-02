@@ -415,8 +415,7 @@ class Histogram {
 	serialize() {
 		let out = '# HELP ' + this.name + ' ' + escapeHelp(this.help) + '\n';
 		out += '# TYPE ' + this.name + ' histogram\n';
-		for (const [, state] of this.samples) {
-			const baseLabels = state.labels ? labelKey(state.labels) : '';
+		for (const [baseLabels, state] of this.samples) {
 			for (let i = 0; i < this.buckets.length; i++) {
 				const le = formatValue(this.buckets[i]);
 				const lbl = baseLabels

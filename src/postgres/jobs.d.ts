@@ -131,7 +131,7 @@ export interface JobQueue extends PostgresStoreReadiness {
 	/** Delete all jobs in `queue`, or across all queues if omitted. */
 	clear(queue?: string): Promise<void>;
 
-	/** Reserved for symmetry with other extensions; no-op currently. */
+	/** Stop background metrics sampling and release claim observation timers. */
 	destroy(): void;
 }
 
