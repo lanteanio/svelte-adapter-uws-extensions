@@ -81,7 +81,8 @@ function sampleQueue(background, backend, onSnapshot) {
 			stopped = true;
 			clearIntervalTimer(timer);
 			lost();
-			return Promise.resolve().then(() => backend.close()).catch(() => {});
+			try { return Promise.resolve(backend.close()).catch(() => {}); }
+			catch { return Promise.resolve(); }
 		}
 	};
 }
