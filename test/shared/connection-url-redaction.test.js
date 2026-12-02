@@ -643,7 +643,24 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'/\t/tmp/s?password=credential#suffix',
 		'/\t/tmp/s??password=credential#suffix',
 		'Error: \u3164 credential@cache.example',
-		'ERR @mylib:1: \u3164 credential@cache.example'
+		'ERR @mylib:1: \u3164 credential@cache.example',
+		// Embedded /\t/ and bare/invalid '://' socket-path queries in free text and Lua trailers.
+		'connection failed /\t/tmp/s?a=1#&password=credential',
+		'connection failed /\t/tmp/s?password=credential#suffix',
+		'connection failed /\t/tmp/s??password=credential#suffix',
+		'connection failed /\n/tmp/s?a=1#&password=credential',
+		'ERR @mylib:1: fail /\t/tmp/s?a=1#&password=credential',
+		'ERR user_script:1: /\t/a?password=credential#x script: suffix, on @user_script:1.',
+		'ERR user_script:1: /\t/a#?password=credential script: suffix, on @user_script:1.',
+		'ERR user_script:1: /\t/a?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'connection failed /tmp/s ://x?a=1#&password=credential',
+		'connection failed /tmp/s ://x?password=credential#suffix',
+		'connection failed /tmp/s ://x??password=credential#suffix',
+		'connection failed /tmp/s(://x?a=1#&password=credential',
+		'ERR /a script: my_fn, on @user_script:1.\n://x#?password=credential',
+		'ERR @mylib:1: {"a":"/tmp/s ://x","b":"#?password=credential"}',
+		'ERR user_script:1: /a ://x?password=credential#x script: suffix, on @user_script:1.',
+		'ERR user_script:1: /a ://x?a=1#frag script: my_fn, on @user_script:1.\n&password=credential'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');

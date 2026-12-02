@@ -311,7 +311,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		const char = scan[i];
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
-		if (char === '/' && i === token && !relative) socketPath = true;
+		if (char === '/' && i === token && !url.startsWith('//', offsets ? offsets[i] : i)) socketPath = true;
 		// ioredis also accepts user:password@host without a scheme. An
 		// address can begin at a token boundary inside a driver message.
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
@@ -357,7 +357,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				pendingQuery = true;
 				fragment = false;
 				field = -1;
-				if (!rootSocket && scheme && !scan.slice(token, i).includes('/')) socketPath = false;
+				if (!rootSocket && scheme && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i))) socketPath = false;
 			}
 		}
 
@@ -648,7 +648,20 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
  * @param {string} safeTail
  */
 function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
-	const scan = stripUrlControls(detail);
+	let scan = detail;
+	let detailOffsets = null;
+	if (/[\t\n\r]/.test(detail)) {
+		detailOffsets = [];
+		const chars = [];
+		for (let i = 0; i < detail.length; i++) {
+			const code = detail.charCodeAt(i);
+			if (code === 9 || code === 10 || code === 13) continue;
+			chars.push(detail[i]);
+			detailOffsets.push(i);
+		}
+		scan = chars.join('');
+	}
+	const detailRootSocket = detail[0] === '/' && !detail.startsWith('//');
 	let token = 0, lastColon = -1, lastQuestion = -1;
 	const headColon = head.indexOf(':');
 	let headActive = headColon !== -1 && head.indexOf('@', headColon + 1) !== -1;
@@ -661,13 +674,13 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		if (at !== -1 && /[^ /?#]/.test(scan[at + 1] ?? '')) headActive = true;
 	}
 	let active = headActive, query = false, fragment = false, pendingQuery = headActive;
-	let socketPath = false, socketQuery = false;
+	let socketPath = detailRootSocket, socketQuery = false;
 	let authorityEnd = -1, lastAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
-		if (char === '/' && i === token && !relative) socketPath = true;
+		if (char === '/' && i === token && !detail.startsWith('//', detailOffsets ? detailOffsets[i] : i)) socketPath = true;
 		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
 			? scan.slice(token, i) : null;
 		const bare = name !== null && /^[^:/?# ]*$/.test(name);
@@ -697,7 +710,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
-				if (scheme && !scan.slice(token, i).includes('/')) socketPath = false;
+				if (!detailRootSocket && scheme && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i))) socketPath = false;
 			}
 		}
 		if (char === '?') {
