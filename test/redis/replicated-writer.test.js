@@ -80,5 +80,37 @@ describe('replicated writer admission across cluster owners', () => {
 		mode = 'ok';
 		expect((await run(keys[0])).reply).toBe(1);
 	});
+
+	it('disables Cluster pipeline failover and cluster-down auto-retries on the writer duplicate', async () => {
+		const key = 'replicated-cluster-opts';
+		const slots = [];
+		slots[keySlot(key)] = ['master-1'];
+		let duplicatedOptions;
+		const owned = {
+			status: 'ready', slots, on() {},
+			pipeline() {
+				return {
+					eval() {},
+					evalsha() {},
+					wait() {},
+					async exec() { return [[null, 1], [null, 1]]; }
+				};
+			}
+		};
+		const redis = {
+			status: 'ready',
+			options: { maxRedirections: 3, redisOptions: { commandTimeout: 500 } },
+			nodes: () => [],
+			duplicate(_nodes, options) {
+				duplicatedOptions = options;
+				return owned;
+			}
+		};
+		const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
+		expect((await writer.run(undefined, 'return 1', [key], [], () => true)).reply).toBe(1);
+		expect(duplicatedOptions.retryDelayOnFailover).toBe(0);
+		expect(duplicatedOptions.retryDelayOnClusterDown).toBe(0);
+		expect(duplicatedOptions.redisOptions.autoResendUnfulfilledCommands).toBe(false);
+	});
 });
 

@@ -28,8 +28,12 @@ export interface RedisReplayOptions {
 	 * connection of the store's own, so the WAIT runs on the master that took
 	 * the write (on a Redis Cluster too); throws `ReplicationTimeoutError` and
 	 * skips the local broadcast when fewer than `minReplicas` replicas ack
-	 * within the timeout. A `publishIdempotent` retry answered from the dedup
-	 * cache is confirmed the same way.
+	 * within the timeout. When the writer's local pending-write queue or byte
+	 * budget is saturated, `publish()` and `publishIdempotent()` reject before
+	 * writing with a `RangeError` carrying `code: 'REDIS_REPLICATION_CAPACITY'`
+	 * (including when `localFanoutOnStorageFailure` is enabled). A
+	 * `publishIdempotent` retry answered from the dedup cache is confirmed the
+	 * same way.
 	 * Use for loss-sensitive flows where the caller wants a
 	 * "replicated" signal before declaring success.
 	 */
@@ -228,7 +232,11 @@ export type ResumeHook = (
 export interface RedisReplayBuffer {
 	/**
 	 * Publish a message through the buffer. Stores it in Redis with a
-	 * sequence number, then calls platform.publish() as normal.
+	 * sequence number, then calls platform.publish() as normal. Under
+	 * `durability: 'replicated'`, rejects with `ReplicationTimeoutError` when
+	 * fewer than `minReplicas` acknowledge within `replicationTimeoutMs`, or a
+	 * `RangeError` with `code: 'REDIS_REPLICATION_CAPACITY'` when the writer's
+	 * local pending-write queue or byte budget is full.
 	 */
 	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
 
@@ -243,7 +251,9 @@ export interface RedisReplayBuffer {
 	 * a repeat tuple within the TTL, returns the cached seq, skips
 	 * the XADD, and skips the local broadcast (the original publish
 	 * already broadcast; live consumers either got it then or will
-	 * pick it up via `replay()` on reconnect).
+	 * pick it up via `replay()` on reconnect). Under `durability: 'replicated'`,
+	 * rejects with `ReplicationTimeoutError` on insufficient replica acks or a
+	 * `RangeError` with `code: 'REDIS_REPLICATION_CAPACITY'` on local writer saturation.
 	 *
 	 * @returns `{ seq, isDuplicate }` - `isDuplicate` is `true` when
 	 *   served from the dedup cache.

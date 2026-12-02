@@ -28,7 +28,7 @@
 
 In the first three rows the entry is stored on the master: other instances replay it, and only the local broadcast is held back. That is why a failed `WAIT` never takes the `localFanoutOnStorageFailure` fallback, which exists for writes that did not reach storage.
 
-A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic pipeline replay on failover. A custom `reconnectOnError` policy still reconnects the writer when requested. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
+A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic Cluster pipeline retries on failover (`retryDelayOnFailover: 0`) and cluster-down (`retryDelayOnClusterDown: 0`), handling `CLUSTERDOWN` per write through its own bounded redirect loop. A custom `reconnectOnError` policy still reconnects the writer when requested. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
 
 ## Idempotent publish
 
@@ -39,3 +39,17 @@ A `publishIdempotent` retry that the dedup cache answers wrote nothing, so a `WA
 - One more Redis connection per store created with `durability: 'replicated'` (one per master on a Cluster). Count it against `maxclients`. A Redis ACL user restricted by command needs `EVAL`, `EVALSHA` and `WAIT`, `INCRBY` for the idempotent retry above, and on a Cluster `ASKING` for writes to a slot being migrated.
 
 - Per store, up to 510 queued and in-flight writes can target one owner and up to 4,096 can target all owners combined. Their keys and serialized arguments share an 8 MiB budget. An individually valid larger write can proceed alone on an idle store. Capacity returns when a write settles. A capacity refusal occurs before the publish script writes the entry, so the caller can retry it.
+
+### Measured cost
+
+Eight interleaved Linux measurement rounds used a fresh Node 24 process per configuration in balanced order. Each process published across 16 topics on one Redis primary with one replica, using 8,192 warm-up writes and 32,768 measured writes in batches of 64. The sequential measurements used 128 warm-up writes and 512 measured writes. The table gives the median of the process results.
+
+| Writer | Sorted-set publishes/s | Stream publishes/s | Sequential sorted-set latency | Sequential stream latency |
+|---|---:|---:|---:|---:|
+| Shared writes followed by a separate keyless `WAIT` | 23,925 | 24,518 | 0.730 ms | 0.655 ms |
+| Same-primary write-and-`WAIT` pipeline (unbounded queue) | 15,551 | 15,910 | 0.481 ms | 0.534 ms |
+| Same-primary write-and-`WAIT` pipeline (with pending-work limits) | 15,582 | 14,760 | 0.548 ms | 0.515 ms |
+
+Every configuration executed 32,768 publish scripts. Each same-primary pipeline issued 512 `WAIT` commands (one per batch of 64); the separate keyless `WAIT` path issued a median of 1,027 for sorted sets and 1,028 for streams. Comparing the medians above from the separate keyless `WAIT` path to the same-primary writer with pending-work limits, sequential latency fell by 24.9% for sorted sets (0.730 ms to 0.548 ms) and 21.4% for streams (0.655 ms to 0.515 ms), while 64-way concurrent throughput fell by 34.9% for sorted sets (23,925 to 15,582 publishes/s) and 39.8% for streams (24,518 to 14,760 publishes/s).
+
+Isolating the pending-work limits against the unbounded same-primary writer on the same rounds changed paired concurrent throughput by +1.6% for sorted sets (interquartile range -3.2% to +2.7%) and -5.2% for streams (-14.3% to -2.9%), with Node CPU per stream publish changing by +1.0% (-4.7% to +8.5%) and primary CPU per stream publish by +5.0% (+1.2% to +25.4%).

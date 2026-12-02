@@ -186,10 +186,15 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (onCluster) {
 				if (shared.status === 'end') throw new ConnectionError('redis', 'client is shut down');
 				closeAskConnections();
-				// A Cluster pipeline has its own lost-connection retry in
-				// addition to the node's resend setting. A missing reply
-				// cannot establish whether a non-idempotent script executed.
-				conn = shared.duplicate([], { retryDelayOnFailover: 0, redisOptions: { ...shared.options?.redisOptions, ...connectionOptions } });
+				// A Cluster pipeline has its own failover and cluster-down
+				// retries in addition to the node's resend setting. A missing
+				// reply cannot establish whether a non-idempotent script ran,
+				// and CLUSTERDOWN is handled per write above.
+				conn = shared.duplicate([], {
+					retryDelayOnFailover: 0,
+					retryDelayOnClusterDown: 0,
+					redisOptions: { ...shared.options?.redisOptions, ...connectionOptions }
+				});
 			} else {
 				conn = client.duplicate(connectionOptions);
 			}
