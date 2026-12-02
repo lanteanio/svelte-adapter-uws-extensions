@@ -85,7 +85,7 @@ function withExecutionSlot(redis, run, owner = null) {
 
 const UNKEYED_GROUP = Symbol('unkeyed Redis commands');
 const ROUTED_COMMANDS = Symbol('individually routed Redis commands');
-const FIRST_KEY_METHODS = new Set(['spublish', 'get', 'set', 'del', 'unlink', 'expire', 'pexpire', 'hgetall', 'hset', 'hdel', 'hpexpire']);
+const FIRST_KEY_METHODS = new Set(['spublish', 'get', 'set', 'del', 'unlink', 'expire', 'pexpire', 'hgetall', 'hset', 'hdel', 'hpexpire', 'zrangebyscore', 'xrange']);
 function allocationGroup(redis, command) {
 	const method = command[0];
 	if (method === 'publish') return UNKEYED_GROUP;

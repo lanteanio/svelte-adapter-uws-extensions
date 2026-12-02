@@ -22,8 +22,11 @@ local function valid(value, zero)
   return type(value) == 'string' and string.match(value, '^[1-9][0-9]*$')
     and not less(maximum, value)
 end
+local function fail(message)
+  error({ err = 'ERR ' .. message })
+end
 local function corrupt()
-  error('redis alarm store: inconsistent generation authority')
+  fail('redis alarm store: inconsistent generation authority')
 end
 local function validate(topic, score, payload, reserved, committed, current)
   local legacy = false
@@ -70,7 +73,7 @@ local function execution(topic, generation)
   local ok, record = pcall(cjson.decode, raw)
   if not ok or type(record) ~= 'table' or record.topic ~= topic
     or record.generation ~= generation or type(record.attempt) ~= 'string' then
-    error('redis alarm store: inconsistent execution record')
+    fail('redis alarm store: inconsistent execution record')
   end
   return record
 end
@@ -80,10 +83,11 @@ local function attempt(row)
   local value = redis.call('HGET', KEYS[6], row.topic)
   if not value then return '1' end
   local generation, count = string.match(value, '^([1-9][0-9]*):([1-9][0-9]*)$')
-  if not generation then error('redis alarm store: inconsistent execution record') end
+  if not generation then fail('redis alarm store: inconsistent execution record') end
   if generation ~= row.current then return '1' end
   return count
 end
+local function dispatch()
 local operation = ARGV[1]
 if operation == 'clear' then
   local topics, seen = {}, {}
@@ -140,7 +144,7 @@ if operation == 'executions' then
   if #ids == 0 then return {} end
   local records = redis.call('HMGET', KEYS[7], unpack(ids))
   for index = 1, #ids do
-    if not records[index] then error('redis alarm store: inconsistent execution record') end
+    if not records[index] then fail('redis alarm store: inconsistent execution record') end
   end
   return records
 end
@@ -167,7 +171,7 @@ if operation == 'fail' then
 end
 local row = read(ARGV[2])
 if operation == 'next' then
-  if row.reserved == maximum then error('redis alarm store: generation allocator exhausted') end
+  if row.reserved == maximum then fail('redis alarm store: generation allocator exhausted') end
   adopt(row)
   if row.reserved == '0' then redis.call('HSET', KEYS[4], row.topic, '0') end
   redis.call('HINCRBY', KEYS[3], row.topic, 1)
@@ -179,11 +183,11 @@ if operation == 'get' then
 end
 if operation == 'set' then
   local generation = ARGV[3]
-  if not valid(generation, false) then error('redis alarm store: invalid generation') end
+  if not valid(generation, false) then fail('redis alarm store: invalid generation') end
   if generation ~= row.reserved or not less(row.committed, generation) then return 0 end
   local at = tonumber(ARGV[4])
   if not at or at ~= at or at == math.huge or at == -math.huge then
-    error('redis alarm store: at must be finite')
+    fail('redis alarm store: at must be finite')
   end
   redis.call('HSET', KEYS[2], row.topic, ARGV[5])
   redis.call('ZADD', KEYS[1], ARGV[4], row.topic)
@@ -206,7 +210,7 @@ if operation == 'claim' then
   if not row.score or row.current ~= generation then return false end
   local key = id(row.topic, generation)
   if redis.call('HEXISTS', KEYS[7], key) == 1 then
-    error('redis alarm store: inconsistent execution record')
+    fail('redis alarm store: inconsistent execution record')
   end
   -- Never evict retained work: refuse the claim and keep the schedule.
   if redis.call('ZCARD', KEYS[8]) >= tonumber(ARGV[5]) then return -1 end
@@ -230,7 +234,7 @@ if operation == 'requeue' then
   if row.score or row.reserved ~= generation or row.committed ~= generation then return 0 end
   local at = tonumber(ARGV[5])
   if not at or at ~= at or at == math.huge or at == -math.huge then
-    error('redis alarm store: at must be finite')
+    fail('redis alarm store: at must be finite')
   end
   local payload = record.payload
   if payload ~= '' then
@@ -250,5 +254,12 @@ if operation == 'requeue' then
   redis.call('ZREM', KEYS[8], key)
   return 1
 end
-error('redis alarm store: unknown operation')
+fail('redis alarm store: unknown operation')
+end
+local ok, reply = pcall(dispatch)
+if not ok then
+  if type(reply) == 'table' and reply.err then return reply end
+  return redis.error_reply('ERR ' .. tostring(reply))
+end
+return reply
 `;
