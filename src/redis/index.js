@@ -333,7 +333,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	function startQueuedDeadline(command) {
 		if (typeof redis.options.commandTimeout !== 'number' || typeof command.setTimeout !== 'function') return;
 		prepareDeadline(command);
-		command.setTimeout(redis.options.commandTimeout);
+		command.setTimeout(redis.options.commandTimeout); // determinism-allow: ioredis Command.prototype.setTimeout deadline hook
 	}
 	function sendTimed(command, stream) {
 		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {

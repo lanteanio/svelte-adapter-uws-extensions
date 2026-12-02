@@ -98,3 +98,73 @@ it('runs startup work under the configured ACL identity on both package connecti
 		}
 	}
 });
+
+it('executes nothing as default on refused AUTH across primary and duplicate connections', async () => {
+	const admin = createBackendClient();
+	const id = randomUUID();
+	const username = 'inttest-refused-auth-' + id;
+	const keyA = `inttest-refused-auth:{${id}}:a`;
+	const keyB = `inttest-refused-auth:{${id}}:b`;
+	const chan = 'inttest-refused-auth:chan:' + id;
+	let clientA, clientB, owner;
+	try {
+		await admin.redis.ping();
+		if (typeof admin.redis.nodes === 'function') {
+			const slot = await admin.redis.cluster('KEYSLOT', keyA);
+			const owners = admin.redis.slots?.[slot];
+			const targetKey = Array.isArray(owners) ? owners[0] : null;
+			owner = admin.redis.nodes('master').find((n) => `${n.options.host}:${n.options.port}` === targetKey) ?? admin.redis.nodes('master')[0];
+		} else {
+			owner = admin.redis;
+		}
+		await owner.acl('SETUSER', username, 'reset', 'on', '>valid-' + id, '+ping');
+		const url = 'redis://' + owner.options.host + ':' + owner.options.port;
+
+		// 1) Restricted ACL user with wrong password, ready check disabled,
+		// plus duplicate subscribing during connect.
+		clientA = createRedisClient({
+			url, autoShutdown: false,
+			options: {
+				username, password: 'wrong-' + id, lazyConnect: true,
+				enableReadyCheck: false, disableClientInfo: true,
+				maxRetriesPerRequest: 1, retryStrategy: () => null
+			}
+		});
+		const dup = clientA.duplicate({ lazyConnect: true, retryStrategy: () => null });
+		dup.on('error', () => {});
+		const primaryPubAttempt = new Promise((resolve) => clientA.redis.once('connect', () => {
+			clientA.redis.publish(chan, 'leaked').then(() => 'published', (err) => err).then(resolve);
+		}));
+		const subAttempt = new Promise((resolve) => dup.once('connect', () => {
+			dup.subscribe(chan).then(() => 'subscribed', (err) => err).then(resolve);
+		}));
+		const setErr = clientA.redis.set(keyA, 'leaked').then(() => null, (err) => err);
+		const dupConnErr = dup.connect().then(() => null, (err) => err);
+		expect(await setErr).toBeInstanceOf(Error);
+		expect(await primaryPubAttempt).toBeInstanceOf(Error);
+		expect(await dupConnErr).toBeInstanceOf(Error);
+		expect(await subAttempt).toBeInstanceOf(Error);
+		dup.disconnect();
+		expect(await admin.redis.get(keyA)).toBeNull();
+		expect(Number((await owner.pubsub('NUMSUB', chan))[1])).toBe(0);
+
+		// 2) Password-only against an open default user (nopass): must reject
+		// instead of treating the driver warning as authenticated.
+		clientB = createRedisClient({
+			url, autoShutdown: false,
+			options: {
+				password: 'wrong-' + id,
+				maxRetriesPerRequest: 1, retryStrategy: () => null
+			}
+		});
+		const pwSetErr = await clientB.redis.set(keyB, 'leaked').then(() => null, (err) => err);
+		expect(pwSetErr).toBeInstanceOf(Error);
+		expect(await admin.redis.get(keyB)).toBeNull();
+	} finally {
+		try { await clientA?.quit(); } catch {}
+		try { await clientB?.quit(); } catch {}
+		try { await admin.redis.del(keyA, keyB); } catch {}
+		try { if (owner) await owner.acl('DELUSER', username); } catch {}
+		await admin.quit();
+	}
+});

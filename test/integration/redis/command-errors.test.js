@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto';
 import Redis from 'ioredis';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createRedisClient } from '../../../src/redis/index.js';
+import { ConnectionError } from '../../../src/shared/errors.js';
 import { createLeader } from '../../../src/redis/leader.js';
 import { createClockSkewSampler } from '../../../src/redis/clock-skew.js';
 import { createDistributedSession } from '../../../src/redis/session.js';
@@ -276,12 +277,14 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 			const sampler = createClockSkewSampler(client, { intervalMs: 300, samples: 1, onError: (error) => clockErrors.push(error) });
 			stoppers.push(() => sampler.stop());
 
-			// A command issued from the 'connect' listener is written during the
-			// handshake, behind the AUTH that carries the live password. It is
-			// failed either by its own NOAUTH reply or, when the AUTH refusal is
-			// handled first, with the AUTH error itself.
+			// A command issued from the 'connect' listener arrives during the
+			// reconnect handshake while AUTH is pending. The client holds it
+			// until AUTH succeeds and rejects it locally on refusal rather than
+			// writing it to the socket; the server's WRONGPASS reaches the error
+			// listener without the password or command arguments.
+			const probeRejections = [];
 			const rejections = [];
-			const probe = () => { client.redis.publish(PREFIX + 'chan', 'probe').catch((error) => rejections.push(error)); };
+			const probe = () => { client.redis.publish(PREFIX + 'chan', 'probe').catch((error) => probeRejections.push(error)); };
 			client.redis.on('connect', probe);
 
 			await admin.redis.acl('SETUSER', LIVE_USER, 'off');
@@ -294,12 +297,16 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 			}
 			client.redis.removeListener('connect', probe);
 
-			// The handshake window was hit: the server's own refusals came back.
-			const refusals = rejections.filter((error) => error instanceof Redis.ReplyError);
-			expect(refusals.length).toBeGreaterThan(0);
-			for (const error of refusals) expect(['auth', 'publish']).toContain(error.command.name);
-			expect(events.some((error) => /^WRONGPASS/.test(error.message) && error.command?.name === 'auth')).toBe(true);
-			for (const error of [...rejections, ...events, ...leaderErrors, ...clockErrors]) expectHandedOn(error, []);
+			// The reconnect handshake window was hit: every probe issued during
+			// 'connect' was held and rejected locally rather than written to Redis.
+			expect(probeRejections.length).toBeGreaterThan(0);
+			for (const error of probeRejections) {
+				expect(error).toBeInstanceOf(ConnectionError);
+				expect(error).not.toBeInstanceOf(Redis.ReplyError);
+			}
+			expect(rejections.some((error) => error instanceof Redis.ReplyError && error.command?.name === 'publish')).toBe(false);
+			expect(events.some((error) => error instanceof Redis.ReplyError && /^WRONGPASS/.test(error.message) && error.command?.name === 'auth')).toBe(true);
+			for (const error of [...probeRejections, ...rejections, ...events, ...leaderErrors, ...clockErrors]) expectHandedOn(error, []);
 		});
 	});
 });
