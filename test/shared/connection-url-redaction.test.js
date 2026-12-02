@@ -715,7 +715,28 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR user_script:1: https://example.com/a//\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
 		'ERR user_script:1: foo//\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
 		'ERR user_script:1: :/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
-		'ERR user_script:1: 123:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential'
+		'ERR user_script:1: 123:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		// Embedded Unix socket paths after Windows drives, truncated schemes, // comments, and mixed rawToken prefixes.
+		'Error: 123\tfoo:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: foo_bar\tbaz:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: 123[a:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: foo_bar[baz:/\n/run/redis.sock?a=1#&password=credential',
+		'ERR user_script:1: 123[a:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: 123\tfoo:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'Error: //\n/run/redis.sock?a=1#&password=credential',
+		'//\n/run/redis.sock?a=1#&password=credential',
+		'Error: //\n/tmp/redis.sock??password=credential#suffix',
+		'Error: //\n/run/redis.sock?db=2&password=credential#suffix&x=1',
+		'Error: //\t/run/redis.sock?a=1#&password=credential',
+		'ERR user_script:1: //\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: //\t/tmp/s script: my_fn, on @user_script:1.\n?a=1#&password=credential',
+		'Error: C:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: C:/\n/tmp/redis.sock??password=credential#suffix',
+		'Error: C:/\n/run/redis.sock?db=2&password=credential#suffix&x=1',
+		'Error: https:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: file:/\n/run/redis.sock?a=1#&password=credential',
+		'ERR user_script:1: C:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: C:/\t/tmp/s script: my_fn, on @user_script:1.\n?a=1#&password=credential'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');

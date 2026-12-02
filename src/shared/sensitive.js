@@ -305,7 +305,6 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
 	let socketPath = rootSocket, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
-	let controlSlashIndex = -1;
 	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
@@ -316,14 +315,9 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
 		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
+		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
 		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
-		const controlSplitSlash = hadRawControl && i === controlSlashIndex;
-		if (char === '/' && slashBoundary && !controlSplitSlash && !url.startsWith('//', rawIndex)) socketPath = true;
-		if (scheme && (/^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i)) || (rawToken > token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(rawToken, i))))) {
-			controlSlashIndex = i + 2;
-		} else if (relative && url.startsWith('//', rawIndex)) {
-			controlSlashIndex = i + 2;
-		}
+		if (char === '/' && slashBoundary && !url.startsWith('//', rawIndex)) socketPath = true;
 		// ioredis also accepts user:password@host without a scheme. An
 		// address can begin at a token boundary inside a driver message.
 		let name = null;
@@ -375,7 +369,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				pendingQuery = true;
 				fragment = false;
 				field = -1;
-				if (!rootSocket && scheme && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i))) socketPath = false;
+				if (!rootSocket && validTokenScheme) socketPath = false;
 			}
 		}
 
@@ -753,7 +747,6 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 	}
 	let active = headActive, query = false, fragment = false, pendingQuery = headActive;
 	let socketPath = detailRootSocket, socketQuery = false;
-	let controlSlashIndex = -1;
 	let authorityEnd = -1, lastAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
@@ -762,14 +755,9 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
 		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
+		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
 		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
-		const controlSplitSlash = hadRawControl && i === controlSlashIndex;
-		if (char === '/' && slashBoundary && !controlSplitSlash && !detail.startsWith('//', rawIndex)) socketPath = true;
-		if (scheme && (/^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i)) || (rawToken > token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(rawToken, i))))) {
-			controlSlashIndex = i + 2;
-		} else if (relative && detail.startsWith('//', rawIndex)) {
-			controlSlashIndex = i + 2;
-		}
+		if (char === '/' && slashBoundary && !detail.startsWith('//', rawIndex)) socketPath = true;
 		const bare = char === ':' && !scheme && (
 			(lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) ||
 			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^[^:/?# ]*$/.test(scan.slice(rawToken, i)))
@@ -800,7 +788,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
-				if (!detailRootSocket && scheme && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i))) socketPath = false;
+				if (!detailRootSocket && validTokenScheme) socketPath = false;
 			}
 		}
 		if (char === '?') {
