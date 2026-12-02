@@ -704,10 +704,14 @@ export function mockPlatform() {
 			p.checkedSubscribe.push({ ws, topic, options });
 			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
 			if (options?.requireGrant) {
-				let granted;
-				try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
-				catch { p.closedWsAborts++; return 'FORBIDDEN'; }
-				if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
+				if (typeof ws?.getUserData === 'function') {
+					let granted;
+					try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
+					catch { p.closedWsAborts++; return 'FORBIDDEN'; }
+					if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
+				} else if (p.wireSubscribeAuthorized) {
+					return 'FORBIDDEN';
+				}
 			}
 			return p.checkSubscribeDenial;
 		},
