@@ -687,7 +687,35 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'connection failed [[::1]:6379?password=credential&db=2]',
 		'Error at /app/index.js\nuser:credential@host',
 		'Error at /app/index.js:10:5\nuser:credential@host',
-		'status:ok/1\nuser:credential@host'
+		'status:ok/1\nuser:credential@host',
+		// Multi-control rawToken clobbering, unspaced [ipv6]/[hex], and non-scheme control-split slashes.
+		'connection failed\n[::1]:6379\t?password=credential&db=2',
+		'connection failed\n[::1]:6379\n?password=credential&db=2',
+		'connection failed\n[\t::1]:6379?password=credential&db=2',
+		'connection failed [[::1]:6379\t?password=credential&db=2]',
+		'connection failed\n[::1]/\x0b?password=credential&db=2',
+		'connection failed\n[::1]/a[?password=credential&db=2',
+		'status:ok\nfoo/bar\n?password=credential',
+		'status:ok\ncache:6379\t?password=credential&db=2',
+		'status:ok\nhost/\x0b?password=credential&db=2',
+		'status:ok/1[::1]:6379?password=credential&db=2',
+		'status:ok/1[dead]:credential@host',
+		'ERR user_script:1: fail\t[::1]:6379\t?a=1 script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: fail\t[::1]/\x0b?a=1 script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: status:ok\tcache:6379\t?a=1 script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: status:ok/1[dead]:credential script: suffix, on @user_script:1.',
+		'Error: https://example.com/a//\n/run/redis.sock?a=1#&password=credential',
+		'Error: https://example.com/a//\n/tmp/redis.sock??password=credential#suffix',
+		'Error: https://example.com/a//\n/run/redis.sock?db=2&password=credential#suffix&x=1',
+		'Error: https://example.com/a//\n/\t/tmp/s?a=1#&password=credential',
+		'foo//\n/run/redis.sock?a=1#&password=credential',
+		'Error: :/\n/run/redis.sock?a=1#&password=credential',
+		'Error: 123:/\n/run/redis.sock?a=1#&password=credential',
+		'Error: foo_bar:/\n/run/redis.sock?a=1#&password=credential',
+		'ERR user_script:1: https://example.com/a//\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: foo//\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: :/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: 123:/\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
