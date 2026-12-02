@@ -302,21 +302,32 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	}
 	const rootSocket = url[0] === '/' && !url.startsWith('//');
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
-	let token = 0, lastColon = -1, lastQuestion = -1;
+	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1;
 	let socketPath = rootSocket, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
 	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
+		const rawIndex = offsets ? offsets[i] : i;
+		const hadRawControl = i > 0 && offsets !== null && rawIndex > offsets[i - 1] + 1;
+		if (hadRawControl) rawToken = i;
+		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
-		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
-		if (char === '/' && i === token && !url.startsWith('//', offsets ? offsets[i] : i)) socketPath = true;
+		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
+		const controlSplitSlash = hadRawControl && scan[i - 1] === '/' && (scan[i - 2] === ':' || scan[i - 2] === '/');
+		if (char === '/' && slashBoundary && !controlSplitSlash && !url.startsWith('//', rawIndex)) socketPath = true;
 		// ioredis also accepts user:password@host without a scheme. An
 		// address can begin at a token boundary inside a driver message.
-		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
-			? scan.slice(token, i) : null;
-		const bare = name !== null && /^[^:/?# ]*$/.test(name);
+		let name = null;
+		if (char === ':' && !scheme) {
+			if (lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) {
+				name = scan.slice(token, i);
+			} else if (rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^[^:/?# ]*$/.test(scan.slice(rawToken, i))) {
+				name = scan.slice(rawToken, i);
+			}
+		}
+		const bare = name !== null;
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -366,6 +377,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			// socket path can all introduce Redis query options. Check the
 			// address immediately before ?, leaving standalone prose alone.
 			const address = lastQuestion < token ? scan.slice(token, i) : '';
+			const rawAddress = rawToken > token && lastQuestion < rawToken ? scan.slice(rawToken, i) : '';
 			if (socketQuery && i === socketQueryStart) {
 				// URLSearchParams strips one leading '?' from the query slice.
 				socketField = i + 1;
@@ -376,14 +388,15 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				socketQueryStart = i + 1;
 				socketPath = false;
 			}
-			if (addressField || /^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (addressField || BARE_QUERY_HOST_RE.test(address) || (rawAddress.length > 0 && BARE_QUERY_HOST_RE.test(rawAddress))) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
 			}
 			lastQuestion = i;
 		}
-		if (/[ ('"=,;{<>|]/.test(char)) token = i + 1;
+		if (/[ ('"=,;{<>|]/.test(char)) { token = i + 1; rawToken = i + 1; }
+		else if (/[\s\x00-\x1f]/.test(char) || (char === '[' && !/^\[[\da-f:.]+\]/i.test(scan.slice(i, i + 48)))) { rawToken = i + 1; }
 		// Socket options are parsed with URLSearchParams directly. Only
 		// the first ? and subsequent & delimit fields, and # is data.
 		if (socketQuery && char === '&') socketField = i + 1;
@@ -450,6 +463,7 @@ function rangeHasUrlControl(raw, scanStart, scanEnd) {
 	return false;
 }
 
+const BARE_QUERY_HOST_RE = /^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i;
 const SEPARATE_ADDRESS_USER_RE = /^[('"<]*(?:[._%+-]*[A-Za-z0-9][\w.%+-]*)?$/;
 const MAIL_LOCAL_RE = /^[('"<]*[._%+-]*[A-Za-z0-9][\w.%+-]*$/;
 const SINGLE_LABEL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*$/;
@@ -662,7 +676,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		scan = chars.join('');
 	}
 	const detailRootSocket = detail[0] === '/' && !detail.startsWith('//');
-	let token = 0, lastColon = -1, lastQuestion = -1;
+	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1;
 	const headColon = head.indexOf(':');
 	let headActive = headColon !== -1 && head.indexOf('@', headColon + 1) !== -1;
 	if (!headActive && headColon !== -1) {
@@ -678,12 +692,18 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 	let authorityEnd = -1, lastAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
+		const rawIndex = detailOffsets ? detailOffsets[i] : i;
+		const hadRawControl = i > 0 && detailOffsets !== null && rawIndex > detailOffsets[i - 1] + 1;
+		if (hadRawControl) rawToken = i;
+		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
-		const relative = char === '/' && scan[i + 1] === '/' && (i === token || /[\s\x00-\x1f\[]/.test(scan[i - 1]));
-		if (char === '/' && i === token && !detail.startsWith('//', detailOffsets ? detailOffsets[i] : i)) socketPath = true;
-		const name = char === ':' && !scheme && lastColon < token && lastQuestion < token
-			? scan.slice(token, i) : null;
-		const bare = name !== null && /^[^:/?# ]*$/.test(name);
+		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
+		const controlSplitSlash = hadRawControl && scan[i - 1] === '/' && (scan[i - 2] === ':' || scan[i - 2] === '/');
+		if (char === '/' && slashBoundary && !controlSplitSlash && !detail.startsWith('//', rawIndex)) socketPath = true;
+		const bare = char === ':' && !scheme && (
+			(lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) ||
+			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^[^:/?# ]*$/.test(scan.slice(rawToken, i)))
+		);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -715,15 +735,17 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		}
 		if (char === '?') {
 			const address = lastQuestion < token ? scan.slice(token, i) : '';
+			const rawAddress = rawToken > token && lastQuestion < rawToken ? scan.slice(rawToken, i) : '';
 			if (socketPath) { socketQuery = true; socketPath = false; }
-			if (/^(?:\[[\da-f:.]+\]|[^:/?#@&= ]+)(?::\d*)?(?:\/[^?#]*)?$/i.test(address)) {
+			if (BARE_QUERY_HOST_RE.test(address) || (rawAddress.length > 0 && BARE_QUERY_HOST_RE.test(rawAddress))) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
 			}
 			lastQuestion = i;
 		}
-		if (/[ ('"=,;{<>|]/.test(char)) token = i + 1;
+		if (/[ ('"=,;{<>|]/.test(char)) { token = i + 1; rawToken = i + 1; }
+		else if (/[\s\x00-\x1f]/.test(char) || (char === '[' && !/^\[[\da-f:.]+\]/i.test(scan.slice(i, i + 48)))) { rawToken = i + 1; }
 		if (!active) continue;
 		if (char === '#') { fragment = true; query = false; pendingQuery = false; }
 		else if (char === '?' && (!query || pendingQuery) && !fragment) { query = true; pendingQuery = false; }

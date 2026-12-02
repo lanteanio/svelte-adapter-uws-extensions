@@ -660,7 +660,34 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR /a script: my_fn, on @user_script:1.\n://x#?password=credential',
 		'ERR @mylib:1: {"a":"/tmp/s ://x","b":"#?password=credential"}',
 		'ERR user_script:1: /a ://x?password=credential#x script: suffix, on @user_script:1.',
-		'ERR user_script:1: /a ://x?a=1#frag script: my_fn, on @user_script:1.\n&password=credential'
+		'ERR user_script:1: /a ://x?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		// Multiline/tab/bracket/C0 embedded socket paths, relative URLs, IPv6 query hosts, and bare credentials.
+		'connection failed\n/run/redis.sock?a=1#&password=credential',
+		'connection failed\n/tmp/redis.sock??password=credential#suffix',
+		'connection failed\n/run/redis.sock?db=2&password=credential#suffix&x=1',
+		'connection failed\n/\t/tmp/s?a=1#&password=credential',
+		'connection failed\t/tmp/s?a=1#&password=credential',
+		'Error:\n/tmp/s?a=1#&password=credential',
+		'ERR @mylib:1: fail\n/tmp/s?a=1#&password=credential',
+		'ERR user_script:1: fail\t/tmp/s?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: fail\t/tmp/s?a=1#&password=credential script: suffix, on @user_script:1.',
+		'connection failed [/tmp/s?a=1#&password=credential]',
+		'connection failed [/tmp/redis.sock??password=credential#suffix]',
+		'connection failed [/run/redis.sock?db=2&password=credential#suffix]',
+		'connection failed\x0b/tmp/s?a=1#&password=credential',
+		'ERR user_script:1: [/a?a=1#frag] script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: \x0b/a?a=1#frag script: my_fn, on @user_script:1.\n&password=credential',
+		'connection failed\n//user:credential@host/app',
+		'connection failed\t//user:credential@host/app',
+		'connection failed\r\n//user:credential@host/app',
+		'ERR @mylib:1: fail\n//user:credential@host/app',
+		'ERR user_script:1: fail\t//user:credential script: suffix, on @user_script:1.',
+		'connection failed\n[::1]:6379?password=credential&db=2',
+		'connection failed\t[::1]:6379?password=credential&db=2',
+		'connection failed [[::1]:6379?password=credential&db=2]',
+		'Error at /app/index.js\nuser:credential@host',
+		'Error at /app/index.js:10:5\nuser:credential@host',
+		'status:ok/1\nuser:credential@host'
 	]) {
 		const out = redactConnectionUrl(smuggled);
 		expect(out, smuggled).not.toContain('credential');
