@@ -139,20 +139,22 @@ function isQueryPasswordKey(rawKey) {
 }
 
 /**
- * Once `redactConnectionUrl` has run on a string that already completed wide
- * authority/userinfo masking, drop any trailing query/fragment or second URL
- * past the first active `?`/`&`-delimited password parameter `=***` span.
- * Probes all candidate `=***` slots in one O(N) `redactConnectionUrl` pass
- * (replacing `***` with same-length `___`), so both newly redacted and
- * already-`***` password values are trimmed cleanly while benign prose is left
- * intact and worst-case runtime stays strictly O(N).
+ * Scrub an active query DSN around its first `?`/`&`-delimited password
+ * parameter (`password`, `pass`, `pwd`), removing both earlier parameters
+ * (`?***&password=***`) and anything trailing after it. Probes all candidate
+ * slots in one strictly O(N) `redactConnectionUrl` pass (substituting `___`
+ * for each candidate value). When `fromRaw` is `true`, inspects raw pre-cut
+ * text (neutralizing `@` to `_` in the probe so an embedded `:`..`@` cannot
+ * swallow `&password=...`) and returns `null` if no active query password is
+ * present.
  *
  * @param {string} after
- * @returns {string}
+ * @param {boolean} fromRaw
+ * @returns {string | null}
  */
-function trimAfterQueryMask(after) {
+function trimAfterQueryMask(after, fromRaw) {
 	const firstQuestion = after.indexOf('?');
-	if (firstQuestion === -1 || after.indexOf('=', firstQuestion) === -1) return after;
+	if (firstQuestion === -1 || after.indexOf('=', firstQuestion) === -1) return fromRaw ? null : after;
 	/** @type {Array<{ delimPos: number, valStart: number, valEnd: number, probeEnd: number }>} */
 	const candidates = [];
 	let lastDelim = -1;
@@ -173,13 +175,24 @@ function trimAfterQueryMask(after) {
 					valStart++;
 				}
 				let valEnd = -1;
-				if (after.startsWith('***', valStart)) {
-					valEnd = valStart + 3;
-				} else if (valStart === after.length || /^[&#"'\s]/.test(after[valStart])) {
+				if (fromRaw) {
 					valEnd = valStart;
-				}
-				if (valEnd !== -1 && (valEnd < after.length || lastDelim > firstQuestion)) {
+					while (valEnd < after.length) {
+						const vc = after.charCodeAt(valEnd);
+						if (vc === 38 || vc === 35 || vc === 63 || vc === 34 || vc === 39 || vc <= 32) break;
+						valEnd++;
+					}
 					candidates.push({ delimPos: lastDelim, valStart, valEnd, probeEnd: 0 });
+					i = valEnd - 1;
+				} else {
+					if (after.startsWith('***', valStart)) {
+						valEnd = valStart + 3;
+					} else if (valStart === after.length || /^[&#"'\s]/.test(after[valStart])) {
+						valEnd = valStart;
+					}
+					if (valEnd !== -1 && (valEnd < after.length || lastDelim > firstQuestion)) {
+						candidates.push({ delimPos: lastDelim, valStart, valEnd, probeEnd: 0 });
+					}
 				}
 			}
 			hasEq = true;
@@ -187,17 +200,19 @@ function trimAfterQueryMask(after) {
 			if (keyBuf.length <= 32) keyBuf += after[i];
 		}
 	}
-	if (candidates.length === 0) return after;
+	if (candidates.length === 0) return fromRaw ? null : after;
 	let probe = '';
 	let cursor = 0;
 	for (const c of candidates) {
-		probe += after.slice(cursor, c.valStart) + '___';
+		const seg = after.slice(cursor, c.valStart);
+		probe += (fromRaw && seg.includes('@') ? seg.replaceAll('@', '_') : seg) + '___';
 		c.probeEnd = probe.length;
 		cursor = c.valEnd;
 	}
-	probe += after.slice(cursor);
+	const tailSeg = after.slice(cursor);
+	probe += fromRaw && tailSeg.includes('@') ? tailSeg.replaceAll('@', '_') : tailSeg;
 	const probed = redactConnectionUrl(probe);
-	if (probed === probe) return after;
+	if (probed === probe) return fromRaw ? null : after;
 	let probeDiff = 0;
 	const minLen = Math.min(probe.length, probed.length);
 	while (probeDiff < minLen && probe.charCodeAt(probeDiff) === probed.charCodeAt(probeDiff)) probeDiff++;
@@ -208,7 +223,7 @@ function trimAfterQueryMask(after) {
 			return after.slice(0, firstQuestion + 1) + '***' + joiner + after.slice(c.delimPos + 1, c.valStart) + '***';
 		}
 	}
-	return after;
+	return fromRaw ? null : after;
 }
 
 /**
@@ -296,41 +311,48 @@ function maskRawView(text) {
 	const delimLen = auth === null ? 0 : auth.delimLen;
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
+	const firstQuestion = text.indexOf('?');
 	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
+		const rawStart = mapScanIndex(text, start);
+		if (firstQuestion !== -1 && firstQuestion < rawStart) {
+			const queryMasked = trimAfterQueryMask(text, true);
+			if (queryMasked !== null) return queryMasked;
+		}
 		const authority = start + delimLen;
 		const hasUserinfo = lastAt >= authority;
 		if (hasUserinfo && /[?#]/.test(scan.slice(authority, lastAt))) {
-			const rawStart = mapScanIndex(text, start);
-			return trimAfterQueryMask(redactConnectionUrl(text.slice(0, rawStart) + scan.slice(start, authority) + '***'));
+			return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(text.slice(0, rawStart) + scan.slice(start, authority) + '***'), false));
 		}
 		const tail = scan.slice(hasUserinfo ? lastAt + 1 : authority);
 		const query = tail.search(/[?#]/);
-		if (!hasUserinfo && query === -1) return trimAfterQueryMask(redactConnectionUrl(text));
-		const rawStart = mapScanIndex(text, start);
+		if (!hasUserinfo && query === -1) return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(text), false));
 		const out = text.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
 		const keptTail = query === -1
 			? text.slice(mapScanIndex(text, lastAt) + 1)
 			: tail.slice(0, query + 1) + '***';
-		return trimAfterQueryMask(redactConnectionUrl(out + keptTail));
+		return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(out + keptTail), false));
 	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
 		const hasLeadingScheme = leadingScheme !== null && leadingScheme[0].length <= lastAt;
-		const prefix = hasLeadingScheme
-			? leadingScheme[0]
-			: text.slice(0, mapScanIndex(text, firstColon) + 1);
+		const rawCut = hasLeadingScheme ? mapScanIndex(text, leadingScheme[0].length) : mapScanIndex(text, firstColon) + 1;
+		if (firstQuestion !== -1 && firstQuestion < rawCut) {
+			const queryMasked = trimAfterQueryMask(text, true);
+			if (queryMasked !== null) return queryMasked;
+		}
+		const prefix = hasLeadingScheme ? leadingScheme[0] : text.slice(0, rawCut);
 		const maskStart = hasLeadingScheme ? leadingScheme[0].length : firstColon + 1;
 		if (/[?#]/.test(scan.slice(maskStart, lastAt))) {
-			return trimAfterQueryMask(redactConnectionUrl(prefix + '***'));
+			return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(prefix + '***'), false));
 		}
 		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
 		const maskedTail = query === -1
 			? text.slice(mapScanIndex(text, lastAt) + 1)
 			: tail.slice(0, query + 1) + '***';
-		return trimAfterQueryMask(redactConnectionUrl(prefix + '***@' + maskedTail));
+		return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(prefix + '***@' + maskedTail), false));
 	}
-	return trimAfterQueryMask(redactConnectionUrl(text));
+	return /** @type {string} */ (trimAfterQueryMask(redactConnectionUrl(text), false));
 }
 
 /**
