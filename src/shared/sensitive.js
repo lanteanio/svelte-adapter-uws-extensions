@@ -400,7 +400,8 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 			}
 		}
 		const bare = name !== null;
-		const pgScheme = bare && /^postgres(?:ql)?$/i.test(name);
+		const pgScheme = bare && (/^postgres(?:ql)?$/i.test(name) ||
+			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^postgres(?:ql)?$/i.test(scan.slice(rawToken, i))));
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -910,7 +911,8 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 			}
 		}
 		const bare = name !== null;
-		const pgScheme = bare && /^postgres(?:ql)?$/i.test(name);
+		const pgScheme = bare && (/^postgres(?:ql)?$/i.test(name) ||
+			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^postgres(?:ql)?$/i.test(scan.slice(rawToken, i))));
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;

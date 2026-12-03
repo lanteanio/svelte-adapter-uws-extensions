@@ -67,21 +67,32 @@ const AUTHORITY_START = /[/\\]{2}/;
  * @param {string} text
  * @returns {string}
  */
+/**
+ * Once a query password was scrubbed, drop any trailing query/fragment or
+ * second URL past the redacted `=***` span so a swallowed `://` / `//` / `:`
+ * delimiter cannot leave a later token or secret exposed. Runs only after
+ * authority/userinfo masking so an earlier literal `=***` inside a userinfo
+ * token cannot truncate before its `@host` delimiter is masked.
+ *
+ * @param {string} original
+ * @param {string} masked
+ * @returns {string}
+ */
+function trimAfterQueryMask(original, masked) {
+	if (masked === original) return masked;
+	const eqMask = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/i.exec(masked);
+	if (eqMask === null) return masked;
+	const suffix = masked.startsWith('Symbol(') && masked.endsWith(')') ? ')' : '';
+	return masked.slice(0, eqMask.index + eqMask[0].length) + suffix;
+}
+
 function maskUrlText(text) {
-	let redacted = redactConnectionUrl(text);
-	if (redacted !== text) {
-		// Once a query password was scrubbed, drop any trailing query/fragment
-		// or second URL that followed an `&`/`#` delimiter so a swallowed
-		// `://` / `//` / `:` cannot leave a later token or secret exposed.
-		const eqMask = /=(?:[\t\n\r]|\\[tnr])*\*\*\*/.exec(redacted);
-		if (eqMask !== null) {
-			const suffix = redacted.startsWith('Symbol(') && redacted.endsWith(')') ? ')' : '';
-			redacted = redacted.slice(0, eqMask.index + eqMask[0].length) + suffix;
-		}
-	}
+	const redacted = redactConnectionUrl(text);
 	let scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	let decoded = false;
 	if (/\\u00(?:2f|3f|23|40|3a|5c)/i.test(scan)) {
 		scan = scan.replace(/\\u00(?:2f|3f|23|40|3a|5c)/gi, (m) => String.fromCharCode(parseInt(m.slice(2), 16)));
+		decoded = true;
 	}
 	const start = scan.search(AUTHORITY_START);
 	const firstColon = scan.indexOf(':');
@@ -96,7 +107,8 @@ function maskUrlText(text) {
 		}
 		const tail = scan.slice(rest);
 		const query = tail.search(/[?#]/);
-		return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+		const masked = redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+		return trimAfterQueryMask(text, masked);
 	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^(?:Symbol\()?[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
@@ -106,9 +118,11 @@ function maskUrlText(text) {
 		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
 		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
-		return redactConnectionUrl(prefix + '***@' + maskedTail);
+		const masked = redactConnectionUrl(prefix + '***@' + maskedTail);
+		return trimAfterQueryMask(text, masked);
 	}
-	return redacted;
+	const result = decoded ? redactConnectionUrl(scan) : redacted;
+	return trimAfterQueryMask(text, result);
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
