@@ -610,6 +610,18 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `user:first@host1 and user:${PASSWORD}?p@host2` }),
 			() => createPubSubBus(redis, { breaker: `user:first@host1 and user:${PASSWORD}#p@host2` }),
 			() => createPubSubBus(redis, { breaker: `:first@host1 and :${PASSWORD}/p@host2` }),
+			() => createPubSubBus(redis, { breaker: `user:first@h1:6379/0\nuser:${PASSWORD}@h2:6379/0` }),
+			() => createPubSubBus(redis, { breaker: `user:first@h1/0\r\nuser:${PASSWORD}@h2/0` }),
+			() => createPubSubBus(redis, { breaker: `user:first@h1/0\tuser:${PASSWORD}@h2/0` }),
+			() => createPubSubBus(redis, { breaker: `user:first@h1\nuser:${PASSWORD}/p@h2` }),
+			() => createPubSubBus(redis, { breaker: `user:first@host1/0 and user:${PASSWORD}/p@host2?db=1` }),
+			() => createPubSubBus(redis, { breaker: `user:first@host1/0 and user:${PASSWORD}?p@host2` }),
+			() => createPubSubBus(redis, { breaker: `user:first@host1/0 and user:${PASSWORD}#p@host2` }),
+			() => createPubSubBus(redis, { breaker: `user:${PASSWORD} @ https://part@host` }),
+			() => createPubSubBus(redis, { breaker: `user:${PASSWORD}@ https://part@host` }),
+			() => createPubSubBus(redis, { breaker: `user:${PASSWORD}@/x https://part@host` }),
+			() => createPubSubBus(redis, { breaker: `[user:first@h1][user:${PASSWORD}/p@h2]` }),
+			() => createPubSubBus(redis, { breaker: `user:first@h1=user:${PASSWORD}/p@h2` }),
 			() => createPubSubBus(redis, { channel: Symbol(`app:${PASSWORD}@cache.internal:6379//0`) }),
 			() => createPubSubBus(redis, { channel: { [`app:${PASSWORD}@host//0`]: 1 } }),
 			() => createPubSubBus(redis, { channel: new String(bare) }),
@@ -623,13 +635,18 @@ describe('a refused credential option names the kind of value, never the value',
 			expect(thrown.message).toContain('***@');
 			expect(text).not.toContain(PASSWORD);
 		}
+		const revoked = Proxy.revocable({}, {});
+		revoked.revoke();
 		for (const proxyBuild of [
 			() => createPubSubBus(redis, { channel: new Proxy(new String(bare), {}) }),
 			() => createPubSubBus(redis, { channel: { nested: new Proxy(new String(bare), {}) } }),
 			() => createPubSubBus(redis, { channel: new Proxy(new Uint8Array(Buffer.from(PASSWORD, 'utf8')), {}) }),
-			() => createPubSubBus(redis, { channel: { nested: new Proxy(new Uint8Array(Buffer.from(PASSWORD, 'utf8')), {}) } })
+			() => createPubSubBus(redis, { channel: { nested: new Proxy(new Uint8Array(Buffer.from(PASSWORD, 'utf8')), {}) } }),
+			() => createPubSubBus(redis, { channel: revoked.proxy }),
+			() => createRedisClient({ url: revoked.proxy, autoShutdown: false, options: { lazyConnect: true } })
 		]) {
-			const { text } = refusal(proxyBuild);
+			const { thrown, text } = refusal(proxyBuild);
+			expect(thrown.name).toBe('Error');
 			expect(text).not.toContain(PASSWORD);
 			expect(text).not.toContain(Buffer.from(PASSWORD, 'utf8').slice(0, 4).join(','));
 		}

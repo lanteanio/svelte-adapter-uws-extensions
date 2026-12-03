@@ -53,137 +53,48 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 const AUTHORITY_START = /[/\\]{2}/;
 
 /**
- * Mask scheme-less `user:password@host` segments (which ioredis accepts as a
- * URL string). Iterates across whitespace and list/prose delimiters so every
- * credential in the string is masked, handles trailing `@` in paths/queries
- * cleanly, masks from the first `?` or `#` to the end of the string, and falls
- * back to walking backwards over `@` when a password contains an unencoded
- * `/`, `?`, or `#`.
- *
- * @param {string} scan - Control-stripped text
- * @returns {string}
- */
-function maskSchemeless(scan) {
-	let out = '';
-	let pos = 0;
-	while (pos < scan.length) {
-		const slice = scan.slice(pos);
-		const sep = slice.search(/[/?#]/);
-		const head = sep === -1 ? slice : slice.slice(0, sep);
-		const at = head.lastIndexOf('@');
-		if (at > 0) {
-			const colon = head.indexOf(':');
-			const afterAt = head.slice(at + 1);
-			if (colon !== -1 && colon < at && afterAt.length > 0 && !/^\s/.test(afterAt)) {
-				const hostStop = afterAt.search(/[\s,;'"<>|(){}]/);
-				if (hostStop !== -1) {
-					out += head.slice(0, colon + 1) + '***@' + afterAt.slice(0, hostStop + 1);
-					pos += at + 1 + hostStop + 1;
-					continue;
-				}
-				const rest = sep === -1 ? '' : slice.slice(sep);
-				const query = rest.search(/[?#]/);
-				if (query !== -1) {
-					out += head.slice(0, colon + 1) + '***@' + afterAt + rest.slice(0, query + 1) + '***';
-					return out;
-				}
-				const restStop = rest.search(/[\s,;'"<>|(){}]/);
-				if (restStop !== -1) {
-					out += head.slice(0, colon + 1) + '***@' + afterAt + rest.slice(0, restStop + 1);
-					pos += sep + restStop + 1;
-					continue;
-				}
-				out += head.slice(0, colon + 1) + '***@' + afterAt + rest;
-				return out;
-			}
-		}
-		const colon = slice.indexOf(':');
-		if (colon !== -1) {
-			let matched = false;
-			for (let a = slice.lastIndexOf('@'); a > colon; a = slice.lastIndexOf('@', a - 1)) {
-				const tail = slice.slice(a + 1);
-				if (tail.length > 0 && !/^[\s/?#]/.test(tail)) {
-					const query = tail.search(/[?#]/);
-					if (query !== -1) {
-						out += slice.slice(0, colon + 1) + '***@' + tail.slice(0, query + 1) + '***';
-						return out;
-					}
-					const tailStop = tail.search(/[\s,;'"<>|(){}]/);
-					if (tailStop !== -1) {
-						out += slice.slice(0, colon + 1) + '***@' + tail.slice(0, tailStop + 1);
-						pos += a + 1 + tailStop + 1;
-						matched = true;
-						break;
-					}
-					out += slice.slice(0, colon + 1) + '***@' + tail;
-					return out;
-				}
-			}
-			if (matched) continue;
-		}
-		out += slice;
-		return out;
-	}
-	return out;
-}
-
-/**
  * Mask what a URL-shaped string can carry as a credential: the whole userinfo
  * (a token used as the user name included) and the whole query and fragment.
- * Everything from the first `//` to the last `@` of the string is masked, and
- * after that everything from the first `?` or `#`. The bounds are taken this
- * wide on purpose: a password holding an unencoded `/`, `?` or `#` makes the
- * string unparsable, and a scan that stops at those characters, as a URL
- * parser does, leaves the rest of the password in the text. Masking a path
- * segment that holds an `@` is the price, and a refusal can pay it. Tabs and
- * line breaks are dropped first, as a URL parser drops them.
+ * Everything from a leading scheme's `//` (or the first `:` for scheme-less
+ * credentials) to the last `@` of the string is masked, and after that
+ * everything from the first `?` or `#`. The bounds are taken this wide on
+ * purpose: a password holding an unencoded `/`, `?`, `#`, whitespace, or
+ * multiple concatenated URLs cannot hide a tail between `:` and `@`, and a
+ * refusal message can pay the price of over-masking. Tabs and line breaks are
+ * stripped on URL-shaped spans as a URL parser drops them, while preserving
+ * raw control boundaries for scheme-less query DSNs (`postgres:`, sockets).
  *
  * @param {string} text
  * @returns {string}
  */
 function maskUrlText(text) {
+	if (!text.includes('@') && !text.includes('?') && !AUTHORITY_START.test(text)) return text;
 	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
-	const start = scan.search(AUTHORITY_START);
-	if (start === -1) {
-		const masked = maskSchemeless(scan);
-		return redactConnectionUrl(masked === scan ? text : masked);
-	}
-	const prefix = scan.slice(0, start);
-	const authority = start + 2;
-	const at = scan.lastIndexOf('@');
-	if (at < authority) {
-		const maskedPrefix = maskSchemeless(prefix);
-		// If a scheme-less authority in `prefix` already opened a query or
-		// fragment before `//`/`\\`, stop at its masked `?***`/`#***` so
-		// nothing past `//`/`\\` inside that query or fragment can leak.
-		if (/[?#]\*\*\*$/.test(maskedPrefix) && (maskedPrefix !== prefix || /:[^/?#]*@/.test(prefix))) {
-			return redactConnectionUrl(maskedPrefix);
-		}
-		const out = maskedPrefix + scan.slice(start, authority);
-		const tail = scan.slice(authority);
+	const firstColon = scan.indexOf(':');
+	const lastAt = scan.lastIndexOf('@');
+	if (firstColon !== -1 && firstColon < lastAt) {
+		const leadingScheme = /^(?:Symbol\()?[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
+		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
+			? leadingScheme[0]
+			: scan.slice(0, firstColon + 1);
+		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
-		return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
+		return redactConnectionUrl(prefix + '***@' + maskedTail);
 	}
-	let isScheme = start === 0;
-	if (!isScheme) {
-		const m = /(?:^|[\s('"=,;{<>|])([a-z][a-z0-9+.-]*):$/i.exec(prefix);
-		if (m) {
-			const beforeScheme = prefix.slice(0, m.index + m[0].length - m[1].length - 1);
-			// Only treat `m` as a standalone scheme when no unclosed `user:`
-			// credential is still open before it.
-			isScheme = beforeScheme.lastIndexOf(':') <= beforeScheme.lastIndexOf('@');
-		}
+	const redacted = redactConnectionUrl(text);
+	const clean = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	const start = clean.search(AUTHORITY_START);
+	if (start === -1) return redacted;
+	const authority = start + 2;
+	const at = clean.lastIndexOf('@');
+	let out = clean.slice(0, authority);
+	let rest = authority;
+	if (at >= authority) {
+		out += '***@';
+		rest = at + 1;
 	}
-	let out;
-	if (isScheme) {
-		out = maskSchemeless(prefix) + scan.slice(start, authority) + '***@';
-	} else {
-		const colon = prefix.indexOf(':');
-		out = colon !== -1
-			? prefix.slice(0, colon + 1) + '***@'
-			: maskSchemeless(prefix) + scan.slice(start, authority) + '***@';
-	}
-	const tail = scan.slice(at + 1);
+	const tail = clean.slice(rest);
 	const query = tail.search(/[?#]/);
 	return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
 }
@@ -290,11 +201,11 @@ const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
 export function describeKind(value) {
 	if (value === null) return 'null';
 	if (value === undefined) return 'undefined';
-	if (Array.isArray(value)) return 'an array';
 	const type = typeof value;
 	if (type !== 'object') return `a ${type}`;
 	let name;
 	try {
+		if (Array.isArray(value)) return 'an array';
 		// A proxy or an accessor may throw here; the kind is then just "an object".
 		const proto = Object.getPrototypeOf(value);
 		if (proto !== null && proto !== Object.prototype) name = proto.constructor?.name;

@@ -757,6 +757,7 @@ function escapedJsonRangesContained(prefix, rest, tokens) {
 function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 	const isJson = isValidJsonContainer(rest);
 	const headColon = head.indexOf(':');
+	const headPg = headColon !== -1 && /(?:^|[\s('"=,;{<>|\[])postgres(?:ql)?:/i.test(head);
 	const scanRest = stripUrlControls(rest);
 	let authEnd = 0;
 	let lastAt = -1;
@@ -770,9 +771,9 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 		// escapes, socket paths, or open queries across string boundaries.
 		const prefixes = ['_ '];
 		if (headColon !== -1) {
-			if (hasTrailer && lastAt !== -1) return false;
+			if ((hasTrailer || headPg) && lastAt !== -1) return false;
 			prefixes.push('x: ');
-			if (head.indexOf('@', headColon + 1) !== -1 || /(?:^|[\s('"=,;{<>|\[])postgres(?:ql)?:/i.test(head)) {
+			if (head.indexOf('@', headColon + 1) !== -1 || headPg) {
 				prefixes.push('x://h/ ');
 			}
 		}
@@ -800,8 +801,9 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 	if (lastAt !== -1) {
 		if (!/[^ /?#]/.test(scanRest[lastAt + 1] ?? '')) {
 			// A trailing `@` / `@ ` before a Lua trailer still reaches the
-			// trailer's `@chunk:line.` in the raw scanner, so never skip it.
-			if (hasTrailer) return false;
+			// trailer's `@chunk:line.` in the raw scanner, and a `postgres:`
+			// header activates bare-authority redaction even without a host.
+			if (hasTrailer || headPg) return false;
 		} else {
 			let wordBeforeAt = lastAt;
 			while (wordBeforeAt > 0 && scanRest[wordBeforeAt - 1] !== ' ') wordBeforeAt--;
