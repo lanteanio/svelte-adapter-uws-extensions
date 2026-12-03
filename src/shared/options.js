@@ -78,23 +78,35 @@ const SPECIAL_SCHEME_RE = new RegExp(
 function decodeUnicodeEscapesOnce(text, skipPairs = true) {
 	if (!text.includes('\\u') && !text.includes('\\U')) return text;
 	let out = '';
+	let prevNonCtrl = 0;
 	for (let i = 0; i < text.length; i++) {
-		if (text.charCodeAt(i) === 92) {
+		const ch = text.charCodeAt(i);
+		if (ch === 92) {
 			if (skipPairs && i + 1 < text.length && text.charCodeAt(i + 1) === 92) {
 				out += '\\\\';
+				prevNonCtrl = 92;
 				i++;
 				continue;
 			}
 			if (i + 5 < text.length && (text[i + 1] === 'u' || text[i + 1] === 'U')) {
 				const hex = text.slice(i + 2, i + 6);
 				if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-					out += String.fromCharCode(parseInt(hex, 16));
+					const code = parseInt(hex, 16);
+					// In the raw-Unicode side view, keep `\` when `[/\\]` precedes
+					// a non-backslash `\uXXXX` so `\\u1234` / `/\u1234` authorities
+					// never lose their `[/\\]{2}` delimiter.
+					if (!skipPairs && code !== 92 && (prevNonCtrl === 47 || prevNonCtrl === 92)) {
+						out += '\\';
+					}
+					out += String.fromCharCode(code);
+					if (code !== 9 && code !== 10 && code !== 13) prevNonCtrl = code;
 					i += 5;
 					continue;
 				}
 			}
 		}
 		out += text[i];
+		if (ch !== 9 && ch !== 10 && ch !== 13) prevNonCtrl = ch;
 	}
 	return out;
 }
