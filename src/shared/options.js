@@ -53,44 +53,78 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 const AUTHORITY_START = /[/\\]{2}/;
 
 /**
- * Mask a scheme-less `user:password@host` segment (which ioredis accepts as a
- * URL string). First tries a bounded authority before the first `/`, `?`, or
- * `#` so a trailing `@` in the path, query, or fragment cannot shadow the
- * authority `@`. If no `@` appears before that separator, walks backwards over
- * `@` so passwords carrying an unencoded `/`, `?`, or `#` are still masked.
+ * Mask scheme-less `user:password@host` segments (which ioredis accepts as a
+ * URL string). Iterates across whitespace and list/prose delimiters so every
+ * credential in the string is masked, handles trailing `@` in paths/queries
+ * cleanly, masks from the first `?` or `#` to the end of the string, and falls
+ * back to walking backwards over `@` when a password contains an unencoded
+ * `/`, `?`, or `#`.
  *
  * @param {string} scan - Control-stripped text
- * @param {string} raw - Original text to return when no scheme-less credential is present
  * @returns {string}
  */
-function maskSchemeless(scan, raw) {
-	const sep = scan.search(/[/?#]/);
-	const auth = sep === -1 ? scan : scan.slice(0, sep);
-	const at = auth.lastIndexOf('@');
-	if (at > 0) {
-		const colon = auth.indexOf(':');
-		const host = auth.slice(at + 1);
-		if (colon !== -1 && colon < at && host.length > 0 && !/^\s/.test(host)) {
-			const rest = sep === -1 ? '' : scan.slice(sep);
-			const query = rest.search(/[?#]/);
-			const maskedRest = query === -1 ? rest : rest.slice(0, query + 1) + '***';
-			return auth.slice(0, colon + 1) + '***@' + host + maskedRest;
-		}
-	}
-	if (sep !== -1) {
-		const colon = scan.indexOf(':');
-		if (colon !== -1) {
-			for (let pos = scan.lastIndexOf('@'); pos > colon; pos = scan.lastIndexOf('@', pos - 1)) {
-				const tail = scan.slice(pos + 1);
-				if (tail.length > 0 && !/^[\s/?#]/.test(tail)) {
-					const query = tail.search(/[?#]/);
-					const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
-					return scan.slice(0, colon + 1) + '***@' + maskedTail;
+function maskSchemeless(scan) {
+	let out = '';
+	let pos = 0;
+	while (pos < scan.length) {
+		const slice = scan.slice(pos);
+		const sep = slice.search(/[/?#]/);
+		const head = sep === -1 ? slice : slice.slice(0, sep);
+		const at = head.lastIndexOf('@');
+		if (at > 0) {
+			const colon = head.indexOf(':');
+			const afterAt = head.slice(at + 1);
+			if (colon !== -1 && colon < at && afterAt.length > 0 && !/^\s/.test(afterAt)) {
+				const hostStop = afterAt.search(/[\s,;'"<>|(){}]/);
+				if (hostStop !== -1) {
+					out += head.slice(0, colon + 1) + '***@' + afterAt.slice(0, hostStop + 1);
+					pos += at + 1 + hostStop + 1;
+					continue;
 				}
+				const rest = sep === -1 ? '' : slice.slice(sep);
+				const query = rest.search(/[?#]/);
+				if (query !== -1) {
+					out += head.slice(0, colon + 1) + '***@' + afterAt + rest.slice(0, query + 1) + '***';
+					return out;
+				}
+				const restStop = rest.search(/[\s,;'"<>|(){}]/);
+				if (restStop !== -1) {
+					out += head.slice(0, colon + 1) + '***@' + afterAt + rest.slice(0, restStop + 1);
+					pos += sep + restStop + 1;
+					continue;
+				}
+				out += head.slice(0, colon + 1) + '***@' + afterAt + rest;
+				return out;
 			}
 		}
+		const colon = slice.indexOf(':');
+		if (colon !== -1) {
+			let matched = false;
+			for (let a = slice.lastIndexOf('@'); a > colon; a = slice.lastIndexOf('@', a - 1)) {
+				const tail = slice.slice(a + 1);
+				if (tail.length > 0 && !/^[\s/?#]/.test(tail)) {
+					const query = tail.search(/[?#]/);
+					if (query !== -1) {
+						out += slice.slice(0, colon + 1) + '***@' + tail.slice(0, query + 1) + '***';
+						return out;
+					}
+					const tailStop = tail.search(/[\s,;'"<>|(){}]/);
+					if (tailStop !== -1) {
+						out += slice.slice(0, colon + 1) + '***@' + tail.slice(0, tailStop + 1);
+						pos += a + 1 + tailStop + 1;
+						matched = true;
+						break;
+					}
+					out += slice.slice(0, colon + 1) + '***@' + tail;
+					return out;
+				}
+			}
+			if (matched) continue;
+		}
+		out += slice;
+		return out;
 	}
-	return raw;
+	return out;
 }
 
 /**
@@ -110,35 +144,48 @@ function maskSchemeless(scan, raw) {
 function maskUrlText(text) {
 	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
 	const start = scan.search(AUTHORITY_START);
-	let result;
 	if (start === -1) {
-		result = maskSchemeless(scan, text);
-	} else {
-		const prefix = scan.slice(0, start);
-		const authority = start + 2;
-		const at = scan.lastIndexOf('@');
-		let out;
-		let rest;
-		if (at >= authority) {
-			const isScheme = start === 0 || /(?:^|[\s('"=,;{<>|])[a-z][a-z0-9+.-]*:$/i.test(prefix);
-			if (isScheme) {
-				out = maskSchemeless(prefix, prefix) + scan.slice(start, authority) + '***@';
-			} else {
-				const colon = prefix.indexOf(':');
-				out = colon !== -1
-					? prefix.slice(0, colon + 1) + '***@'
-					: maskSchemeless(prefix, prefix) + scan.slice(start, authority) + '***@';
-			}
-			rest = at + 1;
-		} else {
-			out = maskSchemeless(prefix, prefix) + scan.slice(start, authority);
-			rest = authority;
-		}
-		const tail = scan.slice(rest);
-		const query = tail.search(/[?#]/);
-		result = query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***';
+		const masked = maskSchemeless(scan);
+		return redactConnectionUrl(masked === scan ? text : masked);
 	}
-	return redactConnectionUrl(result);
+	const prefix = scan.slice(0, start);
+	const authority = start + 2;
+	const at = scan.lastIndexOf('@');
+	if (at < authority) {
+		const maskedPrefix = maskSchemeless(prefix);
+		// If a scheme-less authority in `prefix` already opened a query or
+		// fragment before `//`/`\\`, stop at its masked `?***`/`#***` so
+		// nothing past `//`/`\\` inside that query or fragment can leak.
+		if (/[?#]\*\*\*$/.test(maskedPrefix) && (maskedPrefix !== prefix || /:[^/?#]*@/.test(prefix))) {
+			return redactConnectionUrl(maskedPrefix);
+		}
+		const out = maskedPrefix + scan.slice(start, authority);
+		const tail = scan.slice(authority);
+		const query = tail.search(/[?#]/);
+		return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+	}
+	let isScheme = start === 0;
+	if (!isScheme) {
+		const m = /(?:^|[\s('"=,;{<>|])([a-z][a-z0-9+.-]*):$/i.exec(prefix);
+		if (m) {
+			const beforeScheme = prefix.slice(0, m.index + m[0].length - m[1].length - 1);
+			// Only treat `m` as a standalone scheme when no unclosed `user:`
+			// credential is still open before it.
+			isScheme = beforeScheme.lastIndexOf(':') <= beforeScheme.lastIndexOf('@');
+		}
+	}
+	let out;
+	if (isScheme) {
+		out = maskSchemeless(prefix) + scan.slice(start, authority) + '***@';
+	} else {
+		const colon = prefix.indexOf(':');
+		out = colon !== -1
+			? prefix.slice(0, colon + 1) + '***@'
+			: maskSchemeless(prefix) + scan.slice(start, authority) + '***@';
+	}
+	const tail = scan.slice(at + 1);
+	const query = tail.search(/[?#]/);
+	return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
@@ -170,6 +217,8 @@ function unwrapBoxedString(value) {
 function maskingReplacer(key, value) {
 	let raw = value;
 	try { if (this && typeof this === 'object') raw = this[key]; } catch { /* fall back to JSON-transformed value */ }
+	if (types.isProxy(raw)) return `[${describeKind(raw)}]`;
+	if (types.isProxy(value)) return `[${describeKind(value)}]`;
 	if (isBinaryContainer(raw)) return `[${describeKind(raw)}]`;
 	if (isBinaryContainer(value)) return `[${describeKind(value)}]`;
 	if (isBufferJson(value)) return '[an instance of Buffer]';
@@ -180,7 +229,7 @@ function maskingReplacer(key, value) {
 	if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
 		const keys = Object.keys(value);
 		if (keys.some((k) => maskUrlText(k) !== k)) {
-			const copy = {};
+			const copy = Object.create(null);
 			for (const k of keys) copy[maskUrlText(k)] = /** @type {any} */ (value)[k];
 			return copy;
 		}
@@ -215,6 +264,7 @@ export function describeValue(value) {
 		case 'symbol': return maskUrlText(String(value));
 		case 'string': return JSON.stringify(maskUrlText(value));
 	}
+	if (types.isProxy(value)) return describeKind(value);
 	const boxed = unwrapBoxedString(value);
 	if (boxed !== null) return JSON.stringify(maskUrlText(boxed));
 	if (isBinaryContainer(value)) return describeKind(value);

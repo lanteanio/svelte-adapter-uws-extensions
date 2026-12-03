@@ -810,7 +810,13 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		`ERR @mylib:1: ["redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","&password=credential"] script: ${sha}, on @user_script:1.`,
 		'ERR user_script:1: {"a":"redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","b":"&password=credential#"} script: my_fn, on @user_script:1.',
 		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"redis\\u003a\\/\\/u:p\\u0040h\\/0","c":"#?password=credential"}',
-		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"redis\\u003a//u:p\\u0040h/0","c":"#?password=credential"}'
+		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"redis\\u003a//u:p\\u0040h/0","c":"#?password=credential"}',
+		// Lua chunk names `postgres` / `postgresql` activate pgScheme in raw scanning.
+		'ERR Error compiling function: postgres:1: {"a":"&?password=credential"}',
+		'ERR Error compiling script (new function): postgresql:1: {"a":"? &password=credential"}',
+		'ERR postgres:1: {"a":"&?password=credential"} script: my_fn, on @postgres:1.',
+		'ERR postgres:1: ? a=1 script: my_fn, on @postgres:1.\n&password=credential',
+		'ReplyError: ERR postgresql:1: &?a=1 script: my_fn, on @postgresql:1.\n&password=credential'
 	]) {
 		const out = redactConnectionUrl(embeddedJson);
 		expect(out, embeddedJson).not.toContain('credential');

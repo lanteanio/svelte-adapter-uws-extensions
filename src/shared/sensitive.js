@@ -772,7 +772,9 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 		if (headColon !== -1) {
 			if (hasTrailer && lastAt !== -1) return false;
 			prefixes.push('x: ');
-			if (head.indexOf('@', headColon + 1) !== -1) prefixes.push('x://h/ ');
+			if (head.indexOf('@', headColon + 1) !== -1 || /(?:^|[\s('"=,;{<>|\[])postgres(?:ql)?:/i.test(head)) {
+				prefixes.push('x://h/ ');
+			}
 		}
 		const restHasEscapedSlash = /\\(?:\/|u002f)/i.test(rest);
 		const safeHasEscapedSlash = /\\(?:\/|u002f)/i.test(safeRest);
@@ -875,7 +877,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
 	const headColon = head.indexOf(':');
-	let headActive = headColon !== -1 && head.indexOf('@', headColon + 1) !== -1;
+	let headActive = headColon !== -1 && (head.indexOf('@', headColon + 1) !== -1 || /(?:^|[\s('"=,;{<>|\[])postgres(?:ql)?:/i.test(head));
 	if (!headActive && headColon !== -1) {
 		let end = 0, at = -1;
 		while (end < scan.length && !'/#?'.includes(scan[end])) {
