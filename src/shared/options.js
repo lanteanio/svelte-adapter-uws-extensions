@@ -68,10 +68,23 @@ const AUTHORITY_START = /[/\\]{2}/;
  * @returns {string}
  */
 function maskUrlText(text) {
-	if (!text.includes('@') && !text.includes('?') && !AUTHORITY_START.test(text)) return text;
-	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
+	const redacted = redactConnectionUrl(text);
+	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	const start = scan.search(AUTHORITY_START);
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
+	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
+		const authority = start + 2;
+		let out = scan.slice(0, authority);
+		let rest = authority;
+		if (lastAt >= authority) {
+			out += '***@';
+			rest = lastAt + 1;
+		}
+		const tail = scan.slice(rest);
+		const query = tail.search(/[?#]/);
+		return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^(?:Symbol\()?[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
 		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
@@ -82,21 +95,7 @@ function maskUrlText(text) {
 		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
 		return redactConnectionUrl(prefix + '***@' + maskedTail);
 	}
-	const redacted = redactConnectionUrl(text);
-	const clean = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
-	const start = clean.search(AUTHORITY_START);
-	if (start === -1) return redacted;
-	const authority = start + 2;
-	const at = clean.lastIndexOf('@');
-	let out = clean.slice(0, authority);
-	let rest = authority;
-	if (at >= authority) {
-		out += '***@';
-		rest = at + 1;
-	}
-	const tail = clean.slice(rest);
-	const query = tail.search(/[?#]/);
-	return redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+	return redacted;
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
@@ -312,7 +311,13 @@ export function credential(check) {
 	return guarded;
 }
 
-const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isArraySafe = (value) => {
+	try { return Array.isArray(value); } catch { return false; }
+};
+const isObject = (value) => {
+	if (value === null || typeof value !== 'object') return false;
+	try { return !Array.isArray(value); } catch { return false; }
+};
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 
 /**
@@ -342,7 +347,7 @@ export function assertBooleanOption(surface, value) {
  */
 export function assertStringArrayOption(surface, value) {
 	if (value === undefined || value === null) return;
-	if (Array.isArray(value)) {
+	if (isArraySafe(value)) {
 		for (const entry of value) {
 			if (typeof entry === 'string') continue;
 			throw new Error(
@@ -358,8 +363,10 @@ export function assertStringArrayOption(surface, value) {
 /** An object whose prototype is `Object.prototype` or `null`, so a spread copies it as written. */
 const isPlainObject = (value) => {
 	if (value === null || typeof value !== 'object') return false;
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
+	try {
+		const proto = Object.getPrototypeOf(value);
+		return proto === Object.prototype || proto === null;
+	} catch { return false; }
 };
 
 export const option = Object.freeze({
@@ -380,10 +387,10 @@ export const option = Object.freeze({
 	 */
 	plainObject: rule('a plain object', isPlainObject),
 	string: rule('a string', (value) => typeof value === 'string'),
-	stringArray: rule('an array of strings', (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string')),
+	stringArray: rule('an array of strings', (value) => isArraySafe(value) && value.every((entry) => typeof entry === 'string')),
 	/** A list matched against field names, refused as the adapter's plugins refuse it. */
 	fieldNames: assertStringArrayOption,
-	numberArray: rule('an array of finite numbers', (value) => Array.isArray(value) && value.every(isFiniteNumber)),
+	numberArray: rule('an array of finite numbers', (value) => isArraySafe(value) && value.every(isFiniteNumber)),
 	positiveNumber: rule('a number > 0', (value) => isFiniteNumber(value) && value > 0),
 	positiveInteger: rule('an integer >= 1', (value) => Number.isSafeInteger(value) && value >= 1),
 	/**

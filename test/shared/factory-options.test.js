@@ -622,6 +622,12 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `user:${PASSWORD}@/x https://part@host` }),
 			() => createPubSubBus(redis, { breaker: `[user:first@h1][user:${PASSWORD}/p@h2]` }),
 			() => createPubSubBus(redis, { breaker: `user:first@h1=user:${PASSWORD}/p@h2` }),
+			() => createPubSubBus(redis, { breaker: `//${PASSWORD}@host:6379/0?tag=a@` }),
+			() => createPubSubBus(redis, { breaker: `//${PASSWORD}@host/0 and user:pw@h2` }),
+			() => createPubSubBus(redis, { breaker: `//host/0?token=${PASSWORD} and user:pw@h2` }),
+			() => createPubSubBus(redis, { breaker: `//host/0?token=${PASSWORD}&tag=a:b@c` }),
+			() => createPubSubBus(redis, { channel: Symbol(`//${PASSWORD}@host:6379/0/@`) }),
+			() => createPubSubBus(redis, { channel: { [`//${PASSWORD}@host:6379/0/@`]: 1 } }),
 			() => createPubSubBus(redis, { channel: Symbol(`app:${PASSWORD}@cache.internal:6379//0`) }),
 			() => createPubSubBus(redis, { channel: { [`app:${PASSWORD}@host//0`]: 1 } }),
 			() => createPubSubBus(redis, { channel: new String(bare) }),
@@ -643,7 +649,11 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { channel: new Proxy(new Uint8Array(Buffer.from(PASSWORD, 'utf8')), {}) }),
 			() => createPubSubBus(redis, { channel: { nested: new Proxy(new Uint8Array(Buffer.from(PASSWORD, 'utf8')), {}) } }),
 			() => createPubSubBus(redis, { channel: revoked.proxy }),
-			() => createRedisClient({ url: revoked.proxy, autoShutdown: false, options: { lazyConnect: true } })
+			() => createRedisClient({ url: revoked.proxy, autoShutdown: false, options: { lazyConnect: true } }),
+			() => createRedisClient({ options: revoked.proxy, autoShutdown: false }),
+			() => createPubSubBus(redis, { breaker: `https:/\n/host/0#access_token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `/\n/host/0#access_token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https:/\t/host/0#access_token=${PASSWORD}` })
 		]) {
 			const { thrown, text } = refusal(proxyBuild);
 			expect(thrown.name).toBe('Error');
@@ -660,11 +670,15 @@ describe('a refused credential option names the kind of value, never the value',
 			`postgres:app?host=h&password=${PASSWORD}&x=//y`,
 			`/run/redis.sock?password=${PASSWORD}&x=//y`,
 			`?host=h&password=${PASSWORD}&x=//y`,
-			`cache.internal:6379?password=${PASSWORD}&x=//y`
+			`cache.internal:6379?password=${PASSWORD}&x=//y`,
+			`foo\n/run/redis.sock?a=1#frag&password=${PASSWORD}\nuser:pw2@h2/0`,
+			`foo\n/run/redis.sock?password=a#${PASSWORD}\nuser:pw2@h2/0`,
+			`host1?a=1#frag\n?password=${PASSWORD}\nuser:pw2@h2/0`
 		]) {
 			const { thrown, text } = refusal(() => createPubSubBus(redis, { breaker: queryDsn }));
 			expect(thrown.message).toContain('password=***');
 			expect(text).not.toContain(PASSWORD);
+			expect(text).not.toContain('pw2');
 		}
 
 		const secretBuf = Buffer.from(PASSWORD, 'utf8');
