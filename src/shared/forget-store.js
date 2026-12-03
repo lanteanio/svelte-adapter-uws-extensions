@@ -422,7 +422,8 @@ export function createForgetStore(stores, options) {
 				if (r.status === 'fulfilled') {
 					const erased = /** @type {any} */ (r.value);
 					let total = 0;
-					let countError = null;
+					let countFailed = false;
+					let countError;
 					try {
 						const { n } = erased;
 						// A store may report a number or a nested breakdown; flatten to
@@ -432,9 +433,10 @@ export function createForgetStore(stores, options) {
 						total = typeof n === 'number' && n > 0 ? n
 							: (n && typeof n === 'object' ? Object.values(n).reduce((a, v) => a + (typeof v === 'number' && v > 0 ? v : 0), 0) : 0);
 					} catch (error) {
+						countFailed = true;
 						countError = error;
 					}
-					if (countError !== null) {
+					if (countFailed) {
 						failures.push(countError);
 						failedUnits++;
 						failedStores.push(name);
@@ -449,7 +451,7 @@ export function createForgetStore(stores, options) {
 					const legFailures = erased.legFailures;
 					if (legFailures && legFailures.length) {
 						failures.push(...legFailures);
-						if (countError === null) {
+						if (!countFailed) {
 							failedUnits++;
 							failedStores.push(name);
 						}

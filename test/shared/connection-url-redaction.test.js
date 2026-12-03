@@ -785,7 +785,25 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'connect failed: {"url":"redis:\\/\\/user:credential@host:6379\\/0"}',
 		'connect failed: {"url":"redis:\\u002f\\u002fhost\\u002f0?password=credential&db=1"}',
 		'connect failed: {"url":"\\/run\\/redis.sock?password=credential&db=2"}',
-		`ERR user_script:1: "redis:\\/\\/user:credential script: suffix, on @user_script:1.`
+		`ERR user_script:1: "redis:\\/\\/user:credential script: suffix, on @user_script:1.`,
+		// Escaped-slash JSON smuggling across Lua headers, trailers, and newlines.
+		'ERR @mylib:1: {"a":"redis:\\/\\/h\\/0?a=1","b":"&password=","c":"credential"}',
+		'ERR @mylib:1: {"a":"redis:\\u002f\\u002fh\\u002f0?a=1","b":"&password=","c":"credential"}',
+		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"#?password=credential"}',
+		'ERR @mylib:1: {"a":"\\u002ftmp\\u002fs","b":"#?password=credential"}',
+		'ERR @mylib:1: {"a":"\\/tmp\\/s?x=1","b":"#&password=credential"}',
+		'ERR Error compiling function: @user_function:3: {"a":"\\/tmp\\/s","b":"#?password=credential"}',
+		'ERR @mylib:1: {"a":"\\/tmp\\/s :\\/\\/x","b":"#?password=credential"}',
+		`ERR Error running script (call to f_${sha}): @user_script:1: {"a":"\\/tmp\\/s","b":"?a=1#&password=credential"}`,
+		'ERR @mylib:1: {"a":"redis:\\/\\/u:p@h\\u0023?password=credential"}',
+		'ERR @mylib:1: {"a":"redis:\\/\\/u:p@h\\/0?a=1","b":"redis:\\/\\/u:p@h&password=credential"}',
+		'ERR user_script:1: "redis:\\/\\/user:credential" script: suffix, on @user_script:1.',
+		'ERR user_script:1: {"dsn":"redis:\\/\\/user:credential"} script: suffix, on @user_script:1.',
+		'ERR user_script:1: "\\/run\\/redis.sock?a=1#frag" script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: "\\u002frun\\u002fredis.sock?a=1#frag" script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: {"a":"\\/tmp\\/s","b":"?a=1#frag"} script: my_fn, on @user_script:1.\n&password=credential',
+		`ERR user_script:1: {"dsn":"redis:\\/\\/host\\/0?password=credential"} script: ${sha}, on @user_script:1.\n&password=suffix`,
+		`ERR user_script:1: {"dsn":"redis:\\/\\/user:p@host","x":"credential"} script: ${sha}, on @user_script:1.`
 	]) {
 		const out = redactConnectionUrl(embeddedJson);
 		expect(out, embeddedJson).not.toContain('credential');

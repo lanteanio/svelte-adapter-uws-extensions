@@ -238,7 +238,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 			const head = prefix[1];
 			const rest = url.slice(head.length);
 			const safeRest = redactConnectionUrl(rest, undefined, true);
-			if (canStripLuaHeader(head, rest, head.includes('Error compiling '), false)) {
+			if (canStripLuaHeader(head, rest, head.includes('Error compiling '), false, safeRest)) {
 				return head + safeRest;
 			}
 		} else if (url.includes(', on @')) {
@@ -250,7 +250,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 				const tail = url.slice(frame[0].length);
 				const safeDetail = redactConnectionUrl(detail, undefined, true);
 				const safeTail = tail.length > 0 ? redactConnectionUrl(tail, undefined, true) : '';
-				if (canStripLuaHeader(head, detail, false, true) && canSplitLuaTrailer(head, detail, trailer, tail, safeTail)) {
+				if (canStripLuaHeader(head, detail, false, true, safeDetail) && canSplitLuaTrailer(head, detail, trailer, tail, safeTail, safeDetail)) {
 					return head + safeDetail + trailer + safeTail;
 				}
 			}
@@ -260,7 +260,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 				const head = fnPrefix[1];
 				const rest = url.slice(head.length);
 				const safeRest = redactConnectionUrl(rest, undefined, true);
-				if (canStripLuaHeader(head, rest, false, false)) {
+				if (canStripLuaHeader(head, rest, false, false, safeRest)) {
 					return head + safeRest;
 				}
 			}
@@ -696,6 +696,54 @@ function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt,
 }
 
 /**
+ * Return `true` when every redaction range found in `prefix + safeRest` under
+ * `unescapeSlashes` starts inside `safeRest` and covers only an already-masked
+ * `***` token (optionally closed by trailing JSON string/container punctuation).
+ * @param {string} prefix
+ * @param {string} safeRest
+ * @param {boolean} unescapeSlashes
+ */
+function rangesAlreadyRedacted(prefix, safeRest, unescapeSlashes) {
+	const ranges = collectRedactionRanges(prefix + safeRest, false, unescapeSlashes);
+	for (const [start, end] of ranges) {
+		if (start < prefix.length) return false;
+		const slice = safeRest.slice(start - prefix.length, end - prefix.length);
+		if (!/^\*\*\*(?:"[\s\}\]]*)?$/.test(slice)) return false;
+	}
+	return true;
+}
+
+/**
+ * Return `true` when every escaped-slash redaction range in `prefix + rest`
+ * falls within a single JSON string token whose only escapes are `\/` or
+ * `\u002f` (so JSON decoding cannot diverge from the escaped-slash scan view)
+ * and extends past that token only across closing container punctuation.
+ * @param {string} prefix
+ * @param {string} rest
+ * @param {Array<[number, number, boolean]>} tokens
+ */
+function escapedJsonRangesContained(prefix, rest, tokens) {
+	const ranges = collectRedactionRanges(prefix + rest, false, true);
+	for (const [start, end] of ranges) {
+		if (start < prefix.length) return false;
+		const s = start - prefix.length;
+		const e = end - prefix.length;
+		let matched = false;
+		for (let i = 0; i < tokens.length; i++) {
+			const [tStart, tEnd, slashOnly] = tokens[i];
+			if (s > tStart && s < tEnd - 1) {
+				if (!slashOnly) return false;
+				if (e > tEnd - 1 && !/^[\s\}\]]*$/.test(rest.slice(tEnd, e))) return false;
+				matched = true;
+				break;
+			}
+		}
+		if (!matched) return false;
+	}
+	return true;
+}
+
+/**
  * Verify that stripping a Lua error header before `rest` cannot expose a bare
  * ioredis credential (`<secret>@host`, `@host?password=`), a query password
  * that the header's own `@` marker would have activated, or any credential that
@@ -704,8 +752,9 @@ function classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, hasEarlierAt,
  * @param {string} rest
  * @param {boolean} isCompile
  * @param {boolean} hasTrailer
+ * @param {string} safeRest
  */
-function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
+function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 	const isJson = isValidJsonContainer(rest);
 	const headColon = head.indexOf(':');
 	const scanRest = stripUrlControls(rest);
@@ -716,15 +765,32 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 		authEnd++;
 	}
 	if (isJson) {
-		// Validate the raw JSON bytes directly against the raw scanner so JSON
-		// decoding cannot hide bare colons, escapes, socket paths, or open queries.
-		if (redactConnectionUrl('_ ' + rest, undefined, true, true) !== '_ ' + rest) return false;
+		// Validate the raw JSON bytes directly against both the raw and
+		// escaped-slash scanners so JSON decoding cannot hide bare colons,
+		// escapes, socket paths, or open queries across string boundaries.
+		const prefixes = ['_ '];
 		if (headColon !== -1) {
 			if (hasTrailer && lastAt !== -1) return false;
-			if (redactConnectionUrl('x: ' + rest, undefined, true, true) !== 'x: ' + rest) return false;
-			if (head.indexOf('@', headColon + 1) !== -1 && redactConnectionUrl('x://h/ ' + rest, undefined, true, true) !== 'x://h/ ' + rest) {
-				return false;
+			prefixes.push('x: ');
+			if (head.indexOf('@', headColon + 1) !== -1) prefixes.push('x://h/ ');
+		}
+		const restHasEscapedSlash = /\\(?:\/|u002f)/i.test(rest);
+		const safeHasEscapedSlash = /\\(?:\/|u002f)/i.test(safeRest);
+		/** @type {Array<[number, number, boolean]>} */
+		const tokens = [];
+		if (restHasEscapedSlash) {
+			const re = /"(?:[^"\\]|\\.)*"/g;
+			for (let m = re.exec(rest); m !== null; m = re.exec(rest)) {
+				const inner = m[0].slice(1, -1);
+				const slashOnly = !inner.includes('\\') || !inner.replace(/\\(?:\/|u002f)/gi, '').includes('\\');
+				tokens.push([m.index, m.index + m[0].length, slashOnly]);
 			}
+		}
+		for (const prefix of prefixes) {
+			if (redactConnectionUrl(prefix + rest, undefined, true, true) !== prefix + rest) return false;
+			if (!rangesAlreadyRedacted(prefix, safeRest, false)) return false;
+			if (safeHasEscapedSlash && !rangesAlreadyRedacted(prefix, safeRest, true)) return false;
+			if (restHasEscapedSlash && !escapedJsonRangesContained(prefix, rest, tokens)) return false;
 		}
 		return true;
 	}
@@ -784,10 +850,11 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
  * @param {string} trailer
  * @param {string} tail
  * @param {string} safeTail
+ * @param {string} safeDetail
  */
-function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
-	if (!canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, false)) return false;
-	if (!isValidJsonContainer(detail) && /\\(?:\/|u002f)/i.test(detail) && !canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, true)) return false;
+function canSplitLuaTrailer(head, detail, trailer, tail, safeTail, safeDetail) {
+	if (!canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetail, false)) return false;
+	if (/\\(?:\/|u002f)/i.test(detail) && !canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetail, true)) return false;
 	return true;
 }
 
@@ -797,10 +864,13 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
  * @param {string} trailer
  * @param {string} tail
  * @param {string} safeTail
+ * @param {string} safeDetail
  * @param {boolean} unescapeSlashes
  */
-function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, unescapeSlashes) {
+function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetail, unescapeSlashes) {
 	const { scan, controlCount } = buildScan(detail, unescapeSlashes);
+	const selfContainedJson = unescapeSlashes && tail.length === 0 && isValidJsonContainer(detail) &&
+		safeDetail !== detail && /^ script: [\da-f]{40}, on @/i.test(trailer);
 	const detailRootSocket = scan[0] === '/' && !(scan[1] === '/' && !(controlCount !== null && controlCount[1] > controlCount[0]));
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
@@ -848,7 +918,14 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, unescapeS
 					authorityEnd++;
 				}
 			}
-			if ((scheme || relative) && authorityEnd === scan.length) return false;
+			if ((scheme || relative) && authorityEnd === scan.length) {
+				if (!selfContainedJson || lastAt < start) return false;
+				const rawAt = detail.lastIndexOf('@');
+				const hostTail = rawAt === -1 ? null : /^([^"\s\}\]]+)"[\s\}\]]*$/.exec(detail.slice(rawAt + 1));
+				if (!hostTail || !isValidProseHost(hostTail[1], { allowPort: true, allowSingleLabel: true, allowIpv6: true, allowTrailingPunct: false, allowLocalhost: true })) {
+					return false;
+				}
+			}
 			if (bare && authorityEnd === scan.length) {
 				if (lastAt < start) return false;
 				// Validate the raw detail suffix after the final `@` so tab
@@ -885,7 +962,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, unescapeS
 		if (char === '#') { fragment = true; query = false; pendingQuery = false; }
 		else if (char === '?' && (!query || pendingQuery) && !fragment) { query = true; pendingQuery = false; }
 	}
-	if (query || socketQuery) return false;
+	if (socketQuery || (query && !selfContainedJson)) return false;
 	if (tail.length > 0) {
 		const scanTail = stripUrlControls(tail);
 		const firstSep = scanTail.search(/[/?#]/);

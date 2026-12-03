@@ -258,6 +258,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 	/** @type {any} */
 	let relayTimer = null;
 	let relayWait = 0;
+	let flushing = false;
 
 	function relayLost() {
 		relayTimer = null;
@@ -306,7 +307,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		 * @param {number} [submitted] Generation that issued the Redis command.
 		 */
 		lostOutbound(topics, submitted = generation) {
-			if (submitted !== generation) return;
+			if (submitted !== generation || flushing) return;
 			if (typeof topics === 'string') {
 				if (isApplicationTopic(topics) && lost.size < GAP_MAX_LOST_TOPICS) lost.add(topics);
 			} else if (Array.isArray(topics)) {
@@ -335,12 +336,17 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 			const topics = [...lost];
 			lost.clear();
 			relayWait = 0;
-			if (send) {
-				try { send(topics, dropped, GAP_MAX_JITTER_MS); } catch { /* best-effort on deactivation */ }
-				return;
-			}
-			for (let i = 0; i < topics.length; i++) {
-				try { relay(topics[i], dropped, GAP_MAX_JITTER_MS); } catch { /* no channel to send this topic on */ }
+			flushing = true;
+			try {
+				if (send) {
+					try { send(topics, dropped, GAP_MAX_JITTER_MS); } catch { /* best-effort on deactivation */ }
+					return;
+				}
+				for (let i = 0; i < topics.length; i++) {
+					try { relay(topics[i], dropped, GAP_MAX_JITTER_MS); } catch { /* no channel to send this topic on */ }
+				}
+			} finally {
+				flushing = false;
 			}
 		},
 		/** A relay reached Redis; with nothing left to send, the next loss waits the first delay again. */

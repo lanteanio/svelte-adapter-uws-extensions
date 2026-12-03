@@ -10,6 +10,14 @@ function isMessageKey(value) {
 	return typeof value === 'string' && /^[A-Za-z0-9_.-]+$/.test(value) && Buffer.byteLength(value, 'utf8') <= MAX_MESSAGE_KEY_BYTES;
 }
 
+function isStringArray(value, max) {
+	if (!Array.isArray(value) || value.length > max) return false;
+	for (let i = 0; i < value.length; i++) {
+		if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return false;
+	}
+	return true;
+}
+
 function validateMessageParams(params, label) {
 	const error = () => new Error('degradation policy: ' + label + '.messageParams must be a plain object with at most 64 entries, safe keys, scalar values, strings of at most 1024 UTF-8 bytes, and at most 4096 serialized UTF-8 bytes');
 	if (!params || typeof params !== 'object' || Array.isArray(params)) throw error();
@@ -35,10 +43,10 @@ function validateMessageParams(params, label) {
 export function validatePolicyEnvelope(env, label) {
 	if (env == null) return null;
 	if (typeof env !== 'object' || Array.isArray(env)) throw new Error('degradation policy: ' + label + ' must be an object or null');
-	if (env.streams !== undefined && (!Array.isArray(env.streams) || env.streams.length > MAX_AFFECTED_ITEMS || !env.streams.every((s) => typeof s === 'string'))) {
+	if (env.streams !== undefined && !isStringArray(env.streams, MAX_AFFECTED_ITEMS)) {
 		throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ')');
 	}
-	if (env.rpcs !== undefined && (!Array.isArray(env.rpcs) || env.rpcs.length > MAX_AFFECTED_ITEMS || !env.rpcs.every((s) => typeof s === 'string'))) {
+	if (env.rpcs !== undefined && !isStringArray(env.rpcs, MAX_AFFECTED_ITEMS)) {
 		throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ')');
 	}
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {

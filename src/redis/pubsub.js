@@ -694,24 +694,28 @@ export function createPubSubBus(client, options = {}) {
 			if (validator.acceptRaw(msg)) msgs.push(msg);
 		}
 		if (msgs.length === 0) return;
-		let release;
-		try { release = guardBreaker(b); } catch { return; }
+		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
+		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
 		let redis;
-		try { redis = relayPublisher(); } catch { release(); return; }
-		try {
-			if (msgs.length === 1) {
-				redis.publish(channel, msgs[0]).then(() => b?.success(), (err) => b?.failure(err));
-				return;
+		try { redis = relayPublisher(); } catch { return; }
+		for (let offset = 0; offset < msgs.length; offset += GAP_SLICE) {
+			try { guardBreaker(b); } catch { return; }
+			const end = Math.min(offset + GAP_SLICE, msgs.length);
+			try {
+				if (end - offset === 1) {
+					redis.publish(channel, msgs[offset]).then(onSuccess, onFailure);
+					continue;
+				}
+				const pipe = redis.pipeline();
+				for (let i = offset; i < end; i++) pipe.publish(channel, msgs[i]);
+				pipe.exec().then((results) => {
+					const err = firstCommandError(results);
+					if (err) onFailure(err);
+					else onSuccess();
+				}, onFailure);
+			} catch (err) {
+				onFailure(err);
 			}
-			const pipe = redis.pipeline();
-			for (let i = 0; i < msgs.length; i++) pipe.publish(channel, msgs[i]);
-			pipe.exec().then((results) => {
-				const err = firstCommandError(results);
-				if (err) b?.failure(err);
-				else b?.success();
-			}, (err) => b?.failure(err));
-		} catch (err) {
-			b?.failure(err);
 		}
 	}
 

@@ -27,6 +27,8 @@
  * @module svelte-adapter-uws-extensions/shared/options
  */
 
+import { redactConnectionUrl } from './sensitive.js';
+
 /**
  * Milliseconds ceiling of a Node timer delay. `setTimeout` / `setInterval`
  * store the delay in a signed 32-bit integer, and a larger delay overflows to
@@ -68,15 +70,24 @@ function maskUrlText(text) {
 	const start = scan.search(AUTHORITY_START);
 	if (start === -1) {
 		// Scheme-less user:password@host (which ioredis accepts as a URL string).
-		const at = scan.lastIndexOf('@');
-		if (at <= 0) return text;
-		const colon = scan.indexOf(':');
-		if (colon === -1 || colon > at) return text;
-		const tail = scan.slice(at + 1);
-		if (tail.length === 0 || /^[\s/?#]/.test(tail)) return text;
-		const query = tail.search(/[?#]/);
-		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
-		return scan.slice(0, colon + 1) + '***@' + maskedTail;
+		// Bound the authority search before the first `/`, `?`, or `#` so a
+		// trailing `@` in the path, query, or fragment cannot shadow the
+		// authority `@`, and fall back to connection-URL redaction for
+		// scheme-less query-string DSNs (postgres:, socket paths, bare hosts).
+		const sep = scan.search(/[/?#]/);
+		const auth = sep === -1 ? scan : scan.slice(0, sep);
+		const at = auth.lastIndexOf('@');
+		if (at > 0) {
+			const colon = auth.indexOf(':');
+			const host = auth.slice(at + 1);
+			if (colon !== -1 && colon < at && host.length > 0 && !/^\s/.test(host)) {
+				const rest = sep === -1 ? '' : scan.slice(sep);
+				const query = rest.search(/[?#]/);
+				const maskedRest = query === -1 ? rest : rest.slice(0, query + 1) + '***';
+				return redactConnectionUrl(auth.slice(0, colon + 1) + '***@' + host + maskedRest);
+			}
+		}
+		return redactConnectionUrl(text);
 	}
 	const authority = start + 2;
 	const at = scan.lastIndexOf('@');
@@ -97,6 +108,15 @@ function isBinaryContainer(value) {
 		(typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
 }
 
+/** Unwrap a boxed String object (including cross-realm instances), or return null. */
+function unwrapBoxedString(value) {
+	if (value instanceof String) return String.prototype.valueOf.call(value);
+	if (value !== null && typeof value === 'object' && Object.prototype.toString.call(value) === '[object String]') {
+		try { return String.prototype.valueOf.call(value); } catch { return null; }
+	}
+	return null;
+}
+
 /**
  * `JSON.stringify` replacer of {@link describeValue}: masks every string and
  * every object key that looks like a URL, writes a BigInt as `<n>n`, and
@@ -110,7 +130,10 @@ function maskingReplacer(key, value) {
 	let raw = value;
 	try { if (this && typeof this === 'object') raw = this[key]; } catch { /* fall back to JSON-transformed value */ }
 	if (isBinaryContainer(raw)) return `[${describeKind(raw)}]`;
+	if (isBinaryContainer(value)) return `[${describeKind(value)}]`;
 	if (typeof value === 'string') return maskUrlText(value);
+	const boxed = unwrapBoxedString(value);
+	if (boxed !== null) return maskUrlText(boxed);
 	if (typeof value === 'bigint') return `${value}n`;
 	if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
 		const keys = Object.keys(value);
@@ -150,6 +173,8 @@ export function describeValue(value) {
 		case 'symbol': return maskUrlText(String(value));
 		case 'string': return JSON.stringify(maskUrlText(value));
 	}
+	const boxed = unwrapBoxedString(value);
+	if (boxed !== null) return JSON.stringify(maskUrlText(boxed));
 	if (isBinaryContainer(value)) return describeKind(value);
 	try {
 		const json = JSON.stringify(value, maskingReplacer);

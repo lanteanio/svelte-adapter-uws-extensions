@@ -157,6 +157,15 @@ describe('createDegradationPolicy', () => {
 		expect(isHealthEvent('degraded', { at: 1, mitigation: { rpcs: tooManyRpcs } })).toBe(false);
 		expect(isHealthEvent('recovered', { at: 1, recovery: { streams: tooManyStreams } })).toBe(false);
 		expect(isHealthEvent('recovered', { at: 1, recovery: { rpcs: tooManyRpcs } })).toBe(false);
+
+		// Sparse arrays must not slip past Array.prototype.every() hole skipping.
+		const sparse = ['a'];
+		sparse.length = 3;
+		sparse[2] = 'b';
+		expect(() => createDegradationPolicy({ mitigation: { streams: sparse } })).toThrow(/streams/);
+		expect(() => createDegradationPolicy({ mitigation: { rpcs: sparse } })).toThrow(/rpcs/);
+		expect(isHealthEvent('degraded', { at: 1, mitigation: { streams: sparse } })).toBe(false);
+		expect(isHealthEvent('degraded', { at: 1, mitigation: { rpcs: sparse } })).toBe(false);
 	});
 });
 

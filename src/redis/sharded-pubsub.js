@@ -375,7 +375,7 @@ export function createShardedBus(client, options = {}) {
 		gapEverywhere = false;
 		const channels = new Set(gapChannels);
 		gapChannels.clear();
-		if (typeof platform.subscribers !== 'function') return;
+		if ((!everywhere && channels.size === 0) || typeof platform.subscribers !== 'function') return;
 		const topics = [...followCounts.keys()];
 		let skipped = 0;
 		for (let i = 0; i < topics.length; i++) {
@@ -693,18 +693,21 @@ export function createShardedBus(client, options = {}) {
 		for (let i = 0; i < topics.length; i++) {
 			const topic = topics[i];
 			const msg = JSON.stringify({ instanceId, topic, event: GAP_EVENT, data, s: false, j: jitterMs });
-			if (validator.acceptRaw(msg)) commands.push(['spublish', channelFor(topic), msg]);
+			if (!validator.acceptRaw(msg)) continue;
+			try { commands.push(['spublish', channelFor(topic), msg]); } catch { /* invalid or unroutable topic */ }
 		}
 		if (commands.length === 0) return;
 		try { guardBreaker(b); } catch { return; }
+		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
+		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
 		try {
 			execMultiSlot(client.redis, commands).then((results) => {
 				const err = firstCommandError(results);
-				if (err) b?.failure(err);
-				else b?.success();
-			}, (err) => b?.failure(err));
+				if (err) onFailure(err);
+				else onSuccess();
+			}, onFailure);
 		} catch (err) {
-			b?.failure(err);
+			onFailure(err);
 		}
 	}
 
@@ -1054,13 +1057,11 @@ export function createShardedBus(client, options = {}) {
 		}
 		// What peers published on a moved channel until it is subscribed again
 		// never arrives.
-		if (moved.length > 0) {
-			hints?.restoreStarted();
-			gapNotices.restoreStarted();
-		}
+		if (moved.length > 0) hints?.restoreStarted();
 		// Re-subscribe the moved channels in parallel for fast recovery; the
 		// topology was refreshed above, so none resolves a stale owner. One
 		// failure does not abort the rest.
+		let restored = 0;
 		let failed = 0;
 		let first = null;
 		await Promise.all(moved.map((channel) =>
@@ -1068,6 +1069,7 @@ export function createShardedBus(client, options = {}) {
 				() => {
 					mResubscribes?.inc();
 					gapChannels.add(channel);
+					restored++;
 				},
 				(err) => {
 					failed++;
@@ -1078,6 +1080,10 @@ export function createShardedBus(client, options = {}) {
 		// A close during the reconciliation ends it; nothing is left to report,
 		// and the report latches belong to whatever bus is active now.
 		if (generation !== subGeneration) return true;
+		// Only trigger a gap-notice sweep when at least one channel actually
+		// resubscribed, so a permanently refused channel cannot drive empty
+		// sweeps on every retry pass or block notices for restored channels.
+		if (restored > 0) gapNotices.lostInbound();
 		if (first === null) {
 			refreshFailing = false;
 			channelsFailing = false;
@@ -1108,10 +1114,6 @@ export function createShardedBus(client, options = {}) {
 			subReconcile().then((complete) => {
 				// One that outlived a close leaves the retry state alone.
 				if (generation !== subGeneration) return;
-				// End the gap-notice restore phase after every pass so channels
-				// that resubscribed are notified and a permanently refused
-				// channel cannot block every later round.
-				gapNotices.restoreEnded();
 				if (complete) {
 					reconcileRetryMs = 0;
 					hints?.restoreEnded();

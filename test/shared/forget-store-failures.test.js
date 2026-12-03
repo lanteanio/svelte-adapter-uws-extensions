@@ -56,8 +56,7 @@ describe('composed erasure failure isolation', () => {
 		expect(error.failures[0]).toBe(failure);
 	});
 
-	it('catches a throwing getter on a fulfilled store breakdown inside ERASURE_INCOMPLETE and names the store', async () => {
-		const getterError = new Error('breakdown unreadable');
+	it.each([new Error('breakdown unreadable'), null, undefined])('catches a throwing getter (%s) on a fulfilled store breakdown inside ERASURE_INCOMPLETE and names the store', async getterError => {
 		const hostile = Object.defineProperty({}, 'rows', { enumerable: true, get() { throw getterError; } });
 		const error = await createForgetStore({
 			empty: { purgeUser() { return 0; } },

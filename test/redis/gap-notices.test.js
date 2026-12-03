@@ -243,6 +243,24 @@ describe('gap notices', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('does not re-arm outbound retry timers when flushOutbound() re-enters lostOutbound()', () => {
+		let flushed = 0;
+		const notices = createGapNotices({
+			source: 'test-bus',
+			platform: () => null,
+			localTopics: () => [],
+			relay: (topic) => {
+				flushed++;
+				notices.lostOutbound(topic);
+			}
+		});
+		notices.lostOutbound('chat');
+		expect(vi.getTimerCount()).toBe(1);
+		notices.flushOutbound();
+		expect(flushed).toBe(1);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('owes a topic a peer named one notice, however many peers named it', async () => {
 		const r = rig(new Map([['room', 3], ['quiet', 0]]));
 		for (let i = 0; i < 5; i++) r.notices.peerLost('room');
@@ -865,7 +883,11 @@ describe('sharded bus gap notices', () => {
 			return sub;
 		};
 		const p = mockPlatform();
-		p.subscribers = (topic) => (topic === 'good' || topic === 'denied' ? 2 : 0);
+		let subscriberChecks = 0;
+		p.subscribers = (topic) => {
+			subscriberChecks++;
+			return topic === 'good' || topic === 'denied' ? 2 : 0;
+		};
 		const bus = createShardedBus(source);
 		cleanups.push(() => bus.deactivate());
 		await bus.activate(p);
@@ -881,6 +903,11 @@ describe('sharded bus gap notices', () => {
 		// Even though `denied` failed permanently, `good` restored and gets notified.
 		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
 		expect(gaps(p).map((f) => [f.topic, f.data])).toEqual([['good', reconnected('redis-sharded-pubsub')]]);
+		// Subsequent reconcile retries that restore zero channels must not sweep
+		// local subscribers repeatedly.
+		const checksAfterRestore = subscriberChecks;
+		await vi.advanceTimersByTimeAsync(15000);
+		expect(subscriberChecks).toBe(checksAfterRestore);
 	});
 });
 
