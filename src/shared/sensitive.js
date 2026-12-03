@@ -400,8 +400,7 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 			}
 		}
 		const bare = name !== null;
-		const pgScheme = bare && (/^postgres(?:ql)?$/i.test(name) ||
-			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^postgres(?:ql)?$/i.test(scan.slice(rawToken, i))));
+		const pgScheme = bare && hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -529,6 +528,32 @@ function rangeHasUrlControl(raw, scanStart, scanEnd) {
 		if (pos === scanStart) origStart = i;
 		if (pos === scanEnd) return (i - origStart) !== (scanEnd - scanStart);
 		pos++;
+	}
+	return false;
+}
+
+/**
+ * Return `true` when `token` or any recent control/bracket boundary in
+ * `rawStarts` begins a `postgres` / `postgresql` scheme token ending at `i`.
+ * Bounded to `i - 10` (length of `postgresql`), so O(1) per `:`.
+ * @param {string} scan
+ * @param {number[]} rawStarts
+ * @param {number} token
+ * @param {number} lastColon
+ * @param {number} lastQuestion
+ * @param {number} i
+ */
+function hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i) {
+	const minStart = i - 10;
+	if (token >= minStart && lastColon < token && lastQuestion < token && /^postgres(?:ql)?$/i.test(scan.slice(token, i))) {
+		return true;
+	}
+	for (let k = rawStarts.length - 1; k >= 0; k--) {
+		const s = rawStarts[k];
+		if (s < minStart) break;
+		if (s > token && lastColon < s && lastQuestion < s && /^postgres(?:ql)?$/i.test(scan.slice(s, i))) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -911,8 +936,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 			}
 		}
 		const bare = name !== null;
-		const pgScheme = bare && (/^postgres(?:ql)?$/i.test(name) ||
-			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^postgres(?:ql)?$/i.test(scan.slice(rawToken, i))));
+		const pgScheme = bare && hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;

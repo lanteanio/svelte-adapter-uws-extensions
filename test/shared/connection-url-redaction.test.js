@@ -820,7 +820,13 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR Error compiling function: postgres:1: {"a":"credential@/0"}',
 		'ERR Error compiling function: postgres:1: credential@/db',
 		'ERR Error compiling function: postgres:1: credential@',
-		'foo\npostgres:app?host=h&password=credential'
+		'foo\npostgres:app?host=h&password=credential',
+		'foo\npost\tgres:app?host=h&password=credential',
+		'foo\npostgres\t:app?host=h&password=credential',
+		'foo\tpost\ngresql:app?host=h&password=credential',
+		'foo[post\tgres:app?host=h&password=credential',
+		'ERR user_script:1: foo\tpost\tgres:app?a=1 script: my_fn, on @user_script:1.\n&password=credential',
+		'ERR user_script:1: foo\tpostgres\t:app?a=1 script: my_fn, on @user_script:1.\n&password=credential'
 	]) {
 		const out = redactConnectionUrl(embeddedJson);
 		expect(out, embeddedJson).not.toContain('credential');

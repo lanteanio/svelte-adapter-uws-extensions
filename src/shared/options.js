@@ -51,22 +51,9 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
+const HAS_URL_ESCAPE_RE = /\\+u00(?:2f|3f|23|40|3a|5c|26|3d)/i;
+const URL_ESCAPE_RE = /\\+u00(?:2f|3f|23|40|3a|5c|26|3d)/gi;
 
-/**
- * Mask what a URL-shaped string can carry as a credential: the whole userinfo
- * (a token used as the user name included) and the whole query and fragment.
- * Everything from a leading scheme's `//` (or the first `:` for scheme-less
- * credentials) to the last `@` of the string is masked, and after that
- * everything from the first `?` or `#`. The bounds are taken this wide on
- * purpose: a password holding an unencoded `/`, `?`, `#`, whitespace, or
- * multiple concatenated URLs cannot hide a tail between `:` and `@`, and a
- * refusal message can pay the price of over-masking. Tabs and line breaks are
- * stripped on URL-shaped spans as a URL parser drops them, while preserving
- * raw control boundaries for scheme-less query DSNs (`postgres:`, sockets).
- *
- * @param {string} text
- * @returns {string}
- */
 /**
  * Once a query password was scrubbed, drop any trailing query/fragment or
  * second URL past the redacted `=***` span so a swallowed `://` / `//` / `:`
@@ -86,14 +73,30 @@ function trimAfterQueryMask(original, masked) {
 	return masked.slice(0, eqMask.index + eqMask[0].length) + suffix;
 }
 
+/**
+ * Mask what a URL-shaped string can carry as a credential: the whole userinfo
+ * (a token used as the user name included) and the whole query and fragment.
+ * Everything from a leading scheme's `//` (or the first `:` for scheme-less
+ * credentials) to the last `@` of the string is masked, and after that
+ * everything from the first `?` or `#`. The bounds are taken this wide on
+ * purpose: a password holding an unencoded `/`, `?`, `#`, whitespace, or
+ * multiple concatenated URLs cannot hide a tail between `:` and `@`, and a
+ * refusal message can pay the price of over-masking. Tabs and line breaks are
+ * stripped on URL-shaped spans as a URL parser drops them, while preserving
+ * raw control boundaries for scheme-less query DSNs (`postgres:`, sockets).
+ *
+ * @param {string} text
+ * @returns {string}
+ */
 function maskUrlText(text) {
-	const redacted = redactConnectionUrl(text);
-	let scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
-	let decoded = false;
-	if (/\\u00(?:2f|3f|23|40|3a|5c)/i.test(scan)) {
-		scan = scan.replace(/\\u00(?:2f|3f|23|40|3a|5c)/gi, (m) => String.fromCharCode(parseInt(m.slice(2), 16)));
-		decoded = true;
+	let redacted = redactConnectionUrl(text);
+	let decodedRedacted = redacted;
+	if (HAS_URL_ESCAPE_RE.test(redacted)) {
+		const decodedRaw = redacted.replace(URL_ESCAPE_RE, (m) => String.fromCharCode(parseInt(m.slice(-4), 16)));
+		decodedRedacted = redactConnectionUrl(decodedRaw);
+		if (decodedRedacted !== decodedRaw) redacted = decodedRedacted;
 	}
+	const scan = /[\t\n\r]/.test(decodedRedacted) ? decodedRedacted.replace(/[\t\n\r]/g, '') : decodedRedacted;
 	const start = scan.search(AUTHORITY_START);
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
@@ -121,8 +124,7 @@ function maskUrlText(text) {
 		const masked = redactConnectionUrl(prefix + '***@' + maskedTail);
 		return trimAfterQueryMask(text, masked);
 	}
-	const result = decoded ? redactConnectionUrl(scan) : redacted;
-	return trimAfterQueryMask(text, result);
+	return trimAfterQueryMask(text, redacted);
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
