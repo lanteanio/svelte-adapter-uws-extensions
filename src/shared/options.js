@@ -68,8 +68,21 @@ const AUTHORITY_START = /[/\\]{2}/;
  * @returns {string}
  */
 function maskUrlText(text) {
-	const redacted = redactConnectionUrl(text);
-	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	let redacted = redactConnectionUrl(text);
+	if (redacted !== text) {
+		// Once a query password was scrubbed, drop any trailing query/fragment
+		// or second URL that followed an `&`/`#` delimiter so a swallowed
+		// `://` / `//` / `:` cannot leave a later token or secret exposed.
+		const eqMask = /=(?:[\t\n\r]|\\[tnr])*\*\*\*/.exec(redacted);
+		if (eqMask !== null) {
+			const suffix = redacted.startsWith('Symbol(') && redacted.endsWith(')') ? ')' : '';
+			redacted = redacted.slice(0, eqMask.index + eqMask[0].length) + suffix;
+		}
+	}
+	let scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	if (/\\u00(?:2f|3f|23|40|3a|5c)/i.test(scan)) {
+		scan = scan.replace(/\\u00(?:2f|3f|23|40|3a|5c)/gi, (m) => String.fromCharCode(parseInt(m.slice(2), 16)));
+	}
 	const start = scan.search(AUTHORITY_START);
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
