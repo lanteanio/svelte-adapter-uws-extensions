@@ -51,54 +51,75 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
+/** WHATWG special schemes also accept a single `/` or `\` before authority. */
+const SPECIAL_SCHEME_SINGLE_SLASH = /(?:^|[\s('"=,;{<>|\[])(?:https?|wss?|ftp|file):[/\\]/i;
 
 /**
- * Decode JSON string escapes (`\\`, `\/`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`,
- * and ASCII `\u0000`-`\u007f`) in one strict linear pass per iteration (zero
- * regex backtracking), bounded to 6 passes so nested encodings such as
- * `\\u003f` or `\u005cu0070assword` resolve cleanly in O(N) time.
+ * Decode `\uXXXX` escapes (full 4-hex BMP, including non-ASCII whitespace such
+ * as `\u2028`, `\u00a0`, `\ufeff`) in one O(N) pass WITHOUT collapsing `\\`,
+ * `\/`, `\n`, `\r`, or `\t`, so literal WHATWG backslash URLs keep their
+ * `[/\\]{2}` boundary alongside Unicode-escaped `?`/`#`/`@`.
  *
  * @param {string} text
  * @returns {string}
  */
-function decodeJsonEscapes(text) {
-	let current = text;
-	for (let pass = 0; pass < 6 && current.includes('\\'); pass++) {
-		let out = '';
-		let changed = false;
-		for (let i = 0; i < current.length; i++) {
-			if (current.charCodeAt(i) !== 92 || i + 1 >= current.length) {
-				out += current[i];
+function decodeUnicodeEscapesOnce(text) {
+	if (!text.includes('\\u') && !text.includes('\\U')) return text;
+	let out = '';
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 92 && i + 5 < text.length &&
+			(text[i + 1] === 'u' || text[i + 1] === 'U')) {
+			const hex = text.slice(i + 2, i + 6);
+			if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+				out += String.fromCharCode(parseInt(hex, 16));
+				i += 5;
 				continue;
 			}
-			const next = current[i + 1];
-			if (next === '\\' || next === '/' || next === '"') {
-				out += next;
-				i++;
-				changed = true;
-			} else if (next === 'b') { out += '\b'; i++; changed = true; }
-			else if (next === 'f') { out += '\f'; i++; changed = true; }
-			else if (next === 'n') { out += '\n'; i++; changed = true; }
-			else if (next === 'r') { out += '\r'; i++; changed = true; }
-			else if (next === 't') { out += '\t'; i++; changed = true; }
-			else if ((next === 'u' || next === 'U') && i + 5 < current.length &&
-				current[i + 2] === '0' && current[i + 3] === '0') {
-				const hex = current.slice(i + 4, i + 6);
-				if (/^[0-7][0-9a-fA-F]$/.test(hex)) {
-					out += String.fromCharCode(parseInt(hex, 16));
-					i += 5;
-					changed = true;
-					continue;
-				}
-				out += '\\';
-			} else {
-				out += '\\';
-			}
 		}
-		if (!changed) break;
-		current = out;
+		out += text[i];
 	}
-	return current;
+	return out;
+}
+
+/**
+ * Decode one layer of JSON string escapes (`\\`, `\/`, `\"`, `\b`, `\f`, `\n`,
+ * `\r`, `\t`, and `\uXXXX`) in one strict O(N) pass (zero regex backtracking).
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function decodeJsonEscapesOnce(text) {
+	let out = '';
+	let changed = false;
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) !== 92 || i + 1 >= text.length) {
+			out += text[i];
+			continue;
+		}
+		const next = text[i + 1];
+		if (next === '\\' || next === '/' || next === '"') {
+			out += next;
+			i++;
+			changed = true;
+		} else if (next === 'b') { out += '\b'; i++; changed = true; }
+		else if (next === 'f') { out += '\f'; i++; changed = true; }
+		else if (next === 'n') { out += '\n'; i++; changed = true; }
+		else if (next === 'r') { out += '\r'; i++; changed = true; }
+		else if (next === 't') { out += '\t'; i++; changed = true; }
+		else if ((next === 'u' || next === 'U') && i + 5 < text.length) {
+			const hex = text.slice(i + 2, i + 6);
+			if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+				out += String.fromCharCode(parseInt(hex, 16));
+				i += 5;
+				changed = true;
+				continue;
+			}
+			out += '\\';
+		} else {
+			out += '\\';
+		}
+	}
+	return changed ? out : text;
 }
 
 /**
@@ -141,8 +162,8 @@ function mapScanIndex(raw, scanIndex) {
 /**
  * Mask one concrete string view (raw or escape-decoded) without modifying
  * escapes beforehand so WHATWG backslash URLs keep their `[/\\]{2}` boundary.
- * Preserves raw `[\t\n\r]` control boundaries in any kept prefix before the
- * matched URL so a subsequent escape-decoded pass still sees them intact.
+ * Preserves raw `[\t\n\r]` control boundaries whenever no tail masking occurs
+ * so a subsequent escape-decoded pass still sees them intact.
  *
  * @param {string} text
  * @returns {string}
@@ -150,20 +171,25 @@ function mapScanIndex(raw, scanIndex) {
 function maskRawView(text) {
 	const redacted = redactConnectionUrl(text);
 	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
-	const start = scan.search(AUTHORITY_START);
+	let start = scan.search(AUTHORITY_START);
+	let delimLen = 2;
+	if (start === -1) {
+		const special = SPECIAL_SCHEME_SINGLE_SLASH.exec(scan);
+		if (special !== null) {
+			start = special.index + special[0].length - 1;
+			delimLen = 1;
+		}
+	}
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
 	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
-		const authority = start + 2;
-		const rawStart = mapScanIndex(redacted, start);
-		let out = redacted.slice(0, rawStart) + scan.slice(start, authority);
-		let rest = authority;
-		if (lastAt >= authority) {
-			out += '***@';
-			rest = lastAt + 1;
-		}
-		const tail = scan.slice(rest);
+		const authority = start + delimLen;
+		const hasUserinfo = lastAt >= authority;
+		const tail = scan.slice(hasUserinfo ? lastAt + 1 : authority);
 		const query = tail.search(/[?#]/);
+		if (!hasUserinfo && query === -1) return trimAfterQueryMask(text, redacted);
+		const rawStart = mapScanIndex(redacted, start);
+		const out = redacted.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
 		const masked = redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
 		return trimAfterQueryMask(text, masked);
 	}
@@ -214,12 +240,29 @@ function maskUrlText(text, depth = 0) {
 		} catch { /* free text */ }
 	}
 	let result = maskRawView(source);
-	if (result.includes('\\')) {
-		const decoded = decodeJsonEscapes(result);
-		if (decoded !== result) {
-			const maskedDecoded = maskRawView(decoded);
-			if (maskedDecoded !== decoded) result = maskedDecoded;
+	let current = result;
+	// Step escape decoding one layer at a time (strictly O(N), max 6 passes),
+	// checking a `\uXXXX`-only view before collapsing `\\`/`\/`/`\n`/`\r`/`\t`
+	// so intermediate WHATWG backslash authorities are never erased unseen.
+	for (let pass = 0; pass < 6 && current.includes('\\'); pass++) {
+		const unicodeView = decodeUnicodeEscapesOnce(current);
+		if (unicodeView !== current) {
+			const maskedUnicode = maskRawView(unicodeView);
+			if (maskedUnicode !== unicodeView) {
+				result = maskedUnicode;
+				current = result;
+				continue;
+			}
 		}
+		const next = decodeJsonEscapesOnce(current);
+		if (next === current) break;
+		const maskedNext = maskRawView(next);
+		if (maskedNext !== next) {
+			result = maskedNext;
+			current = result;
+			continue;
+		}
+		current = next;
 	}
 	return result;
 }
