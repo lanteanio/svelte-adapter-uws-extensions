@@ -636,9 +636,11 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { channel: tagForged }),
 			() => createPubSubBus(redis, { channel: { nested: tagForged } })
 		];
+		expect(refusal(() => createPubSubBus(redis, { breaker: bare })).thrown.message)
+			.toContain('app:***@cache.internal:6379/0?***');
 		for (const build of bareCases) {
 			const { thrown, text } = refusal(build);
-			expect(thrown.message).toContain('***@');
+			expect(thrown.message).toContain('***');
 			expect(text).not.toContain(PASSWORD);
 		}
 		const revoked = Proxy.revocable({}, {});
@@ -799,6 +801,24 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=***&token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=***#access_token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `/run/redis.sock?password=***&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres://db.internal/app?password=p@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres://db.internal/app?user=alice@corp&password=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=p@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `cache.internal:6379?password=p@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `[::1]:6379?password=p@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https://api.internal/users?email=alice@example.com&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https://api.internal/users?token=t@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https://hooks.internal/in#access_token=t@${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `//api.internal/users?email=alice@example.com&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `http:/api.internal/users?email=alice@example.com&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `redis://app:pw1@cache.internal:6379/0?email=a@b&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres://db.internal/app?user=alice\\u0040corp&password=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=\t&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `/run/redis.sock?password=&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&token=${PASSWORD}&password=pw1` }),
+			() => createPubSubBus(redis, { breaker: `/run/redis.sock?token=${PASSWORD}&password=***` }),
+			() => createPubSubBus(redis, { breaker: `err: {"dsn":"postgres:app?host=h&password=","token":"${PASSWORD}"}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nht\ttp:/redis.internal/0?token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nhttp\t:/redis.internal/0?token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nhttps\n:redis.internal/0#access_token=${PASSWORD}` }),

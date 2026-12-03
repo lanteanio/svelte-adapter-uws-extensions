@@ -151,43 +151,49 @@ function isQueryPasswordKey(rawKey) {
  * @returns {string}
  */
 function trimAfterQueryMask(after) {
-	if (!after.includes('***')) return after;
 	const firstQuestion = after.indexOf('?');
-	if (firstQuestion === -1) return after;
-	/** @type {Array<{ end: number }>} */
+	if (firstQuestion === -1 || after.indexOf('=', firstQuestion) === -1) return after;
+	/** @type {Array<{ delimPos: number, valStart: number, valEnd: number, probeEnd: number }>} */
 	const candidates = [];
-	const re = /=[\t\n\r]*\*\*\*/g;
-	re.lastIndex = firstQuestion;
-	let pos = firstQuestion;
 	let lastDelim = -1;
 	let hasEq = false;
 	let keyBuf = '';
-	for (let m = re.exec(after); m !== null; m = re.exec(after)) {
-		while (pos < m.index) {
-			const ch = after.charCodeAt(pos);
-			if (ch === 63 || ch === 38) {
-				lastDelim = pos;
-				hasEq = false;
-				keyBuf = '';
-			} else if (ch === 61) {
-				hasEq = true;
-			} else if (ch !== 9 && ch !== 10 && ch !== 13) {
-				if (keyBuf.length <= 32) keyBuf += after[pos];
+	for (let i = firstQuestion; i < after.length; i++) {
+		const ch = after.charCodeAt(i);
+		if (ch === 63 || ch === 38) {
+			lastDelim = i;
+			hasEq = false;
+			keyBuf = '';
+		} else if (ch === 61) {
+			if (!hasEq && lastDelim >= firstQuestion && keyBuf.length > 0 && keyBuf.length <= 32 && isQueryPasswordKey(keyBuf)) {
+				let valStart = i + 1;
+				while (valStart < after.length) {
+					const vc = after.charCodeAt(valStart);
+					if (vc !== 9 && vc !== 10 && vc !== 13) break;
+					valStart++;
+				}
+				let valEnd = -1;
+				if (after.startsWith('***', valStart)) {
+					valEnd = valStart + 3;
+				} else if (valStart === after.length || /^[&#"'\s]/.test(after[valStart])) {
+					valEnd = valStart;
+				}
+				if (valEnd !== -1 && (valEnd < after.length || lastDelim > firstQuestion)) {
+					candidates.push({ delimPos: lastDelim, valStart, valEnd, probeEnd: 0 });
+				}
 			}
-			pos++;
-		}
-		const end = m.index + m[0].length;
-		if (end < after.length && lastDelim >= firstQuestion && !hasEq &&
-			keyBuf.length > 0 && keyBuf.length <= 32 && isQueryPasswordKey(keyBuf)) {
-			candidates.push({ end });
+			hasEq = true;
+		} else if (ch !== 9 && ch !== 10 && ch !== 13) {
+			if (keyBuf.length <= 32) keyBuf += after[i];
 		}
 	}
 	if (candidates.length === 0) return after;
 	let probe = '';
 	let cursor = 0;
 	for (const c of candidates) {
-		probe += after.slice(cursor, c.end - 3) + '___';
-		cursor = c.end;
+		probe += after.slice(cursor, c.valStart) + '___';
+		c.probeEnd = probe.length;
+		cursor = c.valEnd;
 	}
 	probe += after.slice(cursor);
 	const probed = redactConnectionUrl(probe);
@@ -196,7 +202,11 @@ function trimAfterQueryMask(after) {
 	const minLen = Math.min(probe.length, probed.length);
 	while (probeDiff < minLen && probe.charCodeAt(probeDiff) === probed.charCodeAt(probeDiff)) probeDiff++;
 	for (const c of candidates) {
-		if (c.end > probeDiff) return after.slice(0, c.end);
+		if (c.probeEnd > probeDiff) {
+			if (c.delimPos === firstQuestion) return after.slice(0, c.valStart) + '***';
+			const joiner = after[c.delimPos] === '?' ? '&' : after[c.delimPos];
+			return after.slice(0, firstQuestion + 1) + '***' + joiner + after.slice(c.delimPos + 1, c.valStart) + '***';
+		}
 	}
 	return after;
 }
@@ -289,6 +299,10 @@ function maskRawView(text) {
 	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
 		const authority = start + delimLen;
 		const hasUserinfo = lastAt >= authority;
+		if (hasUserinfo && /[?#]/.test(scan.slice(authority, lastAt))) {
+			const rawStart = mapScanIndex(text, start);
+			return trimAfterQueryMask(redactConnectionUrl(text.slice(0, rawStart) + scan.slice(start, authority) + '***'));
+		}
 		const tail = scan.slice(hasUserinfo ? lastAt + 1 : authority);
 		const query = tail.search(/[?#]/);
 		if (!hasUserinfo && query === -1) return trimAfterQueryMask(redactConnectionUrl(text));
@@ -301,9 +315,14 @@ function maskRawView(text) {
 	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
-		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
+		const hasLeadingScheme = leadingScheme !== null && leadingScheme[0].length <= lastAt;
+		const prefix = hasLeadingScheme
 			? leadingScheme[0]
 			: text.slice(0, mapScanIndex(text, firstColon) + 1);
+		const maskStart = hasLeadingScheme ? leadingScheme[0].length : firstColon + 1;
+		if (/[?#]/.test(scan.slice(maskStart, lastAt))) {
+			return trimAfterQueryMask(redactConnectionUrl(prefix + '***'));
+		}
 		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
 		const maskedTail = query === -1
