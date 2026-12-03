@@ -712,7 +712,27 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\npostgres:app?host=h&password=${PASSWORD}"}` }),
 			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\n/run/redis.sock?a=1#frag&password=${PASSWORD}"}` }),
 			() => createPubSubBus(redis, { breaker: `err: {"url":"postgres:app?host=h&pass\\tword=${PASSWORD}"}` }),
-			() => createPubSubBus(redis, { breaker: `err: {"url":"host1?a=1#frag\\n?password=${PASSWORD}"}` })
+			() => createPubSubBus(redis, { breaker: `err: {"url":"host1?a=1#frag\\n?password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `http:\\\\redis.internal/0?token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https:\\\\node1.internal/0?token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `https:\\\\tenant.internal/0#access_token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `http:/\\redis.internal/0?token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `\\\\token_${PASSWORD}@cache.internal/0` }),
+			() => createPubSubBus(redis, { breaker: `https:\\\\u005b::1\\u005d/0?token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `{"u":"http:\\u005c\\u005credis.internal/0?token=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `http:\\\\redis.internal/0?token=${PASSWORD} and https://docs.example` }),
+			() => createPubSubBus(redis, { breaker: `http:\\\\redis.internal/0?token=${PASSWORD}&password=pw1` }),
+			() => createPubSubBus(redis, { breaker: `{"dir":"C:\\u005c","dsn":"postgres:app?host=h&\\u005cu0070assword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `{"a":"line1\\nline2","b":"postgres:app?host=h&\\u005cu0070assword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `{"u":"foo\\npostgres:app?host=h&\\u005cu0070assword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: JSON.stringify({ dir: 'C:\\u005c', dsn: `postgres:app?host=h&\\u0070assword=${PASSWORD}` }) }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"postgres:app?host=h&\\u0070assword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"p\\u006fstgres:app?host=h&password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\u0020postgres:app?host=h&password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\fpostgres:app?host=h&password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `http:\\\\redis.internal/0?token=${PASSWORD}\nfoo\npostgres:app\\u003fhost=h&password=pw2` }),
+			() => createPubSubBus(redis, { breaker: `foo\\u0020postgres:app?host=h&password=${PASSWORD} and http:\\\\redis.internal/0?token=tok2` }),
+			() => createPubSubBus(redis, { channel: Symbol(`{"url":"postgres:app?host=h&\\u0070assword=${PASSWORD}"}`) })
 		]) {
 			const { thrown, text } = refusal(proxyBuild);
 			expect(thrown.name).toBe('Error');
@@ -721,6 +741,11 @@ describe('a refused credential option names the kind of value, never the value',
 		}
 		expect(refusal(() => createPubSubBus(redis, { breaker: 'line1\nhello\\u003fworld' })).thrown.message)
 			.toContain('"line1\\nhello\\\\u003fworld"');
+		expect(refusal(() => createPubSubBus(redis, { breaker: 'C:\\Temp\\Notes\\Readme.txt' })).thrown.message)
+			.toContain('"C:\\\\Temp\\\\Notes\\\\Readme.txt"');
+		const startMs = Date.now();
+		refusal(() => createPubSubBus(redis, { breaker: '\\'.repeat(40000) + 'x\\u002f' }));
+		expect(Date.now() - startMs).toBeLessThan(250);
 
 		for (const queryDsn of [
 			`postgres:app?host=h&password=${PASSWORD}`,

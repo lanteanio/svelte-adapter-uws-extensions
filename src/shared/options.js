@@ -51,29 +51,52 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
-const HAS_URL_ESCAPE_RE = /\\+(?:[uU]00(?:2[fF]|3[fF]|23|40|3[aA]|5[cC]|26|3[dD]|5[bB]|5[dD]|09|0[aA]|0[dD])|[tnr])/;
-const URL_ESCAPE_RE = /\\+(?:[uU]00(?:2[fF]|3[fF]|23|40|3[aA]|5[cC]|26|3[dD]|5[bB]|5[dD]|09|0[aA]|0[dD])|[tnr])/g;
 
 /**
- * Decode JSON/Unicode-escaped URL delimiters and control separators up to a
- * bounded fixed point so nested encodings such as `\u005cu002f` or `\\u003f`
- * resolve without looping.
+ * Decode JSON string escapes (`\\`, `\/`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`,
+ * and ASCII `\u0000`-`\u007f`) in one strict linear pass per iteration (zero
+ * regex backtracking), bounded to 6 passes so nested encodings such as
+ * `\\u003f` or `\u005cu0070assword` resolve cleanly in O(N) time.
  *
  * @param {string} text
  * @returns {string}
  */
-function decodeUrlEscapes(text) {
+function decodeJsonEscapes(text) {
 	let current = text;
-	for (let pass = 0; pass < 3 && HAS_URL_ESCAPE_RE.test(current); pass++) {
-		const next = current.replace(URL_ESCAPE_RE, (m) => {
-			if (m.length >= 6 && (m[m.length - 5] === 'u' || m[m.length - 5] === 'U')) {
-				return String.fromCharCode(parseInt(m.slice(-4), 16));
+	for (let pass = 0; pass < 6 && current.includes('\\'); pass++) {
+		let out = '';
+		let changed = false;
+		for (let i = 0; i < current.length; i++) {
+			if (current.charCodeAt(i) !== 92 || i + 1 >= current.length) {
+				out += current[i];
+				continue;
 			}
-			const tail = m.slice(-1);
-			return tail === 't' ? '\t' : tail === 'n' ? '\n' : '\r';
-		});
-		if (next === current) break;
-		current = next;
+			const next = current[i + 1];
+			if (next === '\\' || next === '/' || next === '"') {
+				out += next;
+				i++;
+				changed = true;
+			} else if (next === 'b') { out += '\b'; i++; changed = true; }
+			else if (next === 'f') { out += '\f'; i++; changed = true; }
+			else if (next === 'n') { out += '\n'; i++; changed = true; }
+			else if (next === 'r') { out += '\r'; i++; changed = true; }
+			else if (next === 't') { out += '\t'; i++; changed = true; }
+			else if ((next === 'u' || next === 'U') && i + 5 < current.length &&
+				current[i + 2] === '0' && current[i + 3] === '0') {
+				const hex = current.slice(i + 4, i + 6);
+				if (/^[0-7][0-9a-fA-F]$/.test(hex)) {
+					out += String.fromCharCode(parseInt(hex, 16));
+					i += 5;
+					changed = true;
+					continue;
+				}
+				out += '\\';
+			} else {
+				out += '\\';
+			}
+		}
+		if (!changed) break;
+		current = out;
 	}
 	return current;
 }
@@ -93,8 +116,69 @@ function trimAfterQueryMask(original, masked) {
 	if (masked === original) return masked;
 	const eqMask = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/i.exec(masked);
 	if (eqMask === null) return masked;
-	const suffix = masked.startsWith('Symbol(') && masked.endsWith(')') ? ')' : '';
-	return masked.slice(0, eqMask.index + eqMask[0].length) + suffix;
+	return masked.slice(0, eqMask.index + eqMask[0].length);
+}
+
+/**
+ * Map an index in control-stripped `scan` back to its exact index in `raw`.
+ *
+ * @param {string} raw
+ * @param {number} scanIndex
+ * @returns {number}
+ */
+function mapScanIndex(raw, scanIndex) {
+	if (!/[\t\n\r]/.test(raw)) return scanIndex;
+	let pos = 0;
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (code === 9 || code === 10 || code === 13) continue;
+		if (pos === scanIndex) return i;
+		pos++;
+	}
+	return raw.length;
+}
+
+/**
+ * Mask one concrete string view (raw or escape-decoded) without modifying
+ * escapes beforehand so WHATWG backslash URLs keep their `[/\\]{2}` boundary.
+ * Preserves raw `[\t\n\r]` control boundaries in any kept prefix before the
+ * matched URL so a subsequent escape-decoded pass still sees them intact.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function maskRawView(text) {
+	const redacted = redactConnectionUrl(text);
+	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
+	const start = scan.search(AUTHORITY_START);
+	const firstColon = scan.indexOf(':');
+	const lastAt = scan.lastIndexOf('@');
+	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
+		const authority = start + 2;
+		const rawStart = mapScanIndex(redacted, start);
+		let out = redacted.slice(0, rawStart) + scan.slice(start, authority);
+		let rest = authority;
+		if (lastAt >= authority) {
+			out += '***@';
+			rest = lastAt + 1;
+		}
+		const tail = scan.slice(rest);
+		const query = tail.search(/[?#]/);
+		const masked = redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
+		return trimAfterQueryMask(text, masked);
+	}
+	if (firstColon !== -1 && firstColon < lastAt) {
+		const leadingScheme = /^[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
+		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
+			? leadingScheme[0]
+			: redacted.slice(0, mapScanIndex(redacted, firstColon) + 1);
+		const tail = scan.slice(lastAt + 1);
+		const query = tail.search(/[?#]/);
+		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
+		const masked = redactConnectionUrl(prefix + '***@' + maskedTail);
+		return trimAfterQueryMask(text, masked);
+	}
+	return trimAfterQueryMask(text, redacted);
 }
 
 /**
@@ -129,42 +213,15 @@ function maskUrlText(text, depth = 0) {
 			if (changed) source = mapped;
 		} catch { /* free text */ }
 	}
-	let redacted = redactConnectionUrl(source);
-	let decodedRedacted = redacted;
-	if (HAS_URL_ESCAPE_RE.test(redacted)) {
-		const decodedRaw = decodeUrlEscapes(redacted);
-		decodedRedacted = redactConnectionUrl(decodedRaw);
-		if (decodedRedacted !== decodedRaw) redacted = decodedRedacted;
-	}
-	const scan = /[\t\n\r]/.test(decodedRedacted) ? decodedRedacted.replace(/[\t\n\r]/g, '') : decodedRedacted;
-	const start = scan.search(AUTHORITY_START);
-	const firstColon = scan.indexOf(':');
-	const lastAt = scan.lastIndexOf('@');
-	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
-		const authority = start + 2;
-		let out = scan.slice(0, authority);
-		let rest = authority;
-		if (lastAt >= authority) {
-			out += '***@';
-			rest = lastAt + 1;
+	let result = maskRawView(source);
+	if (result.includes('\\')) {
+		const decoded = decodeJsonEscapes(result);
+		if (decoded !== result) {
+			const maskedDecoded = maskRawView(decoded);
+			if (maskedDecoded !== decoded) result = maskedDecoded;
 		}
-		const tail = scan.slice(rest);
-		const query = tail.search(/[?#]/);
-		const masked = redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
-		return trimAfterQueryMask(text, masked);
 	}
-	if (firstColon !== -1 && firstColon < lastAt) {
-		const leadingScheme = /^(?:Symbol\()?[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
-		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
-			? leadingScheme[0]
-			: scan.slice(0, firstColon + 1);
-		const tail = scan.slice(lastAt + 1);
-		const query = tail.search(/[?#]/);
-		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
-		const masked = redactConnectionUrl(prefix + '***@' + maskedTail);
-		return trimAfterQueryMask(text, masked);
-	}
-	return trimAfterQueryMask(text, redacted);
+	return result;
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
@@ -240,7 +297,7 @@ export function describeValue(value) {
 		case 'number': return Object.is(value, -0) ? '-0' : String(value);
 		case 'undefined': return 'undefined';
 		case 'function': return '[function]';
-		case 'symbol': return maskUrlText(String(value));
+		case 'symbol': return value.description === undefined ? 'Symbol()' : `Symbol(${maskUrlText(value.description)})`;
 		case 'string': return JSON.stringify(maskUrlText(value));
 	}
 	if (types.isProxy(value)) return describeKind(value);
