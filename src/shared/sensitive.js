@@ -715,12 +715,13 @@ function rangesAlreadyRedacted(prefix, safeRest, unescapeSlashes) {
 
 /**
  * Return `true` when every escaped-slash redaction range in `prefix + rest`
- * falls within a single JSON string token whose only escapes are `\/` or
- * `\u002f` (so JSON decoding cannot diverge from the escaped-slash scan view)
- * and extends past that token only across closing container punctuation.
+ * falls within a single JSON string token and extends past that token only
+ * across closing container punctuation. Caller has already verified every
+ * string token in `rest` contains no escape sequences other than `\/` or
+ * `\u002f`, so JSON decoding cannot diverge from the escaped-slash scan view.
  * @param {string} prefix
  * @param {string} rest
- * @param {Array<[number, number, boolean]>} tokens
+ * @param {Array<[number, number]>} tokens
  */
 function escapedJsonRangesContained(prefix, rest, tokens) {
 	const ranges = collectRedactionRanges(prefix + rest, false, true);
@@ -730,9 +731,8 @@ function escapedJsonRangesContained(prefix, rest, tokens) {
 		const e = end - prefix.length;
 		let matched = false;
 		for (let i = 0; i < tokens.length; i++) {
-			const [tStart, tEnd, slashOnly] = tokens[i];
+			const [tStart, tEnd] = tokens[i];
 			if (s > tStart && s < tEnd - 1) {
-				if (!slashOnly) return false;
 				if (e > tEnd - 1 && !/^[\s\}\]]*$/.test(rest.slice(tEnd, e))) return false;
 				matched = true;
 				break;
@@ -776,14 +776,14 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer, safeRest) {
 		}
 		const restHasEscapedSlash = /\\(?:\/|u002f)/i.test(rest);
 		const safeHasEscapedSlash = /\\(?:\/|u002f)/i.test(safeRest);
-		/** @type {Array<[number, number, boolean]>} */
+		/** @type {Array<[number, number]>} */
 		const tokens = [];
 		if (restHasEscapedSlash) {
 			const re = /"(?:[^"\\]|\\.)*"/g;
 			for (let m = re.exec(rest); m !== null; m = re.exec(rest)) {
 				const inner = m[0].slice(1, -1);
-				const slashOnly = !inner.includes('\\') || !inner.replace(/\\(?:\/|u002f)/gi, '').includes('\\');
-				tokens.push([m.index, m.index + m[0].length, slashOnly]);
+				if (inner.includes('\\') && inner.replace(/\\(?:\/|u002f)/gi, '').includes('\\')) return false;
+				tokens.push([m.index, m.index + m[0].length]);
 			}
 		}
 		for (const prefix of prefixes) {

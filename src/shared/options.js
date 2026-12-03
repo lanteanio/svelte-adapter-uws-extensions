@@ -27,6 +27,7 @@
  * @module svelte-adapter-uws-extensions/shared/options
  */
 
+import { types } from 'node:util';
 import { redactConnectionUrl } from './sensitive.js';
 
 /**
@@ -52,6 +53,47 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 const AUTHORITY_START = /[/\\]{2}/;
 
 /**
+ * Mask a scheme-less `user:password@host` segment (which ioredis accepts as a
+ * URL string). First tries a bounded authority before the first `/`, `?`, or
+ * `#` so a trailing `@` in the path, query, or fragment cannot shadow the
+ * authority `@`. If no `@` appears before that separator, walks backwards over
+ * `@` so passwords carrying an unencoded `/`, `?`, or `#` are still masked.
+ *
+ * @param {string} scan - Control-stripped text
+ * @param {string} raw - Original text to return when no scheme-less credential is present
+ * @returns {string}
+ */
+function maskSchemeless(scan, raw) {
+	const sep = scan.search(/[/?#]/);
+	const auth = sep === -1 ? scan : scan.slice(0, sep);
+	const at = auth.lastIndexOf('@');
+	if (at > 0) {
+		const colon = auth.indexOf(':');
+		const host = auth.slice(at + 1);
+		if (colon !== -1 && colon < at && host.length > 0 && !/^\s/.test(host)) {
+			const rest = sep === -1 ? '' : scan.slice(sep);
+			const query = rest.search(/[?#]/);
+			const maskedRest = query === -1 ? rest : rest.slice(0, query + 1) + '***';
+			return auth.slice(0, colon + 1) + '***@' + host + maskedRest;
+		}
+	}
+	if (sep !== -1) {
+		const colon = scan.indexOf(':');
+		if (colon !== -1) {
+			for (let pos = scan.lastIndexOf('@'); pos > colon; pos = scan.lastIndexOf('@', pos - 1)) {
+				const tail = scan.slice(pos + 1);
+				if (tail.length > 0 && !/^[\s/?#]/.test(tail)) {
+					const query = tail.search(/[?#]/);
+					const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
+					return scan.slice(0, colon + 1) + '***@' + maskedTail;
+				}
+			}
+		}
+	}
+	return raw;
+}
+
+/**
  * Mask what a URL-shaped string can carry as a credential: the whole userinfo
  * (a token used as the user name included) and the whole query and fragment.
  * Everything from the first `//` to the last `@` of the string is masked, and
@@ -68,53 +110,52 @@ const AUTHORITY_START = /[/\\]{2}/;
 function maskUrlText(text) {
 	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
 	const start = scan.search(AUTHORITY_START);
+	let result;
 	if (start === -1) {
-		// Scheme-less user:password@host (which ioredis accepts as a URL string).
-		// Bound the authority search before the first `/`, `?`, or `#` so a
-		// trailing `@` in the path, query, or fragment cannot shadow the
-		// authority `@`, and fall back to connection-URL redaction for
-		// scheme-less query-string DSNs (postgres:, socket paths, bare hosts).
-		const sep = scan.search(/[/?#]/);
-		const auth = sep === -1 ? scan : scan.slice(0, sep);
-		const at = auth.lastIndexOf('@');
-		if (at > 0) {
-			const colon = auth.indexOf(':');
-			const host = auth.slice(at + 1);
-			if (colon !== -1 && colon < at && host.length > 0 && !/^\s/.test(host)) {
-				const rest = sep === -1 ? '' : scan.slice(sep);
-				const query = rest.search(/[?#]/);
-				const maskedRest = query === -1 ? rest : rest.slice(0, query + 1) + '***';
-				return redactConnectionUrl(auth.slice(0, colon + 1) + '***@' + host + maskedRest);
+		result = maskSchemeless(scan, text);
+	} else {
+		const prefix = scan.slice(0, start);
+		const authority = start + 2;
+		const at = scan.lastIndexOf('@');
+		let out;
+		let rest;
+		if (at >= authority) {
+			const isScheme = start === 0 || /(?:^|[\s('"=,;{<>|])[a-z][a-z0-9+.-]*:$/i.test(prefix);
+			if (isScheme) {
+				out = maskSchemeless(prefix, prefix) + scan.slice(start, authority) + '***@';
+			} else {
+				const colon = prefix.indexOf(':');
+				out = colon !== -1
+					? prefix.slice(0, colon + 1) + '***@'
+					: maskSchemeless(prefix, prefix) + scan.slice(start, authority) + '***@';
 			}
+			rest = at + 1;
+		} else {
+			out = maskSchemeless(prefix, prefix) + scan.slice(start, authority);
+			rest = authority;
 		}
-		return redactConnectionUrl(text);
+		const tail = scan.slice(rest);
+		const query = tail.search(/[?#]/);
+		result = query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***';
 	}
-	const authority = start + 2;
-	const at = scan.lastIndexOf('@');
-	let out = scan.slice(0, authority);
-	let rest = authority;
-	if (at >= authority) {
-		out += '***@';
-		rest = at + 1;
-	}
-	const tail = scan.slice(rest);
-	const query = tail.search(/[?#]/);
-	return query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***';
+	return redactConnectionUrl(result);
 }
 
-/** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer. */
+/** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
 function isBinaryContainer(value) {
-	return ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
-		(typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
+	return ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value);
 }
 
-/** Unwrap a boxed String object (including cross-realm instances), or return null. */
+/** True for the `{ type: 'Buffer', data: [...] }` JSON form emitted by `Buffer.prototype.toJSON()`. */
+function isBufferJson(value) {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+		/** @type {any} */ (value).type === 'Buffer' && Array.isArray(/** @type {any} */ (value).data) &&
+		Object.keys(value).length === 2;
+}
+
+/** Unwrap a boxed String object (including cross-realm or tag-forged instances), or return null. */
 function unwrapBoxedString(value) {
-	if (value instanceof String) return String.prototype.valueOf.call(value);
-	if (value !== null && typeof value === 'object' && Object.prototype.toString.call(value) === '[object String]') {
-		try { return String.prototype.valueOf.call(value); } catch { return null; }
-	}
-	return null;
+	return types.isStringObject(value) ? String.prototype.valueOf.call(value) : null;
 }
 
 /**
@@ -131,6 +172,7 @@ function maskingReplacer(key, value) {
 	try { if (this && typeof this === 'object') raw = this[key]; } catch { /* fall back to JSON-transformed value */ }
 	if (isBinaryContainer(raw)) return `[${describeKind(raw)}]`;
 	if (isBinaryContainer(value)) return `[${describeKind(value)}]`;
+	if (isBufferJson(value)) return '[an instance of Buffer]';
 	if (typeof value === 'string') return maskUrlText(value);
 	const boxed = unwrapBoxedString(value);
 	if (boxed !== null) return maskUrlText(boxed);

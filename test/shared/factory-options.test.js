@@ -574,6 +574,10 @@ describe('a refused credential option names the kind of value, never the value',
 
 	it('masks scheme-less user:password@host strings and hides Buffer bytes on non-credential options', () => {
 		const bare = `app:${PASSWORD}@cache.internal:6379/0?db=1`;
+		const tagForged = new String(bare);
+		Object.setPrototypeOf(tagForged, Object.prototype);
+		tagForged.toString = String.prototype.toString;
+		tagForged[Symbol.toStringTag] = 'Fake';
 		const bareCases = [
 			() => createPubSubBus(redis, { channel: { [bare]: 1 } }),
 			() => createPubSubBus(redis, { breaker: bare }),
@@ -583,9 +587,22 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379/0/@` }),
 			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379?x=@/y` }),
 			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379#a@` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379//0` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379/0?next=//other` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379?p=\\\\share` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}\\\\tail@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}@cache.internal:6379 and https://docs.example` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}/part2@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}?part2@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `app:${PASSWORD}#part2@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `app:a/${PASSWORD}@cache.internal:6379/0?tag=a@` }),
+			() => createPubSubBus(redis, { channel: Symbol(`app:${PASSWORD}@cache.internal:6379//0`) }),
+			() => createPubSubBus(redis, { channel: { [`app:${PASSWORD}@host//0`]: 1 } }),
 			() => createPubSubBus(redis, { channel: new String(bare) }),
 			() => createPubSubBus(redis, { channel: { nested: new String(bare) } }),
-			() => createPubSubBus(redis, { channel: { toJSON() { return new String(bare); } } })
+			() => createPubSubBus(redis, { channel: { toJSON() { return new String(bare); } } }),
+			() => createPubSubBus(redis, { channel: tagForged }),
+			() => createPubSubBus(redis, { channel: { nested: tagForged } })
 		];
 		for (const build of bareCases) {
 			const { thrown, text } = refusal(build);
@@ -598,7 +615,11 @@ describe('a refused credential option names the kind of value, never the value',
 			`postgresql:app?host=h&password=${PASSWORD}&sslmode=require`,
 			`?host=h&password=${PASSWORD}`,
 			`/run/redis.sock?password=${PASSWORD}`,
-			`cache.internal:6379?password=${PASSWORD}`
+			`cache.internal:6379?password=${PASSWORD}`,
+			`postgres:app?host=h&password=${PASSWORD}&x=//y`,
+			`/run/redis.sock?password=${PASSWORD}&x=//y`,
+			`?host=h&password=${PASSWORD}&x=//y`,
+			`cache.internal:6379?password=${PASSWORD}&x=//y`
 		]) {
 			const { thrown, text } = refusal(() => createPubSubBus(redis, { breaker: queryDsn }));
 			expect(thrown.message).toContain('password=***');
@@ -608,13 +629,20 @@ describe('a refused credential option names the kind of value, never the value',
 		const secretBuf = Buffer.from(PASSWORD, 'utf8');
 		const secretBytes = new Uint8Array(secretBuf);
 		const bytePattern = secretBuf.slice(0, 4).join(',');
+		let getterReads = 0;
+		const statefulGetter = {};
+		Object.defineProperty(statefulGetter, 'buf', {
+			enumerable: true,
+			get() { return getterReads++ === 0 ? secretBuf : {}; }
+		});
 		for (const build of [
 			() => createPubSubBus(redis, { channel: secretBuf }),
 			() => createPubSubBus(redis, { channel: secretBytes }),
 			() => createPubSubBus(redis, { channel: new ArrayBuffer(16) }),
 			() => createPubSubBus(redis, { channel: { nested: secretBuf, arr: [secretBytes] } }),
 			() => createPubSubBus(redis, { channel: { toJSON() { return secretBuf; } } }),
-			() => createPubSubBus(redis, { channel: { nested: { toJSON() { return secretBuf; } }, arr: [{ toJSON() { return secretBytes; } }] } })
+			() => createPubSubBus(redis, { channel: { nested: { toJSON() { return secretBuf; } }, arr: [{ toJSON() { return secretBytes; } }] } }),
+			() => createPubSubBus(redis, { channel: statefulGetter })
 		]) {
 			const { thrown, text } = refusal(build);
 			expect(thrown.message).toMatch(/an instance of (Buffer|Uint8Array|ArrayBuffer)/);

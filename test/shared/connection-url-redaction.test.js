@@ -803,7 +803,14 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ERR user_script:1: "\\u002frun\\u002fredis.sock?a=1#frag" script: my_fn, on @user_script:1.\n&password=credential',
 		'ERR user_script:1: {"a":"\\/tmp\\/s","b":"?a=1#frag"} script: my_fn, on @user_script:1.\n&password=credential',
 		`ERR user_script:1: {"dsn":"redis:\\/\\/host\\/0?password=credential"} script: ${sha}, on @user_script:1.\n&password=suffix`,
-		`ERR user_script:1: {"dsn":"redis:\\/\\/user:p@host","x":"credential"} script: ${sha}, on @user_script:1.`
+		`ERR user_script:1: {"dsn":"redis:\\/\\/user:p@host","x":"credential"} script: ${sha}, on @user_script:1.`,
+		// Cross-token JSON escape desyncs combining escaped slashes with \u0023 / \u003a / \u0040.
+		'ERR @mylib:1: {"a":"redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","b":"&password=credential"}',
+		`ERR Error running script (call to f_${sha}): @user_script:1: {"x":"#","a":"redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","b":"&password=credential"}`,
+		`ERR @mylib:1: ["redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","&password=credential"] script: ${sha}, on @user_script:1.`,
+		'ERR user_script:1: {"a":"redis:\\/\\/u:p\\u0040h\\/0?a=1\\u0023","b":"&password=credential#"} script: my_fn, on @user_script:1.',
+		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"redis\\u003a\\/\\/u:p\\u0040h\\/0","c":"#?password=credential"}',
+		'ERR @mylib:1: {"a":"\\/tmp\\/s","b":"redis\\u003a//u:p\\u0040h/0","c":"#?password=credential"}'
 	]) {
 		const out = redactConnectionUrl(embeddedJson);
 		expect(out, embeddedJson).not.toContain('credential');
