@@ -51,8 +51,8 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
-/** WHATWG special schemes also accept a single `/` or `\` before authority. */
-const SPECIAL_SCHEME_SINGLE_SLASH = /(?:^|[\s('"=,;{<>|\[])(?:https?|wss?|ftp|file):[/\\]/i;
+/** WHATWG special schemes also accept zero or one `/` or `\` before authority. */
+const SPECIAL_SCHEME_RE = /(?:^|[\s\x00-\x1f:'"=,;{<>|(\[])(?:https?|wss?|ftp|file):(?:[\t\n\r]*[/\\])?/i;
 
 /**
  * Decode `\uXXXX` escapes (full 4-hex BMP, including non-ASCII whitespace such
@@ -123,21 +123,27 @@ function decodeJsonEscapesOnce(text) {
 }
 
 /**
- * Once a query password was scrubbed, drop any trailing query/fragment or
- * second URL past the redacted `=***` span so a swallowed `://` / `//` / `:`
- * delimiter cannot leave a later token or secret exposed. Runs only after
- * authority/userinfo masking so an earlier literal `=***` inside a userinfo
- * token cannot truncate before its `@host` delimiter is masked.
+ * Once `redactConnectionUrl` scrubbed a query password (`before -> after`),
+ * drop any trailing query/fragment or second URL past the redacted `=***` span
+ * so a swallowed `://` / `//` / `:` delimiter cannot leave a later token or
+ * secret exposed. Matches only a `=***` span introduced at or after the first
+ * byte where `after` diverges from `before`, so an earlier pre-existing literal
+ * `=***` inside userinfo can never trigger premature truncation.
  *
- * @param {string} original
- * @param {string} masked
+ * @param {string} before
+ * @param {string} after
  * @returns {string}
  */
-function trimAfterQueryMask(original, masked) {
-	if (masked === original) return masked;
-	const eqMask = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/i.exec(masked);
-	if (eqMask === null) return masked;
-	return masked.slice(0, eqMask.index + eqMask[0].length);
+function trimAfterQueryMask(before, after) {
+	if (after === before) return after;
+	let diffAt = 0;
+	const minLen = Math.min(before.length, after.length);
+	while (diffAt < minLen && before.charCodeAt(diffAt) === after.charCodeAt(diffAt)) diffAt++;
+	const re = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/gi;
+	for (let m = re.exec(after); m !== null; m = re.exec(after)) {
+		if (m.index + m[0].length > diffAt) return after.slice(0, m.index + m[0].length);
+	}
+	return after;
 }
 
 /**
@@ -160,10 +166,72 @@ function mapScanIndex(raw, scanIndex) {
 }
 
 /**
+ * Map an index in `raw` to its corresponding index in control-stripped `scan`.
+ *
+ * @param {string} raw
+ * @param {number} rawIndex
+ * @returns {number}
+ */
+function mapRawToScanIndex(raw, rawIndex) {
+	if (!/[\t\n\r]/.test(raw)) return rawIndex;
+	let pos = 0;
+	for (let i = 0; i < rawIndex && i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (code !== 9 && code !== 10 && code !== 13) pos++;
+	}
+	return pos;
+}
+
+/**
+ * Find the earliest authority opening in `redacted` / `scan`: either `[/\\]{2}`
+ * or a WHATWG special scheme with zero or one `/` or `\` (`http:`, `http:/`,
+ * `http:\`, etc.), preserving raw `[\t\n\r]` token boundaries.
+ *
+ * @param {string} redacted
+ * @param {string} scan
+ * @returns {{ start: number, delimLen: number } | null}
+ */
+function findEarliestAuthority(redacted, scan) {
+	const dbl = scan.search(AUTHORITY_START);
+	let specialStart = -1;
+	let specialLen = 0;
+	const rawSpecial = SPECIAL_SCHEME_RE.exec(redacted);
+	if (rawSpecial !== null) {
+		const matched = rawSpecial[0];
+		const lastChar = matched[matched.length - 1];
+		const scanEnd = mapRawToScanIndex(redacted, rawSpecial.index + matched.length);
+		if (lastChar === '/' || lastChar === '\\') {
+			specialStart = scanEnd - 1;
+			specialLen = 1;
+		} else {
+			specialStart = scanEnd;
+			specialLen = 0;
+		}
+	}
+	const scanSpecial = SPECIAL_SCHEME_RE.exec(scan);
+	if (scanSpecial !== null) {
+		const matched = scanSpecial[0];
+		const lastChar = matched[matched.length - 1];
+		const scanEnd = scanSpecial.index + matched.length;
+		const candStart = (lastChar === '/' || lastChar === '\\') ? scanEnd - 1 : scanEnd;
+		const candLen = (lastChar === '/' || lastChar === '\\') ? 1 : 0;
+		if (specialStart === -1 || candStart < specialStart) {
+			specialStart = candStart;
+			specialLen = candLen;
+		}
+	}
+	if (dbl === -1 && specialStart === -1) return null;
+	if (dbl !== -1 && (specialStart === -1 || dbl <= specialStart)) {
+		return { start: dbl, delimLen: 2 };
+	}
+	return { start: specialStart, delimLen: specialLen };
+}
+
+/**
  * Mask one concrete string view (raw or escape-decoded) without modifying
  * escapes beforehand so WHATWG backslash URLs keep their `[/\\]{2}` boundary.
- * Preserves raw `[\t\n\r]` control boundaries whenever no tail masking occurs
- * so a subsequent escape-decoded pass still sees them intact.
+ * Preserves raw `[\t\n\r]` control boundaries in untouched prefixes and tails
+ * so subsequent escape-decoded passes still see them intact.
  *
  * @param {string} text
  * @returns {string}
@@ -171,15 +239,9 @@ function mapScanIndex(raw, scanIndex) {
 function maskRawView(text) {
 	const redacted = redactConnectionUrl(text);
 	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
-	let start = scan.search(AUTHORITY_START);
-	let delimLen = 2;
-	if (start === -1) {
-		const special = SPECIAL_SCHEME_SINGLE_SLASH.exec(scan);
-		if (special !== null) {
-			start = special.index + special[0].length - 1;
-			delimLen = 1;
-		}
-	}
+	const auth = findEarliestAuthority(redacted, scan);
+	const start = auth === null ? -1 : auth.start;
+	const delimLen = auth === null ? 0 : auth.delimLen;
 	const firstColon = scan.indexOf(':');
 	const lastAt = scan.lastIndexOf('@');
 	if (start !== -1 && (firstColon === -1 || start < firstColon || firstColon >= lastAt)) {
@@ -190,8 +252,12 @@ function maskRawView(text) {
 		if (!hasUserinfo && query === -1) return trimAfterQueryMask(text, redacted);
 		const rawStart = mapScanIndex(redacted, start);
 		const out = redacted.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
-		const masked = redactConnectionUrl(query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***');
-		return trimAfterQueryMask(text, masked);
+		const keptTail = query === -1
+			? redacted.slice(mapScanIndex(redacted, lastAt) + 1)
+			: tail.slice(0, query + 1) + '***';
+		const candidate = out + keptTail;
+		const masked = redactConnectionUrl(candidate);
+		return trimAfterQueryMask(candidate, masked);
 	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
@@ -200,9 +266,12 @@ function maskRawView(text) {
 			: redacted.slice(0, mapScanIndex(redacted, firstColon) + 1);
 		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
-		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
-		const masked = redactConnectionUrl(prefix + '***@' + maskedTail);
-		return trimAfterQueryMask(text, masked);
+		const maskedTail = query === -1
+			? redacted.slice(mapScanIndex(redacted, lastAt) + 1)
+			: tail.slice(0, query + 1) + '***';
+		const candidate = prefix + '***@' + maskedTail;
+		const masked = redactConnectionUrl(candidate);
+		return trimAfterQueryMask(candidate, masked);
 	}
 	return trimAfterQueryMask(text, redacted);
 }
@@ -241,19 +310,26 @@ function maskUrlText(text, depth = 0) {
 	}
 	let result = maskRawView(source);
 	let current = result;
-	// Step escape decoding one layer at a time (strictly O(N), max 6 passes),
-	// checking a `\uXXXX`-only view before collapsing `\\`/`\/`/`\n`/`\r`/`\t`
-	// so intermediate WHATWG backslash authorities are never erased unseen.
+	// Step escape decoding one layer at a time (strictly O(N), max 6 passes).
+	// At each layer, exhaust nested `\uXXXX` escapes first WITHOUT collapsing
+	// `\\`/`\/`/`\n`/`\r`/`\t`/`\b`/`\f` so literal WHATWG backslash URLs
+	// keep their authority boundary alongside multi-layer `\u005cu003f` / `\u0040`.
 	for (let pass = 0; pass < 6 && current.includes('\\'); pass++) {
-		const unicodeView = decodeUnicodeEscapesOnce(current);
-		if (unicodeView !== current) {
-			const maskedUnicode = maskRawView(unicodeView);
-			if (maskedUnicode !== unicodeView) {
-				result = maskedUnicode;
+		let u = current;
+		let maskedInUnicode = false;
+		for (let uPass = 0; uPass < 6; uPass++) {
+			const nextU = decodeUnicodeEscapesOnce(u);
+			if (nextU === u) break;
+			const maskedU = maskRawView(nextU);
+			if (maskedU !== nextU) {
+				result = maskedU;
 				current = result;
-				continue;
+				maskedInUnicode = true;
+				break;
 			}
+			u = nextU;
 		}
+		if (maskedInUnicode) continue;
 		const next = decodeJsonEscapesOnce(current);
 		if (next === current) break;
 		const maskedNext = maskRawView(next);
