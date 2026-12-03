@@ -10,9 +10,9 @@ export interface DegradationNotice {
 
 /** The precomputed client mitigation broadcast when a failure class degrades. */
 export interface Mitigation extends DegradationNotice {
-	/** Stream topics to treat as unavailable while degraded. */
+	/** Stream topics to treat as unavailable while degraded (at most 256 entries). */
 	streams?: string[];
-	/** RPC paths to treat as unavailable while degraded. */
+	/** RPC paths to treat as unavailable while degraded (at most 256 entries). */
 	rpcs?: string[];
 	/** How long (ms) the client should hold off before retrying. */
 	retryAfterMs?: number;

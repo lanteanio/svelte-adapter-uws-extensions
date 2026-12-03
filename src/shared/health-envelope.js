@@ -4,6 +4,7 @@ const MAX_MESSAGE_KEY_BYTES = 128;
 const MAX_MESSAGE_PARAMS = 64;
 const MAX_MESSAGE_PARAM_STRING_BYTES = 1024;
 const MAX_MESSAGE_PARAMS_BYTES = 4096;
+const MAX_AFFECTED_ITEMS = 256;
 
 function isMessageKey(value) {
 	return typeof value === 'string' && /^[A-Za-z0-9_.-]+$/.test(value) && Buffer.byteLength(value, 'utf8') <= MAX_MESSAGE_KEY_BYTES;
@@ -34,8 +35,12 @@ function validateMessageParams(params, label) {
 export function validatePolicyEnvelope(env, label) {
 	if (env == null) return null;
 	if (typeof env !== 'object' || Array.isArray(env)) throw new Error('degradation policy: ' + label + ' must be an object or null');
-	if (env.streams !== undefined && (!Array.isArray(env.streams) || !env.streams.every((s) => typeof s === 'string'))) throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings');
-	if (env.rpcs !== undefined && (!Array.isArray(env.rpcs) || !env.rpcs.every((s) => typeof s === 'string'))) throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings');
+	if (env.streams !== undefined && (!Array.isArray(env.streams) || env.streams.length > MAX_AFFECTED_ITEMS || !env.streams.every((s) => typeof s === 'string'))) {
+		throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ')');
+	}
+	if (env.rpcs !== undefined && (!Array.isArray(env.rpcs) || env.rpcs.length > MAX_AFFECTED_ITEMS || !env.rpcs.every((s) => typeof s === 'string'))) {
+		throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ')');
+	}
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
 		throw new Error('degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
 	}

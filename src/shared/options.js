@@ -66,7 +66,18 @@ const AUTHORITY_START = /[/\\]{2}/;
 function maskUrlText(text) {
 	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
 	const start = scan.search(AUTHORITY_START);
-	if (start === -1) return text;
+	if (start === -1) {
+		// Scheme-less user:password@host (which ioredis accepts as a URL string).
+		const at = scan.lastIndexOf('@');
+		if (at <= 0) return text;
+		const colon = scan.indexOf(':');
+		if (colon === -1 || colon > at) return text;
+		const tail = scan.slice(at + 1);
+		if (tail.length === 0 || /^[\s/?#]/.test(tail)) return text;
+		const query = tail.search(/[?#]/);
+		const maskedTail = query === -1 ? tail : tail.slice(0, query + 1) + '***';
+		return scan.slice(0, colon + 1) + '***@' + maskedTail;
+	}
 	const authority = start + 2;
 	const at = scan.lastIndexOf('@');
 	let out = scan.slice(0, authority);
@@ -80,21 +91,32 @@ function maskUrlText(text) {
 	return query === -1 ? out + tail : out + tail.slice(0, query + 1) + '***';
 }
 
+/** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer. */
+function isBinaryContainer(value) {
+	return ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
+		(typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer);
+}
+
 /**
  * `JSON.stringify` replacer of {@link describeValue}: masks every string and
- * every object key that looks like a URL, and writes a BigInt as `<n>n`.
+ * every object key that looks like a URL, writes a BigInt as `<n>n`, and
+ * replaces binary containers with their kind instead of dumping raw bytes.
  *
- * @param {string} _key
+ * @this {any}
+ * @param {string} key
  * @param {unknown} value
  */
-function maskingReplacer(_key, value) {
+function maskingReplacer(key, value) {
+	let raw = value;
+	try { if (this && typeof this === 'object') raw = this[key]; } catch { /* fall back to JSON-transformed value */ }
+	if (isBinaryContainer(raw)) return `[${describeKind(raw)}]`;
 	if (typeof value === 'string') return maskUrlText(value);
 	if (typeof value === 'bigint') return `${value}n`;
 	if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
 		const keys = Object.keys(value);
-		if (keys.some((key) => AUTHORITY_START.test(key))) {
+		if (keys.some((k) => maskUrlText(k) !== k)) {
 			const copy = {};
-			for (const key of keys) copy[maskUrlText(key)] = /** @type {any} */ (value)[key];
+			for (const k of keys) copy[maskUrlText(k)] = /** @type {any} */ (value)[k];
 			return copy;
 		}
 	}
@@ -109,10 +131,12 @@ function maskingReplacer(_key, value) {
  * The message reaches the startup log. A URL-shaped string, alone or anywhere
  * inside an object or array, is shown with its userinfo, query and fragment
  * masked (see {@link maskUrlText}): a URL handed to the wrong option would
- * otherwise be printed whole. A function is shown as `[function]`, never by
- * its source. A value `JSON.stringify` cannot render (a cycle, a throwing
- * `toJSON`) is named by its kind. An option that is itself a credential is
- * declared with {@link credential}, whose refusal prints no part of the value.
+ * otherwise be printed whole. A Buffer or other binary view is named by its
+ * kind rather than serialized as bytes. A function is shown as `[function]`,
+ * never by its source. A value `JSON.stringify` cannot render (a cycle, a
+ * throwing `toJSON`) is named by its kind. An option that is itself a
+ * credential is declared with {@link credential}, whose refusal prints no
+ * part of the value.
  *
  * @param {unknown} value
  * @returns {string}
@@ -126,6 +150,7 @@ export function describeValue(value) {
 		case 'symbol': return maskUrlText(String(value));
 		case 'string': return JSON.stringify(maskUrlText(value));
 	}
+	if (isBinaryContainer(value)) return describeKind(value);
 	try {
 		const json = JSON.stringify(value, maskingReplacer);
 		if (json !== undefined) return json;

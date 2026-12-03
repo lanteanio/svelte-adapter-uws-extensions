@@ -121,14 +121,19 @@ export function createRelayCodecs(report) {
 		/** Look a relayed frame's codec up here, by its capability. */
 		codecs,
 		/**
-		 * Register a codec for the receive path. A stateful codec is kept as
-		 * it is: the buses relay only stateless shared codecs, and a declined
-		 * frame cannot stand in for a stateful encode that failed after it
-		 * advanced a connection's state.
+		 * Register a codec for the receive path. Only stateless codecs are kept
+		 * for relayed wire re-encoding: a stateful codec cannot be contained
+		 * without risking per-connection state drift, so registering one omits
+		 * it here (and removes any earlier stateless entry for the capability)
+		 * and any wire envelope naming it falls through to JSON delivery.
 		 * @param {any} wire
 		 */
 		register(wire) {
-			codecs.set(wire.capability, wire.state ? wire : contain(wire));
+			if (wire.state) {
+				codecs.delete(wire.capability);
+				return;
+			}
+			codecs.set(wire.capability, contain(wire));
 		},
 		/**
 		 * Name the frame about to go to `platform.publishWire`, so a failure

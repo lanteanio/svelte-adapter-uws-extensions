@@ -274,15 +274,32 @@ describe('gap notices', () => {
 		r.notices.lostInbound();
 		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
 		expect(r.published.map((f) => [f.topic, f.data.reason])).toEqual([['room', 'reconnected'], ['board', 'reconnected']]);
-		expect(r.listings).toEqual([false]);
+		expect(r.listings).toHaveLength(1);
 	});
 
-	it('notifies every topic once peers named more than it can hold', async () => {
+	it('ignores excess peer-named topics past GAP_MAX_LOST_TOPICS instead of sweeping all local topics', async () => {
+		const r = rig(new Map([['room', 3], ['board', 1], ['elsewhere-0', 2]]));
+		for (let i = 0; i <= GAP_MAX_LOST_TOPICS + 10; i++) r.notices.peerLost('elsewhere-' + i);
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS + 1000);
+		// Excess peer names must never trigger a localTopics sweep of unrelated local rooms.
+		expect(r.listings).toEqual([]);
+		expect(r.published.map((f) => [f.topic, f.data.reason])).toEqual([['elsewhere-0', 'relay-dropped']]);
+	});
+
+	it('delivers peer-named notices even while an inbound restore stays unfinished', async () => {
 		const r = rig(new Map([['room', 3], ['board', 1]]));
-		for (let i = 0; i <= GAP_MAX_LOST_TOPICS; i++) r.notices.peerLost('elsewhere-' + i);
+		r.notices.restoreStarted();
+		r.notices.peerLost('room');
 		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
-		expect(r.listings).toEqual([true]);
-		expect(r.published.map((f) => [f.topic, f.data.reason])).toEqual([['room', 'relay-dropped'], ['board', 'relay-dropped']]);
+		expect(r.published).toEqual([
+			{ topic: 'room', event: '__realtime.gap', data: dropped('test-bus'), options: { relay: false, seq: false, jitterMs: 3 } }
+		]);
+		expect(r.listings).toEqual([]);
+		// Once the restore finally finishes, the pending inbound sweep still runs after spacing.
+		r.notices.restoreEnded();
+		await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
+		expect(r.listings).toHaveLength(1);
+		expect(r.published.slice(1).map((f) => [f.topic, f.data.reason])).toEqual([['room', 'reconnected'], ['board', 'reconnected']]);
 	});
 
 	it('gives a named topic the whole window on a platform that cannot count subscribers', async () => {
@@ -657,6 +674,35 @@ describe('pubsub bus gap notices', () => {
 		await vi.advanceTimersByTimeAsync(1005 + GAP_HOLD_MS);
 		expect(gaps(b.platform).map((f) => f.topic)).toEqual(['chat']);
 	});
+
+	it('flushes pending outbound losses best-effort on deactivate()', async () => {
+		const a = await instance();
+		const b = await instance();
+		b.platform.connect('chat');
+		const publish = client.redis.publish;
+		client.redis.publish = async () => { throw new Error('connection lost'); };
+		a.wrapped.publish('chat', 'msg', 1);
+		await tick();
+		client.redis.publish = publish;
+		await a.bus.deactivate();
+		// Deactivate flushed the pending outbound notice immediately before stopping.
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(gaps(b.platform).map((f) => [f.topic, f.data])).toEqual([['chat', dropped('redis-pubsub')]]);
+	});
+
+	it('spreads listing many local connections and topics across slice-bounded timer turns', async () => {
+		const a = await instance();
+		for (let i = 0; i < 600; i++) a.platform.connect('room-' + i);
+		a.subscriber()._listeners.get(SUBSCRIBER_RESTORING)();
+		a.subscriber()._listeners.get(SUBSCRIBER_RESTORED)();
+		await vi.advanceTimersToNextTimerAsync();
+		expect(gaps(a.platform)).toHaveLength(256);
+		await vi.advanceTimersToNextTimerAsync();
+		expect(gaps(a.platform)).toHaveLength(512);
+		await vi.advanceTimersToNextTimerAsync();
+		expect(gaps(a.platform)).toHaveLength(600);
+		expect(vi.getTimerCount()).toBe(0);
+	});
 });
 
 describe('sharded bus gap notices', () => {
@@ -776,6 +822,65 @@ describe('sharded bus gap notices', () => {
 		await tick();
 		await a.bus.deactivate();
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('flushes pending outbound losses best-effort on deactivate()', async () => {
+		const a = await instance();
+		const b = await instance();
+		await b.bus.follow('chat');
+		b.counts.set('chat', 2);
+		const spublish = client.redis.spublish;
+		client.redis.spublish = async () => { throw new Error('connection lost'); };
+		a.wrapped.publish('chat', 'msg', 1);
+		await tick();
+		client.redis.spublish = spublish;
+		await a.bus.deactivate();
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(gaps(b.platform).map((f) => [f.topic, f.data])).toEqual([['chat', dropped('redis-sharded-pubsub')]]);
+	});
+
+	it('notifies restored channels even when another cluster channel resubscribe is permanently refused', async () => {
+		const sink = captureRegistered();
+		cleanups.push(() => sink.stop());
+		const source = mockRedisClient();
+		const node = source.redis.duplicate();
+		const slots = [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+		node.cluster = async (cmd) => (cmd === 'MYID' ? 'master' : slots);
+		source.redis.nodes = () => [node];
+		source.redis.cluster = node.cluster;
+		source.redis.refreshSlotsCache = (cb) => cb?.();
+		let refuseDenied = false;
+		const subscribers = [];
+		const duplicate = node.duplicate.bind(node);
+		node.duplicate = (...args) => {
+			const sub = duplicate(...args);
+			sub.status = 'ready';
+			sub.condition = { subscriber: { channels: () => [...sub._shardedChannels] } };
+			const origSsub = sub.ssubscribe.bind(sub);
+			sub.ssubscribe = async (...channels) => {
+				if (refuseDenied && channels.includes('uws:sharded:denied')) throw new Error('NOPERM');
+				return origSsub(...channels);
+			};
+			subscribers.push(sub);
+			return sub;
+		};
+		const p = mockPlatform();
+		p.subscribers = (topic) => (topic === 'good' || topic === 'denied' ? 2 : 0);
+		const bus = createShardedBus(source);
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(p);
+		await tick();
+		await bus.follow('good');
+		await bus.follow('denied');
+
+		refuseDenied = true;
+		subscribers[0].status = 'end';
+		subscribers[0]._shardedChannels.clear();
+		subscribers[0]._listeners.get('end')();
+		for (let i = 0; i < 10; i++) await tick();
+		// Even though `denied` failed permanently, `good` restored and gets notified.
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(gaps(p).map((f) => [f.topic, f.data])).toEqual([['good', reconnected('redis-sharded-pubsub')]]);
 	});
 });
 

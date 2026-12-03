@@ -244,8 +244,39 @@ for (const kind of Object.keys(buses)) {
 			await c.receiver.deactivate();
 			expect(summaries[1].cleared).toBe(true);
 		});
+
+		it('delivers through the JSON path instead of throwing when a wire envelope names a registered stateful codec', async () => {
+			let called = 0;
+			const stateful = {
+				capability: CAPABILITY,
+				schemaVersion: 1,
+				state: () => ({ seen: 0 }),
+				encode() {
+					called++;
+					throw new Error('stateful codec must not run on shared wire relay');
+				}
+			};
+			const c = await cluster(kind, stateful);
+			c.send({ tick: 99 }, { seq: 4 });
+			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
+			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
+			for (const client of [c.capable, c.plain]) {
+				expect(client.events()).toEqual([{ topic: TOPIC, event: 'snapshot', data: { tick: 99 }, seq: 4 }]);
+				expect(client.binary).toEqual([]);
+			}
+			expect(called).toBe(0);
+			expect(c.reports()).toEqual([]);
+		});
 	});
 }
+
+it('omits stateful codecs from the relay codec registry and clears any earlier stateless entry', () => {
+	const relay = createRelayCodecs(() => {});
+	relay.register({ capability: 'cap:1', encode: () => new Uint8Array([1]) });
+	expect(relay.codecs.has('cap:1')).toBe(true);
+	relay.register({ capability: 'cap:1', state: () => ({}), encode: () => { throw new Error('stateful'); } });
+	expect(relay.codecs.has('cap:1')).toBe(false);
+});
 
 it('bounds report timers under codec churn and resumes counting newly observed failures when space opens', () => {
 	let time = 0;

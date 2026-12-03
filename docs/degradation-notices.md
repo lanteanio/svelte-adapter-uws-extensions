@@ -10,6 +10,8 @@ Both `mitigation` and `recovery` accept these optional fields:
 
 | Field | Contract |
 | --- | --- |
+| `streams` | Optional array of at most 256 stream topic strings. |
+| `rpcs` | Optional array of at most 256 RPC path strings. |
 | `messageKey` | An application catalog key containing only ASCII letters, digits, `.`, `_`, or `-`, at most 128 UTF-8 bytes. It does not name a built-in catalog. |
 | `messageParams` | A plain interpolation object with at most 64 entries. Keys follow `messageKey` syntax and bounds. Values are strings, finite numbers, booleans, or null; each string is at most 1024 UTF-8 bytes and the serialized object is at most 4096 UTF-8 bytes. |
 | `bannerCopy` | The source-English fallback: well-formed plain text containing a non-ignorable letter or number, at most 2048 UTF-8 bytes, without control/format characters or line breaks. ZWNJ/ZWJ joiners may accompany text. |

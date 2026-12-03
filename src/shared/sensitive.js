@@ -206,9 +206,10 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
  * @param {unknown} url
  * @param {PropertyKey} [propertyName] The field carrying this text, when known.
  * @param {boolean} [insideLuaReport] Prevent nested integration frames from recursing.
+ * @param {boolean} [rawOnly] Skip escaped-slash decoding (used by Lua JSON header verification).
  * @returns {string}
  */
-export function redactConnectionUrl(url, propertyName, insideLuaReport = false) {
+export function redactConnectionUrl(url, propertyName, insideLuaReport = false, rawOnly = false) {
 	if (typeof url !== 'string' || url.length === 0) return String(url);
 	// Decode valid JSON strings before looking for schemes, including schemes
 	// whose slashes are escaped. Preserve all other fields and formatting.
@@ -266,23 +267,91 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		}
 	}
 
+	if (!url.includes('@') && !url.includes('?')) return url;
+	const ranges = collectRedactionRanges(url, addressField, false);
+	if (!rawOnly && /\\(?:\/|u002f)/i.test(url)) {
+		const extra = collectRedactionRanges(url, addressField, true);
+		if (extra.length > 0) ranges.push(...extra);
+	}
+	if (ranges.length === 0) return url;
+	if (ranges.length > 1) ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged = [ranges[0]];
+	for (let i = 1; i < ranges.length; i++) {
+		const [start, end] = ranges[i];
+		const previous = merged[merged.length - 1];
+		if (start <= previous[1]) previous[1] = Math.max(previous[1], end);
+		else merged.push([start, end]);
+	}
+	let result = '', cursor = 0;
+	for (const [originalStart, originalEnd] of merged) {
+		result += url.slice(cursor, originalStart) + '***';
+		cursor = originalEnd;
+	}
+	return result + url.slice(cursor);
+}
+
+/**
+ * Strip URL-ignored control bytes and optionally decode JSON-escaped slashes
+ * (`\/`, `\u002f`) while recording exact raw start offsets and skipped-control
+ * counts so redacted ranges map back to the original string cleanly.
+ * @param {string} source
+ * @param {boolean} unescapeSlashes
+ */
+function buildScan(source, unescapeSlashes) {
+	const needsStrip = /[\t\n\r]/.test(source);
+	const needsUnescape = unescapeSlashes && /\\(?:\/|u002f)/i.test(source);
+	if (!needsStrip && !needsUnescape) return { scan: source, offsets: null, controlCount: null };
+	const offsets = [];
+	const controlCount = needsStrip ? [] : null;
+	const chars = [];
+	let skipped = 0;
+	for (let i = 0; i < source.length; i++) {
+		const code = source.charCodeAt(i);
+		if (code === 9 || code === 10 || code === 13) { skipped++; continue; }
+		if (needsUnescape && code === 92) {
+			const next = source.charCodeAt(i + 1);
+			if (next === 92) {
+				chars.push('\\', '\\');
+				offsets.push(i, i + 1);
+				if (controlCount) controlCount.push(skipped, skipped);
+				i += 1;
+				continue;
+			}
+			if (next === 47) {
+				chars.push('/');
+				offsets.push(i);
+				if (controlCount) controlCount.push(skipped);
+				i += 1;
+				continue;
+			}
+			if ((next === 117 || next === 85) && source.slice(i + 2, i + 6).toLowerCase() === '002f') {
+				chars.push('/');
+				offsets.push(i);
+				if (controlCount) controlCount.push(skipped);
+				i += 5;
+				continue;
+			}
+		}
+		chars.push(source[i]);
+		offsets.push(i);
+		if (controlCount) controlCount.push(skipped);
+	}
+	return { scan: chars.join(''), offsets, controlCount };
+}
+
+/**
+ * Collect redacted `[rawStart, rawEnd]` intervals in `url` under one scan view.
+ * @param {string} url
+ * @param {boolean} addressField
+ * @param {boolean} unescapeSlashes
+ * @returns {Array<[number, number]>}
+ */
+function collectRedactionRanges(url, addressField, unescapeSlashes) {
 	// WHATWG parsing removes these controls even inside schemes and keys.
 	// Keep an offset map only when needed, so the output retains original
 	// non-credential text rather than normalizing a whole diagnostic.
-	let scan = url;
-	let offsets = null;
-	if (/[\t\n\r]/.test(url)) {
-		offsets = [];
-		const chars = [];
-		for (let i = 0; i < url.length; i++) {
-			const code = url.charCodeAt(i);
-			if (code === 9 || code === 10 || code === 13) continue;
-			chars.push(url[i]);
-			offsets.push(i);
-		}
-		scan = chars.join('');
-	}
-	if (!scan.includes('@') && !scan.includes('?')) return url;
+	const { scan, offsets, controlCount } = buildScan(url, unescapeSlashes);
+	if (!scan.includes('@') && !scan.includes('?')) return [];
 
 	// Collect ranges on the original scan before removing anything. A query
 	// password can contain another apparent URL, whose own password must also
@@ -293,6 +362,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	}
 	boundaries.push(scan.length);
 	let boundary = 0;
+	/** @type {Array<[number, number]>} */
 	const ranges = [];
 	function hide(start, end) {
 		if (start >= end) return;
@@ -300,7 +370,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
 		else ranges.push([start, end]);
 	}
-	const rootSocket = url[0] === '/' && !url.startsWith('//');
+	const rootSocket = scan[0] === '/' && !(scan[1] === '/' && !(controlCount !== null && controlCount[1] > controlCount[0]));
 	let active = false, query = false, fragment = false, pendingQuery = false, field = -1;
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
@@ -310,16 +380,17 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
-		const rawIndex = offsets ? offsets[i] : i;
-		const hadRawControl = i > 0 && offsets !== null && rawIndex > offsets[i - 1] + 1;
+		const hadRawControl = controlCount !== null && i > 0 && controlCount[i] > controlCount[i - 1];
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
 		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
 		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
-		if (char === '/' && slashBoundary && !url.startsWith('//', rawIndex)) socketPath = true;
-		// ioredis also accepts user:password@host without a scheme. An
-		// address can begin at a token boundary inside a driver message.
+		const immediateDoubleSlash = scan[i + 1] === '/' && !(controlCount !== null && controlCount[i + 1] > controlCount[i]);
+		if (char === '/' && slashBoundary && !immediateDoubleSlash) socketPath = true;
+		// ioredis also accepts user:password@host without a scheme, and
+		// pg-connection-string accepts scheme-only postgres:app?host=...&password=...
+		// An address can begin at a token boundary inside a driver message.
 		let name = null;
 		if (char === ':' && !scheme) {
 			if (lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) {
@@ -329,6 +400,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			}
 		}
 		const bare = name !== null;
+		const pgScheme = bare && /^postgres(?:ql)?$/i.test(name);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -347,8 +419,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				while (hostEnd !== -1 && hostEnd < authorityEnd && scan[hostEnd] !== ' ') hostEnd++;
 				const hasUrlTail = hostEnd !== -1 && hostEnd < scan.length && scan[hostEnd] !== ' ';
 				const ctrlEnd = hasUrlTail ? hostEnd : hostEnd - 1;
-				const hasControl = offsets !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
-					(offsets[ctrlEnd] - offsets[wordBeforeAt] !== ctrlEnd - wordBeforeAt);
+				const hasControl = controlCount !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
+					controlCount[ctrlEnd] > controlCount[wordBeforeAt];
 				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
 				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, earlierAt, hasControl, hasUrlTail));
 			}
@@ -359,7 +431,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
 				(separateAddress || (mailHost && /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
-			if (scheme || relative || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
+			if (scheme || relative || pgScheme || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				if (bare) hide(i + 1, lastAt);
 				else if (lastAt >= start) {
 					const colon = scan.slice(start, lastAt).indexOf(':');
@@ -374,9 +446,9 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 		}
 
 		if (char === '?') {
-			// A bare host, a host with a port or path, and an absolute Unix
-			// socket path can all introduce Redis query options. Check the
-			// address immediately before ?, leaving standalone prose alone.
+			// A bare host, a host with a port or path, an absolute Unix
+			// socket path, or a leading query-only Postgres DSN (?host=...&password=...)
+			// can all introduce query options. Leave standalone prose alone.
 			if (socketQuery && i === socketQueryStart) {
 				// URLSearchParams strips one leading '?' from the query slice.
 				socketField = i + 1;
@@ -388,7 +460,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 				socketPath = false;
 			}
 			const minStart = Math.max(token, lastQuestion + 1, lastHash + 1);
-			if (addressField || hasBareQueryHost(scan, rawStarts, token, minStart, i)) {
+			const leadingQuery = (i === token || i === rawToken) && i + 1 < scan.length && scan[i + 1] !== ' ' && scan[i + 1] !== '#';
+			if (addressField || leadingQuery || hasBareQueryHost(scan, rawStarts, token, minStart, i)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
@@ -421,14 +494,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false) 
 			field = -1;
 		}
 	}
-	let result = '', cursor = 0;
-	for (const [start, end] of ranges) {
-		const originalStart = offsets ? offsets[start] : start;
-		const originalEnd = offsets ? (offsets[end] ?? url.length) : end;
-		result += url.slice(cursor, originalStart) + '***';
-		cursor = originalEnd;
-	}
-	return result + url.slice(cursor);
+	if (!offsets) return ranges;
+	return ranges.map(([start, end]) => [offsets[start], offsets[end] ?? url.length]);
 }
 
 /** @param {string} text */
@@ -651,11 +718,11 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
 	if (isJson) {
 		// Validate the raw JSON bytes directly against the raw scanner so JSON
 		// decoding cannot hide bare colons, escapes, socket paths, or open queries.
-		if (redactConnectionUrl('_ ' + rest, undefined, true) !== '_ ' + rest) return false;
+		if (redactConnectionUrl('_ ' + rest, undefined, true, true) !== '_ ' + rest) return false;
 		if (headColon !== -1) {
 			if (hasTrailer && lastAt !== -1) return false;
-			if (redactConnectionUrl('x: ' + rest, undefined, true) !== 'x: ' + rest) return false;
-			if (head.indexOf('@', headColon + 1) !== -1 && redactConnectionUrl('x://h/ ' + rest, undefined, true) !== 'x://h/ ' + rest) {
+			if (redactConnectionUrl('x: ' + rest, undefined, true, true) !== 'x: ' + rest) return false;
+			if (head.indexOf('@', headColon + 1) !== -1 && redactConnectionUrl('x://h/ ' + rest, undefined, true, true) !== 'x://h/ ' + rest) {
 				return false;
 			}
 		}
@@ -719,20 +786,22 @@ function canStripLuaHeader(head, rest, isCompile, hasTrailer) {
  * @param {string} safeTail
  */
 function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
-	let scan = detail;
-	let detailOffsets = null;
-	if (/[\t\n\r]/.test(detail)) {
-		detailOffsets = [];
-		const chars = [];
-		for (let i = 0; i < detail.length; i++) {
-			const code = detail.charCodeAt(i);
-			if (code === 9 || code === 10 || code === 13) continue;
-			chars.push(detail[i]);
-			detailOffsets.push(i);
-		}
-		scan = chars.join('');
-	}
-	const detailRootSocket = detail[0] === '/' && !detail.startsWith('//');
+	if (!canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, false)) return false;
+	if (!isValidJsonContainer(detail) && /\\(?:\/|u002f)/i.test(detail) && !canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, true)) return false;
+	return true;
+}
+
+/**
+ * @param {string} head
+ * @param {string} detail
+ * @param {string} trailer
+ * @param {string} tail
+ * @param {string} safeTail
+ * @param {boolean} unescapeSlashes
+ */
+function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, unescapeSlashes) {
+	const { scan, controlCount } = buildScan(detail, unescapeSlashes);
+	const detailRootSocket = scan[0] === '/' && !(scan[1] === '/' && !(controlCount !== null && controlCount[1] > controlCount[0]));
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
 	const headColon = head.indexOf(':');
@@ -750,18 +819,24 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 	let authorityEnd = -1, lastAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
-		const rawIndex = detailOffsets ? detailOffsets[i] : i;
-		const hadRawControl = i > 0 && detailOffsets !== null && rawIndex > detailOffsets[i - 1] + 1;
+		const hadRawControl = controlCount !== null && i > 0 && controlCount[i] > controlCount[i - 1];
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
 		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
 		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
-		if (char === '/' && slashBoundary && !detail.startsWith('//', rawIndex)) socketPath = true;
-		const bare = char === ':' && !scheme && (
-			(lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) ||
-			(rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^[^:/?# ]*$/.test(scan.slice(rawToken, i)))
-		);
+		const immediateDoubleSlash = scan[i + 1] === '/' && !(controlCount !== null && controlCount[i + 1] > controlCount[i]);
+		if (char === '/' && slashBoundary && !immediateDoubleSlash) socketPath = true;
+		let name = null;
+		if (char === ':' && !scheme) {
+			if (lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) {
+				name = scan.slice(token, i);
+			} else if (rawToken > token && lastColon < rawToken && lastQuestion < rawToken && /^[^:/?# ]*$/.test(scan.slice(rawToken, i))) {
+				name = scan.slice(rawToken, i);
+			}
+		}
+		const bare = name !== null;
+		const pgScheme = bare && /^postgres(?:ql)?$/i.test(name);
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -784,7 +859,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 					return false;
 				}
 			}
-			if (scheme || relative || (lastAt >= start && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
+			if (scheme || relative || pgScheme || (lastAt >= start && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
@@ -794,7 +869,8 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail) {
 		if (char === '?') {
 			if (socketPath) { socketQuery = true; socketPath = false; }
 			const minStart = Math.max(token, lastQuestion + 1, lastHash + 1);
-			if (hasBareQueryHost(scan, rawStarts, token, minStart, i)) {
+			const leadingQuery = (i === token || i === rawToken) && i + 1 < scan.length && scan[i + 1] !== ' ' && scan[i + 1] !== '#';
+			if (leadingQuery || hasBareQueryHost(scan, rawStarts, token, minStart, i)) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;

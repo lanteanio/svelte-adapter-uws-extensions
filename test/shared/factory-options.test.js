@@ -572,6 +572,37 @@ describe('a refused credential option names the kind of value, never the value',
 		}
 	});
 
+	it('masks scheme-less user:password@host strings and hides Buffer bytes on non-credential options', () => {
+		const bare = `app:${PASSWORD}@cache.internal:6379/0?db=1`;
+		const bareCases = [
+			() => createPubSubBus(redis, { channel: { [bare]: 1 } }),
+			() => createPubSubBus(redis, { breaker: bare }),
+			() => createReplay(redis, { storage: bare }),
+			() => createRedisClient({ autoShutdown: `:secret-${PASSWORD}@localhost`, options: { lazyConnect: true } })
+		];
+		for (const build of bareCases) {
+			const { thrown, text } = refusal(build);
+			expect(thrown.message).toContain('***@');
+			expect(text).not.toContain(PASSWORD);
+		}
+
+		const secretBuf = Buffer.from(PASSWORD, 'utf8');
+		const secretBytes = new Uint8Array(secretBuf);
+		const bytePattern = secretBuf.slice(0, 4).join(',');
+		for (const build of [
+			() => createPubSubBus(redis, { channel: secretBuf }),
+			() => createPubSubBus(redis, { channel: secretBytes }),
+			() => createPubSubBus(redis, { channel: new ArrayBuffer(16) }),
+			() => createPubSubBus(redis, { channel: { nested: secretBuf, arr: [secretBytes] } })
+		]) {
+			const { thrown, text } = refusal(build);
+			expect(thrown.message).toMatch(/an instance of (Buffer|Uint8Array|ArrayBuffer)/);
+			expect(text).not.toContain(PASSWORD);
+			expect(text).not.toContain(bytePattern);
+			expect(text).not.toContain('"type":"Buffer"');
+		}
+	});
+
 	it.each(['#', '/', '?'])('createRedisClient: a url the parser refuses (%s in the password) is not shown at all', (char) => {
 		const canary = 'canary-pw-7713';
 		const url = `redis://app:${canary}${char}rest@cache.internal:6379`;

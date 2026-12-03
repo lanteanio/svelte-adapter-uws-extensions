@@ -45,8 +45,8 @@ function resolveJitter(envelope, explicit) {
 
 /**
  * @typedef {Object} Mitigation
- * @property {string[]} [streams] - Stream topics to treat as unavailable while degraded.
- * @property {string[]} [rpcs] - RPC paths to treat as unavailable while degraded.
+ * @property {string[]} [streams] - Stream topics to treat as unavailable while degraded (at most 256 entries).
+ * @property {string[]} [rpcs] - RPC paths to treat as unavailable while degraded (at most 256 entries).
  * @property {number} [retryAfterMs] - How long the client should hold off before retrying.
  * @property {string} [messageKey] - Application catalog key using ASCII letters, digits, dot, underscore, or hyphen; at most 128 UTF-8 bytes.
  * @property {Object<string, string | number | boolean | null>} [messageParams] - Plain interpolation parameters; at most 64 entries and 4096 serialized UTF-8 bytes, with strings at most 1024 UTF-8 bytes.

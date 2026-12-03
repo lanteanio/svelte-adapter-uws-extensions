@@ -320,8 +320,9 @@ client that does not implement the event ignores it. `source` is
   long outage cannot grow it: it holds 8192 topics between two attempts, as
   many as the relay queue holds envelopes, and a drop on a further topic is
   counted in the relay drop metrics only. A receiving instance holds as many
-  named topics for one round; named more, it notifies every topic it
-  delivers that has local subscribers. A `publishBatched` call the queue
+  named topics for one round; excess peer-named topics in the same round are
+  ignored rather than triggering a full-topic sweep. Pending outbound notices
+  are flushed best-effort on `deactivate()`. A `publishBatched` call the queue
   refuses throws before local delivery and loses nothing, so it raises none.
 
 A `__`-prefixed topic never gets a notice: its consumer is a plugin that

@@ -37,7 +37,7 @@ import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
-import { createGapNotices, GAP_EVENT } from './_gap-notices.js';
+import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -51,7 +51,7 @@ import {
 	traceEnabled
 } from '../shared/trace-context.js';
 import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS } from '../shared/delivery-hints.js';
+import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
@@ -369,23 +369,26 @@ export function createShardedBus(client, options = {}) {
 	/** @type {Set<string>} */
 	const gapChannels = new Set();
 	// The affected topics this instance follows and has subscribers for, each
-	// with its local subscriber count; with `everything`, every followed topic
-	// that has subscribers. Read once per round of notices.
-	function localTopics(platform, everything) {
-		const everywhere = gapEverywhere || everything;
+	// with its local subscriber count. Iterated lazily across GAP_SLICE turns.
+	function* localTopics(platform) {
+		const everywhere = gapEverywhere;
 		gapEverywhere = false;
 		const channels = new Set(gapChannels);
 		gapChannels.clear();
-		/** @type {Map<string, number>} */
-		const held = new Map();
-		if (typeof platform.subscribers !== 'function') return held;
-		for (const topic of followCounts.keys()) {
-			if (topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) continue;
-			if (!everywhere && !channels.has(channelFor(topic))) continue;
-			const count = platform.subscribers(topic) | 0;
-			if (count > 0) held.set(topic, count);
+		if (typeof platform.subscribers !== 'function') return;
+		const topics = [...followCounts.keys()];
+		let skipped = 0;
+		for (let i = 0; i < topics.length; i++) {
+			const topic = topics[i];
+			if (!(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && (everywhere || channels.has(channelFor(topic)))) {
+				const count = platform.subscribers(topic) | 0;
+				if (count > 0) {
+					yield /** @type {[string, number]} */ ([topic, count]);
+					continue;
+				}
+			}
+			if (++skipped >= GAP_SLICE) { skipped = 0; yield null; }
 		}
-		return held;
 	}
 
 	// Gap notices (see _gap-notices.js): the adapter's `__realtime.gap` event
@@ -460,6 +463,22 @@ export function createShardedBus(client, options = {}) {
 			&& (!(topic === HEALTH_TOPIC) || isHealthEvent(event, data));
 	}
 
+	let lastInboundRefetchAt = -Infinity;
+	// On a bus with a breaker, peer refetch requests merge through `hints`.
+	// On a bus without a breaker, space inbound refetch requests by at least
+	// HINT_MAX_HOLD_MS so repeated peer frames cannot trigger unbounded reloads.
+	function admitInboundRefetch(topic, event, data) {
+		if (topic !== HEALTH_TOPIC || !isRefetchRequest({ event, data })) return true;
+		if (hintShard !== null) {
+			hints?.peerLost();
+			return false;
+		}
+		const at = monotonicNow();
+		if (at - lastInboundRefetchAt < HINT_MAX_HOLD_MS) return false;
+		lastInboundRefetchAt = at;
+		return true;
+	}
+
 	// Local delivery of one envelope relayed by another instance. The untraced
 	// receive path calls it directly; on a Platform with a tracing provider it
 	// runs inside a consumer operation parented on the producer's context.
@@ -473,6 +492,7 @@ export function createShardedBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			// A platform without sendCoalesced cannot coalesce per key at all, so
 			// the value goes out as a plain publish: every subscriber still gets
@@ -500,6 +520,7 @@ export function createShardedBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && typeof platform.publishWire === 'function') {
@@ -519,6 +540,7 @@ export function createShardedBus(client, options = {}) {
 					mParseErrors?.inc();
 					continue;
 				}
+				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				mReceived?.inc({ topic: mt(m.topic) });
 				local.push({
 					topic: m.topic,
@@ -542,6 +564,7 @@ export function createShardedBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			// A peer bus's gap notice: the topic is owed a notice here, which
 			// goes out in this instance's next round, merged with every other
@@ -663,6 +686,26 @@ export function createShardedBus(client, options = {}) {
 		const topics = new Array(batch.length);
 		for (let i = 0; i < batch.length; i++) topics[i] = batch[i].topic;
 		return topics;
+	}
+
+	function flushLostOnDeactivate(topics, data, jitterMs) {
+		const commands = [];
+		for (let i = 0; i < topics.length; i++) {
+			const topic = topics[i];
+			const msg = JSON.stringify({ instanceId, topic, event: GAP_EVENT, data, s: false, j: jitterMs });
+			if (validator.acceptRaw(msg)) commands.push(['spublish', channelFor(topic), msg]);
+		}
+		if (commands.length === 0) return;
+		try { guardBreaker(b); } catch { return; }
+		try {
+			execMultiSlot(client.redis, commands).then((results) => {
+				const err = firstCommandError(results);
+				if (err) b?.failure(err);
+				else b?.success();
+			}, (err) => b?.failure(err));
+		} catch (err) {
+			b?.failure(err);
+		}
 	}
 
 	function flushRelay(batch) {
@@ -1013,7 +1056,6 @@ export function createShardedBus(client, options = {}) {
 		// never arrives.
 		if (moved.length > 0) {
 			hints?.restoreStarted();
-			for (const channel of moved) gapChannels.add(channel);
 			gapNotices.restoreStarted();
 		}
 		// Re-subscribe the moved channels in parallel for fast recovery; the
@@ -1023,7 +1065,10 @@ export function createShardedBus(client, options = {}) {
 		let first = null;
 		await Promise.all(moved.map((channel) =>
 			subscribeChannelOnOwner(channel).then(
-				() => mResubscribes?.inc(),
+				() => {
+					mResubscribes?.inc();
+					gapChannels.add(channel);
+				},
 				(err) => {
 					failed++;
 					first ??= { err, channel };
@@ -1063,10 +1108,13 @@ export function createShardedBus(client, options = {}) {
 			subReconcile().then((complete) => {
 				// One that outlived a close leaves the retry state alone.
 				if (generation !== subGeneration) return;
+				// End the gap-notice restore phase after every pass so channels
+				// that resubscribed are notified and a permanently refused
+				// channel cannot block every later round.
+				gapNotices.restoreEnded();
 				if (complete) {
 					reconcileRetryMs = 0;
 					hints?.restoreEnded();
-					gapNotices.restoreEnded();
 					return;
 				}
 				if (!subReady) return;
@@ -1352,9 +1400,11 @@ export function createShardedBus(client, options = {}) {
 	async function deactivate() {
 		stopDashboard?.();
 		stopDashboard = null;
+		gapNotices.flushOutbound(flushLostOnDeactivate);
 		relayQueue.clear();
 		wireCodecs.reset();
 		gapNotices.stop();
+		lastInboundRefetchAt = -Infinity;
 		gapEverywhere = false;
 		gapChannels.clear();
 		const pending = attempt;

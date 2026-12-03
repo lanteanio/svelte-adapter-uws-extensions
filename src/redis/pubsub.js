@@ -19,7 +19,7 @@ import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
-import { createGapNotices, GAP_EVENT } from './_gap-notices.js';
+import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
@@ -40,7 +40,7 @@ import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
-import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS } from '../shared/delivery-hints.js';
+import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 
 // How an activation's SUBSCRIBE race ended.
 const SUBSCRIBED = Symbol('subscribed');
@@ -312,26 +312,56 @@ export function createPubSubBus(client, options = {}) {
 
 	// The application topics this instance's connections hold, each with the
 	// number of connections holding it. The platform does not list its topics,
-	// so this reads every local connection's subscription registry: sendTo()
-	// runs its filter over each connection before it sends anything, and a
-	// filter that matches none sends nothing.
-	function localTopics(platform) {
-		/** @type {Map<string, number>} */
-		const held = new Map();
-		if (typeof platform.sendTo !== 'function') return held;
+	// so this collects every local connection's subscription-set reference via
+	// sendTo() (whose false-returning filter sends nothing) and iterates and
+	// deduplicates lazily across GAP_SLICE-bounded timer turns so a round over
+	// many connections yields to I/O.
+	function* localTopics(platform) {
+		if (typeof platform.sendTo !== 'function') return;
+		/** @type {Set<string>[]} */
+		const sets = [];
 		platform.sendTo((userData) => {
 			const topics = userData?.[WS_SUBSCRIPTIONS];
-			if (topics instanceof Set) {
-				for (const topic of topics) {
-					// Only a topic this bus delivers can have missed a frame.
-					if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
-						held.set(topic, (held.get(topic) || 0) + 1);
-					}
-				}
-			}
+			if (topics instanceof Set && topics.size > 0) sets.push(topics);
 			return false;
 		}, GAP_SOURCE, GAP_EVENT, null);
-		return held;
+		if (sets.length === 0) return;
+		if (typeof platform.subscribers === 'function') {
+			/** @type {Set<string>} */
+			const seen = new Set();
+			let skipped = 0;
+			for (let i = 0; i < sets.length; i++) {
+				for (const topic of sets[i]) {
+					if (seen.has(topic)) {
+						if (++skipped >= GAP_SLICE) { skipped = 0; yield null; }
+						continue;
+					}
+					seen.add(topic);
+					if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
+						const count = platform.subscribers(topic) | 0;
+						if (count > 0) {
+							yield /** @type {[string, number]} */ ([topic, count]);
+							continue;
+						}
+					}
+					if (++skipped >= GAP_SLICE) { skipped = 0; yield null; }
+				}
+			}
+			return;
+		}
+		/** @type {Map<string, number>} */
+		const held = new Map();
+		let inspected = 0;
+		for (let i = 0; i < sets.length; i++) {
+			for (const topic of sets[i]) {
+				if (++inspected > GAP_SLICE) { inspected = 1; yield null; }
+				// Only a topic this bus delivers can have missed a frame.
+				if (typeof topic === 'string' && !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) && validator.acceptEnvelope(topic, GAP_EVENT)) {
+					held.set(topic, (held.get(topic) || 0) + 1);
+				}
+			}
+		}
+		yield* held;
 	}
 
 	// Gap notices (see _gap-notices.js): the adapter's `__realtime.gap` event
@@ -425,6 +455,22 @@ export function createPubSubBus(client, options = {}) {
 			&& (!(topic === '__realtime' || topic === systemChannel) || isHealthEvent(event, data));
 	}
 
+	let lastInboundRefetchAt = -Infinity;
+	// On a bus with a breaker, peer refetch requests merge through `hints`.
+	// On a bus without a breaker, space inbound refetch requests by at least
+	// HINT_MAX_HOLD_MS so repeated peer frames cannot trigger unbounded reloads.
+	function admitInboundRefetch(topic, event, data) {
+		if (!(topic === '__realtime' || topic === systemChannel) || !isRefetchRequest({ event, data })) return true;
+		if (hintChannel !== null && topic === hintChannel) {
+			hints?.peerLost();
+			return false;
+		}
+		const at = monotonicNow();
+		if (at - lastInboundRefetchAt < HINT_MAX_HOLD_MS) return false;
+		lastInboundRefetchAt = at;
+		return true;
+	}
+
 	// Local delivery of one envelope relayed by another instance. The untraced
 	// receive path calls it directly; on a Platform with a tracing provider it
 	// runs inside a consumer operation parented on the producer's context.
@@ -439,6 +485,7 @@ export function createPubSubBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			// A platform without sendCoalesced cannot coalesce per key at all, so
 			// the value goes out as a plain publish: every subscriber still gets
@@ -470,6 +517,7 @@ export function createPubSubBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && typeof platform.publishWire === 'function') {
@@ -489,6 +537,7 @@ export function createPubSubBus(client, options = {}) {
 					mParseErrors?.inc();
 					continue;
 				}
+				if (!admitInboundRefetch(m.topic, m.event, m.data)) continue;
 				local.push({
 					topic: m.topic,
 					event: m.event,
@@ -512,6 +561,7 @@ export function createPubSubBus(client, options = {}) {
 				mParseErrors?.inc();
 				return;
 			}
+			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			// A peer bus's gap notice: the topic is owed a notice here, which
 			// goes out in this instance's next round, merged with every other
@@ -635,6 +685,34 @@ export function createPubSubBus(client, options = {}) {
 		publisher = masters.find(node => node.status === 'ready') || null;
 		if (!publisher) throw operationError('REDIS_CLUSTER_PUBLISHER_UNAVAILABLE', 'No ready Redis Cluster publisher');
 		return publisher;
+	}
+
+	function flushLostOnDeactivate(topics, data, jitterMs) {
+		const msgs = [];
+		for (let i = 0; i < topics.length; i++) {
+			const msg = JSON.stringify({ instanceId, topic: topics[i], event: GAP_EVENT, data, s: false, j: jitterMs });
+			if (validator.acceptRaw(msg)) msgs.push(msg);
+		}
+		if (msgs.length === 0) return;
+		let release;
+		try { release = guardBreaker(b); } catch { return; }
+		let redis;
+		try { redis = relayPublisher(); } catch { release(); return; }
+		try {
+			if (msgs.length === 1) {
+				redis.publish(channel, msgs[0]).then(() => b?.success(), (err) => b?.failure(err));
+				return;
+			}
+			const pipe = redis.pipeline();
+			for (let i = 0; i < msgs.length; i++) pipe.publish(channel, msgs[i]);
+			pipe.exec().then((results) => {
+				const err = firstCommandError(results);
+				if (err) b?.failure(err);
+				else b?.success();
+			}, (err) => b?.failure(err));
+		} catch (err) {
+			b?.failure(err);
+		}
 	}
 
 	function flushRelay(batch) {
@@ -1284,9 +1362,11 @@ export function createPubSubBus(client, options = {}) {
 				unsubscribeBreaker();
 				unsubscribeBreaker = null;
 			}
+			gapNotices.flushOutbound(flushLostOnDeactivate);
 			relayQueue.clear();
 			wireCodecs.reset();
 			gapNotices.stop();
+			lastInboundRefetchAt = -Infinity;
 			// An activation in flight settles as cancelled, and a later activate()
 			// starts its own.
 			const pending = attempt;

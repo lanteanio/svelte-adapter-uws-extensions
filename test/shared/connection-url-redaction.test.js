@@ -763,4 +763,32 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		expect(out, dsnSmuggled).not.toContain('credential');
 		expect(out, dsnSmuggled).not.toContain('suffix');
 	}
+
+	// pg-connection-string query-only and scheme-without-slashes forms, plus
+	// JSON strings with escaped slashes embedded inside free text.
+	for (const pgDsn of [
+		'postgres:app?host=h&password=credential',
+		'postgresql:app?host=h&password=credential&sslmode=require',
+		'?host=h&password=credential',
+		'?password=credential&host=h'
+	]) {
+		expect(new pg.Client(pgDsn).connectionParameters.password, pgDsn).toBe('credential');
+		for (const sample of [pgDsn, 'connect failed: ' + pgDsn, 'connect failed "' + pgDsn + '"']) {
+			const out = redactConnectionUrl(sample);
+			expect(out, sample).toContain('password=***');
+			expect(out, sample).not.toContain('credential');
+		}
+	}
+	for (const embeddedJson of [
+		'connect failed: {"url":"postgres:\\/\\/user:credential@host\\/app"}',
+		'connect failed: {"url":"postgres:\\/\\/host\\/app?password=credential&sslmode=require"}',
+		'connect failed: {"url":"redis:\\/\\/user:credential@host:6379\\/0"}',
+		'connect failed: {"url":"redis:\\u002f\\u002fhost\\u002f0?password=credential&db=1"}',
+		'connect failed: {"url":"\\/run\\/redis.sock?password=credential&db=2"}',
+		`ERR user_script:1: "redis:\\/\\/user:credential script: suffix, on @user_script:1.`
+	]) {
+		const out = redactConnectionUrl(embeddedJson);
+		expect(out, embeddedJson).not.toContain('credential');
+		expect(out, embeddedJson).not.toContain('suffix');
+	}
 });

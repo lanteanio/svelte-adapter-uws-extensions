@@ -1,10 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createDegradationPolicy } from '../src/shared/degradation.js';
+import { isHealthEvent } from '../src/shared/health-envelope.js';
 import { createCircuitBreaker } from '../src/shared/breaker.js';
 import { createPubSubBus } from '../src/redis/pubsub.js';
+import { createShardedBus } from '../src/redis/sharded-pubsub.js';
 import { mockRedisClient } from './helpers/mock-redis.js';
 import { mockPlatform } from './helpers/mock-platform.js';
-import { HINT_HOLD_MS } from '../src/shared/delivery-hints.js';
+import { HINT_HOLD_MS, HINT_MAX_HOLD_MS } from '../src/shared/delivery-hints.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 describe('createDegradationPolicy', () => {
 	const degrade = { from: 'healthy', to: 'broken' };
@@ -138,6 +141,23 @@ describe('createDegradationPolicy', () => {
 		expect(() => createDegradationPolicy({ jitterMs: 99999 })).toThrow(/jitterMs/);
 		expect(() => createDegradationPolicy(null)).toThrow(/spec/);
 	});
+
+	it('bounds streams and rpcs arrays to at most 256 entries in policies and inbound health envelopes', () => {
+		const maxStreams = Array.from({ length: 256 }, (_, i) => 'stream-' + i);
+		const tooManyStreams = [...maxStreams, 'stream-256'];
+		const maxRpcs = Array.from({ length: 256 }, (_, i) => 'rpc/' + i);
+		const tooManyRpcs = [...maxRpcs, 'rpc/256'];
+
+		expect(() => createDegradationPolicy({ mitigation: { streams: maxStreams, rpcs: maxRpcs } })).not.toThrow();
+		expect(() => createDegradationPolicy({ mitigation: { streams: tooManyStreams } })).toThrow(/streams.*256/);
+		expect(() => createDegradationPolicy({ mitigation: { rpcs: tooManyRpcs } })).toThrow(/rpcs.*256/);
+
+		expect(isHealthEvent('degraded', { at: 1, mitigation: { streams: maxStreams, rpcs: maxRpcs } })).toBe(true);
+		expect(isHealthEvent('degraded', { at: 1, mitigation: { streams: tooManyStreams } })).toBe(false);
+		expect(isHealthEvent('degraded', { at: 1, mitigation: { rpcs: tooManyRpcs } })).toBe(false);
+		expect(isHealthEvent('recovered', { at: 1, recovery: { streams: tooManyStreams } })).toBe(false);
+		expect(isHealthEvent('recovered', { at: 1, recovery: { rpcs: tooManyRpcs } })).toBe(false);
+	});
 });
 
 describe('createPubSubBus degradationPolicy integration', () => {
@@ -206,5 +226,60 @@ describe('createPubSubBus degradationPolicy integration', () => {
 	it('rejects a malformed degradationPolicy', () => {
 		const client = mockRedisClient();
 		expect(() => createPubSubBus(client, { degradationPolicy: { onDegraded: () => {} } })).toThrow(/degradationPolicy/);
+	});
+
+	it('spaces inbound recovered refetch requests on breaker-less pubsub and sharded buses', async () => {
+		let monotonic = 10_000;
+		setRuntimeEnv({ clock: { monotonic: () => monotonic } });
+		const client = mockRedisClient('refetch-space:');
+		const pubPlatform = mockPlatform();
+		const shardPlatform = mockPlatform();
+		const pubBus = createPubSubBus(client);
+		const shardBus = createShardedBus(client, { allowSystemTopics: true });
+		try {
+			await pubBus.activate(pubPlatform);
+			await shardBus.activate(shardPlatform);
+			await shardBus.follow('__realtime');
+
+			const single = JSON.stringify({ instanceId: 'peer', topic: '__realtime', event: 'recovered', data: { at: 1, recovery: { refetch: true } } });
+			const batch = JSON.stringify({
+				instanceId: 'peer',
+				batch: [
+					{ topic: '__realtime', event: 'recovered', data: { at: 2, recovery: { refetch: true } } },
+					{ topic: '__realtime', event: 'recovered', data: { at: 3, recovery: { refetch: false } } }
+				]
+			});
+
+			// First refetch arrives immediately on both buses.
+			await client.redis.publish('uws:pubsub', single);
+			await client.redis.spublish('uws:sharded:__realtime', single);
+			expect(pubPlatform.published.filter((p) => p.event === 'recovered')).toHaveLength(1);
+			expect(shardPlatform.published.filter((p) => p.event === 'recovered')).toHaveLength(1);
+
+			// Further refetches inside HINT_MAX_HOLD_MS (single or batched) are dropped;
+			// non-refetch recovered events inside the same batch still deliver.
+			monotonic += HINT_MAX_HOLD_MS - 1;
+			await client.redis.publish('uws:pubsub', single);
+			await client.redis.publish('uws:pubsub', batch);
+			await client.redis.spublish('uws:sharded:__realtime', single);
+			await client.redis.spublish('uws:sharded:__realtime', batch);
+			const pubRefetches = () => pubPlatform.published.filter((p) => p.event === 'recovered' && p.data?.recovery?.refetch === true);
+			const shardRefetches = () => shardPlatform.published.filter((p) => p.event === 'recovered' && p.data?.recovery?.refetch === true);
+			expect(pubRefetches()).toHaveLength(1);
+			expect(shardRefetches()).toHaveLength(1);
+			expect(pubPlatform.published.filter((p) => p.event === 'recovered' && p.data?.recovery?.refetch === false)).toHaveLength(1);
+			expect(shardPlatform.published.filter((p) => p.event === 'recovered' && p.data?.recovery?.refetch === false)).toHaveLength(1);
+
+			// Once HINT_MAX_HOLD_MS passes, the next refetch is delivered.
+			monotonic += 1;
+			await client.redis.publish('uws:pubsub', single);
+			await client.redis.spublish('uws:sharded:__realtime', single);
+			expect(pubRefetches()).toHaveLength(2);
+			expect(shardRefetches()).toHaveLength(2);
+		} finally {
+			await pubBus.deactivate();
+			await shardBus.deactivate();
+			resetRuntimeEnv();
+		}
 	});
 });
