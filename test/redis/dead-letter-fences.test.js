@@ -78,4 +78,66 @@ describe('dead-letter erasure tombstone identity', () => {
 		expect(await store.add(rec('orders', 'one/user', startedAt))).not.toBeNull();
 		expect((await store.get(existing)).data.author).toBe('retained');
 	});
+
+	it('refuses an older capture whose write reaches Redis after a completed purge', async () => {
+		const { client, store } = make();
+		const reached = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		const redis = {
+			...client.redis,
+			defineCommand(name, { lua }) {
+				this[name] = async (numKeys, ...args) => {
+					if (lua.startsWith('-- DLQ_ADD')) {
+						reached.resolve();
+						await resume.promise;
+					}
+					return client.redis.eval(lua, numKeys, ...args);
+				};
+			}
+		};
+		const delayed = createDeadLetter({ ...client, redis }, { forgetUserId: byAuthor });
+		const startedAt = monotonicNow();
+		const previous = await store.add(rec('@t/one/orders', 'user', startedAt));
+		const pending = delayed.add(rec('@t/one/orders', 'user', startedAt));
+		try {
+			await reached.promise;
+			expect(await store.purgeUser('one', 'user')).toBe(1);
+			expect(await store.get(previous)).toBeNull();
+		} finally { resume.resolve(); }
+		expect(await pending).toBeNull();
+		expect(await store.count()).toBe(0);
+	});
+
+	it.each([false, true])('refuses a concurrent purge after a clock rollback (existing purge at that millisecond: %s)', async seeded => {
+		const { client, store } = make();
+		const reached = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		let now = 9000;
+		const redis = {
+			...client.redis,
+			defineCommand(name, { lua }) {
+				this[name] = async (numKeys, ...args) => {
+					if (lua.startsWith('-- DLQ_ADD')) {
+						reached.resolve();
+						await resume.promise;
+					}
+					const script = lua.startsWith('-- DLQ_FENCE_CLOCK')
+						? lua.replace("redis.call('TIME')", '{ ' + Math.floor(now / 1000) + ', ' + (now % 1000) * 1000 + ' }')
+						: lua;
+					return client.redis.eval(script, numKeys, ...args);
+				};
+			}
+		};
+		const controlled = createDeadLetter({ ...client, redis }, { forgetUserId: byAuthor });
+		if (seeded) await controlled.purgeUser('one', 'user');
+		now = 10000;
+		const pending = controlled.add(rec('@t/one/orders', 'user'));
+		try {
+			await reached.promise;
+			now = 9000;
+			expect(await controlled.purgeUser('one', 'user')).toBe(0);
+		} finally { resume.resolve(); }
+		expect(await pending).toBeNull();
+		expect(await store.count()).toBe(0);
+	});
 });

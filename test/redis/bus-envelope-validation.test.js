@@ -494,7 +494,10 @@ describe('group event channel', () => {
 });
 
 describe('publish-rate aggregation bus', () => {
-	it('expires a report by receipt time even with a far-future publisher timestamp', async () => {
+	it('expires a report by receipt time even with a far-future publisher timestamp', async ({ onTestFinished }) => {
+		let receiptTime = 1_000;
+		setRuntimeEnv({ clock: { monotonic: () => receiptTime } });
+		onTestFinished(resetRuntimeEnv);
 		const client = mockRedisClient('pr1:');
 		const platform = mockPlatform();
 		platform.pressure = { topPublishers: [] };
@@ -503,9 +506,10 @@ describe('publish-rate aggregation bus', () => {
 		await client.redis.publish('uws:pressure:rates', JSON.stringify({
 			instanceId: 'evil', ts: Date.now() + 1e12, slice: [{ topic: 'forged', messagesPerSec: 1e9 }]
 		}));
-		await sleep(10);
+		await vi.waitFor(() => expect(agg.rateOf('forged')).toBe(1e9));
+		receiptTime += 49;
 		expect(agg.rateOf('forged')).toBe(1e9);
-		await sleep(80);
+		receiptTime += 2;
 		expect(agg.rateOf('forged')).toBe(0);
 		await agg.deactivate();
 	});
@@ -552,10 +556,11 @@ describe('publish-rate aggregation bus', () => {
 		await agg.activate(platform);
 
 		const now = Date.now();
-		// A FULL table whose entries have all aged past staleAfter. Refusing
-		// every newcomer here would let a cold table filled by forged ids lock
-		// the real fleet out permanently. Nothing reads the aggregate during
-		// the fill, so the stale entries are not pruned out from under it.
+		// Fill the table while the clock is still at 0, wait for every entry to
+		// land, then advance past staleAfter without reading the aggregate so
+		// the stale entries remain until the newcomer arrives. Refusing every
+		// newcomer here would let a cold table filled by forged ids lock the
+		// real fleet out permanently.
 		await fillTrackingBound(client, now);
 		await vi.waitFor(() => expect(agg.rateOf('noise')).toBe(MAX_AGGREGATOR_REMOTE_INSTANCES));
 		receiptTime += 70_000;

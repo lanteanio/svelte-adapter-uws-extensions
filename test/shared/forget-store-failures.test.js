@@ -24,8 +24,8 @@ describe('composed erasure failure isolation', () => {
 		const middle = { purgeUser(...args) { calls.push(['middle', ...args]); if (mode === 'synchronous') throw failure; return Promise.reject(failure); } };
 		const last = { total: 4, purgeUser(...args) { calls.push(['last', ...args]); return Promise.resolve(this.total); } };
 		const error = await createForgetStore({ first, middle, last }).purgeUser('team', 'member', cascade).catch(error => error);
-		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', partialCounts: { first: 2, middle: 3, last: 4 }, failures: [failure] });
-		expect(error.message).toContain('1 of 3 store(s) failed');
+		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', partialCounts: { first: 2, middle: 3, last: 4 }, failures: [failure], failedStores: ['middle'] });
+		expect(error.message).toContain('1 of 3 store(s) failed to purge (middle)');
 		expect(calls).toEqual(['first', 'middle', 'last'].map(name => [name, 'team', 'member', cascade]));
 	});
 
@@ -38,8 +38,9 @@ describe('composed erasure failure isolation', () => {
 		Object.defineProperty(failure, 'removed', { get() { throw new Error('count unavailable'); } });
 		const error = await createForgetStore({ broken: { purgeUser() { throw failure; } }, final: { purgeUser() { return 2; } } }, { redis })
 			.purgeUser('team', 'member').catch(error => error);
-		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', failures: [failure], partialCounts: { final: 2, roomOwners: 1, presenceRoster: 2 },
+		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', failures: [failure], failedStores: ['broken'], partialCounts: { final: 2, roomOwners: 1, presenceRoster: 2 },
 			ownerSuccessions: [{ topic: '@t/team/room', owner: 'other', reason: 'succeeded' }], presenceTopics: ['@t/team/room'] });
+		expect(error.message).toContain('(broken)');
 		expect(await redis.hget(owner, 'o')).toBe('other');
 		expect(await redis.hmget(owner, 'j:member', 'n:member')).toEqual([null, null]);
 		expect(await redis.hmget(presence, 'c:member', 'd:member')).toEqual([null, null]);
@@ -51,7 +52,48 @@ describe('composed erasure failure isolation', () => {
 		Object.defineProperty(failure, 'removed', { get() { throw new Error('count unavailable'); } });
 		const error = await createForgetStore({ first: { purgeUser() { return 2; } }, broken: { purgeUser() { throw failure; } }, last: { purgeUser() { return 4; } } })
 			.purgeUser(null, 'member').catch(error => error);
-		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', failures: [failure], partialCounts: { first: 2, last: 4 } });
+		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', failures: [failure], failedStores: ['broken'], partialCounts: { first: 2, last: 4 } });
 		expect(error.failures[0]).toBe(failure);
+	});
+
+	it('catches a throwing getter on a fulfilled store breakdown inside ERASURE_INCOMPLETE and names the store', async () => {
+		const getterError = new Error('breakdown unreadable');
+		const hostile = Object.defineProperty({}, 'rows', { enumerable: true, get() { throw getterError; } });
+		const error = await createForgetStore({
+			empty: { purgeUser() { return 0; } },
+			badResult: { purgeUser() { return hostile; } },
+			good: { purgeUser() { return 3; } }
+		}).purgeUser('team', 'member').catch(error => error);
+		expect(error).toMatchObject({
+			code: 'ERASURE_INCOMPLETE',
+			failures: [getterError],
+			failedStores: ['badResult'],
+			partialCounts: { empty: 0, good: 3 }
+		});
+		expect(error.message).toContain('1 of 3 store(s) failed to purge (badResult)');
+		expect('badResult' in error.partialCounts).toBe(false);
+	});
+
+	it('names failed cluster legs alongside failed stores', async () => {
+		const base = mockRedisClient('').redis;
+		const owner = '__live-room-owner:@t/team/room';
+		await base.hset(owner, 'o', 'member', 'j:member', '1', 'n:member', '1');
+		const scanErr = new Error('redis scan failed');
+		const redis = {
+			...base,
+			scan: async (_cursor, _match, pattern) => {
+				if (pattern.includes('__live-room-owner:')) throw scanErr;
+				return ['0', []];
+			}
+		};
+		const error = await createForgetStore({ empty: { purgeUser() { return 0; } } }, { redis })
+			.purgeUser('team', 'member').catch(error => error);
+		expect(error).toMatchObject({
+			code: 'ERASURE_INCOMPLETE',
+			failures: [scanErr],
+			failedStores: ['roomOwners'],
+			partialCounts: { empty: 0, roomOwners: 0, presenceRoster: 0 }
+		});
+		expect(error.message).toContain('1 of 3 store(s) failed to purge (roomOwners)');
 	});
 });

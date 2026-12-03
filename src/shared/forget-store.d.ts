@@ -68,7 +68,7 @@ export interface ForgetStore {
 	 *
 	 * On rejection the thrown error still carries `ownerSuccessions`,
 	 * `presenceTopics` and `cursorTopics` for work that ALREADY committed before
-	 * a sibling failed, plus `failures` and `partialCounts`. The realtime layer
+	 * a sibling failed, plus `failures`, `failedStores` and `partialCounts`. The realtime layer
 	 * announces those committed changes even on the failure path, because a
 	 * retry re-drives only the failed work and would not re-report them.
 	 *

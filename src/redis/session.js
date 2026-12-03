@@ -210,6 +210,7 @@ const validateOptions = defineOptions({
 	maxAgeMs: option.known,
 	onLoadError: option.known,
 	forgetUserId: option.known,
+	forgetIdentity: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -255,7 +256,7 @@ export function createDistributedSession(client, options = {}) {
 		}
 		// The adapter takes any positive number; Redis takes a whole number of
 		// milliseconds, so a session lives at least as long as asked.
-		fromTtl = Math.min(Math.ceil(ttl), MAX_TTL_MS);
+		fromTtl = Math.ceil(ttl);
 	}
 	let fromTtlMs;
 	if (options.ttlMs !== undefined) {
@@ -263,12 +264,12 @@ export function createDistributedSession(client, options = {}) {
 		if (!Number.isFinite(whole) || whole < 1) {
 			throw new Error('session: ttlMs must be a positive number (ms)');
 		}
-		fromTtlMs = Math.min(whole, MAX_TTL_MS);
+		fromTtlMs = whole;
 	}
 	if (fromTtl !== undefined && fromTtlMs !== undefined && fromTtl !== fromTtlMs) {
 		throw new Error('session: ttl and ttlMs are one option under two names and give different lifetimes - set only one of them');
 	}
-	const ttlMs = fromTtl ?? fromTtlMs ?? DEFAULT_TTL_MS;
+	const ttlMs = Math.min(fromTtl ?? fromTtlMs ?? DEFAULT_TTL_MS, MAX_TTL_MS);
 	// The adapter's in-memory store evicts past `maxEntries` to bound its own
 	// map. This store holds no sessions in the process and cannot count or
 	// evict the ones in Redis without an index of every token, so the option is

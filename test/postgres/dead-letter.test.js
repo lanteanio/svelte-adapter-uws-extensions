@@ -260,6 +260,24 @@ function fakePg(nowFn = () => Date.now()) {
 				const out = [...groups.values()].map(g => ({ topic: g.topic, n: String(g.n), oldest: String(g.oldest), newest: String(g.newest) }));
 				return { rows: out, rowCount: out.length };
 			}
+			// Legacy two-statement summary shape: kept so a regression back to
+			// separate total and per-topic queries fails on inconsistent snapshot
+			// fields rather than an unhandled-query error.
+			if (s === 'SELECT count(*)::int AS total, min(failed_at) AS oldest, max(failed_at) AS newest FROM svti_dead_letter') {
+				if (visible.length === 0) return { rows: [{ total: 0, oldest: null, newest: null }], rowCount: 1 };
+				let oldest = Infinity, newest = -Infinity;
+				for (const { failed_at } of visible) {
+					oldest = Math.min(oldest, failed_at);
+					newest = Math.max(newest, failed_at);
+				}
+				return { rows: [{ total: visible.length, oldest: String(oldest), newest: String(newest) }], rowCount: 1 };
+			}
+			if (s === 'SELECT topic, count(*)::int AS n FROM svti_dead_letter GROUP BY topic') {
+				const groups = new Map();
+				for (const { topic } of visible) groups.set(topic, (groups.get(topic) ?? 0) + 1);
+				const out = [...groups.entries()].map(([topic, n]) => ({ topic, n }));
+				return { rows: out, rowCount: out.length };
+			}
 			throw new Error('fakePg: unhandled query: ' + s);
 		}
 	};

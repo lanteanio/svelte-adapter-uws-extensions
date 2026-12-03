@@ -112,7 +112,7 @@ export function createRedisIo({
 	/** @type {import('svelte-adapter-uws').Platform | null} */
 	let activePlatform = null;
 	let subscriberReady = null;
-	/** @type {Array<{ topic: string, event: string, key: any, message: string | null, publish: (msg: string) => void }> | null} */
+	/** @type {Array<{ topic: string, event: string, key: any, message: string | null, send: (msg: string) => void }> | null} */
 	let subscriberParked = null;
 	// One report per failure streak: every cursor update retries a failed subscribe.
 	let subscribeFailing = false;
@@ -306,7 +306,7 @@ export function createRedisIo({
 						parked.delete(entry);
 						if (!parked.size) parkedByTopic.delete(entry.topic);
 					}
-					try { entry.publish(entry.message); } catch {}
+					try { entry.send(entry.message); } catch {}
 				}
 			} finally {
 				parkedQueue.length = 0;
@@ -539,8 +539,8 @@ export function createRedisIo({
 		if (!parked.size) parkedByTopic.delete(topic);
 	}
 
-	function parkRelay(topic, event, key, message, publish) {
-		const entry = { topic, event, key, message, publish };
+	function parkRelay(topic, event, key, message, send) {
+		const entry = { topic, event, key, message, send };
 		let parked = parkedByTopic.get(topic);
 		if (!parked) parkedByTopic.set(topic, parked = new Set());
 		parked.add(entry);
@@ -552,7 +552,7 @@ export function createRedisIo({
 		let msg;
 		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload, activation }); }
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
-		const publish = (msg) => {
+		const send = (msg) => {
 			if (disposed) return;
 			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
 			if (clustered) {
@@ -570,8 +570,8 @@ export function createRedisIo({
 				}
 			}
 		};
-		if (subscriberParked) parkRelay(topic, event, payload?.key, msg, publish);
-		else publish(msg);
+		if (subscriberParked) parkRelay(topic, event, payload?.key, msg, send);
+		else send(msg);
 	}
 
 	async function broadcastRemove(topic, key, platform) {

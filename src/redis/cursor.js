@@ -381,6 +381,7 @@ export function createCursor(client, options = {}) {
 	 * @returns {boolean}
 	 */
 	function hasNativeTap(ws, topic) {
+		if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength) return false;
 		try { return ws.isSubscribed(tapNames.get(topic) ?? '__cursor:' + topic) === true; }
 		catch { return false; }
 	}
@@ -999,6 +1000,7 @@ export function createCursor(client, options = {}) {
 	 * @returns {boolean}
 	 */
 	function isMember(ws, topic) {
+		if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength) return false;
 		if (!hasNativeTap(ws, topic)) {
 			const state = wsState.get(ws);
 			// A server can report a viewport directly, without registering a watcher.
@@ -1518,7 +1520,7 @@ export function createCursor(client, options = {}) {
 		},
 
 		async snapshot(ws, topic, platform) {
-			if (typeof topic !== 'string' || topic.startsWith('__') || !isFramableTopic(topic)) return;
+			if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength || topic.startsWith('__') || !isFramableTopic(topic)) return;
 			// OBSERVER lane: `{ requireGrant: true }`. Without it, a pure-grant
 			// deployment - wire-subscribe authorization armed and no app
 			// `subscribe` hook - has no hook for the gate to consult, so the

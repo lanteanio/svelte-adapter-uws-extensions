@@ -600,3 +600,34 @@ describe('redis webhook controls in the adapter delivery', () => {
 		expect(requests).toBe(0);
 	});
 });
+
+describe('webhook control key normalization and prefix escaping', () => {
+	it.each([0, false, NaN, '', null, undefined])('maps falsy key %p onto the default empty slot like the adapter controls', async (falsyKey) => {
+		const client = mockRedisClient('falsy:');
+		const redisBudget = createRetryBudget(client, { capacity: 1, refillPerSec: 0 });
+		const memBudget = inProcess.createRetryBudget({ capacity: 1, refillPerSec: 0 });
+		expect(await redisBudget.take(falsyKey)).toBe(memBudget.take(falsyKey));
+		expect(await redisBudget.tokensFor('')).toBe(memBudget.tokensFor(''));
+		expect(await redisBudget.take('')).toBe(memBudget.take(''));
+
+		const redisBreaker = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 60000 });
+		const memBreaker = inProcess.createWebhookBreaker({ failureThreshold: 1, resetMs: 60000 });
+		await redisBreaker.failure(new Error('down'), falsyKey);
+		memBreaker.failure(new Error('down'), falsyKey);
+		expect(redisBreaker.stateOf('')).toBe(memBreaker.stateOf(''));
+		expect(redisBreaker.stateOf(falsyKey)).toBe('broken');
+		await redisBreaker.reset(falsyKey);
+		expect(redisBreaker.stateOf('')).toBe('healthy');
+	});
+
+	it('escapes glob metacharacters in the client key prefix during breaker reset()', async () => {
+		const client = mockRedisClient('tenant[a-z]*?:');
+		const breaker = createWebhookBreaker(client, { failureThreshold: 2, resetMs: 60000 });
+		await breaker.failure(new Error('down'), 'ep');
+		const bystanderKey = 'tenantaXX:whbreaker:fail:ep';
+		await client.redis.set(bystanderKey, '1');
+		await breaker.reset();
+		expect(await client.redis.get(client.key('whbreaker:fail:ep'))).toBeNull();
+		expect(await client.redis.get(bystanderKey)).toBe('1');
+	});
+});

@@ -34,6 +34,21 @@ describe('cursor maxTopicLength', () => {
 		expect(await cursor.list('room')).toHaveLength(1);
 	});
 
+	it('drops oversized cursor, viewport and snapshot frames before consulting the socket or platform', async () => {
+		const cursor = cursorOf({ maxTopicLength: 4 });
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'a' });
+		const checked = [];
+		const orig = ws.isSubscribed.bind(ws);
+		ws.isSubscribed = (t) => { checked.push(t); return orig(t); };
+		cursor.hooks.message(ws, { data: { type: 'cursor', topic: 'room1', data: { x: 1 } }, platform });
+		cursor.hooks.message(ws, { data: { type: 'cursor-viewport', topic: 'room1', rect: { minX: 0, minY: 0, maxX: 10, maxY: 10 } }, platform });
+		cursor.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'room1' }, platform });
+		await cursor.snapshot(ws, 'room1', platform);
+		expect(checked).toEqual([]);
+		expect(platform.checkedSubscribe).toHaveLength(0);
+	});
+
 	it.each([0, -1, 1.5, NaN, '256'])('rejects maxTopicLength %s at construction', (value) => {
 		expect(() => createCursor(mockRedisClient(), { maxTopicLength: value })).toThrow('maxTopicLength must be a positive integer');
 	});

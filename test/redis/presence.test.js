@@ -708,15 +708,30 @@ describe('redis presence', () => {
 			const subscriptions = observer.getUserData()[WS_SUBSCRIPTIONS];
 			for (let i = subscriptions.size; subscriptions.size < 65536; i++) subscriptions.add('cap:' + i);
 			const subscribe = () => presence.hooks.subscribe(observer, '__presence:room', { platform });
+			const channel = client.key('presence:events:room');
+			const dups = [];
+			const realDuplicate = client.redis.duplicate.bind(client.redis);
+			client.redis.duplicate = (...args) => { const dup = realDuplicate(...args); dups.push(dup); return dup; };
+			const subscribed = () => dups.flatMap((d) => [...d._subscribedChannels]).filter((c) => c === channel);
+			try {
+				expect(await subscribe()).toBe('RATE_LIMITED');
+				expect(observer.isSubscribed('__presence:room')).toBe(false);
+				expect(statesOf(platform)).toHaveLength(0);
+				expect(subscribed()).toEqual([]);
 
-			expect(await subscribe()).toBe('RATE_LIMITED');
-			expect(observer.isSubscribed('__presence:room')).toBe(false);
-			expect(statesOf(platform)).toHaveLength(0);
+				subscriptions.clear();
+				expect(await subscribe()).toBeUndefined();
+				expect(observer.isSubscribed('__presence:room')).toBe(true);
+				expect(statesOf(platform)).toHaveLength(1);
+				expect(subscribed()).toEqual([channel]);
 
-			subscriptions.clear();
-			expect(await subscribe()).toBeUndefined();
-			expect(observer.isSubscribed('__presence:room')).toBe(true);
-			expect(statesOf(platform)).toHaveLength(1);
+				// Unsubscribing the single admitted observer must drop the Redis channel:
+				// a leaked observer count from the refused attempt would keep it subscribed.
+				await presence.hooks.unsubscribe(observer, '__presence:room', { platform });
+				expect(subscribed()).toEqual([]);
+			} finally {
+				client.redis.duplicate = realDuplicate;
+			}
 		});
 
 		it('matches the adapter when a participant join is refused at the subscription cap and records reason="rate_limited"', async () => {

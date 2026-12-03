@@ -1,6 +1,7 @@
 import { guardBreaker } from '../../src/shared/breaker-admission.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createCircuitBreaker, CircuitBrokenError, withBreaker } from '../../src/shared/breaker.js';
+import { MAX_BREAKER_KEYS } from '../../src/shared/caps.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -1192,6 +1193,67 @@ describe('cancelled breaker admissions', () => {
 			expect(() => breaker.guard()).not.toThrow();
 		} finally {
 			presence.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it.each(['success', 'reset'])('ignores a stale probe release called after %s()', async (settle) => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0, probeConcurrency: 1 });
+		try {
+			breaker.failure(new Error('trip 1'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+			const staleRelease = breaker.guard();
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+
+			breaker[settle]();
+			expect(breaker.state).toBe('healthy');
+
+			breaker.failure(new Error('trip 2'));
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.state).toBe('probing');
+			const liveRelease = breaker.guard();
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+
+			// Stale release from the earlier probing window must not refill this window's budget.
+			staleRelease();
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+
+			liveRelease();
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			breaker.destroy();
+		}
+	});
+
+	it('ignores a stale probe release after the key was evicted at MAX_BREAKER_KEYS', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0, probeConcurrency: 1 });
+		try {
+			breaker.failure(new Error('trip 1'), 'victim');
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.stateOf('victim')).toBe('probing');
+			const staleRelease = breaker.guard('victim');
+			expect(() => breaker.guard('victim')).toThrow(CircuitBrokenError);
+
+			// Fill the map with other keys to evict the oldest keyed entry ('victim').
+			for (let i = 0; i < MAX_BREAKER_KEYS; i++) {
+				breaker.stateOf('evict:' + i);
+			}
+			expect(breaker.stateOf('victim')).toBe('healthy');
+
+			// Re-break 'victim' into a fresh state record with the same generation number.
+			breaker.failure(new Error('trip 2'), 'victim');
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(breaker.stateOf('victim')).toBe('probing');
+			const liveRelease = breaker.guard('victim');
+			expect(() => breaker.guard('victim')).toThrow(CircuitBrokenError);
+
+			staleRelease();
+			expect(() => breaker.guard('victim')).toThrow(CircuitBrokenError);
+
+			liveRelease();
+			expect(() => breaker.guard('victim')).not.toThrow();
+		} finally {
 			breaker.destroy();
 		}
 	});

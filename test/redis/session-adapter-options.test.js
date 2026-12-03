@@ -113,6 +113,7 @@ describe('createDistributedSession and the adapter session options', () => {
 		expect(() => createDistributedSession(client, { ttl: 1000, ttlMs: 2000 }))
 			.toThrow('session: ttl and ttlMs are one option under two names and give different lifetimes - set only one of them');
 		expect(() => createDistributedSession(client, { ttl: 1500.5, ttlMs: 1500 })).toThrow(/give different lifetimes/);
+		expect(() => createDistributedSession(client, { ttl: Number.MAX_VALUE, ttlMs: 1e300 })).toThrow(/give different lifetimes/);
 		expect(() => createDistributedSession(client, { ttl: 0, ttlMs: 1000 })).toThrow('session: ttl must be a positive finite number');
 		const sessions = createDistributedSession(client, { ttl: 1000, ttlMs: null });
 		await sessions.set('tok', 1);
@@ -125,7 +126,7 @@ describe('createDistributedSession and the adapter session options', () => {
 	it.each([
 		[{ ttl: 1000, ttlMs: 1000 }, 1000],
 		[{ ttl: 1500.5, ttlMs: 1501 }, 1501],
-		[{ ttl: Number.MAX_VALUE, ttlMs: 1e300 }, 100 * 365 * 24 * 60 * 60 * 1000]
+		[{ ttl: 1e300, ttlMs: 1e300 }, 100 * 365 * 24 * 60 * 60 * 1000]
 	])('accepts ttl and ttlMs together when they give the same lifetime: %o', async (options, expiry) => {
 		const sessions = createDistributedSession(client, options);
 		await sessions.set('tok', 1);
@@ -161,9 +162,9 @@ describe('createDistributedSession and the adapter session options', () => {
 		expect([await sessions.get('a'), await sessions.get('b'), await sessions.get('c')]).toEqual(['a', 'b', 'c']);
 	});
 
-	it('does not report ttl or maxEntries as unknown options', () => {
+	it('does not report ttl, maxEntries or forgetIdentity as unknown options', () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		createDistributedSession(client, { ttl: 1000, maxEntries: 5, maxEntrys: 5 });
+		createDistributedSession(client, { ttl: 1000, maxEntries: 5, forgetIdentity: () => null, maxEntrys: 5 });
 		const unknown = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('unknown createDistributedSession option(s)'));
 		expect(unknown).toEqual([
 			"[extensions] unknown createDistributedSession option(s): maxEntrys (did you mean 'maxEntries'?) - not recognized by " +

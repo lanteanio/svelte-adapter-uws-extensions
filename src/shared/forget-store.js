@@ -384,6 +384,7 @@ export function createForgetStore(stores, options) {
 		async purgeUser(tenantId, userId, cascade) {
 			if (typeof userId !== 'string' || userId.length === 0) return {};
 			tenantId = validateTenantId(tenantId);
+			const jobNames = entries.map(([name]) => name);
 			const jobs = entries.map(([name, s]) => {
 				try {
 					return Promise.resolve(/** @type {any} */ (s).purgeUser(tenantId, userId, cascade)).then((n) => ({ name, n }));
@@ -396,6 +397,7 @@ export function createForgetStore(stores, options) {
 				// The two cluster legs never reject the whole job: each surfaces
 				// its per-room/-roster failures in `legFailures` so a room that
 				// already committed still contributes its succession.
+				jobNames.push('roomOwners', 'presenceRoster');
 				jobs.push(evictOwnerUser(redis, scope, userId).then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures })));
 				jobs.push(purgePresenceRoster(redis, scope, userId).then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })));
 			}
@@ -407,35 +409,55 @@ export function createForgetStore(stores, options) {
 			const presenceTopics = new Set();
 			const cursorTopics = new Set();
 			const failures = [];
+			/** @type {string[]} */
+			const failedStores = [];
 			const unreadableCounts = new Set();
 			// Failed PURGE UNITS (a store, or one cluster leg with any per-room
 			// failure), for the "N of M" message; distinct from `failures`, which
 			// lists every underlying reason (a leg can carry several).
 			let failedUnits = 0;
-			for (const r of settled) {
+			for (let i = 0; i < settled.length; i++) {
+				const r = settled[i];
+				const name = jobNames[i];
 				if (r.status === 'fulfilled') {
-					const { name, n } = r.value;
-					// A store may report a number or a nested breakdown; flatten to
-					// a total so the realtime layer can sum the whole result. Sum
-					// into an existing label so a composed store sharing a built-in
-					// leg's name still contributes rather than being overwritten.
-					const total = typeof n === 'number' && n > 0 ? n
-						: (n && typeof n === 'object' ? Object.values(n).reduce((a, v) => a + (typeof v === 'number' && v > 0 ? v : 0), 0) : 0);
-					totals[name] = (totals[name] || 0) + total;
-					if (/** @type {any} */ (r.value).successions) {
-						ownerSuccessions.push(.../** @type {any} */ (r.value).successions);
-					}
 					const erased = /** @type {any} */ (r.value);
+					let total = 0;
+					let countError = null;
+					try {
+						const { n } = erased;
+						// A store may report a number or a nested breakdown; flatten to
+						// a total so the realtime layer can sum the whole result. Sum
+						// into an existing label so a composed store sharing a built-in
+						// leg's name still contributes rather than being overwritten.
+						total = typeof n === 'number' && n > 0 ? n
+							: (n && typeof n === 'object' ? Object.values(n).reduce((a, v) => a + (typeof v === 'number' && v > 0 ? v : 0), 0) : 0);
+					} catch (error) {
+						countError = error;
+					}
+					if (countError !== null) {
+						failures.push(countError);
+						failedUnits++;
+						failedStores.push(name);
+					} else {
+						totals[name] = (totals[name] || 0) + total;
+					}
+					if (erased.successions) {
+						ownerSuccessions.push(...erased.successions);
+					}
 					if (erased.presenceTopics) for (const topic of erased.presenceTopics) presenceTopics.add(topic);
 					if (erased.cursorTopics) for (const topic of erased.cursorTopics) cursorTopics.add(topic);
-					const legFailures = /** @type {any} */ (r.value).legFailures;
+					const legFailures = erased.legFailures;
 					if (legFailures && legFailures.length) {
 						failures.push(...legFailures);
-						failedUnits++;
+						if (countError === null) {
+							failedUnits++;
+							failedStores.push(name);
+						}
 					}
 				} else {
 					failures.push(r.reason);
 					failedUnits++;
+					failedStores.push(name);
 				}
 			}
 			const erasedPresenceTopics = [...presenceTopics].sort();
@@ -458,11 +480,12 @@ export function createForgetStore(stores, options) {
 			const counts = { ...totals };
 			if (failures.length) {
 				const err = operationError('ERASURE_INCOMPLETE',
-					'createForgetStore: ' + failedUnits + ' of ' + (entries.length + (redis ? 2 : 0)) +
-					' store(s) failed to purge; the erasure is incomplete and must be retried'
+					'createForgetStore: ' + failedUnits + ' of ' + jobNames.length +
+					' store(s) failed to purge (' + failedStores.join(', ') + '); the erasure is incomplete and must be retried'
 				);
 				// A store's own rejection may still name the command it answers.
 				/** @type {any} */ (err).failures = failures.map(failure => withoutCommandData(failure, unreadableCounts.has(failure) ? 'removed' : undefined));
+				/** @type {any} */ (err).failedStores = failedStores;
 				/** @type {any} */ (err).partialCounts = counts;
 				// Successions the eviction ALREADY committed before a sibling room
 				// failed: the durable state is authoritative for them, so the

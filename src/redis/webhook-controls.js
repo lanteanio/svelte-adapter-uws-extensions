@@ -310,11 +310,13 @@ function createSharedBuckets(client, label, options, base) {
 	const refillMs = refillPerSec > 0 ? Math.ceil(capacity / refillPerSec * 1000) : 0;
 	const ttlMs = Number.isSafeInteger(refillMs) ? refillMs : 0;
 
+	const keyOf = (key) => (key ? String(key) : '');
+
 	return {
 		async take(key) {
 			const res = await withBreaker(b, () => evalCached(
 				redis, ADMISSION_TAKE_SCRIPT, 2, tokensKey, fullKey,
-				capacity, refillPerSec, maxKeys, ttlMs, String(key ?? '')
+				capacity, refillPerSec, maxKeys, ttlMs, keyOf(key)
 			));
 			return Number(res) === 1;
 		},
@@ -322,7 +324,7 @@ function createSharedBuckets(client, label, options, base) {
 		async tokensFor(key) {
 			const res = await withBreaker(b, () => evalCached(
 				redis, ADMISSION_TOKENS_SCRIPT, 1, tokensKey,
-				capacity, refillPerSec, String(key ?? '')
+				capacity, refillPerSec, keyOf(key)
 			));
 			return Number(res);
 		},
@@ -331,7 +333,7 @@ function createSharedBuckets(client, label, options, base) {
 			const all = key === undefined;
 			await withBreaker(b, () => evalCached(
 				redis, ADMISSION_RESET_SCRIPT, 2, tokensKey, fullKey,
-				all ? '1' : '0', all ? '' : String(key ?? ''), capacity
+				all ? '1' : '0', all ? '' : keyOf(key), capacity
 			));
 		}
 	};
@@ -456,7 +458,7 @@ export function createWebhookBreaker(client, options = {}) {
 	 */
 	const states = new Map();
 	let sweepBlockedUntil = 0;
-	const keyOf = (key) => String(key ?? '');
+	const keyOf = (key) => (key ? String(key) : '');
 	const failKey = (k) => client.key('whbreaker:fail:' + k);
 
 	/** An entry that is healthy with no failure since its last success is one a fresh key starts as. */
@@ -551,7 +553,8 @@ export function createWebhookBreaker(client, options = {}) {
 			if (key === undefined) {
 				for (const s of states.values()) clear(s);
 				states.clear();
-				await withBreaker(b, () => scanAndUnlink(redis, client.key('whbreaker:fail:*')));
+				const prefix = client.key('whbreaker:fail:').replace(/[\\*?[\]]/g, '\\$&');
+				await withBreaker(b, () => scanAndUnlink(redis, prefix + '*'));
 				return;
 			}
 			const k = keyOf(key);
