@@ -907,6 +907,10 @@ describe('a refused credential option names the kind of value, never the value',
 			.toContain('"line1\\nhello\\\\u003fworld"');
 		expect(refusal(() => createPubSubBus(redis, { breaker: 'C:\\Temp\\Notes\\Readme.txt' })).thrown.message)
 			.toContain('"C:\\\\Temp\\\\Notes\\\\Readme.txt"');
+		expect(refusal(() => createPubSubBus(redis, { breaker: '{"html":"\\u002f\\u003cdiv\\u003e?ok"}' })).thrown.message)
+			.toContain('{\\"html\\":\\"\\\\u002f\\\\u003cdiv\\\\u003e?ok\\"}');
+		expect(refusal(() => createPubSubBus(redis, { breaker: 'path\\u002f\\u1234?foo=bar' })).thrown.message)
+			.toContain('"path\\\\u002f\\\\u1234?foo=bar"');
 		const startMs = Date.now();
 		refusal(() => createPubSubBus(redis, { breaker: '\\'.repeat(40000) + 'x\\u002f' }));
 		refusal(() => createPubSubBus(redis, { breaker: 'https://u:pw1@h1/?' + '=***'.repeat(16000) }));

@@ -99,7 +99,7 @@ function decodeUnicodeEscapesOnce(text, skipPairs = true) {
 						out += '\\';
 					}
 					out += String.fromCharCode(code);
-					if (code !== 9 && code !== 10 && code !== 13) prevNonCtrl = code;
+					prevNonCtrl = 0;
 					i += 5;
 					continue;
 				}
