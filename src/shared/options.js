@@ -356,6 +356,70 @@ function maskRawView(text) {
 }
 
 /**
+ * Check whether an escape-decoded view of un-truncated `source` opens an active
+ * query DSN before any authority or userinfo cut (so raw Branch 1/2 truncation
+ * cannot delete an escaped `password`/`pass`/`pwd` trigger while keeping an
+ * earlier query secret intact). Skips when raw `source` already opens an
+ * authority before any raw or escaped `?`. Strictly O(N) (bounded passes).
+ *
+ * @param {string} source
+ * @returns {string | null}
+ */
+function findEscapedOpenQueryMask(source) {
+	const rawScan = /[\t\n\r]/.test(source) ? source.replace(/[\t\n\r]/g, '') : source;
+	const rawAuth = findEarliestAuthority(source, rawScan);
+	const rawAuthStart = rawAuth === null ? -1 : mapScanIndex(source, rawAuth.start);
+	if (rawAuthStart !== -1) {
+		let rawPrefix = source.slice(0, rawAuthStart);
+		let hasEarlyQ = rawPrefix.includes('?');
+		if (!hasEarlyQ && rawPrefix.includes('\\')) {
+			for (let p = 0; p < 6 && !hasEarlyQ; p++) {
+				const u = decodeUnicodeEscapesOnce(rawPrefix);
+				if (u !== rawPrefix) {
+					rawPrefix = u;
+					if (rawPrefix.includes('?')) { hasEarlyQ = true; break; }
+					continue;
+				}
+				const j = decodeJsonEscapesOnce(rawPrefix);
+				if (j === rawPrefix) break;
+				rawPrefix = j;
+				if (rawPrefix.includes('?')) hasEarlyQ = true;
+			}
+		}
+		if (!hasEarlyQ) return null;
+	}
+	/** @param {string} view */
+	const probeView = (view) => {
+		const qIdx = view.indexOf('?');
+		if (qIdx === -1 || view.indexOf('=', qIdx) === -1) return null;
+		const vScan = /[\t\n\r]/.test(view) ? view.replace(/[\t\n\r]/g, '') : view;
+		const vAuth = findEarliestAuthority(view, vScan);
+		if (vAuth !== null && mapScanIndex(view, vAuth.start) < qIdx) return null;
+		const vColon = vScan.indexOf(':');
+		const vAt = vScan.lastIndexOf('@');
+		if (vColon !== -1 && vColon < vAt && mapScanIndex(view, vColon) + 1 < qIdx) return null;
+		return trimAfterQueryMask(view, true);
+	};
+	let cur = source;
+	for (let pass = 0; pass < 6 && cur.includes('\\'); pass++) {
+		let u = cur;
+		for (let uPass = 0; uPass < 6; uPass++) {
+			const nextU = decodeUnicodeEscapesOnce(u);
+			if (nextU === u) break;
+			u = nextU;
+			const foundU = probeView(u);
+			if (foundU !== null) return foundU;
+		}
+		const next = decodeJsonEscapesOnce(cur);
+		if (next === cur) break;
+		cur = next;
+		const foundJ = probeView(cur);
+		if (foundJ !== null) return foundJ;
+	}
+	return null;
+}
+
+/**
  * Mask what a URL-shaped string can carry as a credential: the whole userinfo
  * (a token used as the user name included) and the whole query and fragment.
  * Everything from a leading scheme's `//` (or the first `:` for scheme-less
@@ -388,15 +452,20 @@ function maskUrlText(text, depth = 0) {
 		} catch { /* free text */ }
 	}
 	if (source.includes('\\')) {
-		let decodedAt = source;
-		for (let uPass = 0; uPass < 6; uPass++) {
-			const nextU = decodeUnicodeEscapesOnce(decodedAt);
-			if (nextU === decodedAt) break;
-			decodedAt = nextU;
-		}
-		if (decodedAt !== source && decodedAt.includes('@')) {
-			const maskedAt = maskRawView(decodedAt);
-			if (maskedAt !== decodedAt) source = maskedAt;
+		const escapedQuery = findEscapedOpenQueryMask(source);
+		if (escapedQuery !== null) {
+			source = escapedQuery;
+		} else {
+			let decodedAt = source;
+			for (let uPass = 0; uPass < 6; uPass++) {
+				const nextU = decodeUnicodeEscapesOnce(decodedAt);
+				if (nextU === decodedAt) break;
+				decodedAt = nextU;
+			}
+			if (decodedAt !== source && decodedAt.includes('@')) {
+				const maskedAt = maskRawView(decodedAt);
+				if (maskedAt !== decodedAt) source = maskedAt;
+			}
 		}
 	}
 	let result = maskRawView(source);
