@@ -291,7 +291,9 @@ client that does not implement the event ignores it. `source` is
   on a platform without `sendTo` it raises no notice. The sharded bus notifies
   the topics it follows that have local subscribers: all of them after its
   standalone subscriber reconnected, and on a Cluster the ones on the shard
-  channels it had to subscribe again. The `j` window is 1 ms per local
+  channels it had to subscribe again. It reads local subscriber counts through
+  `platform.subscribers`, so on a platform without `subscribers()` it raises no
+  reconnect notices. The `j` window is 1 ms per local
   subscriber of the topic, up to 2 seconds. Losses that arrive during the
   second merge into the same round, and two rounds are at least ten seconds
   apart, so a subscriber that keeps reconnecting, or any number of instances

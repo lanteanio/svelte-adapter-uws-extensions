@@ -117,11 +117,13 @@ export interface JobQueue extends PostgresStoreReadiness {
 	/**
 	 * Give jobs that need more time a visibility deadline `additionalMs`
 	 * past the later of their current deadline and the time the statement
-	 * reads the row. Resolves the number of claims extended, each live as
-	 * of that read; a statement that waited longer than `additionalMs` for
-	 * another transaction's row lock can resolve with the new deadline
-	 * already past. `0` means the job was completed, released or claimed
-	 * again since this claim, so work that depends on holding it should stop.
+	 * reads the row. Resolves the number of claims extended; each extended
+	 * job is held until at least `additionalMs` past the moment the
+	 * statement read its row, though a statement that waited longer than
+	 * `additionalMs` for another transaction's row lock can resolve with
+	 * the new deadline already past. `0` means the job was completed,
+	 * released or claimed again since this claim, so work that depends on
+	 * holding it should stop.
 	 */
 	extend(claimOrClaims: JobClaim | JobClaim[], additionalMs: number): Promise<number>;
 

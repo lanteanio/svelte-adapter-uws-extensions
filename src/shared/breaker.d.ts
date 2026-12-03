@@ -33,7 +33,13 @@ export interface CircuitBreaker {
 	stateOf(key?: string): 'healthy' | 'broken' | 'probing';
 	/** Failure count for a given key (default `''`). */
 	failuresOf(key?: string): number;
-	/** Throws CircuitBrokenError if the circuit for `key` (default `''`) is broken. */
+	/**
+	 * Throws CircuitBrokenError if the circuit for `key` (default `''`) is broken.
+	 * Breakers created by `createCircuitBreaker` return an idempotent `() => void`
+	 * release function that hands back an admitted probe slot if the caller stops
+	 * without recording `success()` or `failure()`; custom implementations may
+	 * return `void`.
+	 */
 	guard(key?: string): unknown;
 	/** Record a successful operation for `key`. May transition to healthy. */
 	success(key?: string): void;

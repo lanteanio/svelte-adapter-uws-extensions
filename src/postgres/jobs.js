@@ -195,7 +195,7 @@ export function createJobQueue(client, options = {}) {
 	// visibility index, which holds only claimed rows. An extension counts
 	// from the moment the statement reads the row when the deadline already
 	// passed (clock_timestamp(), not the transaction's start), so a resolved 1
-	// means the lease was live then. A row lock held by another transaction
+	// holds the lease until at least that duration past the read. A row lock held by another transaction
 	// that does not change the row makes the statement wait without reading it
 	// again, so a wait longer than the extension can resolve 1 for a lease that
 	// is already past. RETURNING is requested only when metrics need the matched

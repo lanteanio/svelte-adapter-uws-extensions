@@ -11,6 +11,10 @@
 // BENCH_BUS=sharded measures createShardedBus. BENCH_REAL=1 delivers through
 // the adapter's test server to one binary-capable ws client instead of the
 // stand-in platform, which adds the adapter's own fan-out to every sample.
+//
+// Reference run (Node 24.13.1, stand-in platform, 300 x 20,000 envelopes):
+//   pubsub:  wire median 565.9 ns vs plain 458.7 ns (delta +109.8 ns)
+//   sharded: wire median 722.7 ns vs plain 579.7 ns (delta +112.6 ns)
 
 import { performance } from 'node:perf_hooks';
 import { isUint8Array } from 'node:util/types';

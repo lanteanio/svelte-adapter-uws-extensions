@@ -52,4 +52,3 @@ export async function erasureTransaction(client, ready, operation, options = {})
 	try { return await Promise.race([work, expired]); }
 	finally { clearTimer(timer); }
 }
-

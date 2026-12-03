@@ -566,6 +566,11 @@
 					"id": "erasure",
 					"type": "string",
 					"template": "dlq:tombstone:v2:{dlq}:<identity>"
+				},
+				{
+					"id": "erasure-generation",
+					"type": "string",
+					"template": "dlq:tombstone:v2:{dlq}:<identity>:generation"
 				}
 			],
 			"notes": "Preserve erasure tombstones and reconcile erasures completed after the backup before retrying captured deliveries."

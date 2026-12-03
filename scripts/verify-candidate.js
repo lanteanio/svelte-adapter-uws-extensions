@@ -90,6 +90,7 @@ export function packCheckout(directory) {
 export async function readRegistryVersion(name, version, { fetch = globalThis.fetch, registry = REGISTRY } = {}) {
 	const response = await fetch(registry + '/' + name.replace('/', '%2f') + '/' + encodeURIComponent(version), {
 		headers: { accept: 'application/json' },
+		redirect: 'error',
 		signal: AbortSignal.timeout(20_000)
 	});
 	if (response.status === 404) return null;

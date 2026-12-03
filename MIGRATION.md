@@ -112,16 +112,36 @@ for the catalog contract, migration limits and role setup.
 
 ## 1. Fails at startup
 
+These fail at install, at import, or from a factory, so they fail on the
+deploy rather than in production traffic. Fix them before you ship.
+
 ### Redis leader and clock identifiers must be strings
 
-Pass strings for `createLeader` options `key` and `instanceId`, and for the cluster clock's `leaderKey`. Earlier versions converted supplied values to strings. Convert intended numeric identifiers explicitly before construction.
+**Symptom.** `leader: key must be a string`, `leader: instanceId must be a string`
+or `cluster clock: leaderKey must be a string`, thrown at construction.
+
+**Why.** Earlier versions coerced non-string identifiers to strings, hiding
+configuration mistakes such as passing a numeric port or object.
+
+**Action.** Pass strings for `createLeader` options `key` and `instanceId`, and
+for the cluster clock's `leaderKey`. Convert intended numeric identifiers
+explicitly with `String(...)` before construction.
 
 ### Redis session option validation
 
-`createDistributedSession` now reads the adapter's `ttl` option in milliseconds. Use a positive finite number. Redis rounds a fractional lifetime up to a whole millisecond. If you also supply the older `ttlMs`, both must resolve to the same lifetime. A supplied `maxEntries` must be a positive integer. It sets an in-memory limit in the adapter. The distributed store accepts the value with an advisory and relies on Redis expiry for retention.
+**Symptom.** `session: ttl and ttlMs are one option under two names and give
+different lifetimes - set only one of them`, or a type/range error on `ttl`,
+`ttlMs` or `maxEntries`, thrown from `createDistributedSession`.
 
-These fail at install, at import, or from a factory, so they fail on the
-deploy rather than in production traffic. Fix them before you ship.
+**Why.** `createDistributedSession` now reads the adapter's `ttl` option in
+milliseconds (a positive finite number, rounded up to whole milliseconds for
+Redis) instead of silently ignoring it and using the 24-hour default. It also
+validates `maxEntries` as a positive integer with an advisory because the
+distributed store relies on Redis expiry rather than an in-process map cap.
+
+**Action.** Pass `ttl` (or the legacy `ttlMs` alone); if both are supplied,
+ensure they resolve to the same lifetime, and ensure any `maxEntries` passed
+from shared configuration is a positive integer.
 
 <!-- compatibility-migration-floor:start -->
 ### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.97`
@@ -262,7 +282,9 @@ explicitly (`process.env.AUTO_MIGRATE !== 'false'`, `Number(process.env.TTL_MS)`
 round lifetimes to whole milliseconds, keep intervals at or below 2147483647 ms
 (about 24.8 days), and disable the presence consistency auditor with `0`
 rather than a negative number. For the warning, fix the spelling it suggests or
-drop the key; it never stops startup.
+drop the key; it never stops startup. Removed webhook-control options
+(`intervalMs` on `createRetryBudget` and `probeConcurrency` on
+`createWebhookBreaker`) throw instead of warning (see below).
 
 ### `redis/ratelimit` no longer exports its in-process floor helpers
 
@@ -1606,8 +1628,9 @@ user identity there and audit the application's erasure fan-out. Stores whose
 identity is not topic-derived must also be checked against their own contract.
 
 The Redis dead-letter forget tombstone follows the same scope. It is written
-at `dlq:tombstone:v2:{dlq}:<JSON [tenantId or null, userId]>` and checked
-against the tenant of the captured record's topic. The JSON tuple gives every
+at `dlq:tombstone:v2:{dlq}:<JSON [tenantId or null, userId]>` alongside a
+co-expiring `:generation` companion key (`dlq:tombstone:v2:{dlq}:<JSON [tenantId or null, userId]>:generation`),
+and checked against the tenant of the captured record's topic. The JSON tuple gives every
 (tenant, user) pair its own key, so purging `user` in tenant `one` no longer
 drops an untenanted capture of user `one/user`, and user ids that differ only
 in lone surrogates no longer share a tombstone. Tombstones of the earlier

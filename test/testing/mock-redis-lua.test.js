@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
+import { hasLua } from '../../src/testing/_mock-lua.js';
 import { createDeadLetter } from '../../src/redis/dead-letter.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createReplayTopics } from '../../src/redis/_replay-topics.js';
@@ -9,6 +10,10 @@ import { OWNERSHIP_SCRIPT } from '../../src/redis/_idempotency-ownership.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 afterEach(() => resetRuntimeEnv());
+
+it('runs with the optional Lua interpreter installed in this workspace', () => {
+	expect(hasLua).toBe(true);
+});
 
 it('executes a changed Lua body through EVAL, EVALSHA and a defined command', async () => {
 	const { redis } = mockRedisClient();

@@ -268,4 +268,3 @@ describe('the hold rule', () => {
 		expect(holdsOnClose(undefined)).toBe(false);
 	});
 });
-

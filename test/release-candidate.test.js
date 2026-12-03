@@ -398,7 +398,7 @@ describe('verify step before npm publish', () => {
 describe('registry reader', () => {
 	const responder = (status, body) => {
 		const calls = [];
-		const fetch = async (url, init) => { calls.push({ url, accept: init.headers.accept, signal: init.signal }); return { status, ok: status >= 200 && status < 300, json: async () => body }; };
+		const fetch = async (url, init) => { calls.push({ url, accept: init.headers.accept, redirect: init.redirect, signal: init.signal }); return { status, ok: status >= 200 && status < 300, json: async () => body }; };
 		return { fetch, calls };
 	};
 
@@ -406,6 +406,7 @@ describe('registry reader', () => {
 		const found = responder(200, { name: ADAPTER, version: '0.6.0-next.901', dist: { integrity: 'sha512-a', shasum: 'b' }, gitHead: 'c' });
 		expect(await readRegistryVersion(ADAPTER, '0.6.0-next.901', { fetch: found.fetch })).toEqual({ integrity: 'sha512-a', shasum: 'b', gitHead: 'c' });
 		expect(found.calls[0].url).toBe('https://registry.npmjs.org/svelte-adapter-uws/0.6.0-next.901');
+		expect(found.calls[0].redirect).toBe('error');
 		expect(found.calls[0].signal).toBeInstanceOf(AbortSignal);
 		expect(await readRegistryVersion(ADAPTER, '9.9.9', { fetch: responder(404, {}).fetch })).toBeNull();
 		const bare = responder(200, { name: ADAPTER, version: '1.0.0' });

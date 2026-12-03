@@ -113,4 +113,3 @@ describe('replicated writer admission across cluster owners', () => {
 		expect(duplicatedOptions.redisOptions.autoResendUnfulfilledCommands).toBe(false);
 	});
 });
-

@@ -159,8 +159,11 @@ score, and stream entries whose id is not `<seq>-0`; any fails the
 `decodable_entries` check) and
 `missingEntries` (seqs between the oldest retained entry and the sequence counter
 with no entry, which `purgeUser` erasure also leaves). Resuming clients receive a
-`truncated` frame for an entry the readers cannot decode and for a missing seq. Repair a topic with `replay.clearTopic(topic)`, which
-drops its buffer and rotates its epoch so clients reload.
+`truncated` frame for an entry the readers cannot decode and for a missing seq.
+Undecodable members or a wrong-type key under `replay:buf` or `replay:streambuf`
+also cause `replay.purgeUser()` to reject with `ERASURE_INCOMPLETE` on every retry.
+Repair a topic with `replay.clearTopic(topic)`, which drops its buffer and rotates
+its epoch so clients reload, or `DEL` a wrong-type buffer key, then retry erasure.
 It reads SCAN, TYPE, PTTL, GET, ZREVRANGE, XREVRANGE, HLEN, ZCARD, HKEYS, HMGET,
 ZRANGE, XLEN and XRANGE; Cluster mode also reads CLUSTER SLOTS. Driver handshake commands are
 required too. It may read individual stored replay entries to obtain sequence
