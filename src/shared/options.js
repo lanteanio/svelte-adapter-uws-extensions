@@ -51,8 +51,17 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
-/** WHATWG special schemes also accept zero or one `/` or `\` before authority. */
-const SPECIAL_SCHEME_RE = /(?:^|[\s\x00-\x1f:'"=,;{<>|(\[])(?:https?|wss?|ftp|file):(?:[\t\n\r]*[/\\])?/i;
+/**
+ * WHATWG special schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`) also
+ * accept zero or one `/` or `\` before authority, and WHATWG strips `[\t\n\r]`
+ * anywhere inside the scheme name or before `:` / `/` / `\`. Disjoint literal
+ * anchors around each `[\t\n\r]*` keep matching strictly O(N).
+ */
+const URL_CTRL = '[\\t\\n\\r]*';
+const SPECIAL_SCHEME_RE = new RegExp(
+	`(?:^|[^a-z0-9+.-])(?:h${URL_CTRL}t${URL_CTRL}t${URL_CTRL}p(?:${URL_CTRL}s)?|w${URL_CTRL}s(?:${URL_CTRL}s)?|f${URL_CTRL}t${URL_CTRL}p|f${URL_CTRL}i${URL_CTRL}l${URL_CTRL}e)${URL_CTRL}:(?:${URL_CTRL}[/\\\\])?`,
+	'i'
+);
 
 /**
  * Decode `\uXXXX` escapes (full 4-hex BMP, including non-ASCII whitespace such
@@ -122,13 +131,21 @@ function decodeJsonEscapesOnce(text) {
 	return changed ? out : text;
 }
 
+/** @param {string} rawKey */
+function isQueryPasswordKey(rawKey) {
+	const cleaned = rawKey.replace(/[\t\n\r]/g, '');
+	try { return /^(?:password|pass|pwd)$/i.test(decodeURIComponent(cleaned.replace(/\+/g, ' '))); }
+	catch { return false; }
+}
+
 /**
  * Once `redactConnectionUrl` scrubbed a query password (`before -> after`),
  * drop any trailing query/fragment or second URL past the redacted `=***` span
  * so a swallowed `://` / `//` / `:` delimiter cannot leave a later token or
- * secret exposed. Matches only a `=***` span introduced at or after the first
- * byte where `after` diverges from `before`, so an earlier pre-existing literal
- * `=***` inside userinfo can never trigger premature truncation.
+ * secret exposed. Requires both a `?` / `&`-delimited password parameter key
+ * before `=` and a divergence at or before the `=***` span, so a pre-existing
+ * literal `=***` inside userinfo can never trigger premature truncation before
+ * `@` is masked.
  *
  * @param {string} before
  * @param {string} after
@@ -141,7 +158,17 @@ function trimAfterQueryMask(before, after) {
 	while (diffAt < minLen && before.charCodeAt(diffAt) === after.charCodeAt(diffAt)) diffAt++;
 	const re = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/gi;
 	for (let m = re.exec(after); m !== null; m = re.exec(after)) {
-		if (m.index + m[0].length > diffAt) return after.slice(0, m.index + m[0].length);
+		const end = m.index + m[0].length;
+		const changedHere = end > diffAt ||
+			(end === diffAt && (end === after.length || /^[&#"'\s]/.test(after[end])) && before[diffAt] !== after[end]);
+		if (!changedHere) continue;
+		let k = m.index - 1;
+		while (k >= 0 && after[k] !== '?' && after[k] !== '&') k--;
+		if (k < 0) continue;
+		if (after[k] === '&' && after.lastIndexOf('?', k) === -1) continue;
+		if (isQueryPasswordKey(after.slice(k + 1, m.index))) {
+			return after.slice(0, end);
+		}
 	}
 	return after;
 }
@@ -208,18 +235,6 @@ function findEarliestAuthority(redacted, scan) {
 			specialLen = 0;
 		}
 	}
-	const scanSpecial = SPECIAL_SCHEME_RE.exec(scan);
-	if (scanSpecial !== null) {
-		const matched = scanSpecial[0];
-		const lastChar = matched[matched.length - 1];
-		const scanEnd = scanSpecial.index + matched.length;
-		const candStart = (lastChar === '/' || lastChar === '\\') ? scanEnd - 1 : scanEnd;
-		const candLen = (lastChar === '/' || lastChar === '\\') ? 1 : 0;
-		if (specialStart === -1 || candStart < specialStart) {
-			specialStart = candStart;
-			specialLen = candLen;
-		}
-	}
 	if (dbl === -1 && specialStart === -1) return null;
 	if (dbl !== -1 && (specialStart === -1 || dbl <= specialStart)) {
 		return { start: dbl, delimLen: 2 };
@@ -237,7 +252,7 @@ function findEarliestAuthority(redacted, scan) {
  * @returns {string}
  */
 function maskRawView(text) {
-	const redacted = redactConnectionUrl(text);
+	const redacted = trimAfterQueryMask(text, redactConnectionUrl(text));
 	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
 	const auth = findEarliestAuthority(redacted, scan);
 	const start = auth === null ? -1 : auth.start;
@@ -249,7 +264,7 @@ function maskRawView(text) {
 		const hasUserinfo = lastAt >= authority;
 		const tail = scan.slice(hasUserinfo ? lastAt + 1 : authority);
 		const query = tail.search(/[?#]/);
-		if (!hasUserinfo && query === -1) return trimAfterQueryMask(text, redacted);
+		if (!hasUserinfo && query === -1) return redacted;
 		const rawStart = mapScanIndex(redacted, start);
 		const out = redacted.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
 		const keptTail = query === -1
@@ -273,7 +288,7 @@ function maskRawView(text) {
 		const masked = redactConnectionUrl(candidate);
 		return trimAfterQueryMask(candidate, masked);
 	}
-	return trimAfterQueryMask(text, redacted);
+	return redacted;
 }
 
 /**
@@ -307,6 +322,18 @@ function maskUrlText(text, depth = 0) {
 			});
 			if (changed) source = mapped;
 		} catch { /* free text */ }
+	}
+	if (source.includes('\\')) {
+		let decodedAt = source;
+		for (let uPass = 0; uPass < 6; uPass++) {
+			const nextU = decodeUnicodeEscapesOnce(decodedAt);
+			if (nextU === decodedAt) break;
+			decodedAt = nextU;
+		}
+		if (decodedAt !== source && decodedAt.split('@').length > source.split('@').length) {
+			const maskedAt = maskRawView(decodedAt);
+			if (maskedAt !== decodedAt) source = maskedAt;
+		}
 	}
 	let result = maskRawView(source);
 	let current = result;
