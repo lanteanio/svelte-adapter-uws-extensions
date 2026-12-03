@@ -76,13 +76,19 @@ function decodeUnicodeEscapesOnce(text) {
 	if (!text.includes('\\u') && !text.includes('\\U')) return text;
 	let out = '';
 	for (let i = 0; i < text.length; i++) {
-		if (text.charCodeAt(i) === 92 && i + 5 < text.length &&
-			(text[i + 1] === 'u' || text[i + 1] === 'U')) {
-			const hex = text.slice(i + 2, i + 6);
-			if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-				out += String.fromCharCode(parseInt(hex, 16));
-				i += 5;
+		if (text.charCodeAt(i) === 92) {
+			if (i + 1 < text.length && text.charCodeAt(i + 1) === 92) {
+				out += '\\\\';
+				i++;
 				continue;
+			}
+			if (i + 5 < text.length && (text[i + 1] === 'u' || text[i + 1] === 'U')) {
+				const hex = text.slice(i + 2, i + 6);
+				if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+					out += String.fromCharCode(parseInt(hex, 16));
+					i += 5;
+					continue;
+				}
 			}
 		}
 		out += text[i];
@@ -356,70 +362,6 @@ function maskRawView(text) {
 }
 
 /**
- * Check whether an escape-decoded view of un-truncated `source` opens an active
- * query DSN before any authority or userinfo cut (so raw Branch 1/2 truncation
- * cannot delete an escaped `password`/`pass`/`pwd` trigger while keeping an
- * earlier query secret intact). Skips when raw `source` already opens an
- * authority before any raw or escaped `?`. Strictly O(N) (bounded passes).
- *
- * @param {string} source
- * @returns {string | null}
- */
-function findEscapedOpenQueryMask(source) {
-	const rawScan = /[\t\n\r]/.test(source) ? source.replace(/[\t\n\r]/g, '') : source;
-	const rawAuth = findEarliestAuthority(source, rawScan);
-	const rawAuthStart = rawAuth === null ? -1 : mapScanIndex(source, rawAuth.start);
-	if (rawAuthStart !== -1) {
-		let rawPrefix = source.slice(0, rawAuthStart);
-		let hasEarlyQ = rawPrefix.includes('?');
-		if (!hasEarlyQ && rawPrefix.includes('\\')) {
-			for (let p = 0; p < 6 && !hasEarlyQ; p++) {
-				const u = decodeUnicodeEscapesOnce(rawPrefix);
-				if (u !== rawPrefix) {
-					rawPrefix = u;
-					if (rawPrefix.includes('?')) { hasEarlyQ = true; break; }
-					continue;
-				}
-				const j = decodeJsonEscapesOnce(rawPrefix);
-				if (j === rawPrefix) break;
-				rawPrefix = j;
-				if (rawPrefix.includes('?')) hasEarlyQ = true;
-			}
-		}
-		if (!hasEarlyQ) return null;
-	}
-	/** @param {string} view */
-	const probeView = (view) => {
-		const qIdx = view.indexOf('?');
-		if (qIdx === -1 || view.indexOf('=', qIdx) === -1) return null;
-		const vScan = /[\t\n\r]/.test(view) ? view.replace(/[\t\n\r]/g, '') : view;
-		const vAuth = findEarliestAuthority(view, vScan);
-		if (vAuth !== null && mapScanIndex(view, vAuth.start) < qIdx) return null;
-		const vColon = vScan.indexOf(':');
-		const vAt = vScan.lastIndexOf('@');
-		if (vColon !== -1 && vColon < vAt && mapScanIndex(view, vColon) + 1 < qIdx) return null;
-		return trimAfterQueryMask(view, true);
-	};
-	let cur = source;
-	for (let pass = 0; pass < 6 && cur.includes('\\'); pass++) {
-		let u = cur;
-		for (let uPass = 0; uPass < 6; uPass++) {
-			const nextU = decodeUnicodeEscapesOnce(u);
-			if (nextU === u) break;
-			u = nextU;
-			const foundU = probeView(u);
-			if (foundU !== null) return foundU;
-		}
-		const next = decodeJsonEscapesOnce(cur);
-		if (next === cur) break;
-		cur = next;
-		const foundJ = probeView(cur);
-		if (foundJ !== null) return foundJ;
-	}
-	return null;
-}
-
-/**
  * Mask what a URL-shaped string can carry as a credential: the whole userinfo
  * (a token used as the user name included) and the whole query and fragment.
  * Everything from a leading scheme's `//` (or the first `:` for scheme-less
@@ -430,6 +372,12 @@ function findEscapedOpenQueryMask(source) {
  * refusal message can pay the price of over-masking. Tabs and line breaks are
  * stripped on URL-shaped spans as a URL parser drops them, while preserving
  * raw control boundaries for scheme-less query DSNs (`postgres:`, sockets).
+ *
+ * When the string contains backslashes, each un-truncated view along the
+ * bounded escape ladder (exhausting `\uXXXX` before each JSON-escape layer)
+ * is masked independently so an earlier view can never truncate away a trigger
+ * needed by a deeper view; if two views mask differently, or escapes remain
+ * unexhausted after a match, the whole value collapses to `***`.
  *
  * @param {string} text
  * @param {number} [depth=0]
@@ -451,56 +399,25 @@ function maskUrlText(text, depth = 0) {
 			if (changed) source = mapped;
 		} catch { /* free text */ }
 	}
-	if (source.includes('\\')) {
-		const escapedQuery = findEscapedOpenQueryMask(source);
-		if (escapedQuery !== null) {
-			source = escapedQuery;
-		} else {
-			let decodedAt = source;
-			for (let uPass = 0; uPass < 6; uPass++) {
-				const nextU = decodeUnicodeEscapesOnce(decodedAt);
-				if (nextU === decodedAt) break;
-				decodedAt = nextU;
-			}
-			if (decodedAt !== source && decodedAt.includes('@')) {
-				const maskedAt = maskRawView(decodedAt);
-				if (maskedAt !== decodedAt) source = maskedAt;
-			}
+	const rawMasked = maskRawView(source);
+	if (!source.includes('\\')) return rawMasked;
+	let masked = rawMasked !== source ? rawMasked : null;
+	let cur = source;
+	let reachedFixedPoint = false;
+	for (let step = 0; step < 16; step++) {
+		if (!cur.includes('\\')) { reachedFixedPoint = true; break; }
+		let next = decodeUnicodeEscapesOnce(cur);
+		if (next === cur) next = decodeJsonEscapesOnce(cur);
+		if (next === cur) { reachedFixedPoint = true; break; }
+		cur = next;
+		const m = maskRawView(cur);
+		if (m !== cur) {
+			if (masked === null) masked = m;
+			else if (m !== masked) return '***';
 		}
 	}
-	let result = maskRawView(source);
-	let current = result;
-	// Step escape decoding one layer at a time (strictly O(N), max 6 passes).
-	// At each layer, exhaust nested `\uXXXX` escapes first WITHOUT collapsing
-	// `\\`/`\/`/`\n`/`\r`/`\t`/`\b`/`\f` so literal WHATWG backslash URLs
-	// keep their authority boundary alongside multi-layer `\u005cu003f` / `\u0040`.
-	for (let pass = 0; pass < 6 && current.includes('\\'); pass++) {
-		let u = current;
-		let maskedInUnicode = false;
-		for (let uPass = 0; uPass < 6; uPass++) {
-			const nextU = decodeUnicodeEscapesOnce(u);
-			if (nextU === u) break;
-			const maskedU = maskRawView(nextU);
-			if (maskedU !== nextU) {
-				result = maskedU;
-				current = result;
-				maskedInUnicode = true;
-				break;
-			}
-			u = nextU;
-		}
-		if (maskedInUnicode) continue;
-		const next = decodeJsonEscapesOnce(current);
-		if (next === current) break;
-		const maskedNext = maskRawView(next);
-		if (maskedNext !== next) {
-			result = maskedNext;
-			current = result;
-			continue;
-		}
-		current = next;
-	}
-	return result;
+	if (masked !== null && !reachedFixedPoint) return '***';
+	return masked ?? source;
 }
 
 /** True for Buffer, TypedArray, DataView, ArrayBuffer and SharedArrayBuffer (including cross-realm). */
