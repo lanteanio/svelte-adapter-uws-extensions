@@ -786,6 +786,19 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: `https://u:pw1@h1/p\nfoo\ncustom://user:${PASSWORD}=***\\u0040h2/0` }),
 			() => createPubSubBus(redis, { breaker: `redis://app:${PASSWORD}?rest\\u0040cache.internal:6379` }),
 			() => createPubSubBus(redis, { breaker: `redis://app:${PASSWORD}#rest\\u005cu0040cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `redis://app:${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `//${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `http:/${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `user:${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `redis://app:${PASSWORD}?password=x&rest@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `https://u:pw1@h1/p\ncustom://app:${PASSWORD}?password=***&x@h2/p` }),
+			() => createPubSubBus(redis, { breaker: `what?\nhttps://u:pw1@h1/p\nrediss://${PASSWORD}&password=***@h2/p` }),
+			() => createPubSubBus(redis, { breaker: `user\\u003a${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `\\u002f\\u002f${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `http\\u003a\\u002f\\u002fapp:${PASSWORD}?password=x@cache.internal:6379` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=***&token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password=***#access_token=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `/run/redis.sock?password=***&token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nht\ttp:/redis.internal/0?token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nhttp\t:/redis.internal/0?token=${PASSWORD}` }),
 			() => createPubSubBus(redis, { breaker: `foo\nhttps\n:redis.internal/0#access_token=${PASSWORD}` }),
@@ -819,6 +832,8 @@ describe('a refused credential option names the kind of value, never the value',
 			.toContain('"C:\\\\Temp\\\\Notes\\\\Readme.txt"');
 		const startMs = Date.now();
 		refusal(() => createPubSubBus(redis, { breaker: '\\'.repeat(40000) + 'x\\u002f' }));
+		refusal(() => createPubSubBus(redis, { breaker: 'https://u:pw1@h1/?' + '=***'.repeat(16000) }));
+		refusal(() => createPubSubBus(redis, { breaker: 'is this prose? ' + '&password=***'.repeat(10000) }));
 		expect(Date.now() - startMs).toBeLessThan(250);
 
 		for (const queryDsn of [

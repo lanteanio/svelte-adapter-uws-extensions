@@ -139,36 +139,64 @@ function isQueryPasswordKey(rawKey) {
 }
 
 /**
- * Once `redactConnectionUrl` scrubbed a query password (`before -> after`),
- * drop any trailing query/fragment or second URL past the redacted `=***` span
- * so a swallowed `://` / `//` / `:` delimiter cannot leave a later token or
- * secret exposed. Requires both a `?` / `&`-delimited password parameter key
- * before `=` and a divergence at or before the `=***` span, so a pre-existing
- * literal `=***` inside userinfo can never trigger premature truncation before
- * `@` is masked.
+ * Once `redactConnectionUrl` has run on a string that already completed wide
+ * authority/userinfo masking, drop any trailing query/fragment or second URL
+ * past the first active `?`/`&`-delimited password parameter `=***` span.
+ * Probes all candidate `=***` slots in one O(N) `redactConnectionUrl` pass
+ * (replacing `***` with same-length `___`), so both newly redacted and
+ * already-`***` password values are trimmed cleanly while benign prose is left
+ * intact and worst-case runtime stays strictly O(N).
  *
- * @param {string} before
  * @param {string} after
  * @returns {string}
  */
-function trimAfterQueryMask(before, after) {
-	if (after === before) return after;
-	let diffAt = 0;
-	const minLen = Math.min(before.length, after.length);
-	while (diffAt < minLen && before.charCodeAt(diffAt) === after.charCodeAt(diffAt)) diffAt++;
-	const re = /=(?:[\t\n\r]|\\+(?:[tnr]|u000[9ad]))*\*\*\*/gi;
+function trimAfterQueryMask(after) {
+	if (!after.includes('***')) return after;
+	const firstQuestion = after.indexOf('?');
+	if (firstQuestion === -1) return after;
+	/** @type {Array<{ end: number }>} */
+	const candidates = [];
+	const re = /=[\t\n\r]*\*\*\*/g;
+	re.lastIndex = firstQuestion;
+	let pos = firstQuestion;
+	let lastDelim = -1;
+	let hasEq = false;
+	let keyBuf = '';
 	for (let m = re.exec(after); m !== null; m = re.exec(after)) {
-		const end = m.index + m[0].length;
-		const changedHere = end > diffAt ||
-			(end === diffAt && (end === after.length || /^[&#"'\s]/.test(after[end])) && before[diffAt] !== after[end]);
-		if (!changedHere) continue;
-		let k = m.index - 1;
-		while (k >= 0 && after[k] !== '?' && after[k] !== '&') k--;
-		if (k < 0) continue;
-		if (after[k] === '&' && after.lastIndexOf('?', k) === -1) continue;
-		if (isQueryPasswordKey(after.slice(k + 1, m.index))) {
-			return after.slice(0, end);
+		while (pos < m.index) {
+			const ch = after.charCodeAt(pos);
+			if (ch === 63 || ch === 38) {
+				lastDelim = pos;
+				hasEq = false;
+				keyBuf = '';
+			} else if (ch === 61) {
+				hasEq = true;
+			} else if (ch !== 9 && ch !== 10 && ch !== 13) {
+				if (keyBuf.length <= 32) keyBuf += after[pos];
+			}
+			pos++;
 		}
+		const end = m.index + m[0].length;
+		if (end < after.length && lastDelim >= firstQuestion && !hasEq &&
+			keyBuf.length > 0 && keyBuf.length <= 32 && isQueryPasswordKey(keyBuf)) {
+			candidates.push({ end });
+		}
+	}
+	if (candidates.length === 0) return after;
+	let probe = '';
+	let cursor = 0;
+	for (const c of candidates) {
+		probe += after.slice(cursor, c.end - 3) + '___';
+		cursor = c.end;
+	}
+	probe += after.slice(cursor);
+	const probed = redactConnectionUrl(probe);
+	if (probed === probe) return after;
+	let probeDiff = 0;
+	const minLen = Math.min(probe.length, probed.length);
+	while (probeDiff < minLen && probe.charCodeAt(probeDiff) === probed.charCodeAt(probeDiff)) probeDiff++;
+	for (const c of candidates) {
+		if (c.end > probeDiff) return after.slice(0, c.end);
 	}
 	return after;
 }
@@ -252,9 +280,8 @@ function findEarliestAuthority(redacted, scan) {
  * @returns {string}
  */
 function maskRawView(text) {
-	const redacted = trimAfterQueryMask(text, redactConnectionUrl(text));
-	const scan = /[\t\n\r]/.test(redacted) ? redacted.replace(/[\t\n\r]/g, '') : redacted;
-	const auth = findEarliestAuthority(redacted, scan);
+	const scan = /[\t\n\r]/.test(text) ? text.replace(/[\t\n\r]/g, '') : text;
+	const auth = findEarliestAuthority(text, scan);
 	const start = auth === null ? -1 : auth.start;
 	const delimLen = auth === null ? 0 : auth.delimLen;
 	const firstColon = scan.indexOf(':');
@@ -264,31 +291,27 @@ function maskRawView(text) {
 		const hasUserinfo = lastAt >= authority;
 		const tail = scan.slice(hasUserinfo ? lastAt + 1 : authority);
 		const query = tail.search(/[?#]/);
-		if (!hasUserinfo && query === -1) return redacted;
-		const rawStart = mapScanIndex(redacted, start);
-		const out = redacted.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
+		if (!hasUserinfo && query === -1) return trimAfterQueryMask(redactConnectionUrl(text));
+		const rawStart = mapScanIndex(text, start);
+		const out = text.slice(0, rawStart) + scan.slice(start, authority) + (hasUserinfo ? '***@' : '');
 		const keptTail = query === -1
-			? redacted.slice(mapScanIndex(redacted, lastAt) + 1)
+			? text.slice(mapScanIndex(text, lastAt) + 1)
 			: tail.slice(0, query + 1) + '***';
-		const candidate = out + keptTail;
-		const masked = redactConnectionUrl(candidate);
-		return trimAfterQueryMask(candidate, masked);
+		return trimAfterQueryMask(redactConnectionUrl(out + keptTail));
 	}
 	if (firstColon !== -1 && firstColon < lastAt) {
 		const leadingScheme = /^[a-z][a-z0-9+.-]*:[/\\]{2}/i.exec(scan);
 		const prefix = leadingScheme && leadingScheme[0].length <= lastAt
 			? leadingScheme[0]
-			: redacted.slice(0, mapScanIndex(redacted, firstColon) + 1);
+			: text.slice(0, mapScanIndex(text, firstColon) + 1);
 		const tail = scan.slice(lastAt + 1);
 		const query = tail.search(/[?#]/);
 		const maskedTail = query === -1
-			? redacted.slice(mapScanIndex(redacted, lastAt) + 1)
+			? text.slice(mapScanIndex(text, lastAt) + 1)
 			: tail.slice(0, query + 1) + '***';
-		const candidate = prefix + '***@' + maskedTail;
-		const masked = redactConnectionUrl(candidate);
-		return trimAfterQueryMask(candidate, masked);
+		return trimAfterQueryMask(redactConnectionUrl(prefix + '***@' + maskedTail));
 	}
-	return redacted;
+	return trimAfterQueryMask(redactConnectionUrl(text));
 }
 
 /**
@@ -330,7 +353,7 @@ function maskUrlText(text, depth = 0) {
 			if (nextU === decodedAt) break;
 			decodedAt = nextU;
 		}
-		if (decodedAt !== source && decodedAt.split('@').length > source.split('@').length) {
+		if (decodedAt !== source && decodedAt.includes('@')) {
 			const maskedAt = maskRawView(decodedAt);
 			if (maskedAt !== decodedAt) source = maskedAt;
 		}
