@@ -51,8 +51,32 @@ const MAX_WARNED_UNKNOWN_KEY_SETS = 256;
 
 /** A double slash (or backslash pair) opens the authority of a URL. */
 const AUTHORITY_START = /[/\\]{2}/;
-const HAS_URL_ESCAPE_RE = /\\+u00(?:2f|3f|23|40|3a|5c|26|3d)/i;
-const URL_ESCAPE_RE = /\\+u00(?:2f|3f|23|40|3a|5c|26|3d)/gi;
+const HAS_URL_ESCAPE_RE = /\\+(?:[uU]00(?:2[fF]|3[fF]|23|40|3[aA]|5[cC]|26|3[dD]|5[bB]|5[dD]|09|0[aA]|0[dD])|[tnr])/;
+const URL_ESCAPE_RE = /\\+(?:[uU]00(?:2[fF]|3[fF]|23|40|3[aA]|5[cC]|26|3[dD]|5[bB]|5[dD]|09|0[aA]|0[dD])|[tnr])/g;
+
+/**
+ * Decode JSON/Unicode-escaped URL delimiters and control separators up to a
+ * bounded fixed point so nested encodings such as `\u005cu002f` or `\\u003f`
+ * resolve without looping.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function decodeUrlEscapes(text) {
+	let current = text;
+	for (let pass = 0; pass < 3 && HAS_URL_ESCAPE_RE.test(current); pass++) {
+		const next = current.replace(URL_ESCAPE_RE, (m) => {
+			if (m.length >= 6 && (m[m.length - 5] === 'u' || m[m.length - 5] === 'U')) {
+				return String.fromCharCode(parseInt(m.slice(-4), 16));
+			}
+			const tail = m.slice(-1);
+			return tail === 't' ? '\t' : tail === 'n' ? '\n' : '\r';
+		});
+		if (next === current) break;
+		current = next;
+	}
+	return current;
+}
 
 /**
  * Once a query password was scrubbed, drop any trailing query/fragment or
@@ -86,13 +110,29 @@ function trimAfterQueryMask(original, masked) {
  * raw control boundaries for scheme-less query DSNs (`postgres:`, sockets).
  *
  * @param {string} text
+ * @param {number} [depth=0]
  * @returns {string}
  */
-function maskUrlText(text) {
-	let redacted = redactConnectionUrl(text);
+function maskUrlText(text, depth = 0) {
+	let source = text;
+	if (depth < 4 && /^\s*[\[{\"]/.test(text)) {
+		try {
+			JSON.parse(text);
+			let changed = false;
+			const mapped = text.replace(/("(?:[^"\\]|\\.)*")(\s*:)?/g, (token, quoted, colon) => {
+				const value = JSON.parse(quoted);
+				const safe = maskUrlText(value, depth + 1);
+				if (safe === value) return token;
+				changed = true;
+				return JSON.stringify(safe) + (colon ?? '');
+			});
+			if (changed) source = mapped;
+		} catch { /* free text */ }
+	}
+	let redacted = redactConnectionUrl(source);
 	let decodedRedacted = redacted;
 	if (HAS_URL_ESCAPE_RE.test(redacted)) {
-		const decodedRaw = redacted.replace(URL_ESCAPE_RE, (m) => String.fromCharCode(parseInt(m.slice(-4), 16)));
+		const decodedRaw = decodeUrlEscapes(redacted);
 		decodedRedacted = redactConnectionUrl(decodedRaw);
 		if (decodedRedacted !== decodedRaw) redacted = decodedRedacted;
 	}

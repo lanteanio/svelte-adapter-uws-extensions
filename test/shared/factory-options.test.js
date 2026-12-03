@@ -698,7 +698,21 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { breaker: JSON.stringify(`[::1]:6379\\u003fpassword=${PASSWORD}`) }),
 			() => createPubSubBus(redis, { breaker: JSON.stringify(`foo\npostgres:app\\u003fhost=h&password=${PASSWORD}`) }),
 			() => createPubSubBus(redis, { breaker: `postgres:app\\u003fhost=h\\u0026password=${PASSWORD}` }),
-			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password\\u003d${PASSWORD}` })
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&password\\u003d${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: JSON.stringify(`foo\npostgres:app\\u003fhost=h&password=${PASSWORD}\\u005c`) }),
+			() => createPubSubBus(redis, { breaker: JSON.stringify({ dir: 'C:\\u005c', dsn: `foo\npostgres:app\\u003fhost=h&password=${PASSWORD}` }) }),
+			() => createPubSubBus(redis, { breaker: JSON.stringify({ a: `foo\npostgres:app\\u003fhost=h&password=${PASSWORD}`, b: 'postgres:app?host=h&password=pw1', c: 'x\\u005c' }) }),
+			() => createPubSubBus(redis, { breaker: `{"a":"\\u005cx","b":"postgres:app\\\\u003fhost=h&\\u0070assword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `{"u":"https:\\u005cu002f\\u005cu002fhost/0?token=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `\\u005b::1\\u005d:6379?password=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"\\u005b::1\\u005d:6379?password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `foo\\u005bpostgres:app?host=h&password=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `foo\\u000apostgres:app?host=h&password=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `postgres:app?host=h&pass\\u0009word=${PASSWORD}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\npostgres:app?host=h&password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"foo\\n/run/redis.sock?a=1#frag&password=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"postgres:app?host=h&pass\\tword=${PASSWORD}"}` }),
+			() => createPubSubBus(redis, { breaker: `err: {"url":"host1?a=1#frag\\n?password=${PASSWORD}"}` })
 		]) {
 			const { thrown, text } = refusal(proxyBuild);
 			expect(thrown.name).toBe('Error');
