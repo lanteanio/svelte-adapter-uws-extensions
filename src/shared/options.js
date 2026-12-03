@@ -67,17 +67,20 @@ const SPECIAL_SCHEME_RE = new RegExp(
  * Decode `\uXXXX` escapes (full 4-hex BMP, including non-ASCII whitespace such
  * as `\u2028`, `\u00a0`, `\ufeff`) in one O(N) pass WITHOUT collapsing `\\`,
  * `\/`, `\n`, `\r`, or `\t`, so literal WHATWG backslash URLs keep their
- * `[/\\]{2}` boundary alongside Unicode-escaped `?`/`#`/`@`.
+ * `[/\\]{2}` boundary alongside Unicode-escaped `?`/`#`/`@`. When `skipPairs`
+ * is `true`, `\\` pairs are preserved intact so `\\uXXXX` is never corrupted
+ * into `\char` before `decodeJsonEscapesOnce` peels the backslash layer.
  *
  * @param {string} text
+ * @param {boolean} [skipPairs=true]
  * @returns {string}
  */
-function decodeUnicodeEscapesOnce(text) {
+function decodeUnicodeEscapesOnce(text, skipPairs = true) {
 	if (!text.includes('\\u') && !text.includes('\\U')) return text;
 	let out = '';
 	for (let i = 0; i < text.length; i++) {
 		if (text.charCodeAt(i) === 92) {
-			if (i + 1 < text.length && text.charCodeAt(i + 1) === 92) {
+			if (skipPairs && i + 1 < text.length && text.charCodeAt(i + 1) === 92) {
 				out += '\\\\';
 				i++;
 				continue;
@@ -406,7 +409,7 @@ function maskUrlText(text, depth = 0) {
 	let reachedFixedPoint = false;
 	for (let step = 0; step < 16; step++) {
 		if (!cur.includes('\\')) { reachedFixedPoint = true; break; }
-		let next = decodeUnicodeEscapesOnce(cur);
+		let next = decodeUnicodeEscapesOnce(cur, true);
 		if (next === cur) next = decodeJsonEscapesOnce(cur);
 		if (next === cur) { reachedFixedPoint = true; break; }
 		cur = next;
@@ -416,7 +419,22 @@ function maskUrlText(text, depth = 0) {
 			else if (m !== masked) return '***';
 		}
 	}
-	if (masked !== null && !reachedFixedPoint) return '***';
+	if (!reachedFixedPoint) return '***';
+	// Side view for mixed-depth backslash authorities (e.g. `redis:\\host\\u003f...`)
+	// where `\\uXXXX` must decode without collapsing a preceding literal `\\` authority.
+	let rawUni = source;
+	let rawUniFixed = false;
+	for (let step = 0; step < 16; step++) {
+		const next = decodeUnicodeEscapesOnce(rawUni, false);
+		if (next === rawUni) { rawUniFixed = true; break; }
+		rawUni = next;
+		const m = maskRawView(rawUni);
+		if (m !== rawUni) {
+			if (masked === null) masked = m;
+			else if (m !== masked) return '***';
+		}
+	}
+	if (!rawUniFixed) return '***';
 	return masked ?? source;
 }
 
