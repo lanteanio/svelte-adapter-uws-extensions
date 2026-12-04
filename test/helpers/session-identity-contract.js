@@ -539,26 +539,34 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('keeps the coverage past a legacy write delayed near the renewal point', async () => {
-			const ttlMs = 600;
-			const s = sessions({ ttlMs });
-			const legacy = createDistributedSession(getClient(), { ttlMs });
-			expect(await s.purgeUser('ta', 'x')).toBe(0);
-			await legacy.set('warm', owner('tb', '1'));
-			await legacy.delete('warm');
-			await new Promise((resolve) => setTimeout(resolve, 280));
-			const redis = getClient().redis;
-			const set = redis.set;
-			redis.set = async function (...args) {
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				return set.apply(this, args);
-			};
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			let restore;
 			try {
+				const s = sessions({ ttlMs });
+				const legacy = createDistributedSession(getClient(), { ttlMs });
+				expect(await s.purgeUser('ta', 'x')).toBe(0);
+				await legacy.set('warm', owner('tb', '1'));
+				await legacy.delete('warm');
+				const { redis } = getClient();
+				const recordKey = getClient().key('sess:old');
+				await redis.pexpire(coverageKey(), ttlMs - 1000);
+				elapsed = 19_000;
+				restore = patchSetOf(redis, recordKey, async (set, args) => {
+					expect(await redis.pttl(coverageKey())).toBeGreaterThan(ttlMs);
+					elapsed += 5000;
+					return set(...args);
+				});
 				await legacy.set('old', owner('ta', '42'));
+				expect(restore.calls()).toBe(1);
+				expect(await redis.pttl(coverageKey())).toBeGreaterThan(await redis.pttl(recordKey));
+				await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
 			} finally {
-				redis.set = set;
+				restore?.();
+				resetRuntimeEnv();
 			}
-			expect(await redis.pttl(coverageKey())).toBeGreaterThan(await redis.pttl(getClient().key('sess:old')));
-			await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
 		});
 
 		it('drops the coverage estimate after a host suspend', async () => {
@@ -702,23 +710,37 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('does not wait for a background renewal', async () => {
-			const ttlMs = 400;
-			const legacy = createDistributedSession(getClient(), { ttlMs });
-			await legacy.set('warm', { v: 1 });
-			await new Promise((resolve) => setTimeout(resolve, 70));
-			const restore = patchSetOf(getClient().redis, coverageKey(), async (set, args) => {
-				await new Promise((resolve) => setTimeout(resolve, 300));
-				return set(...args);
-			});
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			const releaseRenewal = Promise.withResolvers();
+			const finishedRenewal = Promise.withResolvers();
+			let restore, timer, write;
 			try {
-				const started = performance.now();
-				await legacy.set('k', { v: 1 });
-				expect(performance.now() - started).toBeLessThan(200);
+				const legacy = createDistributedSession(getClient(), { ttlMs });
+				await legacy.set('warm', { v: 1 });
+				restore = patchSetOf(getClient().redis, coverageKey(), async (set, args) => {
+					await releaseRenewal.promise;
+					try { return await set(...args); } finally { finishedRenewal.resolve(); }
+				});
+				elapsed = 7000;
+				write = legacy.set('k', { v: 1 });
+				const deadline = new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'waiting for renewal'); });
+				expect(await Promise.race([write.then(() => 'written'), deadline])).toBe('written');
 				expect(restore.calls()).toBe(1);
 			} finally {
-				restore();
+				clearTimeout(timer);
+				releaseRenewal.resolve();
+				try {
+					await write?.catch(() => {});
+					if (restore?.calls()) await finishedRenewal.promise;
+				} finally {
+					restore?.();
+					resetRuntimeEnv();
+				}
 			}
-		});
+		}, 15_000);
 
 		it('never shortens the coverage another store with a longer ttlMs set', async () => {
 			const s = sessions({ ttlMs: 4_000 });
