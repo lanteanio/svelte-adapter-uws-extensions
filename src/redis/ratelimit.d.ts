@@ -101,7 +101,9 @@ export interface RedisRateLimitOptions {
 	 * points/interval; the object form sets a tighter per-instance budget
 	 * (e.g. `points / instanceCount` keeps the fleet-wide allowance roughly
 	 * constant while degraded). Floor state is per process, so N instances
-	 * allow up to N times the floor budget in the worst case. Admin ops that
+	 * allow up to N times the floor budget in the worst case. Active floor bans
+	 * keep their slots. If bans fill the floor, new keys wait for one to expire.
+	 * Admin ops that
 	 * access storage still reject while the store is down - only the
 	 * request-path verdict degrades. When a
 	 * metrics registry is configured, floor-decided verdicts count in
@@ -195,6 +197,10 @@ export interface RedisRateLimiter {
 	 * `NaN`, `Infinity`, and safe-timestamp overflows reject with a `RangeError`. Extra
 	 * arguments beyond `(key, duration, tenant)` reject with a `TypeError`. The key follows
 	 * the same rules as `reset`: `null` addresses the shared no-key bucket.
+	 * Redis validates the deadline on its own clock. When storage is unavailable or
+	 * the breaker refuses the call, a deadline that requires this check may instead
+	 * reject with the storage or breaker error. An unseen bucket starts with an empty
+	 * allowance and refills on the configured schedule.
 	 */
 	ban(key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
 	/**
@@ -312,6 +318,10 @@ export interface CompositeRateLimiter {
 	 * `0`, negative numbers, `NaN`, `Infinity`, and safe-timestamp overflows reject with a
 	 * `RangeError`. Extra arguments beyond `(dimension, key, duration, tenant)` reject with
 	 * a `TypeError`. The key follows the same rules as `reset`.
+	 * Redis validates the deadline on its own clock. When storage is unavailable or
+	 * the breaker refuses the call, a deadline that requires this check may instead
+	 * reject with the storage or breaker error. An unseen bucket starts with an empty
+	 * allowance and refills on the configured schedule.
 	 */
 	ban(dimension: string, key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
 	/**

@@ -24,11 +24,12 @@ export function ratelimitIdentityContract(getClient) {
 				expect((await limiter.consume(empty, 1)).allowed).toBe(false);
 				await limiter.reset(key, '');
 				expect((await limiter.peek(unscoped)).allowed).toBe(true);
+				await limiter.consume(unscoped);
 				await limiter.ban(key, 60000, '');
 				expect((await limiter.peek(unscoped)).allowed).toBe(false);
 				await limiter.unban(key, '');
 				expect((await limiter.peek(unscoped)).allowed).toBe(true);
-				await limiter.consume(unscoped, 2);
+				await limiter.consume(unscoped);
 				expect(await limiter.purgeUser('', key)).toBe(1);
 				expect((await limiter.peek(unscoped)).allowed).toBe(true);
 				await expect(limiter.clear('')).rejects.toThrow('tenant id must not be empty');
@@ -95,6 +96,8 @@ export function ratelimitIdentityContract(getClient) {
 				const limiter = createRateLimit(getClient(), { ...options, refill });
 				const victim = socket('tenant-a', 'user');
 				const unscoped = socket(null, joined);
+				await limiter.consume(unscoped);
+				await limiter.consume(victim);
 				await limiter.ban(joined, 60000, null);
 				expect((await limiter.peek(unscoped)).allowed).toBe(false);
 				expect((await limiter.peek(victim)).allowed).toBe(true);

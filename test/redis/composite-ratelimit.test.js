@@ -311,6 +311,8 @@ describe('composite ratelimit keyBy results', () => {
 		const sentinel = mockWs({ user: '\0no-key', ip: '1.1.1.3' });
 		const loneNul = mockWs({ user: '\0', ip: '1.1.1.4' });
 		await composite.consume(missing, 2);
+		await composite.consume(sentinel);
+		await composite.consume(loneNul);
 		await composite.ban('account', 'undefined', 60000);
 		await composite.ban('account', '\0no-key', 60000);
 		await composite.ban('account', '\0', 60000);
@@ -329,6 +331,7 @@ describe('composite ratelimit keyBy results', () => {
 		// null addresses the dimension's no-key bucket across reset/ban/unban and tenants.
 		await composite.reset('account', null);
 		expect((await composite.peek(missing)).allowed).toBe(true);
+		await composite.consume(missing);
 		await composite.ban('account', null, 60000);
 		expect((await composite.peek(missing)).allowed).toBe(false);
 		expect((await composite.peek(sentinel)).allowed).toBe(true);
@@ -336,6 +339,7 @@ describe('composite ratelimit keyBy results', () => {
 		await composite.unban('account', null);
 		expect((await composite.peek(missing)).allowed).toBe(true);
 
+		await composite.consume(mockWs({ ip: '1.1.1.1', org: 'acme' }));
 		await composite.ban('account', null, 60000, 'acme');
 		expect((await composite.peek(mockWs({ ip: '1.1.1.1', org: 'acme' }))).allowed).toBe(false);
 		expect((await composite.peek(mockWs({ ip: '1.1.1.1', org: 'other' }))).allowed).toBe(true);

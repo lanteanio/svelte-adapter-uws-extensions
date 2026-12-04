@@ -42,6 +42,7 @@ for (const refill of ['window', 'sliding', 'gcra']) {
 		it('admin operations select only the tenant aggregate and never coerce a principal key', async () => {
 			const limiter = createRateLimit(mockRedisClient(), { ...options, refill });
 			const unread = { toString() { throw new Error('unused key'); } };
+			await limiter.consume(socket('alpha', 'x'));
 			await limiter.ban(unread, 60000, 'alpha');
 			expect((await limiter.consume(socket('alpha', 'x'))).allowed).toBe(false);
 			expect((await limiter.consume(socket('beta', 'x'))).allowed).toBe(true);

@@ -19,11 +19,13 @@ function describeKind(value) {
 }
 
 const BAN_SCRIPT = `
+-- RATELIMIT_MANUAL_BAN
 local key = KEYS[1]
 local duration = tonumber(ARGV[1])
-local defaultPoints = tonumber(ARGV[2])
-local defaultInterval = tonumber(ARGV[3])
-if duration == nil or defaultPoints == nil or defaultInterval == nil then
+local points = tonumber(ARGV[2])
+local interval = tonumber(ARGV[3])
+local refill = ARGV[4]
+if duration == nil or points == nil or interval == nil then
   return redis.error_reply('BAN: duration/defaultPoints/defaultInterval must be numeric')
 end
 
@@ -34,12 +36,32 @@ if duration > 9007199254740991 - now or ttl > 9007199254740991 then
   return 0
 end
 
-local vals = redis.call('hmget', key, 'points', 'resetAt')
-local pts = vals[1] or defaultPoints
-local rst = vals[2] or (now + defaultInterval)
-
-redis.call('hset', key, 'points', pts, 'resetAt', rst, 'bannedUntil', now + duration)
-redis.call('pexpire', key, ttl)
+local previousTtl = redis.call('pttl', key)
+local bannedUntil = now + duration
+local window = interval
+local seeded
+if refill == 'sliding' then
+  local state = redis.call('hmget', key, 'curr', 'prev', 'windowStart')
+  seeded = not state[1]
+  redis.call('hset', key, 'curr', state[1] or points, 'prev', state[2] or 0,
+    'windowStart', state[3] or (now - (now % interval)), 'bannedUntil', bannedUntil)
+  window = interval * 2
+elseif refill == 'gcra' then
+  local tat = redis.call('hget', key, 'tat')
+  seeded = not tat
+  redis.call('hset', key, 'tat', tat or (now + interval), 'bannedUntil', bannedUntil)
+else
+  local state = redis.call('hmget', key, 'points', 'resetAt')
+  seeded = not state[1]
+  redis.call('hset', key, 'points', state[1] or 0, 'resetAt', state[2] or (now + interval), 'bannedUntil', bannedUntil)
+end
+if seeded then
+  ttl = math.max(ttl, math.min(9007199254740991, math.ceil(window + 60000)))
+end
+-- Retain longer TTLs and initialized buckets with no expiry.
+if (previousTtl < 0 and seeded) or (previousTtl >= 0 and previousTtl < ttl) then
+  redis.call('pexpire', key, ttl)
+end
 return 1
 `;
 
@@ -74,11 +96,11 @@ export function validateBanDuration(duration, defaultDuration, surface) {
 }
 
 /** Set a ban using the same Redis clock reading for validation and storage. */
-export async function writeBan(redis, breaker, key, duration, points, interval, surface) {
+export async function writeBan(redis, breaker, key, duration, points, interval, surface, refill = 'window') {
 	if (Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {
 		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 	}
-	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, points, interval));
+	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, points, interval, refill));
 	if (result === 0) throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 }
 

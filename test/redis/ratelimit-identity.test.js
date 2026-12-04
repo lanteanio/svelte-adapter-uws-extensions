@@ -40,6 +40,7 @@ it('composite rate limiter maps empty tenant to unscoped and refuses non-string 
 	expect((await limiter.peek(scopedA)).allowed).toBe(true);
 	await limiter.reset('account', 'user', '');
 	expect((await limiter.peek(unscoped)).allowed).toBe(true);
+	await limiter.consume(unscoped);
 	await limiter.ban('account', 'user', 60000, '');
 	expect((await limiter.peek(unscoped)).allowed).toBe(false);
 	await limiter.unban('account', 'user', '');

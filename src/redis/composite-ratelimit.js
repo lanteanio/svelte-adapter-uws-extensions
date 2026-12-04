@@ -48,6 +48,7 @@ import {
 	validateBanDuration,
 	writeBan
 } from './_ratelimit-key.js';
+import { createFloorBuckets } from './_ratelimit-floor.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
 // moves to a fresh key space and old keys age out via TTL.
@@ -438,26 +439,37 @@ export function createCompositeRateLimit(client, options) {
 		if (tenantId.indexOf('\0') !== -1 || tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
 			throw new Error('redis composite ratelimit: tenant id must not contain NUL or brace characters (key-layout delimiters)');
 		}
-		return '{t:' + tenantId + '}';
+		// Keep every well-formed tenant on its existing cluster slot. UTF-8
+		// would replace a lone surrogate, so reserve a distinct tag for those
+		// tenants and encode their exact JavaScript string inside it.
+		return tenantId.isWellFormed() ? '{t:' + tenantId + '}' : '{u:' + JSON.stringify(tenantId) + '}';
 	}
-	function dimBucketKey(tenantId, dimName, key) {
+	function dimBucketKey(tag, dimName, key) {
 		// Old keys always used NUL after the dimension. Use a separate
 		// separator for anonymous and escaped keys to avoid reading old rows.
-		const suffix = key.charCodeAt(0) === 0 ? ':' + JSON.stringify(key) : '\0' + key;
-		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':' + dimName + suffix);
+		const suffix = key.charCodeAt(0) === 0 || !key.isWellFormed() ? ':' + JSON.stringify(key) : '\0' + key;
+		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tag + ':' + dimName + suffix);
 	}
 	function adminDimBucketKey(tenantId, dimName, key, op) {
 		const principal = typeof key === 'string'
 			? key
 			: customKeyPrincipal(key, `redis composite ratelimit: ${op} takes a key that is`);
-		return dimBucketKey(tenantId, dimName, encodeEscapedKey(principal));
+		return dimBucketKey(tagFor(tenantId), dimName, encodeEscapedKey(principal));
+	}
+	function requestBucketKeys(ws) {
+		const tenantId = tenant ? tenant(ws) : null;
+		let tag;
+		return dimList.map((d) => {
+			const key = resolveDimKey(d, ws);
+			return dimBucketKey(tag ??= tagFor(tenantId), d.name, key);
+		});
 	}
 
 	// In-process floor: one bucket map per dimension with the same
 	// init/refill/ban/clamp math as the script, evaluated in the same two
 	// phases (peek everything, then consume everything or nothing).
-	/** @type {Map<string, Map<string, { points: number, resetAt: number, bannedUntil: number }>> | null} */
-	const floorBuckets = floorOpt === true ? new Map(dimList.map((d) => [d.name, new Map()])) : null;
+	/** @type {Map<string, ReturnType<typeof createFloorBuckets<{ points: number, resetAt: number, bannedUntil: number }>>> | null} */
+	const floorBuckets = floorOpt === true ? new Map(dimList.map((d) => [d.name, createFloorBuckets(FLOOR_MAX_ENTRIES)])) : null;
 	let warnedStorageFloor = false;
 	function consumeFloorComposite(keys, cost) {
 		const nowMs = wallEpoch();
@@ -468,17 +480,13 @@ export function createCompositeRateLimit(client, options) {
 		for (let i = 0; i < dimList.length; i++) {
 			const d = dimList[i];
 			const effMax = scale > 0 && scale !== 1 ? Math.max(1, Math.floor(d.points * scale)) : d.points;
-			const buckets = /** @type {Map<string, any>} */ (floorBuckets.get(d.name));
+			const buckets = floorBuckets.get(d.name);
 			let entry = buckets.get(keys[i]);
-			if (entry !== undefined) {
-				buckets.delete(keys[i]);
-			} else {
-				entry = { points: effMax, resetAt: nowMs + d.interval, bannedUntil: 0 };
+			if (entry === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				entry = { points: effMax, resetAt: nowMs + d.interval, bannedUntil: wait > 0 ? nowMs + wait : 0 };
 			}
-			buckets.set(keys[i], entry);
-			if (buckets.size > FLOOR_MAX_ENTRIES) {
-				buckets.delete(buckets.keys().next().value);
-			}
+			buckets.touch(keys[i], entry, nowMs);
 			if (entry.bannedUntil <= nowMs && entry.resetAt <= nowMs) {
 				entry.points = effMax;
 				entry.resetAt = nowMs + d.interval;
@@ -503,6 +511,7 @@ export function createCompositeRateLimit(client, options) {
 			const td = dimList[tripped - 1];
 			if (td.blockDuration > 0 && t.bannedUntil <= nowMs) {
 				t.bannedUntil = nowMs + td.blockDuration;
+				floorBuckets.get(td.name).protect(keys[tripped - 1], t);
 			}
 			for (let i = 0; i < dimList.length; i++) {
 				remaining[dimList[i].name] = states[i].bannedUntil > nowMs ? 0 : Math.max(0, states[i].points);
@@ -531,11 +540,12 @@ export function createCompositeRateLimit(client, options) {
 		for (let i = 0; i < dimList.length; i++) {
 			const d = dimList[i];
 			const effMax = scale > 0 && scale !== 1 ? Math.max(1, Math.floor(d.points * scale)) : d.points;
-			const buckets = /** @type {Map<string, any>} */ (floorBuckets.get(d.name));
+			const buckets = floorBuckets.get(d.name);
 			const stored = buckets.get(keys[i]);
 			let points, resetAt, bannedUntil;
 			if (stored === undefined) {
-				points = effMax; resetAt = nowMs + d.interval; bannedUntil = 0;
+				const wait = buckets.retryMs(nowMs);
+				points = effMax; resetAt = nowMs + d.interval; bannedUntil = wait > 0 ? nowMs + wait : 0;
 			} else {
 				points = stored.points; resetAt = stored.resetAt; bannedUntil = stored.bannedUntil;
 			}
@@ -583,8 +593,7 @@ export function createCompositeRateLimit(client, options) {
 			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
 				throw new Error('redis composite ratelimit: cost must be a positive integer');
 			}
-			const tenantId = tenant ? tenant(ws) : null;
-			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d, ws)));
+			const keys = requestBucketKeys(ws);
 
 			let verdict;
 			try {
@@ -636,8 +645,7 @@ export function createCompositeRateLimit(client, options) {
 			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
 				throw new Error('redis composite ratelimit: cost must be a positive integer');
 			}
-			const tenantId = tenant ? tenant(ws) : null;
-			const keys = dimList.map((d) => dimBucketKey(tenantId, d.name, resolveDimKey(d, ws)));
+			const keys = requestBucketKeys(ws);
 			try {
 				const argv = [dimList.length, cost, emergencyScale.current()];
 				for (const d of dimList) argv.push(d.points, d.interval, d.blockDuration);
@@ -740,7 +748,7 @@ export function createCompositeRateLimit(client, options) {
 				throw new Error('redis composite ratelimit: clear tenant id must not be empty - call clear() with no argument to clear every tenant');
 			}
 			const pattern = tenantId
-				? client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':*')
+				? client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId).replace(/[\\*?\[\]]/g, '\\$&') + ':*')
 				: client.key(SCRIPT_VERSION + ':ratelimitc:*');
 			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		},

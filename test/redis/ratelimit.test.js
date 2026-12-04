@@ -457,7 +457,7 @@ describe('redis ratelimit', () => {
 				expect((await rl.peek(mockWs({ key: '\0no-key' }))).allowed).toBe(true);
 				expect((await rl.peek(mockWs({ key: undefined }))).allowed).toBe(false);
 				await rl.unban(null);
-				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(true);
+				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(false);
 				// Literal string admin ops never touch the no-key bucket.
 				await rl.reset(null);
 				await rl.ban('\0no-key', 60000);
@@ -517,19 +517,21 @@ describe('redis ratelimit', () => {
 
 			// Numbers/bigints/booleans share the bucket of their string form across consume and admin ops.
 			const rl = createRateLimit(client, {
-				points: 1, interval: 60000,
+				points: 2, interval: 60000,
 				keyBy: (ws) => ws.getUserData().key,
 				tenant: (ws) => ws.getUserData().tenant
 			});
-			await rl.consume(mockWs({ key: 42, tenant: 'acme' }));
+			await rl.consume(mockWs({ key: 42, tenant: 'acme' }), 2);
 			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(false);
 			await rl.reset(42n, 'acme');
 			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(true);
+			await rl.consume(mockWs({ key: '42', tenant: 'acme' }));
 			await rl.ban(42, 60000, 'acme');
 			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(false);
 			await rl.unban(42, 'acme');
 			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(true);
 			// Tenant-scoped null admin ops affect only that tenant's no-key bucket.
+			await rl.consume(mockWs({ key: null, tenant: 'acme' }));
 			await rl.ban(null, 60000, 'acme');
 			expect((await rl.peek(mockWs({ key: undefined, tenant: 'acme' }))).allowed).toBe(false);
 			expect((await rl.peek(mockWs({ key: undefined, tenant: 'other' }))).allowed).toBe(true);

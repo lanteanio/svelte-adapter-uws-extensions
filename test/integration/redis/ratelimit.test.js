@@ -58,6 +58,30 @@ describe('redis ratelimit (integration)', () => {
 
 	ratelimitIdentityContract(() => client);
 
+	it('separates composite lone surrogates from replacement characters on the UTF-8 backend', async () => {
+		const replacement = '\uFFFD';
+		const surrogate = '\uD800';
+		const limiter = createCompositeRateLimit(client, {
+			tenant: ws => ws.getUserData().tenant,
+			dimensions: {
+				account: { points: 1, interval: 60000, keyBy: ws => ws.getUserData().account },
+				ip: { points: 10, interval: 60000, keyBy: 'ip' }
+			}
+		});
+		const form = (tenant, account) => fakeWs({ tenant, account, ip: '192.0.2.1' });
+		const legacyKey = client.key(`v1:ratelimitc:{t:${replacement}}:account\0${replacement}`);
+		const now = Date.now();
+		await client.redis.hset(legacyKey, 'points', 0, 'resetAt', now + 60000, 'bannedUntil', now + 60000);
+		await expect(limiter.peek(form(replacement, replacement))).resolves.toMatchObject({ allowed: false });
+		await expect(limiter.consume(form(replacement, surrogate))).resolves.toMatchObject({ allowed: true });
+		await expect(limiter.consume(form(surrogate, replacement))).resolves.toMatchObject({ allowed: true });
+		await limiter.reset('account', surrogate, replacement);
+		await expect(limiter.peek(form(replacement, surrogate))).resolves.toMatchObject({ allowed: true });
+		await limiter.clear(surrogate);
+		await expect(limiter.peek(form(surrogate, replacement))).resolves.toMatchObject({ allowed: true });
+		await expect(limiter.peek(form(replacement, replacement))).resolves.toMatchObject({ allowed: false });
+	});
+
 	it('starts separate literal and keyless buckets when upgrading the single limiter', async () => {
 		const limiter = createRateLimit(client, { points: 2, interval: 60000, keyBy: ws => ws.getUserData().key });
 		const formerSentinel = '\0no-key';
@@ -272,6 +296,7 @@ describe('redis ratelimit (integration)', () => {
 		it('unban allows consume again', async () => {
 			const limiter = createRateLimit(client, { points: 5, interval: 60_000 });
 			const ws = fakeWs({ ip: '7.7.7.7' });
+			await limiter.consume(ws);
 			await limiter.ban('7.7.7.7', 60_000);
 			expect((await limiter.consume(ws)).allowed).toBe(false);
 			await limiter.unban('7.7.7.7');
@@ -281,12 +306,41 @@ describe('redis ratelimit (integration)', () => {
 		it('ban expires naturally after blockDuration', async () => {
 			const limiter = createRateLimit(client, { points: 5, interval: 60_000 });
 			const ws = fakeWs({ ip: '8.8.8.8' });
+			await limiter.consume(ws);
 			await limiter.ban('8.8.8.8', 800);
 			expect((await limiter.consume(ws)).allowed).toBe(false);
 			// The ban deadline is stamped from Redis TIME, so wait it out on
 			// Redis's OWN clock - immune to host/VM clock drift.
 			await waitRedisMs(client, 1000);
 			expect((await limiter.consume(ws)).allowed).toBe(true);
+		});
+
+		it.each(['window', 'sliding', 'gcra', 'composite'])('keeps %s allowance state across manual bans', async (refill) => {
+			const sliding = refill === 'sliding';
+			const composite = refill === 'composite';
+			const interval = 3_600_000;
+			const limiter = composite
+				? createCompositeRateLimit(client, { dimensions: {
+					ip: { points: 1, interval, keyBy: 'ip' }, lane: { points: 2, interval, keyBy: () => 'control' }
+				} })
+				: createRateLimit(client, { points: 1, interval, refill });
+			const spent = '192.0.2.19', fresh = '192.0.2.20';
+			const spentWs = fakeWs({ ip: spent }), freshWs = fakeWs({ ip: fresh });
+			const prefix = sliding ? 'v2:ratelimits:' : refill === 'gcra' ? 'v2:ratelimitg:' : 'v2:ratelimit:';
+			const redisKey = ip => client.key(composite ? 'v1:ratelimitc:{t:}:ip\0' + ip : prefix + JSON.stringify([null, ip]));
+			const name = ip => composite ? ['ip', ip] : [ip];
+
+			await expect(limiter.consume(spentWs)).resolves.toMatchObject({ allowed: true });
+			expect(await client.redis.pttl(redisKey(spent))).toBeGreaterThan(interval - 1000);
+			await limiter.ban(...name(spent), 1000);
+			expect(await client.redis.pttl(redisKey(spent))).toBeGreaterThan(interval - 1000);
+			await limiter.unban(...name(spent));
+			await expect(limiter.peek(spentWs)).resolves.toMatchObject({ allowed: false });
+
+			await limiter.ban(...name(fresh), 1000);
+			expect(await client.redis.pttl(redisKey(fresh))).toBeGreaterThan(interval - 1000);
+			await limiter.unban(...name(fresh));
+			await expect(limiter.peek(freshWs)).resolves.toMatchObject({ allowed: false });
 		});
 	});
 

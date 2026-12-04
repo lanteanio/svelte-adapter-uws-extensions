@@ -95,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis alarm scripts report store errors as Redis replies such as `ERR redis alarm store: inconsistent generation authority`, without a Lua script location in the message.
 - Redis connection and Cluster listeners receive redacted backend errors without modifying the original error objects emitted by applications.
 - `createConnectionRegistry()` recognizes the `identifyIdentity` option, and `createTaskRunner()` recognizes `forgetIdentity`, without warning that these supported options are unknown.
+- Redis rate limiter floors keep active bans when evicting old buckets. Manual bans preserve longer Redis expirations and start an unseen bucket with no allowance.
+- Redis composite rate limiting preserves distinct buckets for lone surrogates and the Unicode replacement character. Well-formed strings retain their Redis keys.
 - The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.
 - Redis aggregate generation stores refuse topic names with lone surrogates, preserving distinct markers in UTF-8. PostgreSQL aggregate generation stores report interrupted synchronous replication as an unconfirmed commit.
 - Replicated Redis replay closes its writer connection when WAIT misses the client deadline. Later batches start on a fresh connection, including when `replicationTimeoutMs` is `0`.

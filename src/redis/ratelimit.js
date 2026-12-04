@@ -36,12 +36,13 @@ import {
 	validateBanDuration,
 	writeBan
 } from './_ratelimit-key.js';
+import { createFloorBuckets } from './_ratelimit-floor.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
 export { createCompositeRateLimit } from './composite-ratelimit.js';
 
 // Upper bound on in-process floor buckets so a keyed flood during an outage
-// cannot exhaust memory; least-recently-touched entries are evicted first.
+// cannot exhaust memory; least-recently-touched unbanned entries go first.
 const FLOOR_MAX_ENTRIES = 10000;
 
 /**
@@ -71,8 +72,7 @@ const FLOOR_MAX_ENTRIES = 10000;
  * @returns {FloorBucket}
  */
 function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
-	/** @type {Map<string, { points: number, resetAt: number, bannedUntil: number }>} */
-	const buckets = new Map();
+	const buckets = /** @type {ReturnType<typeof createFloorBuckets<{ points: number, resetAt: number, bannedUntil: number }>>} */ (createFloorBuckets(FLOOR_MAX_ENTRIES));
 	function effMaxNow() {
 		const scale = getScale ? getScale() : 1;
 		return scale > 0 && scale !== 1 ? Math.max(1, Math.floor(maxPoints * scale)) : maxPoints;
@@ -82,16 +82,12 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 			const nowMs = wallEpoch();
 			const effMax = effMaxNow();
 			let entry = buckets.get(key);
-			if (entry !== undefined) {
-				// Reinsert on touch: insertion order then doubles as LRU order.
-				buckets.delete(key);
-			} else {
+			if (entry === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
 				entry = { points: effMax, resetAt: nowMs + interval, bannedUntil: 0 };
 			}
-			buckets.set(key, entry);
-			if (buckets.size > FLOOR_MAX_ENTRIES) {
-				buckets.delete(buckets.keys().next().value);
-			}
+			buckets.touch(key, entry, nowMs);
 			if (entry.bannedUntil > nowMs) {
 				return { allowed: false, remaining: 0, resetMs: entry.bannedUntil - nowMs };
 			}
@@ -108,6 +104,7 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 			}
 			if (blockDuration > 0) {
 				entry.bannedUntil = nowMs + blockDuration;
+				buckets.protect(key, entry);
 				return { allowed: false, remaining: 0, resetMs: blockDuration };
 			}
 			return { allowed: false, remaining: Math.max(0, entry.points), resetMs: entry.resetAt - nowMs };
@@ -118,6 +115,8 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 			const stored = buckets.get(key);
 			let points, resetAt, bannedUntil;
 			if (stored === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
 				points = effMax; resetAt = nowMs + interval; bannedUntil = 0;
 			} else {
 				points = stored.points; resetAt = stored.resetAt; bannedUntil = stored.bannedUntil;
@@ -152,30 +151,26 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
  * @returns {FloorBucket}
  */
 function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
-	/** @type {Map<string, { curr: number, prev: number, windowStart: number, bannedUntil: number }>} */
-	const buckets = new Map();
+	const buckets = /** @type {ReturnType<typeof createFloorBuckets<{ curr: number, prev: number, windowStart: number, bannedUntil: number }>>} */ (createFloorBuckets(FLOOR_MAX_ENTRIES));
 	function effMaxNow() {
 		const scale = getScale ? getScale() : 1;
 		return scale > 0 && scale !== 1 ? Math.max(1, Math.floor(maxPoints * scale)) : maxPoints;
-	}
-	function evict() {
-		if (buckets.size > FLOOR_MAX_ENTRIES) buckets.delete(buckets.keys().next().value);
 	}
 	return {
 		consume(key, cost) {
 			const nowMs = wallEpoch();
 			const effMax = effMaxNow();
 			const stored = buckets.get(key);
-			if (stored !== undefined) buckets.delete(key);
 			let curr, prev, windowStart, bannedUntil;
 			if (stored === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
 				curr = 0; prev = 0; windowStart = nowMs - (nowMs % interval); bannedUntil = 0;
 			} else {
 				curr = stored.curr; prev = stored.prev; windowStart = stored.windowStart; bannedUntil = stored.bannedUntil;
 			}
 			const entry = { curr, prev, windowStart, bannedUntil };
-			buckets.set(key, entry);
-			evict();
+			buckets.touch(key, entry, nowMs);
 			if (bannedUntil > nowMs) {
 				return { allowed: false, remaining: 0, resetMs: bannedUntil - nowMs };
 			}
@@ -198,6 +193,7 @@ function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
 			if (blockDuration > 0) {
 				bannedUntil = nowMs + blockDuration;
 				entry.curr = curr; entry.prev = prev; entry.windowStart = windowStart; entry.bannedUntil = bannedUntil;
+				buckets.protect(key, entry);
 				return { allowed: false, remaining: 0, resetMs: blockDuration };
 			}
 			entry.curr = curr; entry.prev = prev; entry.windowStart = windowStart; entry.bannedUntil = bannedUntil;
@@ -209,6 +205,8 @@ function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
 			const stored = buckets.get(key);
 			let curr, prev, windowStart, bannedUntil;
 			if (stored === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
 				curr = 0; prev = 0; windowStart = nowMs - (nowMs % interval); bannedUntil = 0;
 			} else {
 				curr = stored.curr; prev = stored.prev; windowStart = stored.windowStart; bannedUntil = stored.bannedUntil;
@@ -250,14 +248,10 @@ function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
  * @returns {FloorBucket}
  */
 function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
-	/** @type {Map<string, { tat: number, bannedUntil: number }>} */
-	const buckets = new Map();
+	const buckets = /** @type {ReturnType<typeof createFloorBuckets<{ tat: number, bannedUntil: number }>>} */ (createFloorBuckets(FLOOR_MAX_ENTRIES));
 	function effMaxNow() {
 		const scale = getScale ? getScale() : 1;
 		return scale > 0 && scale !== 1 ? Math.max(1, Math.floor(maxPoints * scale)) : maxPoints;
-	}
-	function evict() {
-		if (buckets.size > FLOOR_MAX_ENTRIES) buckets.delete(buckets.keys().next().value);
 	}
 	return {
 		consume(key, cost) {
@@ -266,12 +260,14 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 			const emission = interval / effMax;
 			const burst = interval;
 			const stored = buckets.get(key);
-			if (stored !== undefined) buckets.delete(key);
+			if (stored === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
+			}
 			const tat = stored === undefined ? null : stored.tat;
 			let bannedUntil = stored === undefined ? 0 : stored.bannedUntil;
 			const entry = { tat: tat === null ? nowMs : tat, bannedUntil };
-			buckets.set(key, entry);
-			evict();
+			buckets.touch(key, entry, nowMs);
 			if (bannedUntil > nowMs) {
 				return { allowed: false, remaining: 0, resetMs: bannedUntil - nowMs };
 			}
@@ -285,6 +281,7 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 			if (blockDuration > 0) {
 				bannedUntil = nowMs + blockDuration;
 				entry.tat = tatEff; entry.bannedUntil = bannedUntil;
+				buckets.protect(key, entry);
 				return { allowed: false, remaining: 0, resetMs: blockDuration };
 			}
 			entry.tat = tatEff; entry.bannedUntil = bannedUntil;
@@ -296,6 +293,10 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 			const emission = interval / effMax;
 			const burst = interval;
 			const stored = buckets.get(key);
+			if (stored === undefined) {
+				const wait = buckets.retryMs(nowMs);
+				if (wait > 0) return { allowed: false, remaining: 0, resetMs: wait };
+			}
 			const tat = stored === undefined ? null : stored.tat;
 			const bannedUntil = stored === undefined ? 0 : stored.bannedUntil;
 			if (bannedUntil > nowMs) {
@@ -329,7 +330,7 @@ const REFILL_MODES = {
  * @property {number} points - Tokens available per interval. Must be a positive integer.
  * @property {number} interval - Refill interval in milliseconds. Must be positive.
  * @property {number} [blockDuration=0] - Auto-ban duration in ms when exhausted. 0 = no ban.
- * @property {'ip' | 'connection' | ((ws: any) => string | number | null | undefined)} [keyBy='ip'] - Key extraction mode.
+ * @property {'ip' | 'connection' | ((ws: any) => import('./ratelimit.js').RateLimitKey)} [keyBy='ip'] - Key extraction mode.
  *   In 'ip' mode (the default) the bucket key is `userData.remoteAddress`, which the adapter
  *   resolves from ADDRESS_HEADER / XFF_DEPTH. Behind an address-rewriting proxy (docker
  *   userland-proxy, an L4 load balancer, a non-XFF proxy) with ADDRESS_HEADER unset, every
@@ -383,9 +384,9 @@ const REFILL_MODES = {
  * @property {(ws: any, cost?: number) => Promise<ConsumeResult>} peek - Read-only: the verdict
  *   a consume(ws, cost) WOULD return, without spending, initializing the bucket, or moving the
  *   allowed/denied counters.
- * @property {(key: string, tenant?: string | null) => Promise<void>} reset
- * @property {(key: string, duration?: number, tenant?: string | null) => Promise<void>} ban
- * @property {(key: string, tenant?: string | null) => Promise<void>} unban
+ * @property {(key: import('./ratelimit.js').RateLimitAdminKey, tenant?: string | null) => Promise<void>} reset
+ * @property {(key: import('./ratelimit.js').RateLimitAdminKey, duration?: number, tenant?: string | null) => Promise<void>} ban
+ * @property {(key: import('./ratelimit.js').RateLimitAdminKey, tenant?: string | null) => Promise<void>} unban
  * @property {(tenant?: string | null) => Promise<void>} clear
  */
 
@@ -585,10 +586,10 @@ export function createRateLimit(client, options) {
 		return 'unknown';
 	}
 
-	function normalizePrincipalTenant(tenantId) {
+	function normalizePrincipalTenant(tenantId, source = 'from the `tenant` option or the attribution') {
 		if (tenantId == null || tenantId === '') return null;
 		if (typeof tenantId !== 'string') {
-			throw new TypeError(`redis ratelimit: tenant id must be a string without NUL, or none - got a value of type ${typeof tenantId}`);
+			throw new TypeError(`redis ratelimit: the tenant id ${source} must be a string without NUL, or none - got a value of type ${typeof tenantId}`);
 		}
 		if (tenantId.indexOf('\0') !== -1) {
 			throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
@@ -605,18 +606,33 @@ export function createRateLimit(client, options) {
 	}
 
 	function bucketKey(principal, tenantId) {
+		const scope = normalizePrincipalTenant(tenantId);
 		if (budget === 'tenant') {
-			if (typeof tenantId !== 'string' || tenantId.length === 0) {
-				throw new Error("redis ratelimit: budget 'tenant' requires a non-empty tenant id from attribution or the tenant resolver; admin operations require their tenant id argument");
+			if (scope === null) {
+				throw new Error(
+					"redis ratelimit: budget 'tenant' needs a tenant id for every connection, and this one has none. " +
+					'Set the `tenant` option, or export `attribution(user)` (returning a tenantId) from the ' +
+					"WebSocket handler module so the adapter attributes the connection at open. Without either, " +
+					"the config can only describe one global bucket, which budget 'tenant' does not mean."
+				);
 			}
-			if (tenantId.includes('\0')) throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
-			return client.key(bucketPrefix + tenantId);
+			return client.key(bucketPrefix + scope);
 		}
-		return principalBucketKey(normalizePrincipalTenant(tenantId), principal);
+		return principalBucketKey(scope, principal);
 	}
 
 	function adminBucketKey(key, tenantId, op) {
-		if (budget === 'tenant') return bucketKey('', tenantId);
+		if (budget === 'tenant') {
+			const scope = normalizePrincipalTenant(tenantId, 'passed to ' + op);
+			if (scope === null) {
+				throw new Error(
+					"redis ratelimit: budget 'tenant' keeps one bucket per tenant, so reset/ban/unban " +
+					'address it by the tenantId argument (the key argument is not read in this mode). ' +
+					'Pass the tenant id to name the bucket to act on.'
+				);
+			}
+			return client.key(bucketPrefix + scope);
+		}
 		const principal = typeof key === 'string'
 			? key
 			: customKeyPrincipal(key, `redis ratelimit: ${op} takes a key that is`);
@@ -735,10 +751,10 @@ export function createRateLimit(client, options) {
 		 * @returns {Promise<number>} buckets removed (0 or 1)
 		 */
 		async purgeUser(tenantId, userId) {
+			const scope = normalizePrincipalTenant(tenantId, 'passed to purgeUser');
 			// A tenant aggregate contains no user-owned state; erasing a user
 			// must not restore the allowance for every other principal.
 			if (budget === 'tenant') return 0;
-			const scope = normalizePrincipalTenant(tenantId);
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			const bk = principalBucketKey(scope, userId);
 			const removed = await withBreaker(b, () => redis.del(bk));
@@ -752,7 +768,7 @@ export function createRateLimit(client, options) {
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
 			const bk = adminBucketKey(key, tenantId, 'ban');
-			await writeBan(redis, b, bk, dur, points, interval, 'redis ratelimit');
+			await writeBan(redis, b, bk, dur, points, interval, 'redis ratelimit', refill);
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
 		},
 

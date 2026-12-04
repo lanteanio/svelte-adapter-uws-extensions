@@ -24,6 +24,8 @@ Every item lists the **symptom** you will actually see and the **action**.
 
 **Action:** `createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Keyless allowances and bans start fresh, as do the single limiter's literal `'\0no-key'` bucket and composite buckets for NUL-leading strings. Upgraded workers use distinct Redis keys for these cases, including during a rolling upgrade. Ordinary string buckets retain their state. The old keys are no longer used. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
 
+Composite rate limiters now encode keys and tenant IDs containing lone surrogates separately from well-formed Unicode. These buckets start fresh. Previously merged counters and bans remain under the literal Unicode replacement character, where Redis stored them. Avoid sending keys or tenant IDs containing lone surrogates to a mixed-version fleet. Reapply any active bans for those identities after the fleet upgrades.
+
 ## PostgreSQL notify advisory gapTopics
 
 **Symptom:** `createNotifyBridge(pg, { channel, multiListener: 'advisory', lockId })` throws `notify bridge: gapTopics is required when multiListener is 'advisory'` at construction.
