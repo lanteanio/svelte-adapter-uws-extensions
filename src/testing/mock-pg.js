@@ -386,9 +386,11 @@ export function mockPgClient(options = {}) {
 			const selected = [...seqCounters.keys()].filter(topic => topic > values[0]).sort().slice(0, 32).map(topic => ({ topic }));
 			return { rows: selected, rowCount: selected.length };
 		}
-		if (sql.startsWith('SELECT seq FROM') && sql.includes('OFFSET $2 LIMIT 1')) {
-			const row = rows.filter(row => row.topic === values[0]).sort((a, b) => b.seq - a.seq)[Number(values[1])];
-			return { rows: row ? [{ seq: row.seq }] : [], rowCount: row ? 1 : 0 };
+		if (sql.startsWith('SELECT s.epoch, r.seq FROM') && sql.includes('OFFSET $2 LIMIT 1')) {
+			const [topic, offset] = values;
+			const row = rows.filter(row => row.topic === topic).sort((a, b) => b.seq - a.seq)[Number(offset)];
+			const epoch = epochCounters.get(topic);
+			return { rows: row && epoch != null ? [{ epoch: String(epoch), seq: row.seq }] : [], rowCount: row && epoch != null ? 1 : 0 };
 		}
 
 		// LISTEN / UNLISTEN: register or drop this dedicated client on a
@@ -1226,9 +1228,10 @@ export function mockPgClient(options = {}) {
 			rows = rows.filter(row => !selected.has(row));
 			return { rows: [], rowCount: eligible.length };
 		}
-		if (sql.startsWith('WITH locked AS MATERIALIZED (') && sql.includes('removed_replay AS (')) {
+		if ((sql.startsWith('WITH locked AS MATERIALIZED (') || sql.startsWith('WITH caller_topics AS MATERIALIZED (')) && sql.includes('removed_replay AS (')) {
 			if (sql.includes('r.seq <= $2')) {
 				const topic = values[0];
+				if (Number(values[3]) !== epochCounters.get(topic)) return { rows: [], rowCount: 0 };
 				const cutoff = Number(values[1]);
 				const limit = Number(values[2]);
 				const eligible = rows.filter(row => row.topic === topic && row.seq <= cutoff)
@@ -1263,7 +1266,7 @@ export function mockPgClient(options = {}) {
 				return { rows: [{ removed: String(count) }], rowCount: 1 };
 			}
 		}
-		if (sql.includes('WITH owner AS') && sql.includes('caller_floor')) {
+		if (sql.includes('WITH owner AS') && sql.includes('caller_floor IS NOT NULL')) {
 			const [topic, size] = values;
 			if (!callerFloors.has(topic)) return { rows: [], rowCount: 0 };
 			const expired = rows.filter(row => row.topic === topic).sort((a, b) => b.seq - a.seq).slice(size);
@@ -1586,6 +1589,9 @@ export function mockPgClient(options = {}) {
 		// Seq-based inline trim: DELETE WHERE topic = $1 AND seq <= $2
 		if (sql.includes('DELETE FROM') && sql.includes('seq <=') && !sql.includes('OFFSET') && !sql.includes('cutoff_seq')) {
 			const topic = values[0];
+			if (sql.includes('epoch = $3') && (values[2] == null || Number(values[2]) !== epochCounters.get(topic) || callerFloors.has(topic))) {
+				return { rows: [], rowCount: 0 };
+			}
 			const cutoffSeq = parseInt(values[1], 10);
 			const before = rows.length;
 			rows = rows.filter((r) => r.topic !== topic || r.seq > cutoffSeq);

@@ -306,6 +306,46 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('seq-based trim', () => {
+		it.each(['single', 'batch'])('does not let a delayed %s trim delete a replacement generation', async kind => {
+			const reachedTrim = Promise.withResolvers();
+			const resume = Promise.withResolvers();
+			const delayed = {
+				...client,
+				async query(statement, ...args) {
+					if (statement?.name === 'replay_trim_' + TABLE) {
+						reachedTrim.resolve();
+						await resume.promise;
+					}
+					return client.query(statement, ...args);
+				}
+			};
+			const original = createReplay(delayed, { table: TABLE, size: 2, cleanupInterval: 0 });
+			let publish;
+			try {
+				for (let i = 0; i < 2; i++) await original.publish(platform, 'chat', 'old', i);
+				const previous = await original.currentEpoch('chat');
+				publish = kind === 'single'
+					? original.publish(platform, 'chat', 'old', 2)
+					: original.publishBatch(platform, [{ topic: 'chat', event: 'old', data: 2 }, { topic: 'chat', event: 'old', data: 3 }]);
+				await Promise.race([reachedTrim.promise, publish.then(() => { throw new Error('publish did not issue a trim'); })]);
+				await replay.clearTopic('chat');
+				await replay.publish(platform, 'chat', 'new', 10);
+				await replay.publish(platform, 'chat', 'new', 20);
+				const current = await replay.currentEpoch('chat');
+				expect(current).not.toBe(previous);
+				resume.resolve();
+				await publish;
+				expect(await replay.read('chat', 0, current)).toEqual({
+					seq: 2, epoch: current, complete: true,
+					events: [{ topic: 'chat', event: 'new', data: 10, seq: 1 }, { topic: 'chat', event: 'new', data: 20, seq: 2 }]
+				});
+			} finally {
+				resume.resolve();
+				await publish;
+				original.destroy();
+			}
+		});
+
 		it('caps buffer at maxSize after sequential publishes', async () => {
 			for (let i = 1; i <= 7; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });

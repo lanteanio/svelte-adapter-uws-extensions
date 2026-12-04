@@ -594,20 +594,19 @@ export function createReplay(client, options = {}) {
 	// publish path -- the periodic cleanup will catch any excess rows later.
 	// Shared by publish and publishBatch so both reuse one prepared statement
 	// (same name requires byte-identical text).
-	async function trimTopicTo(topic, cutoff) {
+	async function trimTopicTo(topic, cutoff, epoch) {
 		try {
 			await client.query({
 				name: 'replay_trim_' + table,
-				text: `WITH stale AS (
-					SELECT ${pkCol} FROM ${table}
-					 WHERE topic = $1
-					   AND seq <= $2
-					   AND EXISTS (SELECT 1 FROM ${seqTable} WHERE topic = $1 AND caller_floor IS NULL)
-					 ORDER BY seq
-					 FOR UPDATE SKIP LOCKED
+				text: `WITH owner AS MATERIALIZED (
+					SELECT topic FROM ${seqTable} WHERE topic = $1 AND epoch = $3 AND caller_floor IS NULL
+					 FOR KEY SHARE SKIP LOCKED
+				), stale AS (
+					SELECT r.${pkCol} FROM ${table} r JOIN owner o ON o.topic = r.topic
+					 WHERE r.seq <= $2 ORDER BY r.seq FOR UPDATE OF r SKIP LOCKED
 				)
 				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
-				values: [topic, cutoff]
+				values: [topic, cutoff, epoch]
 			});
 		} catch {
 			// Non-fatal: the next successful publish re-trims with a
@@ -737,8 +736,8 @@ export function createReplay(client, options = {}) {
 
 			if (given !== undefined) {
 				await trimCallerTopic(topic);
-			} else if (given === undefined && seq > maxSize) {
-				await trimTopicTo(topic, seq - maxSize);
+			} else if (seq > maxSize) {
+				await trimTopicTo(topic, seq - maxSize, res.rows[0].epoch);
 			}
 
 			// Thread the authoritative CTE seq onto the live frame so a resuming
@@ -887,9 +886,10 @@ export function createReplay(client, options = {}) {
 				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? { seq } : UNSEQUENCED_PUBLISH };
 			}
 
-			for (const [topic, high] of highs) {
+			for (const { topic, epoch } of res.rows) {
+				const high = highs.get(topic);
 				if (high > maxSize) {
-					await trimTopicTo(topic, high - maxSize);
+					await trimTopicTo(topic, high - maxSize, epoch);
 				}
 			}
 
