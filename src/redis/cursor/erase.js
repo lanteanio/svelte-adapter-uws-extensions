@@ -7,28 +7,44 @@ export const ERASE_FIELD = '\0cursor.erase:';
 // write but before Redis executes it or before the relay reaches this worker.
 export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
-local stored, fields = 0, {}
-for i = 3, #ARGV, 3 do
-  local field = ARGV[i]
-  local marker = redis.call('HGET', KEYS[1], ARGV[1] .. field)
-  local accept = not marker
-  if marker then
-    local ok, receipt = pcall(cjson.decode, marker)
-    local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
-    local activation = tonumber(ARGV[i + 1])
-    accept = erased and activation and activation > erased
+local stored = 0
+for first = 3, #ARGV, 256 do
+  local last = math.min(first + 255, #ARGV)
+  local markers = {}
+  for i = first, last, 2 do markers[#markers + 1] = ARGV[1] .. ARGV[i] end
+  local receipts = redis.call('HMGET', KEYS[1], unpack(markers))
+  local hasReceipt = false
+  for _, receipt in ipairs(receipts) do
+    if receipt then hasReceipt = true; break end
   end
-  if accept then
-    fields[#fields + 1] = field
-    fields[#fields + 1] = ARGV[i + 2]
-    stored = stored + 1
-    if #fields == 256 then
+  if not hasReceipt then
+    redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
+    stored = stored + #markers
+  else
+    local fields = {}
+    for j, marker in ipairs(receipts) do
+      local i = first + (j - 1) * 2
+      local accept = not marker
+      if marker then
+        local ok, receipt = pcall(cjson.decode, marker)
+        local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
+        if erased then
+          local valid, entry = pcall(cjson.decode, ARGV[i + 1])
+          local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
+          accept = activation and activation > erased
+        end
+      end
+      if accept then
+        fields[#fields + 1] = ARGV[i]
+        fields[#fields + 1] = ARGV[i + 1]
+      end
+    end
+    if #fields > 0 then
       redis.call('HSET', KEYS[1], unpack(fields))
-      fields = {}
+      stored = stored + #fields / 2
     end
   end
 end
-if #fields > 0 then redis.call('HSET', KEYS[1], unpack(fields)) end
 if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return stored
 `;

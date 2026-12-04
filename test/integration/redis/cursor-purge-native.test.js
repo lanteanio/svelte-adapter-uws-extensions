@@ -113,6 +113,21 @@ it('keeps the cursor erased when a submitted snapshot arrives after a peer purge
 	}
 });
 
+it('fences mixed snapshot chunks against both current and legacy receipts', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{receipts}');
+	const now = Date.now();
+	const value = JSON.stringify({ user: 'mover', activation: 3, data: { x: 4 }, ts: now });
+	const rows = Array.from({ length: 130 }, (_, i) => ['field:' + i, value]).flat();
+	await client.redis.hset(hash,
+		ERASE_FIELD + 'field:0', JSON.stringify({ state: 'done', ts: String(now) }),
+		ERASE_FIELD + 'field:127', JSON.stringify({ state: 'done', activation: '3', ts: String(now) }),
+		ERASE_FIELD + 'field:128', JSON.stringify({ state: 'done', activation: '2', ts: String(now) }));
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD, 60, ...rows)).toBe(128);
+	expect(await client.redis.hmget(hash, 'field:0', 'field:1', 'field:127', 'field:128', 'field:129'))
+		.toEqual([null, value, null, value, value]);
+});
+
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const topic = 'receipt', field = 'fixture:1', key = client.key('cursor:{' + topic + '}');

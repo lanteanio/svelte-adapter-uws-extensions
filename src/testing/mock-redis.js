@@ -1215,19 +1215,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (script.includes('-- CURSOR_SNAPSHOT_V1')) {
 					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 					const [key, prefix, ttl] = args;
-				const fields = [];
-				for (let i = 3; i < args.length; i += 3) {
-					const field = args[i];
-					const marker = commands.hget(key, prefix + field);
-					if (marker !== null) {
-						let erased;
-						try { erased = JSON.parse(marker)?.activation; } catch { continue; }
-						if (erased == null || erased === '' || !(Number(args[i + 1]) > Number(erased))) continue;
+					const fields = [];
+					for (let i = 3; i < args.length; i += 2) {
+						const field = args[i], value = args[i + 1];
+						const marker = commands.hget(key, prefix + field);
+						if (marker !== null) {
+							let erased, activation;
+							try { erased = JSON.parse(marker)?.activation; activation = JSON.parse(value)?.activation; } catch { continue; }
+							if ((typeof erased !== 'string' && typeof erased !== 'number') || erased === '' || !(activation > Number(erased))) continue;
+						}
+						fields.push(field, value);
 					}
-					fields.push(field, args[i + 2]);
-				}
-				if (fields.length) { commands.hset(key, ...fields); commands.expire(key, Number(ttl)); }
-				return fields.length / 2;
+					if (fields.length) { commands.hset(key, ...fields); commands.expire(key, Number(ttl)); }
+					return fields.length / 2;
 				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);

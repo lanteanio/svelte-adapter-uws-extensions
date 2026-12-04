@@ -385,7 +385,7 @@ export function createRedisIo({
 	// slot has left never lands after a newer one.
 	/** @type {Set<string>} hash keys with a snapshot write in flight */
 	const writing = new Set();
-	const snapshotTopics = new WeakMap();
+	const snapshotOwners = new WeakMap();
 	const writeSnapshots = coalescedByOwner(redis, {
 		key: hashKey,
 		commands(topic, out) {
@@ -398,30 +398,35 @@ export function createRedisIo({
 			// judge liveness against it, and a pending value is current until
 			// it is written.
 			const ts = wallEpoch();
-			const args = [];
+			const command = [evalCachedName(redis, SNAPSHOT_SCRIPT), 1, key, ERASE_FIELD, cursorTtl];
+			const activations = activationOf ? [] : null;
 			for (const [field, entry] of entries) {
-				try { args.push(field, entry.activation ?? '', JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts })); }
+				try {
+					command.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts }));
+					activations?.push(entry.activation);
+				}
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
 			}
-			if (args.length === 0) return;
+			if (command.length === 5) return;
 			writing.add(key);
-			const command = [evalCachedName(redis, SNAPSHOT_SCRIPT), 1, key, ERASE_FIELD, cursorTtl, ...args];
-			if (activationOf) snapshotTopics.set(command, topic);
+			if (activations) snapshotOwners.set(command, { topic, activations });
 			out.push(command);
 		},
 		currentCommand: activationOf ? command => {
-			const topic = snapshotTopics.get(command);
-			let write = 5;
-			for (let read = 5; read < command.length; read += 3) {
-				const field = command[read];
-				const activation = command[read + 1];
+			const { topic, activations } = snapshotOwners.get(command);
+			let kept = 0;
+			for (let i = 0; i < activations.length; i++) {
+				const index = 5 + i * 2;
+				const field = command[index];
+				const activation = activations[i];
 				if (activationOf(topic, field) !== activation) continue;
-				command[write++] = field;
-				command[write++] = activation;
-				command[write++] = command[read + 2];
+				command[5 + kept * 2] = field;
+				command[6 + kept * 2] = command[index + 1];
+				activations[kept++] = activation;
 			}
-			command.length = write;
-			return write > 5;
+			command.length = 5 + kept * 2;
+			activations.length = kept;
+			return kept > 0;
 		} : null,
 		// A write that waited for its owner skips while the breaker is not
 		// healthy; the next flush decides on the values it left pending.
@@ -454,7 +459,7 @@ export function createRedisIo({
 			let value;
 			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 			try {
-				evalCached(redis, SNAPSHOT_SCRIPT, 1, hashKey(topic), ERASE_FIELD, cursorTtl, key, activation ?? '', value)
+				evalCached(redis, SNAPSHOT_SCRIPT, 1, hashKey(topic), ERASE_FIELD, cursorTtl, key, value)
 					.then(() => b?.success(), (err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
 			} catch (err) {
 				inputDropped('redis_failure', 'snapshot_write');
