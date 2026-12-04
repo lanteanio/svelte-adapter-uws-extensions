@@ -1320,9 +1320,10 @@ stored entry too.
 **Action.** Treat `ReplicationTimeoutError` from a retry like the first one:
 retry again later or fail the request. Nothing is published twice; the entry
 and its seq stay as stored. The retry runs `INCRBY` (by 0) on the seq key, so a
-Redis ACL user restricted by command needs `+incrby`. Each store created with
-`durability: 'replicated'` also opens one Redis connection of its own; count it
-against `maxclients`.
+Redis ACL user restricted by command needs `+incrby`. On a Cluster it also needs
+`+asking` when a write goes to an importing primary during a slot move. Each
+replicated store opens its own Redis connection (one per primary on a Cluster).
+Count these against `maxclients`.
 
 ### Replay answers only held topics under the wire-subscribe gate
 

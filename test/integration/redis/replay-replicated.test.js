@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createReplay, ReplicationTimeoutError } from '../../../src/redis/replay.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import Redis from 'ioredis';
 
 const OPTIONS = { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 100 };
 
@@ -20,6 +21,47 @@ async function incrbyCalls(client) {
 	for (const node of nodes) calls += Number((await node.info('commandstats')).match(/cmdstat_incrby:calls=(\d+)/)?.[1] ?? 0);
 	return calls;
 }
+
+if (!isClusterBackend()) it('replaces a writer connection after its WAIT deadline', async () => {
+	const base = createBackendClient({ keyPrefix: 'inttest-wait-deadline:' });
+	const owned = [];
+	const client = {
+		...base,
+		duplicate(options) {
+			// Use a raw connection so a preemptive socket timeout cannot end WAIT.
+			const conn = new Redis({ ...base.redis.options, ...options, enableOfflineQueue: true, socketTimeout: undefined });
+			owned.push(conn);
+			return conn;
+		}
+	};
+	const replay = createReplay(client, { ...OPTIONS, replicationTimeoutMs: 0, ttl: 30 });
+	const platform = mockPlatform();
+	const publish = n => replay.publish(platform, 'board', 'event', { n }).then(() => null, error => error);
+	try {
+		await resetBackendKeys(base);
+		// Establish the topic separately so the first replicated pipeline
+		// contains an append, without a generation-creation probe beforehand.
+		await createReplay(base, { ttl: 30 }).publish(mockPlatform(), 'board', 'event', { warm: true });
+		let firstError;
+		const first = publish(1).then(error => { firstError = error; return error; });
+		await expect.poll(() => {
+			if (firstError) throw firstError;
+			return replay.seq('board');
+		}, { timeout: 3000 }).toBe(2);
+		const second = publish(2);
+		expect(await first).toMatchObject({ message: 'Command timed out' });
+		await expect.poll(() => replay.seq('board'), { timeout: 3000 }).toBe(3);
+		expect(owned).toHaveLength(2);
+		await expect.poll(() => owned[0].status).toBe('end');
+		expect(await second).toMatchObject({ message: 'Command timed out' });
+		expect((await replay.since('board', 1)).map(event => event.data)).toEqual([{ n: 1 }, { n: 2 }]);
+		expect(platform.published).toHaveLength(0);
+	} finally {
+		for (const conn of owned) conn.disconnect();
+		await resetBackendKeys(base).catch(() => {});
+		await base.quit();
+	}
+}, 20000);
 
 describe.each([
 	['sorted-set', {}],

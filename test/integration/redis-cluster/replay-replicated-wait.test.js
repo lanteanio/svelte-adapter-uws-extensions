@@ -244,6 +244,41 @@ describe.each([
 	}
 
 	if (name === 'sorted-set') {
+		it('hands CLUSTERDOWN from ioredis to the writer for a new pipeline', async () => {
+			const cluster = clusterClient();
+			const probe = clusterReplayClient(cluster);
+			const duplicate = cluster.duplicate.bind(cluster);
+			let pipelines = 0;
+			let inject = false;
+			const refused = [];
+			cluster.duplicate = (...args) => {
+				const owned = duplicate(...args);
+				const pipeline = owned.pipeline.bind(owned);
+				owned.pipeline = (...parts) => { pipelines++; return pipeline(...parts); };
+				const sendCommand = owned.sendCommand.bind(owned);
+				owned.sendCommand = (command, stream, route) => {
+					if (inject && stream?.isPipeline && refused.length < 2) {
+						refused.push(command.name);
+						command.reject(new Error('CLUSTERDOWN The cluster is down'));
+						return command.promise;
+					}
+					return sendCommand(command, stream, route);
+				};
+				return owned;
+			};
+			try {
+				const store = createReplay(probe, { ...storage, durability: 'replicated', replicationTimeoutMs: TIMEOUT_MS });
+				const topic = name + '-cluster-down', local = mockPlatform();
+				await store.publish(local, topic, 'event', { warm: true });
+				const before = await store.seq(topic), oldPipelines = pipelines;
+				inject = true;
+				await store.publish(local, topic, 'event', { recovered: true });
+				expect(refused).toEqual(['evalsha', 'wait']);
+				expect(pipelines - oldPipelines).toBe(2);
+				expect((await store.since(topic, before)).map(event => event.data)).toEqual([{ recovered: true }]);
+			} finally { await probe.quit(); }
+		});
+
 		// Last in this block: it moves the topic's slot to another master for good.
 		it('follows an ASK redirect while the topic slot moves to another master', async () => {
 			const [src, dst] = masters;

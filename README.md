@@ -703,7 +703,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
 | `minReplicas` | `1` | Minimum replicas that must ack (only with `durability: 'replicated'`). |
-| `replicationTimeoutMs` | `1000` | Per-publish replication timeout in ms. `0` disables the Redis WAIT timeout; the store's replication connection still gives up `replicationTimeoutMs` plus 5 seconds after a write. |
+| `replicationTimeoutMs` | `1000` | Replication timeout in ms. `0` waits indefinitely at Redis. The store closes its writer connection if the reply misses the client deadline of `replicationTimeoutMs` plus 5 seconds. |
 
 #### Stream backend
 
@@ -793,13 +793,13 @@ try {
 } catch (err) {
   if (err instanceof ReplicationTimeoutError) {
     // err.ack, err.minReplicas, err.timeoutMs available for logging
-    // Caller decides: retry, fail the request, or accept best-effort
+    // The entry can already be stored. Use stream publishIdempotent for retryable writes.
   }
   throw err;
 }
 ```
 
-The data is in the buffer on the master regardless of the WAIT outcome - other instances doing `replay()` will still see it. Only the local broadcast is suppressed when the durability signal fails. WAIT command-level errors (network/protocol) bubble up as the original error and DO count as a circuit-breaker failure; an under-acked timeout is a separate signal layer and does NOT trip the breaker. A `publishIdempotent` retry answered from the dedup cache is confirmed the same way and throws `ReplicationTimeoutError` until replicas hold the entry.
+Once the write succeeds, the entry is in the buffer on the master. An ordinary `publish()` retry can append a second entry. For retryable writes, use stream-backed `publishIdempotent` with the same producer and request IDs. A dedup hit still runs WAIT and throws `ReplicationTimeoutError` until enough replicas acknowledge the entry. WAIT command errors count as breaker failures. A response with too few acknowledgements raises `ReplicationTimeoutError` and leaves the breaker healthy.
 
 #### API
 

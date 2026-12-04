@@ -28,6 +28,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { ReplicationTimeoutError } from './replay-helpers.js';
+import { closeConnection } from './redis-subscriber.js';
 
 /** A redirect or a transient Cluster state: the script did not run. */
 const REDIRECT = /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/;
@@ -85,6 +86,11 @@ function reportClientError(error) {
 /** @param {any} err */
 function messageOf(err) {
 	return err && typeof err.message === 'string' ? err.message : '';
+}
+
+/** @param {any} err */
+function commandDeadline(err) {
+	return err?.message === 'Command timed out' || (err?.code === 'OPERATION_TIMEOUT' && err.service === 'redis');
 }
 
 /**
@@ -163,9 +169,23 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	function closeAskConnections() {
 		for (const conn of askConnections.values()) {
-			if (conn.status !== 'end') conn.disconnect();
+			if (conn.status !== 'end') closeConnection(conn);
 		}
 		askConnections.clear();
+	}
+
+	function retireWriterConnection(conn) {
+		// A driver deadline only settles the command promise. Redis may still
+		// be executing WAIT and would hold subsequent writes on that socket.
+		if (own === conn) {
+			own = null;
+			closeAskConnections();
+		} else {
+			for (const [address, node] of askConnections) {
+				if (node === conn) { askConnections.delete(address); break; }
+			}
+		}
+		if (conn.status !== 'end') closeConnection(conn);
 	}
 
 	// A Cluster's node connections take their options from its `redisOptions`,
@@ -333,8 +353,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	async function flush(batch) {
 		let results;
 		let conn;
+		let transport;
 		try {
 			conn = connection();
+			transport = conn;
 			let pipe;
 			let prefix = '';
 			const ask = batch[0].ask;
@@ -349,7 +371,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					enqueue(batch[0], true);
 					return;
 				}
-				pipe = target.node.pipeline();
+				transport = target.node;
+				pipe = transport.pipeline();
 				pipe.asking();
 				prefix = target.prefix;
 			} else {
@@ -365,6 +388,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (!Array.isArray(results)) throw new Error('the pipeline returned no replies');
 			if (ask !== null) results = results.slice(1);
 		} catch (err) {
+			if (transport && commandDeadline(err)) retireWriterConnection(transport);
 			// The slot map moved between grouping and sending; nothing was
 			// written, so group each write again on the new map.
 			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
@@ -380,6 +404,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		}
 		const waitReply = results[batch.length];
 		const waitError = waitReply ? waitReply[0] : new Error('the pipeline returned no WAIT reply');
+		if (waitError && commandDeadline(waitError)) retireWriterConnection(transport);
 		const ack = waitReply && !waitReply[0] ? Number(waitReply[1]) : 0;
 		/** @type {PendingWrite[]} */
 		const again = [];
