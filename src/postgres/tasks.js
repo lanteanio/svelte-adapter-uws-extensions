@@ -126,7 +126,10 @@ class AbandonedTaskAttempt {
  * @property {number} [rowTtl=604800] - Seconds to keep terminal rows (committed/failed) before deletion. Default 7 days.
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {(event: TaskStateChangeEvent) => void | Promise<void>} [onStateChange] - Local-worker callback fired AFTER each state-machine transition commits. The runner owns every transition; this callback is the in-process observer for UIs / metrics / logs without standing up `postgres/notify`. Errors thrown from the callback (or rejected promises) are caught and logged; they do NOT roll back the state machine. Cluster-wide fan-out is a separate concern - still wants `postgres/notify`.
+ * @property {boolean} [serializeErrorCause=false] - Persist `error.cause` alongside name/message/stack/code on a failed task.
  * @property {boolean} [includeStack=false] - Include stored error `stack` (and saved `cause` when `serializeErrorCause: true`) on `onStateChange` failure events. Off by default so dashboard listeners do not publish diagnostic stacks.
+ * @property {(input: unknown, name: string) => string | null | undefined} [forgetUserId] - Right-to-erasure user id extractor persisted at insert time.
+ * @property {(input: unknown, name: string) => { tenantId: string | null, userId: string } | null | undefined} [forgetIdentity] - Tenant-qualified right-to-erasure extractor; configuring both `forgetUserId` and `forgetIdentity` throws.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker.
  * @property {any} [metrics] - Optional Prometheus metrics registry.
  * @property {object} [platform] - Default structural Platform trace surface for background dispatch and recovery.
