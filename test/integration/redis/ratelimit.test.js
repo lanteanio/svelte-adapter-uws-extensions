@@ -11,7 +11,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createBackendClient, resetBackendKeys, countBackendKeys, isClusterBackend } from '../helpers/backend.js';
-import { waitRedisMs } from '../helpers/backend-clock.js';
+import { redisNowMs, waitRedisMs } from '../helpers/backend-clock.js';
 import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
 import { createUpgradeBucket } from '../../../src/redis/upgrade-bucket.js';
 import { ratelimitIdentityContract } from '../../helpers/ratelimit-identity-contract.js';
@@ -607,44 +607,50 @@ return {1, 0, 0}
 		// releases nothing until its edge and then a whole budget at once, so a
 		// straddling burst admits up to ~2x points; the smooth modes never do.
 		it("window admits more than points across its reset edge (the ~2x boundary burst)", async () => {
-			const lim = createRateLimit(client, { points: 5, interval: 1000 });
+			const lim = createRateLimit(client, { points: 5, interval: 120_000 });
 			const ws = fakeWs({ ip: 'burst-w' });
-			await lim.consume(ws); // starts the window: reset ~1s out, 4 left
-			await waitRedisMs(client, 800); // still window 1
 			let firstHalf = 0;
-			for (let i = 0; i < 4; i++) if ((await lim.consume(ws)).allowed) firstHalf++;
-			await waitRedisMs(client, 400); // past the reset edge
+			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) firstHalf++;
+			expect(firstHalf).toBe(5);
+			expect((await lim.consume(ws)).allowed).toBe(false);
+			// Place the spent bucket on the expired side of the server's clock.
+			const key = client.key('v2:ratelimit:[null,"burst-w"]');
+			await client.redis.hset(key, 'resetAt', Math.floor(await redisNowMs(client)) - 1);
 			let secondHalf = 0;
 			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) secondHalf++;
-			expect(firstHalf).toBe(4);
 			expect(secondHalf).toBe(5);
-			// More than one budget landed in the ~1.2s span straddling the edge.
-			expect(firstHalf + secondHalf).toBeGreaterThan(5);
 		});
 
 		it('sliding does not admit a second full budget mid-window (no boundary burst)', async () => {
-			const lim = createRateLimit(client, { points: 5, interval: 1000, refill: 'sliding' });
+			const interval = 120_000;
+			const lim = createRateLimit(client, { points: 5, interval, refill: 'sliding' });
 			const ws = fakeWs({ ip: 'burst-s' });
 			let a = 0;
 			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) a++;
 			expect(a).toBe(5);
 			expect((await lim.consume(ws)).allowed).toBe(false);
-			await waitRedisMs(client, 550); // about half the previous window has aged out
+			// Observe the Redis TIME script halfway through the successor window.
+			const key = client.key('v2:ratelimits:[null,"burst-s"]');
+			await client.redis.hset(key, 'curr', 0, 'prev', a, 'windowStart', Math.floor(await redisNowMs(client)) - interval / 2);
 			let b = 0;
 			for (let i = 0; i < 5; i++) if ((await lim.consume(ws)).allowed) b++;
-			expect(b).toBeLessThan(5); // never a full second budget in this span
+			expect(b).toBeGreaterThan(0);
+			expect(b).toBeLessThan(a);
 		});
 
 		it('gcra frees roughly one token per interval/points ms (smooth spacing)', async () => {
-			const lim = createRateLimit(client, { points: 4, interval: 1000, refill: 'gcra' }); // emission 250ms
+			const interval = 120_000;
+			const lim = createRateLimit(client, { points: 4, interval, refill: 'gcra' });
 			const ws = fakeWs({ ip: 'space-g' });
 			let a = 0;
 			for (let i = 0; i < 4; i++) if ((await lim.consume(ws)).allowed) a++;
 			expect(a).toBe(4);
 			expect((await lim.consume(ws)).allowed).toBe(false);
-			await waitRedisMs(client, 300); // one emission (250ms) has elapsed
-			expect((await lim.consume(ws)).allowed).toBe(true); // exactly one token freed
-			expect((await lim.consume(ws)).allowed).toBe(false); // and only one
+			const key = client.key('v2:ratelimitg:[null,"space-g"]');
+			// Leave the stored arrival time between the first and second openings.
+			await client.redis.hset(key, 'tat', Math.floor(await redisNowMs(client)) + 2.5 * (interval / 4));
+			expect((await lim.consume(ws)).allowed).toBe(true);
+			expect((await lim.consume(ws)).allowed).toBe(false);
 		});
 	});
 
