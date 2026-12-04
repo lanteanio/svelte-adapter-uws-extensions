@@ -4,7 +4,7 @@
  * Covers the determinism seam (TIME + clock-controlled expiry all follow the
  * injectable runtime clock), the cluster multi-slot no-op hazard, eval
  * atomicity, seed-reproducible stream ids, and a Lua parity guard that asserts
- * the mirrored-JS evaluators are deterministic for fixed inputs - and, when a
+ * the scripts are deterministic for fixed inputs - and, when a
  * real Redis is reachable through the integration harness, that the double and
  * real redis.eval agree on identical inputs.
  */
@@ -321,12 +321,12 @@ describe('mock-redis eval atomicity', () => {
 	});
 });
 
-// Lua parity guard (unit half): the mirrored-JS evaluators must be deterministic
+// Lua parity guard (unit half): the scripts must be deterministic
 // for fixed inputs. The double-vs-real-Redis equality check lives in the
 // integration suite (test/integration/redis/mock-redis-parity.test.js), where a
 // real Redis is available - so the anti-drift oracle actually runs, never skips.
 describe('mock-redis Lua parity guard', () => {
-	it('CONSUME mirrored-JS is deterministic for fixed inputs', async () => {
+	it('CONSUME is deterministic for fixed inputs', async () => {
 		pinClock(FIXED_MS, 0);
 		const client = mockRedisClient();
 		// Drain a 3-point bucket: allow, allow, allow, then deny.

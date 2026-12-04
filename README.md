@@ -4750,7 +4750,7 @@ describe('rate limiting', () => {
 
 | Export | What it mocks | Supports |
 |---|---|---|
-| `mockRedisClient(prefix?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua eval for all extension scripts |
+| `mockRedisClient(prefix?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua and Redis Functions with `fengari@0.1.5` |
 | `mockPlatform()` | Platform API | `publish()`, `send()`, `batch()`, `topic()` - records all calls in `.published` and `.sent`, and refuses the names and the values with no JSON form (a BigInt, a cycle, a function, a symbol) that the adapter refuses, with its errors |
 | `mockWs(userData?)` | uWS WebSocket | `subscribe()`, `unsubscribe()`, `isSubscribed()`, `getTopics()`, `send()`, `cork()`, `getUserData()`, `getBufferedAmount()`, `close()` |
 | `mockPgClient()` | `createPgClient()` | SQL parsing for replay buffer operations, sequence counters |

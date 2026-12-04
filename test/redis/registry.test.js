@@ -15,6 +15,14 @@ function wsWithSession(userData, sessionId) {
 	return ws;
 }
 
+async function observeRegistryEvents(client) {
+	const sub = client.duplicate();
+	const events = [];
+	sub.on('message', (_, message) => events.push(JSON.parse(message)));
+	await sub.subscribe(client.key('__registry-events'));
+	return { sub, events };
+}
+
 describe('redis connection registry', () => {
 	let client;
 	let platform;
@@ -1937,6 +1945,7 @@ describe('redis connection registry', () => {
 			const b = createConnectionRegistry(client, opts);
 			const pa = mockPlatform();
 			const rowKey = client.key('conns:u');
+			const { sub, events } = await observeRegistryEvents(client);
 			try {
 				const onA = wsWithSession({ userId: 'u', tenantId: 't' }, 'sa');
 				const onB = wsWithSession({ userId: 'u', tenantId: 't' }, 'sb');
@@ -1945,19 +1954,23 @@ describe('redis connection registry', () => {
 
 				// A third instance registers the user between B's row delete and
 				// the close announcement reaching A.
-				const publish = client.redis.publish.bind(client.redis);
-				const spy = vi.spyOn(client.redis, 'publish').mockImplementationOnce(async (channel, message) => {
-					await client.redis.hset(rowKey, 'instanceId', 'newer-instance', 'sessionId', 'sn');
-					return publish(channel, message);
+				events.length = 0;
+				const evalScript = client.redis.eval.bind(client.redis);
+				vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+					if (script.includes('REGISTRY_ANNOUNCE') && JSON.parse(args[3]).type === 'close') {
+						await client.redis.hset(rowKey, 'instanceId', 'newer-instance', 'sessionId', 'sn');
+					}
+					return evalScript(script, ...args);
 				});
 				await b.hooks.close(onB);
 
 				// The refused restore withdraws A's interim claim on the user.
 				await expect.poll(() => a.sendTo({ tenantId: 't' }, 'room', 'ping', 1)).toBe(0);
 				expect(await client.redis.hgetall(rowKey)).toMatchObject({ instanceId: 'newer-instance', sessionId: 'sn' });
-				expect(spy.mock.calls.filter(([, m]) => String(m).includes('"open"'))).toHaveLength(0);
-				spy.mockRestore();
+				expect(events.map(event => event.type)).toEqual(['close']);
 			} finally {
+				vi.restoreAllMocks();
+				await sub.quit();
 				await a.destroy();
 				await b.destroy();
 			}
@@ -2006,6 +2019,7 @@ describe('redis connection registry', () => {
 			const peer = createConnectionRegistry(client, opts);
 			const pa = mockPlatform();
 			const pb = mockPlatform();
+			const { sub, events } = await observeRegistryEvents(client);
 			try {
 				const onA = wsWithSession({ userId: 'u', tenantId: 't' }, 'sa');
 				const onB = wsWithSession({ userId: 'u', tenantId: 't' }, 'sb');
@@ -2016,9 +2030,10 @@ describe('redis connection registry', () => {
 
 				// B reopens the user after A's restore ran in Redis but before
 				// A reads the reply.
+				events.length = 0;
 				const evalScript = client.redis.eval.bind(client.redis);
 				let reopened = false;
-				const evalSpy = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
 					const result = await evalScript(script, ...args);
 					if (!reopened && String(script).includes('REGISTRY_REFRESH')) {
 						reopened = true;
@@ -2026,25 +2041,20 @@ describe('redis connection registry', () => {
 					}
 					return result;
 				});
-				const publishSpy = vi.spyOn(client.redis, 'publish');
 				await b.hooks.close(onB);
 
-				const opens = () => publishSpy.mock.calls
-					.map(([, m]) => JSON.parse(String(m)))
+				const opens = () => events
 					.filter((e) => e.type === 'open' && e.userId === 'u')
 					.map((e) => e.instanceId);
 				await expect.poll(() => reopened).toBe(true);
-				await expect.poll(() => opens().includes(a.instanceId) && opens().includes(b.instanceId)).toBe(true);
-				const announced = opens();
-				evalSpy.mockRestore();
-				publishSpy.mockRestore();
-
-				expect(announced).toEqual([a.instanceId, b.instanceId]);
+				await expect.poll(opens).toEqual([a.instanceId, b.instanceId]);
 				expect((await client.redis.hgetall(client.key('conns:u'))).instanceId).toBe(b.instanceId);
 				await peer.sendTo({ tenantId: 't' }, 'room', 'ping', 1);
 				await expect.poll(() => pb.sent.some((f) => f.ws === onB2 && f.event === 'ping')).toBe(true);
 				expect(pa.sent.some((f) => f.event === 'ping')).toBe(false);
 			} finally {
+				vi.restoreAllMocks();
+				await sub.quit();
 				await a.destroy();
 				await b.destroy();
 				await peer.destroy();
@@ -2229,6 +2239,7 @@ describe('redis connection registry', () => {
 			};
 			const b = createConnectionRegistry(client, opts);
 			const peer = createConnectionRegistry(client, opts);
+			const { sub, events } = await observeRegistryEvents(client);
 			try {
 				await peer.hooks.open(wsWithSession({ userId: 'p', tenantId: 'other' }, 'sp'), { platform: mockPlatform() });
 				// The open's transaction ran in Redis; its reply is still in flight
@@ -2248,8 +2259,6 @@ describe('redis connection registry', () => {
 						}
 					});
 				});
-				const publishSpy = vi.spyOn(client.redis, 'publish');
-
 				const onB = wsWithSession({ userId: 'u', tenantId: 't' }, 'sb');
 				const opening = b.hooks.open(onB, { platform: mockPlatform() });
 				await expect.poll(() => held.length).toBe(1);
@@ -2258,16 +2267,12 @@ describe('redis connection registry', () => {
 				await opening;
 				for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
 
-				const events = publishSpy.mock.calls
-					.map(([, m]) => JSON.parse(String(m)))
-					.filter((e) => e.userId === 'u')
-					.map((e) => e.type);
-				publishSpy.mockRestore();
-				expect(events).toEqual(['open', 'close']);
+				expect(events.filter(e => e.userId === 'u').map(e => e.type)).toEqual(['open', 'close']);
 				expect(await client.redis.exists(client.key('conns:u'))).toBe(0);
 				expect(await peer.sendTo({ tenantId: 't' }, 'room', 'ping', 1)).toBe(0);
 			} finally {
 				vi.restoreAllMocks();
+				await sub.quit();
 				await b.destroy();
 				await peer.destroy();
 			}

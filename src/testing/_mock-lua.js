@@ -1,20 +1,22 @@
 import { createRequire } from 'node:module';
 
-// The public testing entry also works in installations that omit devDependencies.
 const require = createRequire(import.meta.url);
 let fengari;
-try {
-	const resolved = require.resolve('fengari');
-	fengari = require(resolved);
-} catch (error) {
-	if (error.code !== 'MODULE_NOT_FOUND' || !error.message.startsWith("Cannot find module 'fengari'")) throw error;
-}
 
-export const hasLua = Boolean(fengari);
+function loadLua() {
+	if (fengari) return fengari;
+	let resolved;
+	try { resolved = require.resolve('fengari'); }
+	catch (error) {
+		if (error.code !== 'MODULE_NOT_FOUND') throw error;
+		throw new Error('mock-redis: Lua scripting requires Fengari. Install it with npm install --save-dev fengari@0.1.5.', { cause: error });
+	}
+	return (fengari = require(resolved));
+}
 
 /** One synchronous interpreter per mock keyspace, created on first use. */
 export function createMockLua(command) {
-	const { lua, lauxlib, lualib, to_luastring: bytes } = fengari;
+	const { lua, lauxlib, lualib, to_luastring: bytes } = loadLua();
 	const L = lauxlib.luaL_newstate();
 	const compiled = new Map();
 	let registering = false;
@@ -29,7 +31,12 @@ export function createMockLua(command) {
 			if (json) lua.lua_pushlightuserdata(L, jsonNull);
 			else lua.lua_pushboolean(L, false);
 		} else if (typeof value === 'string') lua.lua_pushstring(L, bytes(value));
-		else if (typeof value === 'number') lua.lua_pushnumber(L, value);
+		else if (typeof value === 'number') {
+			// Redis integer replies stringify without a decimal suffix in Lua.
+			// Fengari's integer type can hold signed 32-bit values.
+			if (!json && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) lua.lua_pushinteger(L, value);
+			else lua.lua_pushnumber(L, value);
+		}
 		else if (typeof value === 'boolean') lua.lua_pushboolean(L, value);
 		else {
 			lua.lua_newtable(L);

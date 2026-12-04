@@ -1,12 +1,7 @@
 /**
- * Lua parity guard: the in-memory Redis double's mirrored-JS evaluators must
- * agree with a real Redis `EVAL` of the same script on identical inputs. This is
- * the anti-drift oracle for the double - a mirrored-JS reimplementation can
- * silently diverge from the Lua it mirrors (it did once: the rate-limit path
- * read a raw wall clock instead of the script's `redis.call('TIME')`), and the
- * deterministic unit tests cannot catch that on their own. Runs against the real
- * Redis the integration harness starts; the double's clock is pinned to the real
- * server's TIME so both evaluate the same instant.
+ * Run the same Lua against the in-memory keyspace and real Redis. Pin the
+ * double's clock to the server's TIME so differences in command replies and
+ * timing calculations are visible without differences in wall-clock time.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';

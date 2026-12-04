@@ -2,9 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { ERASE_FIELD, ERASE_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 
-vi.mock('../../src/testing/_mock-lua.js', () => ({ hasLua: false, createMockLua: vi.fn() }));
-
-it.each([false, true])('returns and relays the selected generation without a Lua VM (old receipt retired: %s)', async retired => {
+it.each([false, true])('returns and relays the selected generation (old receipt retired: %s)', async retired => {
 	const client = mockRedisClient(), peer = client.duplicate(), key = 'cursor:{room}', field = 'instance:1';
 	try {
 		const frames = [];

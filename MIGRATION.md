@@ -18,6 +18,12 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Redis test double Lua execution
+
+**Symptom:** Tests using `mockRedisClient()` to run an extension's Redis scripts, `EVAL`, `SCRIPT LOAD`, or `FUNCTION LOAD` report that Fengari is required if it is missing. The double executes script bodies against its in-memory keyspace.
+
+**Action:** Run `npm install --save-dev fengari@0.1.5` in the project that runs those tests. Ordinary mock Redis commands and production Redis clients work without Fengari.
+
 ## Rate-limit no-key bucket encoding and admin validation
 
 **Symptom:** Existing allowances or bans for callers whose custom `keyBy` returned `null` or `undefined` start fresh after upgrading; passing `undefined` as `key`, a non-number (including `null` or a string) as `duration`, a non-finite/non-positive/overflowing `duration`, an object/function/symbol as `key`, or extra positional arguments to `reset`, `ban`, `unban`, or `clear` rejects with a `TypeError`, `RangeError`, or `Error`. Redis checks the deadline against its own clock before storing a ban.

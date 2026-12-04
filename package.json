@@ -283,7 +283,11 @@
 		"node": ">=22.0.0"
 	},
 	"peerDependencies": {
+		"fengari": "0.1.5",
 		"svelte-adapter-uws": ">=0.6.0-next.97"
+	},
+	"peerDependenciesMeta": {
+		"fengari": { "optional": true }
 	},
 	"dependencies": {
 		"@types/pg": "8.23.1",

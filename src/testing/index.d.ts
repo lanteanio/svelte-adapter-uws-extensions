@@ -56,9 +56,8 @@ export interface MockRedisClient extends RedisClient {
  * Create an in-memory Redis client mock.
  *
  * Supports strings, hashes, sorted sets, pub/sub, pipelines, scan, the Redis
- * `TIME` command, and extension scripts. With Fengari installed, correctness-critical
- * Lua scripts and Redis Functions run their actual bodies against the mock keyspace.
- * Install `fengari@0.1.5` as a devDependency for this mode. Its clock
+ * `TIME` command, and extension scripts. Install `fengari@0.1.5` as a devDependency
+ * to run Lua scripts and Redis Functions against the mock keyspace. Its clock
  * follows the injectable runtime seam, so a deterministic harness can replay
  * TTLs and time-derived script output. Pass `{ cluster: true }` to model the
  * ioredis multi-slot pipeline hazard (a batch spanning more than one node
