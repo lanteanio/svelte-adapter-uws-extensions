@@ -2512,26 +2512,28 @@ describe('a command Redis refuses inside a batch is a failed command', () => {
 			watchedTopics: () => [], mergeRoster: () => [], inUse: () => false,
 			resetRoster() {}, recoverTopic() {}, onMessage() {}, queueRemove() {}
 		});
-		client.redis.hset = async () => { throw readonly(); };
+		client.redis.eval = async () => { throw readonly(); };
 		client.redis.hdel = async () => { throw readonly(); };
-
 		const direct = make(0);
-		direct.queueSnapshot('room', 'i1:c1', { id: 'c1' }, { x: 1 });
-		await settle();
-		expect(breaker.failure).toHaveBeenCalledTimes(1);
-		expect(breaker.success).not.toHaveBeenCalled();
-
 		const batched = make(50);
-		batched.queueSnapshot('room', 'i1:c1', { id: 'c1' }, { x: 2 });
-		batched.flushSnapshot();
-		await settle();
-		expect(breaker.failure).toHaveBeenCalledTimes(2);
+		try {
+			direct.queueSnapshot('room', 'i1:c1', { id: 'c1' }, { x: 1 });
+			await settle();
+			expect(breaker.failure).toHaveBeenCalledTimes(1);
+			expect(breaker.success).not.toHaveBeenCalled();
 
-		expect(await direct.removeKeysBatch(['room'], 'i1:c1')).toBe(false);
-		expect(breaker.failure).toHaveBeenCalledTimes(3);
-		expect(breaker.success).not.toHaveBeenCalled();
-		direct.dispose();
-		batched.dispose();
+			batched.queueSnapshot('room', 'i1:c1', { id: 'c1' }, { x: 2 });
+			batched.flushSnapshot();
+			await settle();
+			expect(breaker.failure).toHaveBeenCalledTimes(2);
+
+			expect(await direct.removeKeysBatch(['room'], 'i1:c1')).toBe(false);
+			expect(breaker.failure).toHaveBeenCalledTimes(3);
+			expect(breaker.success).not.toHaveBeenCalled();
+		} finally {
+			direct.dispose();
+			batched.dispose();
+		}
 	});
 
 	it('cursor erasure: a cursor whose removal Redis refused is not counted as erased', async () => {
