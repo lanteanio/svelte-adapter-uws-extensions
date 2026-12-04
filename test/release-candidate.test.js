@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { PUBLISH_ORDER, digestMismatches, earlierMembers, parseCandidates, readCandidates, tarballDigests } from '../scripts/candidates.js';
+import { PUBLISH_ORDER, digestMismatches, earlierMembers, parseCandidates, readCandidates, registryTarballUrl, tarballDigests } from '../scripts/candidates.js';
 import { blobId, comparePackedTree, packedTreeErrors, parseTree, readCommitTree, readTarball } from '../scripts/check-packed-tree.js';
 import { CANDIDATES_ENV, packCheckout, readRegistryVersion, verifyCandidate } from '../scripts/verify-candidate.js';
+import { lockTrainAdapter } from '../scripts/lock-train-adapter.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -63,7 +64,7 @@ beforeAll(() => {
 	// its bytes, as a checkout pinned to an adapter of the same set does.
 	for (const name of PUBLISH_ORDER) {
 		const extra = name === EXTENSIONS
-			? { 'package-lock.json': JSON.stringify({ name, version: VERSIONS[name], lockfileVersion: 3, packages: { '': { name, version: VERSIONS[name] }, ['node_modules/' + ADAPTER]: { version: VERSIONS[ADAPTER], integrity: tarballDigests(set.bytes[ADAPTER]).integrity } } }, null, '\t') + '\n' }
+			? { 'package-lock.json': JSON.stringify({ name, version: VERSIONS[name], lockfileVersion: 3, packages: { '': { name, version: VERSIONS[name] }, ['node_modules/' + ADAPTER]: { version: VERSIONS[ADAPTER], resolved: registryTarballUrl(ADAPTER, VERSIONS[ADAPTER]), integrity: tarballDigests(set.bytes[ADAPTER]).integrity } } }, null, '\t') + '\n' }
 			: {};
 		set.repos[name] = repository(name, VERSIONS[name], extra);
 		set.bytes[name] = packCheckout(set.repos[name].directory);
@@ -71,6 +72,7 @@ beforeAll(() => {
 		writeFileSync(join(set.directory, tarball), set.bytes[name]);
 		packages.push({ name, version: VERSIONS[name], commit: set.repos[name].commit, tarball, ...tarballDigests(set.bytes[name]) });
 	}
+	set.bunserve = repository('svelte-adapter-bunserve', '1.0.0');
 	set.value = { schemaVersion: 1, packedWith: { node: process.versions.node, npm: 'fixture', platform: process.platform + '-' + process.arch }, packages };
 	set.file = join(set.directory, 'candidates.json');
 	writeFileSync(set.file, JSON.stringify(set.value, null, 2));
@@ -96,8 +98,25 @@ const published = (...names) => Object.fromEntries(names.map(name => {
 	const entry = set.value.packages.find(candidate => candidate.name === name);
 	return [name + '@' + entry.version, { integrity: entry.integrity, shasum: entry.shasum, gitHead: entry.commit }];
 }));
-const verify = (overrides = {}, candidatesPath = set.file, directory = set.repos[EXTENSIONS].directory) =>
-	verifyCandidate({ directory, candidatesPath, readers: { registry: registryOf(published(ADAPTER)), ...overrides } });
+function qualificationFor(packages, customize = () => {}) {
+	const report = {
+		schemaVersion: 1, ok: true, platform: process.platform + '-' + process.arch,
+		node: process.versions.node, commit: 'a'.repeat(40), packages,
+		scenarios: [{ name: 'install and connect', status: 'passed', passed: 1, failed: 0, skipped: 0, failedTitles: [] }]
+	};
+	customize(report);
+	const path = join(set.directory, 'report-' + (++changed) + '.json');
+	writeFileSync(path, JSON.stringify(report));
+	return path;
+}
+
+function verify(overrides = {}, candidatesPath = set.file, directory = set.repos[EXTENSIONS].directory, reportPaths) {
+	return Promise.resolve().then(() => verifyCandidate({
+		directory, candidatesPath,
+		reportPaths: reportPaths ?? [qualificationFor(readCandidates(candidatesPath).packages)],
+		readers: { registry: registryOf(published(ADAPTER)), ...overrides }
+	}));
+}
 
 describe('candidates file', () => {
 	it('reads the three packages in publish order and resolves tarballs beside the file', () => {
@@ -117,7 +136,7 @@ describe('candidates file', () => {
 		extended.qualifiedBy = 'fixture';
 		extended.packages[1].size = 1;
 		expect(parseCandidates(extended)).toEqual(parseCandidates(set.value));
-		expect(parseCandidates({ ...set.value, packedWith: undefined })).toEqual(parseCandidates(set.value));
+		expect(() => parseCandidates({ ...set.value, packedWith: undefined })).toThrow('no packedWith object');
 		for (const schemaVersion of [2, '1', undefined]) {
 			expect(() => parseCandidates({ ...set.value, schemaVersion })).toThrow('this reader knows 1');
 		}
@@ -270,17 +289,18 @@ describe('verify step before npm publish', () => {
 		const result = await verify();
 		expect(result.errors).toEqual([]);
 		expect(result).toMatchObject({ ok: true, name: EXTENSIONS, version: VERSIONS[EXTENSIONS], commit: set.repos[EXTENSIONS].commit });
-		expect(result.passed).toEqual([
+		expect(result.passed).toEqual(expect.arrayContaining([
 			'package.json states the candidate version ' + VERSIONS[EXTENSIONS],
 			'HEAD is the candidate commit ' + set.repos[EXTENSIONS].commit,
 			'the working tree is clean',
 			'.git is a directory, so the publish records its gitHead',
-			'package-lock.json names the candidate bytes of ' + ADAPTER + '@' + VERSIONS[ADAPTER],
+			'package-lock.json names the candidate bytes of ' + ADAPTER + '@' + VERSIONS[ADAPTER] + ' at its registry address',
+			EXTENSIONS + ' tarball matches its recorded integrity and shasum',
 			'npm pack yields the candidate integrity ' + set.value.packages[1].integrity,
 			'3 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit,
 			ADAPTER + '@' + VERSIONS[ADAPTER] + ' is on the registry with its candidate integrity',
 			EXTENSIONS + '@' + VERSIONS[EXTENSIONS] + ' is not on the registry yet'
-		]);
+		]));
 	}, 60_000);
 
 	it('refuses another version, another commit and other bytes than the candidate records', async () => {
@@ -290,12 +310,12 @@ describe('verify step before npm publish', () => {
 			Object.assign(packages[1], tarballDigests(Buffer.from('other bytes')));
 		}));
 		expect(other.ok).toBe(false);
-		expect(other.errors).toEqual([
+		expect(other.errors).toEqual(expect.arrayContaining([
 			'package.json states version ' + VERSIONS[EXTENSIONS] + ', the candidate is 0.6.0-next.999',
 			'HEAD is ' + set.repos[EXTENSIONS].commit + ', the candidate was packed from ' + 'c'.repeat(40),
 			'npm pack of this checkout has integrity ' + set.value.packages[1].integrity + ', the candidate of ' + EXTENSIONS + ' has ' + tarballDigests(Buffer.from('other bytes')).integrity,
 			'npm pack of this checkout has shasum ' + set.value.packages[1].shasum + ', the candidate of ' + EXTENSIONS + ' has ' + tarballDigests(Buffer.from('other bytes')).shasum
-		]);
+		]));
 	}, 60_000);
 
 	it('refuses a working tree with an untracked or modified file', async () => {
@@ -355,13 +375,47 @@ describe('verify step before npm publish', () => {
 		// The candidate adapter changed after this checkout was locked to it.
 		const file = candidatesWith((_value, packages) => Object.assign(packages[0], other));
 		const result = await verify({ pack, registry: registryOf({ [ADAPTER + '@' + VERSIONS[ADAPTER]]: other }) }, file);
-		expect(result.errors).toEqual(['package-lock.json names ' + ADAPTER + '@' + VERSIONS[ADAPTER] + ' with integrity ' + set.value.packages[0].integrity + ', the candidate has ' + other.integrity]);
+		expect(result.errors).toContain('package-lock.json names ' + ADAPTER + '@' + VERSIONS[ADAPTER] + ' with integrity ' + set.value.packages[0].integrity + ', the candidate has ' + other.integrity);
 		// A checkout pinned to an adapter of an earlier set says nothing
 		// about this set's adapter bytes.
-		const earlier = candidatesWith((_value, packages) => { packages[0].version = '0.6.0-next.950'; Object.assign(packages[0], other); });
-		const pinnedEarlier = await verify({ pack, registry: registryOf({ [ADAPTER + '@0.6.0-next.950']: other }) }, earlier);
+		const earlier = candidatesWith((_value, packages) => { packages[0].version = '0.6.0-next.950'; });
+		const pinnedEarlier = await verify({ pack, registry: registryOf({ [ADAPTER + '@0.6.0-next.950']: tarballDigests(set.bytes[ADAPTER]) }) }, earlier);
 		expect(pinnedEarlier.errors).toEqual([]);
 		expect(pinnedEarlier.passed.join('\n')).not.toContain('package-lock.json');
+	});
+
+	it('requires jointly qualified versions, commits and integrities without skipped scenarios', async () => {
+		const pack = () => set.bytes[EXTENSIONS];
+		const detached = qualificationFor(structuredClone(set.value.packages), report => {
+			report.packages[0].commit = 'f'.repeat(40);
+			report.scenarios[0].skipped = 1;
+		});
+		await expect(verify({ pack }, set.file, undefined, [])).resolves.toMatchObject({ ok: false, errors: ['no joint qualification report is named'] });
+		const invalid = await verify({ pack }, set.file, undefined, [detached]);
+		expect(invalid.errors.join('\n')).toMatch(/ran at commit[\s\S]*did not pass cleanly/);
+	});
+
+	it('refuses a local tarball URL in the frozen lock entry', async () => {
+		const pack = () => set.bytes[EXTENSIONS];
+		const directory = set.repos[EXTENSIONS].directory;
+		const result = await verify({ pack, json: name => {
+			const value = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+			if (name === 'package-lock.json') value.packages['node_modules/' + ADAPTER].resolved = 'file:adapter.tgz';
+			return value;
+		} });
+		expect(result.errors).toEqual([expect.stringMatching(/file:adapter\.tgz, not from its registry address/)]);
+	});
+
+	it('requires the lock to carry the declared adapter pin', async () => {
+		const pack = () => set.bytes[EXTENSIONS];
+		const directory = set.repos[EXTENSIONS].directory;
+		const result = await verify({ pack, json: name => {
+			const value = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+			if (name === 'package.json') value.devDependencies = { [ADAPTER]: VERSIONS[ADAPTER] };
+			else delete value.packages['node_modules/' + ADAPTER];
+			return value;
+		} });
+		expect(result.errors).toEqual(['package-lock.json does not contain the declared ' + ADAPTER + '@' + VERSIONS[ADAPTER] + ' development pin']);
 	});
 
 	it('refuses a candidates file that is unreadable or does not list this package', async () => {
@@ -395,6 +449,40 @@ describe('verify step before npm publish', () => {
 	});
 });
 
+it('freezes the adapter lock address from a verified partial candidates file', () => {
+	const adapter = set.value.packages[0];
+	const partial = candidatesWith((_value, packages) => packages.splice(1));
+	const directory = temporary('extensions-adapter-lock-');
+	const dependency = { [ADAPTER]: '>=' + adapter.version };
+	const local = 'file:' + adapter.tarball;
+	writeFileSync(join(directory, 'package.json'), JSON.stringify({
+		name: EXTENSIONS, peerDependencies: dependency, devDependencies: { [ADAPTER]: adapter.version }
+	}));
+	const path = join(directory, 'package-lock.json');
+	const entry = 'node_modules/' + ADAPTER;
+	const lock = {
+		packages: {
+			'': { name: EXTENSIONS, peerDependencies: dependency, devDependencies: { [ADAPTER]: local } },
+			[entry]: { version: adapter.version, resolved: local, integrity: adapter.integrity, dependencies: { example: '1.0.0' } },
+			'node_modules/example': { version: '1.0.0' }
+		}
+	};
+	writeFileSync(path, JSON.stringify(lock));
+	const address = lockTrainAdapter(partial, directory);
+	expect(address).toBe(registryTarballUrl(ADAPTER, adapter.version));
+	expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
+		packages: {
+			...lock.packages,
+			'': { ...lock.packages[''], devDependencies: { [ADAPTER]: adapter.version } },
+			[entry]: { ...lock.packages[entry], resolved: address }
+		}
+	});
+	lock.packages[entry].integrity = tarballDigests(Buffer.from('other archive')).integrity;
+	writeFileSync(path, JSON.stringify(lock));
+	expect(() => lockTrainAdapter(partial, directory)).toThrow('Generate package-lock.json from the verified adapter tarball');
+	expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(lock);
+});
+
 describe('registry reader', () => {
 	const responder = (status, body) => {
 		const calls = [];
@@ -425,7 +513,7 @@ describe('cross-repo gate with a candidates file', () => {
 	const script = fileURLToPath(new URL('../scripts/cross-repo-gate.js', import.meta.url));
 	const gate = (file, ...extra) => spawnSync(process.execPath, [
 		script, '--candidates', file, '--rungs', 'pack', '--work-dir', temporary('extensions-gate-'),
-		...PUBLISH_ORDER.flatMap(name => ['--repo', set.repos[name].directory]), ...extra
+		...PUBLISH_ORDER.flatMap(name => ['--repo', set.repos[name].directory]), '--repo', set.bunserve.directory, ...extra
 	], { cwd: root, encoding: 'utf8', windowsHide: true });
 
 	it('gates the recorded tarballs without packing a checkout', () => {

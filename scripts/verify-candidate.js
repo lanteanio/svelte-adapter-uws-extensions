@@ -3,11 +3,13 @@
  * The step before `npm publish`: prove that this checkout publishes exactly
  * the bytes that were qualified.
  *
- *   node scripts/verify-candidate.js <path/to/candidates.json>
+ *   node scripts/verify-candidate.js <path/to/candidates.json> --report <report.json> [--report <report.json>]
  *
- * `prepublishOnly` runs it last and without an argument; the path is then
- * read out of the RELEASE_CANDIDATES environment variable. `npm publish`
- * packs straight after it and refuses without it.
+ * `prepublishOnly` runs it last and without arguments; the candidates file is
+ * then read out of the RELEASE_CANDIDATES environment variable and the
+ * qualification reports out of RELEASE_QUALIFICATION (several paths joined
+ * with the platform's path delimiter, `;` on Windows and `:` elsewhere).
+ * `npm publish` packs straight after it and refuses without it.
  *
  * It passes only when all of this holds:
  *
@@ -16,10 +18,15 @@
  *   - the working tree is clean, untracked files included;
  *   - `.git` is a directory: npm records the registry `gitHead` only then, so
  *     a linked worktree cannot publish;
- *   - `npm pack` of this checkout yields the candidate's integrity and shasum;
+ *   - a lockfile entry that names the candidate version of a package
+ *     published earlier in the set carries the candidate's integrity and
+ *     resolves from that package's registry address;
+ *   - every qualification report named is a passing joint qualification of
+ *     the three candidates (version, commit and integrity of each), and at
+ *     least one is named;
+ *   - each retained tarball has the integrity and shasum in candidates.json,
+ *     and `npm pack` of this checkout yields the same bytes as its tarball;
  *   - every packed file is the blob that commit holds (check-packed-tree);
- *   - a lockfile entry for a package published earlier in the set names the
- *     candidate's bytes when it names the candidate's version;
  *   - every package published earlier in the set is on the registry with its
  *     candidate integrity, and this version is not on the registry yet.
  *
@@ -30,14 +37,15 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { digestMismatches, earlierMembers, readCandidates } from './candidates.js';
+import { REGISTRY, digestMismatches, earlierMembers, readCandidates, readQualificationReports, registryTarballUrl } from './candidates.js';
 import { packedTreeErrors, readCommitTree } from './check-packed-tree.js';
 
 const here = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const REGISTRY = 'https://registry.npmjs.org';
+export { REGISTRY };
 export const CANDIDATES_ENV = 'RELEASE_CANDIDATES';
+export const QUALIFICATION_ENV = 'RELEASE_QUALIFICATION';
 
 function quote(argument) {
 	const text = String(argument);
@@ -48,10 +56,14 @@ function quote(argument) {
  * Run the npm that publishes. Under an npm lifecycle that is the invoking
  * CLI, reused directly. From a plain shell it is the npm on PATH, which on
  * Windows is a .cmd shim and has to go through the shell as one command line.
+ *
+ * @param {string[]} args
+ * @param {string} cwd
+ * @param {{ env?: NodeJS.ProcessEnv, timeout?: number }} [options]
  */
-function npm(args, cwd) {
-	const cli = process.env.npm_execpath;
-	const options = { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000, windowsHide: true };
+export function runNpm(args, cwd, { env = process.env, timeout = 120_000 } = {}) {
+	const cli = env.npm_execpath;
+	const options = { cwd, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout, windowsHide: true };
 	if (cli && /npm-cli\.js$/.test(cli)) return spawnSync(process.execPath, [cli, ...args], options);
 	if (process.platform === 'win32') return spawnSync(['npm', ...args].map(quote).join(' '), { ...options, shell: true });
 	return spawnSync('npm', args, options);
@@ -68,7 +80,7 @@ function npm(args, cwd) {
 export function packCheckout(directory) {
 	const destination = mkdtempSync(join(tmpdir(), 'extensions-candidate-'));
 	try {
-		const result = npm(['pack', '--ignore-scripts', '--dry-run=false', '--json', '--pack-destination', destination], directory);
+		const result = runNpm(['pack', '--ignore-scripts', '--dry-run=false', '--json', '--pack-destination', destination], directory);
 		if (result.error || result.status !== 0) throw new Error('npm pack failed: ' + (result.error?.message || result.stderr || result.stdout || result.status));
 		const tarballs = readdirSync(destination).filter(name => name.endsWith('.tgz'));
 		if (tarballs.length !== 1) throw new Error('npm pack wrote ' + tarballs.length + ' tarballs, expected one');
@@ -119,12 +131,13 @@ export function checkoutReaders(directory) {
 }
 
 /**
- * Check a checkout against a candidates file.
+ * Check a checkout against a candidates file and the reports of its joint
+ * qualification.
  *
- * @param {{ directory?: string, candidatesPath: string, readers?: Partial<ReturnType<typeof checkoutReaders>> }} options
+ * @param {{ directory?: string, candidatesPath: string, reportPaths?: string[], readers?: Partial<ReturnType<typeof checkoutReaders>> }} options
  * @returns {Promise<{ ok: boolean, name: string, version: string, commit: string, passed: string[], errors: string[] }>}
  */
-export async function verifyCandidate({ directory = here, candidatesPath, readers = {} }) {
+export async function verifyCandidate({ directory = here, candidatesPath, reportPaths = [], readers = {} }) {
 	const read = { ...checkoutReaders(directory), ...readers };
 	const candidates = readCandidates(candidatesPath);
 	const pkg = read.json('package.json');
@@ -153,15 +166,46 @@ export async function verifyCandidate({ directory = here, candidatesPath, reader
 	if (read.gitDirectory()) passed.push('.git is a directory, so the publish records its gitHead');
 	else errors.push('.git is not a directory: npm records the registry gitHead only for a publish from the main checkout, not from a linked worktree');
 
+	// `npm ci` installs a lock entry by its `resolved` address and checks the
+	// bytes against its `integrity`. An entry for the candidate version of an
+	// earlier member therefore installs exactly the qualified bytes only when
+	// both name what that member publishes.
 	await attempt('cannot read package-lock.json', () => {
 		const locked = read.json('package-lock.json').packages ?? {};
 		for (const member of earlier) {
 			const entry = locked['node_modules/' + member.name];
+			const pin = pkg.devDependencies?.[member.name];
+			if (pin && entry?.version !== pin) {
+				errors.push('package-lock.json does not contain the declared ' + member.name + '@' + pin + ' development pin');
+				continue;
+			}
 			if (!entry || entry.version !== member.version) continue;
-			if (entry.integrity === member.integrity) passed.push('package-lock.json names the candidate bytes of ' + member.name + '@' + member.version);
-			else errors.push('package-lock.json names ' + member.name + '@' + member.version + ' with integrity ' + entry.integrity + ', the candidate has ' + member.integrity);
+			const address = registryTarballUrl(member.name, member.version);
+			let named = true;
+			if (entry.integrity !== member.integrity) {
+				errors.push('package-lock.json names ' + member.name + '@' + member.version + ' with integrity ' + entry.integrity + ', the candidate has ' + member.integrity);
+				named = false;
+			}
+			if (entry.resolved !== address) {
+				errors.push('package-lock.json resolves ' + member.name + '@' + member.version + ' from ' + entry.resolved + ', not from its registry address ' + address);
+				named = false;
+			}
+			if (named) passed.push('package-lock.json names the candidate bytes of ' + member.name + '@' + member.version + ' at its registry address');
 		}
 	});
+
+	const qualification = readQualificationReports(reportPaths, candidates.packages);
+	errors.push(...qualification.errors);
+	for (const report of qualification.reports) passed.push('qualification report ' + report.path + ' (' + report.platform + ') passed for the three candidates');
+
+	for (const entry of candidates.packages) {
+		await attempt('cannot verify retained ' + entry.name + ' tarball', () => {
+			const path = candidates.tarballPath(entry);
+			const mismatches = digestMismatches(readFileSync(path), entry, entry.tarball);
+			if (mismatches.length) errors.push(...mismatches);
+			else passed.push(entry.name + ' tarball matches its recorded integrity and shasum');
+		});
+	}
 
 	let tarball = null;
 	await attempt('cannot pack this checkout', () => {
@@ -199,16 +243,47 @@ export async function verifyCandidate({ directory = here, candidatesPath, reader
 	return { ok: errors.length === 0, name: own.name, version: own.version, commit: own.commit, passed, errors };
 }
 
-async function main() {
-	const candidatesPath = process.argv[2] || process.env[CANDIDATES_ENV];
+/**
+ * The candidates file and qualification reports a run names: arguments
+ * first, the environment otherwise.
+ *
+ * @param {string[]} argv
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {{ candidatesPath: string, reportPaths: string[] }}
+ */
+export function parseArguments(argv, env = process.env) {
+	let candidatesPath = null;
+	const reportPaths = [];
+	for (let index = 0; index < argv.length; index++) {
+		const argument = argv[index];
+		if (argument === '--report') {
+			const path = argv[++index];
+			if (!path || path.startsWith('-')) throw new Error('--report needs the path of a qualification report');
+			reportPaths.push(path);
+		} else if (argument.startsWith('-')) throw new Error('unknown argument: ' + argument);
+		else if (candidatesPath !== null) throw new Error('expected one candidates file, got ' + candidatesPath + ' and ' + argument);
+		else candidatesPath = argument;
+	}
+	candidatesPath ||= env[CANDIDATES_ENV] || null;
 	if (!candidatesPath) {
 		throw new Error('no candidates file. Pass the candidates.json of the qualified set: node scripts/verify-candidate.js <path>, ' +
 			'or set ' + CANDIDATES_ENV + '=<path> before npm publish');
 	}
-	const result = await verifyCandidate({ candidatesPath });
+	if (reportPaths.length === 0) reportPaths.push(...String(env[QUALIFICATION_ENV] || '').split(delimiter).filter(Boolean));
+	return { candidatesPath, reportPaths };
+}
+
+async function main() {
+	const { candidatesPath, reportPaths } = parseArguments(process.argv.slice(2));
+	const result = await verifyCandidate({ candidatesPath, reportPaths });
 	console.log('verify-candidate: ' + result.name + '@' + result.version);
 	for (const line of result.passed) console.log('  ok    ' + line);
-	if (!result.ok) throw new Error(result.errors.join('\n- '));
+	if (!result.ok) {
+		if (reportPaths.length === 0) {
+			result.errors.push('name the reports of the joint qualification of this set: --report <path>, or ' + QUALIFICATION_ENV + '=<path>[' + delimiter + '<path>] before npm publish');
+		}
+		throw new Error(result.errors.join('\n- '));
+	}
 	console.log('verify-candidate: this checkout publishes the qualified bytes');
 }
 
