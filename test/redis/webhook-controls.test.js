@@ -130,11 +130,13 @@ describe('redis createWebhookBreaker', () => {
 		expect(() => br.guard('k')).toThrow(); // window not elapsed
 		clock = 1000;
 		expect(br.stateOf('k')).toBe('broken'); // until a guard lets the probe through
-		expect(() => br.guard('k')).not.toThrow(); // one probe allowed
+		const release = br.guard('k'); // one probe allowed
 		expect(br.stateOf('k')).toBe('probing');
 		expect(() => br.guard('k')).toThrow(); // only one
-		await br.success('k');
+		const success = br.success('k');
+		release();
 		expect(br.stateOf('k')).toBe('healthy');
+		await success;
 	});
 
 	it('re-opens when the half-open probe fails', async () => {
@@ -146,6 +148,46 @@ describe('redis createWebhookBreaker', () => {
 		expect(() => br.guard('k')).toThrow(WebhookCircuitOpenError);
 		clock = 2000;
 		expect(() => br.guard('k')).not.toThrow();
+	});
+
+	it('releases an unused half-open probe without extending the cooldown or changing the shared count', async () => {
+		const br = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 1000 });
+		const releaseHealthy = br.guard('k');
+		expect(br.guard('another')).toBe(releaseHealthy);
+		await br.failure(new Error('x'), 'k');
+		clock = 1000;
+		const release = br.guard('k');
+		releaseHealthy();
+		expect(br.stateOf('k')).toBe('probing');
+		release();
+		expect(br.stateOf('k')).toBe('broken');
+		expect(Number(await client.redis.get(client.key('whbreaker:fail:k')))).toBe(1);
+
+		const releaseNext = br.guard('k');
+		release();
+		expect(() => br.guard('k')).toThrow(WebhookCircuitOpenError);
+		releaseNext();
+		expect(br.stateOf('k')).toBe('broken');
+	});
+
+	it.each([
+		['success', (br) => br.success('k')],
+		['failure', (br) => br.failure(new Error('x'), 'k')],
+		['key reset', (br) => br.reset('k')],
+		['full reset', (br) => br.reset()]
+	])('ignores a stale probe release after %s', async (verdict, settle) => {
+		const br = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 1000 });
+		await br.failure(new Error('down'), 'k');
+		clock = 1000;
+		const releaseOld = br.guard('k');
+		await settle(br);
+		if (verdict !== 'failure') await br.failure(new Error('down'), 'k');
+		clock = 2000;
+		const releaseCurrent = br.guard('k');
+		releaseOld();
+		expect(() => br.guard('k')).toThrow(WebhookCircuitOpenError);
+		releaseCurrent();
+		expect(br.stateOf('k')).toBe('broken');
 	});
 
 	it('resets one key, clearing the shared count, or every key', async () => {
@@ -598,6 +640,29 @@ describe('redis webhook controls in the adapter delivery', () => {
 		expect(outcome.attempts).toBe(0);
 		expect(outcome.err.code).toBe('WEBHOOK_CIRCUIT_OPEN');
 		expect(requests).toBe(0);
+	});
+
+	// The published peer's deliverWebhook predates the probe-release contract.
+	it.skipIf(typeof inProcess.createWebhookBreaker().guard() !== 'function')('releases a Redis breaker probe when admission denies delivery before the first attempt', async () => {
+		const client = mockRedisClient('delivery-probe:');
+		const breaker = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 0 });
+		const admission = createWebhookAdmission(client, { capacity: 1, refillPerSec: 0 });
+		const address = '127.0.0.1:' + port;
+		await breaker.failure(new Error('down'), 'hook-1');
+		expect(await admission.take(address)).toBe(true);
+		const hooks = { admission, breaker, key: 'hook-1' };
+
+		const denied = await inProcess.deliverWebhook(config(1), 'orders', 'created', { id: 1 }, hooks);
+
+		expect(denied).toMatchObject({ ok: false, attempts: 0, err: { code: 'WEBHOOK_ADMISSION_DENIED' } });
+		expect(requests).toBe(0);
+		expect(breaker.stateOf('hook-1')).toBe('broken');
+		expect(Number(await client.redis.get(client.key('whbreaker:fail:hook-1')))).toBe(1);
+
+		await admission.reset(address);
+		expect(await inProcess.deliverWebhook(config(1), 'orders', 'created', { id: 2 }, hooks)).toEqual({ ok: true });
+		expect(requests).toBe(1);
+		expect(breaker.stateOf('hook-1')).toBe('healthy');
 	});
 });
 

@@ -56,6 +56,9 @@ const FAILURE_RETENTION_MS = 24 * 60 * 60 * 1000;
  */
 const SWEEP_RETRY_MS = 1000;
 
+/** Shared release function for a healthy circuit. */
+const NOOP = () => {};
+
 /**
  * An option these controls no longer take, refused at construction with what
  * replaces it. A delivery control is a safety limit, so a configuration that
@@ -399,7 +402,8 @@ const validateWebhookBreakerOptions = defineOptions({
  * reaches `failureThreshold` the endpoint's circuit opens and deliveries
  * fast-fail (`guard` throws). After `resetMs` the next `guard` lets one
  * half-open probe through: its success closes the circuit, its failure re-opens
- * it and restarts the window.
+ * it and restarts the window. If the probe ends without a verdict, calling the
+ * release function returned by `guard` lets the next delivery probe at once.
  *
  * `guard` is SYNCHRONOUS (the delivery path calls it inline), so it reads this
  * instance's view of the circuits, which each `failure` round trip refreshes
@@ -454,7 +458,7 @@ export function createWebhookBreaker(client, options = {}) {
 	 * never refused. What differs from the adapter is only when a circuit opens:
 	 * on the count the whole fleet shares, read back by each `failure`.
 	 *
-	 * @type {Map<string, { state: 'healthy' | 'broken' | 'probing', failing: boolean, openedAt: number, cleared: number }>}
+	 * @type {Map<string, { state: 'healthy' | 'broken' | 'probing', failing: boolean, openedAt: number, cleared: number, activeProbe?: () => void }>}
 	 */
 	const states = new Map();
 	let sweepBlockedUntil = 0;
@@ -491,6 +495,7 @@ export function createWebhookBreaker(client, options = {}) {
 		s.failing = false;
 		s.openedAt = 0;
 		s.cleared++;
+		s.activeProbe = undefined;
 	}
 
 	return {
@@ -504,13 +509,20 @@ export function createWebhookBreaker(client, options = {}) {
 		},
 
 		guard(key) {
-			const s = stateFor(keyOf(key));
-			if (s.state === 'healthy') return;
+			const k = keyOf(key);
+			const s = stateFor(k);
+			if (s.state === 'healthy') return NOOP;
 			if (s.state === 'broken' && monotonicNow() - s.openedAt >= resetMs) {
-				// The reset window elapsed: let exactly one probe through and hold
-				// the circuit half-open until it succeeds or fails.
+				// A release owns only the current probe of this slot. A verdict or
+				// reset clears that ownership before any Redis round trip.
+				const release = () => {
+					if (states.get(k) !== s || s.activeProbe !== release) return;
+					s.activeProbe = undefined;
+					s.state = 'broken';
+				};
 				s.state = 'probing';
-				return;
+				s.activeProbe = release;
+				return release;
 			}
 			throw new WebhookCircuitOpenError(key);
 		},
@@ -526,6 +538,7 @@ export function createWebhookBreaker(client, options = {}) {
 			const s = stateFor(k);
 			if (s.state === 'probing') {
 				// The half-open probe failed: re-open and restart the reset window.
+				s.activeProbe = undefined;
 				s.state = 'broken';
 				s.openedAt = monotonicNow();
 			}

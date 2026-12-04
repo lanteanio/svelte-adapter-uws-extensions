@@ -51,7 +51,10 @@ export interface RetryBudget {
  * is open; `success`/`failure` record the terminal delivery outcome and return
  * a promise that never rejects. */
 export interface WebhookBreaker {
-	guard(key?: string): void;
+	/** Returns a one-shot release for a half-open probe that ends without a
+	 * verdict, or a shared no-op while healthy. Releasing a probe leaves its
+	 * elapsed cooldown and shared failure count intact. */
+	guard(key?: string): () => void;
 	success(key?: string): Promise<void>;
 	failure(err: any, key?: string): Promise<void>;
 	/** The key's circuit as this instance sees it. Reads only. `'broken'` stays

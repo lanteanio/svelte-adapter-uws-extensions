@@ -4609,7 +4609,7 @@ Import `createWebhookAdmission`, `createRetryBudget` and `createWebhookBreaker` 
 Each accepts the adapter control's options and a Redis client.
 Pass the gate as `hooks.admission` to `deliverWebhook`, and the budget and breaker to the svelte-realtime delivery integration.
 Authorize registrations and validate destination URLs first. Delivery admits and retries when Redis cannot answer.
-See the [asynchronous methods](./src/redis/webhook-controls.d.ts).
+The breaker's synchronous `guard()` returns a release function that makes an unused half-open probe available immediately, with its shared failure count intact. The adapter's `deliverWebhook` calls it when a delivery ends without a verdict starting with the 0.6.0-next.98 candidate. See the [control interfaces](./src/redis/webhook-controls.d.ts).
 
 Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff. A no-argument `take()` reserves the unnamed slot until `reset()` clears the control. `reset('')` refills that slot. Named-only controls expire after full refill.
 
