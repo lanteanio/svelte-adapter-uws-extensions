@@ -42,6 +42,9 @@ export const MAX_CURSOR_WS = 10_000_000;
 /** Local topics tracked by `createCursor`. */
 export const MAX_CURSOR_TOPICS = 10_000_000;
 
+/** Topic hash slots cached by each Redis Cluster cursor tracker. */
+export const MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS = 4_096;
+
 /** Local member entries tracked by `createGroups`. */
 export const MAX_GROUPS_LOCAL_MEMBERS = 10_000_000;
 

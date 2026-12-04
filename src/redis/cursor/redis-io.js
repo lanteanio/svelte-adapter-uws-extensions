@@ -14,7 +14,7 @@
  */
 
 import Redis from 'ioredis';
-import { MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
+import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
 import { randomUuid, microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
@@ -31,12 +31,12 @@ import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../..
 // topic's slot keeps Cluster's usual routing and reconnection handling while
 // sending consecutive moves through the same master. No Lua runs per frame.
 class TopicPublish extends Redis.Command {
-	constructor(channel, message, routeKey) {
+	constructor(channel, message, routeSlot) {
 		super('publish', [channel, message]);
-		this.routeKey = routeKey;
+		this.routeSlot = routeSlot;
 	}
 	getSlot() {
-		return keySlot(this.routeKey);
+		return this.routeSlot;
 	}
 }
 
@@ -96,6 +96,7 @@ export function createRedisIo({
 	const hashKeyPrefix = client.key('cursor:{');
 	const clustered = isCluster(redis);
 	const driverPrefix = redis.options?.keyPrefix ?? '';
+	const relaySlots = clustered ? new Map() : null;
 
 	/**
 	 * Coalesced HSET writes. Latest-wins per (topic, key). Drained on the
@@ -480,6 +481,17 @@ export function createRedisIo({
 		return client.key('cursor:{' + topic + '}');
 	}
 
+	function relaySlot(topic, ownerKey) {
+		let slot = relaySlots.get(topic);
+		if (slot !== undefined) return slot;
+	// A topic's slot is stable when Cluster moves its owner. The bounded cache
+	// evicts in insertion order, so a hit does not update the eviction order.
+		slot = keySlot(driverPrefix + (ownerKey ?? hashKey(topic)));
+		if (relaySlots.size >= MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS) relaySlots.delete(relaySlots.keys().next().value);
+		relaySlots.set(topic, slot);
+		return slot;
+	}
+
 	// Cluster broadcasts each PUBLISH to every node. Consecutive same-topic
 	// moves in one turn can share the existing ordered BULK wire shape; peers
 	// already process its entries exactly like consecutive UPDATEs.
@@ -495,7 +507,7 @@ export function createRedisIo({
 			}
 		}
 		try {
-			redis.sendCommand(new TopicPublish(channel, message, driverPrefix + hashKey(topic)))
+			redis.sendCommand(new TopicPublish(channel, message, relaySlot(topic)))
 				.then(() => { if (b) for (let i = 0; i < count; i++) b.success(); }, failed);
 		} catch (error) { failed(error); }
 	}
@@ -681,7 +693,7 @@ export function createRedisIo({
 			const msg = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key } });
 			try {
 				const publish = clustered
-					? redis.sendCommand(new TopicPublish(channel, msg, driverPrefix + ownerKey))
+					? redis.sendCommand(new TopicPublish(channel, msg, relaySlot(topic, ownerKey)))
 					: redis.publish(channel, msg);
 				publishPromises.push(Promise.resolve(publish).then(() => null, error => error));
 			} catch (error) {
@@ -724,6 +736,7 @@ export function createRedisIo({
 		erasureEchoes.clear();
 		unconfirmedEchoes.clear();
 		flushClusterMoves();
+		relaySlots?.clear();
 		for (const parked of parkedByTopic.values()) {
 			for (const entry of parked) entry.message = null;
 			parked.clear();

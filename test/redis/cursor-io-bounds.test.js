@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRedisIo } from '../../src/redis/cursor/redis-io.js';
 import { execMultiSlot, keySlot } from '../../src/shared/cluster.js';
-import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
+import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
@@ -52,6 +52,22 @@ it('routes moves and batched removals from each topic through the same Cluster s
 		expect(messages.every(message => message.slot === keySlot(redis.options.keyPrefix + io.hashKey(topic)) &&
 			message.target === channel && message.instanceId === 'publisher')).toBe(true);
 	}
+});
+
+it('reuses the Cluster route slot for a topic and evicts it when the cache fills', () => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	redis.nodes = () => [];
+	const key = vi.spyOn(client, 'key');
+	redis.sendCommand = async command => { command.getSlot(); };
+	io = createRedisIo({ client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1, activeTopics: new Set() });
+	const routeKey = 'cursor:{room}';
+	const routeComputations = () => key.mock.calls.filter(([name]) => name === routeKey).length;
+	for (let i = 0; i < 3; i++) io.relay('room', 'join', { key: 'socket' });
+	expect(routeComputations()).toBe(1);
+	for (let i = 0; i < MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS; i++) io.relay('other-' + i, 'join', { key: 'socket' });
+	io.relay('room', 'join', { key: 'socket' });
+	expect(routeComputations()).toBe(2);
 });
 
 it('removes a disconnected cursor on its Cluster master while subscribe is parked and keeps later and unrelated moves', async () => {
@@ -148,32 +164,31 @@ it.each([false, true])('keeps REMOVE ahead of a rejoin with a busy client budget
 	expect(await redis.hget(io.hashKey('room'), 'socket')).toBe('rejoined-snapshot');
 });
 
-it('drains parked relays before a microtask scheduled on subscriber readiness can overtake them', async () => {
-	for (const clustered of [true, false]) {
-		const client = mockRedisClient('test:');
-		const { redis } = client;
-		if (clustered) redis.nodes = () => [];
-		const subscription = Promise.withResolvers();
-		const subscriber = client.duplicate();
-		subscriber.subscribe = () => subscription.promise;
-		client.duplicate = () => subscriber;
-		const seen = [];
-		redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
-		redis.publish = async (_channel, msg) => { seen.push(JSON.parse(msg)); };
-		io = createRedisIo({
-			client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
-			activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
-		});
-		const ready = io.ensureSubscriber({});
-		io.relay('room', 'update', { key: 'a', data: 'parked' });
-		ready.then(() => { io.relay('room', 'join', { key: 'a' }); });
-		subscription.resolve(1);
-		await ready;
-		await flush();
-		expect(seen.map(e => e.event)).toEqual(['update', 'join']);
-		io.dispose();
-		io = null;
-	}
+it.each([true, false])('drains parked relays before an earlier readiness callback can overtake them (Cluster: %s)', async clustered => {
+	const client = mockRedisClient('test:');
+	const { redis } = client;
+	if (clustered) redis.nodes = () => [];
+	const subscription = Promise.withResolvers();
+	const subscriber = client.duplicate();
+	subscriber.subscribe = () => subscription.promise;
+	client.duplicate = () => subscriber;
+	const seen = [];
+	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+	redis.publish = async (_channel, msg) => { seen.push(JSON.parse(msg)); };
+	io = createRedisIo({
+		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false
+	});
+	const ready = io.ensureSubscriber({});
+	// Subscribe to readiness before parking the update. A drain implemented as
+	// another readiness callback would publish the join first.
+	const joinAfterReady = ready.then(() => io.relay('room', 'join', { key: 'a' }));
+	io.relay('room', 'update', { key: 'a', data: 'parked' });
+	expect(seen).toEqual([]);
+	subscription.resolve(1);
+	await joinAfterReady;
+	await flush();
+	expect(seen.map(e => e.event)).toEqual(['update', 'join']);
 });
 
 it('keeps draining parked relays and settles readiness when a standalone publish throws synchronously', async () => {
