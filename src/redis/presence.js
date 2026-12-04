@@ -84,8 +84,10 @@ import { createConsistencyAuditor } from '../shared/auditor.js';
 import { checkRedisPresenceLocalIndex } from '../shared/invariants.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { assertPositiveInteger, defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 
+// trackedSubscribe returns one boolean for every refusal. Mirror the adapter's
+// cap to preserve the rate_limited reason and refuse a full socket before I/O.
 const MAX_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
 
 function atSubscriptionCap(ws, presenceTopic) {
@@ -189,7 +191,7 @@ const validateOptions = defineOptions({
 	clientUpdateFields: option.fieldNames,
 	maxTopicsPerConnection: option.known,
 	maxConnections: option.known,
-	maxTopics: inMemoryOnlyOption('Redis presence retains a shared roster for each active room across instances.'),
+	maxTopics: inMemoryOnlyOption('Redis presence retains a shared roster for each active room across instances.', assertPositiveInteger),
 	// Sent to Redis in milliseconds (HPEXPIRE / PX).
 	ttl: wholeExpiry({ scale: 1000, unit: 'seconds' }),
 	selfPreservation: option.known,
@@ -561,9 +563,9 @@ export function createPresence(client, options = {}) {
 		heldOrder.clear();
 	}
 
-	function evictHeldForSlot() {
+	function evictHeldForSlot(admitted = false) {
 		while (heldOrder.size && wsTopics.size + heldOrder.size >= maxConnections) {
-			void expireHeld(heldOrder.values().next().value).catch(() => {});
+			void expireHeld(heldOrder.values().next().value, false, admitted).catch(() => {});
 		}
 	}
 
@@ -581,7 +583,7 @@ export function createPresence(client, options = {}) {
 	 * exactly as its last connection would have.
 	 * @param {{ topic: string, key: string, data: Record<string, any>, platform: any }} record
 	 */
-	async function expireHeld(record, immediate = false) {
+	async function expireHeld(record, immediate = false, admitted = false) {
 		const { topic, key, data, platform } = record;
 		if (heldMembers.get(topic)?.get(key) !== record) return;
 		releaseHeld(topic, key);
@@ -596,7 +598,7 @@ export function createPresence(client, options = {}) {
 		// this instance reaches Redis after it.
 		let leaving = null;
 		let release = null;
-		try { release = guardBreaker(b); } catch { /* breaker open */ }
+		try { release = guardBreaker(admitted ? null : b); } catch { /* breaker open */ }
 		if (release !== null) {
 			let args;
 			try { args = leaveArgs(topic, key, data); } catch { release(); args = null; }
@@ -615,7 +617,7 @@ export function createPresence(client, options = {}) {
 		let userGone = -1;
 		try {
 			userGone = await leaving;
-			b?.success();
+			if (!admitted) b?.success();
 		} catch (err) {
 			b?.failure(err);
 		}
@@ -775,7 +777,7 @@ export function createPresence(client, options = {}) {
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
 
-	async function leaveTopic(ws, platform, topic) {
+	async function leaveTopic(ws, platform, topic, admitted = false) {
 		const connTopics = wsTopics.get(ws);
 		// Peel one role at a time: a participant leave removes ONLY the participant
 		// role (a co-resident sync-observer of the same topic survives, so its
@@ -822,7 +824,7 @@ export function createPresence(client, options = {}) {
 					let userGone = -1;
 					let leaving = null;
 					let release = null;
-					try { release = guardBreaker(b); } catch { /* breaker open */ }
+					try { release = guardBreaker(admitted ? null : b); } catch { /* breaker open */ }
 					if (release !== null) {
 						let args;
 						try { args = leaveArgs(topic, key, data); } catch { release(); args = null; }
@@ -842,7 +844,7 @@ export function createPresence(client, options = {}) {
 					if (leaving) {
 						try {
 							userGone = await leaving;
-							b?.success();
+							if (!admitted) b?.success();
 						} catch (err) {
 							b?.failure(err);
 						}
@@ -1277,19 +1279,26 @@ export function createPresence(client, options = {}) {
 				return;
 			}
 
+			// A refused join cannot evict an existing participant or hold. When
+			// probing, its eviction writes share this one admission with the join.
+			const cancelAdmission = guardBreaker(b);
 			if (!connTopics) {
-				evictHeldForSlot();
+				evictHeldForSlot(true);
 				if (wsTopics.size >= maxConnections) {
 					const oldest = wsTopics.keys().next().value;
 					// Each leave releases the local reservation and queues its Redis
 					// write synchronously. An independent observer role is preserved.
 					for (const oldTopic of [...wsTopics.get(oldest).keys()]) {
-						void leaveTopic(oldest, platform, oldTopic).catch(() => {});
+						void leaveTopic(oldest, platform, oldTopic, true).catch(() => {});
 					}
 				}
 			}
 			// Reserve this connection independently of concurrent joins.
 			const existingCounts = localCounts.get(topic);
+			if (!existingCounts && localCounts.size >= MAX_PRESENCE_TOPICS) {
+				cancelAdmission();
+				throw new Error(`presence: local topic count exceeded ${MAX_PRESENCE_TOPICS} on this instance`);
+			}
 			const prevCount = existingCounts ? (existingCounts.get(key) || 0) : 0;
 			let joinWrite = null;
 
@@ -1299,6 +1308,7 @@ export function createPresence(client, options = {}) {
 			// to Redis during any async gap.
 			if (!connTopics) {
 				if (wsTopics.size >= MAX_PRESENCE_WS) {
+					cancelAdmission();
 					throw new Error(
 						`presence: local ws count exceeded ${MAX_PRESENCE_WS} on this instance`
 					);
@@ -1315,11 +1325,6 @@ export function createPresence(client, options = {}) {
 
 			let counts = existingCounts;
 			if (!counts) {
-				if (localCounts.size >= MAX_PRESENCE_TOPICS) {
-					throw new Error(
-						`presence: local topic count exceeded ${MAX_PRESENCE_TOPICS} on this instance`
-					);
-				}
 				counts = new Map();
 				localCounts.set(topic, counts);
 			}
@@ -1329,14 +1334,6 @@ export function createPresence(client, options = {}) {
 			// below finds the user present and no join diff goes out. A failed
 			// join removes the field through undoJoin, as any failed join does.
 			releaseHeld(topic, key);
-
-			let cancelAdmission;
-			try {
-				cancelAdmission = guardBreaker(b);
-			} catch (err) {
-				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
-				throw err;
-			}
 
 			try {
 				// Redis 7.4+ feature gate (HEXPIRE). Probe once, cache. Throwing
@@ -1452,24 +1449,18 @@ export function createPresence(client, options = {}) {
 				throw err;
 			}
 
-			// Subscribe ws to presence channel (may have closed during async gap,
-			// or the connection may have reached its per-connection subscription cap).
+			// The adapter can refuse membership without closing the connection.
 			let subscribed = false;
-			let subscribeThrew = false;
-			try {
-				subscribed = addWsSubscription(ws, presenceTopic);
-			} catch {
-				subscribeThrew = true;
-			}
+			try { subscribed = addWsSubscription(ws, presenceTopic); } catch { /* subscription refused */ }
 			if (!subscribed) {
-				const rateLimited = !subscribeThrew && wsTopics.has(ws) && atSubscriptionCap(ws, presenceTopic);
+				let closed = wsTopics.get(ws)?.get(topic) !== reservation;
+				try { ws.getBufferedAmount(); } catch { closed = true; }
+				const rateLimited = !closed && atSubscriptionCap(ws, presenceTopic);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
-				if (rateLimited) {
-					cancelAdmission();
-					mJoinsAborted?.inc({ topic: mt(topic), reason: 'rate_limited' });
-					return;
-				}
-				throwWsClosed(topic, cancelAdmission);
+				if (closed) throwWsClosed(topic, cancelAdmission);
+				cancelAdmission();
+				mJoinsAborted?.inc({ topic: mt(topic), reason: rateLimited ? 'rate_limited' : 'subscription_refused' });
+				return;
 			}
 
 			// If ws closed after subscribe, leave() already handled

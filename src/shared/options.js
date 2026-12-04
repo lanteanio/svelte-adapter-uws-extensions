@@ -689,6 +689,14 @@ export function assertBooleanOption(surface, value) {
 	);
 }
 
+/** Refuse values outside a plugin's positive-integer option contract.
+ * @param {string} surface
+ * @param {unknown} value
+ */
+export function assertPositiveInteger(surface, value) {
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw new Error(`${surface} must be a positive integer`);
+}
+
 /**
  * Refuse a present value that is not an array of strings, with the adapter's
  * messages. A field list is compared against field names, so a non-string
@@ -892,11 +900,13 @@ function boundedEditDistance(a, b, bound) {
 
 /**
  * @param {string} reason Why this backend cannot apply the adapter's eviction policy.
- * @returns {(label: string) => void}
+ * @param {(label: string, value: unknown) => void} check The option's value rule.
+ * @returns {(label: string, value: unknown) => void}
  */
-export function inMemoryOnlyOption(reason) {
+export function inMemoryOnlyOption(reason, check) {
 	let warned = false;
-	return label => {
+	return (label, value) => {
+		check(label, value);
 		if (warned) return;
 		warned = true;
 		console.warn(`[extensions] ${label} applies only to the adapter's in-memory plugin. ${reason}`);

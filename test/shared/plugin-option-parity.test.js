@@ -27,13 +27,13 @@ import { createRateLimit } from '../../src/redis/ratelimit.js';
 
 const plugins = [
 	['presence', (o) => leadPresence(o), (redis, o) => createPresence(redis, o),
-		['key', 'select', 'heartbeat', 'topicThrottle', 'transient', 'binary', 'clientUpdateFields', 'maxFieldsBytes', 'maxTotalFieldsBytes', 'maxTopicsPerConnection', 'grace', 'maxConnections']],
+		['key', 'select', 'heartbeat', 'topicThrottle', 'transient', 'binary', 'clientUpdateFields', 'maxFieldsBytes', 'maxTotalFieldsBytes', 'maxTopicsPerConnection', 'grace', 'maxConnections', 'maxTopics']],
 	['cursor', (o) => leadCursor(o), (redis, o) => createCursor(redis, o),
 		['select', 'throttle', 'topicThrottle', 'binary', 'dictionary', 'maxConnections', 'maxTopics', 'maxDataBytes', 'maxTopicLength', 'minMove', 'position', 'viewport', 'backpressure']],
 	['groups', (o) => leadGroup('room', o), (redis, o) => createGroup(redis, 'room', o),
 		['meta', 'maxMembers', 'onJoin', 'onLeave', 'onFull', 'onClose']],
 	['ratelimit', (o) => leadRateLimit({ points: 2, interval: 1000, ...o }), (redis, o) => createRateLimit(redis, { points: 2, interval: 1000, ...o }),
-		['points', 'interval', 'blockDuration', 'keyBy', 'tenant', 'budget']]
+		['points', 'interval', 'blockDuration', 'keyBy', 'tenant', 'budget', 'maxBuckets', 'evictionSample', 'onEvict']]
 ];
 
 /** The shared values the Redis side refuses on purpose. */

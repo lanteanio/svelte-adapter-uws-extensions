@@ -17,6 +17,35 @@ async function probing() {
 	return breaker;
 }
 describe('presence breaker admission', () => {
+	it('keeps the existing participant when the breaker refuses a join at capacity', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const tracker = createPresence(mockRedisClient(), { breaker, maxConnections: 1 });
+		cleanup.push(tracker, breaker);
+		const platform = mockPlatform(), alice = mockWs({ id: 'alice' }), bob = mockWs({ id: 'bob' });
+		await tracker.join(alice, 'room', platform);
+		breaker.failure(new Error('offline'));
+		await expect(tracker.join(bob, 'room', platform)).rejects.toMatchObject({ name: 'CircuitBrokenError' });
+		expect(alice.isSubscribed('__presence:room')).toBe(true);
+		expect(bob.isSubscribed('__presence:room')).toBe(false);
+		breaker.reset();
+		expect(await tracker.list('room')).toEqual([expect.objectContaining({ id: 'alice' })]);
+	});
+	it('uses one breaker admission for eviction and its replacement while probing', async () => {
+		vi.useFakeTimers();
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+		const tracker = createPresence(mockRedisClient(), { breaker, maxConnections: 1 });
+		cleanup.push(tracker, breaker);
+		const platform = mockPlatform(), alice = mockWs({ id: 'alice' }), bob = mockWs({ id: 'bob' });
+		await tracker.join(alice, 'room', platform);
+		breaker.failure(new Error('offline'));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(breaker.state).toBe('probing');
+		await tracker.join(bob, 'room', platform);
+		expect(breaker.state).toBe('healthy');
+		expect(alice.isSubscribed('__presence:room')).toBe(false);
+		expect(bob.isSubscribed('__presence:room')).toBe(true);
+		expect(await tracker.list('room')).toEqual([expect.objectContaining({ id: 'bob' })]);
+	});
 	for (const denial of [undefined, false, 'DENIED', 'throw']) {
 		it(`does not consume a probe for authorization denial ${denial}`, async () => {
 			const breaker = await probing();

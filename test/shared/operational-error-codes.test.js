@@ -8,6 +8,7 @@ import { createConnectionRegistry } from '../../src/redis/registry.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createCursor } from '../../src/redis/cursor.js';
+import { createPresence } from '../../src/redis/presence.js';
 import { createWorkerPool } from '../../src/postgres/_tasks-worker-pool.js';
 import { registerPgLifecycle, onPgShutdown } from '../../src/postgres/_client-lifecycle.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
@@ -15,7 +16,7 @@ import { closeConnection } from '../../src/shared/redis-subscriber.js';
 
 vi.mock('../../src/shared/caps.js', async original => ({
 	...(await original()), MAX_REGISTRY_PENDING_REQUESTS: 2,
-	MAX_SHARDED_BUS_TOPICS: 2, MAX_CURSOR_TOPICS: 2, MAX_CURSOR_WS: 2
+	MAX_SHARDED_BUS_TOPICS: 2, MAX_CURSOR_TOPICS: 2, MAX_CURSOR_WS: 2, MAX_PRESENCE_WS: 2
 }));
 vi.mock('node:worker_threads', async original => {
 	const { EventEmitter } = await import('node:events');
@@ -174,6 +175,15 @@ it('identifies the cursor connection-state bound', () => {
 	cleanup.push(() => cursor.destroy());
 	for (let i = 0; i < 2; i++) cursor.update(mockWs({}), 'room', { x: i, y: i }, mockPlatform());
 	expect(() => cursor.update(mockWs({}), 'room', { x: 3, y: 3 }, mockPlatform())).toThrow(expect.objectContaining({ code: 'CURSOR_CONNECTION_CAPACITY_EXCEEDED' }));
+});
+it('preserves existing presence when the local connection ceiling refuses another join', async () => {
+	const presence = createPresence(mockRedisClient(), { maxConnections: 10_000_001 });
+	cleanup.push(() => presence.destroy());
+	const platform = mockPlatform();
+	await presence.join(mockWs({ id: 'alice' }), 'room', platform);
+	await presence.join(mockWs({ id: 'bob' }), 'room', platform);
+	await expect(presence.join(mockWs({ id: 'carol' }), 'room', platform)).rejects.toThrow('presence: local ws count exceeded 2 on this instance');
+	expect((await presence.list('room')).map(entry => entry.id).sort()).toEqual(['alice', 'bob']);
 });
 it('codes a Cluster publisher outage delivered to the breaker', async () => {
 	const client = mockRedisClient();

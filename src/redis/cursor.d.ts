@@ -6,7 +6,7 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 export interface RedisCursorOptions {
 	/** Maximum JSON data size in UTF-8 bytes. Invalid, over-depth, or oversized updates are dropped. Default 8192. */
 	maxDataBytes?: number;
-	/** Local cursor identities retained by this instance, oldest first under pressure. Default 1000000. */
+	/** Local cursor identities retained by this instance, oldest first under pressure. Default 1000000. The independent Redis tracker limit is 10000000 live identities. */
 	maxConnections?: number;
 	/**
 	 * Local mover rooms retained by this instance. Peer-owned cursors survive local eviction.

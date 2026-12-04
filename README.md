@@ -3382,9 +3382,9 @@ Requires `svelte-adapter-uws >= 0.5.0-next.4`: the `topPublishers` field on the 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `presence_joins_total` | counter | `topic` | Join events |
+| `presence_joins_aborted_total` | counter | `topic`, `reason` | Joins rolled back or skipped (`ws_closed`, `rate_limited`, `subscription_refused`) |
 | `presence_leaves_total` | counter | `topic` | Leave events |
 | `presence_heartbeats_total` | counter | | Heartbeat refresh cycles |
-| `presence_stale_cleaned_total` | counter | | Stale entries removed by cleanup |
 | `presence_total_online` | gauge | `topic` | Sum of per-topic online user counts by mapped class on this instance |
 | `presence_heartbeat_latency_ms` | gauge | | Duration of the most recent heartbeat tick in ms, or the age of the oldest refresh still outstanding |
 | `presence_keyspace_cleanups_total` | counter | | Topic hash removals that triggered an empty-list emit (keyspace mode only) |

@@ -10,7 +10,7 @@ export interface RedisPresenceOptions {
 	maxTotalFieldsBytes?: number;
 	/** Maximum presence topics per connection; excess joins are ignored. @default 100 */
 	maxTopicsPerConnection?: number;
-	/** Maximum live participant connections plus held roster entries on this instance. The oldest hold is released first, then the oldest connection. @default 1000000 */
+	/** Maximum live participant connections plus held roster entries on this instance. The oldest hold is released first, then the oldest connection. The independent Redis tracker limit is 10000000 live connections. @default 1000000 */
 	maxConnections?: number;
 	/** In-memory-only room-roster eviction policy. Supplying this to Redis presence emits a warning. */
 	maxTopics?: number;
@@ -217,10 +217,10 @@ export class WsClosedError extends Error {
 export interface RedisPresenceTracker {
 	/**
 	 * Add a connection to a topic's presence.
-	 * Ignores `__`-prefixed topics. Idempotent. If an open connection is at
-	 * its per-connection subscription cap, server state is rolled back and the
-	 * call resolves without joining (matching the adapter's presence plugin)
-	 * while recording `presence_joins_aborted_total{reason="rate_limited"}`.
+	 * Ignores `__`-prefixed topics. Idempotent. A subscription refused on an
+	 * open connection rolls back server state and resolves without joining.
+	 * `presence_joins_aborted_total` records `rate_limited` at the subscription
+	 * cap and `subscription_refused` for other open-socket refusals.
 	 *
 	 * @throws {TypeError} Topic contains quotes, backslashes, or control
 	 *   characters. The returned promise rejects before any state, Redis

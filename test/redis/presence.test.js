@@ -821,6 +821,29 @@ describe('redis presence', () => {
 			}
 		});
 
+		it('matches the adapter when a subscription is refused on an open socket', async () => {
+			const metrics = createMetrics();
+			const local = createPresence(client, { key: 'id', metrics });
+			const memory = createMemoryPresence({ key: 'id' });
+			const memPlatform = mockPlatform();
+			const wsRedis = mockWs({ id: 'alice' }), wsMem = mockWs({ id: 'alice' });
+			const topic = 'a'.repeat(257);
+			// The transport can refuse a topic while the WebSocket remains open.
+			wsRedis.subscribe = wsMem.subscribe = () => { throw new TypeError('Invalid WebSocket subscription topic'); };
+			try {
+				await expect(local.join(wsRedis, topic, platform)).resolves.toBeUndefined();
+				expect(() => memory.join(wsMem, topic, memPlatform)).not.toThrow();
+				expect(await local.count(topic)).toBe(0);
+				expect(memory.count(topic)).toBe(0);
+				expect(() => wsRedis.getBufferedAmount()).not.toThrow();
+				expect(statesOf(platform)).toHaveLength(0);
+				expect(metrics.serialize()).toContain('presence_joins_aborted_total{reason="subscription_refused",topic="all"} 1');
+			} finally {
+				local.destroy();
+				memory.clear();
+			}
+		});
+
 		it('allows a capped observer that already holds __presence:topic to join as a participant', async () => {
 			const local = createPresence(client, { key: 'id' });
 			const ws = mockWs({ id: '1' });
@@ -1679,11 +1702,14 @@ describe('redis presence', () => {
 	});
 
 	describe('rollback on join failure', () => {
-		it('throws WsClosedError when ws.subscribe throws after Redis write; rolls back local state', async () => {
+		it('throws WsClosedError when the socket closes during subscribe and rolls back local state', async () => {
 			const local = createPresence(client, { key: 'id' });
 			const ws = mockWs({ id: '1' });
 			ws.subscribe = (topic) => {
-				if (topic === '__presence:room') throw new Error('closed');
+				if (topic === '__presence:room') {
+					ws.close();
+					throw new Error('closed');
+				}
 				return true;
 			};
 
