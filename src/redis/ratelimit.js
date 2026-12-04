@@ -30,7 +30,12 @@ import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, inMemoryOnlyOption, option } from '../shared/options.js';
-import { customKeyString, validateBanDuration, assertBanSafeTimestamp } from './_ratelimit-key.js';
+import {
+	customKeyPrincipal,
+	assertAdminKeyGiven,
+	validateBanDuration,
+	assertBanSafeTimestamp
+} from './_ratelimit-key.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
 export { createCompositeRateLimit } from './composite-ratelimit.js';
@@ -592,7 +597,7 @@ export function createRateLimit(client, options) {
 	function resolveKey(ws) {
 		if (typeof keyBy === 'function') {
 			const k = keyBy(ws);
-			return typeof k === 'string' ? k : customKeyString(k);
+			return typeof k === 'string' ? k : customKeyPrincipal(k, 'redis ratelimit: keyBy must return');
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
 		if (ud) {
@@ -612,10 +617,11 @@ export function createRateLimit(client, options) {
 		return tenantId;
 	}
 
-	// Principal identities are JSON tuples. A null scope is explicit, and
-	// JSON escaping keeps arbitrary principal strings distinct on the UTF-8
-	// Redis wire, including embedded NUL and lone UTF-16 surrogates.
-	function bucketKey(key, tenantId) {
+	// Principal identities are JSON tuples `[scope, principal]`. A null scope
+	// is explicit, a null principal is the injective no-key bucket (distinct
+	// from every string including 'null', 'undefined' and '\0no-key'), and JSON
+	// escaping keeps arbitrary strings distinct on the UTF-8 Redis wire.
+	function bucketKey(principal, tenantId) {
 		if (budget === 'tenant') {
 			if (typeof tenantId !== 'string' || tenantId.length === 0) {
 				throw new Error("redis ratelimit: budget 'tenant' requires a non-empty tenant id from attribution or the tenant resolver; admin operations require their tenant id argument");
@@ -624,7 +630,15 @@ export function createRateLimit(client, options) {
 			return client.key(bucketPrefix + tenantId);
 		}
 		const scope = normalizePrincipalTenant(tenantId);
-		return client.key(bucketPrefix + JSON.stringify([scope, String(key)]));
+		return client.key(bucketPrefix + JSON.stringify([scope, principal]));
+	}
+
+	function adminBucketKey(key, tenantId, op) {
+		if (budget === 'tenant') return bucketKey('', tenantId);
+		const principal = typeof key === 'string'
+			? key
+			: customKeyPrincipal(key, `redis ratelimit: ${op} takes a key that is`);
+		return bucketKey(principal, tenantId);
 	}
 
 	// A connection's synthetic key never changes and its tenant rarely does, so
@@ -671,7 +685,7 @@ export function createRateLimit(client, options) {
 				if (!warnedStorageFloor) {
 					warnedStorageFloor = true;
 					// The key embeds the client identity; cut it should the error repeat it.
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RATELIMIT_STORE_FLOOR, { error: err, redact: [bk, key] });
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RATELIMIT_STORE_FLOOR, { error: err, redact: key === null ? [bk] : [bk, key] });
 				}
 				verdict = floor.consume(bk, cost);
 			}
@@ -721,7 +735,8 @@ export function createRateLimit(client, options) {
 			if (arguments.length > 2) {
 				throw new TypeError('redis ratelimit: reset takes at most 2 arguments (key, tenantId)');
 			}
-			const bk = bucketKey(key, tenantId);
+			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'reset', key);
+			const bk = adminBucketKey(key, tenantId, 'reset');
 			await withBreaker(b, () => redis.del(bk));
 		},
 
@@ -751,8 +766,9 @@ export function createRateLimit(client, options) {
 			if (arguments.length > 3) {
 				throw new TypeError('redis ratelimit: ban takes at most 3 arguments (key, duration, tenantId)');
 			}
+			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
-			const bk = bucketKey(key, tenantId);
+			const bk = adminBucketKey(key, tenantId, 'ban');
 			assertBanSafeTimestamp(dur, 'redis ratelimit');
 			await withBreaker(b, () => evalCached(redis, BAN_SCRIPT, 1, bk, dur, points, interval));
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
@@ -762,7 +778,8 @@ export function createRateLimit(client, options) {
 			if (arguments.length > 2) {
 				throw new TypeError('redis ratelimit: unban takes at most 2 arguments (key, tenantId)');
 			}
-			const bk = bucketKey(key, tenantId);
+			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'unban', key);
+			const bk = adminBucketKey(key, tenantId, 'unban');
 			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', 0));
 		},
 

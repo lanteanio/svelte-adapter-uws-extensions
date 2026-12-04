@@ -18,6 +18,12 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Rate-limit no-key bucket encoding and admin validation
+
+**Symptom:** Existing allowances or bans for callers whose custom `keyBy` returned `null` or `undefined` start fresh after upgrading; passing `undefined` as `key`, a non-number (including `null` or a string) as `duration`, a non-finite/non-positive/overflowing `duration`, an object/function/symbol as `key`, or extra positional arguments to `reset`, `ban`, `unban`, or `clear` rejects with a `TypeError`, `RangeError`, or `Error` before touching Redis.
+
+**Action:** `createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Old `'\0no-key'` buckets expire on their own, and any active ban placed on keyless callers under the previous version does not carry over; re-apply active keyless bans with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) if required during rollout. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
+
 ## PostgreSQL notify advisory gapTopics
 
 **Symptom:** `createNotifyBridge(pg, { channel, multiListener: 'advisory', lockId })` throws `notify bridge: gapTopics is required when multiListener is 'advisory'` at construction.

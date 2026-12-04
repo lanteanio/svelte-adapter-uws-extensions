@@ -435,12 +435,119 @@ describe('redis ratelimit', () => {
 			expect((await rl.consume(mockWs({ key: '42' }))).allowed).toBe(false);
 		});
 
-		it('custom function: undefined and null share one no-key bucket apart from the strings', async () => {
-			const rl = createRateLimit(client, { points: 1, interval: 60000, keyBy: (ws) => ws.getUserData().key });
-			expect((await rl.consume(mockWs({ key: undefined }))).allowed).toBe(true);
-			expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(false);
-			expect((await rl.consume(mockWs({ key: 'undefined' }))).allowed).toBe(true);
-			expect((await rl.consume(mockWs({ key: 'null' }))).allowed).toBe(true);
+		it('custom function: undefined and null share one injective no-key bucket apart from every string including NUL sentinels', async () => {
+			for (const refill of ['window', 'sliding', 'gcra']) {
+				const rl = createRateLimit(client, { points: 1, interval: 60000, refill, keyBy: (ws) => ws.getUserData().key });
+				expect((await rl.consume(mockWs({ key: undefined }))).allowed).toBe(true);
+				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(false);
+				for (const literal of ['undefined', 'null', '\0', '\0no-key', '\0\0', '\0\0conn:1']) {
+					expect((await rl.consume(mockWs({ key: literal }))).allowed, `${refill}:${JSON.stringify(literal)}`).toBe(true);
+					expect((await rl.peek(mockWs({ key: literal }))).allowed, `${refill}:peek:${JSON.stringify(literal)}`).toBe(false);
+				}
+				// reset(null) restores only the no-key bucket; literal string buckets stay exhausted.
+				await rl.reset(null);
+				expect((await rl.peek(mockWs({ key: undefined }))).allowed).toBe(true);
+				expect((await rl.peek(mockWs({ key: '\0no-key' }))).allowed).toBe(false);
+				expect((await rl.peek(mockWs({ key: 'null' }))).allowed).toBe(false);
+				// ban(null) / unban(null) act on the no-key bucket only.
+				await rl.ban(null, 60000);
+				expect((await rl.consume(mockWs({ key: undefined }))).allowed).toBe(false);
+				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(false);
+				await rl.reset('\0no-key');
+				expect((await rl.peek(mockWs({ key: '\0no-key' }))).allowed).toBe(true);
+				expect((await rl.peek(mockWs({ key: undefined }))).allowed).toBe(false);
+				await rl.unban(null);
+				expect((await rl.consume(mockWs({ key: null }))).allowed).toBe(true);
+				// Literal string admin ops never touch the no-key bucket.
+				await rl.reset(null);
+				await rl.ban('\0no-key', 60000);
+				await rl.ban('null', 60000);
+				await rl.ban('undefined', 60000);
+				expect((await rl.peek(mockWs({ key: undefined }))).allowed).toBe(true);
+				expect((await rl.peek(mockWs({ key: '\0no-key' }))).allowed).toBe(false);
+				expect((await rl.peek(mockWs({ key: 'null' }))).allowed).toBe(false);
+				expect((await rl.peek(mockWs({ key: 'undefined' }))).allowed).toBe(false);
+				await rl.clear();
+			}
+		});
+
+		it('admin reset/ban/unban handle null, numbers, and refuse undefined and non-primitives matching consume', async () => {
+			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
+			const guarded = createRateLimit(client, {
+				points: 1, interval: 60000,
+				keyBy: (ws) => ws.getUserData().key,
+				tenant: (ws) => ws.getUserData().tenant,
+				breaker
+			});
+
+			for (const [op, call] of [
+				['reset', () => guarded.reset(undefined)],
+				['reset', () => guarded.reset()],
+				['ban', () => guarded.ban(undefined, 1000)],
+				['ban', () => guarded.ban()],
+				['unban', () => guarded.unban(undefined)],
+				['unban', () => guarded.unban()]
+			]) {
+				const err = await call().catch((e) => e);
+				expect(err).toBeInstanceOf(TypeError);
+				expect(err.message).toContain(`redis ratelimit: ${op} got no key (undefined)`);
+			}
+
+			for (const [key, kind] of [
+				[{ userId: 'u1', secret: 'canary-999' }, 'an object'],
+				[['u1'], 'an array'],
+				[() => 'u1', 'a function'],
+				[Symbol('canary-999'), 'a symbol']
+			]) {
+				for (const [op, call] of [
+					['reset', () => guarded.reset(key)],
+					['ban', () => guarded.ban(key, 1000)],
+					['unban', () => guarded.unban(key)]
+				]) {
+					const err = await call().catch((e) => e);
+					expect(err).toBeInstanceOf(Error);
+					expect(err.message).toBe(
+						`redis ratelimit: ${op} takes a key that is a string (or a number) - got ${kind}. ` +
+						'Join the parts into one string yourself, e.g. `${user}:${ip}`.'
+					);
+					expect(inspect(err, { depth: 4 })).not.toContain('canary-999');
+				}
+			}
+			expect(breaker.guard).not.toHaveBeenCalled();
+
+			// Numbers/bigints/booleans share the bucket of their string form across consume and admin ops.
+			const rl = createRateLimit(client, {
+				points: 1, interval: 60000,
+				keyBy: (ws) => ws.getUserData().key,
+				tenant: (ws) => ws.getUserData().tenant
+			});
+			await rl.consume(mockWs({ key: 42, tenant: 'acme' }));
+			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(false);
+			await rl.reset(42n, 'acme');
+			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(true);
+			await rl.ban(42, 60000, 'acme');
+			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(false);
+			await rl.unban(42, 'acme');
+			expect((await rl.peek(mockWs({ key: '42', tenant: 'acme' }))).allowed).toBe(true);
+			// Tenant-scoped null admin ops affect only that tenant's no-key bucket.
+			await rl.ban(null, 60000, 'acme');
+			expect((await rl.peek(mockWs({ key: undefined, tenant: 'acme' }))).allowed).toBe(false);
+			expect((await rl.peek(mockWs({ key: undefined, tenant: 'other' }))).allowed).toBe(true);
+			await rl.unban(null, 'acme');
+			expect((await rl.peek(mockWs({ key: null, tenant: 'acme' }))).allowed).toBe(true);
+			// Local floor also preserves injective no-key separation during store outages.
+			const offlineClient = mockRedisClient();
+			offlineClient.redis.eval = async () => { throw new Error('offline'); };
+			offlineClient.redis.evalsha = async () => { throw new Error('offline'); };
+			const floored = createRateLimit(offlineClient, {
+				points: 1, interval: 60000,
+				keyBy: (ws) => ws.getUserData().key,
+				localFloorOnStorageFailure: true
+			});
+			expect((await floored.consume(mockWs({ key: undefined }))).allowed).toBe(true);
+			expect((await floored.consume(mockWs({ key: null }))).allowed).toBe(false);
+			expect((await floored.consume(mockWs({ key: '\0no-key' }))).allowed).toBe(true);
+			expect((await floored.consume(mockWs({ key: 'null' }))).allowed).toBe(true);
 		});
 
 		it.each([

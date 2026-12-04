@@ -21,6 +21,20 @@ import type { CircuitBreaker } from '../shared/breaker.js';
  */
 export type RefillMode = 'window' | 'sliding' | 'gcra';
 
+/**
+ * What a custom `keyBy` function may return. `null` and `undefined` both put the
+ * call in the injective no-key bucket, separate from every string including
+ * `'null'`, `'undefined'`, `'\0'` and `'\0no-key'`.
+ */
+export type RateLimitKey = string | number | bigint | boolean | null | undefined;
+
+/**
+ * The key an admin call addresses. `null` names the shared no-key bucket;
+ * `undefined` is refused with a `TypeError` (outside `budget: 'tenant'`, where
+ * the key is not read). Pass `keyBy(ws) ?? null` to act on a `keyBy` result.
+ */
+export type RateLimitAdminKey = string | number | bigint | boolean | null;
+
 export interface RedisRateLimitOptions {
 	/** In-memory-only bucket limit. Redis emits an option warning. */
 	maxBuckets?: number;
@@ -59,15 +73,16 @@ export interface RedisRateLimitOptions {
 	 * kept apart from the strings `'undefined'` and `'null'`. An object, function or symbol
 	 * result makes `consume()` and `peek()` reject; join the parts into one string yourself.
 	 */
-	keyBy?: 'ip' | 'connection' | ((ws: any) => string | number | null | undefined);
+	keyBy?: 'ip' | 'connection' | ((ws: any) => RateLimitKey);
 	/**
 	 * Optional per-connection tenant resolver. When set, the bucket key is scoped by
-	 * the returned tenant id using the version-2 JSON tuple `[tenantId, String(key)]`,
-	 * with null for an unscoped connection, so two tenants sharing a custom key get
-	 * independent buckets. Return null, undefined or an empty string for an unscoped
-	 * connection; any other value must be a string without NUL. When omitted,
-	 * reads the adapter's frozen connection attribution; an unattributed connection stays
-	 * in the unscoped principal key space.
+	 * the returned tenant id using the version-2 JSON tuple `[tenantId, key]`, with
+	 * `null` for an unscoped connection and `null` in the key slot for the shared
+	 * no-key bucket, so two tenants sharing a custom key get independent buckets and
+	 * no string key can collide with the no-key bucket. Return null, undefined or an
+	 * empty string for an unscoped connection; any other value must be a string
+	 * without NUL. When omitted, reads the adapter's frozen connection attribution;
+	 * an unattributed connection stays in the unscoped principal key space.
 	 */
 	tenant?: (ws: any) => string | null | undefined;
 	/**
@@ -156,8 +171,13 @@ export interface RedisRateLimiter {
 	 * point only when the request fails.
 	 */
 	peek(ws: any, cost?: number): Promise<ConsumeResult>;
-	/** Clear the bucket for a key (optionally scoped to a tenant). */
-	reset(key: string, tenant?: string | null): Promise<void>;
+	/**
+	 * Clear the bucket for a key (optionally scoped to a tenant). Pass `null` to address
+	 * the shared no-key bucket; outside `budget: 'tenant'`, `undefined` rejects with a
+	 * `TypeError` and objects, functions or symbols reject with an `Error`. Extra arguments
+	 * reject with a `TypeError`.
+	 */
+	reset(key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
 	/**
 	 * Right-to-erasure: clear a user's bucket. Meaningful only when `keyBy`
 	 * resolves to the userId; a no-op for ip/connection buckets. Counters-only,
@@ -173,11 +193,16 @@ export interface RedisRateLimiter {
 	 * expiry stays within `Number.MAX_SAFE_INTEGER`: non-numbers (including `null` and
 	 * strings) reject with a `TypeError` naming only the value kind; `0`, negative numbers,
 	 * `NaN`, `Infinity`, and safe-timestamp overflows reject with a `RangeError`. Extra
-	 * arguments beyond `(key, duration, tenant)` reject with a `TypeError`.
+	 * arguments beyond `(key, duration, tenant)` reject with a `TypeError`. The key follows
+	 * the same rules as `reset`: `null` addresses the shared no-key bucket.
 	 */
-	ban(key: string, duration?: number, tenant?: string | null): Promise<void>;
-	/** Remove a ban (optionally scoped to a tenant). */
-	unban(key: string, tenant?: string | null): Promise<void>;
+	ban(key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
+	/**
+	 * Remove a ban (optionally scoped to a tenant). The key follows the same rules as
+	 * `reset`: `null` addresses the shared no-key bucket, and extra arguments reject with
+	 * a `TypeError`.
+	 */
+	unban(key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
 	/** Reset all state, or only one tenant's buckets when a tenant id is given. */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (shared across every limiter on this client). */
@@ -221,7 +246,7 @@ export interface CompositeDimension {
 	 * makes `consume()` and `peek()` reject; join the parts into one string
 	 * yourself.
 	 */
-	keyBy: 'ip' | 'connection' | ((ws: any) => string | number | null | undefined);
+	keyBy: 'ip' | 'connection' | ((ws: any) => RateLimitKey);
 }
 
 export interface CompositeConsumeResult {
@@ -272,8 +297,12 @@ export interface CompositeRateLimiter {
 	 * without consuming.
 	 */
 	peek(ws: any, cost?: number): Promise<CompositeConsumeResult>;
-	/** Clear one dimension bucket. */
-	reset(dimension: string, key: string, tenant?: string | null): Promise<void>;
+	/**
+	 * Clear one dimension bucket. Pass `null` to address the dimension's shared no-key
+	 * bucket; `undefined` rejects with a `TypeError` and objects, functions or symbols
+	 * reject with an `Error`. Extra arguments reject with a `TypeError`.
+	 */
+	reset(dimension: string, key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
 	/**
 	 * Ban one key on one dimension (optionally scoped to a tenant). Uses `duration` in ms,
 	 * or falls back to the dimension's `blockDuration`, or defaults to 60 000 ms when
@@ -282,11 +311,15 @@ export interface CompositeRateLimiter {
 	 * (including `null` and strings) reject with a `TypeError` naming only the value kind;
 	 * `0`, negative numbers, `NaN`, `Infinity`, and safe-timestamp overflows reject with a
 	 * `RangeError`. Extra arguments beyond `(dimension, key, duration, tenant)` reject with
-	 * a `TypeError`.
+	 * a `TypeError`. The key follows the same rules as `reset`.
 	 */
-	ban(dimension: string, key: string, duration?: number, tenant?: string | null): Promise<void>;
-	/** Lift a ban on one dimension bucket. */
-	unban(dimension: string, key: string, tenant?: string | null): Promise<void>;
+	ban(dimension: string, key: RateLimitAdminKey, duration?: number, tenant?: string | null): Promise<void>;
+	/**
+	 * Lift a ban on one dimension bucket. The key follows the same rules as `reset`:
+	 * `null` addresses the dimension's shared no-key bucket, and extra arguments reject
+	 * with a `TypeError`.
+	 */
+	unban(dimension: string, key: RateLimitAdminKey, tenant?: string | null): Promise<void>;
 	/** Clear buckets (one tenant's hash-tag space, or the whole composite key space). */
 	clear(tenant?: string | null): Promise<void>;
 	/** The fleet-wide emergency scale surface (the same shared key the single-dimension limiter reads). */

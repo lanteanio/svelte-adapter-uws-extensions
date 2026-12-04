@@ -280,7 +280,7 @@ describe('composite ratelimit keyBy results', () => {
 		expect(stored(client, 'account')).toEqual(['42']);
 	});
 
-	it('puts undefined and null in one no-key bucket, apart from the strings of those names', async () => {
+	it('puts undefined and null in one injective no-key bucket, apart from every string including NUL sentinels', async () => {
 		const client = mockRedisClient('test-key:');
 		const composite = createCompositeRateLimit(client, { dimensions: dims((ws) => ws.getUserData().user) });
 		expect((await composite.consume(mockWs({ user: undefined, ip: '1.1.1.1' }))).remaining.account).toBe(1);
@@ -288,24 +288,98 @@ describe('composite ratelimit keyBy results', () => {
 		// The allowance of callers without a key is spent; peek sees the same bucket.
 		expect(await composite.consume(mockWs({ ip: '1.1.1.3' }))).toMatchObject({ allowed: false, tripped: 'account' });
 		expect(await composite.peek(mockWs({ user: null, ip: '1.1.1.3' }))).toMatchObject({ allowed: false, tripped: 'account' });
-		// A caller keyed by the string has an allowance of its own.
+		// A caller keyed by ordinary or NUL-leading strings has an allowance of its own.
 		expect((await composite.consume(mockWs({ user: 'undefined', ip: '1.1.1.4' }))).remaining.account).toBe(1);
 		expect((await composite.consume(mockWs({ user: 'null', ip: '1.1.1.5' }))).remaining.account).toBe(1);
-		expect(stored(client, 'account').sort()).toEqual(['\0no-key', 'null', 'undefined']);
+		expect((await composite.consume(mockWs({ user: '\0no-key', ip: '1.1.1.6' }))).remaining.account).toBe(1);
+		expect((await composite.consume(mockWs({ user: '\0', ip: '1.1.1.7' }))).remaining.account).toBe(1);
+		expect(stored(client, 'account').sort()).toEqual(['\0', '\0\0\0', '\0\0\0no-key', 'null', 'undefined']);
 	});
 
-	it('keeps string-key admin operations separate from the bucket for missing keys', async () => {
+	it('admin reset/ban/unban address null, NUL-leading strings, numbers, and refuse undefined and non-primitives', async () => {
 		const client = mockRedisClient('test-key:');
-		const composite = createCompositeRateLimit(client, { dimensions: dims(ws => ws.getUserData().user) });
+		const composite = createCompositeRateLimit(client, {
+			dimensions: dims(ws => ws.getUserData().user),
+			tenant: ws => ws.getUserData().org
+		});
 		const missing = mockWs({ ip: '1.1.1.1' });
 		const named = mockWs({ user: 'undefined', ip: '1.1.1.2' });
+		const sentinel = mockWs({ user: '\0no-key', ip: '1.1.1.3' });
+		const loneNul = mockWs({ user: '\0', ip: '1.1.1.4' });
 		await composite.consume(missing, 2);
 		await composite.ban('account', 'undefined', 60000);
+		await composite.ban('account', '\0no-key', 60000);
+		await composite.ban('account', '\0', 60000);
 		expect((await composite.peek(named)).allowed).toBe(false);
+		expect((await composite.peek(sentinel)).allowed).toBe(false);
+		expect((await composite.peek(loneNul)).allowed).toBe(false);
 		await composite.unban('account', 'undefined');
 		await composite.reset('account', 'undefined');
+		await composite.unban('account', '\0no-key');
+		await composite.unban('account', '\0');
 		expect((await composite.peek(named)).allowed).toBe(true);
+		expect((await composite.peek(sentinel)).allowed).toBe(true);
+		expect((await composite.peek(loneNul)).allowed).toBe(true);
 		expect((await composite.peek(missing)).allowed).toBe(false);
+
+		// null addresses the dimension's no-key bucket across reset/ban/unban and tenants.
+		await composite.reset('account', null);
+		expect((await composite.peek(missing)).allowed).toBe(true);
+		await composite.ban('account', null, 60000);
+		expect((await composite.peek(missing)).allowed).toBe(false);
+		expect((await composite.peek(sentinel)).allowed).toBe(true);
+		expect((await composite.peek(loneNul)).allowed).toBe(true);
+		await composite.unban('account', null);
+		expect((await composite.peek(missing)).allowed).toBe(true);
+
+		await composite.ban('account', null, 60000, 'acme');
+		expect((await composite.peek(mockWs({ ip: '1.1.1.1', org: 'acme' }))).allowed).toBe(false);
+		expect((await composite.peek(mockWs({ ip: '1.1.1.1', org: 'other' }))).allowed).toBe(true);
+		await composite.unban('account', null, 'acme');
+		expect((await composite.peek(mockWs({ ip: '1.1.1.1', org: 'acme' }))).allowed).toBe(true);
+
+		// Numeric keys match their string form across consume and admin ops.
+		await composite.consume(mockWs({ user: 42, ip: '1.1.1.5' }), 2);
+		expect((await composite.peek(mockWs({ user: '42', ip: '1.1.1.5' }))).allowed).toBe(false);
+		await composite.reset('account', 42n);
+		expect((await composite.peek(mockWs({ user: '42', ip: '1.1.1.5' }))).allowed).toBe(true);
+
+		// undefined throws TypeError; objects/arrays/functions/symbols throw Error without echoing data.
+		const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
+		const guarded = createCompositeRateLimit(client, { dimensions: dims(ws => ws.getUserData().user), breaker });
+		for (const [op, call] of [
+			['reset', () => guarded.reset('account', undefined)],
+			['reset', () => guarded.reset('account')],
+			['ban', () => guarded.ban('account', undefined, 1000)],
+			['ban', () => guarded.ban('account')],
+			['unban', () => guarded.unban('account', undefined)],
+			['unban', () => guarded.unban('account')]
+		]) {
+			const err = await call().catch((e) => e);
+			expect(err).toBeInstanceOf(TypeError);
+			expect(err.message).toContain(`redis composite ratelimit: ${op} got no key (undefined)`);
+		}
+		for (const [key, kind] of [
+			[{ userId: 'u1', secret: 'canary-999' }, 'an object'],
+			[['u1'], 'an array'],
+			[() => 'u1', 'a function'],
+			[Symbol('canary-999'), 'a symbol']
+		]) {
+			for (const [op, call] of [
+				['reset', () => guarded.reset('account', key)],
+				['ban', () => guarded.ban('account', key, 1000)],
+				['unban', () => guarded.unban('account', key)]
+			]) {
+				const err = await call().catch((e) => e);
+				expect(err).toBeInstanceOf(Error);
+				expect(err.message).toBe(
+					`redis composite ratelimit: ${op} takes a key that is a string (or a number) - got ${kind}. ` +
+					'Join the parts into one string yourself, e.g. `${user}:${ip}`.'
+				);
+				expect(inspect(err, { depth: 4 })).not.toContain('canary-999');
+			}
+		}
+		expect(breaker.guard).not.toHaveBeenCalled();
 	});
 
 	it('keeps the no-key bucket of one tenant apart from another tenant\'s', async () => {

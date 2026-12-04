@@ -41,7 +41,13 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { defineOptions, option } from '../shared/options.js';
-import { customKeyString, validateBanDuration, assertBanSafeTimestamp } from './_ratelimit-key.js';
+import {
+	customKeyPrincipal,
+	encodeEscapedKey,
+	assertAdminKeyGiven,
+	validateBanDuration,
+	assertBanSafeTimestamp
+} from './_ratelimit-key.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
 // moves to a fresh key space and old keys age out via TTL.
@@ -398,11 +404,13 @@ export function createCompositeRateLimit(client, options) {
 	function resolveDimKey(d, ws) {
 		const keyBy = d.keyBy;
 		if (typeof keyBy === 'function') {
-			// Keyed as the single-dimension limiter keys a custom result: a
-			// number by its string form, undefined and null in one no-key
-			// bucket of the dimension, an object, function or symbol refused.
+			// Keyed as the single-dimension and adapter limiters key a custom
+			// result: a number by its string form, undefined and null in one
+			// injective no-key bucket ('\0') with NUL-leading strings escaped,
+			// and an object, function or symbol refused.
 			const k = keyBy(ws);
-			return typeof k === 'string' ? k : customKeyString(k, d.keySurface);
+			const principal = typeof k === 'string' ? k : customKeyPrincipal(k, d.keySurface + ' must return');
+			return encodeEscapedKey(principal);
 		}
 		if (keyBy === 'connection') {
 			let k = wsKeys.get(ws);
@@ -413,8 +421,8 @@ export function createCompositeRateLimit(client, options) {
 			return k;
 		}
 		const ud = typeof ws.getUserData === 'function' ? ws.getUserData() : null;
-		if (ud) return String(ud.remoteAddress || ud.ip || ud.address || 'unknown');
-		return 'unknown';
+		const raw = ud ? String(ud.remoteAddress || ud.ip || ud.address || 'unknown') : 'unknown';
+		return encodeEscapedKey(raw);
 	}
 
 	// One hash tag per (tenant) check groups every dimension key onto one
@@ -434,6 +442,12 @@ export function createCompositeRateLimit(client, options) {
 	}
 	function dimBucketKey(tenantId, dimName, key) {
 		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':' + dimName + '\0' + key);
+	}
+	function adminDimBucketKey(tenantId, dimName, key, op) {
+		const principal = typeof key === 'string'
+			? key
+			: customKeyPrincipal(key, `redis composite ratelimit: ${op} takes a key that is`);
+		return dimBucketKey(tenantId, dimName, encodeEscapedKey(principal));
 	}
 
 	// In-process floor: one bucket map per dimension with the same
@@ -655,7 +669,8 @@ export function createCompositeRateLimit(client, options) {
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
-			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			assertAdminKeyGiven('redis composite ratelimit', 'reset', key);
+			const bk = adminDimBucketKey(tenantId, dimName, key, 'reset');
 			await withBreaker(b, () => redis.del(bk));
 		},
 
@@ -663,7 +678,7 @@ export function createCompositeRateLimit(client, options) {
 		 * Ban one key on one dimension for `duration` ms (subsequent checks trip
 		 * that dimension without consuming anywhere).
 		 * @param {string} dimName
-		 * @param {string} key
+		 * @param {string | number | bigint | boolean | null} key
 		 * @param {number} [duration]
 		 * @param {string | null} [tenantId]
 		 */
@@ -675,8 +690,9 @@ export function createCompositeRateLimit(client, options) {
 			if (!d) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
+			assertAdminKeyGiven('redis composite ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, d.blockDuration || 60000, 'redis composite ratelimit');
-			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			const bk = adminDimBucketKey(tenantId, dimName, key, 'ban');
 			assertBanSafeTimestamp(dur, 'redis composite ratelimit');
 			await withBreaker(b, async () => {
 				// Seed points/resetAt alongside the ban (like the single-dim
@@ -694,7 +710,7 @@ export function createCompositeRateLimit(client, options) {
 		/**
 		 * Lift a ban on one dimension bucket.
 		 * @param {string} dimName
-		 * @param {string} key
+		 * @param {string | number | bigint | boolean | null} key
 		 * @param {string | null} [tenantId]
 		 */
 		async unban(dimName, key, tenantId) {
@@ -704,7 +720,8 @@ export function createCompositeRateLimit(client, options) {
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
-			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			assertAdminKeyGiven('redis composite ratelimit', 'unban', key);
+			const bk = adminDimBucketKey(tenantId, dimName, key, 'unban');
 			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', '0'));
 		},
 

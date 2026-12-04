@@ -61,30 +61,67 @@ export function assertBanSafeTimestamp(dur, surface) {
 }
 
 /**
- * The one bucket every `undefined` or `null` keyBy result shares - a caller
- * with no key, such as an anonymous user keyed by user id. Kept apart from the
- * strings `'undefined'` and `'null'`, which are ordinary keys.
+ * Escaped bucket name every `undefined` or `null` keyBy result shares in the
+ * composite limiter - a lone NUL, matching the adapter's in-memory limiter.
  */
-const NO_KEY_BUCKET = '\0no-key';
+export const NO_KEY_ESCAPED = '\u0000';
 
 /**
- * The bucket key for a custom keyBy result that is not a string, as the
- * adapter's in-memory limiter keys it. A number, bigint or boolean is keyed by
- * its string form, so `42` and `'42'` share a bucket; `undefined` and `null`
- * share one bucket of their own. An object, a function or a symbol is refused:
- * its string form would put every such caller in one shared bucket. The
- * refusal names the kind of result and never the result: a keyBy that returns
- * the connection's user data would otherwise put that data in an error on
- * every message.
- * @param {unknown} key
- * @param {string} [surface] - how the refusal names the keyBy that returned it
+ * Prefix any string starting with NUL with two NULs so no raw string key
+ * (including `'\0'` or `'\0no-key'`) can collide with {@link NO_KEY_ESCAPED}
+ * or internal connection keys.
+ * @param {string} raw
  * @returns {string}
  */
-export function customKeyString(key, surface = 'redis ratelimit: keyBy') {
-	if (key === undefined || key === null) return NO_KEY_BUCKET;
+export function escapeKey(raw) {
+	return raw.charCodeAt(0) === 0 ? '\u0000\u0000' + raw : raw;
+}
+
+/**
+ * Encode a normalized principal (`string | null`) into the injective NUL-escaped
+ * string form used by the composite limiter.
+ * @param {string | null} principal
+ * @returns {string}
+ */
+export function encodeEscapedKey(principal) {
+	return principal === null ? NO_KEY_ESCAPED : escapeKey(principal);
+}
+
+/**
+ * Normalize a custom `keyBy` result or admin key into `string | null`, matching
+ * the adapter's in-memory limiter. A number, bigint or boolean is keyed by its
+ * string form, so `42` and `'42'` share a bucket; `undefined` and `null` map to
+ * `null` (the shared no-key bucket, kept apart from every string including
+ * `'undefined'`, `'null'`, `'\0'` and `'\0no-key'`). An object, function or
+ * symbol is refused by kind without echoing the value.
+ * @param {unknown} key
+ * @param {string} [surface] - how the refusal names the caller
+ * @returns {string | null}
+ */
+export function customKeyPrincipal(key, surface = 'redis ratelimit: keyBy must return') {
+	if (key === undefined || key === null) return null;
+	if (typeof key === 'string') return key;
 	if (typeof key !== 'object' && typeof key !== 'function' && typeof key !== 'symbol') return String(key);
 	throw new Error(
-		`${surface} must return a string (or a number) - got ${describeKind(key)}. ` +
+		`${surface} a string (or a number) - got ${describeKind(key)}. ` +
 		'Join the parts into one string yourself, e.g. `${user}:${ip}`.'
 	);
+}
+
+/**
+ * Refuse an admin call without a key (`undefined`, given or omitted). That is
+ * almost always a missing field; callers address the shared no-key bucket with
+ * an explicit `null` instead.
+ * @param {string} surface
+ * @param {string} op
+ * @param {unknown} key
+ */
+export function assertAdminKeyGiven(surface, op, key) {
+	if (key === undefined) {
+		throw new TypeError(
+			`${surface}: ${op} got no key (undefined), which is usually a missing field. ` +
+			'Pass null to address the bucket every caller without a key shares; ' +
+			'to act on a keyBy result, pass keyBy(ws) ?? null.'
+		);
+	}
 }
