@@ -592,18 +592,20 @@ export function createReplay(client, options = {}) {
 	// Trim by sequence number: seqs are contiguous per topic (1, 2, 3, ...) so
 	// the cutoff is trivially computable. Trim failure must not block the live
 	// publish path -- the periodic cleanup will catch any excess rows later.
+	// The epoch and event rows come from the same statement snapshot. If a
+	// concurrent clear locks those rows, the trim skips them and never sees
+	// event rows from the new generation.
 	// Shared by publish and publishBatch so both reuse one prepared statement
 	// (same name requires byte-identical text).
 	async function trimTopicTo(topic, cutoff, epoch) {
 		try {
 			await client.query({
 				name: 'replay_trim_' + table,
-				text: `WITH owner AS MATERIALIZED (
-					SELECT topic FROM ${seqTable} WHERE topic = $1 AND epoch = $3 AND caller_floor IS NULL
-					 FOR KEY SHARE SKIP LOCKED
-				), stale AS (
-					SELECT r.${pkCol} FROM ${table} r JOIN owner o ON o.topic = r.topic
-					 WHERE r.seq <= $2 ORDER BY r.seq FOR UPDATE OF r SKIP LOCKED
+				text: `WITH stale AS (
+					SELECT r.${pkCol} FROM ${table} r
+					 WHERE r.topic = $1 AND r.seq <= $2
+					   AND EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = $1 AND s.epoch = $3 AND s.caller_floor IS NULL)
+					 ORDER BY r.seq FOR UPDATE OF r SKIP LOCKED
 				)
 				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
 				values: [topic, cutoff, epoch]

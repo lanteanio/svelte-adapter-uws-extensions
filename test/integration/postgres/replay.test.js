@@ -306,6 +306,50 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('seq-based trim', () => {
+		it('uses the old event snapshot when the replacement commits during the trim statement', async () => {
+			const gate = await client.connect();
+			const lock = 91827360;
+			const delayed = {
+				...client,
+				query(statement, ...args) {
+					if (statement?.name === 'replay_trim_' + TABLE) {
+						const text = statement.text.replace('WITH stale AS (', `WITH paused AS MATERIALIZED (
+							SELECT pg_advisory_xact_lock(${lock}::bigint)
+						), stale AS (`).replace('WHERE r.topic = $1', 'WHERE EXISTS (SELECT 1 FROM paused) AND r.topic = $1');
+						return client.query({ ...statement, name: statement.name + '_held', text }, ...args);
+					}
+					return client.query(statement, ...args);
+				}
+			};
+			const original = createReplay(delayed, { table: TABLE, size: 2, cleanupInterval: 0 });
+			let publish, locked = false;
+			try {
+				for (let i = 0; i < 2; i++) await original.publish(platform, 'chat', 'old', i);
+				const previous = await original.currentEpoch('chat');
+				await gate.query('SELECT pg_advisory_lock($1::bigint)', [lock]);
+				locked = true;
+				publish = original.publish(platform, 'chat', 'old', 2);
+				await expect.poll(async () => (await client.query(`SELECT EXISTS (
+					SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = $1::oid AND NOT granted
+				) AS waiting`, [lock])).rows[0].waiting, { timeout: 5000 }).toBe(true);
+				await replay.clear();
+				await replay.publish(platform, 'chat', 'new', 10);
+				const current = await replay.currentEpoch('chat');
+				expect(current).not.toBe(previous);
+				await gate.query('SELECT pg_advisory_unlock($1::bigint)', [lock]);
+				locked = false;
+				await publish;
+				expect(await replay.read('chat', 0, current)).toEqual({
+					seq: 1, epoch: current, complete: true, events: [{ topic: 'chat', event: 'new', data: 10, seq: 1 }]
+				});
+			} finally {
+				if (locked) await gate.query('SELECT pg_advisory_unlock($1::bigint)', [lock]);
+				gate.release();
+				await publish;
+				original.destroy();
+			}
+		});
+
 		it.each(['single', 'batch'])('does not let a delayed %s trim delete a replacement generation', async kind => {
 			const reachedTrim = Promise.withResolvers();
 			const resume = Promise.withResolvers();
