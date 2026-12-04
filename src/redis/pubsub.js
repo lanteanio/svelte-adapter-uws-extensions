@@ -736,14 +736,14 @@ export function createPubSubBus(client, options = {}) {
 					const reply = results?.[i];
 					if (Array.isArray(reply) && reply.length === 2 && reply[0] === null) relayed += batch[i].count;
 					else {
-						err ||= reply?.[0] ?? new Error('pubsub bus: Redis did not confirm every publish in the pipeline');
+						err ??= reply?.[0];
 						failedEnvelopes++;
 						gapNotices.lostOutbound(batch[i].topics, submitted);
 					}
 				}
 				if (relayed > 0) mRelayed?.inc(relayed);
 				relayMetrics?.settled(started, batch.length, failedEnvelopes, totalMessages - relayed);
-				if (err) { hints?.lostOutbound(); b?.failure(err); }
+				if (failedEnvelopes > 0) { hints?.lostOutbound(); b?.failure(err); }
 				else { b?.success(); relayedOk(submitted); }
 			}).catch(failed);
 		} catch (err) { failed(err); }

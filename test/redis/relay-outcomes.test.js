@@ -7,9 +7,9 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
-for (const [name, factory, prefix, method] of [
-	['standard', createPubSubBus, 'pubsub', 'publish'],
-	['sharded', createShardedBus, 'sharded_pubsub', 'spublish']
+for (const [name, factory, prefix, method, expiryClockReads] of [
+	['standard', createPubSubBus, 'pubsub', 'publish', 3],
+	['sharded', createShardedBus, 'sharded_pubsub', 'spublish', 0]
 ]) describe(`${name} relay outcomes`, () => {
 	let client, source, metrics, bus, clock, diagnostics;
 	beforeEach(() => {
@@ -115,11 +115,13 @@ for (const [name, factory, prefix, method] of [
 		expect(count('_relay_attempts_total', 'outcome="error"')).toBe(0);
 		expect(count('_relay_duration_seconds_count')).toBe(0);
 	});
-	it('does not read the duration clock when metrics are disabled', async () => {
+	it('reads only the queue expiry clock when metrics are disabled', async () => {
 		const monotonic = vi.fn(() => 0);
 		setRuntimeEnv({ clock: { monotonic } });
 		const wrapped = setup({ metrics: undefined });
 		wrapped.publish('a', 'event', 1); await flush();
-		expect(monotonic).not.toHaveBeenCalled();
+		// Expiry stamps the entry and drain turn, then checks the age before
+		// dispatch. Timing the Redis call would read the clock twice more.
+		expect(monotonic).toHaveBeenCalledTimes(expiryClockReads);
 	});
 });
