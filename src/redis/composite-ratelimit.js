@@ -458,11 +458,16 @@ export function createCompositeRateLimit(client, options) {
 	}
 	function requestBucketKeys(ws) {
 		const tenantId = tenant ? tenant(ws) : null;
-		let tag;
-		return dimList.map((d) => {
-			const key = resolveDimKey(d, ws);
-			return dimBucketKey(tag ??= tagFor(tenantId), d.name, key);
-		});
+		const first = dimList[0];
+		const firstKey = resolveDimKey(first, ws);
+		const tag = tagFor(tenantId);
+		const keys = new Array(dimList.length);
+		keys[0] = dimBucketKey(tag, first.name, firstKey);
+		for (let i = 1; i < dimList.length; i++) {
+			const dimension = dimList[i];
+			keys[i] = dimBucketKey(tag, dimension.name, resolveDimKey(dimension, ws));
+		}
+		return keys;
 	}
 
 	// In-process floor: one bucket map per dimension with the same
