@@ -354,7 +354,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 	 * drop-stale, fire-once, clean handoff) over a REAL Redis - without importing
 	 * the realtime singleton (which cannot run two instances in one process).
 	 */
-	function instance(opts) {
+	function instance(topic, opts) {
 		const sm = track(createSmoothCluster(client, opts));
 		const owned = new Map();     // topic -> epoch
 		const authority = new Map(); // topic -> Map(identity -> { state, lastAckedId })
@@ -386,8 +386,9 @@ describe('redis smooth cluster coordinator (integration)', () => {
 				if (!m.has(identity)) m.set(identity, { state: 0, lastAckedId: 0 });
 				sm.sendSyncReply(t, corr, origin, { ack: m.get(identity).lastAckedId, states: [...m].map(([k, v]) => ({ key: k, state: v.state })) }, epoch);
 			},
-			onSyncReply: (_topic, corr) => syncReplies.add(corr),
+			onSyncReply: (t, corr) => { if (t === topic) syncReplies.add(corr); },
 			onBroadcast: (t, event, data, _exclude, seq, _owner, epoch) => {
+				if (t !== topic) return;
 				let w = seen.get(t);
 				const order = w ? epochOrder(epoch, w.epoch) : 1;
 				if (order < 0) return;                 // a replaced tenure
@@ -417,8 +418,8 @@ describe('redis smooth cluster coordinator (integration)', () => {
 
 	it('end-to-end: forwarded commands apply once, broadcasts dedup, and ownership hands off cleanly', async () => {
 		const T = '__smooth:e2e:1';
-		const a = instance();
-		const b = instance();
+		const a = instance(T);
+		const b = instance(T);
 
 		// A owns T; B is a non-owner holding a local client 'p'.
 		expect(await a.acquire(T)).toBe(true);
@@ -442,8 +443,11 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		// higher ceiling than the default absorbs a rare cluster delivery spike under
 		// full-suite connection load.
 		await waitFor(() => b.appliedUpdates.length >= 2 && b.firedEvents.length >= 2, 4000);
-		expect(a.authState(T, 'p')).toBe(8);                                  // applied once each: 5 + 3
-		expect(b.appliedUpdates[b.appliedUpdates.length - 1].state).toBe(8);  // converged on B
+		expect(a.authState(T, 'p')).toBe(8);
+		expect(b.appliedUpdates).toEqual([
+			{ topic: T, key: 'p', state: 5 },
+			{ topic: T, key: 'p', state: 8 }
+		]);
 
 		// Redelivery of an already-acked command is dropped (drop-stale): no extra
 		// update reaches B and the authoritative state is unchanged.
