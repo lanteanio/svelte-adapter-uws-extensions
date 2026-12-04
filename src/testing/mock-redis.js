@@ -1265,7 +1265,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					}
 					return [now, prior, previousGeneration];
 				}
-				for (const operation of ['ADD', 'DROP', 'PAGE_STATE', 'PAGE_BACKFILL', 'READ_PAGE']) {
+				for (const operation of ['ADD', 'DROP', 'PAGE_STATE', 'PAGE_BACKFILL', 'PAGE_PRUNE', 'READ_PAGE']) {
 					if (script.startsWith('-- DLQ_' + operation)) return evalDeadLetter(numKeys, args, operation);
 				}
 
@@ -2902,7 +2902,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			function indexPage(at, id, topic) {
 				const member = pageMember(scoreKey(at), id), scoped = topic + ':' + member;
 				zadd(pageKey, 0, member);
-				zadd(topicPageKey, 0, scoped);
+				if (topic !== '') zadd(topicPageKey, 0, scoped);
 				hash(pageMemberKey).set(id, scoped);
 			}
 			if (operation === 'DROP') return argv.slice(1).reduce((removed, id) => removed + drop(id), 0);
@@ -2914,6 +2914,21 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				if (!store.has(epochKey)) store.set(epochKey, epoch);
 				indexPage(at, id, topic);
 				return 1;
+			}
+			if (operation === 'PAGE_PRUNE') {
+				const [after, limit] = argv;
+				const batch = members(pageKey).sort().filter(m => after === '' || m > after).slice(0, Number(limit));
+				for (const member of batch) {
+					const id = /\/0*(\d+)$/.exec(member)?.[1];
+					if (id !== undefined && zscore(orderKey, id) !== undefined) continue;
+					zrem(pageKey, member);
+					const scoped = id === undefined ? undefined : hashes.get(pageMemberKey)?.get(id);
+					if (scoped !== undefined) {
+						zrem(topicPageKey, scoped);
+						hdel(pageMemberKey, id);
+					}
+				}
+				return batch.length < Number(limit) ? '' : batch[batch.length - 1];
 			}
 			if (operation === 'READ_PAGE') {
 				const [epoch, topic, at, id, limit, maxBytes, ttl, mode] = argv;

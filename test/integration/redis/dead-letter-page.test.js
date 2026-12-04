@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ReplyError } from 'ioredis';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createDeadLetter } from '../../../src/redis/dead-letter.js';
+import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { capture, redisPageCases } from '../../helpers/redis-dead-letter-page.js';
 
 describe('real Redis dead-letter paging', () => {
@@ -12,6 +14,30 @@ describe('real Redis dead-letter paging', () => {
 	beforeEach(async () => { await resetBackendKeys(a); });
 	afterAll(async () => { await resetBackendKeys(a); await a.quit(); await b.quit(); });
 	redisPageCases(() => [a, b]);
+
+	it('rejects page() with the Redis error itself, which counts against the breaker', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const store = createDeadLetter(a, { breaker });
+		try {
+			await store.add(capture('t', 10, 'one'));
+			for (const options of [{ limit: 0 }, { maxBytes: 0 }, { after: 'bad' }]) {
+				await expect(store.page(options)).rejects.toMatchObject({ name: 'TypeError', code: 'INVALID_REQUEST' });
+			}
+			expect(breaker.failures).toBe(0);
+			// The index holds the record; reading its payload meets a string.
+			const recs = a.key('dlq:recs:{dlq}');
+			await a.redis.del(recs);
+			await a.redis.set(recs, 'not a hash');
+			const error = await store.page().then(() => null, failure => failure);
+			expect(error).toBeInstanceOf(ReplyError);
+			expect(error.message).toMatch(/WRONGTYPE/);
+			expect(error.code).not.toBe('INVALID_REQUEST');
+			expect(error.cause).toBeUndefined();
+			expect(breaker.state).toBe('broken');
+		} finally {
+			breaker.destroy();
+		}
+	});
 
 	it('expires the cursor generation with an idle queue and rejects its cursor after sequence reuse', async () => {
 		const store = createDeadLetter(a, { ttlMs: 200 });

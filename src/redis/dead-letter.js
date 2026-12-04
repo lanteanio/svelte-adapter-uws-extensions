@@ -74,7 +74,7 @@
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createHash } from 'node:crypto';
-import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
+import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, PRUNE_PAGES, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
 import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -94,6 +94,9 @@ import { carriedTraceContext, normalizeTraceContext } from '../shared/trace-cont
 // budget; a single delivery whose total duration exceeds this is a narrow,
 // documented residual. Mirrors the in-memory store's 10-minute window.
 const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
+
+// Members examined per round trip while ready() builds the page index.
+const PREPARE_BATCH = 100;
 
 // KEYS: seq, recs, order, tenant, tenant-order, tenant-size, tenant-rank,
 // capture (identity -> id), capture-owner (id -> identity), bytes (id -> the
@@ -445,23 +448,39 @@ export function createDeadLetter(client, options = {}) {
 		return { generation, complete: Number(total) === Number(indexed) && (Number(total) === 0 || generation !== '') };
 	}
 
+	// Only the Redis calls run through the breaker: a record that does not
+	// parse and a collection changed by an older writer are not Redis failures.
 	let preparing;
 	async function preparePages() {
-		if ((await pageState()).complete) return;
+		const initial = await withBreaker(b, pageState);
+		if (initial.complete && initial.generation === '') return;
+		// Even when the counts match, an earlier writer can have removed an
+		// indexed row and added an unindexed one. Prune before trusting counts.
+		let after = '';
+		do {
+			const from = after;
+			after = await withBreaker(b, () => evalCached(redis, PRUNE_PAGES, keys.length, ...keys, from, PREPARE_BATCH));
+		} while (after);
+		if ((await withBreaker(b, pageState)).complete) return;
 		const generation = randomUuid();
 		let cursor = '0';
 		do {
-			const [next, entries] = await redis.zscan(orderKey, cursor, 'COUNT', 100);
+			const [next, entries] = await withBreaker(b, () => redis.zscan(orderKey, cursor, 'COUNT', PREPARE_BATCH));
 			for (let i = 0; i < entries.length; i += 2) {
 				const id = entries[i];
-				if (await redis.hexists(keys[12], id)) continue;
-				const json = await redis.hget(recsKey, id);
-				const topic = json == null ? undefined : JSON.parse(json).topic;
-				await evalCached(redis, BACKFILL_PAGE, keys.length, ...keys, id, pageTopic(topic), generation);
+				if (await withBreaker(b, () => redis.hexists(keys[12], id))) continue;
+				const json = await withBreaker(b, () => redis.hget(recsKey, id));
+				// A record that does not parse has no topic. It joins the global
+				// order only, so the index stays complete, and reads skip it as
+				// they skip it in get(), list() and summary().
+				const topic = pageTopic(parseRecord(id, json)?.topic);
+				await withBreaker(b, () => evalCached(redis, BACKFILL_PAGE, keys.length, ...keys, id, topic, generation));
 			}
 			cursor = String(next);
 		} while (cursor !== '0');
-		if (!(await pageState()).complete) throw new Error('redis dead-letter: page indexes changed during upgrade; repeat ready() after upgrading all writers');
+		if (!(await withBreaker(b, pageState)).complete) {
+			throw new Error('redis dead-letter: the collection changed while ready() indexed it, as a writer of an earlier release does; upgrade every writer, then call ready() again');
+		}
 	}
 
 	async function readPage(request, mode) {
@@ -598,7 +617,7 @@ export function createDeadLetter(client, options = {}) {
 
 	return {
 		ready() {
-			preparing ??= withBreaker(b, preparePages).finally(() => { preparing = undefined; });
+			preparing ??= preparePages().finally(() => { preparing = undefined; });
 			return preparing;
 		},
 

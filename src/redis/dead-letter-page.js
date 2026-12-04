@@ -31,7 +31,7 @@ local function index_page(id, at, topic)
 	local member = page_member(score_key(at), id)
 	local scoped = topic .. ':' .. member
 	redis.call('ZADD', KEYS[11], 0, member)
-	redis.call('ZADD', KEYS[12], 0, scoped)
+	if topic ~= '' then redis.call('ZADD', KEYS[12], 0, scoped) end
 	redis.call('HSET', KEYS[13], id, scoped)
 end
 `;
@@ -54,6 +54,30 @@ index_page(id, tonumber(at), ARGV[2])
 local ttl = redis.call('PTTL', KEYS[3])
 if ttl >= 0 then for i = 11, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end end
 return 1
+`;
+
+// A writer of an earlier release removes a record from the keys it knows and
+// leaves the record's page entries behind. Remove the page members whose ID
+// has no order score, with their topic member and mapping, so the index can
+// match the order set again. ARGV: the last member the previous call examined
+// ('' at first) and how many members to examine. Returns the last member
+// examined, or '' when none follows.
+export const PRUNE_PAGES = `-- DLQ_PAGE_PRUNE
+local limit = tonumber(ARGV[2])
+local members = redis.call('ZRANGEBYLEX', KEYS[11], ARGV[1] == '' and '-' or '(' .. ARGV[1], '+', 'LIMIT', 0, limit)
+for _, member in ipairs(members) do
+	local id = string.match(member, '/0*(%d+)$')
+	if not (id and redis.call('ZSCORE', KEYS[3], id)) then
+		redis.call('ZREM', KEYS[11], member)
+		local scoped = id and redis.call('HGET', KEYS[13], id)
+		if scoped then
+			redis.call('ZREM', KEYS[12], scoped)
+			redis.call('HDEL', KEYS[13], id)
+		end
+	end
+end
+if #members < limit then return '' end
+return members[#members]
 `;
 
 export const READ_PAGE = `-- DLQ_READ_PAGE

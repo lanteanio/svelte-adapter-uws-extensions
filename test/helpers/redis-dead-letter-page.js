@@ -1,10 +1,30 @@
 import { expect, it } from 'vitest';
 import { createDeadLetter } from '../../src/redis/dead-letter.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 
 export const capture = (topic, at, data) => ({ topic, data, failedAt: at, webhookId: 'w', event: 'failed', attempts: 1, error: 'failed' });
 const ids = result => result.records.map(row => row.id);
+/** The IDs of every page of one traversal, in order. */
+async function walk(store, topic) {
+	const out = [];
+	let after = null;
+	for (let step = 0; step < 50; step++) {
+		const page = await store.page({ topic, after });
+		out.push(...ids(page));
+		after = page.next;
+		if (after === null) return out;
+	}
+	throw new Error('the traversal did not end');
+}
 export function redisPageCases(connections) {
 	const key = (client, name) => client.key('dlq:' + name + ':{dlq}');
+	/** Store rows the way a writer of an earlier release did: record and order only. */
+	async function legacy(client, rows) {
+		for (const [id, at, json] of rows) {
+			await client.redis.hset(key(client, 'recs'), id, json);
+			await client.redis.zadd(key(client, 'order'), at, id);
+		}
+	}
 
 	it('continues exact topic and bigint order across workers, deletes and new arrivals', async () => {
 		const [client, other] = connections();
@@ -27,21 +47,30 @@ export function redisPageCases(connections) {
 		await expect(b.page({ topic: 'rarer', after: first.next })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 	});
 
-	it('charges UTF-8 bytes and isolates first oversize and legacy rows', async () => {
+	it('charges the UTF-8 bytes of the data JSON and isolates first oversize and legacy rows', async () => {
 		const [client] = connections();
 		const store = createDeadLetter(client);
+		// Two, three and four UTF-8 bytes for one, one and two UTF-16 code units.
+		const [two, three, four] = [0xe9, 0x20ac, 0x1f600].map(code => String.fromCodePoint(code));
 		const older = await store.add(capture('t', 10, 0));
 		const unknown = await store.add(capture('t', 20, 'legacy'));
-		const over = await store.add(capture('t', 30, '?'));
-		const first = await store.add(capture('t', 40, 1));
+		const over = await store.add(capture('t', 30, four + four));
+		const fits = await store.add(capture('t', 40, three));
+		const first = await store.add(capture('t', 50, two));
+		expect((await client.redis.hmget(key(client, 'bytes'), first, fits, over)).map(Number)).toEqual([4, 5, 10]);
 		await client.redis.hdel(key(client, 'bytes'), unknown);
-		let next = null;
-		for (const expected of [first, over, unknown, older]) {
-			const page = await store.page({ after: next, maxBytes: 3 });
-			expect(ids(page)).toEqual([expected]);
-			next = page.next;
+		// UTF-16 lengths (3, 3 and 6) would put first and fits on one page of 8.
+		for (const [maxBytes, expected] of [[8, [[first], [fits], [over], [unknown], [older]]], [9, [[first, fits], [over], [unknown], [older]]]]) {
+			const pages = [];
+			let next = null;
+			for (let i = 0; i < expected.length; i++) {
+				const page = await store.page({ after: next, maxBytes });
+				pages.push(ids(page));
+				next = page.next;
+			}
+			expect(pages).toEqual(expected);
+			expect(next).toBeNull();
 		}
-		expect(next).toBeNull();
 	});
 
 	it('charges orphaned candidates to the limit and invalidates cursors when IDs can be reused', async () => {
@@ -129,5 +158,82 @@ export function redisPageCases(connections) {
 		expect(await expiring.page({ topic: 'one' })).toEqual({ records: [], next: null });
 		await expiring.add(capture('live', 0, 'fresh'));
 		expect(await client.redis.zcard(key(client, 'topic-page'))).toBe(1);
+	});
+
+	it('indexes a legacy record that does not parse in the global order only, without a breaker failure', async () => {
+		const [client, other] = connections();
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const a = createDeadLetter(client, { breaker }), b = createDeadLetter(other);
+		await legacy(client, [['1', 10, JSON.stringify(capture('t', 10, 'one'))], ['2', 10, '{"topic":"t",'], ['3', 10, 'null'], ['4', 10, JSON.stringify(capture('t', 10, 'four'))]]);
+		await client.redis.set(key(client, 'seq'), 4);
+		await a.ready();
+		expect(breaker.state).toBe('healthy');
+		expect(breaker.failures).toBe(0);
+		expect(await client.redis.zcard(key(client, 'page'))).toBe(4);
+		expect(await client.redis.zcard(key(client, 'topic-page'))).toBe(2);
+		expect(await walk(b)).toEqual(['4', '1']);
+		expect(await walk(b, 't')).toEqual(['4', '1']);
+		expect(await b.count({ topic: 't' })).toBe(2);
+		expect(await b.remove('2')).toBe(true);
+		expect(await client.redis.zcard(key(client, 'page'))).toBe(3);
+		expect(await client.redis.hlen(key(client, 'page-member'))).toBe(3);
+	});
+
+	it.each([false, true])('repairs orphan and missing page entries (balanced counts: %s)', async balanced => {
+		const [client, other] = connections();
+		const a = createDeadLetter(client, { max: 150 }), b = createDeadLetter(other);
+		const kept = await a.add(capture('t', 10, 'kept'));
+		const gone = [await a.add(capture('u', 20, 'gone'))];
+		// Put the last orphan beyond the first pruning window.
+		for (let i = 0; i < 100; i++) await a.add(capture('other', 25, i));
+		gone.push(await a.add(capture('u', 30, 'gone')));
+		// That writer removes records from the keys it knows and adds unindexed ones.
+		for (const id of gone) {
+			await client.redis.hdel(key(client, 'recs'), id);
+			await client.redis.zrem(key(client, 'order'), id);
+		}
+		const added = String(await client.redis.incr(key(client, 'seq')));
+		const rows = [[added, 40, JSON.stringify(capture('t', 40, 'added'))]];
+		if (balanced) {
+			const second = String(await client.redis.incr(key(client, 'seq')));
+			rows.push([second, 45, JSON.stringify(capture('other', 45, 'added'))]);
+		}
+		await legacy(client, rows);
+		if (!balanced) await expect(b.count({ topic: 't' })).rejects.toThrow('ready()');
+		await b.ready();
+		for (const name of ['page', 'topic-page']) {
+			expect(await client.redis.zcard(key(client, name))).toBe(balanced ? 103 : 102);
+		}
+		expect(await client.redis.hlen(key(client, 'page-member'))).toBe(balanced ? 103 : 102);
+		expect(await a.count({ topic: 't' })).toBe(2);
+		expect(await a.count({ topic: 'u' })).toBe(0);
+		expect(await walk(a, 't')).toEqual([added, kept]);
+		expect(await walk(a)).toContain(added);
+	});
+
+	it('rejects a preparation that an earlier writer raced, without a breaker failure, and completes once it stops', async () => {
+		const [client] = connections();
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const store = createDeadLetter(client, { breaker });
+		await legacy(client, [['1', 10, JSON.stringify(capture('t', 10, 'one'))]]);
+		await client.redis.set(key(client, 'seq'), 1);
+		const own = Object.hasOwn(client.redis, 'zscan');
+		const zscan = client.redis.zscan;
+		// The earlier writer captures behind the scan of the order set.
+		client.redis.zscan = async (...args) => {
+			const reply = await zscan.apply(client.redis, args);
+			await legacy(client, [['2', 20, JSON.stringify(capture('t', 20, 'two'))]]);
+			return reply;
+		};
+		try {
+			await expect(store.ready()).rejects.toThrow('upgrade every writer, then call ready() again');
+		} finally {
+			if (own) client.redis.zscan = zscan;
+			else delete client.redis.zscan;
+		}
+		expect(breaker.state).toBe('healthy');
+		expect(breaker.failures).toBe(0);
+		await store.ready();
+		expect(await walk(store)).toEqual(['2', '1']);
 	});
 }
