@@ -181,6 +181,7 @@ const validateOptions = defineOptions({
 	types: 'RegistryOptions in redis/registry.d.ts'
 }, {
 	identify: option.known,
+	identifyIdentity: option.known,
 	attributes: option.known,
 	sessionIdentify: option.known,
 	// Joined into every key and channel: a number or an object would be used as its string form.

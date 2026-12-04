@@ -377,6 +377,14 @@ it('recognizes the tenant-qualified erasure extractor in task runner options', (
 	expect(unknownWarnings()).toEqual([]);
 });
 
+it('recognizes the tenant-qualified registry extractor while reporting a misspelt option', () => {
+	keep(createConnectionRegistry(redis, { identifyIdentity: () => null }));
+	expect(unknownWarnings()).toEqual([]);
+	keep(createConnectionRegistry(redis, { identifyIdentity: () => null, identifyIdentitiy: () => null }));
+	expect(unknownWarnings()).toHaveLength(1);
+	expect(unknownWarnings()[0]).toContain("identifyIdentitiy (did you mean 'identifyIdentity'?)");
+});
+
 describe.each(cases)('%s', (factory, build, [typo, suggestion], invalid, valid) => {
 	it('warns once, with a did-you-mean, for a near-miss key and still constructs', () => {
 		const before = unknownWarnings().length;

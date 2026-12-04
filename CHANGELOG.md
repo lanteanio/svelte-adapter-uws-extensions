@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `createConnectionRegistry()` recognizes the `identifyIdentity` option, and `createTaskRunner()` recognizes `forgetIdentity`, without warning that these supported options are unknown.
 - The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.
 - Redis aggregate generation stores refuse topic names with lone surrogates, preserving distinct markers in UTF-8. PostgreSQL aggregate generation stores report interrupted synchronous replication as an unconfirmed commit.
 - Replicated Redis replay closes its writer connection when WAIT misses the client deadline. Later batches start on a fresh connection, including when `replicationTimeoutMs` is `0`.
