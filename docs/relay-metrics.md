@@ -8,7 +8,7 @@ is enabled. Replace `<bus>` with `pubsub` or `sharded_pubsub`.
 | Metric | Type | Labels | Unit |
 |---|---|---|---|
 | `<bus>_relay_attempts_total` | Counter | `outcome`: `success`, `error`, `breaker_open` | Relay envelopes |
-| `<bus>_messages_local_only_total` | Counter | `reason`: `backend_error`, `breaker_open`, `envelope_oversized`, `queue_full`, `deactivated` | Logical messages |
+| `<bus>_messages_local_only_total` | Counter | `reason`: `backend_error`, `breaker_open`, `envelope_oversized`, `queue_full`, `deactivated`, `expired` (standard bus) | Logical messages |
 | `<bus>_relay_duration_seconds` | Histogram | None | Seconds per Redis flush |
 | `<bus>_relay_queue_envelopes` | Gauge | `state`: `queued`, `in_flight` | Retained envelopes |
 | `<bus>_relay_queue_bytes` | Gauge | `state`: `queued`, `in_flight` | Encoded UTF-8 bytes |
@@ -74,9 +74,13 @@ Chunks contain at most 256 envelopes and normally at most 1 MiB; conservative
 UTF-8 accounting may produce smaller chunks. One envelope
 larger than 1 MiB uses a chunk alone if it fits the configured envelope cap.
 Every subsequent chunk yields through the timer
-queue. A stalled submission holds its capacity until its actual outcome, so new
-ticks cannot accumulate unbounded in-flight batches. Owned Redis clients have
-finite command deadlines; external clients must provide their own deadlines.
+queue. On the standard bus, pending envelopes expire after five seconds, even
+while a prior submission is stalled. This drops only their remote copy, counts
+`expired`, and puts the affected topic on the gap-notice queue. A submission
+already handed to Redis keeps its reservation until the client settles it.
+Owned Redis clients retire a timed-out connection before settling its work.
+An external client needs the same property to bound driver-side retention: a
+promise timeout on its own can leave commands queued in the Redis driver.
 One slow shard holds the next chunk for every channel of that bus; throughput is
 bounded by one chunk per Redis round trip.
 Standard Cluster publishing borrows one ready master connection across chunks so
@@ -88,9 +92,10 @@ delivery and ordering boundary; submitted envelopes are never retried by the bus
 There is no latest-value coalescing for ordinary ordered event streams.
 
 `deactivate()` discards unsent entries; it cannot retract an already submitted
-publish. Queue gauges sum live buses sharing a metrics registry and bus prefix.
+publish. The standard bus sends any final gap notices through the same bounded
+queue. Queue gauges sum live buses sharing a metrics registry and bus prefix.
 Oldest age includes in-flight entries. Gauges use no topic or channel labels and
-are collected at scrape time using exact encoded lengths; uninstrumented
-admission does not read the clock. Normal admission charges a safe UTF-8 upper
+are collected at scrape time using exact encoded lengths. The standard bus reads
+the monotonic clock for expiry even with metrics disabled. Normal admission charges a safe UTF-8 upper
 bound without scanning the string, then resolves exact retained lengths before
 refusing on bytes.

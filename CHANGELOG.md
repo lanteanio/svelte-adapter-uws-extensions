@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.
 - Redis single and composite rate limiters validate ban deadlines inside the same atomic operation that stores them, using the Redis clock.
 - Redis dead-letter `add()` resolves `null` when a new capture's `failedAt` is already outside the configured `ttlMs` window. Any tenant index keys rebuilt while handling the dropped capture retain the queue's expiry.
 - Redis cursor attach preserves the adapter's subscription refusal order when a platform cannot authorize or a socket closes during authorization.

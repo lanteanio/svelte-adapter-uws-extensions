@@ -17,15 +17,20 @@ const collectedQueues = new FinalizationRegistry(({ refs, ref }) => refs.delete(
 
 // FIFO admission includes the submitted chunk until its real promise settles.
 // One submission at a time preserves every channel's order through slot routing.
-export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, maxEnvelopeBytes = 0 }) {
+export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, maxEnvelopeBytes = 0, maxPendingMs = 0, expired }) {
 	// An idle queue admits one call up to the larger of its byte budget and
 	// one envelope at the configured cap, so the retained ceiling stays
 	// max(MAX_BYTES, maxEnvelopeBytes) on both admission paths.
 	const idleBytes = Math.max(MAX_BYTES, maxEnvelopeBytes);
+	const timeEntries = !!metrics || maxPendingMs !== 0;
 	let entries = [];
 	let head = 0, normalizationHead = 0, retainedBytes = 0, retained = 0;
-	let timer = null, flight = null, warned = false;
+	let timer = null, expiryTimer = null, flight = null, warned = false;
 	let reportedAt = null, suppressedEpisodes = 0;
+	let drainScheduledAt = 0;
+	// An uninstrumented coalesced burst shares its timer turn's stamp. Once a
+	// submission is pending, stamp each later arrival so fresher work can survive
+	// expiration of the queue prefix while Redis is busy.
 	const state = {
 		snapshot() {
 			normalizeBytes();
@@ -57,20 +62,62 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (flight) flight.normalized = true;
 	}
 	function schedule() {
-		if (timer !== null || flight || head === entries.length) return;
+		if (timer !== null) return;
+		if (head === entries.length) return;
+		if (flight) { scheduleExpiry(); return; }
+		if (maxPendingMs > 0 && !metrics) drainScheduledAt = monotonicNow();
 		timer = setTimer(drain, 0);
 		timer?.unref?.();
+	}
+	function stopExpiry() {
+		if (expiryTimer !== null) clearTimer(expiryTimer);
+		expiryTimer = null;
+	}
+	function scheduleExpiry() {
+		if (maxPendingMs === 0 || expiryTimer !== null || head === entries.length) return;
+		const ms = Math.max(0, entries[head].enqueued + maxPendingMs - monotonicNow());
+		expiryTimer = setTimer(() => {
+			expiryTimer = null;
+			expirePending();
+			schedule();
+		}, ms);
+		expiryTimer?.unref?.();
+	}
+	function compactPending() {
+		if (head === entries.length) { entries.length = 0; head = 0; normalizationHead = 0; }
+		else if (head >= MAX_ENTRIES / 2) { entries.splice(0, head); normalizationHead = Math.max(0, normalizationHead - head); head = 0; }
+	}
+	function expirePending() {
+		if (maxPendingMs === 0 || head === entries.length) return;
+		const cutoff = monotonicNow() - maxPendingMs;
+		if (entries[head].enqueued > cutoff) return;
+		const removed = [];
+		let messages = 0;
+		while (head < entries.length && entries[head].enqueued <= cutoff) {
+			const entry = entries[head];
+			entries[head++] = undefined;
+			removed.push(entry);
+			messages += entry.count;
+			retained--;
+			retainedBytes -= entry.bytes;
+		}
+		compactPending();
+		if (retained === 0) warned = false;
+		dropped('expired', removed.length, messages);
+		expired?.(removed);
 	}
 	function settled() {
 		retained -= flight.batch.length;
 		retainedBytes -= flight.bytes;
 		flight = null;
+		stopExpiry();
 		// One burst report per overload episode: only an empty queue re-arms it.
 		if (retained === 0) warned = false;
 		schedule();
 	}
 	function drain() {
 		timer = null;
+		expirePending();
 		if (flight || head === entries.length) return;
 		let batch, bytes;
 		const oldest = entries[head].enqueued;
@@ -88,10 +135,10 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 				bytes += entry.bytes;
 				entries[head++] = undefined;
 			}
-			if (head === entries.length) { entries.length = 0; head = 0; normalizationHead = 0; }
-			else if (head >= MAX_ENTRIES / 2) { entries.splice(0, head); normalizationHead = Math.max(0, normalizationHead - head); head = 0; }
+			compactPending();
 		}
 		flight = { oldest, batch, bytes, normalized: false };
+		scheduleExpiry();
 		try { Promise.resolve(submit(batch)).then(settled, settled); }
 		catch { settled(); }
 	}
@@ -107,13 +154,19 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		suppressedEpisodes = 0;
 	}
 	function enqueue(msg, count, channel, topics, bytes, exact) {
-		const entry = { msg, count, channel, topics, bytes, exact, enqueued: metrics ? monotonicNow() : 0 };
+		const enqueued = timeEntries && (metrics || timer === null) ? monotonicNow() : drainScheduledAt;
+		const entry = { msg, count, channel, topics, bytes, exact, enqueued };
 		entries.push(entry);
 		retained++; retainedBytes += bytes;
 		return entry;
 	}
 	return {
 		state,
+		drainNow() {
+			if (flight || timer === null) return;
+			clearTimer(timer);
+			drain();
+		},
 		push(msg, count, channel, topics) {
 			let bytes = msg.length * 3, exact = false;
 			if (retained < MAX_ENTRIES && bytes > MAX_BYTES - retainedBytes) {
@@ -126,9 +179,10 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 				if (!warned) report();
 				return false;
 			}
-			entries.push({ msg, count, channel, topics, bytes, exact, enqueued: metrics ? monotonicNow() : 0 });
+			const enqueued = timeEntries && (metrics || timer === null) ? monotonicNow() : drainScheduledAt;
+			entries.push({ msg, count, channel, topics, bytes, exact, enqueued });
 			retained++; retainedBytes += bytes;
-			schedule();
+			if (timer === null) schedule();
 			return true;
 		},
 		// Admit every envelope of one call or none of them, before the caller
@@ -183,11 +237,13 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			if (head === entries.length) {
 				entries.length = 0; head = 0; normalizationHead = 0;
 				if (timer !== null) { clearTimer(timer); timer = null; }
+				stopExpiry();
 			}
 			if (retained === 0) warned = false;
 		},
 		clear() {
 			if (timer !== null) { clearTimer(timer); timer = null; }
+			stopExpiry();
 			let messages = 0;
 			for (let i = head; i < entries.length; i++) messages += entries[i].count;
 			const count = entries.length - head;

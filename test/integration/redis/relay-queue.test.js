@@ -1,6 +1,6 @@
 import { supportedBus } from '../helpers/capabilities.js';
 import { expect, it, vi } from 'vitest';
-import { createBackendClient } from '../helpers/backend.js';
+import { backendMode, createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
@@ -61,6 +61,39 @@ for (const [name, factory, prefix] of [
 		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8197'), { timeout: 10000 });
 	} finally {
 		diagnostic.mockRestore();
+		await bus.deactivate(); await peer.deactivate();
+		await sender.quit(); await receiver.quit();
+	}
+});
+
+if (backendMode() === 'solo') it('keeps fresh local events live while unsent Redis relays expire', async () => {
+	const sender = createBackendClient(), receiver = createBackendClient();
+	const channel = 'inttest-relay-expiry';
+	const source = mockPlatform(), remote = mockPlatform(), metrics = createMetrics();
+	const bus = createPubSubBus(sender, { channel, metrics }), peer = createPubSubBus(receiver, { channel });
+	const ack = Promise.withResolvers();
+	const publish = sender.redis.publish.bind(sender.redis);
+	const submit = vi.spyOn(sender.redis, 'publish').mockImplementationOnce(async (...args) => {
+		const delivered = await publish(...args);
+		await ack.promise;
+		return delivered;
+	});
+	try {
+		await bus.activate(source);
+		await peer.activate(remote);
+		const wrapped = bus.wrap(source);
+		wrapped.publish('room', 'event', 'first');
+		await vi.waitFor(() => expect(remote.published.map(event => event.data)).toEqual(['first']));
+		wrapped.publish('room', 'event', 'stays local');
+		await vi.waitFor(() => expect(metrics.serialize()).toContain('pubsub_messages_local_only_total{reason="expired"} 1'), { timeout: 8000 });
+		wrapped.publish('room', 'event', 'fresh');
+		expect(source.published.map(event => event.data)).toEqual(['first', 'stays local', 'fresh']);
+		expect(submit).toHaveBeenCalledTimes(1);
+		ack.resolve();
+		await vi.waitFor(() => expect(remote.published.filter(event => event.event === 'event').map(event => event.data)).toEqual(['first', 'fresh']));
+	} finally {
+		ack.resolve();
+		submit.mockRestore();
 		await bus.deactivate(); await peer.deactivate();
 		await sender.quit(); await receiver.quit();
 	}

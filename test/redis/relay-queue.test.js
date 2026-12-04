@@ -246,6 +246,7 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 		const diagnostics = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const client = mockRedisClient(), platform = mockPlatform(), metrics = createMetrics();
 		const breaker = { guard: vi.fn(), success: vi.fn(), failure: vi.fn() };
+		const send = vi.spyOn(client.redis, name === 'standard' ? 'publish' : 'spublish');
 		const bus = factory(client, { metrics, breaker }), wrapped = bus.wrap(platform);
 		for (let i = 0; i < 8194; i++) wrapped.publish('private-room', 'event', i);
 		expect(platform.published).toHaveLength(8194);
@@ -255,7 +256,9 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 		expect(breaker.failure).not.toHaveBeenCalled();
 		await bus.deactivate();
 		await vi.runAllTimersAsync();
-		expect(breaker.guard).not.toHaveBeenCalled();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(send.mock.lastCall[1])).toMatchObject({ topic: 'private-room', event: '__realtime.gap' });
+		expect(breaker.failure).not.toHaveBeenCalled();
 		expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="queued"} 0');
 	});
 }
@@ -309,4 +312,72 @@ it('keeps standard Cluster chunks on one ready master and reselects without owni
 	await bus.deactivate();
 	expect(first.quit).not.toHaveBeenCalled();
 	expect(second.quit).not.toHaveBeenCalled();
+});
+
+it('expires queued publishes while the current Redis reply is pending, then sends fresh work', async () => {
+	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+	const client = mockRedisClient(), platform = mockPlatform(), metrics = createMetrics();
+	const pending = Promise.withResolvers();
+	const publish = vi.spyOn(client.redis, 'publish').mockImplementationOnce(() => pending.promise);
+	const bus = createPubSubBus(client, { metrics }), wrapped = bus.wrap(platform);
+	try {
+		wrapped.publish('room', 'event', 'first');
+		await vi.advanceTimersByTimeAsync(0);
+		wrapped.publish('room', 'event', 'expires');
+		await vi.advanceTimersByTimeAsync(4999);
+		wrapped.publish('room', 'event', 'fresh');
+		await vi.advanceTimersByTimeAsync(1);
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(metrics.serialize()).toContain('pubsub_messages_local_only_total{reason="expired"} 1');
+		expect(metrics.serialize()).toContain('pubsub_relay_queue_envelopes{state="queued"} 1');
+		expect(metrics.serialize()).toContain('pubsub_relay_queue_envelopes{state="in_flight"} 1');
+		expect(platform.published.map(event => event.data)).toEqual(['first', 'expires', 'fresh']);
+		pending.resolve(1);
+		await vi.advanceTimersByTimeAsync(2);
+		expect(publish.mock.calls.map(([, message]) => JSON.parse(message).data)).toEqual(['first', 'fresh']);
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(JSON.parse(publish.mock.lastCall[1])).toMatchObject({ topic: 'room', event: '__realtime.gap' });
+	} finally {
+		pending.resolve(1);
+		await bus.deactivate();
+	}
+});
+
+it('only confirms pipeline envelopes with a complete Redis reply', async () => {
+	const client = mockRedisClient(), platform = mockPlatform(), metrics = createMetrics();
+	const bus = createPubSubBus(client, { metrics }), wrapped = bus.wrap(platform);
+	vi.spyOn(client.redis, 'pipeline').mockImplementationOnce(() => ({ publish() {}, exec: async () => [[null, 1]] }));
+	try {
+		wrapped.publish('room', 'event', 1);
+		wrapped.publish('room', 'event', 2);
+		await vi.advanceTimersByTimeAsync(0);
+		const counts = metrics.serialize();
+		expect(counts).toContain('pubsub_relay_attempts_total{outcome="success"} 1');
+		expect(counts).toContain('pubsub_relay_attempts_total{outcome="error"} 1');
+		expect(counts).toContain('pubsub_messages_local_only_total{reason="backend_error"} 1');
+		expect(platform.published).toHaveLength(2);
+	} finally { await bus.deactivate(); }
+});
+
+it('keeps final gap notices behind a submitted Redis publish during deactivation', async () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const client = mockRedisClient(), platform = mockPlatform();
+	const pending = Promise.withResolvers();
+	const publish = vi.spyOn(client.redis, 'publish').mockImplementationOnce(() => pending.promise);
+	const bus = createPubSubBus(client), wrapped = bus.wrap(platform);
+	try {
+		wrapped.publish('room', 'event', 'submitted');
+		await vi.advanceTimersByTimeAsync(0);
+		for (let i = 0; i < 8192; i++) wrapped.publish('room', 'event', i);
+		await bus.deactivate();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(publish).toHaveBeenCalledTimes(1);
+		pending.resolve(1);
+		await vi.advanceTimersByTimeAsync(2);
+		expect(publish).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(publish.mock.lastCall[1])).toMatchObject({ topic: 'room', event: '__realtime.gap' });
+	} finally {
+		pending.resolve(1);
+		await bus.deactivate();
+	}
 });

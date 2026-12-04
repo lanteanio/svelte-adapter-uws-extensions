@@ -23,7 +23,7 @@ import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
-import { firstCommandError, isCluster } from '../shared/cluster.js';
+import { isCluster } from '../shared/cluster.js';
 import {
 	REDIS_TRACE_ATTRIBUTES,
 	injectTraceContext,
@@ -52,6 +52,7 @@ const ACTIVATE_RETRY_MAX_MS = 30000;
 
 // What a gap notice of this bus names as its source.
 const GAP_SOURCE = 'redis-pubsub';
+const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusOptions
@@ -303,8 +304,10 @@ export function createPubSubBus(client, options = {}) {
 	// rewrite locked in.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'pubsub', maxEnvelopeBytes: validator.maxBytes,
+		maxPendingMs: MAX_PENDING_RELAY_MS,
+		expired: batch => lostEntries(batch, gapNotices.generation),
 		dropped: (reason, envelopes, messages) => {
-			if (reason === 'queue_full') hints?.lostOutbound();
+			if (reason === 'queue_full' || reason === 'expired') hints?.lostOutbound();
 			relayMetrics?.dropped(reason, envelopes, messages);
 		},
 		overflow: attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_BURST, { attributes })
@@ -687,35 +690,11 @@ export function createPubSubBus(client, options = {}) {
 		return publisher;
 	}
 
-	function flushLostOnDeactivate(topics, data, jitterMs) {
-		const msgs = [];
+	function queueFinalGapNotices(topics, data, jitterMs) {
 		for (let i = 0; i < topics.length; i++) {
 			const msg = JSON.stringify({ instanceId, topic: topics[i], event: GAP_EVENT, data, s: false, j: jitterMs });
-			if (validator.acceptRaw(msg)) msgs.push(msg);
-		}
-		if (msgs.length === 0) return;
-		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
-		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
-		let redis;
-		try { redis = relayPublisher(); } catch { return; }
-		for (let offset = 0; offset < msgs.length; offset += GAP_SLICE) {
-			try { guardBreaker(b); } catch { return; }
-			const end = Math.min(offset + GAP_SLICE, msgs.length);
-			try {
-				if (end - offset === 1) {
-					redis.publish(channel, msgs[offset]).then(onSuccess, onFailure);
-					continue;
-				}
-				const pipe = redis.pipeline();
-				for (let i = offset; i < end; i++) pipe.publish(channel, msgs[i]);
-				pipe.exec().then((results) => {
-					const err = firstCommandError(results);
-					if (err) onFailure(err);
-					else onSuccess();
-				}, onFailure);
-			} catch (err) {
-				onFailure(err);
-			}
+			// These notices are best-effort and do not owe another notice on loss.
+			if (validator.acceptRaw(msg)) relayQueue.push(msg, 1);
 		}
 	}
 
@@ -751,26 +730,21 @@ export function createPubSubBus(client, options = {}) {
 			for (let i = 0; i < batch.length; i++) pipe.publish(channel, batch[i].msg);
 			return pipe.exec().then((results) => {
 				mBatchSize?.observe(batch.length);
-				const err = firstCommandError(results);
-				if (err === null) {
-					mRelayed?.inc(totalMessages);
-					relayMetrics?.settled(started, batch.length, 0, 0);
-					b?.success();
-					relayedOk(submitted);
-					return;
-				}
 				let relayed = 0, failedEnvelopes = 0;
+				let err = null;
 				for (let i = 0; i < batch.length; i++) {
-					if (!results[i][0]) relayed += batch[i].count;
+					const reply = results?.[i];
+					if (Array.isArray(reply) && reply.length === 2 && reply[0] === null) relayed += batch[i].count;
 					else {
+						err ||= reply?.[0] ?? new Error('pubsub bus: Redis did not confirm every publish in the pipeline');
 						failedEnvelopes++;
 						gapNotices.lostOutbound(batch[i].topics, submitted);
 					}
 				}
-				hints?.lostOutbound();
 				if (relayed > 0) mRelayed?.inc(relayed);
 				relayMetrics?.settled(started, batch.length, failedEnvelopes, totalMessages - relayed);
-				b?.failure(err);
+				if (err) { hints?.lostOutbound(); b?.failure(err); }
+				else { b?.success(); relayedOk(submitted); }
 			}).catch(failed);
 		} catch (err) { failed(err); }
 	}
@@ -1366,8 +1340,9 @@ export function createPubSubBus(client, options = {}) {
 				unsubscribeBreaker();
 				unsubscribeBreaker = null;
 			}
-			gapNotices.flushOutbound(flushLostOnDeactivate);
 			relayQueue.clear();
+			gapNotices.flushOutbound(queueFinalGapNotices);
+			relayQueue.drainNow();
 			wireCodecs.reset();
 			gapNotices.stop();
 			lastInboundRefetchAt = -Infinity;
