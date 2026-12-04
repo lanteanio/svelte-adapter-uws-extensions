@@ -250,6 +250,11 @@ file and in `scripts/smoke.js` together, then run the whole matrix. If a run is
 interrupted, remove only its named Compose project, using that setup's exact
 Compose file.
 
+The Redis and Valkey Cluster mirror suites run with zero retries. A failed CI
+run retains its JSON result as a Cluster mirror artifact. To save a comparable
+local run, set `INTEGRATION_CLUSTER_MIRROR_REPORT` to a JSON output path before
+running the mirror suite.
+
 `gate:cross-repo` requires local adapter and realtime checkouts and package-manager
 network access. It reports which checks used installed tarballs and which ran in
 each repository's own checkout. Use `--strict` when missing prerequisites must fail.

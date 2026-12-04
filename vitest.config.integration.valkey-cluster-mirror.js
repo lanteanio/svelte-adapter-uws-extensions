@@ -1,5 +1,7 @@
 import { defineConfig, configDefaults } from 'vitest/config';
 
+const report = process.env.INTEGRATION_CLUSTER_MIRROR_REPORT;
+
 // Valkey cluster-mirror tier: runs the SAME standalone redis/ integration
 // suites against a real Valkey Cluster, with createBackendClient switched to
 // the cluster backend (INTEGRATION_BACKEND=cluster, set by the global-setup).
@@ -14,10 +16,8 @@ export default defineConfig({
 		fileParallelism: false,
 		isolate: true,
 		pool: 'forks',
-		// Same inherent multi-node timing jitter as the Redis cluster-mirror tier:
-		// a small retry budget self-heals real-time TTL/refill/lease band misses so
-		// the mirror reports genuine cluster gaps, not latency noise.
-		retry: 2,
+		retry: 0,
+		...(report ? { reporters: ['default', 'json'], outputFile: { json: report } } : {}),
 		testTimeout: 30000,
 		hookTimeout: 90000
 	}

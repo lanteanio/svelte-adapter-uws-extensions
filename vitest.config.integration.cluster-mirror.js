@@ -1,5 +1,7 @@
 import { defineConfig, configDefaults } from 'vitest/config';
 
+const report = process.env.INTEGRATION_CLUSTER_MIRROR_REPORT;
+
 // Cluster-mirror tier: runs the SAME standalone redis/ integration suites
 // against a real Redis Cluster, with createBackendClient switched to the
 // cluster backend (INTEGRATION_BACKEND=cluster, set by the global-setup). This
@@ -16,14 +18,8 @@ export default defineConfig({
 		fileParallelism: false,
 		isolate: true,
 		pool: 'forks',
-		// A real 6-node cluster has higher, more variable per-command latency than
-		// a single node, so tests that assert a real-time TTL / refill / lease
-		// window can occasionally miss a tight band even though the plugin behavior
-		// is correct (and is asserted deterministically on the solo tier). A small
-		// retry budget self-heals that inherent timing jitter so the mirror reports
-		// genuine cluster gaps (which are skip-documented), not latency noise. Does
-		// not apply to the solo config.
-		retry: 2,
+		retry: 0,
+		...(report ? { reporters: ['default', 'json'], outputFile: { json: report } } : {}),
 		testTimeout: 30000,
 		hookTimeout: 90000
 	}
