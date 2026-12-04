@@ -353,7 +353,7 @@ describe('keepCommandDataOutOfErrors', () => {
 		expect(bare.setStatus('close')).toBe('close');
 	});
 
-	it('cleans Command queue state errors in place before application error listeners run', async () => {
+	it('gives application listeners clean queue errors without changing the emitted values', async () => {
 		const managed = createRedisClient({ options: { lazyConnect: true }, autoShutdown: false });
 		const dup = managed.duplicate();
 		const appRedis = new Redis({ lazyConnect: true });
@@ -366,9 +366,13 @@ describe('keepCommandDataOutOfErrors', () => {
 				const lateErr = new Error(`Command queue state error. If you can reproduce this, please report it. Last error: ERR unknown command 'AUTH', with args beginning with: 'app' '${PASSWORD}'`);
 				connection.emit('error', lateReply);
 				connection.emit('error', lateErr);
-				expect(seen).toEqual([lateReply, lateErr]);
-				expect(lateReply.message).toBe('Command queue state error. If you can reproduce this, please report it. Last reply: message <redacted>');
-				expect(lateErr.message).toBe('Command queue state error. If you can reproduce this, please report it. Last error: ERR <redacted>');
+				expect(seen).toHaveLength(2);
+				expect(seen[0]).not.toBe(lateReply);
+				expect(seen[1]).not.toBe(lateErr);
+				expect(lateReply.message).toContain(TOKEN);
+				expect(lateErr.message).toContain(PASSWORD);
+				expect(seen[0].message).toBe('Command queue state error. If you can reproduce this, please report it. Last reply: message <redacted>');
+				expect(seen[1].message).toBe('Command queue state error. If you can reproduce this, please report it. Last error: ERR <redacted>');
 				for (const err of seen) {
 					expect(err.stack).not.toContain(PASSWORD);
 					expect(err.stack).not.toContain(TOKEN);

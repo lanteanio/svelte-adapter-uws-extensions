@@ -182,7 +182,7 @@ function cleanEmittedErrors(emitter, events) {
 	if (typeof emit === 'function') {
 		emitter.emit = function (event, error) {
 			if (events.has(event) && arguments.length > 1) {
-				const safe = stripCommandData(error);
+				const safe = withoutCommandData(error);
 				if (safe !== error) {
 					const args = Array.from(arguments);
 					args[1] = safe;
@@ -196,7 +196,7 @@ function cleanEmittedErrors(emitter, events) {
 	if (typeof silentEmit === 'function') {
 		emitter.silentEmit = function (event, error) {
 			if (events.has(event) && arguments.length > 1) {
-				const safe = stripCommandData(error);
+				const safe = withoutCommandData(error);
 				if (safe !== error) {
 					const args = Array.from(arguments);
 					args[1] = safe;
@@ -232,7 +232,8 @@ function cleanEmittedErrors(emitter, events) {
  *   holds raw reply bytes. The bytes are removed before the queue is failed.
  * - When a reply matches no queued command, ioredis builds a `Command queue
  *   state error` and emits it directly on `'error'`. Wrapping `emit` (and
- *   `silentEmit`) cleans it in place before any listener or fallback runs.
+ *   `silentEmit`) gives listeners and fallbacks a clean copy because callers
+ *   can also emit errors that they still hold.
  *
  * A Cluster opens its connections itself: one per node, as it learns of them
  * (`nodes()` lists those it holds, `'+node'` announces each new one), one for
