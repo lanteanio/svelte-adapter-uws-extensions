@@ -458,7 +458,7 @@ export function createWebhookBreaker(client, options = {}) {
 	 * never refused. What differs from the adapter is only when a circuit opens:
 	 * on the count the whole fleet shares, read back by each `failure`.
 	 *
-	 * @type {Map<string, { state: 'healthy' | 'broken' | 'probing', failing: boolean, openedAt: number, cleared: number, activeProbe?: () => void }>}
+	 * @type {Map<string, { state: 'healthy' | 'broken' | 'probing', failing: boolean, openedAt: number, cleared: number, activeProbe: (() => void) | undefined }>}
 	 */
 	const states = new Map();
 	let sweepBlockedUntil = 0;
@@ -473,7 +473,7 @@ export function createWebhookBreaker(client, options = {}) {
 	function stateFor(k) {
 		let s = states.get(k);
 		if (s) return s;
-		s = { state: 'healthy', failing: false, openedAt: 0, cleared: 0 };
+		s = { state: 'healthy', failing: false, openedAt: 0, cleared: 0, activeProbe: undefined };
 		if (k !== '' && states.size >= maxKeys) {
 			const nowMs = monotonicNow();
 			let freed = 0;

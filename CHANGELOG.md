@@ -91,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL background queue metrics report repeated sampling failures once per streak and retry with backoff. Dead-letter stores leave shared depth and age gauges alone until they acquire an observation.
+- Redis alarm scripts report store errors as Redis replies such as `ERR redis alarm store: inconsistent generation authority`, without a Lua script location in the message.
+- Redis connection and Cluster listeners receive redacted backend errors without modifying the original error objects emitted by applications.
 - `createConnectionRegistry()` recognizes the `identifyIdentity` option, and `createTaskRunner()` recognizes `forgetIdentity`, without warning that these supported options are unknown.
 - The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.
 - Redis aggregate generation stores refuse topic names with lone surrogates, preserving distinct markers in UTF-8. PostgreSQL aggregate generation stores report interrupted synchronous replication as an unconfirmed commit.

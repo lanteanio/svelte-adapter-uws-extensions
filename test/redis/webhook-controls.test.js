@@ -416,15 +416,17 @@ describe('webhook controls against the adapter in-process controls', () => {
 	async function guards(breaker, steps) {
 		clock.t = START;
 		const seen = [];
+		let release;
 		for (const step of steps) {
 			if (typeof step === 'number') clock.t += step;
 			else if (step === 'fail') await breaker.failure(new Error('down'), 'k');
 			else if (step === 'ok') await breaker.success('k');
 			else if (step === 'reset') await breaker.reset('k');
 			else if (step === 'resetAll') await breaker.reset();
+			else if (step === 'release') release();
 			else if (step === 'state') seen.push(breaker.stateOf('k'));
 			else {
-				try { breaker.guard('k'); seen.push('through'); }
+				try { release = breaker.guard('k'); seen.push('through'); }
 				catch (error) { seen.push(error.code); }
 			}
 		}
@@ -452,6 +454,14 @@ describe('webhook controls against the adapter in-process controls', () => {
 		expect(await guards(createWebhookBreaker(client, options), steps)).toEqual(expected);
 		expect(expected).toContain('WEBHOOK_CIRCUIT_OPEN');
 		expect(expected).toContain('through');
+	});
+
+	it.skipIf(typeof inProcess.createWebhookBreaker().guard() !== 'function')('releases an unused half-open probe as the adapter does', async () => {
+		const options = { failureThreshold: 1, resetMs: 100 };
+		const steps = ['guard', 'release', 'fail', 'guard', 100, 'guard', 'release', 'release', 'state', 'guard', 'ok', 'release', 'state'];
+		const expected = await guards(inProcess.createWebhookBreaker(options), steps);
+		expect(expected).toEqual(['through', 'WEBHOOK_CIRCUIT_OPEN', 'through', 'broken', 'through', 'healthy']);
+		expect(await guards(createWebhookBreaker(client, options), steps)).toEqual(expected);
 	});
 
 	it('createWebhookBreaker tracks at most maxKeys keys as the adapter does', async () => {
