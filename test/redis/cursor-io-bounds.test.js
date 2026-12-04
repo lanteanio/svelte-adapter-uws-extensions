@@ -91,11 +91,13 @@ it('removes a disconnected cursor on its Cluster master while subscribe is parke
 	]);
 });
 
-it('keeps Cluster REMOVE ahead of immediate rejoin when execMultiSlot is saturated and skips stale HDEL', async () => {
+it.each([false, true])('keeps REMOVE ahead of a rejoin with a busy client budget (Cluster: %s)', async clustered => {
 	const client = mockRedisClient('test:');
 	const { redis } = client;
-	redis.nodes = () => [redis];
-	redis.slots = Array.from({ length: 16384 }, (_, slot) => ['owner-' + (slot % 16)]);
+	if (clustered) {
+		redis.nodes = () => [redis];
+		redis.slots = Array.from({ length: 16384 }, (_, slot) => ['owner-' + (slot % 16)]);
+	}
 	const seen = [];
 	const blocked = [];
 	const origPipeline = redis.pipeline.bind(redis);
@@ -119,6 +121,7 @@ it('keeps Cluster REMOVE ahead of immediate rejoin when execMultiSlot is saturat
 		return proxy;
 	};
 	redis.sendCommand = async command => { seen.push(JSON.parse(command.args[1])); };
+	redis.publish = async (_channel, message) => { seen.push(JSON.parse(message)); };
 	let activation;
 	io = createRedisIo({
 		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,

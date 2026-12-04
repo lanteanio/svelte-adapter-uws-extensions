@@ -655,85 +655,52 @@ export function createRedisIo({
 	}
 
 	/**
-	 * Remove the owned (topic, cursor key) pairs in one multi-slot batch:
-	 * an HDEL of the key from each topic hash plus the REMOVE publish.
-	 * On Cluster, REMOVE rides the same ordered per-topic publish path right
-	 * away so a later join or move on that topic cannot overtake it while
+	 * Remove the owned (topic, cursor key) pairs. REMOVE rides the same
+	 * ordered publish path as moves so a later join cannot overtake it while
 	 * execMultiSlot waits behind the shared client budget, and a queued HDEL
 	 * skips if the key rejoined under a newer activation. Returns false when
 	 * Redis did not take an HDEL; a refused REMOVE publish still reaches the
 	 * breaker but does not undo the erasure (other instances age the entry out).
 	 */
 	async function removeEntriesBatch(rows) {
-		if (clustered) {
-			flushClusterMoves();
-			const hdelCommands = [];
-			const initialActivations = activationOf ? new WeakMap() : null;
-			const publishPromises = [];
-			for (const [t, key] of rows) {
-				discardParked(t, key);
-				const ownerKey = hashKey(t);
-				const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });
-				const hdel = ['hdel', ownerKey, key];
-				if (initialActivations) initialActivations.set(hdel, { topic: t, key, activation: activationOf(t, key) });
-				hdelCommands.push(hdel);
-				try {
-					publishPromises.push(
-						Promise.resolve(redis.sendCommand(new TopicPublish(channel, msg, driverPrefix + ownerKey)))
-							.then(() => null, error => error)
-					);
-				} catch (error) {
-					publishPromises.push(Promise.resolve(error));
-				}
-			}
-			const currentCommand = initialActivations
-				? (command) => {
-					const expected = initialActivations.get(command);
-					if (!expected) return true;
-					const current = activationOf(expected.topic, expected.key);
-					return current === undefined || current === expected.activation;
-				}
-				: null;
-			let results;
-			let hdelThrew = null;
+		if (clustered) flushClusterMoves();
+		const hdelCommands = [];
+		const initialActivations = activationOf ? new Map() : null;
+		const publishPromises = [];
+		for (const [topic, key] of rows) {
+			discardParked(topic, key);
+			const ownerKey = hashKey(topic);
+			const hdel = ['hdel', ownerKey, key];
+			if (initialActivations) initialActivations.set(hdel, { topic, activation: activationOf(topic, key) });
+			hdelCommands.push(hdel);
+			const msg = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key } });
 			try {
-				results = await execMultiSlot(redis, hdelCommands, currentCommand);
-			} catch (err) {
-				hdelThrew = err;
+				const publish = clustered
+					? redis.sendCommand(new TopicPublish(channel, msg, driverPrefix + ownerKey))
+					: redis.publish(channel, msg);
+				publishPromises.push(Promise.resolve(publish).then(() => null, error => error));
+			} catch (error) {
+				publishPromises.push(Promise.resolve(error));
 			}
-			const publishErrors = await Promise.all(publishPromises);
-			const err = hdelThrew || firstCommandError(results) || publishErrors.find(Boolean) || null;
-			if (err) { inputDropped('redis_failure', 'remove'); b?.failure(err); }
-			else b?.success();
-			if (hdelThrew) return false;
-			for (let i = 0; i < results.length; i++) {
-				if (results[i] && results[i][0]) return false;
-			}
-			return true;
 		}
-		const commands = [];
-		for (const [t, key] of rows) {
-			discardParked(t, key);
-			const ownerKey = hashKey(t);
-			const msg = JSON.stringify({ instanceId, topic: t, event: EVENTS.REMOVE, payload: { key } });
-			commands.push(['hdel', ownerKey, key]);
-			commands.push(['publish', channel, msg]);
-		}
+		const currentCommand = initialActivations ? command => {
+			const { topic, activation } = initialActivations.get(command);
+			const current = activationOf(topic, command[2]);
+			return current === undefined || current === activation;
+		} : null;
 		let results;
+		let hdelError = null;
 		try {
-			results = await execMultiSlot(redis, commands);
+			results = await execMultiSlot(redis, hdelCommands, currentCommand);
 		} catch (err) {
-			inputDropped('redis_failure', 'remove');
-			b?.failure(err);
-			return false;
+			hdelError = err;
 		}
-		const err = firstCommandError(results);
+		hdelError ||= firstCommandError(results);
+		const publishErrors = await Promise.all(publishPromises);
+		const err = hdelError || publishErrors.find(Boolean);
 		if (err) { inputDropped('redis_failure', 'remove'); b?.failure(err); }
 		else b?.success();
-		for (let i = 0; i < results.length; i += 2) {
-			if (results[i] && results[i][0]) return false;
-		}
-		return true;
+		return !hdelError;
 	}
 
 	/** Swap in a fresh pending map (tracker clear()). The old map is dropped. */

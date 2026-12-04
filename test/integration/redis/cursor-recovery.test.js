@@ -119,22 +119,20 @@ describe('cursor recovery over Redis connections', () => {
 			expect(closedKey && erasedKey && keptKey).toBeTruthy();
 
 			// Close and erase while the mover's subscriber is still connecting.
-			await mover.hooks.close(closedWs, moverPlatform);
+			await mover.hooks.close(closedWs, { platform: moverPlatform });
 			expect(await mover.purgeUser(null, 'erased-user')).toBe(1);
 			subscribeGate.resolve();
 
 			await expect.poll(() => watcherPlatform.published.some(
 				frame => frame.event === 'update' && frame.data?.key === keptKey
 			)).toBe(true);
-			const framesFor = key => watcherPlatform.published
+			const movesFor = key => watcherPlatform.published
+				.filter(frame => ['update', 'join', 'bulk'].includes(frame.event))
 				.filter(frame => frame.topic === '__cursor:board' && (
 					frame.data?.key === key || (Array.isArray(frame.data) && frame.data.some(entry => entry.key === key))
-				))
-				.map(frame => frame.event);
-			expect(framesFor(closedKey)).not.toContain('update');
-			expect(framesFor(closedKey)).not.toContain('join');
-			expect(framesFor(erasedKey)).not.toContain('update');
-			expect(framesFor(erasedKey)).not.toContain('join');
+				));
+			expect(movesFor(closedKey)).toEqual([]);
+			expect(movesFor(erasedKey)).toEqual([]);
 			expect(await watcher.list('board')).toEqual([expect.objectContaining({ key: keptKey })]);
 		} finally {
 			subscribeGate.resolve();

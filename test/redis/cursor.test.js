@@ -75,6 +75,46 @@ describe('redis cursor', () => {
 	});
 
 	describe('coalesced snapshot writes', () => {
+		it('retires pending movement when the socket closes before Redis answers', async () => {
+			vi.useFakeTimers();
+			const settings = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
+			const mover = createCursor(client, settings), observer = createCursor(client, settings);
+			const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), watcher = mockWs({ id: 'watcher' });
+			await observer.attach(watcher, 'board', peer);
+			await mover.attach(socket, 'board', platform);
+			mover.update(socket, 'board', { x: 1 }, platform);
+			await vi.advanceTimersByTimeAsync(80);
+			const [entry] = await observer.list('board');
+			expect(entry.data).toEqual({ x: 1 });
+			const keep = mockWs({ id: 'keep' });
+			mover.update(keep, 'board', { x: 0 }, platform);
+			peer.reset();
+			mover.update(socket, 'board', { x: 2 }, platform);
+
+			const hdel = client.redis.hdel.bind(client.redis);
+			const sent = Promise.withResolvers(), answer = Promise.withResolvers();
+			const spy = vi.spyOn(client.redis, 'hdel').mockImplementationOnce(async (...args) => {
+				const count = await hdel(...args);
+				sent.resolve();
+				await answer.promise;
+				return count;
+			});
+			const closing = mover.hooks.close(socket, { platform });
+			try {
+				await sent.promise;
+				await vi.advanceTimersByTimeAsync(160);
+				const events = peer.published.filter(({ data }) => data?.key === entry.key ||
+					(Array.isArray(data) && data.some(row => row.key === entry.key)));
+				expect(events.map(({ event }) => event)).toEqual(['remove']);
+				expect(await client.redis.hget(client.key('cursor:{board}'), entry.key)).toBeNull();
+			} finally {
+				answer.resolve();
+				await closing;
+				spy.mockRestore();
+				mover.destroy(); observer.destroy();
+			}
+		});
+
 		it('snapshotIntervalMs > 0 batches HSET writes across multiple updates', async () => {
 			vi.useFakeTimers();
 			const hsetCalls = [];

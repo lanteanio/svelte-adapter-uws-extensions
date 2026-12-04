@@ -1464,49 +1464,36 @@ export function createCursor(client, options = {}) {
 			for (const t of state.member) removeWsSubscription(ws, '__cursor:' + t);
 			try {
 				const removedTopics = [];
+				// Retire local work before yielding to Redis. A flush that runs
+				// while the deletion is in flight must not send another move.
 				for (const t of state.topics) {
 					const topicMap = topics.get(t);
-					if (!topicMap) continue;
-					const entry = topicMap.get(state.key);
-					if (entry) {
-						if (entry.timer) clearTimer(entry.timer);
-						entry.timer = null;
-						if (entry.settleTimer) { clearTimer(entry.settleTimer); entry.settleTimer = null; }
-						removedTopics.push(t);
+					const entry = topicMap?.get(state.key);
+					if (!entry) continue;
+					if (entry.timer) clearTimer(entry.timer);
+					if (entry.settleTimer) clearTimer(entry.settleTimer);
+					removedTopics.push(t);
+					queueRemove(t, state.key, platform);
+					topicMap.delete(state.key);
+					if (topicMap.size === 0) {
+						topics.delete(t);
+						activeTopics.delete(t);
+						if (!hasLocalInterest(t)) {
+							topicFlush.delete(t);
+							dirtyTopics.delete(t);
+						}
+						dropTopicPending(t);
 					}
+					const flushState = topicFlush.get(t);
+					flushState?.order.delete(flushState.dirty.get(state.key));
+					flushState?.dirty.delete(state.key);
+					dropKeyPending(t, state.key);
 				}
-
-				// The cursor leaves this instance whatever Redis answers: nothing
-				// else would ever remove a closed connection's entry from the local
-				// maps. One Redis could not delete expires there with the cursor
-				// TTL, and catch-up never replays this instance's own keys.
+				state.topics.clear();
 				if (removedTopics.length > 0) {
 					let redisUp = true;
 					try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); redisUp = false; }
 					if (redisUp) await removeKeysBatch(removedTopics, state.key);
-				}
-
-				for (const t of removedTopics) {
-					queueRemove(t, state.key, platform);
-					const topicMap = topics.get(t);
-					if (topicMap) {
-						topicMap.delete(state.key);
-						if (topicMap.size === 0) {
-							topics.delete(t);
-							activeTopics.delete(t);
-							if (!hasLocalInterest(t)) {
-								topicFlush.delete(t);
-								dirtyTopics.delete(t);
-							}
-							dropTopicPending(t);
-						}
-					}
-					const flushState = topicFlush.get(t);
-					if (flushState) {
-						flushState.order.delete(flushState.dirty.get(state.key));
-						flushState.dirty.delete(state.key);
-					}
-					dropKeyPending(t, state.key);
 				}
 			} finally {
 				dropViewport(state);
