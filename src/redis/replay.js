@@ -458,12 +458,14 @@ export function createReplay(client, options = {}) {
 			// but since() is a direct caller API; this gate protects
 			// against buggy host code that forwards client input
 			// unchecked.
-			if (!Number.isSafeInteger(since) || since < 0) return [];
+			const safe = Number.isSafeInteger(since) && since >= 0;
+			if (!safe && (epoch == null || !Number.isInteger(since) || since < 0)) return [];
 			// A cursor from another generation points into a sequence that no
 			// longer exists: null is the gap answer, checked in the same read.
 			if (epoch !== undefined && epoch !== null) {
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
-				return read.stale ? null : decodeMembers(topic, read.raw);
+				if (read.stale) return null;
+				return safe ? decodeMembers(topic, read.raw) : [];
 			}
 			const raw = await withBreaker(b, () => readStamped(topic, 'zrangebyscore', bufKey(topic), since + 1, '+inf'));
 			return decodeMembers(topic, raw);

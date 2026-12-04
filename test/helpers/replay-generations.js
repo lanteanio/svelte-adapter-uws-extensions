@@ -31,6 +31,22 @@ export function replayGenerationCases(fixture) {
 		]);
 	});
 
+	it('checks the epoch of an integer position beyond the wire sequence range', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'wide-position';
+		await replay.publish(platform, topic, 'change', 1);
+		const previous = await replay.currentEpoch(topic);
+		await replay.clearTopic(topic);
+		await replay.publish(platform, topic, 'change', 2);
+		const current = await replay.currentEpoch(topic);
+		for (const since of [2 ** 53, Number.MAX_VALUE]) {
+			expect(await replay.since(topic, since, previous)).toBeNull();
+			expect(await replay.since(topic, since, current)).toEqual([]);
+			expect(await replay.since(topic, since)).toEqual([]);
+		}
+		expect(await replay.since(topic, -1, previous)).toEqual([]);
+	});
+
 	it('pairs events with their generation and refuses a stale wire cursor', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'generations';

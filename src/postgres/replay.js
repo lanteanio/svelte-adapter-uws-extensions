@@ -936,12 +936,14 @@ export function createReplay(client, options = {}) {
 			// backends: a negative bound in `seq > $2` returns the entire
 			// buffer - a data-leak vector for buggy host code that forwards
 			// client input unchecked.
-			if (!Number.isSafeInteger(since) || since < 0) return [];
+			const safe = Number.isSafeInteger(since) && since >= 0;
+			if (!safe && (epoch == null || !Number.isInteger(since) || since < 0)) return [];
 			if (epoch != null) {
 				return withBreaker(b, async () => {
 					await ensureTable();
 					const read = await readGeneration(topic, since, epoch, true);
-					return read.stale ? null : read.events;
+					if (read.stale) return null;
+					return safe ? read.events : [];
 				});
 			}
 			const res = await withBreaker(b, async () => {
