@@ -119,4 +119,53 @@ describe('PostgreSQL aggregate reset generations', () => {
 		for (const [i, topic] of topics.entries()) expect((await store.readGeneration(topic)).sequence).toBe(String(i + 1));
 		await expect(store.readGeneration('a'.repeat(1025))).rejects.toThrow('1024');
 	});
+
+	it('rejects a locally committed write when PostgreSQL cancels synchronous replication', async () => {
+		const notices = [];
+		let writerPid;
+		const writer = {
+			...b,
+			async connect(options) {
+				const conn = await b.connect(options);
+				await conn.query("SET client_min_messages = 'error'");
+				writerPid = conn.processID;
+				const onNotice = notice => { notices.push(notice); };
+				conn.on('notice', onNotice);
+				return {
+					query(input, values) {
+						if (typeof input === 'object' && input.text.startsWith('BEGIN ')) {
+							input = { ...input, text: input.text.replace("statement_timeout = '5s'", "statement_timeout = '100ms'") };
+						}
+						return conn.query(input, values);
+					},
+					on: (...args) => conn.on(...args),
+					removeListener: (...args) => conn.removeListener(...args),
+					release(error) { conn.removeListener('notice', onNotice); conn.release(error); }
+				};
+			}
+		};
+		const store = make(writer);
+		await store.ready();
+		await a.query("ALTER SYSTEM SET synchronous_standby_names = 'svti_test_absent'");
+		const configured = async () => (await a.query('SHOW synchronous_standby_names')).rows[0].synchronous_standby_names;
+		try {
+			await a.query('SELECT pg_reload_conf()');
+			await expect.poll(configured).toBe('svti_test_absent');
+			const outcome = store.issueErasure().then(() => null, error => error);
+			const waitEvent = async () => (await a.query('SELECT wait_event FROM pg_stat_activity WHERE pid = $1', [writerPid])).rows[0]?.wait_event;
+			await expect.poll(waitEvent).toBe('SyncRep');
+			const started = performance.now();
+			// The server disarms statement_timeout before this part of COMMIT.
+			await expect.poll(async () => performance.now() - started > 150 && await waitEvent() === 'SyncRep').toBe(true);
+			expect((await a.query('SELECT pg_cancel_backend($1) AS cancelled', [writerPid])).rows).toEqual([{ cancelled: true }]);
+			expect(await outcome).toMatchObject({ message: 'postgres aggregate generations: synchronous commit was not confirmed' });
+			expect(notices).toContainEqual(expect.objectContaining({ routine: 'SyncRepWaitForLSN' }));
+			expect((await a.query(`SELECT issued::text FROM ${table}`)).rows).toEqual([{ issued: '1' }]);
+		} finally {
+			await a.query('ALTER SYSTEM RESET synchronous_standby_names');
+			await a.query('SELECT pg_reload_conf()');
+			await expect.poll(configured).toBe('');
+		}
+		expect(await store.issueErasure()).toEqual({ namespace: 'main', sequence: '2' });
+	});
 });

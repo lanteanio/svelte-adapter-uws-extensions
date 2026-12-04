@@ -4,6 +4,23 @@ import { clearTimer, setTimer } from '../shared/runtime.js';
 const OPERATION_MS = 10000;
 const QUERY_MS = 5000;
 
+async function confirmSynchronousCommit(connection, config) {
+	let interrupted = false;
+	const onNotice = notice => {
+		// PostgreSQL has already committed locally when this wait is interrupted.
+		// It can emit a warning and finish COMMIT without a standby acknowledgement.
+		if (notice?.routine === 'SyncRepWaitForLSN') interrupted = true;
+	};
+	connection.on?.('notice', onNotice);
+	try {
+		const result = await connection.query(config);
+		if (interrupted) throw new Error('postgres aggregate generations: synchronous commit was not confirmed');
+		return result;
+	} finally {
+		connection.removeListener?.('notice', onNotice);
+	}
+}
+
 /** Bounded erasure-store work; an expired caller never starts another write. */
 export async function erasureTransaction(client, ready, operation, options = {}) {
 	const controller = new AbortController();
@@ -32,6 +49,7 @@ export async function erasureTransaction(client, ready, operation, options = {})
 					const config = typeof input === 'string' ? { text, values } : { ...input, values: input.values ?? values };
 					if (/^BEGIN\b/.test(text)) config.text += "; SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '5s'";
 					config.query_timeout = Math.min(config.query_timeout > 0 ? config.query_timeout : QUERY_MS, QUERY_MS);
+					if (options.synchronousCommit && /^COMMIT\b/.test(text)) return confirmSynchronousCommit(connection, config);
 					return connection.query(config);
 				},
 				on: (...args) => connection.on?.(...args),

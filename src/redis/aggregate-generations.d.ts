@@ -32,11 +32,11 @@ export interface RedisAggregateGenerationStore {
 	readonly namespace: string;
 	/** Durably allocate the next erasure identity: the last sequence plus one, starting at 1, never reused. Refuses at 2^128-1. */
 	issueErasure(): Promise<AggregateErasureToken>;
-	/** Read a topic's high-water mark from the master, sequence "0" for a topic never reset. */
+	/** Read a well-formed Unicode topic's high-water mark from the master, sequence "0" for a topic never reset. */
 	readGeneration(topic: string): Promise<AggregateErasureToken>;
 	/**
 	 * Validate the issued token and atomically persist max(mark, token) for the
-	 * topic. Returns the committed mark, also for a duplicate or older token.
+	 * well-formed Unicode topic. Returns the committed mark, also for a duplicate or older token.
 	 */
 	advanceGeneration(topic: string, erasure: AggregateErasureToken): Promise<AggregateErasureToken>;
 }

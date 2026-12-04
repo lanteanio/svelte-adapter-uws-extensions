@@ -137,7 +137,7 @@ describe('createAggregateGenerationStore', () => {
 
 	it('refuses invalid topics', async () => {
 		const token = await store.issueErasure();
-		for (const topic of ['', 1, null, 'x'.repeat(1025)]) {
+		for (const topic of ['', 1, null, 'x'.repeat(1025), '\ud800', '\udc00']) {
 			await expect(store.readGeneration(topic)).rejects.toThrow(TypeError);
 			await expect(store.advanceGeneration(topic, token)).rejects.toThrow(TypeError);
 		}

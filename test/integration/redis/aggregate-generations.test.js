@@ -109,6 +109,26 @@ describe('redis aggregate generation store (integration)', () => {
 		expect(await client.redis.pttl(client.key('aggregate-generation:{restart}:marks'))).toBe(-1);
 	});
 
+	it('keeps existing UTF-8 marks and refuses malformed topic strings', async () => {
+		const store = createAggregateGenerationStore(client, { namespace: 'unicode' });
+		const saved = await store.issueErasure(), later = await store.issueErasure();
+		const marks = client.key('aggregate-generation:{unicode}:marks');
+		await client.redis.hset(marks, '\ufffd', saved.sequence);
+		await expect(store.readGeneration('\ud800')).rejects.toThrow('well-formed Unicode');
+		await expect(store.advanceGeneration('\udc00', later)).rejects.toThrow('well-formed Unicode');
+		expect(await store.readGeneration('\ufffd')).toEqual(saved);
+		expect(await store.advanceGeneration('room-\u{1f642}\0data', later)).toEqual(later);
+		expect(await client.redis.hgetall(marks)).toEqual({ '\ufffd': saved.sequence, 'room-\u{1f642}\0data': later.sequence });
+	});
+
+	it('accepts 510 concurrent bootstrap reads on an idle replicated writer', async () => {
+		const store = createAggregateGenerationStore(client, { namespace: 'bootstrap', durability: 'replicated', replicationTimeoutMs: 100 });
+		const outcomes = await Promise.allSettled(Array.from({ length: 511 }, (_, index) => store.readGeneration('room-' + index)));
+		expect(outcomes.slice(0, 510).every(outcome => outcome.status === 'fulfilled' && outcome.value.sequence === '0')).toBe(true);
+		expect(outcomes[510]).toMatchObject({ status: 'rejected', reason: { code: 'REDIS_REPLICATION_CAPACITY' } });
+		expect(await store.readGeneration('room-510')).toEqual({ namespace: 'bootstrap', sequence: '0' });
+	});
+
 	it('confirms writes with WAIT on the namespace master under replicated durability', async () => {
 		const store = createAggregateGenerationStore(client, { namespace: 'durable', durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 500 });
 		if (isClusterBackend()) {

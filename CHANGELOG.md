@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.
+- Redis aggregate generation stores refuse topic names with lone surrogates, preserving distinct markers in UTF-8. PostgreSQL aggregate generation stores report interrupted synchronous replication as an unconfirmed commit.
 - Replicated Redis replay closes its writer connection when WAIT misses the client deadline. Later batches start on a fresh connection, including when `replicationTimeoutMs` is `0`.
 - Redis webhook breaker probes release their slot when the adapter ends a delivery without recording a verdict. The next delivery can probe immediately with the shared failure count intact.
 - PostgreSQL replay trimming after `publish()` or `publishBatch()` checks the published epoch before deleting counter-numbered events. An earlier trim cannot delete the first events after a topic is cleared.

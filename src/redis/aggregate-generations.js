@@ -166,6 +166,14 @@ function scriptFailure(err) {
 	return withoutCommandData(err);
 }
 
+/** @param {string} topic */
+function checkRedisTopic(topic) {
+	checkTopic(topic);
+	// The driver encodes hash fields as UTF-8. Refuse lone surrogates before
+	// that encoding can replace distinct topic strings with the same bytes.
+	if (!topic.isWellFormed()) throw new TypeError('aggregate generation store: Redis topics must be well-formed Unicode');
+}
+
 /**
  * @typedef {Object} AggregateGenerationStoreOptions
  * @property {string} namespace - The store namespace: 1-128 ASCII letters,
@@ -295,7 +303,7 @@ export function createAggregateGenerationStore(client, options) {
 		 * @returns {Promise<{ namespace: string, sequence: string }>}
 		 */
 		async readGeneration(topic) {
-			checkTopic(topic);
+			checkRedisTopic(topic);
 			const mark = String(await run(READ_SCRIPT, [marksKey], [MAX_SEQUENCE, topic, replicatedFlag], (m) => String(m) !== '0'));
 			return token(mark);
 		},
@@ -311,7 +319,7 @@ export function createAggregateGenerationStore(client, options) {
 		 * @returns {Promise<{ namespace: string, sequence: string }>}
 		 */
 		async advanceGeneration(topic, erasure) {
-			checkTopic(topic);
+			checkRedisTopic(topic);
 			const sequence = issuedSequence(namespace, erasure);
 			const reply = await run(ADVANCE_SCRIPT, [counterKey, marksKey], [MAX_SEQUENCE, topic, sequence, maxTopics, replicatedFlag],
 				(r) => Number(r[1]) === 1);
