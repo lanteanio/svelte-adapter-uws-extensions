@@ -596,10 +596,14 @@ export function createRateLimit(client, options) {
 		return tenantId;
 	}
 
-	// Principal identities are JSON tuples `[scope, principal]`. A null scope
-	// is explicit, a null principal is the injective no-key bucket (distinct
-	// from every string including 'null', 'undefined' and '\0no-key'), and JSON
-	// escaping keeps arbitrary strings distinct on the UTF-8 Redis wire.
+	// A string or null occupies the second tuple slot. The former no-key
+	// sentinel is the sole exception: wrap that literal so its bucket never
+	// reads state written for keyless callers by older workers.
+	function principalBucketKey(scope, principal) {
+		const stored = principal === '\0no-key' ? [principal] : principal;
+		return client.key(bucketPrefix + JSON.stringify([scope, stored]));
+	}
+
 	function bucketKey(principal, tenantId) {
 		if (budget === 'tenant') {
 			if (typeof tenantId !== 'string' || tenantId.length === 0) {
@@ -608,8 +612,7 @@ export function createRateLimit(client, options) {
 			if (tenantId.includes('\0')) throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
 			return client.key(bucketPrefix + tenantId);
 		}
-		const scope = normalizePrincipalTenant(tenantId);
-		return client.key(bucketPrefix + JSON.stringify([scope, principal]));
+		return principalBucketKey(normalizePrincipalTenant(tenantId), principal);
 	}
 
 	function adminBucketKey(key, tenantId, op) {
@@ -626,7 +629,7 @@ export function createRateLimit(client, options) {
 	function connectionBucketKey(conn, tenantId) {
 		const scope = normalizePrincipalTenant(tenantId);
 		if (conn.bucket === '' || conn.tenantId !== scope) {
-			conn.bucket = client.key(bucketPrefix + JSON.stringify([scope, conn.key]));
+			conn.bucket = principalBucketKey(scope, conn.key);
 			conn.tenantId = scope;
 		}
 		return conn.bucket;
@@ -736,7 +739,7 @@ export function createRateLimit(client, options) {
 			if (budget === 'tenant') return 0;
 			const scope = normalizePrincipalTenant(tenantId);
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			const bk = client.key(bucketPrefix + JSON.stringify([scope, userId]));
+			const bk = principalBucketKey(scope, userId);
 			const removed = await withBreaker(b, () => redis.del(bk));
 			return typeof removed === 'number' && removed > 0 ? removed : 0;
 		},

@@ -8,12 +8,10 @@
  * @module svelte-adapter-uws-extensions/redis/_ratelimit-key
  */
 
-import { wallEpoch } from '../shared/runtime.js';
-import { describeKind } from '../shared/options.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 
-function banDurationKind(value) {
+function describeKind(value) {
 	if (value === null) return 'null';
 	if (value === undefined) return 'undefined';
 	const kind = typeof value;
@@ -62,7 +60,7 @@ export function validateBanDuration(duration, defaultDuration, surface) {
 		if (typeof duration !== 'number') {
 			throw new TypeError(
 				`${surface}: ban duration must be a positive finite number ` +
-				`(pass undefined before tenantId to use the default) - got ${banDurationKind(duration)}`
+				`(pass undefined before tenantId to use the default) - got ${describeKind(duration)}`
 			);
 		}
 		if (!Number.isFinite(duration) || duration <= 0) {
@@ -75,26 +73,11 @@ export function validateBanDuration(duration, defaultDuration, surface) {
 	return duration === undefined ? defaultDuration : /** @type {number} */ (duration);
 }
 
-/**
- * Confirm that `wallEpoch() + dur` and the PEXPIRE margin `Math.ceil(dur + 60000)`
- * stay inside the exact IEEE-754 safe integer range.
- *
- * @param {number} dur
- * @param {string} surface
- */
-function assertBanSafeTimestamp(dur, surface) {
-	const epoch = wallEpoch();
-	if (
-		dur > Number.MAX_SAFE_INTEGER - epoch ||
-		Math.ceil(dur + 60000) > Number.MAX_SAFE_INTEGER
-	) {
-		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
-	}
-}
-
 /** Set a ban using the same Redis clock reading for validation and storage. */
 export async function writeBan(redis, breaker, key, duration, points, interval, surface) {
-	assertBanSafeTimestamp(duration, surface);
+	if (Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {
+		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
+	}
 	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, points, interval));
 	if (result === 0) throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 }

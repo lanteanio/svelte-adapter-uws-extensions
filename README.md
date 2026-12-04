@@ -1348,7 +1348,7 @@ All methods are async (they hit Redis). The API otherwise matches the core plugi
 |---|---|
 | `consume(ws, cost?)` | Attempt to consume tokens. `cost` must be a positive integer. |
 | `peek(ws, cost?)` | Read-only: the verdict a `consume(ws, cost)` **would** return - `{ allowed, remaining, resetMs }` - without spending, initializing the bucket, or moving the allowed/denied counters. |
-| `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant` |
+| `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant`. For principal buckets, pass `null` to `reset`, `ban` or `unban` to address the shared no-key bucket. Pass `keyBy(ws) ?? null` when forwarding a custom key. |
 | `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds within the safe timestamp range, or pass `undefined` for the default. |
 | `unban(key, tenant?)` | Remove the corresponding ban |
 | `clear(tenant?)` | Reset this budget/refill mode, optionally just one tenant |
@@ -1437,7 +1437,7 @@ if (!allowed) {
 
 - **All or nothing.** A request is admitted only when EVERY dimension has budget, and consumes from all of them atomically - or from none, so a deny never skews the other counters. The verdict names the tripped dimension (declaration order decides when several would trip) and `remaining` reports every dimension's balance.
 - **`keyBy` is required per dimension** - each dimension must count along its own axis; there is no shared default that could silently collapse the composite into one budget checked N times. A function's result is keyed as `createRateLimit` keys it: a number by its string form, `undefined` and `null` in one no-key bucket of the dimension, and an object, function or symbol makes `consume()` and `peek()` reject.
-- **Per-dimension `blockDuration`** auto-bans just the dimension that tripped; `reset` / `ban` / `unban` take the dimension name; `clear(tenant?)` scopes to one tenant's space. `clear()` with no argument clears every tenant; the id must be a string (or omitted) and may not contain NUL or glob metacharacters, so a nominally tenant-scoped call cannot widen into a global wipe.
+- **Per-dimension `blockDuration`** auto-bans just the dimension that tripped. `reset`, `ban` and `unban` take the dimension name first and apply the same principal-key and duration rules as the single limiter. `clear(tenant?)` scopes to one tenant's space. `clear()` with no argument clears every tenant. A tenant id must be a string without NUL or glob metacharacters.
 - **`peek(ws, cost?)`** is the read-only companion: it reports the same `{ allowed, tripped, remaining, resetMs }` a `consume` would return, checking every dimension without writing to any bucket or moving a counter (the tripped dimension is named without consuming anywhere).
 - **Redis Cluster:** every dimension key for a check shares one hash tag (per tenant), which is what makes the multi-key script legal - and means one tenant's composite buckets live on one shard. That is the standard trade for atomic multi-scope limiting; size budgets so a single hot tenant's check rate fits one shard.
 - The emergency factor above scales every dimension, and `localFloorOnStorageFailure: true` gives the same all-or-nothing verdicts on in-process buckets while the store is down. Composite dimensions are fixed-window; per-dimension `refill` modes are not offered (use single-dimension `createRateLimit` with `refill` where a smooth mode matters).

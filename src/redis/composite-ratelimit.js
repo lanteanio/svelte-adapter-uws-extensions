@@ -441,7 +441,10 @@ export function createCompositeRateLimit(client, options) {
 		return '{t:' + tenantId + '}';
 	}
 	function dimBucketKey(tenantId, dimName, key) {
-		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':' + dimName + '\0' + key);
+		// Old keys always used NUL after the dimension. Use a separate
+		// separator for anonymous and escaped keys to avoid reading old rows.
+		const suffix = key.charCodeAt(0) === 0 ? ':' + JSON.stringify(key) : '\0' + key;
+		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId) + ':' + dimName + suffix);
 	}
 	function adminDimBucketKey(tenantId, dimName, key, op) {
 		const principal = typeof key === 'string'

@@ -58,6 +58,44 @@ describe('redis ratelimit (integration)', () => {
 
 	ratelimitIdentityContract(() => client);
 
+	it('starts separate literal and keyless buckets when upgrading the single limiter', async () => {
+		const limiter = createRateLimit(client, { points: 2, interval: 60000, keyBy: ws => ws.getUserData().key });
+		const formerSentinel = '\0no-key';
+		const legacyKey = client.key('v2:ratelimit:' + JSON.stringify([null, formerSentinel]));
+		const future = String(Date.now() + 60_000);
+		await client.redis.hset(legacyKey, 'points', 0, 'resetAt', future, 'bannedUntil', future);
+		await client.redis.pexpire(legacyKey, 60_000);
+
+		const anonymous = fakeWs();
+		const literal = fakeWs({ key: formerSentinel });
+		await expect(limiter.consume(anonymous)).resolves.toMatchObject({ allowed: true, remaining: 1 });
+		await expect(limiter.consume(literal)).resolves.toMatchObject({ allowed: true, remaining: 1 });
+		await expect(limiter.purgeUser(null, formerSentinel)).resolves.toBe(1);
+		await expect(limiter.peek(literal)).resolves.toMatchObject({ allowed: true, remaining: 1 });
+		expect(await client.redis.hget(legacyKey, 'bannedUntil')).toBe(future);
+	});
+
+	it('preserves ordinary composite buckets while isolating the new anonymous and escaped keys', async () => {
+		const limiter = createCompositeRateLimit(client, {
+			dimensions: {
+				account: { points: 2, interval: 60000, keyBy: ws => ws.getUserData().key },
+				ip: { points: 10, interval: 60000, keyBy: 'ip' }
+			}
+		});
+		const legacyPrefix = client.key('v1:ratelimitc:{t:}:account\0');
+		const future = String(Date.now() + 60_000);
+		for (const principal of ['\0', '\0\0\0literal', '\0no-key', 'ordinary']) {
+			await client.redis.hset(legacyPrefix + principal, 'points', 0, 'resetAt', future, 'bannedUntil', future);
+			await client.redis.pexpire(legacyPrefix + principal, 60_000);
+		}
+
+		await expect(limiter.consume(fakeWs())).resolves.toMatchObject({ allowed: true, remaining: { account: 1 } });
+		await expect(limiter.consume(fakeWs({ key: '\0literal' }))).resolves.toMatchObject({ allowed: true, remaining: { account: 1 } });
+		await expect(limiter.consume(fakeWs({ key: 'ordinary' }))).resolves.toMatchObject({ allowed: false, tripped: 'account' });
+		await limiter.clear();
+		expect(await countBackendKeys(client)).toBe(0);
+	});
+
 	describe('CONSUME_SCRIPT basic token bucket', () => {
 		it('first consume is allowed and remaining decrements correctly', async () => {
 			const limiter = createRateLimit(client, { points: 5, interval: 1000 });
@@ -167,6 +205,17 @@ describe('redis ratelimit (integration)', () => {
 				resetRuntimeEnv();
 			}
 			expect(await countBackendKeys(client, client.key('*ratelimit*'))).toBe(0);
+		});
+
+		it('uses Redis time even when the application clock is ahead', async () => {
+			const limiter = createRateLimit(client, { points: 2, interval: 60000 });
+			setRuntimeEnv({ clock: { wallEpoch: () => Number.MAX_SAFE_INTEGER - 1000 } });
+			try {
+				await limiter.ban('192.0.2.1', 60_000);
+			} finally {
+				resetRuntimeEnv();
+			}
+			await expect(limiter.peek(fakeWs({ ip: '192.0.2.1' }))).resolves.toMatchObject({ allowed: false });
 		});
 
 		it('blockDuration triggers ban once exhausted; resetMs reflects the ban window', async () => {
