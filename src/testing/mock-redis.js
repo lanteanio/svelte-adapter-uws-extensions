@@ -1293,7 +1293,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					return evalOwnerForgetEvict(args);
 				}
 				// Ban script (atomic ban with Redis TIME)
-				if (script.includes('defaultPoints') && script.includes('defaultInterval')) {
+				if (script.includes('-- RATELIMIT_MANUAL_BAN')) {
 					return evalBanScript(args);
 				}
 				// Read-only / alternate-refill rate-limit scripts. EVERY rate-limit
@@ -1971,23 +1971,42 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		function evalBanScript(args) {
 			const key = args[0];
 			const duration = Number(args[1]);
-			const defaultPoints = Number(args[2]);
-			const defaultInterval = Number(args[3]);
+			const points = Number(args[2]);
+			const interval = Number(args[3]);
+			const refill = args[4];
 			// BAN_SCRIPT clocks itself with redis.call('TIME'); mirror that.
 			const now = evalTimeNowMs();
 			if (duration > Number.MAX_SAFE_INTEGER - now || Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {
 				return 0;
 			}
 
+			const previousTtl = commands.pttl(key);
 			if (!hashes.has(key)) hashes.set(key, new Map());
 			const h = hashes.get(key);
 
-			const pts = h.get('points') ?? String(defaultPoints);
-			const rst = h.get('resetAt') ?? String(now + defaultInterval);
-
-			h.set('points', String(pts));
-			h.set('resetAt', String(rst));
+			let seeded;
+			if (refill === 'sliding') {
+				seeded = !h.has('curr');
+				if (seeded) h.set('curr', String(points));
+				if (!h.has('prev')) h.set('prev', '0');
+				if (!h.has('windowStart')) h.set('windowStart', String(now - (now % interval)));
+			} else if (refill === 'gcra') {
+				seeded = !h.has('tat');
+				if (seeded) h.set('tat', String(now + interval));
+			} else {
+				seeded = !h.has('points');
+				if (seeded) h.set('points', '0');
+				if (!h.has('resetAt')) h.set('resetAt', String(now + interval));
+			}
 			h.set('bannedUntil', String(now + duration));
+			let ttl = Math.ceil(duration + 60000);
+			if (seeded) {
+				const window = refill === 'sliding' ? 2 * interval : interval;
+				ttl = Math.max(ttl, Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(window + 60000)));
+			}
+			if ((previousTtl < 0 && seeded) || (previousTtl >= 0 && previousTtl < ttl)) {
+				commands.pexpire(key, ttl);
+			}
 			return 1;
 		}
 
