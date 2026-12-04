@@ -110,5 +110,5 @@ export function postgresMigrations(options: PostgresSchemaOptions): PostgresMigr
 export function migrate(client: PgClient, options: PostgresMigrationOptions): Promise<void>;
 /** Read-only catalog, required privileges and present migration-ledger validation. */
 export function validateSchema(client: PgClient, options: PostgresSchemaOptions): Promise<void>;
-/** Check connectivity and selected components. Pass recheck to compare the live catalogs. Store failures produce an AggregateError. */
+/** Check connectivity, component readiness and any reported failed status. Pass recheck to compare live catalogs where supported. Store failures produce an AggregateError. */
 export function postgresReadiness(client: PgClient, components?: readonly (Pick<PostgresStoreReadiness, 'ready'> & Partial<Pick<PostgresStoreReadiness, 'status' | 'recheck'>>)[], options?: { recheck?: boolean }): Promise<void>;

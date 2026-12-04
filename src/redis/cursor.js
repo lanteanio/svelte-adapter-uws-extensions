@@ -260,7 +260,7 @@ export function createCursor(client, options = {}) {
 		perSubscriberWalk
 	} = resolveCursorOptions(options);
 
-	const instanceId = randomBytes(8).toString('hex');
+	const instanceId = Buffer.from(randomBytes(8)).toString('hex');
 	let nextActivation = 0;
 	const redis = client.redis;
 	const channel = client.key('cursor:events');

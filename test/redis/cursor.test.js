@@ -7,6 +7,7 @@ import { createCursor, WsClosedError } from '../../src/redis/cursor.js';
 import { REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
+import { setRuntimeEnv } from '../../src/shared/runtime.js';
 
 describe('redis cursor', () => {
 	let client;
@@ -48,6 +49,15 @@ describe('redis cursor', () => {
 			const c = createCursor(client);
 			expect(typeof c.update).toBe('function');
 			c.destroy();
+		});
+
+		it('encodes an injected byte array as the hexadecimal connection scope', () => {
+			setRuntimeEnv({ rng: { bytes: () => Uint8Array.of(0, 1, 16, 32, 63, 128, 254, 255) } });
+			const tracker = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			try {
+				tracker.update(mockWs({ id: 'mover' }), 'canvas', { x: 1 }, platform);
+				expect(platform.sent.find(frame => frame.event === 'you').data.key).toBe('000110203f80feff:1');
+			} finally { tracker.destroy(); }
 		});
 
 		it('throws on negative throttle', () => {

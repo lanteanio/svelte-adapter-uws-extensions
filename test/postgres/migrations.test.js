@@ -238,6 +238,46 @@ describe('PostgreSQL migration contracts', () => {
 		const components = [{ ready() { throw first; } }, { ready: async () => { throw second; } }];
 		await expect(postgresReadiness(client, components)).rejects.toMatchObject({ errors: [first, second] });
 	});
+	it('checks the reported status of a readiness component without a catalog recheck', async () => {
+		const failure = new Error('schema drift');
+		const client = { check: vi.fn().mockResolvedValue({}) };
+		const component = { ready: vi.fn().mockResolvedValue(), status: () => ({ state: 'failed', error: failure }) };
+		await expect(postgresReadiness(client, [component], { recheck: true })).rejects.toMatchObject({ errors: [failure] });
+		expect(component.ready).toHaveBeenCalledOnce();
+	});
+	it('shares concurrent rechecks and reports schema drift and repair without rerunning startup', async () => {
+		const client = mockPgClient();
+		const replay = createReplay(client, { cleanupInterval: 0 });
+		try {
+			await replay.ready();
+			let missingColumn = true;
+			const transportFailure = new Error('database connection dropped');
+			let interrupted = false;
+			const query = client.query.bind(client);
+			client.query = vi.fn(async (sql, values) => {
+				if (interrupted) throw transportFailure;
+				const result = await query(sql, values);
+				if (missingColumn && sql.text.includes('FROM pg_attribute a LEFT JOIN')) {
+					return { ...result, rows: result.rows.filter(row => row.column_name !== 'topic') };
+				}
+				return result;
+			});
+			const check = replay.recheck();
+			expect(replay.recheck()).toBe(check);
+			const failed = await check;
+			expect(failed).toMatchObject({ state: 'failed', error: { message: expect.stringContaining('is missing expected column topic') } });
+			await replay.ready();
+			expect(replay.status()).toEqual(failed);
+			interrupted = true;
+			await expect(replay.recheck()).rejects.toBe(transportFailure);
+			expect(replay.status()).toEqual(failed);
+			interrupted = false;
+			missingColumn = false;
+			await expect(replay.recheck()).resolves.toEqual({ state: 'ready', error: null });
+			expect(replay.status()).toEqual({ state: 'ready', error: null });
+			expect(client.query.mock.calls.every(([sql]) => sql.text.startsWith('SELECT '))).toBe(true);
+		} finally { replay.destroy(); }
+	});
 	it('destroys the migration checkout after a failed statement', async () => {
 		const release = vi.fn(), error = new Error('DDL failed');
 		const client = { connect: async () => ({ query: async () => { throw error; }, release }) };

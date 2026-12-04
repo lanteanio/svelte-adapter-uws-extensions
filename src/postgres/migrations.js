@@ -302,7 +302,7 @@ export async function postgresReadiness(client, components = [], { recheck = fal
 			observed = await component.recheck();
 		} else {
 			await component.ready();
-			if (typeof component.recheck === 'function') observed = component.status?.();
+			observed = component.status?.();
 		}
 		if (observed?.state === 'failed') throw observed.error;
 	}));
