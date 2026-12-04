@@ -35,6 +35,9 @@
  *            for raw platform, realtime stream and derived subscriptions.
  *            Needs INTEGRATION_REDIS_URL and INTEGRATION_POSTGRES_URL naming
  *            isolated loopback test services; without them the rung fails.
+ *   smooth-contracts  ownership epoch continuation and replacement through
+ *            the packed realtime and extensions coordinator on live Redis.
+ *            Needs the same isolated loopback INTEGRATION_REDIS_URL.
  *
  * These are the cross-head proof: they run against the tarballs. The rest
  * re-run each repo's own suite IN ITS OWN TREE, where the sibling heads come
@@ -697,6 +700,23 @@ function rungContracts() {
 	return true;
 }
 
+function rungSmoothContracts() {
+	if (!process.env.INTEGRATION_REDIS_URL) {
+		record('smooth-contracts', FAIL, 'INTEGRATION_REDIS_URL must explicitly name an isolated loopback test service');
+		return false;
+	}
+	const name = 'cross-repo-smooth.mjs';
+	const fixture = join(state.consumer, name);
+	writeFileSync(fixture, readFileSync(join(HERE, 'scripts', 'fixtures', name)));
+	const r = run(process.execPath, [fixture], state.consumer, { timeout: 30000 });
+	if (r.code !== 0 || !r.stdout.includes('Packed smooth ownership contract passed:')) {
+		record('smooth-contracts', FAIL, 'packed smooth ownership contract failed', r.stdout + '\n' + r.stderr);
+		return false;
+	}
+	record('smooth-contracts', PASS, 'realtime continues or replaces the held epoch as required on live Redis after renewal failure, disconnect and reload');
+	return true;
+}
+
 /**
  * Run one npm script in each head's OWN tree. The siblings there come from that
  * tree's node_modules, i.e. the registry, so this rung says nothing about the
@@ -843,6 +863,7 @@ const RUNGS = [
 	{ name: 'types', quick: true, needs: ['install'], run: rungTypes },
 	{ name: 'contracts', quick: true, needs: ['install'], run: rungContracts },
 	{ name: 'delivery-contracts', quick: false, needs: ['install'], run: rungDeliveryContracts },
+	{ name: 'smooth-contracts', quick: false, needs: ['install'], run: rungSmoothContracts },
 	{ name: 'check', quick: false, needs: [], run: () => rungPerRepo('check', 'check', 'own check passes') },
 	{ name: 'unit', quick: false, needs: [], run: () => rungPerRepo('unit', 'test', 'own unit suite passes') },
 	{ name: 'realtime-e2e', quick: false, needs: [], run: rungRealtimeE2E },

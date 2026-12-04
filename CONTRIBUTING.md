@@ -266,6 +266,10 @@ the Redis test helper, and both local and remote clients must receive the exact
 ordered values. This contract requires no backend service; native backend lanes
 remain separate. Use `--rungs contracts` to run only this contract and its packing
 and installation prerequisites.
+The full gate also runs `smooth-contracts` against the packed realtime and Redis
+coordinator. It checks that a continuing owner retains its epoch and that a
+failed renewal, disconnect or reload ends the local tenure even while its Redis
+lease survives. Set `INTEGRATION_REDIS_URL` to an isolated loopback Redis instance.
 Use `--require-clean --strict` when recording exact committed source identities;
 the default also permits uncommitted working-tree changes.
 
