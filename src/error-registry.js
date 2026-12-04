@@ -1028,7 +1028,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		cause: 'The sampling connection could not acquire or retain its session, or the queue depth query failed or exceeded its deadline.',
 		consequence: 'Queue depth and age cannot be refreshed. The failed sampling connection is retired. Work dispatch continues independently.',
 		automaticRecovery: 'Yes: sampling retries with backoff up to 30 seconds. The failure is reported once per streak.',
-		nextAction: 'Check the redacted error for connectivity, schema or slow query problems.',
+		nextAction: 'Check the error code and PostgreSQL server logs for connectivity, schema or slow query problems.',
 		sources: ['src/shared/background-queue.js'], anchor: 'extensions-err-postgres-background-queue-sample'
 	}),
 	direct({

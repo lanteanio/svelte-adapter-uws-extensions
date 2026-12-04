@@ -397,7 +397,7 @@ describe('durable background metrics', () => {
 		const text = 'SELECT queue_sample';
 		let unavailable = false;
 		const reads = vi.fn(() => {
-			if (unavailable) throw new Error('schema unavailable');
+			if (unavailable) throw Object.assign(new Error('private database text'), { code: '42703' });
 			return { rows: [{ queued: 3, oldest: clock - 500, observed: clock }] };
 		});
 		vi.spyOn(client, 'createClient').mockImplementation(() => {
@@ -430,6 +430,7 @@ describe('durable background metrics', () => {
 			for (let i = 0; i < 3; i++) await advance(1000);
 			expect(reads).toHaveBeenCalledTimes(3);
 			expect(events.map(event => event.event)).toEqual(['postgres.background.queue.sample.failed']);
+			expect(events[0].attributes.error).toEqual({ name: 'Error', code: '42703', message: '<redacted>' });
 			unavailable = false;
 			await advance(1000);
 			expect(reads).toHaveBeenCalledTimes(4);

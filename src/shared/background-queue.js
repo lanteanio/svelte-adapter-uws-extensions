@@ -186,7 +186,7 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 		sampler = sampleQueue(background, {
 			close,
 			reportFailure(error) {
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_BACKGROUND_QUEUE_SAMPLE, { error, redact: [table] });
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_BACKGROUND_QUEUE_SAMPLE, { error, redact: true });
 			},
 			async read(lost, valid) {
 				if (closing) await closing;

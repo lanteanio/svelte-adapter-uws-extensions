@@ -1281,7 +1281,7 @@ the stable ID tag on the line):
 - **Cause:** The sampling connection could not acquire or retain its session, or the queue depth query failed or exceeded its deadline.
 - **Consequence:** Queue depth and age cannot be refreshed. The failed sampling connection is retired. Work dispatch continues independently.
 - **Automatic recovery:** Yes: sampling retries with backoff up to 30 seconds. The failure is reported once per streak.
-- **Next action:** Check the redacted error for connectivity, schema or slow query problems.
+- **Next action:** Check the error code and PostgreSQL server logs for connectivity, schema or slow query problems.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-background-queue-sample`
 - **Runtime sources:** [src/shared/background-queue.js](../src/shared/background-queue.js)
 
