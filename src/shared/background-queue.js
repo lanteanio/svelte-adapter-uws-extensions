@@ -2,10 +2,13 @@ import { clearIntervalTimer, clearTimer, microtask, monotonicNow, randomUuid, se
 import { evalCached } from './eval-cached.js';
 import { LEASE_RELEASE_SCRIPT } from './lease-scripts.js';
 import { onPgShutdown } from '../postgres/_client-lifecycle.js';
+import { emitRegisteredFailure } from './diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 
 const SAMPLE_MS = 1000;
 const DEADLINE_MS = 1500;
 const LEASE_MS = 5000;
+const MAX_SAMPLE_RETRY_MS = 30_000;
 
 // Each sampled queue has one owner across processes. Producers on the same
 // registry aggregate locally, so independent tables do not overwrite each other.
@@ -15,10 +18,20 @@ function sampleQueue(background, backend, onSnapshot) {
 	let generation = 0;
 	let expiry = null;
 	let sampled = false;
+	let retryAt = 0;
+	let retryMs = SAMPLE_MS;
 	function clearSnapshot() {
+		if (!sampled) return;
 		background.queue(0, 0);
-		if (sampled) onSnapshot?.(null);
+		onSnapshot?.(null);
 		sampled = false;
+	}
+	function failed(error) {
+		if (stopped || !backend.reportFailure) return;
+		const first = retryAt === 0;
+		retryMs = Math.min(MAX_SAMPLE_RETRY_MS, retryMs * 2);
+		retryAt = monotonicNow() + retryMs;
+		if (first) backend.reportFailure(error);
 	}
 	function lost() {
 		generation++;
@@ -27,7 +40,7 @@ function sampleQueue(background, backend, onSnapshot) {
 		clearSnapshot();
 	}
 	async function tick() {
-		if (stopped || flight) return flight;
+		if (stopped || flight || (retryAt !== 0 && monotonicNow() < retryAt)) return flight;
 		const expected = generation;
 		flight = (async () => {
 			let timer;
@@ -41,12 +54,15 @@ function sampleQueue(background, backend, onSnapshot) {
 				});
 				const result = await Promise.race([pending, deadline]);
 				if (expired) {
+					failed(new Error('PostgreSQL background queue sample timed out'));
 					// Retain this flight until its underlying work and close settle.
 					// A hung driver may disable metrics, never accumulate waiters.
 					await Promise.allSettled([pending, backend.close()]);
 					return;
 				}
 				if (stopped || expected !== generation) return;
+				retryAt = 0;
+				retryMs = SAMPLE_MS;
 				if (!result || (result.validUntil !== undefined && monotonicNow() >= result.validUntil)) {
 					clearTimer(expiry);
 					expiry = null;
@@ -63,7 +79,8 @@ function sampleQueue(background, backend, onSnapshot) {
 				const lifetime = result.validUntil === undefined ? SAMPLE_MS + DEADLINE_MS : Math.max(0, result.validUntil - monotonicNow());
 				expiry = setTimer(lost, lifetime);
 				expiry?.unref?.();
-			} catch {
+			} catch (error) {
+				failed(error);
 				lost();
 				await backend.close();
 			} finally {
@@ -168,6 +185,9 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 	try {
 		sampler = sampleQueue(background, {
 			close,
+			reportFailure(error) {
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_BACKGROUND_QUEUE_SAMPLE, { error, redact: [table] });
+			},
 			async read(lost, valid) {
 				if (closing) await closing;
 				if (announcing && !entry) return null;

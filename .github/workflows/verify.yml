@@ -37,7 +37,14 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Fetch the pinned realtime metrics contract
+        run: |
+          mkdir -p node_modules/.cache/realtime-metrics
+          npm pack svelte-realtime@0.6.0-next.92 --pack-destination node_modules/.cache/realtime-metrics
+          tar -xf node_modules/.cache/realtime-metrics/svelte-realtime-0.6.0-next.92.tgz -C node_modules/.cache/realtime-metrics
       - run: npm run verify:pr
+        env:
+          SVELTE_REALTIME_DIR: node_modules/.cache/realtime-metrics/package
   onboarding:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

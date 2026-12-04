@@ -113,6 +113,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
+	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
 	REDIS_CLIENT: 'EXTENSIONS-ERR-REDIS-CLIENT',
 	REDIS_RESUBSCRIBE: 'EXTENSIONS-ERR-REDIS-RESUBSCRIBE',
 	REDIS_SUBSCRIBER_SILENT: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT',
@@ -1019,6 +1020,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Yes: every interval retries, and the first success resumes normal work and re-arms this report.',
 		nextAction: 'Read the error attribute. A missing-column error means the table needs the ALTER TABLE statements from the migration guide; otherwise check Postgres connectivity and the breaker.',
 		sources: ['src/postgres/tasks.js'], anchor: 'extensions-err-postgres-tasks-sweep'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_BACKGROUND_QUEUE_SAMPLE,
+		event: 'postgres.background.queue.sample.failed', component: 'runtime.postgres.background-queue', severity: 'warn',
+		problemPrefix: 'PostgreSQL background queue sampling failed.',
+		cause: 'The sampling connection could not acquire or retain its session, or the queue depth query failed or exceeded its deadline.',
+		consequence: 'Queue depth and age cannot be refreshed. The failed sampling connection is retired. Work dispatch continues independently.',
+		automaticRecovery: 'Yes: sampling retries with backoff up to 30 seconds. The failure is reported once per streak.',
+		nextAction: 'Check the redacted error for connectivity, schema or slow query problems.',
+		sources: ['src/shared/background-queue.js'], anchor: 'extensions-err-postgres-background-queue-sample'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_CLIENT,

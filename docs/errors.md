@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 89 diagnostic events. Each is one canonical line
+- 90 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -113,6 +113,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap) | `prometheus.series.cap-reached` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.series.cap-reached severity=warn] A metric reached its maxSeries cap; new label sets for it are dropped.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
+| [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample) | `postgres.background.queue.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.` |
 | [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client) | `redis.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client created by createRedisClient reported an error.` |
 | [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe) | `redis.subscriber.resubscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.resubscribe.failed severity=error] Redis refused a subscription restored after a reconnect.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent) | `redis.subscriber.silent` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.silent severity=error] A Redis subscriber connection stopped answering and was closed.` |
@@ -137,7 +138,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 89 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 90 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -216,6 +217,7 @@ Indexed events:
 - `replay.resume.topics-truncated` - [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated)
 - `prometheus.series.cap-reached` - [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap)
 - `postgres.tasks.sweep.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep)
+- `postgres.background.queue.sample.failed` - [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample)
 - `redis.client.failed` - [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client)
 - `redis.subscriber.resubscribe.failed` - [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe)
 - `redis.subscriber.silent` - [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent)
@@ -1270,6 +1272,18 @@ the stable ID tag on the line):
 - **Next action:** Read the error attribute. A missing-column error means the table needs the ALTER TABLE statements from the migration guide; otherwise check Postgres connectivity and the breaker.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-sweep`
 - **Runtime sources:** [src/postgres/tasks.js](../src/postgres/tasks.js)
+
+<a id="extensions-err-postgres-background-queue-sample"></a>
+## `EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE`
+
+- **Code/event:** `postgres.background.queue.sample.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.`
+- **Cause:** The sampling connection could not acquire or retain its session, or the queue depth query failed or exceeded its deadline.
+- **Consequence:** Queue depth and age cannot be refreshed. The failed sampling connection is retired. Work dispatch continues independently.
+- **Automatic recovery:** Yes: sampling retries with backoff up to 30 seconds. The failure is reported once per streak.
+- **Next action:** Check the redacted error for connectivity, schema or slow query problems.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-background-queue-sample`
+- **Runtime sources:** [src/shared/background-queue.js](../src/shared/background-queue.js)
 
 <a id="extensions-err-redis-client"></a>
 ## `EXTENSIONS-ERR-REDIS-CLIENT`

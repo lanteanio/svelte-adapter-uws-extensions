@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { BACKGROUND_METRICS, createBackgroundMetrics } from '../../src/shared/background-metrics.js';
+import { samplePgBackgroundQueue } from '../../src/shared/background-queue.js';
+import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
 import { createTaskRunner } from '../../src/postgres/tasks.js';
 import { createDeadLetter as createRedisDeadLetter } from '../../src/redis/dead-letter.js';
@@ -43,10 +45,9 @@ describe('durable background metrics', () => {
 		return value;
 	}
 
-	// The integration tier supplies the pinned realtime checkout, whose server
-	// export is the authority for compatibility. Both producers register on the
-	// same real registry to verify all bounded-series defaults as well.
-	it.runIf(existsSync(leadMetrics))('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
+	// CI supplies the pinned realtime package. A local sibling checkout can
+	// check source parity with a later contract as well.
+	it.runIf(Boolean(process.env.SVELTE_REALTIME_DIR) || existsSync(leadMetrics))('matches realtime BACKGROUND_METRICS and shares every instrument', async () => {
 		const { BACKGROUND_METRICS: lead } = await import(leadMetrics.href);
 		const registerLead = (reg) => {
 			for (const [field, descriptor] of Object.entries(BACKGROUND_METRICS)) {
@@ -98,6 +99,33 @@ describe('durable background metrics', () => {
 		await flush();
 		background.stop();
 		expect(set).toHaveBeenCalledTimes(1);
+	});
+
+	it('leaves realtime queue gauges alone when a local dead-letter producer has no sample', async () => {
+		const registry = createMetrics();
+		const { queued, oldestAge } = BACKGROUND_METRICS;
+		const labels = { kind: 'dlq' };
+		const depth = registry.gauge(queued.name, queued.help, queued.labelNames);
+		const age = registry.gauge(oldestAge.name, oldestAge.help, oldestAge.labelNames);
+		depth.set(labels, 7);
+		age.set(labels, 13);
+		const passive = createBackgroundMetrics(registry, 'dlq', false);
+		await flush();
+		expect(sample(registry, 'queued', 'dlq')).toBe(7);
+		expect(sample(registry, 'oldest_age_seconds', 'dlq')).toBe(13);
+		passive.stop();
+		expect(sample(registry, 'queued', 'dlq')).toBe(7);
+		expect(sample(registry, 'oldest_age_seconds', 'dlq')).toBe(13);
+
+		const owner = createBackgroundMetrics(registry, 'dlq', false);
+		owner.queue(0, 0);
+		await flush();
+		expect(sample(registry, 'queued', 'dlq')).toBe(0);
+		owner.queue(2, 3);
+		await flush();
+		expect(sample(registry, 'queued', 'dlq')).toBe(2);
+		owner.stop();
+		expect(sample(registry, 'queued', 'dlq')).toBe(0);
 	});
 
 	it('registers byte-identical descriptors beside another producer of the schema', async () => {
@@ -361,6 +389,59 @@ describe('durable background metrics', () => {
 		await flush();
 		expect(late.query).not.toHaveBeenCalled();
 		expect(late.release).toHaveBeenCalledTimes(1);
+	});
+
+	it('backs off repeat PostgreSQL depth query failures, reports once and resets after recovery', async () => {
+		const client = mockPgClient(), registry = createMetrics();
+		const createClient = client.createClient;
+		const text = 'SELECT queue_sample';
+		let unavailable = false;
+		const reads = vi.fn(() => {
+			if (unavailable) throw new Error('schema unavailable');
+			return { rows: [{ queued: 3, oldest: clock - 500, observed: clock }] };
+		});
+		vi.spyOn(client, 'createClient').mockImplementation(() => {
+			const connection = createClient();
+			const query = connection.query.bind(connection);
+			connection.query = async (input, ...args) => input?.text === text ? reads() : query(input, ...args);
+			return connection;
+		});
+		const events = [];
+		const dispose = setOperationalEventSink((event) => events.push(event));
+		const background = createBackgroundMetrics(registry, 'job');
+		const sampler = samplePgBackgroundQueue(client, 'svti_jobs', text, async () => {}, background);
+		async function advance(ms) {
+			clock += ms;
+			await vi.advanceTimersByTimeAsync(ms);
+			await flush();
+		}
+		try {
+			await flush();
+			expect(reads).toHaveBeenCalledTimes(1);
+			expect(sample(registry, 'queued', 'job')).toBe(3);
+			unavailable = true;
+			await advance(1000);
+			expect(reads).toHaveBeenCalledTimes(2);
+			expect(sample(registry, 'queued', 'job')).toBe(0);
+			await advance(1000);
+			expect(reads).toHaveBeenCalledTimes(2);
+			await advance(1000);
+			expect(reads).toHaveBeenCalledTimes(3);
+			for (let i = 0; i < 3; i++) await advance(1000);
+			expect(reads).toHaveBeenCalledTimes(3);
+			expect(events.map(event => event.event)).toEqual(['postgres.background.queue.sample.failed']);
+			unavailable = false;
+			await advance(1000);
+			expect(reads).toHaveBeenCalledTimes(4);
+			expect(sample(registry, 'queued', 'job')).toBe(3);
+			unavailable = true;
+			await advance(1000);
+			expect(events.map(event => event.event)).toEqual(Array(2).fill('postgres.background.queue.sample.failed'));
+		} finally {
+			await sampler.stop();
+			background.stop();
+			dispose();
+		}
 	});
 
 	it('zeros gauges on destruction and ignores a late sampler response', async () => {

@@ -210,29 +210,35 @@ export function createBackgroundMetrics(registry, kind, ownsRuns = true) {
 		timeout: Object.freeze({ kind, result: 'timeout' }),
 		rejected: Object.freeze({ kind, result: 'rejected' })
 	};
-	const state = { inflight: 0, queued: 0, oldestAge: 0, ownsRuns, stopped: false };
+	const state = { inflight: 0, queued: 0, oldestAge: 0, queueObserved: false, stopped: false };
 	group.producers.add(state);
 	group.ownsRuns ||= ownsRuns;
 
 	function flush() {
 		group.pending = false;
 		let inflight = 0, queued = 0, age = 0;
+		let hasQueue = group.ownsRuns;
 		for (const producer of group.producers) {
 			inflight += producer.inflight;
 			queued += producer.queued;
 			age = Math.max(age, producer.oldestAge);
+			hasQueue ||= producer.queueObserved;
 		}
 		if (group.ownsRuns && inflight !== group.lastInflight) {
 			instruments.inflight.set(group.labels, inflight);
 			group.lastInflight = inflight;
 		}
-		if (queued !== group.lastQueued) {
+		if ((hasQueue || group.lastQueued !== undefined) && queued !== group.lastQueued) {
 			instruments.queued.set(group.labels, queued);
 			group.lastQueued = queued;
 		}
-		if (age !== group.lastAge) {
+		if ((hasQueue || group.lastAge !== undefined) && age !== group.lastAge) {
 			instruments.oldestAge.set(group.labels, age);
 			group.lastAge = age;
+		}
+		if (!hasQueue) {
+			group.lastQueued = undefined;
+			group.lastAge = undefined;
 		}
 	}
 	function schedule() {
@@ -272,7 +278,8 @@ export function createBackgroundMetrics(registry, kind, ownsRuns = true) {
 			if (state.stopped) return;
 			const depth = Number.isFinite(queued) && queued > 0 ? queued : 0;
 			const age = depth && Number.isFinite(oldestAge) && oldestAge > 0 ? oldestAge : 0;
-			if (state.queued === depth && state.oldestAge === age) return;
+			if (state.queueObserved && state.queued === depth && state.oldestAge === age) return;
+			state.queueObserved = true;
 			state.queued = depth;
 			state.oldestAge = age;
 			// Ownership loss must clear before a successor can publish its value.
