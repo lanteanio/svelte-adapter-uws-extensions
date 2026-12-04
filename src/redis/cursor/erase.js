@@ -49,6 +49,20 @@ if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return stored
 `;
 
+// An explicit departure can race a new movement from the same connection.
+// Skip deletion when its new activation already owns the stored snapshot.
+export const REMOVE_SNAPSHOT_SCRIPT = `
+-- CURSOR_REMOVE_SNAPSHOT
+local field, activation = ARGV[1], tonumber(ARGV[2])
+local value = redis.call('HGET', KEYS[1], field)
+if activation and value then
+  local ok, entry = pcall(cjson.decode, value)
+  local current = ok and type(entry) == 'table' and tonumber(entry.activation)
+  if current and current > activation then return -1 end
+end
+return redis.call('HDEL', KEYS[1], field)
+`;
+
 // A receipt contains no user projection or position. Its string timestamp
 // keeps it out of older readers, while the existing Lua cleanup understands
 // the numeric timestamp and removes it at the ordinary cursor TTL.

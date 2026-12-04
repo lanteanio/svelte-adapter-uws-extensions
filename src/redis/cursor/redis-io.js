@@ -20,7 +20,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -586,12 +586,13 @@ export function createRedisIo({
 		else send(msg);
 	}
 
-	async function broadcastRemove(topic, key, platform) {
-		discardParked(topic, key);
+	async function broadcastRemove(topic, key, platform, activation = undefined) {
+		dropKeyPending(topic, key);
 		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return false; }
 
+		let removed;
 		try {
-			await redis.hdel(hashKey(topic), key);
+			removed = await evalCached(redis, REMOVE_SNAPSHOT_SCRIPT, 1, hashKey(topic), key, activation ?? '');
 			b?.success();
 		} catch (err) {
 			inputDropped('redis_failure', 'remove');
@@ -599,17 +600,9 @@ export function createRedisIo({
 			return false;
 		}
 
-		// Drop any pending snapshot write for this key so we do not
-		// resurrect a removed cursor on the next snapshot tick.
-		const topicPending = redisPending.get(topic);
-		if (topicPending) {
-			topicPending.delete(key);
-			if (topicPending.size === 0) redisPending.delete(topic);
-		}
-
-		discardParked(topic, key);
+		if (disposed || Number(removed) === -1 || activationOf?.(topic, key) > activation) return true;
 		queueRemove(topic, key, platform);
-		relay(topic, EVENTS.REMOVE, { key });
+		relay(topic, EVENTS.REMOVE, { key }, activation);
 		return true;
 	}
 

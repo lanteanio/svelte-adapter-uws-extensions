@@ -515,7 +515,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
 	 */
 	const topics = new Map();
 
@@ -687,14 +687,17 @@ export function createCursor(client, options = {}) {
 	}
 
 	function onPeerMessage(parsed, platform) {
-		if (parsed.event === EVENTS.REMOVE && typeof parsed.eraseId === 'string' && typeof parsed.payload?.key === 'string') {
+		if (parsed.event === EVENTS.REMOVE && typeof parsed.payload?.key === 'string') {
 			const field = parsed.payload.key;
-			if (!erasureApplies(parsed.topic, field, parsed.activation)) return;
-			let state;
-			if (field.startsWith(instanceId + ':')) {
-				for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
+			const erased = typeof parsed.eraseId === 'string';
+			if ((erased || Number.isSafeInteger(parsed.activation)) && !erasureApplies(parsed.topic, field, parsed.activation)) return;
+			if (erased) {
+				let state;
+				if (field.startsWith(instanceId + ':')) {
+					for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
+				}
+				forgetPosition(parsed.topic, field, state);
 			}
-			forgetPosition(parsed.topic, field, state);
 		}
 		if (!hasLocalInterest(parsed.topic, platform)) return;
 		roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
@@ -746,10 +749,14 @@ export function createCursor(client, options = {}) {
 		cursorTtl,
 		snapshotIntervalMs,
 		activeTopics,
-		activationOf: (topic, field) => topics.get(topic)?.get(field)?.activation,
+		activationOf(topic, field) {
+			const entry = topics.get(topic)?.get(field);
+			return entry?.removing ? undefined : entry?.activation;
+		},
 		mergeRoster: roster.merge,
 		restoreLocal(platform) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
+				if (entry.removing) continue;
 				queueSnapshot(topic, key, entry.user, entry.data);
 				emitJoin(topic, key, entry.user, platform, entry.activation);
 			}
@@ -1287,7 +1294,7 @@ export function createCursor(client, options = {}) {
 			ensureSubscriber(platform);
 
 			const state = getWsState(ws);
-			const isFirstOnTopic = !state.topics.has(topic);
+			let isFirstOnTopic = !state.topics.has(topic);
 			state.topics.add(topic);
 			if (!activeTopics.has(topic) && activeTopics.size === 0) {
 				activeTopics.add(topic);
@@ -1311,6 +1318,7 @@ export function createCursor(client, options = {}) {
 			}
 
 			let entry = topicMap.get(state.key);
+			if (entry?.removing) { entry = undefined; isFirstOnTopic = true; }
 			const nowTs = monotonicNow();
 			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
 			if (!entry) {
@@ -1447,43 +1455,46 @@ export function createCursor(client, options = {}) {
 				// removing one topic never touches the subscriber's other topics.
 				dropViewport(state, topic);
 
-				if (!state.topics.has(topic)) {
+				const topicMap = topics.get(topic);
+				const entry = state.topics.has(topic) ? topicMap?.get(state.key) : undefined;
+				if (!entry) {
+					state.topics.delete(topic);
 					dropWsStateIfIdle(ws, state);
 					return;
 				}
 
-				const topicMap = topics.get(topic);
-				if (topicMap) {
-					const entry = topicMap.get(state.key);
-					if (entry) {
-						if (entry.timer) clearTimer(entry.timer);
-						if (entry.settleTimer) clearTimer(entry.settleTimer);
-						const removed = await broadcastRemove(topic, state.key, platform);
-						if (!removed) return;
-						topicMap.delete(state.key);
-						state.topics.delete(topic);
-						if (topicMap.size === 0) {
-							topics.delete(topic);
-							activeTopics.delete(topic);
-							if (!hasLocalInterest(topic)) {
-								topicFlush.delete(topic);
-								dirtyTopics.delete(topic);
-							}
-							dropTopicPending(topic);
-							stopCleanupTimer();
-						}
-						const flushState = topicFlush.get(topic);
-						if (flushState) {
-							flushState.order.delete(flushState.dirty.get(state.key));
-							flushState.dirty.delete(state.key);
-						}
-					} else {
-						state.topics.delete(topic);
-					}
-				} else {
-					state.topics.delete(topic);
+				if (entry.removing) return;
+				// Withhold this activation's pending work while Redis confirms the
+				// deletion. A new move can start a fresh activation on the same key.
+				entry.removing = true;
+				if (entry.timer) { clearTimer(entry.timer); entry.timer = null; }
+				if (entry.settleTimer) { clearTimer(entry.settleTimer); entry.settleTimer = null; }
+				const flushState = topicFlush.get(topic);
+				const queued = flushState?.dirty.get(state.key);
+				const snapshot = getTopicPending(topic)?.get(state.key);
+				flushState?.order.delete(queued);
+				flushState?.dirty.delete(state.key);
+				const removed = await broadcastRemove(topic, state.key, platform, entry.activation);
+				if (topics.get(topic)?.get(state.key) !== entry) return;
+				if (!removed) {
+					entry.removing = false;
+					if (snapshot) queueSnapshot(topic, state.key, snapshot.user, snapshot.data);
+					if (queued) broadcast(topic, state.key, queued.user, queued.data, queued.platform);
+					return;
 				}
 
+				topicMap.delete(state.key);
+				state.topics.delete(topic);
+				if (topicMap.size === 0) {
+					topics.delete(topic);
+					activeTopics.delete(topic);
+					if (!hasLocalInterest(topic)) {
+						topicFlush.delete(topic);
+						dirtyTopics.delete(topic);
+					}
+					dropTopicPending(topic);
+					stopCleanupTimer();
+				}
 				dropWsStateIfIdle(ws, state);
 				return;
 			}

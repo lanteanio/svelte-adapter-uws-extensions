@@ -4,7 +4,7 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 import { createCursor, WsClosedError } from '../../src/redis/cursor.js';
-import { SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
+import { REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 
@@ -2086,6 +2086,54 @@ describe('redis cursor', () => {
 	});
 
 	describe('remove suppresses local broadcast when Redis fails', () => {
+		it.each([false, true])('retires queued single-topic moves while storage is pending (rejoin: %s)', async rejoin => {
+			vi.useFakeTimers();
+			const settings = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
+			const mover = createCursor(client, settings), observer = createCursor(client, settings);
+			const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), watcher = mockWs({ id: 'watcher' });
+			const hash = client.key('cursor:{board}');
+			await observer.attach(watcher, 'board', peer);
+			await mover.attach(socket, 'board', platform);
+			mover.update(socket, 'board', { x: 1 }, platform);
+			await vi.advanceTimersByTimeAsync(80);
+			const [entry] = await observer.list('board');
+			const execute = client.redis.eval.bind(client.redis);
+			const reached = Promise.withResolvers(), proceed = Promise.withResolvers();
+			const spy = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				if (script === REMOVE_SNAPSHOT_SCRIPT) { reached.resolve(); await proceed.promise; }
+				return execute(script, ...args);
+			});
+			platform.reset(); peer.reset();
+			mover.update(socket, 'board', { x: 2 }, platform);
+			const removal = mover.remove(socket, platform, 'board');
+			try {
+				await reached.promise;
+				await vi.advanceTimersByTimeAsync(80);
+				const moves = peer.published.flatMap(frame => frame.event === 'bulk' ? frame.data : frame.event === 'update' ? [frame.data] : []);
+				expect(moves.filter(move => move.key === entry.key)).toEqual([]);
+				expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 1 });
+				if (rejoin) {
+					mover.update(socket, 'board', { x: 3 }, platform);
+					await vi.advanceTimersByTimeAsync(80);
+					expect(platform.sent.find(frame => frame.event === 'you').data.key).toBe(entry.key);
+					expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 3 });
+				}
+				proceed.resolve();
+				await removal;
+				await vi.advanceTimersByTimeAsync(80);
+				const removes = peer.published.filter(frame => frame.event === 'remove' && frame.data.key === entry.key);
+				expect(removes).toHaveLength(rejoin ? 0 : 1);
+				const stored = await client.redis.hget(hash, entry.key);
+				if (rejoin) expect(JSON.parse(stored).data).toEqual({ x: 3 });
+				else expect(stored).toBeNull();
+			} finally {
+				proceed.resolve();
+				await removal;
+				spy.mockRestore();
+				mover.destroy(); observer.destroy();
+			}
+		});
+
 		it('per-topic remove does not publish locally when hdel fails', async () => {
 			vi.useRealTimers();
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
@@ -2097,19 +2145,18 @@ describe('redis cursor', () => {
 			const listBefore = await c.list('doc');
 			expect(listBefore).toHaveLength(1);
 
-			const origHdel = client.redis.hdel;
-			client.redis.hdel = async () => { throw new Error('hdel failed'); };
-
-			await c.remove(ws, platform, 'doc');
-
-			const removes = platform.published.filter((p) => p.event === 'remove');
-			expect(removes).toHaveLength(0);
-
-			client.redis.hdel = origHdel;
-			const listAfter = await c.list('doc');
-			expect(listAfter).toHaveLength(1);
-
-			c.destroy();
+			const evaluate = client.redis.eval.bind(client.redis);
+			const spy = vi.spyOn(client.redis, 'eval').mockImplementation((script, ...args) => {
+				if (script === REMOVE_SNAPSHOT_SCRIPT) return Promise.reject(new Error('hdel failed'));
+				return evaluate(script, ...args);
+			});
+			try {
+				await c.remove(ws, platform, 'doc');
+				expect(platform.published.filter(p => p.event === 'remove')).toHaveLength(0);
+				expect(await c.list('doc')).toEqual(listBefore);
+				c.update(ws, 'doc', { x: 20 }, platform);
+				expect((await c.list('doc'))[0]).toMatchObject({ key: listBefore[0].key, data: { x: 20 } });
+			} finally { spy.mockRestore(); c.destroy(); }
 		});
 
 		it('remove-all does not publish locally when pipeline fails', async () => {

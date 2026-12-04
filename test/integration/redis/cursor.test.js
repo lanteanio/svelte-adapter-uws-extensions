@@ -16,8 +16,10 @@
  *   broadcast reaches another's subscriber).
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys, isClusterBackend, countBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
+import { REMOVE_SNAPSHOT_SCRIPT } from '../../../src/redis/cursor/erase.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { walkPlatform } from '../../helpers/walk-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
@@ -73,6 +75,51 @@ describeIntegration('redis cursor (integration)', () => {
 		trackers.push(t);
 		return t;
 	}
+
+	it('keeps a fresh cursor after a delayed single-topic removal on the same connection', async () => {
+		const options = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
+		const mover = track(createCursor(client, options)), observer = track(createCursor(client, options));
+		const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), watcher = mockWs({ id: 'watcher' });
+		const hash = client.key('cursor:{board}');
+		await observer.attach(watcher, 'board', peer);
+		await mover.attach(socket, 'board', platform);
+		mover.update(socket, 'board', { x: 1 }, platform);
+		const key = platform.sent.find(frame => frame.event === 'you').data.key;
+		const position = async () => JSON.parse(await client.redis.hget(hash, key))?.data.x;
+		const peerMoves = () => peer.published.flatMap(frame => frame.event === 'bulk' ? frame.data : frame.event === 'update' ? [frame.data] : []);
+		await waitFor(async () => await position() === 1 && peerMoves().some(row => row.key === key && row.data.x === 1));
+		const sendCommand = client.redis.sendCommand;
+		const digest = createHash('sha1').update(REMOVE_SNAPSHOT_SCRIPT).digest('hex');
+		const proceed = Promise.withResolvers();
+		let held = false;
+		client.redis.sendCommand = function (command, ...args) {
+			const sent = String(command.args[0]);
+			if (held || (sent !== digest && sent !== REMOVE_SNAPSHOT_SCRIPT)) return sendCommand.call(this, command, ...args);
+			held = true;
+			return proceed.promise.then(() => sendCommand.call(this, command, ...args));
+		};
+		platform.reset(); peer.reset();
+		mover.update(socket, 'board', { x: 2 }, platform);
+		const removal = mover.remove(socket, platform, 'board');
+		try {
+			await waitFor(() => held);
+			await wait(100);
+			expect(await position()).toBe(1);
+			expect(peerMoves().some(row => row.key === key && row.data.x === 2)).toBe(false);
+			mover.update(socket, 'board', { x: 3 }, platform);
+			await waitFor(async () => await position() === 3 && peerMoves().some(row => row.key === key && row.data.x === 3));
+			expect(platform.sent.find(frame => frame.event === 'you').data.key).toBe(key);
+			proceed.resolve();
+			await removal;
+			await wait(100);
+			expect(await position()).toBe(3);
+			expect(peer.published.some(frame => frame.event === 'remove' && frame.data.key === key)).toBe(false);
+		} finally {
+			proceed.resolve();
+			await removal;
+			client.redis.sendCommand = sendCommand;
+		}
+	});
 
 	it('displaces only owned cursor fields and permits an immediate same-key return to an evicted room', async () => {
 		const options = { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, binary: false };

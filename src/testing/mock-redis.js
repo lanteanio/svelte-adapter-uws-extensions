@@ -1212,6 +1212,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 					return runAtomic(() => evalCursorErase(args));
 				}
+				if (script.includes('-- CURSOR_REMOVE_SNAPSHOT')) {
+					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
+					const [key, field, activation] = args;
+					let current;
+					try { current = JSON.parse(commands.hget(key, field))?.activation; } catch { /* malformed snapshots can be removed */ }
+					if (activation !== '' && current > Number(activation)) return -1;
+					return commands.hdel(key, field);
+				}
 				if (script.includes('-- CURSOR_SNAPSHOT_V1')) {
 					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 					const [key, prefix, ttl] = args;
