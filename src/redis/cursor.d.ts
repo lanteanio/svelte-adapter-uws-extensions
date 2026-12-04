@@ -8,7 +8,11 @@ export interface RedisCursorOptions {
 	maxDataBytes?: number;
 	/** Local cursor identities retained by this instance, oldest first under pressure. Default 1000000. */
 	maxConnections?: number;
-	/** Local mover rooms retained by this instance. Peer-owned cursors survive local eviction. Default 1000000. */
+	/**
+	 * Local mover rooms retained by this instance. Peer-owned cursors survive local eviction.
+	 * Each subscriber also keeps at most this many viewport rects, replacing the oldest on a
+	 * new report at capacity. Default 1000000.
+	 */
 	maxTopics?: number;
 	/**
 	 * Reject cursor `update()` calls whose `topic` string is longer than
@@ -222,8 +226,11 @@ export interface RedisCursorTracker {
 	 *   pending-subscribe lane (the 0.6.0-next.98 candidate) also honors wire
 	 *   and platform withdrawals during authorization. A declined pending lane
 	 *   returns 'FORBIDDEN'. A full installed subscription registry returns
-	 *   'RATE_LIMITED'.
-	 * @throws {WsClosedError} if the socket closes before the subscription lands.
+	 *   'RATE_LIMITED'. A platform without `checkSubscribe` is refused with
+	 *   'FORBIDDEN' before the socket is looked at, and the platform's denial
+	 *   reason is reported even when the socket closed while the check ran.
+	 * @throws {WsClosedError} if the socket closes before the subscription lands
+	 *   and nothing else refused it.
 	 *   Subscription refusal sends no snapshot and allocates no cursor identity.
 	 */
 	attach(ws: any, topic: string, platform: Platform): Promise<void>;
@@ -289,9 +296,11 @@ export interface RedisCursorTracker {
 
 	/**
 	 * Record a subscriber's viewport. Malformed rectangles are ignored; zoom
-	 * defaults to 1. The rect is released when the connection detaches from
-	 * the room or closes, and when a later frame for the room finds its
-	 * subscription gone.
+	 * defaults to 1. A closed socket records nothing. Each subscriber keeps at
+	 * most `maxTopics` rects; a report for a new room at capacity replaces the
+	 * oldest. The rect is released when the connection detaches from the room
+	 * or closes, and when a later frame for the room finds its subscription
+	 * gone.
 	 */
 	viewport(ws: any, topic: string, rect: { x: number; y: number; w: number; h: number; zoom?: number }): void;
 	/** Last reported viewport, or null if this subscriber has not reported one. */

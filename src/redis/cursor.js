@@ -84,6 +84,7 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
  * @typedef {Object} RedisCursorOptions
  * @property {number} [maxConnections=1000000] - Local cursor identities retained by this instance, oldest first under pressure.
  * @property {number} [maxTopics=1000000] - Local mover rooms retained by this instance. Peer-owned cursors survive local eviction.
+ *   Each subscriber also keeps at most this many viewport rects, replacing the oldest on a new report at capacity.
  * @property {number} [maxDataBytes=8192] - Maximum JSON data size in UTF-8 bytes; invalid or oversized updates are dropped.
  * @property {number} [maxTopicLength=256] - Longest topic name, in UTF-16 code units, that
  *   `update()` accepts; a longer one is dropped. The cap keeps an oversized name from
@@ -147,7 +148,7 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
 /**
  * @typedef {Object} RedisCursorTracker
  * @property {(ws: any, topic: string, platform: import('svelte-adapter-uws').Platform) => Promise<void>} attach
- * @property {(ws: any, topic: string, platform: import('svelte-adapter-uws').Platform) => void} detach
+ * @property {(ws: any, topic: string, platform?: import('svelte-adapter-uws').Platform) => void} detach
  * @property {(ws: any, topic: string, data: any, platform: import('svelte-adapter-uws').Platform) => void} update
  * @property {(ws: any, topic: string, rect: any) => void} viewport - Record a subscriber's viewport rect for a topic (viewport culling)
  * @property {(ws: any, topic: string) => ({ x: number, y: number, w: number, h: number, zoom: number } | null)} viewportFor - The subscriber's last reported viewport rect for a topic, or null
@@ -883,20 +884,37 @@ export function createCursor(client, options = {}) {
 	 */
 	async function authorizeTopic(ws, topic, platform, options) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
+		const verdict = await checkVerdict(ws, topic, platform, options);
+		return verdict === true ? 'FORBIDDEN' : verdict;
+	}
+
+	/**
+	 * Run `platform.checkSubscribe` (which must exist) and read its answer:
+	 * null when it allows, its own reason when it denies with a non-empty
+	 * string, and true for a denial that carries no reason - a throw, `false`,
+	 * or any other truthy value.
+	 *
+	 * `false` is a DENIAL in the adapter's own subscribe-hook vocabulary.
+	 * The shipped adapter normalizes it to 'FORBIDDEN' before we see it, but
+	 * this branch exists for custom platforms, and in that threat model
+	 * `false` is the likeliest deny value - reading it as allow would invert
+	 * the check for exactly the callers it is here to protect.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {{ requireGrant?: boolean }} [options]
+	 * @returns {Promise<string | true | null>}
+	 */
+	async function checkVerdict(ws, topic, platform, options) {
 		let verdict;
 		try {
 			verdict = await platform.checkSubscribe(ws, topic, options);
 		} catch {
-			return 'FORBIDDEN';
+			return true;
 		}
-		// `false` is a DENIAL in the adapter's own subscribe-hook vocabulary.
-		// The shipped adapter normalizes it to 'FORBIDDEN' before we see it,
-		// but this branch exists for custom platforms, and in that threat
-		// model `false` is the likeliest deny value - reading it as allow
-		// would invert the check for exactly the callers it is here to
-		// protect.
-		if (verdict === false) return 'FORBIDDEN';
-		return verdict || null;
+		if (verdict === false) return true;
+		if (!verdict) return null;
+		return typeof verdict === 'string' ? verdict : true;
 	}
 
 	function socketClosed(ws) {
@@ -907,21 +925,40 @@ export function createCursor(client, options = {}) {
 		} catch { return true; }
 	}
 
+	/**
+	 * Install the tap for `topic` once the application's check allows it.
+	 * Resolves to null, or to the refusal in the adapter's order: a platform
+	 * that cannot authorize is refused before the socket is looked at, and
+	 * the check's own denial reason is answered even when the socket closed
+	 * while the check ran. Only a refusal without a reason reports the
+	 * closed socket.
+	 * @param {any} ws
+	 * @param {string} topic
+	 * @param {any} platform
+	 * @param {{ requireGrant?: boolean }} [options]
+	 * @returns {Promise<string | null>}
+	 */
 	async function admitTap(ws, topic, platform, options) {
+		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
 		const tap = '__cursor:' + topic;
 		if (socketClosed(ws)) return 'WS_CLOSED';
 		const held = holdsRoom(ws, topic) === true;
-		let denial = null;
+		let reason = null;
+		let refusedInstall = false;
+
+		async function authorize() {
+			const verdict = await checkVerdict(ws, topic, platform, options);
+			if (typeof verdict === 'string') reason = verdict;
+			return verdict === null;
+		}
 
 		async function authorizeBase() {
 			if (typeof pendingSubscribe !== 'function') {
-				denial = await authorizeTopic(ws, topic, platform, options);
-				return !denial && !(held && holdsRoom(ws, topic) === false);
+				return await authorize() && !(held && holdsRoom(ws, topic) === false);
 			}
 			let approvedWithoutMembership = false;
 			const base = await pendingSubscribe(ws, topic, async lane => {
-				denial = await authorizeTopic(ws, topic, platform, options);
-				if (denial || lane.cancelled()) return false;
+				if (!await authorize() || lane.cancelled()) return false;
 				// Confirm a standing base membership only when the application
 				// approved it. An explicit attach can be allowed on an unheld
 				// room. In that case settle the base lane without granting it:
@@ -934,17 +971,21 @@ export function createCursor(client, options = {}) {
 		}
 
 		async function land({ cancelled, install }) {
-			if (!await authorizeBase() || cancelled()) return false;
-			if (socketClosed(ws)) { denial = 'WS_CLOSED'; return false; }
+			if (!await authorizeBase() || cancelled() || socketClosed(ws)) return false;
 			if (install()) return true;
-			denial = socketClosed(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
+			refusedInstall = true;
 			return false;
+		}
+
+		function refusal() {
+			// A refused install is a closed socket or the subscription cap.
+			if (refusedInstall) return socketClosed(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
+			if (reason !== null) return reason;
+			return socketClosed(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
 		}
 		if (typeof pendingSubscribe === 'function') {
 			const { allowed, live } = await pendingSubscribe(ws, tap, land);
-			if (allowed && live) return null;
-			if (socketClosed(ws)) return 'WS_CLOSED';
-			return denial ?? 'FORBIDDEN';
+			return allowed && live ? null : refusal();
 		}
 		// The older peer exposes tracked membership. Its tracker-driven
 		// detach and close still revoke an outstanding authorization.
@@ -956,8 +997,7 @@ export function createCursor(client, options = {}) {
 		const cancelled = () => legacyAdmissions.get(ws) !== topics || topics.get(topic) !== group;
 		try {
 			const allowed = await land({ cancelled, install: () => addWsSubscription(ws, tap) });
-			if (allowed && !cancelled()) return null;
-			return socketClosed(ws) ? 'WS_CLOSED' : denial ?? 'FORBIDDEN';
+			return allowed && !cancelled() ? null : refusal();
 		} finally {
 			if (--group.waiting === 0 && topics.get(topic) === group) topics.delete(topic);
 			if (topics.size === 0 && legacyAdmissions.get(ws) === topics) legacyAdmissions.delete(ws);
@@ -1561,12 +1601,29 @@ export function createCursor(client, options = {}) {
 			const zoom = rect.zoom === undefined ? 1 : rect.zoom;
 			if (![x, y, w, h, zoom].every((n) => typeof n === 'number' && Number.isFinite(n))) return;
 			if (w <= 0 || h <= 0 || zoom <= 0) return;
+			// A closed socket records nothing, as in the adapter. A report from
+			// code that awaited past the close would otherwise recreate the
+			// per-socket record and a reporter count that only connection
+			// eviction frees. The adapter settles a connection's subscription
+			// registry only in its close path, which runs once the socket
+			// throws on native calls, so this check covers the settled case.
+			if (socketClosed(ws)) return;
 			const state = getWsState(ws);
 			let byTopic = subViewport.get(state.key);
 			if (!byTopic) { byTopic = new Map(); subViewport.set(state.key, byTopic); }
 			// First rect this subscriber reports for the topic flips it onto the
 			// per-subscriber walk; a re-report of an existing topic does not.
-			if (!byTopic.has(topic)) addReporter(topic);
+			if (!byTopic.has(topic)) {
+				// A direct server-side report needs no subscription, so the
+				// reports of one connection are bounded as in the adapter: at
+				// `maxTopics`, the oldest goes with its reporter count.
+				if (byTopic.size >= maxTopics) {
+					const oldest = byTopic.keys().next().value;
+					byTopic.delete(oldest);
+					dropReporter(oldest);
+				}
+				addReporter(topic);
+			}
 			byTopic.set(topic, { x, y, w, h, zoom });
 		},
 

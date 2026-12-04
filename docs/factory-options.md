@@ -26,7 +26,7 @@ The published `0.6.0-next.97` peer holds closes with codes 1000, 1001, 1005, 100
 
 ### Redis cursor capacity
 
-`createCursor` accepts `maxConnections` for local cursor identities and `maxTopics` for local rooms containing movers. Each defaults to 1,000,000 per cursor instance. On pressure, the oldest identity releases its positions and viewport reports, or the oldest mover room releases this instance's positions. Peer-owned cursors in the room survive. An evicted socket that still holds its native tap can observe the room and gets a new identity on its next move.
+`createCursor` accepts `maxConnections` for local cursor identities and `maxTopics` for local rooms containing movers. Each defaults to 1,000,000 per cursor instance. On pressure, the oldest identity releases its positions and viewport reports, or the oldest mover room releases this instance's positions. Peer-owned cursors in the room survive. An evicted socket that still holds its native tap can observe the room and gets a new identity on its next move. `maxTopics` also bounds the viewport reports of each connection: a report for a new room at capacity replaces that connection's oldest report.
 
 ### Redis rate limiter eviction options
 

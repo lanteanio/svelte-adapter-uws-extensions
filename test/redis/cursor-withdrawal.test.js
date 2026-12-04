@@ -483,6 +483,75 @@ describe('a room withdrawn while its authorization is parked', () => {
 	});
 });
 
+describe('refusal order matches the adapter cursor', () => {
+	/** Run `body` against this package's cursor and the adapter's in-memory one. */
+	async function bothCursors(body) {
+		const memory = createMemoryCursor({ binary: false });
+		try {
+			for (const cursor of [setup().cursor, memory]) await body(cursor);
+		} finally { memory.clear(); }
+	}
+
+	it.each(authorizationPaths)('%s answers the check denial when the socket closes while the check runs', async (_label, start) => {
+		await bothCursors(async (cursor) => {
+			const ws = mockWs({ id: 'viewer' }), platform = mockPlatform();
+			platform.checkSubscribe = async () => { ws.close(); return 'BANNED'; };
+			const outcome = await settle(start(cursor, ws, platform));
+			if ('error' in outcome) expect(outcome.error).toMatchObject({ name: 'SubscribeDeniedError', reason: 'BANNED' });
+			else expect(outcome.value).toBe('BANNED');
+			expect(platform.sent).toEqual([]);
+		});
+	});
+
+	it('answers the check denial for a socket closed while its attach was parked', async () => {
+		await bothCursors(async (cursor) => {
+			const ws = mockWs({ id: 'viewer' }), platform = mockPlatform();
+			const auth = parkAuthorization(platform);
+			const pending = settle(cursor.attach(ws, 'board', platform));
+			await auth.entered;
+			ws.close();
+			cursor.hooks.close(ws, { platform });
+			platform.checkSubscribeDenial = 'BANNED';
+			auth.release();
+			expect(await pending).toEqual({ error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'BANNED' }) });
+			expect(platform.sent).toEqual([]);
+		});
+	});
+
+	it.each([
+		['throws', async () => { throw new Error('check failed'); }],
+		['answers false', async () => false],
+		['answers a reason that is not a string', async () => ({ reason: 'BANNED' })]
+	])('refuses a check that %s with FORBIDDEN, or WS_CLOSED once the socket closed', async (_label, verdict) => {
+		for (const close of [false, true]) {
+			const { cursor, ws, platform } = setup();
+			platform.checkSubscribe = async () => { if (close) ws.close(); return verdict(); };
+			const outcome = await settle(cursor.attach(ws, 'board', platform));
+			expect(outcome.error).toMatchObject(close
+				? { name: 'WsClosedError', code: 'WS_CLOSED' }
+				: { name: 'SubscribeDeniedError', reason: 'FORBIDDEN' });
+			expect(await cursor.hooks.subscribe(mockWs({ id: 'viewer' }), '__cursor:board', { platform: { checkSubscribe: verdict } })).toBe('FORBIDDEN');
+		}
+	});
+
+	it.each([
+		['no platform', () => undefined],
+		['a platform without checkSubscribe', () => ({})]
+	])('refuses %s with FORBIDDEN before touching the socket', async (_label, platformOf) => {
+		await bothCursors(async (cursor) => {
+			const ws = mockWs({ id: 'viewer' });
+			ws.close();
+			const touched = ['getUserData', 'getBufferedAmount', 'isSubscribed'].map((name) => vi.spyOn(ws, name));
+			await expect(cursor.attach(ws, 'board', platformOf())).rejects.toMatchObject({
+				name: 'SubscribeDeniedError',
+				code: 'SUBSCRIBE_DENIED',
+				reason: 'FORBIDDEN'
+			});
+			for (const spy of touched) expect(spy).not.toHaveBeenCalled();
+		});
+	});
+});
+
 describeUWS('cursor subscriptions on the adapter test server', () => {
 	const cleanups = [];
 	afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
