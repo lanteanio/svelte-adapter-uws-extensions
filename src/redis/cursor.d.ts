@@ -221,11 +221,9 @@ export interface RedisCursorTracker {
 	 *   `err.reason` carrying the platform's denial reason) if
 	 *   `platform.checkSubscribe` refuses `topic`, and with `'FORBIDDEN'` if
 	 *   the socket held `topic` when authorization began and no longer holds
-	 *   it when authorization resolves. Tracker detach and close cancel a
-	 *   pending attach on every supported peer. A peer exposing the public
-	 *   pending-subscribe lane (the 0.6.0-next.98 candidate) also honors wire
-	 *   and platform withdrawals during authorization. A declined pending lane
-	 *   returns 'FORBIDDEN'. A full installed subscription registry returns
+	 *   it when authorization resolves. Tracker detach, socket close, and
+	 *   wire or platform unsubscribe cancel a pending attach. A declined
+	 *   pending lane returns 'FORBIDDEN'. A full subscription registry returns
 	 *   'RATE_LIMITED'. A platform without `checkSubscribe` is refused with
 	 *   'FORBIDDEN' before the socket is looked at, and the platform's denial
 	 *   reason is reported even when the socket closed while the check ran.

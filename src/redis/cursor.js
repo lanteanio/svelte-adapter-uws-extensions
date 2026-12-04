@@ -59,10 +59,9 @@ import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
-import { addWsSubscription, removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
-import { isSubscriptionSettled, observeSubscriptionRemovals } from 'svelte-adapter-uws/subscriptions';
-import * as subscriptions from 'svelte-adapter-uws/subscriptions';
+import { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { ERASE_FIELD } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
@@ -385,8 +384,6 @@ export function createCursor(client, options = {}) {
 	const watchRefs = new WeakMap();
 	const collectedWatchers = new FinalizationRegistry(releaseWatcher);
 	const snapshotWaiters = new Map();
-	const pendingSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
-	const legacyAdmissions = new WeakMap();
 	/**
 	 * The tap channel name of every watched room, kept for as long as the
 	 * room has an entry in `topicMembers`. The frame gate asks the native
@@ -959,14 +956,6 @@ export function createCursor(client, options = {}) {
 		return typeof verdict === 'string' ? verdict : true;
 	}
 
-	function socketClosed(ws) {
-		try {
-			ws.getUserData();
-			ws.getBufferedAmount?.();
-			return false;
-		} catch { return true; }
-	}
-
 	/**
 	 * Install the tap for `topic` once the application's check allows it.
 	 * Resolves to null, or to the refusal in the adapter's order: a platform
@@ -983,7 +972,7 @@ export function createCursor(client, options = {}) {
 	async function admitTap(ws, topic, platform, options) {
 		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
 		const tap = '__cursor:' + topic;
-		if (socketClosed(ws)) return 'WS_CLOSED';
+		if (isSubscriptionSettled(ws)) return 'WS_CLOSED';
 		const held = holdsRoom(ws, topic) === true;
 		let reason = null;
 		let refusedInstall = false;
@@ -995,9 +984,6 @@ export function createCursor(client, options = {}) {
 		}
 
 		async function authorizeBase() {
-			if (typeof pendingSubscribe !== 'function') {
-				return await authorize() && !(held && holdsRoom(ws, topic) === false);
-			}
 			let approvedWithoutMembership = false;
 			const base = await pendingSubscribe(ws, topic, async lane => {
 				if (!await authorize() || lane.cancelled()) return false;
@@ -1013,7 +999,7 @@ export function createCursor(client, options = {}) {
 		}
 
 		async function land({ cancelled, install }) {
-			if (!await authorizeBase() || cancelled() || socketClosed(ws)) return false;
+			if (!await authorizeBase() || cancelled()) return false;
 			if (install()) return true;
 			refusedInstall = true;
 			return false;
@@ -1021,29 +1007,12 @@ export function createCursor(client, options = {}) {
 
 		function refusal() {
 			// A refused install is a closed socket or the subscription cap.
-			if (refusedInstall) return socketClosed(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
+			if (refusedInstall) return isSubscriptionSettled(ws) ? 'WS_CLOSED' : 'RATE_LIMITED';
 			if (reason !== null) return reason;
-			return socketClosed(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
+			return isSubscriptionSettled(ws) ? 'WS_CLOSED' : 'FORBIDDEN';
 		}
-		if (typeof pendingSubscribe === 'function') {
-			const { allowed, live } = await pendingSubscribe(ws, tap, land);
-			return allowed && live ? null : refusal();
-		}
-		// The older peer exposes tracked membership. Its tracker-driven
-		// detach and close still revoke an outstanding authorization.
-		let topics = legacyAdmissions.get(ws);
-		if (!topics) legacyAdmissions.set(ws, topics = new Map());
-		let group = topics.get(topic);
-		if (!group) topics.set(topic, group = { waiting: 0 });
-		group.waiting++;
-		const cancelled = () => legacyAdmissions.get(ws) !== topics || topics.get(topic) !== group;
-		try {
-			const allowed = await land({ cancelled, install: () => addWsSubscription(ws, tap) });
-			return allowed && !cancelled() ? null : refusal();
-		} finally {
-			if (--group.waiting === 0 && topics.get(topic) === group) topics.delete(topic);
-			if (topics.size === 0 && legacyAdmissions.get(ws) === topics) legacyAdmissions.delete(ws);
-		}
+		const { allowed, live } = await pendingSubscribe(ws, tap, land);
+		return allowed && live ? null : refusal();
 	}
 
 	/**
@@ -1089,7 +1058,7 @@ export function createCursor(client, options = {}) {
 			if (state?.member.has(topic) || topicMembers.get(topic)?.has(watchRefs.get(ws)) || (state && subViewport.get(state.key)?.has(topic))) {
 				withdrawMembership(ws, topic);
 			}
-			if (hasWsSubscription(ws, '__cursor:' + topic)) subscriptions.releaseSubscription(ws, '__cursor:' + topic);
+			if (hasWsSubscription(ws, '__cursor:' + topic)) releaseSubscription(ws, '__cursor:' + topic);
 			return false;
 		}
 		if (wsState.get(ws)?.member.has(topic)) return true;
@@ -1306,7 +1275,6 @@ export function createCursor(client, options = {}) {
 		},
 
 		detach(ws, topic, platform) {
-			legacyAdmissions.get(ws)?.delete(topic);
 			try {
 				platform?.unsubscribe?.(ws, '__cursor:' + topic);
 			} catch { /* closed, or a platform that cannot unsubscribe */ }
@@ -1483,7 +1451,6 @@ export function createCursor(client, options = {}) {
 			if (topic === undefined) {
 				// A roster read still in flight must not reach a socket that is
 				// gone, nor allocate an identity for it afterwards.
-				legacyAdmissions.delete(ws);
 				supersedeSnapshots(ws);
 				// Interest must not survive a closed connection, even if another
 				// path already dropped its idle per-socket record.

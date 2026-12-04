@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
-import { createCursor as createMemoryCursor } from 'svelte-adapter-uws/plugins/cursor';
+import { createCursor as createMemoryCursor, WsClosedError as AdapterWsClosedError } from 'svelte-adapter-uws/plugins/cursor';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
@@ -336,8 +336,7 @@ const authorizationPaths = [
 	['attach', (cursor, ws, platform) => cursor.attach(ws, 'board', platform), { error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'FORBIDDEN' }) }]
 ];
 
-const managedSubscribe = Reflect.get(subscriptions, 'pendingSubscribe');
-describe.skipIf(typeof managedSubscribe !== 'function')('cursor and peer pending-lane parity', () => {
+describe('cursor and peer pending-lane parity', () => {
 	function pair() {
 		const redis = setup(), memory = createMemoryCursor({ binary: false });
 		return { cursors: [redis.cursor, memory], ws: redis.ws, platform: redis.platform, memory };
@@ -352,7 +351,7 @@ describe.skipIf(typeof managedSubscribe !== 'function')('cursor and peer pending
 				await parked.entered;
 				subscriptions.trackedUnsubscribe(ws, 'board');
 				cursor.detach(ws, 'board', platform);
-				expect(await managedSubscribe(ws, 'board', lane => lane.install())).toEqual({ allowed: true, live: true });
+				expect(await subscriptions.pendingSubscribe(ws, 'board', lane => lane.install())).toEqual({ allowed: true, live: true });
 				await cursor.attach(ws, 'board', platform);
 				parked.release();
 				expect(await first).toEqual({ error: expect.objectContaining({ reason: 'FORBIDDEN' }) });
@@ -390,7 +389,7 @@ describe.skipIf(typeof managedSubscribe !== 'function')('cursor and peer pending
 			// Use one in-memory socket and the public adapter accounting.
 			for (let i = 0; i < 4096; i++) {
 				let entered = false;
-				waits.push(managedSubscribe(ws, 'pending', async () => { entered = true; await parked.promise; return false; }));
+				waits.push(subscriptions.pendingSubscribe(ws, 'pending', async () => { entered = true; await parked.promise; return false; }));
 				if (!entered) break;
 			}
 			const auth = vi.spyOn(platform, 'checkSubscribe');
@@ -433,7 +432,8 @@ describe('a room withdrawn while its authorization is parked', () => {
 		expect(await pending).toEqual({ error: expect.objectContaining({
 			name: 'WsClosedError',
 			code: 'WS_CLOSED',
-			message: 'cursor.attach: websocket closed before the subscription landed (topic="board")'
+			message: new AdapterWsClosedError('cursor.attach', 'board').message,
+			topic: 'board'
 		}) });
 		expect(platform.sent).toEqual([]);
 	});
@@ -471,13 +471,11 @@ describe('a room withdrawn while its authorization is parked', () => {
 				const result = answer.value === null ? { value: undefined } : answer;
 				return { result, tap: ws.isSubscribed('__cursor:board') };
 			}
-			const expected = regrant && typeof managedSubscribe === 'function'
+			const expected = regrant
 				? { result: refused, tap: false }
 				: { result: { value: undefined }, tap: true };
-			if (typeof managedSubscribe === 'function') {
-				const memory = createMemoryCursor({ binary: false });
-				try { expect(await check(memory)).toEqual(expected); } finally { memory.clear(); }
-			}
+			const memory = createMemoryCursor({ binary: false });
+			try { expect(await check(memory)).toEqual(expected); } finally { memory.clear(); }
 			expect(await check(setup().cursor)).toEqual(expected);
 		}
 	});
@@ -603,6 +601,7 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 				return expect.poll(() => frames.find((frame) => frame.ref === ref), { timeout: 3000 }).toBeDefined()
 					.then(() => frames.find((frame) => frame.ref === ref));
 			},
+			unsubscribe(topic) { socket.send(JSON.stringify({ type: 'unsubscribe', topic })); },
 			tapFrames: () => frames.filter((frame) => frame.topic === '__cursor:board' && frame.event)
 		};
 	}
@@ -635,7 +634,7 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 		expect(c.tapFrames()).toEqual([]);
 	});
 
-	it.skipIf(typeof Reflect.get(subscriptions, 'pendingSubscribe') !== 'function')('cancels a pending attach through the public platform unsubscribe', async () => {
+	it('cancels a pending attach through the public platform unsubscribe', async () => {
 		const c = await serve();
 		const auth = c.parkRoom();
 		const pending = settle(c.cursor.attach(c.ws, 'board', c.server.platform));
@@ -647,8 +646,23 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 		expect(c.tapFrames()).toEqual([]);
 	});
 
+	it('cancels a pending attach when the wire withdraws a room the socket never held', async () => {
+		const c = await serve();
+		const auth = c.parkRoom();
+		const pending = settle(c.cursor.attach(c.ws, 'board', c.server.platform));
+		await auth.entered;
+		c.unsubscribe('board');
+		// A subsequent answer confirms the server dispatched the unsubscribe.
+		expect(await c.subscribe('barrier')).toMatchObject({ type: 'subscribe-denied' });
+		auth.release();
+		expect(await pending).toEqual({ error: expect.objectContaining({ name: 'SubscribeDeniedError', reason: 'FORBIDDEN' }) });
+		expect(c.ws.isSubscribed('__cursor:board')).toBe(false);
+		expect(c.tapFrames()).toEqual([]);
+	});
+
 	it('does not let a stray frame on a stale registry entry cancel a wire subscribe to the same tap', async () => {
 		const c = await serve();
+		expect(await c.subscribe('board')).toMatchObject({ type: 'subscribed' });
 		const auth = c.parkRoom();
 		const answer = c.subscribe('__cursor:board');
 		await auth.entered;
