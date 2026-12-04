@@ -41,6 +41,8 @@ import { randomBytes, wallEpoch, monotonicNow } from '../shared/runtime.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
 
+const UPGRADE_RESPONSE_BRAND = Symbol.for('svelte-adapter-uws.upgrade-response');
+
 // Delete only the exact record inspected; a concurrent replacement survives.
 // Redis 6 lacks PEXPIRE GT. Compare on the primary that owns this key.
 const EXTEND_COVERAGE = `-- SESSION_EXTEND_COVERAGE
@@ -1321,7 +1323,7 @@ export function createDistributedSession(client, options = {}) {
 				// upgradeResponse() wrapper if the app returned one.
 				let wrapper = null;
 				let userData;
-				if (result && result.__upgradeResponse === true) {
+				if (result !== null && typeof result === 'object' && Object.getOwnPropertyDescriptor(result, UPGRADE_RESPONSE_BRAND)?.value === true) {
 					wrapper = result;
 					userData = (result.userData && typeof result.userData === 'object') ? result.userData : {};
 				} else if (result && typeof result === 'object') {

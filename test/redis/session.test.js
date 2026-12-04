@@ -1,3 +1,7 @@
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { upgradeResponse } from 'svelte-adapter-uws/upgrade-response';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createDistributedSession } from '../../src/redis/session.js';
@@ -516,14 +520,38 @@ describe('redis distributed session', () => {
 		it('preserves an upgradeResponse() wrapper from the app upgrade', async () => {
 			const s = createDistributedSession(client, idOpts);
 			const token = await s.create({ userId: 1 });
-			const { upgrade } = s.withHooks({
-				upgrade: () => ({ __upgradeResponse: true, userData: { role: 'admin' }, headers: { 'x-foo': '1' } })
-			});
+			const wrapper = upgradeResponse({ view: 'account' }, { 'x-session-view': 'account' });
+			const { upgrade } = s.withHooks({ upgrade: () => wrapper });
 			const out = await upgrade(ctxWith(token));
-			expect(out.__upgradeResponse).toBe(true);
-			expect(out.headers).toEqual({ 'x-foo': '1' });
-			expect(out.userData.role).toBe('admin');
-			expect(s.of(wsWith(out.userData))).toEqual({ userId: 1 }); // session rides in the wrapped userData
+			expect(out).toBe(wrapper);
+			expect(out.headers).toEqual({ 'x-session-view': 'account' });
+			expect(out.userData.view).toBe('account');
+			expect(s.of(wsWith(out.userData))).toEqual({ userId: 1 });
+		});
+
+		it.each([
+			['ordinary application data', () => ({ __upgradeResponse: true, userData: { view: 'nested' }, view: 'account' }), undefined],
+			['an upgradeResponse wrapper', () => upgradeResponse({ view: 'account' }, { 'x-session-view': 'account' }), 'account']
+		])('attaches the session during the adapter handshake with %s', async (_name, upgrade, header) => {
+			const s = createDistributedSession(client, idOpts);
+			const token = await s.create({ userId: 1 });
+			const opened = Promise.withResolvers();
+			const server = await createTestServer({ handler: {
+				...s.withHooks({ upgrade }),
+				open(ws) { opened.resolve({ session: s.of(ws), view: ws.getUserData().view }); }
+			} });
+			let socket;
+			try {
+				socket = new WebSocket(server.wsUrl, { headers: { cookie: `sid=${token}` } });
+				let headers;
+				socket.once('upgrade', (res) => { headers = res.headers; });
+				await once(socket, 'open');
+				expect(await opened.promise).toEqual({ session: { userId: 1 }, view: 'account' });
+				expect(headers['x-session-view']).toBe(header);
+			} finally {
+				socket?.terminate();
+				await server.close();
+			}
 		});
 	});
 });
