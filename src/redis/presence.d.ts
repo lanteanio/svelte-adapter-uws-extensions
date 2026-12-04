@@ -239,7 +239,7 @@ export interface RedisPresenceTracker {
 	 */
 	leave(ws: any, platform: Platform, topic?: string): Promise<void>;
 
-	/** End a grace hold on this instance. An active connection or a missing hold returns false. */
+	/** End a grace hold by roster key on this instance. An active connection or a missing hold returns false. */
 	releaseHeld(topic: string, key: string): boolean;
 
 	/**
@@ -299,8 +299,8 @@ export interface RedisPresenceTracker {
 	/**
 	 * Right-to-erasure: remove a user from every presence topic across the
 	 * cluster (DEL the per-user hash + HDEL the topic hash + broadcast a leave).
-	 * Matches when the configured `key` field makes the presence key equal the
-	 * userId. Returns the number of topics the user was removed from.
+	 * Matches the configured selected key against userId, including any
+	 * reserved-prefix escaping. Returns the number of topics removed.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
 	 * outside the tenant namespace.
 	 */

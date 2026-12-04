@@ -227,7 +227,7 @@ describe('presence grace', () => {
 		expect((await c.b.list('room')).some((entry) => entry.id === '__conn:1')).toBe(true);
 	});
 
-	it('releases held __conn:-prefixed and nested __conn:user: keys without cross-user collision', async () => {
+	it('releases a grace hold by its exact roster key', async () => {
 		const c = await cluster();
 		const plain = mockWs({ id: '__conn:1' });
 		const nested = mockWs({ id: '__conn:user:__conn:1' });
@@ -237,12 +237,13 @@ describe('presence grace', () => {
 		await c.a.hooks.close(nested, { platform: c.pa, code: 1006 });
 		expect((await c.b.list('room')).map((entry) => entry.id).filter((id) => id.startsWith('__conn:')).sort()).toEqual(['__conn:1', '__conn:user:__conn:1']);
 
+		expect(c.a.releaseHeld('room', '__conn:1')).toBe(false);
 		expect(c.a.releaseHeld('room', '__conn:user:__conn:1')).toBe(true);
 		expect(c.a.releaseHeld('room', '__conn:user:__conn:1')).toBe(false);
-		expect((await c.b.list('room')).map((entry) => entry.id).filter((id) => id.startsWith('__conn:'))).toEqual(['__conn:1']);
+		expect((await c.b.list('room')).map((entry) => entry.id).filter((id) => id.startsWith('__conn:'))).toEqual(['__conn:user:__conn:1']);
 
-		expect(c.a.releaseHeld('room', '__conn:1')).toBe(true);
-		expect(c.a.releaseHeld('room', '__conn:1')).toBe(false);
+		expect(c.a.releaseHeld('room', '__conn:user:__conn:user:__conn:1')).toBe(true);
+		expect(c.a.releaseHeld('room', '__conn:user:__conn:user:__conn:1')).toBe(false);
 		expect((await c.b.list('room')).map((entry) => entry.id).filter((id) => id.startsWith('__conn:'))).toEqual([]);
 	});
 });

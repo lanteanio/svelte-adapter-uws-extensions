@@ -1577,7 +1577,7 @@ export function createPresence(client, options = {}) {
 
 		releaseHeld(topic, key) {
 			if (typeof key !== 'string') return false;
-			const held = heldMembers.get(topic)?.get(escapeSelectedKey(key));
+			const held = heldMembers.get(topic)?.get(key);
 			if (!held) return false;
 			// expireHeld drops the local hold and issues the Redis write before its first await.
 			void expireHeld(held, true).catch(() => {});

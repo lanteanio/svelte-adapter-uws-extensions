@@ -18,7 +18,7 @@ TypeScript declarations list each factory's accepted keys; the checks give a Jav
 
 ### Redis presence grace and capacity
 
-`createPresence` accepts `grace` in milliseconds and defaults to immediate leave. Export `presence.hooks.close` or forward the full close context to it. During the window, a keyed member's last owning instance renews its Redis field. The same key can reconnect on any worker without a leave/join pair, provided the hold survives until the reconnect. `presence.releaseHeld(topic, key)` returns true when this instance ends an existing hold. A live participant or an absent hold returns false.
+`createPresence` accepts `grace` in milliseconds and defaults to immediate leave. Export `presence.hooks.close` or forward the full close context to it. During the window, a keyed member's last owning instance renews its Redis field. The same key can reconnect on any worker without a leave/join pair, provided the hold survives until the reconnect. Pass the wire-visible roster key to `presence.releaseHeld(topic, key)`, including any `__conn:user:` prefix. It returns true when this instance ends an existing hold. A live participant or an absent hold returns false.
 
 The published `0.6.0-next.97` peer holds closes with codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the client requested leave. When the peer exports `mayHoldAfterClose` from `svelte-adapter-uws/connection`, that public function decides. The next.98 contract also holds a 1013 tagged by the runtime for recovery. Explicit leave, unsubscribe and user erasure end presence immediately. Anonymous identities leave on close.
 
