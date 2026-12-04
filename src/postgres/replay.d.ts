@@ -6,7 +6,10 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 
 /** Sequence authorities supported by this replay entry. */
 export declare const features: Readonly<{ callerSeq: true }>;
-export interface ReplayPublishOptions { seq?: number | bigint; }
+export interface ReplayPublishOptions {
+	/** A positive safe integer or bigint no larger than 9007199254740991n. Omit to use the store counter. */
+	seq?: number | bigint;
+}
 
 export interface PgReplayOptions {
 	/** Table name. @default 'svti_replay' */
@@ -161,6 +164,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	/**
 	 * Publish a message through the buffer. Stores it in Postgres with a
 	 * sequence number, then calls platform.publish() as normal.
+	 * The first publish selects the generation's numbering. Mixing modes rejects
+	 * with `REPLAY_SEQ_MODE`; a caller seq at or below the current number rejects
+	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
+	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
 	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
 
@@ -187,6 +194,8 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * when the next row is not in the buffer but the seq counter has advanced
 	 * past it; otherwise `{ truncated: false, missingFrom: null }`. Only that
 	 * one seq is checked.
+	 * A vacant topic reports truncation for a nonzero position. For a caller-
+	 * numbered topic the retention floor and current sequence decide coverage.
 	 *
 	 * Useful for clients that want to decide between an incremental replay
 	 * and a full reload before opening a WebSocket. `lastSeenSeq` of 0

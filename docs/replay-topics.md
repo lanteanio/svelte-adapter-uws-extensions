@@ -6,7 +6,7 @@ The Redis (sorted-set and stream) and Postgres replay buffers bound the topics t
 
 ## The topic limit
 
-`maxTopics` has the core replay plugin's name, default (100), validation and least-recently-used eviction: creating a topic past the cap evicts the least recently used topic. Eviction deletes that topic's buffer, sequence counter and epoch (Postgres: its events and its `svti_replay_seq` row), so its history is gone. A client resuming an evicted topic with the epoch it was given rehydrates; a client that only holds the baseline epoch 0 gets `truncated`, because a nonzero position on a topic with no seq space names a numbering the store no longer holds. The topic's next publish starts at seq 1 under a newly drawn epoch.
+`maxTopics` has the core replay plugin's name, default (100), validation and least-recently-used eviction: creating a topic past the cap evicts the least recently used topic. Eviction deletes that topic's buffer, sequence counter and epoch (Postgres: its events and its `svti_replay_seq` row). A client that resumes with a stale epoch rehydrates. The topic draws a new epoch when it establishes the next generation, and its counter numbering starts at seq 1.
 
 The cap is one per store: every instance using the same Redis key prefix or Postgres table shares it. The core plugin refuses to run in a multi-worker runtime, so an application on it has exactly one buffer of `maxTopics` topics; a store shared by every instance is the one buffer here, and one cap for it is the same contract. Size `maxTopics` for the number of topics the whole deployment keeps replay history for, with room for growth. A sustained rate on `replay_topic_evictions_total` (label-free, counted where the eviction happens) means the cap is too small for the topics in use.
 
@@ -22,10 +22,9 @@ Creating a topic on Postgres costs one more statement, which deletes up to four 
 
 ## Waits
 
-Two operations can wait, and nothing else does:
-
-- **A Postgres read that carries the use stamp** (at most once a minute per topic per process) waits for the row lock of a publish to the same topic in flight, for as long as that publish's statement runs. A read that does not carry the stamp, and every Redis read, never waits for a lock.
-- **Creating a Redis topic before the deployment is seeded** waits up to two seconds for the seed scan, so the cap counts the existing topics, and then goes on without it. This applies only until the one-time scan completes; once the deployment is seeded no creation waits.
+- **An ordinary Postgres publish** serializes with simultaneous publishes to the same topic. TTL and size cleanup use a key-share lock for counter-numbered topics, which permits the counter update while protecting against topic eviction. Caller-numbered topics use an exclusive sequence-row lock while raising the retention floor. A sweep skips a caller-numbered topic when a publish holds that lock and revisits it on a later pass.
+- **A Postgres read that carries the use stamp** (at most once a minute per topic per process) can wait on a sequence-row write, including a publish to the same topic. A read without the stamp uses the committed snapshot directly.
+- **Creating a Redis topic before the deployment is seeded** waits up to two seconds for the seed scan, so the cap counts the existing topics. After the one-time scan, topic creation proceeds directly.
 
 ## Epochs
 
@@ -36,6 +35,8 @@ A server can read an empty topic before its first publish. `currentEpoch(topic)`
 On Redis Cluster during a live slot migration, `EVAL` refuses a multi-key script with a transient `TRYAGAIN` error whenever some of the script's declared keys exist in the slot and others do not. Live topics written by this release keep all declared keys populated together so steady publishes and reads migrate cleanly, but an incomplete key set - such as a cleared topic, a topic written before this release that has no `replay:vacant:{topic}` key yet, a topic emptied by `purgeUser`, or a read of a vacant topic - can receive `TRYAGAIN` until the slot finishes migrating; retry the operation once the migration settles.
 
 `await replay.read(topic, sinceSeq, epoch)` returns `{ events, seq, epoch, complete }` from one snapshot. Apply the events and adopt the returned cursor when `complete` is true. Otherwise reload a snapshot. On a counter-numbered topic, omitting the epoch returns the retained run with `complete: false`. A stale epoch on a counter-numbered topic, a malformed position or a position past the counter returns an empty run. A missing event within the requested range makes a counter-numbered run incomplete. `since(topic, seq, epoch)` returns `null` on an epoch mismatch. `replay(ws, topic, since, platform, reqId, epoch)` answers a mismatch with a single `end` carrying `truncated: true`.
+
+A vacant topic has no current run. When wire replay omits the epoch, it sends a plain `end`, as the adapter does. The server-side `gap(topic, lastSeenSeq)` probe reports truncation when the position is nonzero and the store has no current sequence. Use `read()` with the saved epoch to decide whether to resume the cursor.
 
 Because a recreated topic draws anew, its metadata can be deleted:
 

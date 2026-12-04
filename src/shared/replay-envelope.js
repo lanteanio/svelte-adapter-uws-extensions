@@ -78,10 +78,9 @@ export function decodeStreamFields(fields, seq, topic) {
  * `sinceSeq + 1`). Every seq through the counter was issued with its entry,
  * so a seq absent from that run was trimmed away, expired or stored corrupt:
  * a hole before the first entry, between two entries, or after the last one.
- * A counter of 0 means the topic has no seq space at all (never published,
- * cleared, expired or evicted), so a nonzero position names a numbering the
- * store no longer holds: that is a hole too, and the client must re-read
- * rather than wait for seqs it will never be sent.
+ * A vacant topic has no current run and therefore no holes. Wire replay ends
+ * plainly when no epoch was supplied; the caller checks an explicit epoch
+ * separately before using this helper.
  *
  * @param {ReadonlyArray<{ seq: number }>} entries
  * @param {number} sinceSeq
@@ -89,7 +88,7 @@ export function decodeStreamFields(fields, seq, topic) {
  * @returns {boolean}
  */
 export function replayHasHole(entries, sinceSeq, currentSeq) {
-	if (currentSeq === 0 && sinceSeq > 0) return true;
+	if (currentSeq === 0) return false;
 	let expected = sinceSeq + 1;
 	for (let i = 0; i < entries.length; i++) {
 		const seq = entries[i].seq;
@@ -99,8 +98,9 @@ export function replayHasHole(entries, sinceSeq, currentSeq) {
 	return currentSeq >= expected;
 }
 
-/** The legacy gap probe checks the next retained position. A caller-owned
- * sequence can skip numbers, so its persisted floor decides coverage. */
+/** The gap probe checks the next retained position. A vacant topic cannot
+ * continue a nonzero position. A caller-owned sequence can skip numbers,
+ * so its persisted floor decides coverage. */
 export function replayGap(since, current, floor, next, corrupt = false) {
 	const target = since + 1;
 	const truncated = corrupt || (floor !== null

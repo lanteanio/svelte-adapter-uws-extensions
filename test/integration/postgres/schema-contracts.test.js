@@ -45,6 +45,20 @@ describe('PostgreSQL schema contracts', () => {
 		expect((await client.query('SELECT version FROM svti_schema_migrations WHERE table_name = $1 ORDER BY version', [table])).rows).toEqual(postgresMigrations({ store, table }).map(({ version }) => ({ version })));
 	});
 
+	it.each(['vacant_until', 'caller_floor'])('refuses read-only replay readiness without %s', async column => {
+		await migrate(client, { store: 'replay' });
+		await client.query(`ALTER TABLE svti_replay_seq DROP COLUMN ${column} CASCADE`);
+		const runtime = connect({ options: `-c search_path=${schema} -c default_transaction_read_only=on` });
+		const replay = createReplay(runtime, { autoMigrate: false, cleanupInterval: 0 });
+		try {
+			await expect(replay.ready()).rejects.toThrow(`missing expected column ${column}`);
+			await expect(postgresReadiness(runtime, [replay])).rejects.toThrow('PostgreSQL components are not ready');
+		} finally {
+			replay.destroy();
+			await runtime.end();
+		}
+	});
+
 	it('serializes independent cold starts without duplicate ledger entries', async () => {
 		await Promise.all(Array.from({ length: 4 }, () => migrate(client, { store: 'jobs' })));
 		expect((await client.query('SELECT count(*)::int AS count FROM svti_schema_migrations')).rows[0].count).toBe(3);

@@ -15,7 +15,6 @@ import type { RedisReplayOptions, RedisReplayBuffer } from './replay.js';
  * the sorted-set backend, the buffer returned here always implements the
  * optional `publishIdempotent` method.
  *
- * Requires Redis 7+ for the listpack encoding wins; works on Redis 5+
- * functionally.
+ * Requires Redis 6.2+ for exclusive `XRANGE` bounds. Redis 7+ uses listpacks.
  */
 export function createStreamReplay(client: RedisClient, options?: RedisReplayOptions): RedisReplayBuffer;

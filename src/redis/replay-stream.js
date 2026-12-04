@@ -719,7 +719,7 @@ export function createStreamReplay(client, options = {}) {
 			const currentSeq = read.seq;
 			const truncated = read.floor !== null
 				? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
-				: currentSeq > 0 && replayHasHole(missed, sinceSeq, currentSeq);
+				: replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'truncated', null);

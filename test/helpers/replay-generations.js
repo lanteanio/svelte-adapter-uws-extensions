@@ -12,6 +12,25 @@ export function interceptReplayRead(client, around) {
 
 /** Run against each durable store and its mock through the public API. */
 export function replayGenerationCases(fixture) {
+	it('reports a cleared counter to preflight and ends an epoch-less wire replay plainly', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'cleared-counter';
+		for (let i = 0; i < 5; i++) await replay.publish(platform, topic, 'change', i);
+		const previous = await replay.currentEpoch(topic);
+		await replay.clearTopic(topic);
+		expect(await replay.gap(topic, 5)).toEqual({ truncated: true, missingFrom: 6 });
+		const vacant = await replay.read(topic, 5);
+		expect(vacant).toEqual({ events: [], seq: 0, epoch: expect.any(Number), complete: false });
+		expect(vacant.epoch).not.toBe(previous);
+		platform.reset();
+		await replay.replay({}, topic, 5, platform, 'legacy');
+		await replay.replay({}, topic, 5, platform, 'stale', previous);
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([
+			{ event: 'end', data: { reqId: 'legacy' } },
+			{ event: 'end', data: { reqId: 'stale', truncated: true } }
+		]);
+	});
+
 	it('pairs events with their generation and refuses a stale wire cursor', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'generations';

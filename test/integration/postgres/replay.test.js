@@ -927,6 +927,58 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('caller-numbered concurrency and lock ordering', () => {
+		it.each(['ttl', 'size'])('allows counter publishing while %s retention holds its transaction', async policy => {
+			const reachedDelete = Promise.withResolvers();
+			const resume = Promise.withResolvers();
+			const handles = [];
+			const pausedClient = {
+				...client,
+				async connect() {
+					const tx = await client.connect();
+					return {
+						query: async (...args) => {
+							const result = await tx.query(...args);
+							if (result.rowCount && args[0]?.text?.includes('SELECT 1 FROM removed_replay')) {
+								reachedDelete.resolve();
+								await resume.promise;
+							}
+							return result;
+						},
+						on: tx.on?.bind(tx),
+						removeListener: tx.removeListener?.bind(tx),
+						release: tx.release.bind(tx)
+					};
+				}
+			};
+			let retaining, pass;
+			try {
+				for (let i = 0; i < 3; i++) await replay.publish(platform, 'chat', 'change', i);
+				if (policy === 'ttl') {
+					await client.query(`UPDATE ${TABLE} SET created_at = now() - interval '1 hour' WHERE seq = 1`);
+				}
+				setRuntimeEnv({ timers: {
+					set(cb) { const handle = { cb }; handles.push(handle); return handle; },
+					clear() {}
+				} });
+				retaining = createReplay(pausedClient, { table: TABLE, size: policy === 'size' ? 2 : 5, ttl: policy === 'ttl' ? 60 : 0, cleanupInterval: 1000 });
+				await retaining.ready();
+				pass = handles[0].cb();
+				await Promise.race([reachedDelete.promise, pass.then(() => { throw new Error('retention did not delete a row'); })]);
+				// The publish updates only non-key columns. Its row lock must be
+				// available while the retention transaction still holds its locks.
+				await expect(client.query(`SELECT topic FROM ${TABLE}_seq WHERE topic = 'chat' FOR NO KEY UPDATE NOWAIT`)).resolves.toMatchObject({ rows: [{ topic: 'chat' }] });
+				await replay.publish(platform, 'chat', 'change', 3);
+				expect(platform.published.at(-1)).toMatchObject({ topic: 'chat', event: 'change', data: 3 });
+			} finally {
+				resume.resolve();
+				await pass;
+				retaining?.destroy();
+				resetRuntimeEnv();
+			}
+			expect(await replay.seq('chat')).toBe(4);
+			expect((await replay.since('chat', 0)).map(event => event.seq)).toEqual([2, 3, 4]);
+		});
+
 		it('cleans up expired idle counter-numbered topics without self-deadlocking between trimExpired and trimTopics', async () => {
 			const { createCircuitBreaker } = await import('../../../src/shared/breaker.js');
 			const breaker = createCircuitBreaker({ failureThreshold: 10 });

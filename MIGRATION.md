@@ -436,7 +436,7 @@ prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 emergency scale; and `aggregate-generation:{<namespace>}:counter` and
 `aggregate-generation:{<namespace>}:marks` for aggregate reset generations.
 
-PostgreSQL replay migration 4 stores expiring vacant generations on the topic row. Migration 5 persists the caller floor and installs the four-bigint `<table>_next_seq` function. A restricted runtime role needs EXECUTE on that function. Redis writers and backups need the vacant key family above. This key also stores the active numbering mode and any caller retention floor. Stop earlier writers before switching to writers that adopt vacant generations. A client carrying the old empty-topic epoch of 0 rehydrates once.
+Redis writers and backups need the vacant key family above. This key also stores the active numbering mode and any caller retention floor.
 
 **Action.** Grant the families your deployment uses. Key patterns sit under the
 client `keyPrefix`; where a factory has its own `keyPrefix` option, its default
@@ -640,9 +640,10 @@ buffer, and Postgres cleanup deletes the sequence row of a topic not used for
 longer than the `ttl`; `clear()` deletes every epoch and the topic registry;
 `maxTopics` eviction deletes the evicted topic's epoch. A recreated topic draws
 anew, so a client holding the old epoch rehydrates. `clearTopic` sets a new epoch
-which the topic's next publish continues under, on every backend. A `replay()` or
-`gap()` from a nonzero position on a topic with no seq space now reports
-truncation. On Redis one instance scans the `replay:*` keys once per deployment
+which the topic's next publish continues under, on every backend. `gap()` from a
+nonzero position on a topic with no seq space reports truncation. For the wire
+reply, see [Replay publish validation and caller numbering](#replay-publish-validation-and-caller-numbering).
+On Redis one instance scans the `replay:*` keys once per deployment
 under a lease, resuming from its stored cursor after a failure, to enroll the
 existing topics; a topic created meanwhile waits for it at most two seconds.
 Postgres version 3 adds `last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()` to
@@ -657,6 +658,35 @@ commands, for example `+scan +time`, and the `replay:seed:{replay-topics}`,
 `replay:topics:{replay-topics}` and `replay:used:{*}` keys where replay keys are
 listed explicitly; with `SCAN` denied the existing topics are never enrolled.
 Back up and restore a topic's epoch with its sequence and buffer.
+
+### Replay publish validation and caller numbering
+
+**Symptom.** Redis and PostgreSQL `publish(platform, topic, event, data, options)`
+reject with `TypeError` for a non-string topic or event, or when the fifth argument
+is anything other than `undefined`, `null`, or a plain object with no own keys
+other than `seq`. An absent or `undefined` sequence uses the store's counter.
+An explicit sequence must be a positive safe integer or a bigint between 1 and
+9007199254740991 inclusive. The first publish selects the generation's mode.
+Mixing modes rejects with `REPLAY_SEQ_MODE`, and an explicit sequence at or
+below the current sequence rejects with `REPLAY_SEQ_NOT_INCREASING`.
+
+**Action.** Remove extra publish options, and validate topic and event before
+calling replay `publish()`. Check `replayModule.features?.callerSeq === true`
+before depending on explicit numbering. Keep numbering and authority stable
+for each topic name across clears, expiry, eviction and restarts. See
+[caller-numbered topics](docs/replay-topics.md#caller-numbered-topics).
+
+Stop earlier writers before upgrading. PostgreSQL migration 4 stores expiring
+vacant generations and migration 5 stores the caller floor and adds the
+four-bigint `<table>_next_seq` function. With `autoMigrate: false`, apply both
+versions before startup and grant the runtime role `EXECUTE` on that function.
+A client carrying the old empty-topic epoch of 0 rehydrates once.
+
+A vacant counter-numbered topic (never published, cleared, expired or evicted)
+now sends a plain `end` for wire replay without an epoch. `gap()` still reports
+truncation for a nonzero position when the store has no current sequence.
+Carry the epoch with a cursor and use `read(topic, sinceSeq, epoch)` to verify
+that retained history can resume it.
 
 ### Ordered alarm generations
 

@@ -19,7 +19,9 @@
  *     topic        TEXT        PRIMARY KEY,
  *     seq          BIGINT      NOT NULL DEFAULT 0,
  *     epoch        BIGINT      NOT NULL DEFAULT 0,
- *     last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+ *     last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ *     vacant_until TIMESTAMPTZ,
+ *     caller_floor BIGINT
  *   )
  *
  * Sequences are generated atomically via the _seq table (an UPDATE of the
@@ -266,11 +268,24 @@ export function createReplay(client, options = {}) {
 		return { name: name + '_used', text: stampPrefix + text };
 	}
 
-	// Every operation that modifies both the sequence row and event rows locks
-	// `${seqTable}` in `ORDER BY topic` order BEFORE locking or deleting rows
-	// in `${table}` (matching `publish`, `publishBatch`, `clear`, `clearTopic`,
-	// `trimCallerTopic` and `evict`), preventing lock-order deadlocks and
-	// letting `trimTopics` skip any topic touched in the same cleanup pass.
+	// Retention locks sequence rows before event rows. Caller numbering needs
+	// the exclusive lock to advance its floor. Counter numbering only needs to
+	// keep topic eviction from selecting rows touched by the current pass, so a
+	// key-share lock lets the ordinary counter update proceed beside retention.
+	function retentionLocks(where) {
+		return `caller_topics AS MATERIALIZED (
+			SELECT s.topic FROM ${seqTable} s
+			 WHERE ${where} AND s.caller_floor IS NOT NULL
+			 ORDER BY s.topic FOR UPDATE SKIP LOCKED
+		), counter_topics AS MATERIALIZED (
+			SELECT s.topic FROM ${seqTable} s
+			 WHERE ${where} AND s.caller_floor IS NULL
+			 ORDER BY s.topic FOR KEY SHARE SKIP LOCKED
+		), locked_topics AS (
+			SELECT topic FROM caller_topics UNION ALL SELECT topic FROM counter_topics
+		)`;
+	}
+
 	let cleanupTopic = '';
 	async function trimExpired(budget) {
 		if (ttl <= 0) return;
@@ -280,14 +295,10 @@ export function createReplay(client, options = {}) {
 				SELECT ${pkCol}, topic FROM ${table}
 				 WHERE created_at < now() - interval '1 second' * $1
 				 ORDER BY created_at LIMIT $2
-			), locked AS MATERIALIZED (
-				SELECT s.topic, s.caller_floor FROM ${seqTable} s
-				 WHERE s.topic IN (SELECT DISTINCT topic FROM candidates)
-				 ORDER BY s.topic FOR UPDATE SKIP LOCKED
-			), expired AS (
+			), ${retentionLocks('s.topic IN (SELECT topic FROM candidates)')}, expired AS (
 				SELECT r.${pkCol} FROM ${table} r
 				  JOIN candidates c ON c.${pkCol} = r.${pkCol}
-				 WHERE c.topic IN (SELECT topic FROM locked)
+				 WHERE c.topic IN (SELECT topic FROM locked_topics)
 				    OR NOT EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = c.topic)
 				 FOR UPDATE OF r SKIP LOCKED
 			), removed_replay AS (
@@ -296,7 +307,7 @@ export function createReplay(client, options = {}) {
 			), raised AS (
 				UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 				  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-				        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
+				        JOIN caller_topics l ON l.topic = r.topic GROUP BY r.topic) gone
 				 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
 			) SELECT 1 FROM removed_replay`, [ttl, limit]);
 			if (count < limit) break;
@@ -314,17 +325,15 @@ export function createReplay(client, options = {}) {
 		}
 		for (const { topic } of result.rows) {
 			if (!budget.available) break;
-			const cutoff = await budget.query(`SELECT seq FROM ${table}
-				WHERE topic = $1 ORDER BY seq DESC OFFSET $2 LIMIT 1`, [topic, maxSize]);
+			const cutoff = await budget.query(`SELECT s.epoch, r.seq FROM ${seqTable} s
+				JOIN LATERAL (SELECT seq FROM ${table} WHERE topic = s.topic ORDER BY seq DESC OFFSET $2 LIMIT 1) r ON TRUE
+				WHERE s.topic = $1`, [topic, maxSize]);
 			if (!cutoff.rows.length) { cleanupTopic = topic; continue; }
 			let complete = false;
 			while (budget.available) {
 				const limit = budget.limit;
-				const count = await budget.remove(`WITH locked AS MATERIALIZED (
-					SELECT topic, caller_floor FROM ${seqTable}
-					 WHERE topic = $1 FOR UPDATE SKIP LOCKED
-				), expired AS (
-					SELECT r.${pkCol} FROM ${table} r JOIN locked l ON l.topic = r.topic
+				const count = await budget.remove(`WITH ${retentionLocks('s.topic = $1 AND s.epoch = $4')}, expired AS (
+					SELECT r.${pkCol} FROM ${table} r JOIN locked_topics l ON l.topic = r.topic
 					 WHERE r.topic = $1 AND r.seq <= $2
 					 ORDER BY r.seq LIMIT $3 FOR UPDATE OF r SKIP LOCKED
 				), removed_replay AS (
@@ -333,9 +342,9 @@ export function createReplay(client, options = {}) {
 				), raised AS (
 					UPDATE ${seqTable} s SET caller_floor = GREATEST(s.caller_floor, gone.high)
 					  FROM (SELECT r.topic, max(r.seq) AS high FROM removed_replay r
-					        JOIN locked l ON l.topic = r.topic AND l.caller_floor IS NOT NULL GROUP BY r.topic) gone
+					        JOIN caller_topics l ON l.topic = r.topic GROUP BY r.topic) gone
 					 WHERE s.topic = gone.topic AND s.caller_floor IS NOT NULL
-				) SELECT 1 FROM removed_replay`, [topic, cutoff.rows[0].seq, limit]);
+				) SELECT 1 FROM removed_replay`, [topic, cutoff.rows[0].seq, limit, cutoff.rows[0].epoch]);
 				if (count < limit) { complete = true; break; }
 			}
 			cleanupTopic = topic;
@@ -1011,7 +1020,7 @@ export function createReplay(client, options = {}) {
 			// Every seq from sinceSeq + 1 through the counter must be in the read:
 			// a trimmed head, a row removed in the middle (purgeUser, a manual
 			// delete) or a missing tail truncates. Position 0 is owed seq 1.
-			const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : currentSeq > 0 && replayHasHole(missed, sinceSeq, currentSeq);
+			const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
 				mTruncations?.inc({ topic: mt(topic) });
 				platform.send(ws, replayTopic, 'truncated', null);

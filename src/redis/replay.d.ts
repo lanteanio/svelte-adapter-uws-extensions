@@ -5,7 +5,10 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 
 /** Sequence authorities supported by this replay entry. */
 export declare const features: Readonly<{ callerSeq: true }>;
-export interface ReplayPublishOptions { seq?: number | bigint; }
+export interface ReplayPublishOptions {
+	/** A positive safe integer or bigint no larger than 9007199254740991n. Omit to use the store counter. */
+	seq?: number | bigint;
+}
 
 export interface RedisReplayOptions {
 	/**
@@ -237,6 +240,10 @@ export interface RedisReplayBuffer {
 	 * fewer than `minReplicas` acknowledge within `replicationTimeoutMs`, or a
 	 * `RangeError` with `code: 'REDIS_REPLICATION_CAPACITY'` when the writer's
 	 * local pending-write queue or byte budget is full.
+	 * The first publish selects the generation's numbering. Mixing modes rejects
+	 * with `REPLAY_SEQ_MODE`; a caller seq at or below the current number rejects
+	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
+	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
 	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
 
@@ -274,6 +281,8 @@ export interface RedisReplayBuffer {
 	 * one seq is checked. A seq missing further into the range (an entry stored
 	 * corrupt or removed between two retained entries, or at the newest end)
 	 * is not reported here; `replay()` reports it as `truncated`.
+	 * A vacant topic reports truncation for a nonzero position. For a caller-
+	 * numbered topic the retention floor and current sequence decide coverage.
 	 *
 	 * Useful for clients that want to decide between an incremental replay
 	 * and a full reload before opening a WebSocket. `lastSeenSeq` of 0
