@@ -2,6 +2,37 @@
 // cursor slot, including when a prefix or topic contains an empty hash tag.
 export const ERASE_FIELD = '\0cursor.erase:';
 
+// Match the activation written by the erasure in the same Redis operation
+// that stores the snapshot. A peer can erase after this worker submits a
+// write but before Redis executes it or before the relay reaches this worker.
+export const SNAPSHOT_SCRIPT = `
+-- CURSOR_SNAPSHOT_V1
+local stored, fields = 0, {}
+for i = 3, #ARGV, 3 do
+  local field = ARGV[i]
+  local marker = redis.call('HGET', KEYS[1], ARGV[1] .. field)
+  local accept = not marker
+  if marker then
+    local ok, receipt = pcall(cjson.decode, marker)
+    local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
+    local activation = tonumber(ARGV[i + 1])
+    accept = erased and activation and activation > erased
+  end
+  if accept then
+    fields[#fields + 1] = field
+    fields[#fields + 1] = ARGV[i + 2]
+    stored = stored + 1
+    if #fields == 256 then
+      redis.call('HSET', KEYS[1], unpack(fields))
+      fields = {}
+    end
+  end
+end
+if #fields > 0 then redis.call('HSET', KEYS[1], unpack(fields)) end
+if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+return stored
+`;
+
 // A receipt contains no user projection or position. Its string timestamp
 // keeps it out of older readers, while the existing Lua cleanup understands
 // the numeric timestamp and removes it at the ordinary cursor TTL.

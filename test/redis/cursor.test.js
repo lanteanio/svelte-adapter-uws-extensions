@@ -4,6 +4,7 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 import { createCursor, WsClosedError } from '../../src/redis/cursor.js';
+import { SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 
@@ -115,14 +116,10 @@ describe('redis cursor', () => {
 			}
 		});
 
-		it('snapshotIntervalMs > 0 batches HSET writes across multiple updates', async () => {
+		it('snapshotIntervalMs > 0 stores the latest value per cursor in one command', async () => {
 			vi.useFakeTimers();
-			const hsetCalls = [];
-			const origHset = client.redis.hset;
-			client.redis.hset = (...args) => {
-				hsetCalls.push(args);
-				return origHset.apply(client.redis, args);
-			};
+			const evaluate = vi.spyOn(client.redis, 'eval');
+			const snapshots = () => evaluate.mock.calls.filter(([script]) => script === SNAPSHOT_SCRIPT);
 
 			const c = createCursor(client, {
 				throttle: 0,
@@ -137,41 +134,26 @@ describe('redis cursor', () => {
 			c.update(ws1, 'canvas', { x: 11 }, platform);
 			c.update(ws1, 'canvas', { x: 12 }, platform);
 
-			// Before the snapshot timer fires, no HSETs landed.
-			expect(hsetCalls).toHaveLength(0);
+			expect(snapshots()).toHaveLength(0);
 
-			// One tick later: one HSET call per topic, carrying both keys
-			// and the LATEST value per key.
 			vi.advanceTimersByTime(100);
 			await vi.runOnlyPendingTimersAsync();
 
-			expect(hsetCalls).toHaveLength(1);
-			const [key, ...fields] = hsetCalls[0];
-			expect(key).toBe('test:cursor:{canvas}');
-			// fields are flat [f1, v1, f2, v2]
-			const parsed = {};
-			for (let i = 0; i < fields.length; i += 2) {
-				parsed[fields[i]] = JSON.parse(fields[i + 1]);
-			}
-			const values = Object.values(parsed);
+			expect(snapshots()).toHaveLength(1);
+			const values = Object.values(await client.redis.hgetall(client.key('cursor:{canvas}'))).map(value => JSON.parse(value));
 			expect(values).toHaveLength(2);
 			const ws1Entry = values.find((v) => v.data.x === 12);
 			const ws2Entry = values.find((v) => v.data.x === 2);
 			expect(ws1Entry).toBeDefined();
 			expect(ws2Entry).toBeDefined();
 
-			client.redis.hset = origHset;
+			evaluate.mockRestore();
 			c.destroy();
 		});
 
 		it('snapshotIntervalMs > 0: hdel on remove drops the pending entry', async () => {
 			vi.useFakeTimers();
-			const hsetCalls = [];
-			const origHset = client.redis.hset;
-			client.redis.hset = (...args) => {
-				hsetCalls.push(args);
-				return origHset.apply(client.redis, args);
-			};
+			const evaluate = vi.spyOn(client.redis, 'eval');
 
 			const c = createCursor(client, {
 				throttle: 0,
@@ -187,9 +169,9 @@ describe('redis cursor', () => {
 			vi.advanceTimersByTime(100);
 			await vi.runOnlyPendingTimersAsync();
 
-			expect(hsetCalls).toHaveLength(0);
+			expect(evaluate.mock.calls.some(([script]) => script === SNAPSHOT_SCRIPT)).toBe(false);
 
-			client.redis.hset = origHset;
+			evaluate.mockRestore();
 			c.destroy();
 		});
 	});
@@ -2278,47 +2260,29 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('list() returns empty when pipeline failed but local broadcast happened', async () => {
+		it('list() returns empty when the snapshot write failed but local broadcast happened', async () => {
 			vi.useRealTimers();
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1', name: 'Alice' });
 
-			// Make pipeline fail so data never reaches Redis
-			const origPipeline = client.redis.pipeline;
-			client.redis.pipeline = () => {
-				return new Proxy({}, {
-					get(_, method) {
-						if (method === 'exec') {
-							return async () => { throw new Error('pipeline failed'); };
-						}
-						return () => new Proxy({}, {
-							get: (_, m) => m === 'exec'
-								? async () => { throw new Error('pipeline failed'); }
-								: () => {}
-						});
-					}
-				});
-			};
+			const evaluate = client.redis.eval.bind(client.redis);
+			const failure = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				if (script === SNAPSHOT_SCRIPT) throw new Error('snapshot write failed');
+				return evaluate(script, ...args);
+			});
 
 			c.update(ws, 'canvas', { x: 10 }, platform);
 
 			// Local broadcast happened
 			expect(platform.published.find((p) => p.event === 'update')).toBeDefined();
 
-			// Wait for pipeline to settle
-			await new Promise((r) => setTimeout(r, 50));
-
-			// list() reads from Redis, which was never written. With
-			// snapshotIntervalMs=0 the inline pipeline failed and there
-			// is no pending state, so list() is empty.
-			client.redis.pipeline = origPipeline;
-			const list = await c.list('canvas');
-			expect(list).toEqual([]);
+			expect(await c.list('canvas')).toEqual([]);
+			failure.mockRestore();
 
 			c.destroy();
 		});
 
-		it('list() returns data when pipeline succeeds', async () => {
+		it('list() returns data when the snapshot write succeeds', async () => {
 			vi.useRealTimers();
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const ws = mockWs({ id: '1', name: 'Alice' });
@@ -2369,12 +2333,7 @@ describe('redis cursor', () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, breaker });
 			const ws = mockWs({ id: '1' });
 
-			const hsetCalls = [];
-			const origHset = client.redis.hset;
-			client.redis.hset = async (...args) => {
-				hsetCalls.push(args);
-				return origHset.apply(client.redis, args);
-			};
+			const evaluate = vi.spyOn(client.redis, 'eval');
 
 			c.update(ws, 'canvas', { x: 1 }, platform);
 
@@ -2383,9 +2342,9 @@ describe('redis cursor', () => {
 			expect(platform.published.find((p) => p.event === 'update')).toBeDefined();
 
 			// Redis was not touched
-			expect(hsetCalls).toHaveLength(0);
+			expect(evaluate.mock.calls.some(([script]) => script === SNAPSHOT_SCRIPT)).toBe(false);
 
-			client.redis.hset = origHset;
+			evaluate.mockRestore();
 			c.destroy();
 			breaker.destroy();
 		});

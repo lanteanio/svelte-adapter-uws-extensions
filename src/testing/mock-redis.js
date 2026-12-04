@@ -1212,6 +1212,23 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
 					return runAtomic(() => evalCursorErase(args));
 				}
+				if (script.includes('-- CURSOR_SNAPSHOT_V1')) {
+					if (hasLua) return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
+					const [key, prefix, ttl] = args;
+				const fields = [];
+				for (let i = 3; i < args.length; i += 3) {
+					const field = args[i];
+					const marker = commands.hget(key, prefix + field);
+					if (marker !== null) {
+						let erased;
+						try { erased = JSON.parse(marker)?.activation; } catch { continue; }
+						if (erased == null || erased === '' || !(Number(args[i + 1]) > Number(erased))) continue;
+					}
+					fields.push(field, args[i + 2]);
+				}
+				if (fields.length) { commands.hset(key, ...fields); commands.expire(key, Number(ttl)); }
+				return fields.length / 2;
+				}
 				if (script.includes('-- SMOOTH_')) return evalSmooth(script, args);
 				if (script.includes('-- AGGREGATE_')) return evalAggregate(script, args);
 				if (script.includes('-- WEBHOOK_ADMISSION_')) return evalWebhookAdmission(script, args);

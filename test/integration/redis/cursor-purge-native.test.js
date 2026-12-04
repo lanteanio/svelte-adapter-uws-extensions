@@ -1,10 +1,12 @@
 import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { ERASE_FIELD, ERASE_SCRIPT } from '../../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT } from '../../../src/redis/cursor/erase.js';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockWs } from '../../helpers/mock-ws.js';
 
 const sockets = [], servers = [], trackers = [], clients = [];
 afterEach(async () => {
@@ -66,6 +68,49 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	await waitFor(() => removed(observer).length && removed(remote).length, 'erasure on both native observers');
 	expect(removed(observer)).toHaveLength(1); expect(removed(remote)).toHaveLength(1);
 	expect(await localClient.redis.hget(localClient.key('cursor:{' + topic + '}'), key)).toBeNull();
+});
+
+it('keeps the cursor erased when a submitted snapshot arrives after a peer purge', async () => {
+	const prefix = 'cursor-erase:' + randomUUID() + ':';
+	const originClient = createBackendClient({ keyPrefix: prefix }), peerClient = createBackendClient({ keyPrefix: prefix });
+	clients.push(originClient, peerClient);
+	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+	const origin = createCursor(originClient, options), peer = createCursor(peerClient, options);
+	trackers.push(origin, peer);
+	const p = mockPlatform(), q = mockPlatform(), mover = mockWs({ id: 'mover' });
+	const topic = 'board', hash = originClient.key('cursor:{board}');
+	await origin.attach(mover, topic, p);
+	await peer.attach(mockWs({ id: 'observer' }), topic, q);
+	origin.update(mover, topic, { x: 1 }, p);
+	const key = p.sent.find(frame => frame.event === 'you').data.key;
+	await waitFor(async () => await originClient.redis.hget(hash, key), 'first stored snapshot');
+	const digest = createHash('sha1').update(SNAPSHOT_SCRIPT).digest('hex');
+	const proceed = Promise.withResolvers(), written = Promise.withResolvers();
+	const sendCommand = originClient.redis.sendCommand.bind(originClient.redis);
+	let held = false;
+	originClient.redis.sendCommand = (command, ...args) => {
+		if (held || command.name !== 'evalsha' || String(command.args[0]) !== digest) return sendCommand(command, ...args);
+		held = true;
+		return proceed.promise.then(() => sendCommand(command, ...args)).then(value => {
+			written.resolve(value);
+			return value;
+		}, error => {
+			written.reject(error);
+			throw error;
+		});
+	};
+	try {
+		origin.update(mover, topic, { x: 2 }, p);
+		await waitFor(() => held, 'submitted snapshot');
+		expect(await peer.purgeUser(null, 'mover')).toBe(1);
+		proceed.resolve();
+		expect(await written.promise).toBe(0);
+		expect(await originClient.redis.hget(hash, key)).toBeNull();
+		expect(await peer.list(topic)).toEqual([]);
+	} finally {
+		proceed.resolve();
+		originClient.redis.sendCommand = sendCommand;
+	}
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {

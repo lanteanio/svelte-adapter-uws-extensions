@@ -7,9 +7,8 @@
  * SLOT-SENSITIVE. The cluster correctness invariants live here and MUST NOT be
  * altered: hashKey `cursor:{topic}` braces colocate one topic onto one slot;
  * the multi-slot batches go through execMultiSlot or coalescedByOwner (NEVER a
- * raw redis.pipeline(), which silently no-ops other-node commands); the one
- * single-slot pipeline in queueSnapshot is the legacy per-flush path (same
- * hashKey hset+expire); a single global pub/sub channel, no ssubscribe.
+ * raw redis.pipeline(), which silently no-ops other-node commands); immediate
+ * snapshots execute on one hash key; a single global pub/sub channel, no ssubscribe.
  *
  * @module svelte-adapter-uws-extensions/redis/cursor/redis-io
  */
@@ -21,7 +20,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -100,8 +99,8 @@ export function createRedisIo({
 
 	/**
 	 * Coalesced HSET writes. Latest-wins per (topic, key). Drained on the
-	 * `snapshotIntervalMs` timer into a single `pipe.hset(topic, f1, v1, ...)`
-	 * per topic per tick. The broadcast/relay path queues entries here but
+	 * `snapshotIntervalMs` timer into one snapshot command per topic per tick.
+	 * The broadcast/relay path queues entries here but
 	 * does not await the write.
 	 * @type {Map<string, Map<string, { user: any, data: any, activation: number }>>}
 	 */
@@ -386,6 +385,7 @@ export function createRedisIo({
 	// slot has left never lands after a newer one.
 	/** @type {Set<string>} hash keys with a snapshot write in flight */
 	const writing = new Set();
+	const snapshotTopics = new WeakMap();
 	const writeSnapshots = coalescedByOwner(redis, {
 		key: hashKey,
 		commands(topic, out) {
@@ -400,19 +400,35 @@ export function createRedisIo({
 			const ts = wallEpoch();
 			const args = [];
 			for (const [field, entry] of entries) {
-				try { args.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts })); }
+				try { args.push(field, entry.activation ?? '', JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts })); }
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
 			}
 			if (args.length === 0) return;
 			writing.add(key);
-			out.push(['hset', key, ...args], ['expire', key, cursorTtl]);
+			const command = [evalCachedName(redis, SNAPSHOT_SCRIPT), 1, key, ERASE_FIELD, cursorTtl, ...args];
+			if (activationOf) snapshotTopics.set(command, topic);
+			out.push(command);
 		},
+		currentCommand: activationOf ? command => {
+			const topic = snapshotTopics.get(command);
+			let write = 5;
+			for (let read = 5; read < command.length; read += 3) {
+				const field = command[read];
+				const activation = command[read + 1];
+				if (activationOf(topic, field) !== activation) continue;
+				command[write++] = field;
+				command[write++] = activation;
+				command[write++] = command[read + 2];
+			}
+			command.length = write;
+			return write > 5;
+		} : null,
 		// A write that waited for its owner skips while the breaker is not
 		// healthy; the next flush decides on the values it left pending.
 		admit: b ? () => b.isHealthy : null,
 		onError(err) { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); },
 		onSettled(commands) {
-			for (const command of commands) if (command[0] === 'hset') writing.delete(command[1]);
+			for (const command of commands) writing.delete(command[2]);
 		},
 		onComplete(write) {
 			if (write.total > 0 && write.error === null) b?.success();
@@ -431,16 +447,15 @@ export function createRedisIo({
 
 	function queueSnapshot(topic, key, user, data) {
 		const activation = activationOf?.(topic, key);
+		if (activationOf && activation === undefined) return;
 		if (snapshotIntervalMs === 0) {
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			let value;
 			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 			try {
-				const pipe = redis.pipeline();
-				pipe.hset(hashKey(topic), key, value);
-				pipe.expire(hashKey(topic), cursorTtl);
-				pipe.exec().then(settleSnapshot, (err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
+				evalCached(redis, SNAPSHOT_SCRIPT, 1, hashKey(topic), ERASE_FIELD, cursorTtl, key, activation ?? '', value)
+					.then(() => b?.success(), (err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
 			} catch (err) {
 				inputDropped('redis_failure', 'snapshot_write');
 				b?.failure(err);
@@ -454,14 +469,6 @@ export function createRedisIo({
 			redisPending.set(topic, topicPending);
 		}
 		topicPending.set(key, { user, data, activation });
-	}
-
-	// A snapshot write fails when Redis refuses any of its commands, not only
-	// when the batch is rejected.
-	function settleSnapshot(results) {
-		const err = firstCommandError(results);
-		if (err) { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); }
-		else b?.success();
 	}
 
 	function hashKey(topic) {

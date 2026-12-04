@@ -2,6 +2,8 @@ import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ERASE_FIELD, ERASE_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
+import { execMultiSlot } from '../../src/shared/cluster.js';
+import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -103,6 +105,42 @@ describe('cursor erasure notifications', () => {
 		await vi.advanceTimersByTimeAsync(1001);
 		expect(await origin.list('room')).toEqual([]);
 		expect(await eraser.purgeUser(null, 'mover')).toBe(0);
+	});
+
+	it('withdraws a queued snapshot for an erased cursor and still writes the other cursors', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 100 });
+		trackers.push(tracker);
+		const platform = mockPlatform();
+		const mover = mockWs({ id: 'mover' }), other = mockWs({ id: 'other' });
+		await tracker.attach(mover, 'room', platform);
+		await tracker.attach(other, 'room', platform);
+		const { redis } = client;
+		const occupied = Promise.withResolvers();
+		const get = redis.get.bind(redis);
+		const waiting = vi.spyOn(redis, 'get').mockImplementation(async key => {
+			if (key === 'busy') await occupied.promise;
+			return get(key);
+		});
+		const pipelineWork = Array.from({ length: MAX_REDIS_INFLIGHT_BATCHES }, () => execMultiSlot(redis, [['get', 'busy']]));
+		try {
+			tracker.update(mover, 'room', { x: 1 }, platform);
+			tracker.update(other, 'room', { x: 2 }, platform);
+			await vi.advanceTimersByTimeAsync(100);
+			const hash = client.key('cursor:{room}');
+			const moverKey = platform.sent.find(frame => frame.ws === mover && frame.event === 'you').data.key;
+			expect(await redis.hgetall(hash)).toEqual({});
+			expect(await tracker.purgeUser(null, 'mover')).toBe(1);
+			occupied.resolve();
+			await Promise.all(pipelineWork);
+			await vi.advanceTimersByTimeAsync(10);
+			expect(await redis.hget(hash, moverKey)).toBeNull();
+			expect(await tracker.list('room')).toEqual([expect.objectContaining({ user: { id: 'other' }, data: { x: 2 } })]);
+		} finally {
+			occupied.resolve();
+			await Promise.all(pipelineWork);
+			waiting.mockRestore();
+		}
 	});
 
 	it('keeps a replacement occupant when a delayed receipt is retried', async () => {

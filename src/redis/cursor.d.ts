@@ -58,12 +58,12 @@ export interface RedisCursorOptions {
 	select?: (userData: any) => any;
 
 	/**
-	 * How often to flush coalesced cursor positions to Redis HSET, in ms.
+	 * How often to flush coalesced cursor positions to Redis, in ms.
 	 * The wire/relay path runs on the per-flush cadence (`topicThrottle`) and
-	 * does not wait for HSET; this timer only governs the Redis snapshot used
+	 * does not wait for storage. This timer only governs the Redis snapshot used
 	 * for new-joiner reconcile and cross-instance startup reconcile. 100ms
 	 * staleness on the reconcile path is fine for cursors.
-	 * 0 disables coalescing and reverts to per-flush HSET (legacy behavior).
+	 * 0 disables coalescing and stores a snapshot on every flush.
 	 * @default 100
 	 */
 	snapshotIntervalMs?: number;
