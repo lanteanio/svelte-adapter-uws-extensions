@@ -1349,7 +1349,7 @@ All methods are async (they hit Redis). The API otherwise matches the core plugi
 | `consume(ws, cost?)` | Attempt to consume tokens. `cost` must be a positive integer. |
 | `peek(ws, cost?)` | Read-only: the verdict a `consume(ws, cost)` **would** return - `{ allowed, remaining, resetMs }` - without spending, initializing the bucket, or moving the allowed/denied counters. |
 | `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant` |
-| `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate |
+| `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds within the safe timestamp range, or pass `undefined` for the default. |
 | `unban(key, tenant?)` | Remove the corresponding ban |
 | `clear(tenant?)` | Reset this budget/refill mode, optionally just one tenant |
 

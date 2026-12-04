@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8');
 const sources = {
 	'token-bucket-script.js': read('../../src/redis/token-bucket-script.js'),
-	'ratelimit.js': read('../../src/redis/ratelimit.js'),
 	'composite-ratelimit.js': read('../../src/redis/composite-ratelimit.js')
 };
 
@@ -20,5 +19,11 @@ describe('rate-limit expiries are whole milliseconds', () => {
 		for (const line of calls) {
 			expect(line).toMatch(/redis\.call\('pexpire', [^,]+, math\.ceil\(|redis\.pexpire\([^,]+, Math\.ceil\(/);
 		}
+	});
+
+	it('passes the checked, rounded ban lifetime to PEXPIRE', () => {
+		const source = read('../../src/redis/_ratelimit-key.js');
+		expect(source).toContain('local ttl = math.ceil(duration + 60000)');
+		expect(source).toContain("redis.call('pexpire', key, ttl)");
 	});
 });

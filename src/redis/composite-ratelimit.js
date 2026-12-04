@@ -46,7 +46,7 @@ import {
 	encodeEscapedKey,
 	assertAdminKeyGiven,
 	validateBanDuration,
-	assertBanSafeTimestamp
+	writeBan
 } from './_ratelimit-key.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
@@ -659,7 +659,7 @@ export function createCompositeRateLimit(client, options) {
 		/**
 		 * Clear one dimension bucket (admin op; rejects while the store is down).
 		 * @param {string} dimName
-		 * @param {string} key
+	 * @param {string | number | bigint | boolean | null} key
 		 * @param {string | null} [tenantId]
 		 */
 		async reset(dimName, key, tenantId) {
@@ -693,18 +693,7 @@ export function createCompositeRateLimit(client, options) {
 			assertAdminKeyGiven('redis composite ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, d.blockDuration || 60000, 'redis composite ratelimit');
 			const bk = adminDimBucketKey(tenantId, dimName, key, 'ban');
-			assertBanSafeTimestamp(dur, 'redis composite ratelimit');
-			await withBreaker(b, async () => {
-				// Seed points/resetAt alongside the ban (like the single-dim
-				// BAN_SCRIPT): a ban-only hash would hit the consume script's
-				// init branch, which re-seeds bannedUntil to 0 and erases the ban.
-				const vals = await redis.hmget(bk, 'points', 'resetAt');
-				const nowMs = wallEpoch();
-				const pts = vals && vals[0] != null ? vals[0] : String(d.points);
-				const rst = vals && vals[1] != null ? vals[1] : String(nowMs + d.interval);
-				await redis.hset(bk, 'points', pts, 'resetAt', rst, 'bannedUntil', String(nowMs + dur));
-				await redis.pexpire(bk, Math.ceil(dur + 60000));
-			});
+			await writeBan(redis, b, bk, dur, d.points, d.interval, 'redis composite ratelimit');
 		},
 
 		/**

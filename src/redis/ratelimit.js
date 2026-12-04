@@ -34,7 +34,7 @@ import {
 	customKeyPrincipal,
 	assertAdminKeyGiven,
 	validateBanDuration,
-	assertBanSafeTimestamp
+	writeBan
 } from './_ratelimit-key.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
@@ -323,27 +323,6 @@ const REFILL_MODES = {
 	sliding: { consume: SLIDING_SCRIPT, peek: SLIDING_PEEK_SCRIPT, infix: 'ratelimits:', floor: createSlidingFloor },
 	gcra: { consume: GCRA_SCRIPT, peek: GCRA_PEEK_SCRIPT, infix: 'ratelimitg:', floor: createGcraFloor }
 };
-
-const BAN_SCRIPT = `
-local key = KEYS[1]
-local duration = tonumber(ARGV[1])
-local defaultPoints = tonumber(ARGV[2])
-local defaultInterval = tonumber(ARGV[3])
-if duration == nil or defaultPoints == nil or defaultInterval == nil then
-  return redis.error_reply('BAN: duration/defaultPoints/defaultInterval must be numeric')
-end
-
-local rtime = redis.call('TIME')
-local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
-
-local vals = redis.call('hmget', key, 'points', 'resetAt')
-local pts = vals[1] or defaultPoints
-local rst = vals[2] or (now + defaultInterval)
-
-redis.call('hset', key, 'points', pts, 'resetAt', rst, 'bannedUntil', now + duration)
-redis.call('pexpire', key, math.ceil(duration + 60000))
-return 1
-`;
 
 /**
  * @typedef {Object} RedisRateLimitOptions
@@ -769,8 +748,7 @@ export function createRateLimit(client, options) {
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
 			const bk = adminBucketKey(key, tenantId, 'ban');
-			assertBanSafeTimestamp(dur, 'redis ratelimit');
-			await withBreaker(b, () => evalCached(redis, BAN_SCRIPT, 1, bk, dur, points, interval));
+			await writeBan(redis, b, bk, dur, points, interval, 'redis ratelimit');
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
 		},
 

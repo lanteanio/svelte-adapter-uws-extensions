@@ -15,6 +15,7 @@ import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
 import { createUpgradeBucket } from '../../../src/redis/upgrade-bucket.js';
 import { ratelimitIdentityContract } from '../../helpers/ratelimit-identity-contract.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
 function fakeWs(userData = {}) {
 	return { getUserData: () => userData };
@@ -148,6 +149,26 @@ describe('redis ratelimit (integration)', () => {
 	});
 
 	describe('BAN_SCRIPT and auto-ban', () => {
+		it('refuses an unsafe deadline on Redis without creating a bucket', async () => {
+			const limiter = createRateLimit(client, { points: 2, interval: 60000 });
+			const composite = createCompositeRateLimit(client, {
+				dimensions: {
+					account: { points: 2, interval: 60000, keyBy: ws => ws.getUserData().user },
+					ip: { points: 10, interval: 60000, keyBy: 'ip' }
+				}
+			});
+			const now = Date.now();
+			setRuntimeEnv({ clock: { wallEpoch: () => now - 60_000 } });
+			try {
+				const duration = Number.MAX_SAFE_INTEGER - now + 30_000;
+				await expect(limiter.ban('192.0.2.1', duration)).rejects.toThrow(RangeError);
+				await expect(composite.ban('account', 'alice', duration)).rejects.toThrow(RangeError);
+			} finally {
+				resetRuntimeEnv();
+			}
+			expect(await countBackendKeys(client, client.key('*ratelimit*'))).toBe(0);
+		});
+
 		it('blockDuration triggers ban once exhausted; resetMs reflects the ban window', async () => {
 			const limiter = createRateLimit(client, {
 				points: 1, interval: 60_000, blockDuration: 5000

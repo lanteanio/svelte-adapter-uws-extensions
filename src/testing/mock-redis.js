@@ -1950,6 +1950,9 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			const defaultInterval = Number(args[3]);
 			// BAN_SCRIPT clocks itself with redis.call('TIME'); mirror that.
 			const now = evalTimeNowMs();
+			if (duration > Number.MAX_SAFE_INTEGER - now || Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {
+				return 0;
+			}
 
 			if (!hashes.has(key)) hashes.set(key, new Map());
 			const h = hashes.get(key);

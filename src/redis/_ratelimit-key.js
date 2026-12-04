@@ -8,8 +8,42 @@
  * @module svelte-adapter-uws-extensions/redis/_ratelimit-key
  */
 
-import { describeKind } from '../shared/options.js';
 import { wallEpoch } from '../shared/runtime.js';
+import { describeKind } from '../shared/options.js';
+import { evalCached } from '../shared/eval-cached.js';
+import { withBreaker } from '../shared/breaker.js';
+
+function banDurationKind(value) {
+	if (value === null) return 'null';
+	if (value === undefined) return 'undefined';
+	const kind = typeof value;
+	return kind === 'object' ? 'an object' : 'a ' + kind;
+}
+
+const BAN_SCRIPT = `
+local key = KEYS[1]
+local duration = tonumber(ARGV[1])
+local defaultPoints = tonumber(ARGV[2])
+local defaultInterval = tonumber(ARGV[3])
+if duration == nil or defaultPoints == nil or defaultInterval == nil then
+  return redis.error_reply('BAN: duration/defaultPoints/defaultInterval must be numeric')
+end
+
+local rtime = redis.call('TIME')
+local now = tonumber(rtime[1]) * 1000 + math.floor(tonumber(rtime[2]) / 1000)
+local ttl = math.ceil(duration + 60000)
+if duration > 9007199254740991 - now or ttl > 9007199254740991 then
+  return 0
+end
+
+local vals = redis.call('hmget', key, 'points', 'resetAt')
+local pts = vals[1] or defaultPoints
+local rst = vals[2] or (now + defaultInterval)
+
+redis.call('hset', key, 'points', pts, 'resetAt', rst, 'bannedUntil', now + duration)
+redis.call('pexpire', key, ttl)
+return 1
+`;
 
 /**
  * Validate an explicit `ban()` duration before touching Redis or the breaker,
@@ -28,7 +62,7 @@ export function validateBanDuration(duration, defaultDuration, surface) {
 		if (typeof duration !== 'number') {
 			throw new TypeError(
 				`${surface}: ban duration must be a positive finite number ` +
-				`(pass undefined before tenantId to use the default) - got ${describeKind(duration)}`
+				`(pass undefined before tenantId to use the default) - got ${banDurationKind(duration)}`
 			);
 		}
 		if (!Number.isFinite(duration) || duration <= 0) {
@@ -48,16 +82,21 @@ export function validateBanDuration(duration, defaultDuration, surface) {
  * @param {number} dur
  * @param {string} surface
  */
-export function assertBanSafeTimestamp(dur, surface) {
+function assertBanSafeTimestamp(dur, surface) {
 	const epoch = wallEpoch();
 	if (
-		!Number.isFinite(epoch + dur) ||
-		epoch + dur > Number.MAX_SAFE_INTEGER ||
-		!Number.isFinite(dur + 60000) ||
+		dur > Number.MAX_SAFE_INTEGER - epoch ||
 		Math.ceil(dur + 60000) > Number.MAX_SAFE_INTEGER
 	) {
 		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 	}
+}
+
+/** Set a ban using the same Redis clock reading for validation and storage. */
+export async function writeBan(redis, breaker, key, duration, points, interval, surface) {
+	assertBanSafeTimestamp(duration, surface);
+	const result = await withBreaker(breaker, () => evalCached(redis, BAN_SCRIPT, 1, key, duration, points, interval));
+	if (result === 0) throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
 }
 
 /**

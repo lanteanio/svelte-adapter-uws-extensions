@@ -614,6 +614,28 @@ describe('redis ratelimit', () => {
 			// Should not throw
 		});
 
+		it('checks the ban deadline against the clock used by Redis', async () => {
+			const start = 1_800_000_000_000;
+			let time = start;
+			setRuntimeEnv({ clock: { wallEpoch: () => time } });
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const guarded = createRateLimit(client, { points: 2, interval: 60000, breaker });
+			const ws = mockWs({ ip: '192.0.2.1' });
+			const run = client.redis.eval.bind(client.redis);
+			vi.spyOn(client.redis, 'eval').mockImplementation((...args) => {
+				time = start + 1000;
+				return run(...args);
+			});
+			try {
+				await expect(guarded.ban('192.0.2.1', Number.MAX_SAFE_INTEGER - start - 500))
+					.rejects.toThrow('ban duration exceeds the safe timestamp range');
+				expect(client._hashes.size).toBe(0);
+				await expect(guarded.consume(ws)).resolves.toMatchObject({ allowed: true, remaining: 1 });
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
 		it('ban validates duration as a finite positive number within safe timestamp range before touching Redis or breaker', async () => {
 			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
 			const guarded = createRateLimit(client, { points: 2, interval: 60000, blockDuration: 5000, breaker });
