@@ -241,8 +241,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 			if (canStripLuaHeader(head, rest, head.includes('Error compiling '), false, safeRest)) {
 				return head + safeRest;
 			}
-		} else if (url.includes(', on @')) {
-			const frame = /^((?:[\w.]*Error: )?[A-Z][A-Z0-9_]+ (?:@?[A-Za-z0-9_]+:\d+: )?)([^\r\n]*?)( script: [A-Za-z0-9_.-]+, on @[A-Za-z0-9_]+:\d+\.)(?=$|\r?\n)/.exec(url);
+		} else if (url.includes(' on @')) {
+			const frame = /^((?:[\w.]*Error: )?[A-Z][A-Z0-9_]+ (?:@?[A-Za-z0-9_]+:\d+: )?)([^\r\n]*?)( script: (?:[A-Za-z0-9_.-]+, )?on @[A-Za-z0-9_]+:\d+\.)(?=$|\r?\n)/.exec(url);
 			if (frame) {
 				const head = frame[1];
 				const detail = frame[2];
@@ -900,7 +900,7 @@ function canSplitLuaTrailer(head, detail, trailer, tail, safeTail, safeDetail) {
 function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetail, unescapeSlashes) {
 	const { scan, controlCount } = buildScan(detail, unescapeSlashes);
 	const selfContainedJson = unescapeSlashes && tail.length === 0 && isValidJsonContainer(detail) &&
-		safeDetail !== detail && /^ script: [\da-f]{40}, on @/i.test(trailer);
+		safeDetail !== detail && /^ script: (?:[\da-f]{40}, )?on @/i.test(trailer);
 	const detailRootSocket = scan[0] === '/' && !(scan[1] === '/' && !(controlCount !== null && controlCount[1] > controlCount[0]));
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
@@ -962,7 +962,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 				// characters cannot fuse a trailing secret into the hostname.
 				const rawAt = detail.lastIndexOf('@');
 				const host = rawAt === -1 ? '' : detail.slice(rawAt + 1);
-				if (!/^ script: [\da-f]{40}, on @/i.test(trailer) || !isValidProseHost(host, { allowPort: true, allowSingleLabel: false, allowIpv6: true, allowTrailingPunct: false, allowLocalhost: true })) {
+				if (!/^ script: (?:[\da-f]{40}, )?on @/i.test(trailer) || !isValidProseHost(host, { allowPort: true, allowSingleLabel: false, allowIpv6: true, allowTrailingPunct: false, allowLocalhost: true })) {
 					return false;
 				}
 			}

@@ -307,6 +307,12 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 		'ReplyError: ERR @mylib:12: bad argument',
 		`ERR wrong number of arguments for 'set' command script: ${sha}, on @user_script:1.`,
 		`ReplyError: ERR wrong number of arguments for 'set' command script: ${sha}, on @user_script:1.`,
+		`ERR user_script:1: exhausted allocation script: ${sha}, on @user_script:1.`,
+		`ERR value is not an integer or out of range script: ${sha}, on @user_script:1.`,
+		'ERR user_script:1: exhausted allocation script: on @user_script:1.',
+		'ERR value is not an integer or out of range script: on @user_script:1.',
+		'ReplyError: ERR user_script:1: exhausted allocation script: on @user_script:1.',
+		'ReplyError: ERR value is not an integer or out of range script: on @user_script:1.',
 		`WRONGTYPE Operation against a key holding the wrong kind of value script: ${sha}, on @user_script:1.`,
 		`ReplyError: WRONGTYPE Operation against a key holding the wrong kind of value script: ${sha}, on @user_script:1.`,
 		`NOPERM this user has no permissions to run the 'set' command script: my_fn, on @user_function:3.`,
@@ -323,6 +329,15 @@ it('preserves Redis Lua source locations while scrubbing credentials inside the 
 	}
 	const fnWithCred = redactConnectionUrl('ReplyError: ERR @mylib:12: connect redis://worker:credential@cache.internal/0 script: my_fn, on @mylib:12.');
 	expect(fnWithCred).toBe('ReplyError: ERR @mylib:12: connect redis://worker:***@cache.internal/0 script: my_fn, on @mylib:12.');
+	expect(redactConnectionUrl('ERR user_script:1: connect redis://worker:credential@cache.internal/0 script: on @user_script:1.'))
+		.toBe('ERR user_script:1: connect redis://worker:***@cache.internal/0 script: on @user_script:1.');
+	expect(redactConnectionUrl('ERR connect worker:credential@cache.internal script: on @user_script:1.'))
+		.toBe('ERR connect worker:***@cache.internal script: on @user_script:1.');
+	expect(redactConnectionUrl('ERR user_script:1: {"dsn":"redis:\\/\\/user:credential@host"} script: on @user_script:1.'))
+		.toBe('ERR user_script:1: {"dsn":"redis://user:***@host"} script: on @user_script:1.');
+	expect(redactConnectionUrl('ERR redis://app:credential script: on @user_script:1.')).not.toContain('credential');
+	expect(redactConnectionUrl('ERR worker:credential script: on @user_script:1.')).not.toContain('credential');
+	expect(redactConnectionUrl('ERR user_script:1: ?password=credential script: on @user_script:1.')).not.toContain('credential');
 	const jsonDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/user:credential@host"} script: ${sha}, on @user_script:1.`;
 	expect(redactConnectionUrl(jsonDetail)).toBe(`ERR user_script:1: {"dsn":"redis://user:***@host"} script: ${sha}, on @user_script:1.`);
 	const jsonQueryDetail = `ERR user_script:1: {"dsn":"redis:\\/\\/host\\/0?password=credential"} script: ${sha}, on @user_script:1.`;
