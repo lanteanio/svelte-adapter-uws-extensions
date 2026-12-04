@@ -466,15 +466,20 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('renews the coverage when a store without forgetIdentity slides a session', async () => {
-			for (const slideIt of [(legacy) => legacy.touch('old'), (legacy) => legacy.get('old')]) {
-				const legacy = createDistributedSession(getClient(), { refreshOnGet: true, ttlMs: 300 });
-				await legacy.set('old', owner('ta', '42'));
-				await getClient().redis.del(coverageKey());
-				// Less than ttlMs of the coverage this store knows of is left.
-				await new Promise((resolve) => setTimeout(resolve, 200));
-				await slideIt(legacy);
-				expect(await getClient().redis.pttl(coverageKey())).toBeGreaterThan(300);
-			}
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			try {
+				for (const slideIt of [(legacy) => legacy.touch('old'), (legacy) => legacy.get('old')]) {
+					const legacy = createDistributedSession(getClient(), { refreshOnGet: true, ttlMs });
+					await legacy.set('old', owner('ta', '42'));
+					await getClient().redis.del(coverageKey());
+					elapsed += 25_000;
+					expect(await slideIt(legacy)).toBeTruthy();
+					expect(await getClient().redis.pttl(coverageKey())).toBeGreaterThan(ttlMs);
+				}
+			} finally { resetRuntimeEnv(); }
 		});
 
 		it('sends a legacy write only once its coverage holds', async () => {
