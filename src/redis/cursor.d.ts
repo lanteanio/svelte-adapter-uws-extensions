@@ -298,9 +298,8 @@ export interface RedisCursorTracker {
 	 * Record a subscriber's viewport. Malformed rectangles are ignored; zoom
 	 * defaults to 1. A closed socket records nothing. Each subscriber keeps at
 	 * most `maxTopics` rects; a report for a new room at capacity replaces the
-	 * oldest. The rect is released when the connection detaches from the room
-	 * or closes, and when a later frame for the room finds its subscription
-	 * gone.
+	 * oldest. Unsubscribing from the room or its cursor tap releases the rect
+	 * immediately. Detach and socket close also release the corresponding rects.
 	 */
 	viewport(ws: any, topic: string, rect: { x: number; y: number; w: number; h: number; zoom?: number }): void;
 	/** Last reported viewport, or null if this subscriber has not reported one. */

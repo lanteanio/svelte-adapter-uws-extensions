@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { runSim } from 'svelte-adapter-uws/sim';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
@@ -191,6 +192,41 @@ describe('viewport reports per connection', () => {
 		cursor.viewport(ws, 'b', rect);
 		expect(walksFor(cursor, platform, 'b')).toBe(1);
 		expect(cursor.stats().viewportsReported).toBe(1);
+	});
+});
+
+describe('viewport reports on the adapter subscription lifecycle', () => {
+	it('releases reports immediately on wire room removal, platform tap removal, and socket close', async () => {
+		const cursor = createCursor(mockRedisClient('viewport-release-sim:'), { ...options, viewport: true });
+		trackers.push(cursor);
+		await runSim({
+			handler: { subscribe: () => true },
+			async scenario(api) {
+				const client = api.connect();
+				await api.advance();
+				const ws = client.serverWs;
+				const { platform } = api.server;
+				await platform.subscribe(ws, 'room');
+				await cursor.attach(ws, 'tap-room', platform);
+				for (const topic of ['room', 'tap-room', 'other']) cursor.viewport(ws, topic, rect);
+				expect(cursor.stats().viewportsReported).toBe(1);
+
+				client.unsubscribe('room');
+				await api.advance();
+				expect(ws.isSubscribed('room')).toBe(false);
+				expect(cursor.viewportFor(ws, 'room')).toBeNull();
+				expect(cursor.viewportFor(ws, 'tap-room')).toEqual({ ...rect, zoom: 1 });
+
+				platform.unsubscribe(ws, '__cursor:tap-room');
+				expect(cursor.viewportFor(ws, 'tap-room')).toBeNull();
+				expect(cursor.viewportFor(ws, 'other')).toEqual({ ...rect, zoom: 1 });
+
+				client.close();
+				await api.advance();
+				expect(cursor.viewportFor(ws, 'other')).toBeNull();
+				expect(cursor.stats().viewportsReported).toBe(0);
+			}
+		});
 	});
 });
 

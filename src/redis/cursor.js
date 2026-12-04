@@ -61,6 +61,7 @@ import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/e
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { addWsSubscription, removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
+import { isSubscriptionSettled, observeSubscriptionRemovals } from 'svelte-adapter-uws/subscriptions';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { ERASE_FIELD } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
@@ -375,7 +376,7 @@ export function createCursor(client, options = {}) {
 	 * It keeps the connection's identity and relay interest while it watches,
 	 * kept separate from `topics` (which tracks join announcement). It is not
 	 * the authority for client frames: that is the live native tap.
-	 * @type {Map<any, { key: string, user: any, topics: Set<string>, member: Set<string> }>}
+	 * @type {Map<any, { key: string, user: any, topics: Set<string>, member: Set<string>, stopViewportWatch?: (() => void) | null }>}
 	 */
 	const wsState = new Map();
 	const topicMembers = new Map();
@@ -468,7 +469,7 @@ export function createCursor(client, options = {}) {
 	/**
 	 * Release this connection's viewport report for one room or (no `topic`)
 	 * for every room, with the reporter count each report holds.
-	 * @param {{ key: string }} state
+	 * @param {{ key: string, stopViewportWatch?: (() => void) | null }} state
 	 * @param {string} [topic]
 	 */
 	function dropViewport(state, topic) {
@@ -476,10 +477,14 @@ export function createCursor(client, options = {}) {
 		if (byTopic === undefined) return;
 		if (topic === undefined) {
 			for (const name of byTopic.keys()) dropReporter(name);
-			subViewport.delete(state.key);
+			byTopic.clear();
 		} else if (byTopic.delete(topic)) {
 			dropReporter(topic);
-			if (byTopic.size === 0) subViewport.delete(state.key);
+		}
+		if (byTopic.size === 0) {
+			subViewport.delete(state.key);
+			state.stopViewportWatch?.();
+			state.stopViewportWatch = null;
 		}
 	}
 
@@ -647,9 +652,8 @@ export function createCursor(client, options = {}) {
 	 * `cursor-viewport` frame. Outer key is the subscriber's `wsState` key
 	 * (`instanceId:counter`); inner key is the topic. Read by the per-subscriber
 	 * walk, which never culls a subscriber that has not reported a rect (a
-	 * non-reporter is whole-board). A rect goes with its room (`detach`, a
-	 * withdrawn tap found by the next frame for the room, `remove()` of the
-	 * topic) or with the subscriber (`remove()` on close, `clear()`,
+	 * non-reporter is whole-board). A rect goes with its room (`detach`, an
+	 * unsubscribed room or tap, or `remove()` of the topic) or with the subscriber (`remove()` on close, `clear()`,
 	 * `destroy()`), never by topic eviction or an empty topic. A `wsState`
 	 * record that still owns a rect is kept, so its key stays reachable.
 	 * @type {Map<string, Map<string, { x: number, y: number, w: number, h: number, zoom: number }>>}
@@ -1657,16 +1661,24 @@ export function createCursor(client, options = {}) {
 			const zoom = rect.zoom === undefined ? 1 : rect.zoom;
 			if (![x, y, w, h, zoom].every((n) => typeof n === 'number' && Number.isFinite(n))) return;
 			if (w <= 0 || h <= 0 || zoom <= 0) return;
-			// A closed socket records nothing, as in the adapter. A report from
-			// code that awaited past the close would otherwise recreate the
-			// per-socket record and a reporter count that only connection
-			// eviction frees. The adapter settles a connection's subscription
-			// registry only in its close path, which runs once the socket
-			// throws on native calls, so this check covers the settled case.
-			if (socketClosed(ws)) return;
+			if (isSubscriptionSettled(ws)) return;
 			const state = getWsState(ws);
 			let byTopic = subViewport.get(state.key);
-			if (!byTopic) { byTopic = new Map(); subViewport.set(state.key, byTopic); }
+			if (!byTopic) {
+				state.stopViewportWatch = observeSubscriptionRemovals(ws, (removed) => {
+					const room = removed?.startsWith('__cursor:') ? removed.slice('__cursor:'.length) : removed;
+					dropViewport(state, room ?? undefined);
+					dropWsStateIfIdle(ws, state);
+				});
+				// A select callback that closed the socket ran before the observer
+				// was installed. An open socket without a registry can still report.
+				if (!state.stopViewportWatch && isSubscriptionSettled(ws)) {
+					dropWsStateIfIdle(ws, state);
+					return;
+				}
+				byTopic = new Map();
+				subViewport.set(state.key, byTopic);
+			}
 			// First rect this subscriber reports for the topic flips it onto the
 			// per-subscriber walk; a re-report of an existing topic does not.
 			if (!byTopic.has(topic)) {
@@ -1685,8 +1697,8 @@ export function createCursor(client, options = {}) {
 
 		/**
 		 * The last viewport rect this subscriber reported for a topic, or `null`
-		 * if it never reported one. Read by the per-subscriber walk; does not
-		 * create `wsState`.
+		 * if it never reported one or the report was released. Read by the
+		 * per-subscriber walk, without creating per-socket state.
 		 * @param {any} ws
 		 * @param {string} topic
 		 * @returns {{ x: number, y: number, w: number, h: number, zoom: number } | null}
@@ -1831,9 +1843,9 @@ export function createCursor(client, options = {}) {
 			dirtyTopics.clear();
 			topics.clear();
 			topicFlush.clear();
+			for (const state of wsState.values()) dropViewport(state);
 			wsState.clear();
 			clearWatchers();
-			subViewport.clear();
 			topicReporters.clear();
 			activeTopics.clear();
 			resetPending();
@@ -1854,7 +1866,7 @@ export function createCursor(client, options = {}) {
 			clearRemoveBuffer();
 			dirtyTopics.clear();
 			topicFlush.clear();
-			subViewport.clear();
+			for (const state of wsState.values()) dropViewport(state);
 			topicReporters.clear();
 		},
 
