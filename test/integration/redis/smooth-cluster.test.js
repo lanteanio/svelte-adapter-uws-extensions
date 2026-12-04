@@ -301,17 +301,22 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(rb.broadcasts.map((f) => f.data.data)).toEqual(['live']);
 	});
 
-	it('fences the output of this instance\'s earlier tenure across connections', async () => {
+	it('continues a named live tenure and fences it after the same instance starts a new one', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
 		const ra = recorder(a);
 		const rb = recorder(b);
 		await warmup(a, b, ra, rb);
 		const T = '__smooth:room:self';
-		const first = await a.acquireOwner(T);
-		await a.releaseOwner(T, first.epoch);
-		const second = await a.acquireOwner(T);
+		const first = await a.acquireOwner(T, null);
+		const continued = await a.acquireOwner(T, first.epoch);
+		expect(continued.epoch).toBe(first.epoch);
+		expect(continued.leaseMs).toBeLessThanOrEqual(first.leaseMs);
+		expect(await b.acquireOwner(T, first.epoch)).toBeNull();
+		const second = await a.acquireOwner(T, null);
 		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+		expect(await a.renewOwner(T, first.epoch)).toBeNull();
+		expect(await a.releaseOwner(T, first.epoch)).toBe(false);
 		a.relayBroadcast(T, 'update', { key: 'k', data: 'old' }, undefined, 9, first.epoch);
 		a.relayBroadcast(T, 'update', { key: 'k', data: 'new' }, undefined, 0, second.epoch);
 		await a.writeSnapshot(T, [{ key: 'p', state: 'new' }], second.epoch);

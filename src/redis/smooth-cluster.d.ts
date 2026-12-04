@@ -91,15 +91,15 @@ export interface SmoothCluster {
 	/** Tell the owner a client left so it drops the surrogate and broadcasts the removal. */
 	relayLeave(wireTopic: string, identity: string, originInstance: string): void;
 	/**
-	 * Become (or stay) the topic's tick owner. Resolves a lease when this
-	 * instance holds it: while the caller still holds its tenure, the same
-	 * epoch with the time left on the lease, which an acquisition does not
-	 * extend; otherwise a new tenure under an epoch greater than every earlier
-	 * one of the topic. Resolves null when another instance holds it, or when
-	 * the reply arrives after the caller would discard it. Rejects on a Redis
-	 * error, which never grants ownership.
+	 * Become (or stay) the topic's tick owner. Pass the held epoch, or `null`
+	 * when the caller holds no tenure. A matching live lease continues under
+	 * the same epoch with the time left on the lease. A new tenure gets a
+	 * greater epoch even when this instance's old lease is still live.
+	 * Without `heldEpoch`, the coordinator infers whether a tenure is held.
+	 * Resolves null when another instance holds the lease or the reply arrives
+	 * too late. Rejects on a Redis error, which never grants ownership.
 	 */
-	acquireOwner(wireTopic: string): Promise<SmoothOwnershipLease | null>;
+	acquireOwner(wireTopic: string, heldEpoch?: SmoothOwnershipEpoch | null): Promise<SmoothOwnershipLease | null>;
 	/**
 	 * Extend this instance's live tenure `epoch`. Resolves the same epoch when
 	 * it was still live, null when it expired or was replaced; an expired lease

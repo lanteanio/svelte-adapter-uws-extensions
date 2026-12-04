@@ -307,21 +307,14 @@ export function createSmoothCluster(client, options = {}) {
 	// already outlives the caller's deadline by the round trip; the 2% margin
 	// covers the two clocks running at slightly different rates.
 	const grantedLeaseMs = leaseMs - Math.floor(leaseMs / 50);
-	// Realtime starts a new tenure whenever its record does not hold one, but it
-	// does not tell the coordinator when a tenure ends locally: a demotion (its
-	// deadline passed, a renewal failed or came back late) releases nothing, and
-	// neither does forgetting a demoted record. This instance's lease can then
-	// still be live in Redis. `held` mirrors the caller's view: the epoch of the
-	// tenure it may still hold and when that tenure ends at the latest. A tenure
-	// counts as held from its grant until `holdMarginMs` before the deadline the
-	// caller computed, so wherever the two views disagree the coordinator has
-	// already let go: an acquisition for a tenure that is not held gets a new
-	// epoch instead of reusing one whose sequence receivers have seen.
+	// Realtime names the epoch it still holds, or passes null after its local
+	// tenure ended. Only callers that omit the epoch need the earlier deadline:
+	// their Redis lease can outlive a local demotion the coordinator never saw.
 	const holdMarginMs = Math.floor(leaseMs / 10);
-	/** @type {Map<string, { epoch: string, deadline: number }>} */
+	/** @type {Map<string, { epoch: string, deadline: number, margin: number }>} */
 	const held = new Map();
 	/** The epoch of the tenure the caller may still hold on `topic` at `at`, or ''. */
-	function heldEpoch(topic, at) {
+	function heldTenureEpoch(topic, at) {
 		const tenure = held.get(topic);
 		if (tenure === undefined) return '';
 		if (at < tenure.deadline) return tenure.epoch;
@@ -889,48 +882,67 @@ export function createSmoothCluster(client, options = {}) {
 		/**
 		 * Become (or stay) the topic's tick owner. Resolves `{ epoch, leaseMs }`
 		 * when this instance holds the lease, null when another instance does.
-		 * While the caller still holds its tenure, the tenure continues: the same
-		 * epoch and the time left on the lease, which an acquisition does not
-		 * extend. Otherwise the caller gets a new tenure under an epoch greater
-		 * than every earlier one of the topic, replacing a lease this instance
-		 * left behind. Rejects on a Redis error, which never grants ownership.
+		 * The caller passes its held epoch or null when it has none. A matching
+		 * live lease continues without extension; otherwise a new epoch replaces
+		 * any lease this instance left behind. With no second argument, the
+		 * coordinator infers whether the caller still holds its tenure.
+		 * Rejects on a Redis error, which never grants ownership.
 		 * @param {string} wireTopic
+		 * @param {string | null} [heldEpoch]
 		 * @returns {Promise<{ epoch: string, leaseMs: number } | null>}
 		 */
-		async acquireOwner(wireTopic) {
+		async acquireOwner(wireTopic, heldEpoch) {
 			if (destroyed) return null;
 			const topic = leaseTopicOf(wireTopic);
 			const started = monotonicNow();
-			const keep = heldEpoch(topic, started);
+			const explicit = heldEpoch !== undefined;
+			const keep = explicit ? (isEpoch(heldEpoch) ? heldEpoch : '') : heldTenureEpoch(topic, started);
+			const previous = held.get(topic);
 			let reply;
 			try {
 				reply = await evalCached(redis, SMOOTH_ACQUIRE_SCRIPT, 2,
 					leaseKey(topic), epochKey(topic), instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, keep);
 			} catch (err) {
-				held.delete(topic);
+				if (held.get(topic) === previous) held.delete(topic);
 				leaseFailed('acquireOwner', err);
 				throw err;
 			}
 			leaseFailing = false;
-			if (!Array.isArray(reply)) { held.delete(topic); return null; }
+			const tenure = held.get(topic);
+			if (!Array.isArray(reply)) {
+				if (tenure === previous) held.delete(topic);
+				return null;
+			}
 			const epoch = String(reply[0]);
 			const left = Number(reply[1]);
 			if (!isEpoch(epoch) || !Number.isSafeInteger(left) || left < 1) {
-				held.delete(topic);
+				if (tenure === previous) held.delete(topic);
 				throw new Error('smooth cluster: the acquire script answered a malformed lease');
 			}
+			// An older reply must not replace a grant the caller already received.
+			if (tenure && (epoch.length < tenure.epoch.length || (epoch.length === tenure.epoch.length && epoch < tenure.epoch))) return null;
 			// The guarantee keeps the same 2% margin as a full grant.
 			const guaranteed = left - Math.floor(left / 50);
-			// The caller measures this grant from the same moment as `started`
-			// and discards it once `started + guaranteed` has passed, without
-			// releasing anything: a grant whose reply comes back that late (it
-			// sat in the offline queue) is handed back here instead.
-			const deadline = started + guaranteed - holdMarginMs;
 			const now = monotonicNow();
+			if (explicit) {
+				let deadline = started + guaranteed;
+				// A repeating sync can get less time back than its current grant,
+				// including a renewal that completed while this request was pending.
+				if (tenure?.epoch === epoch) deadline = Math.max(deadline, tenure.deadline);
+				if (destroyed || now >= deadline || (previous?.epoch === epoch && tenure?.epoch !== epoch)) {
+					handBack(topic, epoch);
+					return null;
+				}
+				if (held.size >= MAX_HELD_SWEEP && tenure === undefined) pruneHeld(now);
+				held.set(topic, { epoch, deadline, margin: 0 });
+				return { epoch, leaseMs: guaranteed };
+			}
+			// Older callers do not name a tenure, so keep the early cutoff and
+			// hand back a lease whose reply sat too long in the command queue.
+			const deadline = started + guaranteed - holdMarginMs;
 			if (epoch === keep) {
 				// A continuing tenure must also reach the caller before the
 				// deadline it already holds, or the caller has demoted.
-				const tenure = held.get(topic);
 				if (destroyed || tenure === undefined || tenure.epoch !== epoch || now >= tenure.deadline || now >= deadline) {
 					handBack(topic, epoch);
 					return null;
@@ -943,7 +955,7 @@ export function createSmoothCluster(client, options = {}) {
 				return null;
 			}
 			if (held.size >= MAX_HELD_SWEEP) pruneHeld(now);
-			held.set(topic, { epoch, deadline });
+			held.set(topic, { epoch, deadline, margin: holdMarginMs });
 			return { epoch, leaseMs: guaranteed };
 		},
 
@@ -962,7 +974,7 @@ export function createSmoothCluster(client, options = {}) {
 			if (!isEpoch(epoch)) { reportMissingEpoch('renewOwner'); return null; }
 			const topic = leaseTopicOf(wireTopic);
 			const started = monotonicNow();
-			if (heldEpoch(topic, started) !== epoch) {
+			if (heldTenureEpoch(topic, started) !== epoch) {
 				handBack(topic, epoch);
 				return null;
 			}
@@ -985,7 +997,7 @@ export function createSmoothCluster(client, options = {}) {
 				handBack(topic, epoch);
 				return null;
 			}
-			tenure.deadline = started + grantedLeaseMs - holdMarginMs;
+			tenure.deadline = Math.max(tenure.deadline, started + grantedLeaseMs - tenure.margin);
 			return { epoch, leaseMs: grantedLeaseMs };
 		},
 

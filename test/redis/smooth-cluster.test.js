@@ -600,6 +600,81 @@ describe('createSmoothCluster tenure tracking', () => {
 		expect(await client.redis.pttl(leaseKey())).toBe(10000);
 	});
 
+	it('continues only its own live lease when the caller names the held epoch', async () => {
+		const first = await a.acquireOwner(T, null);
+		clock.advance(9000); // still inside the caller's 9800 ms guarantee
+		expect(await a.acquireOwner(T, first.epoch)).toEqual({ epoch: first.epoch, leaseMs: 980 });
+		expect(await client.redis.pttl(leaseKey())).toBe(1000);
+		expect(await b.acquireOwner(T, first.epoch)).toBeNull();
+		expect(await a.renewOwner(T, first.epoch)).toEqual({ epoch: first.epoch, leaseMs: 9800 });
+	});
+
+	it('replaces its live lease when the caller has no local tenure or names a different one', async () => {
+		const first = await a.acquireOwner(T, null);
+		clock.advance(1000);
+		const second = await a.acquireOwner(T, null);
+		expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
+		expect(second.leaseMs).toBe(9800);
+		const third = await a.acquireOwner(T, first.epoch);
+		expect(epochOrder(third.epoch, second.epoch)).toBeGreaterThan(0);
+		expect(await a.renewOwner(T, second.epoch)).toBeNull();
+		expect(await a.renewOwner(T, third.epoch)).toEqual({ epoch: third.epoch, leaseMs: 9800 });
+	});
+
+	it('preserves a newer renewal when a continuing acquisition reports less time', async () => {
+		const first = await a.acquireOwner(T, null);
+		clock.advance(1000);
+		const run = client.redis.eval.bind(client.redis);
+		let deliver;
+		const delayed = new Promise((resolve) => { deliver = resolve; });
+		vi.spyOn(client.redis, 'eval').mockImplementationOnce(async (...args) => {
+			const reply = await run(...args);
+			await delayed;
+			return reply;
+		});
+		const pending = a.acquireOwner(T, first.epoch);
+		clock.advance(1000);
+		expect(await a.renewOwner(T, first.epoch)).toEqual({ epoch: first.epoch, leaseMs: 9800 });
+		deliver();
+		expect(await pending).toEqual({ epoch: first.epoch, leaseMs: 8820 });
+		clock.advance(9000);
+		expect(await a.renewOwner(T, first.epoch)).toEqual({ epoch: first.epoch, leaseMs: 9800 });
+	});
+
+	it('does not re-adopt a named lease released while its reply was in flight', async () => {
+		const first = await a.acquireOwner(T, null);
+		const run = client.redis.eval.bind(client.redis);
+		let deliver;
+		const delayed = new Promise((resolve) => { deliver = resolve; });
+		vi.spyOn(client.redis, 'eval').mockImplementationOnce(async (...args) => {
+			const reply = await run(...args);
+			await delayed;
+			return reply;
+		});
+		const pending = a.acquireOwner(T, first.epoch);
+		expect(await a.releaseOwner(T, first.epoch)).toBe(true);
+		deliver();
+		expect(await pending).toBeNull();
+		expect(await b.acquireOwner(T, null)).not.toBeNull();
+	});
+
+	it('does not overwrite a newer tenure when an earlier acquisition returns late', async () => {
+		const first = await a.acquireOwner(T, null);
+		const run = client.redis.eval.bind(client.redis);
+		let deliver;
+		const delayed = new Promise((resolve) => { deliver = resolve; });
+		vi.spyOn(client.redis, 'eval').mockImplementationOnce(async (...args) => {
+			const reply = await run(...args);
+			await delayed;
+			return reply;
+		});
+		const pending = a.acquireOwner(T, first.epoch);
+		const next = await a.acquireOwner(T, null);
+		deliver();
+		expect(await pending).toBeNull();
+		expect(await a.renewOwner(T, next.epoch)).toEqual({ epoch: next.epoch, leaseMs: 9800 });
+	});
+
 	it('gives a new, greater epoch to an acquisition after the held tenure ran out, replacing this instance\'s live lease', async () => {
 		const first = await a.acquireOwner(T);
 		clock.advance(9000); // past the tenure (9800 ms less the 1000 ms margin), inside the 10000 ms lease
