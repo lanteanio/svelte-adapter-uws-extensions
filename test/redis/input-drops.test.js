@@ -117,7 +117,7 @@ describe('bounded corruption and drop diagnostics through Redis stores', () => {
 		it(`cursor snapshot writes report per-command refusal with interval ${snapshotIntervalMs}`, async () => {
 			const { client, cursor, platform, ws, metrics } = setup({ snapshotIntervalMs });
 			await cursor.attach(ws, 'board', platform);
-			vi.spyOn(client.redis, 'hset').mockRejectedValue(privateError());
+			vi.spyOn(client.redis, 'eval').mockRejectedValue(privateError());
 			for (let i = 0; i < 2; i++) {
 				cursor.update(ws, 'board', { x: i }, platform);
 				await vi.waitFor(() => expect(count(metrics, 'cursor', 'redis_failure', 'snapshot_write')).toBe(i + 1));

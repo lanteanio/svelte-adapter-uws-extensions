@@ -155,7 +155,7 @@ describe('cursor relay recovery', () => {
 				if (first) { first = false; sub.subscribe = async () => { throw new Error('unavailable'); }; }
 				return sub;
 			};
-			vi.spyOn(client.redis, 'hset').mockRejectedValueOnce(new Error('unavailable'));
+			vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('unavailable'));
 		}
 		cursor.update(mockWs({ id: 'local' }), 'board', { x: 3 }, platform);
 		await flush();
@@ -173,7 +173,7 @@ describe('cursor relay recovery', () => {
 		await vi.advanceTimersByTimeAsync(21);
 		await client.redis.del(client.key('cursor:{board}'));
 		const read = vi.spyOn(client.redis, 'hgetall');
-		const write = vi.spyOn(client.redis, 'hset').mockRejectedValueOnce(new Error('unavailable'));
+		const write = vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('unavailable'));
 		reconnect();
 		await flush();
 		expect(read).toHaveBeenCalled();

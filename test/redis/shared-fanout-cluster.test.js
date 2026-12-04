@@ -219,7 +219,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			expect(platform.publishedWire[0].options).toEqual({ relay: false, compress: true });
 		});
 
-		it('hands a stateful codec named by a wire envelope to the platform as registered', async () => {
+		it('delivers relayed data as JSON when the named codec requires connection state', async () => {
 			const client = mockRedisClient();
 			const platform = wirePlatform();
 			const bus = createPubSubBus(client);
@@ -232,8 +232,10 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 				topic: 'room', event: 'update', data: { x: 1 }
 			}));
 
-			expect(platform.publishedWire).toHaveLength(1);
-			expect(platform.publishedWire[0].wire).toBe(codec);
+			expect(platform.registeredCodecs).toContain(codec);
+			expect(platform.publishedWire).toHaveLength(0);
+			expect(platform.published).toHaveLength(1);
+			expect(platform.published[0]).toMatchObject({ topic: 'room', event: 'update', data: { x: 1 } });
 		});
 
 		it('falls back to a JSON publish when the codec is not registered on this instance', async () => {
