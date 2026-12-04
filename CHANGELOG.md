@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Redis single and composite rate limiters validate ban deadlines inside the same atomic operation that stores them, using the Redis clock.
+- Redis dead-letter `add()` resolves `null` when a new capture's `failedAt` is already outside the configured `ttlMs` window. Any tenant index keys rebuilt while handling the dropped capture retain the queue's expiry.
 
 - CRDT resync rounds now broadcast the final merged document state once when any responding peer differed, and schedule a follow-up push when a delayed or re-sent resync reply merges into a state that differs from what the peer sent. Previously, edits published while both relay subscribers were offline succeeded at Redis without marking the topic unrelayed, so peers whose resync ran first never received those edits.
 - Redis cursor erasure cancels pending local and peer moves. Redis checks each snapshot's activation against the erasure receipt before storing it, so a delayed write from another worker cannot restore an erased cursor. A failure during discovery, durable removal or relay rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. A retry on any worker resumes pending notifications without retaining cursor data.

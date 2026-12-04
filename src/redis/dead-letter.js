@@ -261,7 +261,13 @@ end
 local failedAt = tonumber(ARGV[2])
 if not (failedAt > 0 and failedAt <= now) then failedAt = now end
 if ttl > 0 and failedAt <= now - ttl then
-	rearm_rank()
+	-- The rebuild can leave new keys without expiry. Tie their lifetime to
+	-- the remaining queue lifetime without extending it for a dropped capture.
+	local remaining = redis.call('PTTL', KEYS[3])
+	if remaining < 0 then remaining = ttl end
+	for i = 4, 7 do
+		if redis.call('PTTL', KEYS[i]) == -1 then redis.call('PEXPIRE', KEYS[i], remaining) end
+	end
 	return { '', 0, 0 }
 end
 local separator = ARGV[1] == '{' and '' or ','

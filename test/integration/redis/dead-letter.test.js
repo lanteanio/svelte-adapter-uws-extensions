@@ -236,6 +236,29 @@ describe('redis dead-letter (integration)', () => {
 		expect(await client.redis.zcard(client.key('dlq:tenant-rank:{dlq}'))).toBe(4);
 	});
 
+	it.each([30_000, null])('expires rebuilt tenant indexes when a new capture is already past its retention window (previous TTL: %s)', async (previousTtl) => {
+		const now = await redisNowMs(client);
+		const ttlMs = 120_000;
+		const key = (name) => client.key(`dlq:${name}:{dlq}`);
+		const retained = rec({ topic: '@t/a/orders', failedAt: now });
+		await client.redis.hset(key('recs'), '1', JSON.stringify(retained));
+		await client.redis.zadd(key('order'), now, '1');
+		await client.redis.set(key('seq'), '1');
+		if (previousTtl !== null) {
+			for (const name of ['recs', 'seq', 'order']) await client.redis.pexpire(key(name), previousTtl);
+		}
+		const dlq = createDeadLetter(client, { ttlMs });
+		await expect(dlq.add(rec({ failedAt: now - ttlMs - 1 }))).resolves.toBeNull();
+		expect((await dlq.list()).map(row => row.id)).toEqual(['1']);
+		expect(await client.redis.hget(key('tenant'), '1')).toBe('a');
+		for (const name of ['tenant', 'tenant-order', 'tenant-size', 'tenant-rank']) {
+			const remaining = await client.redis.pttl(key(name));
+			const expected = previousTtl ?? ttlMs;
+			expect(remaining).toBeGreaterThan(expected - 5000);
+			expect(remaining).toBeLessThanOrEqual(expected);
+		}
+	});
+
 	it('hides records past ttlMs from reads before any later add evicts them', async () => {
 		const dlq = createDeadLetter(client, { ttlMs: 400 });
 		const id = await dlq.add(rec({ topic: 'old', failedAt: await redisNowMs(client) }));
