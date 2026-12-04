@@ -357,6 +357,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		const seen = new Map();      // topic -> { epoch, seq } receive watermark
 		const firedEvents = [];      // { topic, key } events actually delivered here
 		const appliedUpdates = [];   // { topic, key, state } updates applied here
+		const syncReplies = new Set();
 		const auth = (t) => { let m = authority.get(t); if (!m) { m = new Map(); authority.set(t, m); } return m; };
 		const nextSeq = (t) => { const s = seqByTopic.get(t) || 0; seqByTopic.set(t, s + 1); return s; };
 		sm.onMessage({
@@ -380,7 +381,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 				if (!m.has(identity)) m.set(identity, { state: 0, lastAckedId: 0 });
 				sm.sendSyncReply(t, corr, origin, { ack: m.get(identity).lastAckedId, states: [...m].map(([k, v]) => ({ key: k, state: v.state })) }, epoch);
 			},
-			onSyncReply: () => {},
+			onSyncReply: (_topic, corr) => syncReplies.add(corr),
 			onBroadcast: (t, event, data, _exclude, seq, _owner, epoch) => {
 				let w = seen.get(t);
 				const order = w ? epochOrder(epoch, w.epoch) : 1;
@@ -395,7 +396,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			onLeave: () => {}
 		});
 		return {
-			sm, firedEvents, appliedUpdates,
+			sm, firedEvents, appliedUpdates, syncReplies,
 			async acquire(t) {
 				const grant = await sm.acquireOwner(t);
 				if (grant === null) return false;
@@ -418,24 +419,15 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(await a.acquire(T)).toBe(true);
 		expect(await b.acquire(T)).toBe(false);
 
-		// Warm up the relay path with a round-trip before asserting: a bare delay
-		// races the (slower) cluster pub/sub subscriber attach, so a forward
-		// published before A's subscriber is listening is dropped (pub/sub does not
-		// queue). RE-forward a throwaway command with a FRESH id each poll until it
-		// round-trips (B forward -> A applies -> broadcast -> B), proving both
-		// subscribers are attached. The fresh id is load-bearing: the owner's
-		// drop-stale guard would dedup a re-sent id, so a single lost round-trip
-		// could never recover; a new id each attempt re-applies and re-broadcasts.
-		// Then reset the receive-side arrays so the warmup never pollutes the
-		// assertions.
-		let warmupId = 0;
-		await waitFor(async () => {
-			b.forward(T, '__warmup', [{ id: ++warmupId, delta: 0 }]);
-			await wait(40);
-			return b.appliedUpdates.some((u) => u.key === '__warmup');
+		// A correlated sync proves both subscribers are attached and the owner
+		// can send on this topic's fenced relay. Retries produce only sync
+		// replies, so a late reply cannot reach the update or event assertions.
+		const corr = 'ready';
+		await waitFor(() => {
+			if (b.syncReplies.has(corr)) return true;
+			b.sm.requestSync(T, 'p', b.sm.instanceId, corr);
+			return false;
 		});
-		b.appliedUpdates.length = 0;
-		b.firedEvents.length = 0;
 
 		// B forwards two commands for 'p' -> A (owner) applies each once and relays
 		// the authoritative update + event back; B receives them deduped.
@@ -443,8 +435,8 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		b.forward(T, 'p', [{ id: 2, delta: 3 }]);
 		// Two round-trips (each forward -> A applies -> broadcast -> B); a slightly
 		// higher ceiling than the default absorbs a rare cluster delivery spike under
-		// full-suite connection load. Resolves as soon as both updates land.
-		await waitFor(() => b.appliedUpdates.length >= 2, 4000);
+		// full-suite connection load.
+		await waitFor(() => b.appliedUpdates.length >= 2 && b.firedEvents.length >= 2, 4000);
 		expect(a.authState(T, 'p')).toBe(8);                                  // applied once each: 5 + 3
 		expect(b.appliedUpdates[b.appliedUpdates.length - 1].state).toBe(8);  // converged on B
 
