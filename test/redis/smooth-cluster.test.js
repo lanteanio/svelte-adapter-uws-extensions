@@ -493,14 +493,18 @@ describe('createSmoothCluster ownership lease', () => {
 
 	it('mints a greater epoch when the lease expires, and the expired tenure cannot renew', async () => {
 		const quick = createSmoothCluster(client, { leaseMs: 5 });
+		let serverTime = 1000;
+		// Advance Redis past expiry while the coordinator still considers the lease live.
+		setRuntimeEnv({ clock: { wallEpoch: () => serverTime, monotonic: () => 0 } });
 		try {
 			const T = '__smooth:room:expiry';
 			const first = await quick.acquireOwner(T);
-			await new Promise((r) => setTimeout(r, 20));
+			serverTime += 6;
 			expect(await quick.renewOwner(T, first.epoch)).toBeNull();
 			const second = await b.acquireOwner(T);
 			expect(epochOrder(second.epoch, first.epoch)).toBeGreaterThan(0);
 		} finally {
+			resetRuntimeEnv();
 			quick.destroy();
 		}
 	});

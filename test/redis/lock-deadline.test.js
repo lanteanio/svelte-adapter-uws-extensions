@@ -9,7 +9,8 @@ const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve();
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 beforeEach(() => {
 	now = 0; client = mockRedisClient('lease-deadline:');
-	setRuntimeEnv({ clock: { monotonic: () => now }, timers: {
+	// The client deadline advances independently of Redis's lease clock.
+	setRuntimeEnv({ clock: { monotonic: () => now, wallEpoch: () => 1000 }, timers: {
 		setInterval(fn) { tick = fn; return { unref() {} }; }, clearInterval() {},
 		set(fn) { tick = fn; return { unref() {} }; }, clear() {}
 	} });
