@@ -629,7 +629,8 @@ export function createRateLimit(client, options) {
 	function connectionBucketKey(conn, tenantId) {
 		const scope = normalizePrincipalTenant(tenantId);
 		if (conn.bucket === '' || conn.tenantId !== scope) {
-			conn.bucket = principalBucketKey(scope, conn.key);
+			// A string returned by keyBy can never occupy this tuple slot.
+			conn.bucket = client.key(bucketPrefix + JSON.stringify([scope, [conn.key]]));
 			conn.tenantId = scope;
 		}
 		return conn.bucket;

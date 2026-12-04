@@ -398,7 +398,7 @@ export function createCompositeRateLimit(client, options) {
 	// are different buckets, and a ban on one never lands on the other.
 	const wsKeys = new WeakMap();
 	const connKeyPrefix = dimList.some((d) => d.keyBy === 'connection')
-		? '__conn:' + randomBytes(8).toString('hex') + ':'
+		? '\0\0__conn:' + randomBytes(8).toString('hex') + ':'
 		: '';
 	let connCounter = 0;
 	function resolveDimKey(d, ws) {

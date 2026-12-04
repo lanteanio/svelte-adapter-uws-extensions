@@ -96,6 +96,35 @@ describe('redis ratelimit (integration)', () => {
 		expect(await countBackendKeys(client)).toBe(0);
 	});
 
+	it('keeps generated connection and application keys in separate namespaces', async () => {
+		const keyBy = ws => ws.getUserData().key;
+		const base = { points: 2, interval: 60000 };
+		const dimensions = keyBy => ({
+			account: { ...base, keyBy },
+			ip: { points: 10, interval: 60000, keyBy: 'ip' }
+		});
+		const ws = fakeWs();
+		setRuntimeEnv({ rng: { bytes: size => Buffer.alloc(size, 0x11) } });
+		let connections, compositeConnections;
+		try {
+			connections = createRateLimit(client, { ...base, keyBy: 'connection' });
+			compositeConnections = createCompositeRateLimit(client, { dimensions: dimensions('connection') });
+		} finally {
+			resetRuntimeEnv();
+		}
+		const principals = createRateLimit(client, { ...base, keyBy });
+		const compositePrincipals = createCompositeRateLimit(client, { dimensions: dimensions(keyBy) });
+		const generated = '__conn:1111111111111111:1';
+		await connections.consume(ws, 2);
+		await compositeConnections.consume(ws, 2);
+		await expect(principals.consume(fakeWs({ key: generated }))).resolves.toMatchObject({ allowed: true, remaining: 1 });
+		await expect(compositePrincipals.consume(fakeWs({ key: '\0\0' + generated }))).resolves.toMatchObject({ allowed: true, remaining: { account: 1 } });
+		await principals.reset(generated);
+		await compositePrincipals.reset('account', '\0\0' + generated);
+		await expect(connections.peek(ws)).resolves.toMatchObject({ allowed: false });
+		await expect(compositeConnections.peek(ws)).resolves.toMatchObject({ allowed: false, tripped: 'account' });
+	});
+
 	describe('CONSUME_SCRIPT basic token bucket', () => {
 		it('first consume is allowed and remaining decrements correctly', async () => {
 			const limiter = createRateLimit(client, { points: 5, interval: 1000 });

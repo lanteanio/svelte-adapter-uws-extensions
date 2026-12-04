@@ -353,7 +353,7 @@ describe('redis ratelimit', () => {
 
 				const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:'));
 				expect(buckets).toHaveLength(2);
-				for (const bucket of buckets) expect(bucket).toMatch(/\[null,"__conn:[0-9a-f]{16}:1"\]$/);
+				for (const bucket of buckets) expect(bucket).toMatch(/\[null,\["__conn:[0-9a-f]{16}:1"\]\]$/);
 			});
 		}
 
@@ -379,7 +379,7 @@ describe('redis ratelimit', () => {
 			const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:')).sort();
 			expect(buckets).toHaveLength(3);
 			expect(buckets.map((k) => k.slice(k.indexOf('[')).replace(/[0-9a-f]{16}/, 'id'))).toEqual([
-				'["acme","__conn:id:1"]', '["globex","__conn:id:1"]', '[null,"__conn:id:1"]'
+				'["acme",["__conn:id:1"]]', '["globex",["__conn:id:1"]]', '[null,["__conn:id:1"]]'
 			]);
 		});
 

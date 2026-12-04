@@ -241,7 +241,7 @@ describe('composite ratelimit connection keys', () => {
 		const buckets = [...client._hashes.keys()].filter((k) => k.includes('__conn:'));
 		expect(buckets).toHaveLength(2);
 		for (const bucket of buckets) {
-			expect(bucket).toMatch(/^test-conn:v1:ratelimitc:\{t:\}:conn\0__conn:[0-9a-f]{16}:1$/);
+			expect(bucket).toMatch(/^test-conn:v1:ratelimitc:\{t:\}:conn:"\\u0000\\u0000__conn:[0-9a-f]{16}:1"$/);
 		}
 	});
 
@@ -255,7 +255,7 @@ describe('composite ratelimit connection keys', () => {
 		});
 		await composite.consume(mockWs());
 		await composite.consume(mockWs());
-		const suffixes = [...client._hashes.keys()].map((k) => k.slice(k.indexOf('\0') + 1));
+		const suffixes = [...client._hashes.keys()].map((k) => JSON.parse(k.slice(k.indexOf(':"') + 1)));
 		expect(new Set(suffixes).size).toBe(2);
 		expect(suffixes.filter((s) => s.endsWith(':1'))).toHaveLength(2);
 		expect(suffixes.filter((s) => s.endsWith(':2'))).toHaveLength(2);
