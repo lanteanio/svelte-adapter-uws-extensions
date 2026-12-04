@@ -672,17 +672,32 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('sends no more background renewals while they fail than the retry pause allows', async () => {
-			const ttlMs = 400;
-			const legacy = createDistributedSession(getClient(), { ttlMs });
-			await legacy.set('warm', { v: 1 });
-			// Between 1.25 and 1.375 * ttlMs of coverage is left.
-			await new Promise((resolve) => setTimeout(resolve, 70));
-			const restore = patchSetOf(getClient().redis, coverageKey(), async () => { throw new Error('READONLY'); });
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			const failed = Promise.withResolvers();
+			const refusal = new Error('READONLY');
+			let restore;
 			try {
-				for (let i = 0; i < 20; i++) await legacy.set('k' + i, { v: i });
-				expect(restore.calls()).toBeLessThanOrEqual(2);
+				const breaker = { success() {}, failure(error) { if (error === refusal) failed.resolve(); } };
+				const legacy = createDistributedSession(getClient(), { ttlMs, breaker });
+				await legacy.set('warm', { v: 1 });
+				restore = patchSetOf(getClient().redis, coverageKey(), async () => { throw refusal; });
+				// These virtual times stay within the background renewal band.
+				elapsed = 7000;
+				await legacy.set('k0', { v: 0 });
+				await failed.promise;
+				expect(restore.calls()).toBe(1);
+				elapsed = 7999;
+				for (let i = 1; i < 20; i++) await legacy.set('k' + i, { v: i });
+				expect(restore.calls()).toBe(1);
+				elapsed = 8000;
+				await legacy.set('after-pause', { v: 20 });
+				expect(restore.calls()).toBe(2);
 			} finally {
-				restore();
+				restore?.();
+				resetRuntimeEnv();
 			}
 		});
 

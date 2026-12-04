@@ -919,12 +919,6 @@ describe('a refused credential option names the kind of value, never the value',
 			.toContain('{\\"html\\":\\"\\\\u002f\\\\u003cdiv\\\\u003e?ok\\"}');
 		expect(refusal(() => createPubSubBus(redis, { breaker: 'path\\u002f\\u1234?foo=bar' })).thrown.message)
 			.toContain('"path\\\\u002f\\\\u1234?foo=bar"');
-		const startMs = Date.now();
-		refusal(() => createPubSubBus(redis, { breaker: '\\'.repeat(40000) + 'x\\u002f' }));
-		refusal(() => createPubSubBus(redis, { breaker: 'https://u:pw1@h1/?' + '=***'.repeat(16000) }));
-		refusal(() => createPubSubBus(redis, { breaker: 'is this prose? ' + '&password=***'.repeat(10000) }));
-		expect(Date.now() - startMs).toBeLessThan(250);
-
 		for (const queryDsn of [
 			`postgres:app?host=h&password=${PASSWORD}`,
 			`postgresql:app?host=h&password=${PASSWORD}&sslmode=require`,
@@ -969,6 +963,28 @@ describe('a refused credential option names the kind of value, never the value',
 			expect(text).not.toContain(bytePattern);
 			expect(text).not.toContain('"type":"Buffer"');
 		}
+	});
+
+	it('keeps the masking cost proportional when input grows', () => {
+		const inputs = repeats => [
+			'\\'.repeat(4 * repeats) + 'x\\u002f',
+			'https://u:pw1@h1/?' + '=***'.repeat(repeats),
+			'is this prose? ' + '&password=***'.repeat(repeats)
+		];
+		const samples = [inputs(2500), inputs(10000)];
+		const elapsed = values => {
+			const start = performance.now();
+			for (const breaker of values) refusal(() => createPubSubBus(redis, { breaker }));
+			return performance.now() - start;
+		};
+		for (const values of samples) elapsed(values);
+		const times = [[], []];
+		for (let round = 0; round < 7; round++) {
+			for (const index of round % 2 ? [1, 0] : [0, 1]) times[index].push(elapsed(samples[index]));
+		}
+		const [short, long] = times.map(values => values.sort((a, b) => a - b)[3]);
+		// Four times the input would take sixteen times as long with quadratic work.
+		expect(long / short).toBeLessThan(12);
 	});
 
 	it.each(['#', '/', '?'])('createRedisClient: a url the parser refuses (%s in the password) is not shown at all', (char) => {

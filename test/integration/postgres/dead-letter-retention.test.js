@@ -75,7 +75,9 @@ describe('bounded PostgreSQL dead-letter retention', () => {
 	it('excludes expired rows before bounded idle cleanup physically drains them', async () => {
 		const ticks = timers();
 		const dlq = store(client, { max: 5000, ttlMs: 60000 });
-		const live = await dlq.add(record());
+		await dlq.ready();
+		const { rows: [{ id: live }] } = await client.query(`INSERT INTO ${table} (topic, failed_at, scope)
+			VALUES ('live', (extract(epoch from now()) * 1000)::bigint, '') RETURNING ${pk}::text AS id`);
 		await seed(1500, true);
 		const expired = (await client.query(`SELECT max(${pk})::text AS id FROM ${table}`)).rows[0].id;
 		expect(await physicalCount()).toBe(1501);
