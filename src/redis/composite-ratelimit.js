@@ -41,7 +41,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { defineOptions, option } from '../shared/options.js';
-import { customKeyString } from './_ratelimit-key.js';
+import { customKeyString, validateBanDuration, assertBanSafeTimestamp } from './_ratelimit-key.js';
 
 // Same version discipline as the single-dimension limiter: a layout change
 // moves to a fresh key space and old keys age out via TTL.
@@ -649,6 +649,9 @@ export function createCompositeRateLimit(client, options) {
 		 * @param {string | null} [tenantId]
 		 */
 		async reset(dimName, key, tenantId) {
+			if (arguments.length > 3) {
+				throw new TypeError('redis composite ratelimit: reset takes at most 3 arguments (dimension, key, tenantId)');
+			}
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
@@ -661,19 +664,20 @@ export function createCompositeRateLimit(client, options) {
 		 * that dimension without consuming anywhere).
 		 * @param {string} dimName
 		 * @param {string} key
-		 * @param {number} duration
+		 * @param {number} [duration]
 		 * @param {string | null} [tenantId]
 		 */
 		async ban(dimName, key, duration, tenantId) {
+			if (arguments.length > 4) {
+				throw new TypeError('redis composite ratelimit: ban takes at most 4 arguments (dimension, key, duration, tenantId)');
+			}
 			const d = dimList.find((x) => x.name === dimName);
 			if (!d) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
-			const dur = duration ?? (d.blockDuration || 60000);
-			if (typeof dur !== 'number' || !Number.isFinite(dur) || dur <= 0) {
-				throw new Error('redis composite ratelimit: ban duration must be positive');
-			}
+			const dur = validateBanDuration(duration, d.blockDuration || 60000, 'redis composite ratelimit');
 			const bk = dimBucketKey(tenantId ?? null, dimName, key);
+			assertBanSafeTimestamp(dur, 'redis composite ratelimit');
 			await withBreaker(b, async () => {
 				// Seed points/resetAt alongside the ban (like the single-dim
 				// BAN_SCRIPT): a ban-only hash would hit the consume script's
@@ -694,6 +698,9 @@ export function createCompositeRateLimit(client, options) {
 		 * @param {string | null} [tenantId]
 		 */
 		async unban(dimName, key, tenantId) {
+			if (arguments.length > 3) {
+				throw new TypeError('redis composite ratelimit: unban takes at most 3 arguments (dimension, key, tenantId)');
+			}
 			if (!names.includes(dimName)) {
 				throw new Error(`redis composite ratelimit: unknown dimension '${dimName}'`);
 			}
@@ -707,6 +714,9 @@ export function createCompositeRateLimit(client, options) {
 		 * @param {string | null} [tenantId]
 		 */
 		async clear(tenantId) {
+			if (arguments.length > 1) {
+				throw new TypeError('redis composite ratelimit: clear takes at most 1 argument (tenantId)');
+			}
 			// The same admin surface, and the same three ways a nominally
 			// tenant-scoped wipe silently becomes a global one. The `{...}`
 			// hash tag is NOT a barrier: braces are literal in a Redis glob, so

@@ -507,6 +507,42 @@ describe('redis ratelimit', () => {
 			// Should not throw
 		});
 
+		it('ban validates duration as a finite positive number within safe timestamp range before touching Redis or breaker', async () => {
+			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
+			const guarded = createRateLimit(client, { points: 2, interval: 60000, blockDuration: 5000, breaker });
+
+			for (const bad of [null, 'tenant-secret', '5000', true, false, {}, [], 5000n, Symbol('dur')]) {
+				const err = await guarded.ban('1.2.3.4', bad).catch((e) => e);
+				expect(err).toBeInstanceOf(TypeError);
+				expect(err.message).toMatch(/redis ratelimit: ban duration must be a positive finite number/);
+				expect(err.message).not.toContain('tenant-secret');
+				expect(err.message).not.toContain('5000');
+			}
+			for (const bad of [0, -1, -0, NaN, Infinity, -Infinity]) {
+				const err = await guarded.ban('1.2.3.4', bad).catch((e) => e);
+				expect(err).toBeInstanceOf(RangeError);
+				expect(err.message).toBe('redis ratelimit: ban duration must be a positive finite number');
+			}
+			for (const huge of [Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MAX_SAFE_INTEGER - Date.now() + 100_000]) {
+				const err = await guarded.ban('1.2.3.4', huge).catch((e) => e);
+				expect(err).toBeInstanceOf(RangeError);
+				expect(err.message).toBe('redis ratelimit: ban duration exceeds the safe timestamp range');
+			}
+			expect(breaker.guard).not.toHaveBeenCalled();
+
+			// Passing undefined before tenantId applies the default duration to that tenant.
+			const scoped = createRateLimit(client, { points: 2, interval: 60000, blockDuration: 5000, tenant: (ws) => ws.getUserData().tenant });
+			await scoped.ban('1.2.3.4', undefined, 'acme');
+			expect((await scoped.peek(mockWs({ ip: '1.2.3.4', tenant: 'acme' }))).allowed).toBe(false);
+			expect((await scoped.peek(mockWs({ ip: '1.2.3.4', tenant: 'other' }))).allowed).toBe(true);
+
+			// Extra positional arguments are refused with TypeError.
+			await expect(guarded.reset('1.2.3.4', 'acme', 'extra')).rejects.toThrow(TypeError);
+			await expect(guarded.ban('1.2.3.4', 1000, 'acme', 'extra')).rejects.toThrow(TypeError);
+			await expect(guarded.unban('1.2.3.4', 'acme', 'extra')).rejects.toThrow(TypeError);
+			await expect(guarded.clear('acme', 'extra')).rejects.toThrow(TypeError);
+		});
+
 		it('clear resets all state', async () => {
 			const ws1 = mockWs({ ip: '1.2.3.4' });
 			const ws2 = mockWs({ ip: '5.6.7.8' });

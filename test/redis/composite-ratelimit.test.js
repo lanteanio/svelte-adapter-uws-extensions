@@ -356,4 +356,54 @@ describe('composite ratelimit keyBy results', () => {
 			warn.mockRestore();
 		}
 	});
+
+	it('ban validates duration as a finite positive number within safe timestamp range before touching Redis or breaker', async () => {
+		const client = mockRedisClient('test-ban:');
+		const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
+		const composite = createCompositeRateLimit(client, {
+			dimensions: {
+				account: { points: 2, interval: 60000, blockDuration: 5000, keyBy: (ws) => ws.getUserData().user },
+				ip: { points: 10, interval: 60000, keyBy: 'ip' }
+			},
+			tenant: (ws) => ws.getUserData().org,
+			breaker
+		});
+
+		for (const bad of [null, 'tenant-secret', '5000', true, false, {}, [], 5000n, Symbol('dur')]) {
+			const err = await composite.ban('account', 'alice', bad).catch((e) => e);
+			expect(err).toBeInstanceOf(TypeError);
+			expect(err.message).toMatch(/redis composite ratelimit: ban duration must be a positive finite number/);
+			expect(err.message).not.toContain('tenant-secret');
+			expect(err.message).not.toContain('5000');
+		}
+		for (const bad of [0, -1, -0, NaN, Infinity, -Infinity]) {
+			const err = await composite.ban('account', 'alice', bad).catch((e) => e);
+			expect(err).toBeInstanceOf(RangeError);
+			expect(err.message).toBe('redis composite ratelimit: ban duration must be a positive finite number');
+		}
+		for (const huge of [Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MAX_SAFE_INTEGER - Date.now() + 100_000]) {
+			const err = await composite.ban('account', 'alice', huge).catch((e) => e);
+			expect(err).toBeInstanceOf(RangeError);
+			expect(err.message).toBe('redis composite ratelimit: ban duration exceeds the safe timestamp range');
+		}
+		expect(breaker.guard).not.toHaveBeenCalled();
+
+		// Passing undefined before tenantId uses the dimension's default duration.
+		const unguarded = createCompositeRateLimit(client, {
+			dimensions: {
+				account: { points: 2, interval: 60000, blockDuration: 5000, keyBy: (ws) => ws.getUserData().user },
+				ip: { points: 10, interval: 60000, keyBy: 'ip' }
+			},
+			tenant: (ws) => ws.getUserData().org
+		});
+		await unguarded.ban('account', 'alice', undefined, 'acme');
+		expect((await unguarded.peek(mockWs({ user: 'alice', ip: '1.1.1.1', org: 'acme' }))).allowed).toBe(false);
+		expect((await unguarded.peek(mockWs({ user: 'alice', ip: '1.1.1.1', org: 'other' }))).allowed).toBe(true);
+
+		// Extra positional arguments are refused with TypeError.
+		await expect(unguarded.reset('account', 'alice', 'acme', 'extra')).rejects.toThrow(TypeError);
+		await expect(unguarded.ban('account', 'alice', 1000, 'acme', 'extra')).rejects.toThrow(TypeError);
+		await expect(unguarded.unban('account', 'alice', 'acme', 'extra')).rejects.toThrow(TypeError);
+		await expect(unguarded.clear('acme', 'extra')).rejects.toThrow(TypeError);
+	});
 });

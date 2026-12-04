@@ -9,6 +9,56 @@
  */
 
 import { describeKind } from '../shared/options.js';
+import { wallEpoch } from '../shared/runtime.js';
+
+/**
+ * Validate an explicit `ban()` duration before touching Redis or the breaker,
+ * matching the adapter's in-memory rate limiter: non-numbers (including `null`
+ * and misordered string tenant ids) throw a `TypeError` naming only the value
+ * kind; non-finite, non-positive, or safe-timestamp-overflowing numbers throw a
+ * `RangeError`.
+ *
+ * @param {unknown} duration
+ * @param {number} defaultDuration
+ * @param {string} surface
+ * @returns {number}
+ */
+export function validateBanDuration(duration, defaultDuration, surface) {
+	if (duration !== undefined) {
+		if (typeof duration !== 'number') {
+			throw new TypeError(
+				`${surface}: ban duration must be a positive finite number ` +
+				`(pass undefined before tenantId to use the default) - got ${describeKind(duration)}`
+			);
+		}
+		if (!Number.isFinite(duration) || duration <= 0) {
+			throw new RangeError(`${surface}: ban duration must be a positive finite number`);
+		}
+		if (duration > Number.MAX_SAFE_INTEGER) {
+			throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
+		}
+	}
+	return duration === undefined ? defaultDuration : /** @type {number} */ (duration);
+}
+
+/**
+ * Confirm that `wallEpoch() + dur` and the PEXPIRE margin `Math.ceil(dur + 60000)`
+ * stay inside the exact IEEE-754 safe integer range.
+ *
+ * @param {number} dur
+ * @param {string} surface
+ */
+export function assertBanSafeTimestamp(dur, surface) {
+	const epoch = wallEpoch();
+	if (
+		!Number.isFinite(epoch + dur) ||
+		epoch + dur > Number.MAX_SAFE_INTEGER ||
+		!Number.isFinite(dur + 60000) ||
+		Math.ceil(dur + 60000) > Number.MAX_SAFE_INTEGER
+	) {
+		throw new RangeError(`${surface}: ban duration exceeds the safe timestamp range`);
+	}
+}
 
 /**
  * The one bucket every `undefined` or `null` keyBy result shares - a caller

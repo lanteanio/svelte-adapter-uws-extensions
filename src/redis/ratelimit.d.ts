@@ -165,7 +165,16 @@ export interface RedisRateLimiter {
 	 * returns 0 without resetting the shared allowance.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
-	/** Manually ban a key (optionally scoped to a tenant). */
+	/**
+	 * Manually ban a key (optionally scoped to a tenant). Uses `duration` in ms, or falls
+	 * back to `blockDuration`, or defaults to 60 000 ms when `duration` is omitted or
+	 * `undefined` (pass `undefined` before `tenant` to use the default duration for a
+	 * tenant-scoped ban). When provided, `duration` must be a positive finite number whose
+	 * expiry stays within `Number.MAX_SAFE_INTEGER`: non-numbers (including `null` and
+	 * strings) reject with a `TypeError` naming only the value kind; `0`, negative numbers,
+	 * `NaN`, `Infinity`, and safe-timestamp overflows reject with a `RangeError`. Extra
+	 * arguments beyond `(key, duration, tenant)` reject with a `TypeError`.
+	 */
 	ban(key: string, duration?: number, tenant?: string | null): Promise<void>;
 	/** Remove a ban (optionally scoped to a tenant). */
 	unban(key: string, tenant?: string | null): Promise<void>;
@@ -265,7 +274,16 @@ export interface CompositeRateLimiter {
 	peek(ws: any, cost?: number): Promise<CompositeConsumeResult>;
 	/** Clear one dimension bucket. */
 	reset(dimension: string, key: string, tenant?: string | null): Promise<void>;
-	/** Ban one key on one dimension. */
+	/**
+	 * Ban one key on one dimension (optionally scoped to a tenant). Uses `duration` in ms,
+	 * or falls back to the dimension's `blockDuration`, or defaults to 60 000 ms when
+	 * `duration` is omitted or `undefined`. When provided, `duration` must be a positive
+	 * finite number whose expiry stays within `Number.MAX_SAFE_INTEGER`: non-numbers
+	 * (including `null` and strings) reject with a `TypeError` naming only the value kind;
+	 * `0`, negative numbers, `NaN`, `Infinity`, and safe-timestamp overflows reject with a
+	 * `RangeError`. Extra arguments beyond `(dimension, key, duration, tenant)` reject with
+	 * a `TypeError`.
+	 */
 	ban(dimension: string, key: string, duration?: number, tenant?: string | null): Promise<void>;
 	/** Lift a ban on one dimension bucket. */
 	unban(dimension: string, key: string, tenant?: string | null): Promise<void>;

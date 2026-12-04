@@ -30,7 +30,7 @@ import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, inMemoryOnlyOption, option } from '../shared/options.js';
-import { customKeyString } from './_ratelimit-key.js';
+import { customKeyString, validateBanDuration, assertBanSafeTimestamp } from './_ratelimit-key.js';
 
 export { createEmergencyScaleOps as createRateLimitEmergency } from './emergency-scale.js';
 export { createCompositeRateLimit } from './composite-ratelimit.js';
@@ -718,6 +718,9 @@ export function createRateLimit(client, options) {
 		},
 
 		async reset(key, tenantId) {
+			if (arguments.length > 2) {
+				throw new TypeError('redis ratelimit: reset takes at most 2 arguments (key, tenantId)');
+			}
 			const bk = bucketKey(key, tenantId);
 			await withBreaker(b, () => redis.del(bk));
 		},
@@ -745,14 +748,20 @@ export function createRateLimit(client, options) {
 		},
 
 		async ban(key, duration, tenantId) {
-			const dur = duration ?? (blockDuration || 60000);
-			if (dur <= 0) throw new Error('redis ratelimit: ban duration must be positive');
+			if (arguments.length > 3) {
+				throw new TypeError('redis ratelimit: ban takes at most 3 arguments (key, duration, tenantId)');
+			}
+			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
 			const bk = bucketKey(key, tenantId);
+			assertBanSafeTimestamp(dur, 'redis ratelimit');
 			await withBreaker(b, () => evalCached(redis, BAN_SCRIPT, 1, bk, dur, points, interval));
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
 		},
 
 		async unban(key, tenantId) {
+			if (arguments.length > 2) {
+				throw new TypeError('redis ratelimit: unban takes at most 2 arguments (key, tenantId)');
+			}
 			const bk = bucketKey(key, tenantId);
 			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', 0));
 		},
@@ -760,6 +769,9 @@ export function createRateLimit(client, options) {
 		// With no argument, clear this budget/refill mode across all scopes.
 		// A tenant selects only its tuple prefix in principal mode.
 		async clear(tenantId) {
+			if (arguments.length > 1) {
+				throw new TypeError('redis ratelimit: clear takes at most 1 argument (tenantId)');
+			}
 			if (budget === 'tenant' && tenantId != null) {
 				const bk = bucketKey('', tenantId);
 				await withBreaker(b, () => redis.del(bk));
