@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { describe, it, expect } from 'vitest';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
@@ -319,18 +320,26 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('reports residue for ttlMs while a legacy session found at the switch may remain', async () => {
-			const legacy = createDistributedSession(getClient(), { refreshOnGet: false, ttlMs: 200 });
-			await legacy.set('old', owner('ta', '42'));
-			await writtenByEarlierRelease();
-			const s = sessions({ ttlMs: 400 });
-			await s.set('a', owner('ta', '42'));
-			await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', legacyResidue: true, removed: 1 });
-			expect(await record('a')).toBeNull();
-			expect(await record('old')).not.toBeNull();
-			expect(JSON.parse(await getClient().redis.get(markerKey()))).toMatchObject({ state: 'residue' });
-			await new Promise((resolve) => setTimeout(resolve, 450));
-			await s.set('b', owner('ta', '43'));
-			expect(await s.purgeUser('ta', '43')).toBe(1);
+			const ttlMs = 40_000;
+			let now = Date.now();
+			setRuntimeEnv({ clock: { wallEpoch: () => now } });
+			try {
+				const legacy = createDistributedSession(getClient(), { refreshOnGet: false, ttlMs: ttlMs / 2 });
+				await legacy.set('old', owner('ta', '42'));
+				await writtenByEarlierRelease();
+				const s = sessions({ ttlMs });
+				await s.set('a', owner('ta', '42'));
+				await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', legacyResidue: true, removed: 1 });
+				expect(await record('a')).toBeNull();
+				expect(await record('old')).not.toBeNull();
+				expect(JSON.parse(await getClient().redis.get(markerKey()))).toEqual({ since: now, state: 'residue' });
+				await getClient().redis.pexpire(getClient().key('sess:old'), 0);
+				now += ttlMs - 1;
+				await expect(s.purgeUser('ta', '43')).rejects.toMatchObject({ legacyResidue: true });
+				now++;
+				await s.set('b', owner('ta', '43'));
+				expect(await s.purgeUser('ta', '43')).toBe(1);
+			} finally { resetRuntimeEnv(); }
 		});
 
 		it('scans again after a period of legacy writes', async () => {
@@ -431,19 +440,29 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('ends the coverage after the sessions it covers', async () => {
-			const legacy = createDistributedSession(getClient(), { ttlMs: 60 });
-			await legacy.set('a', owner('ta', '42'));
-			const s = sessions({ ttlMs: 60 });
-			await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
-			const left = await getClient().redis.pttl(coverageKey());
-			expect(left).toBeGreaterThan(60);
-			expect(left).toBeLessThanOrEqual(90);
-			await new Promise((resolve) => setTimeout(resolve, 120));
-			expect(await record('a')).toBeNull();
-			expect(await s.purgeUser('ta', '42')).toBe(0);
-			// A later write covers itself again.
-			await legacy.set('b', owner('ta', '42'));
-			await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			try {
+				const legacy = createDistributedSession(getClient(), { ttlMs });
+				await legacy.set('a', owner('ta', '42'));
+				const s = sessions({ ttlMs });
+				await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
+				const { redis } = getClient();
+				const recordKey = getClient().key('sess:a');
+				const left = await redis.pttl(coverageKey());
+				expect(left).toBeGreaterThan(await redis.pttl(recordKey));
+				expect(left).toBeLessThanOrEqual(1.5 * ttlMs);
+				await redis.pexpire(recordKey, 0);
+				await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
+				await redis.pexpire(coverageKey(), 0);
+				elapsed = 1.5 * ttlMs;
+				expect(await record('a')).toBeNull();
+				expect(await s.purgeUser('ta', '42')).toBe(0);
+				await legacy.set('b', owner('ta', '42'));
+				await expect(s.purgeUser('ta', '42')).rejects.toMatchObject({ legacyResidue: true });
+			} finally { resetRuntimeEnv(); }
 		});
 
 		it('renews the coverage when a store without forgetIdentity slides a session', async () => {
@@ -603,35 +622,50 @@ export function sessionIdentityContract(getClient) {
 		});
 
 		it('waits for a renewal before a legacy write with less than 1.25 ttlMs of coverage left', async () => {
-			const ttlMs = 400;
-			const legacy = createDistributedSession(getClient(), { ttlMs });
-			await legacy.set('warm', { v: 1 });
-			// Less than 1.25 * ttlMs of the 1.5 * ttlMs is left.
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			const redis = getClient().redis;
-			const left = [];
-			const restoreLate = patchSetOf(redis, getClient().key('sess:late'), async (set, args) => {
-				left.push(await redis.pttl(coverageKey()));
-				return set(...args);
-			});
-			// The renewal takes 50 ms to reach the server.
-			const restore = patchSetOf(redis, coverageKey(), async (set, args) => {
-				await new Promise((resolve) => setTimeout(resolve, 50));
-				return set(...args);
-			});
+			const ttlMs = 40_000;
+			const started = Date.now();
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed, wallEpoch: () => started + elapsed } });
+			const { redis } = getClient();
+			const releaseRenewal = Promise.withResolvers();
+			const renewing = Promise.withResolvers();
 			const pexpire = redis.pexpire;
-			redis.pexpire = async function (key, ...args) {
-				if (key === coverageKey()) await new Promise((resolve) => setTimeout(resolve, 50));
-				return pexpire.call(this, key, ...args);
-			};
+			let restore, restoreLate, write;
 			try {
-				await legacy.set('late', { v: 1 });
+				const legacy = createDistributedSession(getClient(), { ttlMs });
+				await legacy.set('warm', { v: 1 });
+				await redis.pexpire(coverageKey(), ttlMs);
+				const left = [];
+				restoreLate = patchSetOf(redis, getClient().key('sess:late'), async (set, args) => {
+					left.push(await redis.pttl(coverageKey()));
+					return set(...args);
+				});
+				restore = patchSetOf(redis, coverageKey(), async (set, args) => {
+					renewing.resolve();
+					await releaseRenewal.promise;
+					return set(...args);
+				});
+				redis.pexpire = async function (key, ...args) {
+					if (key === coverageKey()) await releaseRenewal.promise;
+					return pexpire.call(this, key, ...args);
+				};
+				elapsed = 15_000;
+				write = legacy.set('late', { v: 1 });
+				await Promise.race([renewing.promise, write]);
+				await setImmediate();
+				expect(restore.calls()).toBe(1);
+				expect(restoreLate.calls()).toBe(0);
+				releaseRenewal.resolve();
+				await write;
+				expect(left[0]).toBeGreaterThan(1.25 * ttlMs);
 			} finally {
+				releaseRenewal.resolve();
+				await write?.catch(() => {});
 				redis.pexpire = pexpire;
-				restore();
-				restoreLate();
+				restore?.();
+				restoreLate?.();
+				resetRuntimeEnv();
 			}
-			expect(left[0]).toBeGreaterThan(1.25 * ttlMs);
 		});
 
 		it('sends no legacy write whose coverage renewal fails', async () => {
