@@ -304,10 +304,10 @@ it('resolves a leading slash from the repository root in a nested document', () 
 			'[Scripts folder](/scripts/)',
 			''
 		].join('\n'));
-		let result = run();
+		const result = run();
 		expect(result.stderr).toBe('');
 		expect(result.status).toBe(0);
-		for (const [target, failure] of [
+		const invalidLinks = [
 			['/getting-started.md', 'no such file with exact case: getting-started.md'],
 			['/docs/getting-started.md#missing-steps', 'no heading in docs/getting-started.md produces #missing-steps'],
 			['/README.md#missing', 'no heading in README.md produces #missing'],
@@ -327,12 +327,19 @@ it('resolves a leading slash from the repository root in a nested document', () 
 			['..//README.md', 'path has an empty segment (a doubled slash)'],
 			['../docs/a/..//getting-started.md', 'path has an empty segment (a doubled slash)'],
 			['/docs//getting-started.md', 'path has an empty segment (a doubled slash)']
-		]) {
-			put('notes/guide.md', '# Notes\n[Overview](../README.md)\n[Probe](' + target + ')\n');
-			result = run();
-			expect(result.status, target).toBe(1);
-			expect(result.stderr, target).toContain('notes/guide.md:3');
-			expect(result.stderr, target).toContain(failure);
+		];
+		put('notes/guide.md', [
+			'# Notes',
+			'[Overview](../README.md)',
+			...invalidLinks.map(([target]) => `[Probe](${target})`),
+			''
+		].join('\n'));
+		const refused = run();
+		expect(refused.status).toBe(1);
+		const diagnostics = refused.stderr.split(/\r?\n/).filter(line => line.startsWith('  x '));
+		expect(diagnostics).toHaveLength(invalidLinks.length);
+		for (const [index, [target, failure]] of invalidLinks.entries()) {
+			expect(diagnostics[index], target).toContain(`  x notes/guide.md:${index + 3}  ${target}  - ${failure}`);
 		}
 	} finally { cleanup(); }
 }, 30_000);
