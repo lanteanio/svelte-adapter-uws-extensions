@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A [Redis cache regeneration recipe](docs/redis-regeneration.md) shares short-lived results across workers with idempotency slots and bounded local fallback.
+
 - PostgreSQL jobs and tasks and PostgreSQL/Redis dead-letter stores report the shared background work counters, execution times and leader-owned backlog gauges. [Background metrics](docs/background-metrics.md)
 
 - Redis presence supports reconnect `grace` and `releaseHeld(topic, key)`. Forward the complete close context through `presence.hooks.close` to use the installed peer's reconnect policy.

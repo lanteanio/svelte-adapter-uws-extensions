@@ -16,6 +16,9 @@ A framework tenant id beginning with `byuser:` also makes its complete tenant-qu
 This namespace guard does not replace authorization or isolate overlapping store
 prefixes configured by the application.
 
+Use the [shared cache regeneration recipe](redis-regeneration.md) to coalesce
+repeatable work across Redis workers.
+
 ## Existing data
 
 The prefix guard does not rewrite or delete stored data. The owner-erasure
