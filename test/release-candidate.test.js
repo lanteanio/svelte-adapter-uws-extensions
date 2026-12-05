@@ -77,7 +77,10 @@ beforeAll(() => {
 	// its bytes, as a checkout pinned to an adapter of the same set does.
 	for (const name of PUBLISH_ORDER) {
 		const extra = name === EXTENSIONS
-			? { 'package-lock.json': JSON.stringify({ name, version: VERSIONS[name], lockfileVersion: 3, packages: { '': { name, version: VERSIONS[name] }, ['node_modules/' + ADAPTER]: { version: VERSIONS[ADAPTER], resolved: registryTarballUrl(ADAPTER, VERSIONS[ADAPTER]), integrity: tarballDigests(set.bytes[ADAPTER]).integrity } } }, null, '\t') + '\n' }
+			? {
+				'package-lock.json': JSON.stringify({ name, version: VERSIONS[name], lockfileVersion: 3, packages: { '': { name, version: VERSIONS[name] }, ['node_modules/' + ADAPTER]: { version: VERSIONS[ADAPTER], resolved: registryTarballUrl(ADAPTER, VERSIONS[ADAPTER]), integrity: tarballDigests(set.bytes[ADAPTER]).integrity } } }, null, '\t') + '\n',
+				'src/.npmignore': ''
+			}
 			: {};
 		set.repos[name] = repository(name, VERSIONS[name], extra);
 		set.bytes[name] = packCheckout(set.repos[name].directory);
@@ -394,25 +397,76 @@ describe('verify step before npm publish', () => {
 		expect(result.errors).toEqual([expect.stringContaining('whose bytes are not the blob of commit ' + set.repos[EXTENSIONS].commit)]);
 	});
 
-	it('refuses a retained archive that omits a file from the npm pack inventory', async () => {
+	it('refuses an omission hidden by a mutable package manifest', async () => {
+		const directory = set.repos[EXTENSIONS].directory;
+		const manifest = join(directory, 'package.json');
+		const original = readFileSync(manifest, 'utf8');
+		const working = JSON.parse(original);
+		working.files = ['README.md'];
 		const files = readTarball(set.bytes[EXTENSIONS]);
 		files.delete('src/index.js');
 		const bytes = archive(...[...files].map(([path, body]) => entry('package/' + path, body)));
-		const tarball = 'missing-file.tgz';
+		const tarball = 'hidden-manifest-missing-file.tgz';
 		writeFileSync(join(set.directory, tarball), bytes);
 		const candidatesPath = candidatesWith((_value, packages) => {
 			Object.assign(packages[1], { tarball, ...tarballDigests(bytes) });
 		});
-		const result = await verifyCandidate({
-			directory: set.repos[EXTENSIONS].directory,
-			candidatesPath,
-			reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
-			retained: true,
-			readers: {
-				registry: registryOf(published(ADAPTER)),
-				pack: () => { throw new Error('retained verification must not repack'); }
-			}
+		git(directory, 'update-index', '--assume-unchanged', 'package.json');
+		writeFileSync(manifest, JSON.stringify(working, null, '\t') + '\n');
+		let result;
+		try {
+			expect(git(directory, 'status', '--porcelain', '--untracked-files=all')).toBe('');
+			result = await verifyCandidate({
+				directory,
+				candidatesPath,
+				reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
+				retained: true,
+				readers: {
+					registry: registryOf(published(ADAPTER)),
+					pack: () => { throw new Error('retained verification must not repack'); }
+				}
+			});
+		} finally {
+			git(directory, 'update-index', '--no-assume-unchanged', 'package.json');
+			writeFileSync(manifest, original);
+		}
+		expect(result.ok).toBe(false);
+		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
+		expect(result.passed).toContain('2 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit);
+		expect(result.errors).toEqual(['the tarball is missing 1 file(s) from the npm pack inventory: src/index.js']);
+	});
+
+	it('refuses an omission hidden by a nested npmignore', async () => {
+		const directory = set.repos[EXTENSIONS].directory;
+		const ignore = join(directory, 'src', '.npmignore');
+		const original = readFileSync(ignore, 'utf8');
+		const files = readTarball(set.bytes[EXTENSIONS]);
+		files.delete('src/index.js');
+		const bytes = archive(...[...files].map(([path, body]) => entry('package/' + path, body)));
+		const tarball = 'hidden-ignore-missing-file.tgz';
+		writeFileSync(join(set.directory, tarball), bytes);
+		const candidatesPath = candidatesWith((_value, packages) => {
+			Object.assign(packages[1], { tarball, ...tarballDigests(bytes) });
 		});
+		git(directory, 'update-index', '--assume-unchanged', 'src/.npmignore');
+		writeFileSync(ignore, 'index.js\n');
+		let result;
+		try {
+			expect(git(directory, 'status', '--porcelain', '--untracked-files=all')).toBe('');
+			result = await verifyCandidate({
+				directory,
+				candidatesPath,
+				reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
+				retained: true,
+				readers: {
+					registry: registryOf(published(ADAPTER)),
+					pack: () => { throw new Error('retained verification must not repack'); }
+				}
+			});
+		} finally {
+			git(directory, 'update-index', '--no-assume-unchanged', 'src/.npmignore');
+			writeFileSync(ignore, original);
+		}
 		expect(result.ok).toBe(false);
 		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
 		expect(result.passed).toContain('2 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit);

@@ -39,7 +39,7 @@
  * @module scripts/verify-candidate
  */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,32 +95,67 @@ export function packCheckout(directory) {
 }
 
 /**
- * Read npm's expected package paths without writing a tarball or running
- * lifecycle scripts. The receipt makes archive completeness checkable even
- * when the retained bytes, rather than a fresh pack, are under verification.
+ * Materialize a commit without changing the source checkout or its index.
+ * checkout-index writes through a temporary index and prefix; no branch,
+ * worktree or shared repository state is changed.
  *
  * @param {string} directory
+ * @param {string} commit
+ * @returns {{ checkout: string, destination: string }}
+ */
+function materializeCommit(directory, commit) {
+	const destination = mkdtempSync(join(tmpdir(), 'extensions-frozen-inventory-'));
+	const checkout = join(destination, 'checkout');
+	try {
+		mkdirSync(checkout);
+		const env = { ...process.env, GIT_INDEX_FILE: join(destination, 'index') };
+		const git = args => {
+			const result = spawnSync('git', args, { cwd: directory, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+			if (result.error || result.status !== 0) throw new Error('git ' + args.join(' ') + ' failed: ' + (result.error?.message || result.stderr.trim()));
+		};
+		git(['read-tree', commit]);
+		git(['checkout-index', '--all', '--force', '--prefix=' + checkout + '/']);
+		return { checkout, destination };
+	} catch (error) {
+		rmSync(destination, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		throw error;
+	}
+}
+
+/**
+ * Read npm's expected package paths without writing a tarball or running
+ * lifecycle scripts. With `commit`, npm reads an isolated materialization of
+ * that commit so mutable ignore files and manifest selection cannot affect it.
+ *
+ * @param {string} directory
+ * @param {string} [commit]
  * @returns {string[]}
  */
-export function packInventory(directory) {
-	const result = runNpm(['pack', '--dry-run=true', '--ignore-scripts', '--json'], directory);
-	if (result.error || result.status !== 0) throw new Error('npm pack inventory failed: ' + (result.error?.message || result.stderr || result.stdout || result.status));
-	let records;
-	try { records = JSON.parse(result.stdout); }
-	catch (error) { throw new Error('npm pack inventory was not JSON: ' + error.message); }
-	if (!Array.isArray(records) || records.length !== 1) throw new Error('npm pack inventory did not describe exactly one package');
-	const files = records[0]?.files;
-	if (!Array.isArray(files) || files.length === 0) throw new Error('npm pack inventory has no files');
-	if (records[0].entryCount !== files.length) throw new Error('npm pack inventory entryCount does not match its files');
-	const paths = files.map(file => {
-		const path = file?.path;
-		if (typeof path !== 'string' || path.length === 0 || /[\x00-\x1f\x7f]/.test(path) || path.split('/').some(part => part === '' || part === '.' || part === '..')) {
-			throw new Error('npm pack inventory carries an invalid path: ' + JSON.stringify(path));
-		}
-		return path;
-	});
-	if (new Set(paths).size !== paths.length) throw new Error('npm pack inventory carries a duplicate path');
-	return paths.sort();
+export function packInventory(directory, commit) {
+	const frozen = commit === undefined ? null : materializeCommit(directory, commit);
+	const checkout = frozen?.checkout ?? directory;
+	try {
+		const result = runNpm(['pack', '--dry-run=true', '--ignore-scripts', '--json'], checkout);
+		if (result.error || result.status !== 0) throw new Error('npm pack inventory failed: ' + (result.error?.message || result.stderr || result.stdout || result.status));
+		let records;
+		try { records = JSON.parse(result.stdout); }
+		catch (error) { throw new Error('npm pack inventory was not JSON: ' + error.message); }
+		if (!Array.isArray(records) || records.length !== 1) throw new Error('npm pack inventory did not describe exactly one package');
+		const files = records[0]?.files;
+		if (!Array.isArray(files) || files.length === 0) throw new Error('npm pack inventory has no files');
+		if (records[0].entryCount !== files.length) throw new Error('npm pack inventory entryCount does not match its files');
+		const paths = files.map(file => {
+			const path = file?.path;
+			if (typeof path !== 'string' || path.length === 0 || /[\x00-\x1f\x7f]/.test(path) || path.split('/').some(part => part === '' || part === '.' || part === '..')) {
+				throw new Error('npm pack inventory carries an invalid path: ' + JSON.stringify(path));
+			}
+			return path;
+		});
+		if (new Set(paths).size !== paths.length) throw new Error('npm pack inventory carries a duplicate path');
+		return paths.sort();
+	} finally {
+		if (frozen !== null) rmSync(frozen.destination, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+	}
 }
 
 /**
@@ -158,7 +193,7 @@ export function checkoutReaders(directory) {
 		gitDirectory: () => { try { return statSync(join(directory, '.git')).isDirectory(); } catch { return false; } },
 		tree: commit => readCommitTree(directory, commit).tree,
 		pack: () => packCheckout(directory),
-		inventory: () => packInventory(directory),
+		inventory: commit => packInventory(directory, commit),
 		registry: (name, version) => readRegistryVersion(name, version),
 		json: name => JSON.parse(readFileSync(join(directory, name), 'utf8'))
 	};
@@ -263,7 +298,7 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
 	}
 	if (tarball !== null) {
 		await attempt('cannot compare the packed files with the npm pack inventory', () => {
-			const { compared, errors: differences } = packedInventoryErrors(tarball, read.inventory());
+			const { compared, errors: differences } = packedInventoryErrors(tarball, read.inventory(retained ? own.commit : undefined));
 			if (differences.length) errors.push(...differences);
 			else passed.push(compared + ' packed files match the npm pack inventory');
 		});
