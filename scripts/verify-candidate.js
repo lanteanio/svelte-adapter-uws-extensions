@@ -39,9 +39,9 @@
  * @module scripts/verify-candidate
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REGISTRY, digestMismatches, earlierMembers, readCandidates, readQualificationReports, registryTarballUrl } from './candidates.js';
 import { packedInventoryErrors, packedTreeErrors, readCommitTree } from './check-packed-tree.js';
@@ -94,6 +94,46 @@ export function packCheckout(directory) {
 	}
 }
 
+function inside(root, path) {
+	const relativePath = relative(root, path);
+	return relativePath === '' || (relativePath !== '..' && !relativePath.startsWith('..' + sep) && !isAbsolute(relativePath));
+}
+
+/**
+ * Reject links that can make npm read outside the frozen materialization.
+ * Traversal uses lstat and never descends through a link. Lexical escapes are
+ * refused before resolution; realpath also catches an internal link chain
+ * whose intermediate directory points outside.
+ *
+ * @param {string} root
+ * @param {{ lstat?: typeof lstatSync, readdir?: typeof readdirSync, readlink?: typeof readlinkSync, realpath?: typeof realpathSync.native }} [io]
+ */
+export function validateMaterializedLinks(root, io = {}) {
+	const read = {
+		lstat: io.lstat ?? lstatSync,
+		readdir: io.readdir ?? readdirSync,
+		readlink: io.readlink ?? readlinkSync,
+		realpath: io.realpath ?? realpathSync.native
+	};
+	const rootReal = read.realpath(root);
+	const invalid = path => new Error('frozen checkout symbolic link resolves outside the commit: ' + relative(root, path).split(sep).join('/'));
+	const visit = directory => {
+		for (const name of read.readdir(directory)) {
+			const path = join(directory, name);
+			const stat = read.lstat(path);
+			if (stat.isSymbolicLink()) {
+				const target = resolve(dirname(path), read.readlink(path));
+				if (!inside(root, target)) throw invalid(path);
+				let resolved;
+				try { resolved = read.realpath(target); }
+				catch { throw invalid(path); }
+				if (!inside(rootReal, resolved)) throw invalid(path);
+			} else if (stat.isDirectory()) visit(path);
+		}
+	};
+	visit(root);
+}
+
 /**
  * Materialize a commit without changing the source checkout or its index.
  * checkout-index writes through a temporary index and prefix; no branch,
@@ -115,6 +155,7 @@ function materializeCommit(directory, commit) {
 		};
 		git(['read-tree', commit]);
 		git(['checkout-index', '--all', '--force', '--prefix=' + checkout + '/']);
+		validateMaterializedLinks(checkout);
 		return { checkout, destination };
 	} catch (error) {
 		rmSync(destination, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

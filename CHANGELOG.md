@@ -98,7 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Retained release verification checks the exact qualified tarball against both recorded digests, its frozen Git tree and npm's packed-path inventory without writing a replacement archive. The inventory comes from an isolated materialization of the frozen commit, so mutable manifest and ignore files cannot narrow it. Directory publication still requires a primary checkout and a matching fresh pack.
+- Retained release verification checks the exact qualified tarball against both recorded digests, its frozen Git tree and npm's packed-path inventory without writing a replacement archive. The inventory comes from an isolated materialization of the frozen commit, so mutable manifest and ignore files cannot narrow it. Symbolic links must resolve within that materialization, preventing an ignore file from reading mutable external content. Directory publication still requires a primary checkout and a matching fresh pack.
 - `mockPlatform({ sockets })` sees subscriptions installed directly by plugins, applies `sendTo()` filters to live sockets, and refuses observer checks when the socket has no accessible user data.
 - Connection error messages mask passwords in bare addresses followed by diagnostic text and in backtick-quoted Redis and PostgreSQL connection strings.
 - PostgreSQL advisory NOTIFY bridges stop retrying a recovery notice once a Redis bus accepts it for relay, even when the leader has no local subscribers. A failing topic catalog provider is reported after five failures and retries with capped backoff while LISTEN remains active.

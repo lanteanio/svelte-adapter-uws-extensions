@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { PUBLISH_ORDER, digestMismatches, earlierMembers, parseCandidates, readCandidates, registryTarballUrl, tarballDigests } from '../scripts/candidates.js';
 import { blobId, comparePackedInventory, comparePackedTree, packedInventoryErrors, packedTreeErrors, parseTree, readCommitTree, readTarball } from '../scripts/check-packed-tree.js';
-import { CANDIDATES_ENV, packCheckout, packInventory, parseArguments, readRegistryVersion, verifyCandidate } from '../scripts/verify-candidate.js';
+import { CANDIDATES_ENV, packCheckout, packInventory, parseArguments, readRegistryVersion, validateMaterializedLinks, verifyCandidate } from '../scripts/verify-candidate.js';
 import { lockTrainAdapter } from '../scripts/lock-train-adapter.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -32,6 +32,15 @@ function git(directory, ...args) {
 	if (result.status !== 0) throw new Error('git ' + args.join(' ') + ': ' + result.stderr);
 	return result.stdout.trim();
 }
+
+const hasSymlinks = (() => {
+	const directory = temporary('extensions-symlink-probe-');
+	try {
+		writeFileSync(join(directory, 'target'), '');
+		symlinkSync(join(directory, 'target'), join(directory, 'link'));
+		return lstatSync(join(directory, 'link')).isSymbolicLink();
+	} catch { return false; }
+})();
 
 // One tar entry with a ustar header.
 const entry = (name, body, { type = '0', prefix = '' } = {}) => {
@@ -307,6 +316,50 @@ describe('packed tree comparison', () => {
 	}, 60_000);
 });
 
+describe('frozen materialization links', () => {
+	const linkStat = { isSymbolicLink: () => true, isDirectory: () => false };
+	const virtualLink = (root, link, target, realpath) => {
+		const io = {
+			lstat: path => path === link ? linkStat : lstatSync(path),
+			readlink: () => target
+		};
+		if (realpath) io.realpath = realpath;
+		return io;
+	};
+
+	it.each(['absolute', 'relative'])('rejects an %s escaping link without resolving or scanning its target', kind => {
+		const root = temporary('extensions-link-root-');
+		const external = temporary('extensions-link-external-');
+		mkdirSync(join(root, 'src'));
+		const link = join(root, 'src', '.npmignore');
+		writeFileSync(link, '');
+		const target = kind === 'absolute' ? join(external, 'ignore') : '../../outside';
+		const resolved = [], scanned = [];
+		const io = {
+			...virtualLink(root, link, target),
+			readdir: path => { scanned.push(path); return readdirSync(path); },
+			realpath: path => { resolved.push(path); return realpathSync.native(path); }
+		};
+		expect(() => validateMaterializedLinks(root, io)).toThrow('frozen checkout symbolic link resolves outside the commit: src/.npmignore');
+		expect(resolved).toEqual([realpathSync.native(root)]);
+		expect(scanned.includes(external)).toBe(false);
+	});
+
+	it('accepts an internal link and rejects an internal path that resolves through an external directory', () => {
+		const root = temporary('extensions-link-root-');
+		const external = temporary('extensions-link-external-');
+		mkdirSync(join(root, 'src'));
+		mkdirSync(join(root, 'config'));
+		const link = join(root, 'src', '.npmignore');
+		const target = join(root, 'config', 'ignore');
+		writeFileSync(link, '');
+		writeFileSync(target, '');
+		expect(() => validateMaterializedLinks(root, virtualLink(root, link, '../config/ignore'))).not.toThrow();
+		const io = virtualLink(root, link, '../config/ignore', path => path === target ? external : realpathSync.native(path));
+		expect(() => validateMaterializedLinks(root, io)).toThrow('frozen checkout symbolic link resolves outside the commit: src/.npmignore');
+	});
+});
+
 describe('verify step before npm publish', () => {
 	it('passes when this checkout publishes the qualified bytes and the adapter is already published', async () => {
 		const result = await verify({ inventory: () => packInventory(set.repos[EXTENSIONS].directory) });
@@ -395,7 +448,7 @@ describe('verify step before npm publish', () => {
 		expect(result.ok).toBe(false);
 		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
 		expect(result.errors).toEqual([expect.stringContaining('whose bytes are not the blob of commit ' + set.repos[EXTENSIONS].commit)]);
-	});
+	}, 60_000);
 
 	it('refuses an omission hidden by a mutable package manifest', async () => {
 		const directory = set.repos[EXTENSIONS].directory;
@@ -434,7 +487,7 @@ describe('verify step before npm publish', () => {
 		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
 		expect(result.passed).toContain('2 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit);
 		expect(result.errors).toEqual(['the tarball is missing 1 file(s) from the npm pack inventory: src/index.js']);
-	});
+	}, 60_000);
 
 	it('refuses an omission hidden by a nested npmignore', async () => {
 		const directory = set.repos[EXTENSIONS].directory;
@@ -471,7 +524,47 @@ describe('verify step before npm publish', () => {
 		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
 		expect(result.passed).toContain('2 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit);
 		expect(result.errors).toEqual(['the tarball is missing 1 file(s) from the npm pack inventory: src/index.js']);
-	});
+	}, 60_000);
+
+	it.runIf(hasSymlinks)('refuses an omission hidden by an absolute external ignore symlink', async () => {
+		const external = temporary('extensions-external-ignore-');
+		const target = join(external, 'ignore');
+		writeFileSync(target, '');
+		const candidateRepo = repository(EXTENSIONS, VERSIONS[EXTENSIONS], {
+			'package-lock.json': readFileSync(join(set.repos[EXTENSIONS].directory, 'package-lock.json'), 'utf8')
+		});
+		git(candidateRepo.directory, 'config', 'core.symlinks', 'true');
+		const link = join(candidateRepo.directory, 'src', '.npmignore');
+		symlinkSync(target, link);
+		git(candidateRepo.directory, 'add', 'src/.npmignore');
+		git(candidateRepo.directory, 'commit', '-q', '-m', 'Link ignore file');
+		candidateRepo.commit = git(candidateRepo.directory, 'rev-parse', 'HEAD');
+		const valid = packCheckout(candidateRepo.directory);
+		writeFileSync(target, 'index.js\n');
+		expect(git(candidateRepo.directory, 'status', '--porcelain', '--untracked-files=all')).toBe('');
+		const files = readTarball(valid);
+		files.delete('src/index.js');
+		const bytes = archive(...[...files].map(([path, body]) => entry('package/' + path, body)));
+		const tarball = 'external-absolute-ignore-missing-file.tgz';
+		writeFileSync(join(set.directory, tarball), bytes);
+		const candidatesPath = candidatesWith((_value, packages) => {
+			Object.assign(packages[1], { commit: candidateRepo.commit, tarball, ...tarballDigests(bytes) });
+		});
+		const result = await verifyCandidate({
+			directory: candidateRepo.directory,
+			candidatesPath,
+			reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
+			retained: true,
+			readers: {
+				registry: registryOf(published(ADAPTER)),
+				pack: () => { throw new Error('retained verification must not repack'); }
+			}
+		});
+		expect(result.ok).toBe(false);
+		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
+		expect(result.passed).toContain('2 packed files are the blobs of commit ' + candidateRepo.commit);
+		expect(result.errors).toEqual(['cannot compare the packed files with the npm pack inventory: frozen checkout symbolic link resolves outside the commit: src/.npmignore']);
+	}, 60_000);
 
 	it('refuses until every earlier package is on the registry with its candidate integrity', async () => {
 		const adapter = set.value.packages[0], key = ADAPTER + '@' + VERSIONS[ADAPTER];
