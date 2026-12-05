@@ -98,9 +98,35 @@ existing hashes, so no data rewrite is needed once the old writers are gone.
 
 For a rollback, stop and disconnect every companion-based snapshot and erasure
 worker before restarting older erasure writers. Older snapshots ignore the
-companion and continue to check the retained receipt fields. Companions left
-by the stopped workers expire at the cursor TTL; no manual deletion is needed.
-Do not revoke the new key or command grants until all new workers have stopped.
+companion and continue to check the retained receipt fields, so companions may
+remain while only older workers run. Do not revoke the new key or command grants
+until all new workers have stopped.
+
+**Before restarting companion-based snapshot workers after any period in which
+one-key erasure writers have run, delete every existing `:erase` companion or
+verify that every companion has expired.** Stop the one-key writers first, and
+finish this barrier before starting any new snapshot worker. An old erasure can
+leave a retained receipt beside an existing quiet `0`; stopping the old writer
+does not change that companion. The old script cannot update state whose key it
+does not know. Initialization rediscovers the receipt only when the companion
+is absent.
+
+For deletion, use `SCAN ... MATCH '<keyPrefix>cursor:*:erase'` on a standalone
+database or on every Redis/Valkey Cluster master, and delete only the matching
+companion keys with `DEL`. An exact known key is
+`DEL <keyPrefix>cursor:{<topic>}:erase`. On Cluster, delete keys individually or
+in same-slot groups rather than issuing one cross-slot multi-key `DEL`. The
+operator performing this cleanup needs `+scan` and `+del` in addition to key
+access; the cursor runtime role does not need those added commands. `UNLINK`
+with `+unlink` is an equivalent deletion choice.
+
+To use expiry instead, wait at least the configured cursor TTL after the last
+companion write, then verify with `SCAN` on the standalone database or every
+Cluster master that no `<keyPrefix>cursor:*:erase` key remains. Do not rely on
+elapsed time alone. Once deletion or expiry is verified, the first new snapshot
+uses `HSCAN` on the cursor hash, finds receipts retained by old erasures, writes
+companion state `1`, and refuses delayed positions at or below their erased
+activations.
 
 The new snapshot path issues `GET` on the companion and, when it is missing,
 `HSCAN` on the cursor hash followed by `SET ... EX <cursor TTL>` on the

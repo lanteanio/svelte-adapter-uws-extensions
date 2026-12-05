@@ -7,6 +7,7 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
+import { ONE_KEY_ERASE_SCRIPT } from '../../fixtures/cursor-one-key-erase.js';
 
 const sockets = [], servers = [], trackers = [], clients = [];
 afterEach(async () => {
@@ -243,10 +244,8 @@ it('pins the stopped-writer boundary for one-key erasure scripts', async () => {
 
 	// A one-key writer cannot maintain companion state it does not know. The
 	// deployment procedure keeps it stopped while two-key snapshots run.
-	const oneKeyErase = ERASE_SCRIPT.replace("if #KEYS == 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[9]) end\n", '');
-	expect(oneKeyErase).not.toBe(ERASE_SCRIPT);
 	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
-	const reply = await client.redis.eval(oneKeyErase, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
+	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
 		value, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
 	expect(Number(reply[0])).toBe(1);
 	expect(await client.redis.get(state)).toBe('0');
@@ -255,6 +254,33 @@ it('pins the stopped-writer boundary for one-key erasure scripts', async () => {
 
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(1);
 	expect(await client.redis.hget(hash, 'stale')).toBe(value);
+});
+
+it('rediscovers a rollback receipt after the required companion cleanup', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{reupgrade}'), state = erasureStateKey(hash);
+	const now = Date.now(), user = 'mover';
+	const value = JSON.stringify({ user, activation: 1, data: { x: 1 }, ts: now });
+	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 }, ts: now });
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
+	expect(await client.redis.get(state)).toBe('0');
+
+	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
+	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
+		value, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
+	expect(Number(reply[0])).toBe(1);
+	expect(await client.redis.hget(hash, 'stale')).toBeNull();
+	expect(await client.redis.hget(hash, 'other')).toBe(other);
+	expect(await client.redis.get(state)).toBe('0');
+	expect(await client.redis.pttl(state)).toBeGreaterThan(0);
+
+	// Stop the one-key writers, remove every companion, and only then restart
+	// two-key snapshots. Initialization sees the retained rollback receipt.
+	expect(await client.redis.del(state)).toBe(1);
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(0);
+	expect(await client.redis.hget(hash, 'stale')).toBeNull();
+	expect(await client.redis.hget(hash, 'other')).toBe(other);
+	expect(await client.redis.get(state)).toBe('1');
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {
