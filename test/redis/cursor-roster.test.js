@@ -15,11 +15,39 @@ function setup(options = {}) {
 	trackers.push(cursor);
 	const platform = mockPlatform();
 	const ws = mockWs({ id: 'watcher' });
-	const relay = (event, payload) => client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'board', event, payload }));
+	const relay = (event, payload, activation) => client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'board', event, payload, activation }));
 	return { cursor, client, platform, ws, relay };
 }
 
 describe('cursor snapshot roster', () => {
+	it('keeps a removed cursor out of mixed movement until it joins again', async () => {
+		const { cursor, platform, ws, relay } = setup({ binary: false });
+		await cursor.attach(ws, 'board', platform);
+		const key = 'peer:1', other = 'peer:2';
+		const user = { id: 'mover' };
+		await relay('join', { key, user }, 1);
+		await relay('join', { key: other, user: { id: 'other' } }, 2);
+		await relay('remove', { key }, 1);
+		platform.reset();
+
+		await relay('join', { key, user }, 1);
+		await relay('update', { key, data: { x: 1 } });
+		await relay('bulk', [{ key: other, data: { x: 4 } }, { key, data: { x: 2 } }]);
+		expect(platform.published.filter((frame) => ['join', 'update', 'bulk'].includes(frame.event))).toEqual([
+			expect.objectContaining({ event: 'update', data: { key: other, data: { x: 4 } } })
+		]);
+		await cursor.snapshot(ws, 'board', platform);
+		expect(platform.sent.find((frame) => frame.event === 'catalog').data).toEqual([{ key: other, user: { id: 'other' } }]);
+
+		platform.reset();
+		await relay('join', { key, user }, 3);
+		await relay('update', { key, data: { x: 5 } });
+		expect(platform.published).toEqual([
+			expect.objectContaining({ event: 'join', data: { key, user } }),
+			expect.objectContaining({ event: 'update', data: { key, data: { x: 5 } } })
+		]);
+	});
+
 	it('keeps a join that arrives before the persisted snapshot catches up', async () => {
 		const { cursor, platform, ws, relay } = setup();
 		await cursor.attach(ws, 'board', platform);

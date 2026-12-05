@@ -2096,6 +2096,49 @@ describe('redis cursor', () => {
 	});
 
 	describe('remove suppresses local broadcast when Redis fails', () => {
+		it('keeps a rejoined cursor when only the previous removal reply is pending', async () => {
+			vi.useFakeTimers();
+			const settings = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
+			const mover = createCursor(client, settings), observer = createCursor(client, settings);
+			const peer = mockPlatform(), socket = mockWs({ id: 'mover' }), watcher = mockWs({ id: 'watcher' });
+			const hash = client.key('cursor:{board}');
+			await observer.attach(watcher, 'board', peer);
+			await mover.attach(socket, 'board', platform);
+			mover.update(socket, 'board', { x: 1 }, platform);
+			await vi.advanceTimersByTimeAsync(80);
+			const [entry] = await observer.list('board');
+			const execute = client.redis.eval.bind(client.redis);
+			const removed = Promise.withResolvers(), proceed = Promise.withResolvers();
+			const spy = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				const result = await execute(script, ...args);
+				if (script === REMOVE_SNAPSHOT_SCRIPT) {
+					removed.resolve(result);
+					await proceed.promise;
+				}
+				return result;
+			});
+			platform.reset(); peer.reset();
+			const removal = mover.remove(socket, platform, 'board');
+			try {
+				expect(await removed.promise).toBe(1);
+				mover.update(socket, 'board', { x: 3 }, platform);
+				await vi.advanceTimersByTimeAsync(80);
+				expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 3 });
+				proceed.resolve();
+				await removal;
+				await vi.advanceTimersByTimeAsync(80);
+				for (const consumer of [platform, peer]) {
+					expect(consumer.published.some((frame) => frame.event === 'remove' && frame.data.key === entry.key)).toBe(false);
+				}
+				expect(await observer.list('board')).toEqual([expect.objectContaining({ key: entry.key, data: { x: 3 } })]);
+			} finally {
+				proceed.resolve();
+				await removal;
+				spy.mockRestore();
+				mover.destroy(); observer.destroy();
+			}
+		});
+
 		it.each([false, true])('retires queued single-topic moves while storage is pending (rejoin: %s)', async rejoin => {
 			vi.useFakeTimers();
 			const settings = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };

@@ -665,7 +665,7 @@ export function createCursor(client, options = {}) {
 		const erased = Number(activation);
 		return latest === 0 || (Number.isSafeInteger(erased) && latest <= erased);
 	}
-	function forgetPosition(topic, field, state) {
+	function forgetPosition(topic, field, state, activation) {
 		// Erasure covers queued delivery as well as pending persistence.
 		// Drop both origins before any I/O can let the next tick run.
 		const pending = topicFlush.get(topic);
@@ -683,7 +683,16 @@ export function createCursor(client, options = {}) {
 		entries?.delete(field);
 		if (entries?.size === 0) { topics.delete(topic); activeTopics.delete(topic); }
 		state?.topics.delete(topic);
-		roster.record(topic, EVENTS.REMOVE, { key: field });
+		roster.record(topic, EVENTS.REMOVE, { key: field }, Number(activation));
+	}
+
+	function rememberErasure(topic, field, activation, platform) {
+		let state;
+		if (field.startsWith(instanceId + ':')) {
+			for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
+		}
+		forgetPosition(topic, field, state, activation);
+		if (platform) queueRemove(topic, field, platform);
 	}
 
 	function onPeerMessage(parsed, platform) {
@@ -692,15 +701,13 @@ export function createCursor(client, options = {}) {
 			const erased = typeof parsed.eraseId === 'string';
 			if ((erased || Number.isSafeInteger(parsed.activation)) && !erasureApplies(parsed.topic, field, parsed.activation)) return;
 			if (erased) {
-				let state;
-				if (field.startsWith(instanceId + ':')) {
-					for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
-				}
-				forgetPosition(parsed.topic, field, state);
+				const receivingPlatform = hasLocalInterest(parsed.topic, platform) ? platform : undefined;
+				rememberErasure(parsed.topic, field, parsed.activation, receivingPlatform);
+				return;
 			}
 		}
 		if (!hasLocalInterest(parsed.topic, platform)) return;
-		roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
+		const payload = roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
 		// Receiver-side coalescing for high-frequency cursor-position
 		// events. UPDATE / BULK enqueue into the local topic's
 		// inboundDirty map so the NEXT local flush emits one combined
@@ -713,28 +720,26 @@ export function createCursor(client, options = {}) {
 		// CATALOG / JOIN / REMOVE stay immediate: low-frequency
 		// roster events where coalescing would add latency without
 		// smoothness benefit.
-		if (parsed.event === EVENTS.UPDATE && parsed.payload && typeof parsed.payload.key === 'string') {
-			enqueueInbound(parsed.topic, parsed.payload.key, parsed.payload.data, platform);
-		} else if (parsed.event === EVENTS.BULK && Array.isArray(parsed.payload)) {
-			for (const entry of parsed.payload) {
-				if (entry && typeof entry.key === 'string') {
-					enqueueInbound(parsed.topic, entry.key, entry.data, platform);
-				} else inputDropped('invalid_envelope', 'relay_receive');
-			}
-		} else if (parsed.event === EVENTS.REMOVE && parsed.payload && typeof parsed.payload.key === 'string') {
+		if (parsed.event === EVENTS.UPDATE) {
+			if (payload) enqueueInbound(parsed.topic, payload.key, payload.data, platform);
+		} else if (parsed.event === EVENTS.BULK) {
+			for (const entry of payload) enqueueInbound(parsed.topic, entry.key, entry.data, platform);
+		} else if (parsed.event === EVENTS.REMOVE && payload) {
 			const pending = topicFlush.get(parsed.topic);
-			pending?.order.delete(pending.inboundDirty.get(parsed.payload.key));
-			pending?.inboundDirty.delete(parsed.payload.key);
+			pending?.order.delete(pending.inboundDirty.get(payload.key));
+			pending?.inboundDirty.delete(payload.key);
 			// Peer-relayed cursor removes are coalesced through the
 			// same tick buffer the local close path uses. Without
 			// this, a mass-disconnect on one instance produces an
 			// equally-sized O(N) immediate-publish storm on every
 			// other instance, propagating the OOM risk cluster-wide.
-			queueRemove(parsed.topic, parsed.payload.key, platform);
-		} else {
+			queueRemove(parsed.topic, payload.key, platform);
+		} else if (parsed.event === EVENTS.JOIN && payload) {
 			// The same key can return after local room eviction on its owner.
-			if (parsed.event === EVENTS.JOIN && typeof parsed.payload?.key === 'string') cancelRemove(parsed.topic, parsed.payload.key);
-			emit('__cursor:' + parsed.topic, parsed.event, parsed.payload, platform);
+			cancelRemove(parsed.topic, payload.key);
+			emit('__cursor:' + parsed.topic, parsed.event, payload, platform);
+		} else if (parsed.event !== EVENTS.JOIN && parsed.event !== EVENTS.REMOVE) {
+			emit('__cursor:' + parsed.topic, parsed.event, payload, platform);
 		}
 	}
 
@@ -796,6 +801,7 @@ export function createCursor(client, options = {}) {
 		},
 		onMessage: onPeerMessage,
 		erasureApplies,
+		rememberErasure,
 		queueRemove,
 		inUse: () => wsState.size > 0 || topicMembers.size > 0
 	});
@@ -1716,7 +1722,7 @@ export function createCursor(client, options = {}) {
 				} else fields.set(field, evidence);
 				// A retry receipt alone cannot establish that the current local
 				// occupant still belongs to the identity that was erased.
-				if (!evidence.receipt && erasureApplies(topic, field, evidence.activation)) forgetPosition(topic, field, states.get(field));
+				if (!evidence.receipt && erasureApplies(topic, field, evidence.activation)) forgetPosition(topic, field, states.get(field), evidence.activation);
 			};
 			// A mover waiting for its first tick may have no Redis field yet.
 			roster.visitKnown((topic, field, user, activation) => {

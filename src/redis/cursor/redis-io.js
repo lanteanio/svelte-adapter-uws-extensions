@@ -54,7 +54,7 @@ const SUBSCRIBE_RETRY_MAX_MS = 30000;
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, activationOf?: Function, erasureApplies: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -76,6 +76,7 @@ export function createRedisIo({
 	recoverTopic,
 	onMessage,
 	erasureApplies,
+	rememberErasure,
 	queueRemove,
 	inUse
 }) {
@@ -89,7 +90,7 @@ export function createRedisIo({
 		unconfirmedEchoes.delete(id);
 		clearTimer(pending.timer);
 		pending.delivered = delivered;
-		if (delivered && activePlatform && erasureApplies(pending.topic, pending.key, activation)) queueRemove(pending.topic, pending.key, activePlatform);
+		if (delivered && activePlatform && erasureApplies(pending.topic, pending.key, activation)) rememberErasure(pending.topic, pending.key, activation, activePlatform);
 	}
 
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
@@ -672,9 +673,9 @@ export function createRedisIo({
 	}
 
 	/**
-	 * Remove the owned (topic, cursor key) pairs. REMOVE rides the same
-	 * ordered publish path as moves so a later join cannot overtake it while
-	 * execMultiSlot waits behind the shared client budget, and a queued HDEL
+	 * Remove the owned (topic, cursor key) pairs. Discard parked moves and
+	 * publish REMOVE before execMultiSlot waits behind the client budget
+	 * so a later join cannot overtake it. A queued HDEL
 	 * skips if the key rejoined under a newer activation. Returns false when
 	 * Redis did not take an HDEL; a refused REMOVE publish still reaches the
 	 * breaker but does not undo the erasure (other instances age the entry out).

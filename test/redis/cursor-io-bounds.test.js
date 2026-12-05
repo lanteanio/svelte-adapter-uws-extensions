@@ -238,7 +238,7 @@ it('discards parked standalone moves for a key when removeEntriesBatch or eraseK
 	io = createRedisIo({
 		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
 		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
-		erasureApplies: () => true, queueRemove: () => {}
+		erasureApplies: () => true, rememberErasure: () => {}, queueRemove: () => {}
 	});
 	const ready = io.ensureSubscriber({});
 	io.relay('room', 'join', { key: 'closed' });

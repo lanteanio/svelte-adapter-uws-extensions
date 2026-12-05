@@ -49,29 +49,56 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		timer?.unref?.();
 	}
 	function recordOne(item, event, entries, ts, activation) {
-		if (!item || typeof item.key !== 'string') return;
+		if (!item || typeof item.key !== 'string') return false;
 		let entry = entries.get(item.key);
 		if (!entry) entries.set(item.key, entry = {});
-		entry.removed = event === EVENTS.REMOVE;
-		if (entry.removed) { delete entry.user; delete entry.data; }
-		if (event === EVENTS.JOIN) {
+		if (event === EVENTS.REMOVE) {
+			entry.withdrawn = true;
+			entry.removed = true;
+			if (Number.isSafeInteger(activation) && activation > 0) entry.activation = activation;
+			delete entry.user;
+			delete entry.data;
+		} else if (event === EVENTS.JOIN) {
+			const joined = Number.isSafeInteger(activation) && activation > 0 ? activation : undefined;
+			if (entry.withdrawn && joined && entry.activation >= joined) return false;
+			entry.withdrawn = false;
+			entry.removed = false;
 			entry.user = item.user;
-			entry.activation = Number.isSafeInteger(activation) && activation > 0 ? activation : undefined;
+			entry.activation = joined;
+		} else {
+			// A move can arrive after a different worker has erased this key.
+			// Only a JOIN can start a new activation after a known removal.
+			if (entry.withdrawn) return false;
+			entry.removed = false;
+			entry.data = item.data;
 		}
-		if (event === EVENTS.UPDATE || event === EVENTS.BULK) entry.data = item.data;
 		entry.ts = ts;
 		entry.version = ++version;
+		return true;
 	}
 	function record(topic, event, payload, activation = undefined) {
-		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE) return;
-		if (event === EVENTS.BULK && !Array.isArray(payload)) return;
+		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE) return payload;
+		if (event === EVENTS.BULK && !Array.isArray(payload)) return [];
 		let entries = live.get(topic);
 		if (!entries) live.set(topic, entries = new Map());
 		const ts = monotonicNow();
 
-		if (event === EVENTS.BULK) for (const item of payload) recordOne(item, event, entries, ts, undefined);
-		else recordOne(payload, event, entries, ts, activation);
 		arm();
+		if (event !== EVENTS.BULK) return recordOne(payload, event, entries, ts, activation) ? payload : null;
+
+		// Keep the incoming array on the common path. A mixed batch still
+		// delivers every valid move even when one key has been withdrawn.
+		let accepted = payload;
+		for (let i = 0; i < payload.length; i++) {
+			const item = payload[i];
+			if (recordOne(item, event, entries, ts, undefined)) {
+				if (accepted !== payload) accepted.push(item);
+			} else {
+				if (!item || typeof item.key !== 'string') inputDropped('invalid_envelope', 'relay_receive');
+				if (accepted === payload) accepted = payload.slice(0, i);
+			}
+		}
+		return accepted;
 	}
 	function merge(topic, all, platform) {
 		const result = new Map();
