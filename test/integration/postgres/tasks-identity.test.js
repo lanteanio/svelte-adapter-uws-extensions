@@ -212,25 +212,44 @@ describe('postgres tasks per-tenant dispatch (integration)', () => {
 		}
 	});
 
-	it('reads the pending-scope index with the name and never rows of other names', async () => {
+	it('reads the pending-scope index in the registered claim without filtering other names', async () => {
 		const r = runner();
 		for (let i = 0; i < 200; i++) await r.enqueue('other', { input: owner('t1', 'o' + i) });
 		for (let i = 0; i < 50; i++) await r.enqueue('job', { input: owner('t' + (i % 5), 'u' + i) });
 		await client.query(`ANALYZE ${TABLE}`);
 		const connection = await client.connect();
+		let statement;
+		const capture = {
+			query(config) {
+				if (config.name === 'tasks_claim_registered_' + TABLE) statement = config;
+				return connection.query(config);
+			}
+		};
 		try {
-			await connection.query('SET enable_seqscan = off');
-			const plan = await connection.query(`EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) SELECT svti_tasks_id FROM ${TABLE}
-				WHERE status = 'pending' AND identity_version = 1 AND name = 'job' AND tenant_id = 't1'
-				ORDER BY identity_version, name, tenant_id, created_at LIMIT 10`);
-			const text = JSON.stringify(plan.rows[0]['QUERY PLAN']);
-			expect(text).toContain(`idx_${TABLE}_pending_scope`);
-			expect(text).not.toContain('Rows Removed by Filter');
-			// The claim serves the registered name and leaves the others pending.
-			const claimed = await sql().claimPending(10, ['job']);
+			await connection.query('BEGIN');
+			await connection.query('SET LOCAL enable_seqscan = off');
+			const claimed = await createTaskSql({ client: capture, table: TABLE, fenceTtl: 30, rowTtl: 3600, autoMigrate: false }).claimPending(10, ['job']);
 			expect(claimed).toHaveLength(10);
 			expect(claimed.every((row) => row.name === 'job')).toBe(true);
+			expect(statement).toBeDefined();
+			const plan = await connection.query({
+				text: `EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) ${statement.text}`,
+				values: statement.values
+			});
+			const nodes = [];
+			const visit = (node) => {
+				nodes.push(node);
+				for (const child of node.Plans ?? []) visit(child);
+			};
+			visit(plan.rows[0]['QUERY PLAN'][0].Plan);
+			const reads = nodes.filter((node) => node['Relation Name'] === TABLE && node['Index Name']?.includes('_pending_'));
+			expect(reads.length).toBeGreaterThan(0);
+			for (const node of reads) {
+				expect(node['Index Name']).toBe(`idx_${TABLE}_pending_scope`);
+				expect(node['Rows Removed by Filter'] ?? 0).toBe(0);
+			}
 		} finally {
+			await connection.query('ROLLBACK');
 			connection.release(true);
 		}
 	});
