@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, SubscribeContext } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -172,6 +172,8 @@ export interface ShardedBus {
 	 * `subscribeBatch` calls `followBatch` (skipping `__`-prefixed
 	 * topics like `subscribe` does), `unsubscribe` calls `unfollow`,
 	 * `close` unfollows every topic the connection had subscribed to.
+	 * When a prefix gate rewrites a topic, the bus follows the original
+	 * wire topic carried in the subscribe context.
 	 *
 	 * `subscribe` and `subscribeBatch` are marked as plugin side effects,
 	 * so exporting them as-is does not count as the app taking over the
@@ -181,9 +183,9 @@ export interface ShardedBus {
 	 * adapter documents.
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
-		subscribeBatch(ws: any, topics: string[], ctx: { platform: Platform }): Promise<void>;
-		unsubscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: any, topic: string, ctx: SubscribeContext): Promise<void>;
+		subscribeBatch(ws: any, topics: string[], ctx: SubscribeContext): Promise<void>;
+		unsubscribe(ws: any, topic: string, ctx: SubscribeContext): Promise<void>;
 		close(ws: any, ctx: { platform: Platform }): Promise<void>;
 	};
 }

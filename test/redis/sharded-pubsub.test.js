@@ -819,6 +819,25 @@ describe('redis sharded bus', () => {
 			await bus.deactivate();
 		});
 
+		it('follows and releases wire topics while leaving observer checks side-effect free', async () => {
+			const bus = createShardedBus(client);
+			try {
+				await bus.activate(platform);
+				const socket = {};
+				const subscriber = client._pubsubHandlers.at(-1);
+				await bus.hooks.subscribe(socket, 'board:observe', { platform, wireTopic: '@board/observe', authorizationOnly: true });
+				await bus.hooks.subscribeBatch(socket, ['board:check'], { platform, wireTopics: ['@board/check'], authorizationOnly: true });
+				expect(subscriber.shardedChannels.size).toBe(0);
+
+				await bus.hooks.subscribe(socket, 'board:first', { platform, wireTopic: '@board/first' });
+				await bus.hooks.subscribeBatch(socket, ['board:second', 'chat'], { platform, wireTopics: ['@board/second', 'chat'] });
+				expect([...subscriber.shardedChannels].sort()).toEqual(['uws:sharded:@board/first', 'uws:sharded:@board/second', 'uws:sharded:chat']);
+
+				for (const topic of ['@board/first', '@board/second', 'chat']) await bus.hooks.unsubscribe(socket, topic, { platform });
+				expect(subscriber.shardedChannels.size).toBe(0);
+			} finally { await bus.deactivate(); }
+		});
+
 		it('subscribe is idempotent for the same ws+topic', async () => {
 			const bus = createShardedBus(client);
 			await bus.activate(platform);

@@ -2083,7 +2083,9 @@ export function createShardedBus(client, options = {}) {
 		// the adapter believe the app took over the topic decision and disarm
 		// the server-grant gate for every application topic.
 		hooks: markSideEffectHooks({
-			async subscribe(ws, topic) {
+			async subscribe(ws, logicalTopic, ctx) {
+				if (ctx?.authorizationOnly) return;
+				const topic = ctx?.wireTopic ?? logicalTopic;
 				if (topic.startsWith('__') || closedSockets.has(ws)) return;
 				let topics = wsFollows.get(ws);
 				if (!topics) {
@@ -2110,13 +2112,14 @@ export function createShardedBus(client, options = {}) {
 					throw err;
 				}
 			},
-			async subscribeBatch(ws, topics) {
-				if (!Array.isArray(topics) || topics.length === 0 || closedSockets.has(ws)) return;
+			async subscribeBatch(ws, topics, ctx) {
+				if (ctx?.authorizationOnly || !Array.isArray(topics) || topics.length === 0 || closedSockets.has(ws)) return;
 				const held = wsFollows.get(ws);
 				const fresh = new Set();
 				/** @type {Set<Promise<void>> | null} */
 				let waits = null;
-				for (const topic of topics) {
+				for (let i = 0; i < topics.length; i++) {
+					const topic = ctx?.wireTopics?.[i] ?? topics[i];
 					if (typeof topic !== 'string' || topic.startsWith('__')) continue;
 					const prior = held?.get(topic);
 					if (!prior) fresh.add(topic);

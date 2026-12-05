@@ -21,6 +21,11 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  * concern, not something this test can pin.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createPublishRateAggregator } from '../../../src/redis/publish-rate.js';
@@ -90,6 +95,72 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 			// If we got here, the major-version parse and >= 7 gate let us through.
 		});
 	});
+
+	it.skipIf(typeof subscriptions.registerPrefixSubscribeGate !== 'function')
+		.each(['subscribe', 'subscribe-batch'])('delivers rewritten %s topics across instances and releases the wire channels', async type => {
+			const prefix = '@wire-' + randomUUID() + '/';
+			const first = prefix + 'first';
+			const last = prefix + 'last';
+			const denied = prefix + 'denied';
+			const accepted = type === 'subscribe' ? [first] : [first, last];
+			subscriptions.registerPrefixSubscribeGate(prefix, (_ws, topic) => {
+				if (topic === denied) return { allow: false, reason: 'GONE' };
+				return 'board:' + topic.slice(prefix.length);
+			});
+			const senderClient = createBackendClient();
+			const channelPrefix = uniqueChannelPrefix('wire');
+			const sender = createShardedBus(senderClient, { channelPrefix });
+			const receiver = track(createShardedBus(client, { channelPrefix }));
+			const members = isClusterBackend() ? client.redis.nodes('master') : [client.redis];
+			async function followerCount(topic) {
+				const counts = await Promise.all(members.map(node => node.pubsub('SHARDNUMSUB', channelPrefix + topic)));
+				return counts.reduce((total, [, count]) => total + count, 0);
+			}
+			let source, target;
+			try {
+				source = await createTestServer({ handler: {} });
+				target = await createTestServer({ handler: {
+					...(type === 'subscribe' ? { subscribe: receiver.hooks.subscribe } : { subscribeBatch: receiver.hooks.subscribeBatch }),
+					unsubscribe: receiver.hooks.unsubscribe,
+					close: receiver.hooks.close
+				} });
+				await sender.activate(source.platform);
+				await receiver.activate(target.platform);
+				const socket = target.track(new WebSocket(target.wsUrl));
+				const frames = [];
+				socket.on('message', (raw, binary) => { if (!binary) frames.push(JSON.parse(raw.toString())); });
+				await once(socket, 'open');
+				const send = frame => socket.send(JSON.stringify({ ...frame, ref: 'board-subscribe' }));
+				if (type === 'subscribe') {
+					send({ type, topic: first });
+					send({ type, topic: denied });
+				} else send({ type, topics: [first, denied, last] });
+
+				for (const topic of accepted) {
+					await expect.poll(() => frames.find(frame => frame.ref === 'board-subscribe' && frame.topic === topic)).toMatchObject({ type: 'subscribed' });
+					expect(await followerCount(topic)).toBe(1);
+					expect(await followerCount('board:' + topic.slice(prefix.length))).toBe(0);
+				}
+				await expect.poll(() => frames.find(frame => frame.type === 'subscribe-denied' && frame.topic === denied)?.reason).toBe('GONE');
+				expect(await followerCount(denied)).toBe(0);
+				expect(target.platform.subscribers(denied)).toBe(0);
+
+				const publisher = sender.wrap(source.platform);
+				for (const topic of accepted) {
+					publisher.publish(topic, 'board-change', { topic }, { seq: false });
+					await expect.poll(() => frames.find(frame => frame.topic === topic && frame.event === 'board-change')?.data).toEqual({ topic });
+					send({ type: 'unsubscribe', topic });
+					await expect.poll(() => followerCount(topic)).toBe(0);
+				}
+			} finally {
+				try {
+					await Promise.all([target?.close(), source?.close()]);
+				} finally {
+					try { await sender.deactivate(); }
+					finally { await senderClient.quit(); }
+				}
+			}
+		});
 
 	it.skipIf(isClusterBackend())('admits a replacement follower after an abandoned subscription finishes unsubscribing', async () => {
 		const channelPrefix = uniqueChannelPrefix('replacement');
