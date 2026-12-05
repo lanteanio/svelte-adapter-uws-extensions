@@ -9,6 +9,7 @@ import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createTaskSql } from '../../../src/postgres/_tasks-sql.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
+import { taskClaimPlanErrors } from '../../helpers/task-claim-plan.js';
 
 const TABLE = 'identity_tasks';
 const UPGRADE = 'identity_tasks_v3';
@@ -236,18 +237,7 @@ describe('postgres tasks per-tenant dispatch (integration)', () => {
 				text: `EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) ${statement.text}`,
 				values: statement.values
 			});
-			const nodes = [];
-			const visit = (node) => {
-				nodes.push(node);
-				for (const child of node.Plans ?? []) visit(child);
-			};
-			visit(plan.rows[0]['QUERY PLAN'][0].Plan);
-			const reads = nodes.filter((node) => node['Relation Name'] === TABLE && node['Index Name']?.includes('_pending_'));
-			expect(reads.length).toBeGreaterThan(0);
-			for (const node of reads) {
-				expect(node['Index Name']).toBe(`idx_${TABLE}_pending_scope`);
-				expect(node['Rows Removed by Filter'] ?? 0).toBe(0);
-			}
+			expect(taskClaimPlanErrors(plan.rows[0]['QUERY PLAN'][0].Plan, TABLE)).toEqual([]);
 		} finally {
 			await connection.query('ROLLBACK');
 			connection.release(true);
