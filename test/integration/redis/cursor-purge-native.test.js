@@ -42,20 +42,23 @@ async function subscribe(client, topic) {
 	await waitFor(() => { if (client.state.error) throw client.state.error; return client.frames.some(frame => frame.type === 'subscribed' && frame.ref === ref); }, 'subscription');
 }
 
+async function cursorServer(tracker, topic) {
+	const server = await createTestServer({ handler: {
+		...tracker.hooks,
+		upgrade: ({ headers }) => ({ id: headers['x-id'] }),
+		async open(ws, { platform }) { await tracker.attach(ws, topic, platform); },
+		subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; }
+	} });
+	servers.push(server);
+	return server;
+}
+
 it('removes an erased cursor from real local and remote WebSocket observers', async () => {
 	const id = randomUUID(), topic = 'erase-' + id, prefix = 'cursor-erase:' + id + ':';
 	const localClient = createBackendClient({ keyPrefix: prefix }), peerClient = createBackendClient({ keyPrefix: prefix }); clients.push(localClient, peerClient);
 	const make = client => { const t = createCursor(client, { binary: false, throttle: 0, topicThrottle: 16, snapshotIntervalMs: 0 }); trackers.push(t); return t; };
 	const local = make(localClient), peer = make(peerClient);
-	const start = async tracker => {
-		const server = await createTestServer({ handler: {
-			...tracker.hooks,
-			upgrade: ({ headers }) => ({ id: headers['x-id'] }),
-			async open(ws, { platform }) { await tracker.attach(ws, topic, platform); },
-			subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; }
-		} }); servers.push(server); return server;
-	};
-	const a = await start(local), b = await start(peer);
+	const a = await cursorServer(local, topic), b = await cursorServer(peer, topic);
 	const observer = await connect(a, 'observer'), remote = await connect(b, 'remote'), victim = await connect(a, 'erased');
 	await Promise.all([subscribe(observer, topic), subscribe(remote, topic), subscribe(victim, topic)]);
 	const nativeVictim = [...a.wsConnections].find(ws => ws.getUserData().id === 'erased');
@@ -68,6 +71,73 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	await waitFor(() => removed(observer).length && removed(remote).length, 'erasure on both native observers');
 	expect(removed(observer)).toHaveLength(1); expect(removed(remote)).toHaveLength(1);
 	expect(await localClient.redis.hget(localClient.key('cursor:{' + topic + '}'), key)).toBeNull();
+});
+
+it('keeps peer movement withdrawn through erasure until a fresh join', async () => {
+	const topic = 'board', prefix = 'cursor-erase:' + randomUUID() + ':';
+	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+	const worker = () => {
+		const client = createBackendClient({ keyPrefix: prefix });
+		const tracker = createCursor(client, options);
+		clients.push(client);
+		trackers.push(tracker);
+		return { client, tracker };
+	};
+	const origin = worker(), observer = worker(), eraser = worker();
+	const sender = await cursorServer(origin.tracker, topic);
+	const receiver = await cursorServer(observer.tracker, topic);
+	const watching = await connect(receiver, 'observer');
+	const moving = await connect(sender, 'mover');
+	const other = await connect(sender, 'other');
+	await Promise.all([subscribe(watching, topic), subscribe(moving, topic), subscribe(other, topic)]);
+	const socketOf = id => [...sender.wsConnections].find(ws => ws.getUserData().id === id);
+	const mover = socketOf('mover'), bystander = socketOf('other');
+	const moves = () => watching.frames.flatMap(frame => frame.topic !== '__cursor:' + topic
+		? [] : frame.event === 'update' ? [frame.data] : frame.event === 'bulk' ? frame.data : []);
+	origin.tracker.update(mover, topic, { x: 1 }, sender.platform);
+	await waitFor(() => moves().some(move => move.data.x === 1), 'first peer move');
+	const key = moves().find(move => move.data.x === 1).key;
+	const hash = origin.client.key('cursor:{' + topic + '}');
+	await waitFor(() => origin.client.redis.hget(hash, key), 'stored movement');
+
+	const transport = origin.client.redis;
+	const send = transport.sendCommand;
+	const proceed = Promise.withResolvers(), forwarded = Promise.withResolvers();
+	let held = false;
+	transport.sendCommand = function (command, ...args) {
+		if (command.name !== 'publish' || command.args[0] !== origin.client.key('cursor:events')) {
+			return send.call(this, command, ...args);
+		}
+		const frame = JSON.parse(command.args[1]);
+		if (frame.event !== 'update' || frame.payload.key !== key || frame.payload.data.x !== 2) {
+			return send.call(this, command, ...args);
+		}
+		held = true;
+		const submitted = proceed.promise.then(() => send.call(this, command, ...args));
+		submitted.then(forwarded.resolve, forwarded.reject);
+		return submitted;
+	};
+	try {
+		origin.tracker.update(mover, topic, { x: 2 }, sender.platform);
+		await waitFor(() => held, 'outbound movement');
+		expect(await eraser.tracker.purgeUser(null, 'mover')).toBe(1);
+		const removed = connection => connection.frames.some(frame => frame.event === 'remove' && frame.data.key === key);
+		await waitFor(() => removed(watching) && removed(moving), 'peer removal');
+		proceed.resolve();
+		await forwarded.promise;
+		origin.tracker.update(bystander, topic, { x: 3 }, sender.platform);
+		await waitFor(() => moves().some(move => move.data.x === 3), 'subsequent unrelated movement');
+		expect(moves().filter(move => move.key === key).map(move => move.data.x)).toEqual([1]);
+
+		origin.tracker.update(mover, topic, { x: 4 }, sender.platform);
+		await waitFor(() => moves().some(move => move.key === key && move.data.x === 4), 'fresh movement');
+		const joins = watching.frames.filter(frame => frame.event === 'join' && frame.data.key === key);
+		expect(joins).toHaveLength(2);
+		expect(moves().filter(move => move.key === key).map(move => move.data.x)).toEqual([1, 4]);
+	} finally {
+		proceed.resolve();
+		transport.sendCommand = send;
+	}
 });
 
 it('keeps the cursor erased when a submitted snapshot arrives after a peer purge', async () => {
