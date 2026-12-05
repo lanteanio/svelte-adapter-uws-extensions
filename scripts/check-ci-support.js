@@ -87,14 +87,20 @@ export function validateCoverage(table, manifest, unit, integration, nightly = t
 	for (const node of [table.baselineNode, ...nodeVersions(table, manifest)]) if (!unitNodes.includes(node)) errors.push('missing unit Node ' + node);
 	const nodes = nightly ? nodeVersions(table, manifest) : [table.baselineNode];
 	const profiles = nightly ? ['locked', 'floor', 'latest'] : ['locked'];
+	const covered = new Set();
 	for (const [service, policy] of Object.entries(table.services)) for (const line of policy.lines) {
+		const mode = service === 'postgres' && Number(line.line) < 16 ? 'reject' : 'full';
+		const postgres = service === 'pgbouncer' ? table.services.postgres.lines.filter(version => Number(version.line) >= 16) : [null];
 		for (const node of nodes) for (const client of profiles) {
 			const rows = integration.include.filter(row => row.service === service && row.line === line.line && row.node === node && row.client === client && row.image === line.image);
-			const postgres = service === 'pgbouncer' ? table.services.postgres.lines.filter(version => Number(version.line) >= 16) : [null];
-			for (const version of postgres) if (rows.filter(row => row.postgresImage === (version?.image ?? '') && row.mode === (service === 'postgres' && Number(line.line) < 16 ? 'reject' : 'full')).length !== 1) errors.push('missing or duplicate service combination: ' + [service, line.line, node, client, version?.line].join('/'));
+			for (const version of postgres) {
+				const matches = rows.filter(row => row.postgresImage === (version?.image ?? '') && row.postgresLine === (version?.line ?? '') && row.mode === mode);
+				if (matches.length !== 1) errors.push('missing or duplicate service combination: ' + [service, line.line, node, client, version?.line].join('/'));
+				for (const row of matches) covered.add(row);
+			}
 		}
 	}
-	for (const row of integration.include) if (!nodes.includes(row.node) || !profiles.includes(row.client) || !table.services[row.service]?.lines.some(line => line.line === row.line && line.image === row.image)) errors.push('unrecorded service combination');
+	if (integration.include.some(row => !covered.has(row))) errors.push('unrecorded service combination');
 	if (integration.include.length > 256) errors.push('service matrix exceeds GitHub job limit');
 	return errors;
 }
@@ -128,7 +134,7 @@ export function validateWorkflows(verify, integration) {
 		if (!Object.hasOwn(workflow.on ?? {}, 'push') || !Object.hasOwn(workflow.on ?? {}, 'pull_request')) errors.push(name + ' must run on push and pull_request');
 	}
 	const suite = verify.jobs?.suite;
-	if (suite?.needs !== 'support' || suite?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.unit) }}') errors.push('unit suite must use the generated Node matrix');
+	if (suite?.needs !== 'support' || suite?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.unit) }}' || suite?.strategy?.['fail-fast'] !== false) errors.push('unit suite must use the generated Node matrix without canceling other versions');
 	if (!suite?.steps?.some(step => step.run === 'npm run verify:pr' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('unit matrix must run the full suite');
 	const ntp = integration.jobs?.ntp;
 	if (ntp?.needs !== 'support' || ntp?.strategy?.matrix !== '${{ fromJSON(needs.support.outputs.unit) }}' || ntp?.strategy?.['fail-fast'] !== false) errors.push('NTP must use the generated Node matrix');
@@ -139,7 +145,9 @@ export function validateWorkflows(verify, integration) {
 	if (!integration.on?.schedule?.length || !Object.hasOwn(integration.on ?? {}, 'workflow_dispatch')) errors.push('service cross-product needs scheduled and manual triggers');
 	for (const job of [suite, backend, ntp]) {
 		if (job?.['runs-on'] !== 'ubuntu-24.04' || Object.hasOwn(job ?? {}, 'if') || Object.hasOwn(job ?? {}, 'continue-on-error')) errors.push('matrix jobs must be required on Linux');
-		if (!job?.steps?.some(step => step.uses?.startsWith('actions/setup-node@') && step.with?.['node-version'] === '${{ matrix.node }}' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('matrix Node version is not installed');
+		if (!job?.steps?.some(step => step.uses?.startsWith('actions/setup-node@') &&
+			step.with?.['node-version'] === '${{ matrix.node }}' && step.with['check-latest'] === "${{ endsWith(matrix.node, '.x') }}" &&
+			!Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push('matrix must install pinned Node versions and resolve major ranges to the latest patch');
 	}
 	for (const [service, command] of Object.entries(LANES)) {
 		if (!backend?.steps?.some(step => step.if === "matrix.service == '" + service + "' && matrix.mode == 'full'" && step.run === command && !Object.hasOwn(step, 'continue-on-error'))) errors.push('missing real-service lane for ' + service);
@@ -155,12 +163,21 @@ export function validateWorkflows(verify, integration) {
 }
 
 function main() {
-	const errors = [...validateSupport(support, pkg), ...validateSupportDocs(support, pkg, read('docs/ci-support.md')), ...validateCoverage(support, pkg, unitMatrix(support, pkg), integrationMatrix(support, pkg, true)), ...validateWorkflows(parse(read('.github/workflows/verify.yml')), parse(read('.github/workflows/integration.yml')))];
+	const unit = unitMatrix(support, pkg);
+	const push = integrationMatrix(support, pkg);
+	const nightly = integrationMatrix(support, pkg, true);
+	const errors = [
+		...validateSupport(support, pkg),
+		...validateSupportDocs(support, pkg, read('docs/ci-support.md')),
+		...validateCoverage(support, pkg, unit, push, false),
+		...validateCoverage(support, pkg, unit, nightly),
+		...validateWorkflows(parse(read('.github/workflows/verify.yml')), parse(read('.github/workflows/integration.yml')))
+	];
 	if (errors.length) throw new Error(errors.join('\n'));
 	if (process.argv.includes('--outputs')) {
 		if (!process.env.GITHUB_OUTPUT) throw new Error('GITHUB_OUTPUT is required');
-		const nightly = ['schedule', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME);
-		appendFileSync(process.env.GITHUB_OUTPUT, 'unit=' + JSON.stringify(unitMatrix(support, pkg)) + '\nintegration=' + JSON.stringify(integrationMatrix(support, pkg, nightly)) + '\n');
+		const integration = ['schedule', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME) ? nightly : push;
+		appendFileSync(process.env.GITHUB_OUTPUT, 'unit=' + JSON.stringify(unit) + '\nintegration=' + JSON.stringify(integration) + '\n');
 	}
 	console.log('check-ci-support: current support table, Node/client/service coverage and digest pins verified');
 }

@@ -36,6 +36,16 @@ describe('supported CI combinations', () => {
 		}
 	});
 
+	it('refuses missing and unrecorded PgBouncer upstream coordinates', () => {
+		const unit = unitMatrix(support, pkg);
+		const matrix = integrationMatrix(support, pkg);
+		const row = matrix.include.find(candidate => candidate.service === 'pgbouncer');
+		const invalid = { ...row, postgresLine: '', postgresImage: row.image };
+		expect(validateCoverage(support, pkg, unit, { include: [...matrix.include, invalid] }, false)).toContain('unrecorded service combination');
+		row.postgresLine = invalid.postgresLine;
+		expect(validateCoverage(support, pkg, unit, matrix, false).some(error => error.startsWith('missing or duplicate service combination:'))).toBe(true);
+	});
+
 	it('refuses stale dates, EOL legs, image substitution and an absent Node major', () => {
 		expect(validateSupport(support, pkg, new Date(Date.parse(support.reviewBy + 'T00:00:00Z') + 86400000))).toContain('support table is stale or has invalid review dates');
 		const eol = copy(support); eol.services.postgres.lines[0].eol = '2026-10-31';
@@ -57,6 +67,10 @@ describe('supported CI combinations', () => {
 		mutate((_v, i) => { i.jobs.ntp.if = false; });
 		mutate((_v, i) => { i.jobs.ntp.steps.find(step => step.run === 'npm run verify:ntp').if = false; });
 		mutate((_v, i) => { i.jobs.backend.strategy['fail-fast'] = true; });
+		mutate(v => { v.jobs.suite.strategy['fail-fast'] = true; });
+		mutate(v => { delete v.jobs.suite.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest']; });
+		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest'] = false; });
+		mutate((_v, i) => { delete i.jobs.ntp.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest']; });
 		mutate((_v, i) => { delete i.jobs.backend.env.INTEGRATION_REDIS_IMAGE; });
 		mutate((_v, i) => { i.jobs.backend.steps = i.jobs.backend.steps.filter(step => !step.run?.includes('ci-clients')); });
 		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.run?.includes('verify:valkey-cluster')).run = 'npm run verify:valkey'; });
