@@ -24,6 +24,8 @@ describe('PostgreSQL registered task claim plans', () => {
 		'Node Type': 'Bitmap Heap Scan',
 		'Relation Name': table,
 		Alias: 'p',
+		'Recheck Cond': "(status = 'pending'::text)",
+		'Rows Removed by Index Recheck': 0,
 		Plans: [{ 'Node Type': 'Bitmap Index Scan', 'Index Name': `idx_${table}_pending_scope` }]
 	};
 	const statusRecheck = {
@@ -56,6 +58,28 @@ describe('PostgreSQL registered task claim plans', () => {
 		};
 		expect(taskClaimPlanErrors(plan, table)).toEqual([
 			'Seq Scan on identity_tasks had 200 rows removed by filter'
+		]);
+	});
+
+	it('rejects a candidate name recheck even without removals', () => {
+		const candidate = { ...bitmap, 'Recheck Cond': "(name = 'job'::text)" };
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
+			"candidate Bitmap Heap Scan on identity_tasks rechecked (name = 'job'::text)"
+		]);
+	});
+
+	it('rejects an aliased candidate name recheck and its index-recheck removals', () => {
+		const candidate = { ...bitmap, Alias: 'p_1', 'Recheck Cond': "(name = 'job'::text)", 'Rows Removed by Index Recheck': 200 };
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
+			"candidate Bitmap Heap Scan on identity_tasks rechecked (name = 'job'::text)",
+			'candidate Bitmap Heap Scan on identity_tasks had 200 rows removed by index recheck'
+		]);
+	});
+
+	it('rejects positive candidate index-recheck removals without a recheck condition', () => {
+		const candidate = { ...scope, 'Rows Removed by Index Recheck': 200 };
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
+			'candidate Index Scan on identity_tasks had 200 rows removed by index recheck'
 		]);
 	});
 

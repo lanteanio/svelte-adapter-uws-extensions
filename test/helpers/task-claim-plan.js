@@ -11,6 +11,12 @@ export function taskClaimPlanErrors(plan, table) {
 			if (candidate) {
 				if (index === scopeIndex) scopeReads++;
 				else errors.push(`unexpected candidate ${node['Node Type']} using ${index ?? 'no index'} on ${table}`);
+				const recheck = node['Recheck Cond'];
+				if (recheck && !/^\(?\s*status\s*=\s*'pending'(?:::[a-z_]+)?\s*\)?$/.test(recheck)) {
+					errors.push(`candidate ${node['Node Type']} on ${table} rechecked ${recheck}`);
+				}
+				const rechecked = node['Rows Removed by Index Recheck'] ?? 0;
+				if (rechecked > 0) errors.push(`candidate ${node['Node Type']} on ${table} had ${rechecked} rows removed by index recheck`);
 			}
 			const removed = node['Rows Removed by Filter'] ?? 0;
 			if (removed > 0) errors.push(`${node['Node Type']} on ${table} had ${removed} rows removed by filter`);
