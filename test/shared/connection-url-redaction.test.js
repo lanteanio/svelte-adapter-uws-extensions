@@ -58,6 +58,24 @@ afterEach(() => {
 });
 
 describe('connection password delimiters', () => {
+	it('masks addresses in quoted diagnostic text while retaining adjacent fields', () => {
+		const network = 'demo:credential@cache.internal';
+		const safeNetwork = 'demo:***@cache.internal';
+		const pgDsn = 'postgres:app?host=db&password=credential&application_name=check';
+		const safePg = 'postgres:app?host=db&password=***&application_name=check';
+		const socket = '/run/redis.sock?db=2&password=credential#suffix&x=1';
+		const safeSocket = '/run/redis.sock?db=2&password=***&x=1';
+		for (const [open, close] of [['\x60', '\x60'], ['\u201c', '\u201d']]) {
+			for (const [dsn, expected] of [['//' + network, '//' + safeNetwork], [pgDsn, safePg], [socket, safeSocket]]) {
+				expect(redactConnectionUrl('connect to ' + open + dsn + close + ' failed'))
+					.toBe('connect to ' + open + expected + close + ' failed');
+			}
+		}
+		for (const tail of [' @ retry', ' @', ' @/tmp/retry']) {
+			expect(redactConnectionUrl('connect to ' + network + tail)).toBe('connect to ' + safeNetwork + tail);
+		}
+	});
+
 	it('recognizes the network addresses and socket query strings the Redis driver accepts', () => {
 		for (const [dsn, expected, password] of redisAddresses) {
 			const driver = new Redis(dsn, { lazyConnect: true });
@@ -204,7 +222,8 @@ describe('connection password delimiters', () => {
 			const ordinary = 'retry failed: operation was routed to ops@example.org';
 			redis.redis.emit('error', new Error(ordinary));
 			redis.redis.emit('error', new Error('Error: connecting to user:credential@cache'));
-			expect(messages).toEqual([ordinary, 'Error: connecting to user:***@cache']);
+			redis.redis.emit('error', new Error('Error: connecting to user:credential@cache @ retry'));
+			expect(messages).toEqual([ordinary, 'Error: connecting to user:***@cache', 'Error: connecting to user:***@cache @ retry']);
 		} finally {
 			stop();
 			await redis.quit();

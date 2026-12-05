@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Connection error messages mask passwords in bare addresses followed by diagnostic text and in backtick-quoted Redis and PostgreSQL connection strings.
 - Redis cursor, presence, replay, CRDT, topic-broadcast and Smooth operations settle or release their breaker probes. A cancelled operation or invalid local value can no longer leave other plugins sharing the breaker stuck returning `CircuitBrokenError` until reset.
 - PostgreSQL background queue metrics report repeated sampling failures once per streak and retry with backoff. Dead-letter stores leave shared depth and age gauges alone until they acquire an observation.
 - Redis alarm scripts report store errors as Redis replies such as `ERR redis alarm store: inconsistent generation authority`, without a Lua script location in the message.

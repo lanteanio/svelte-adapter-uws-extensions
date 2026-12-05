@@ -375,7 +375,7 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
 	let socketPath = rootSocket, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
-	let authorityEnd = -1, lastAt = -1, wordBeforeAt = -1;
+	let authorityEnd = -1, lastAt = -1, lastHostAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
@@ -405,24 +405,29 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
 			// Several apparent starts can share an authority in free text.
-			// Locate its last @ once, even for a long string of such starts.
+			// Locate the last @ and the last one followed by a host byte once.
+			// Bare addresses need the latter to tolerate trailing prose.
 			if (start >= authorityEnd) {
 				authorityEnd = start;
 				lastAt = -1;
+				lastHostAt = -1;
 				while (authorityEnd < scan.length && !'/#?'.includes(scan[authorityEnd])) {
-					if (scan[authorityEnd] === '@') lastAt = authorityEnd;
+					if (scan[authorityEnd] === '@') {
+						lastAt = authorityEnd;
+						if (HOST_START.test(scan[authorityEnd + 1] ?? '')) lastHostAt = authorityEnd;
+					}
 					authorityEnd++;
 				}
-				wordBeforeAt = lastAt;
+				wordBeforeAt = lastHostAt;
 				while (wordBeforeAt > start && scan[wordBeforeAt - 1] !== ' ') wordBeforeAt--;
-				let hostEnd = lastAt >= start ? lastAt + 1 : -1;
+				let hostEnd = lastHostAt >= start ? lastHostAt + 1 : -1;
 				while (hostEnd !== -1 && hostEnd < authorityEnd && scan[hostEnd] !== ' ') hostEnd++;
 				const hasUrlTail = hostEnd !== -1 && hostEnd < scan.length && scan[hostEnd] !== ' ';
 				const ctrlEnd = hasUrlTail ? hostEnd : hostEnd - 1;
-				const hasControl = controlCount !== null && lastAt > wordBeforeAt && hostEnd > lastAt + 1 &&
+				const hasControl = controlCount !== null && lastHostAt > wordBeforeAt && hostEnd > lastHostAt + 1 &&
 					controlCount[ctrlEnd] > controlCount[wordBeforeAt];
-				const earlierAt = lastAt > start && scan.slice(start, lastAt).includes('@');
-				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastAt, hostEnd, earlierAt, hasControl, hasUrlTail));
+				const earlierAt = lastHostAt > start && scan.slice(start, lastHostAt).includes('@');
+				({ separateAddress, mailHost } = classifyProseAddress(scan, wordBeforeAt, lastHostAt, hostEnd, earlierAt, hasControl, hasUrlTail));
 			}
 			// A conventional diagnostic label may precede a separate address
 			// or a mailbox in prose. Keep it when the credential-shaped word
@@ -431,8 +436,8 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 			const label = !addressField && bare && /^(?:[\w.]*error|warning|failure|failed)$/i.test(name) &&
 				scan[start] === ' ' && wordBeforeAt > start &&
 				(separateAddress || (mailHost && /(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(scan.slice(start, wordBeforeAt))));
-			if (scheme || relative || pgScheme || (lastAt >= start && !label && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
-				if (bare) hide(i + 1, lastAt);
+			if (scheme || relative || pgScheme || (lastHostAt >= start && !label)) {
+				if (bare) hide(i + 1, pgScheme ? lastAt : lastHostAt);
 				else if (lastAt >= start) {
 					const colon = scan.slice(start, lastAt).indexOf(':');
 					if (colon !== -1) hide(start + colon + 1, lastAt);
@@ -469,7 +474,7 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 			lastQuestion = i;
 		}
 		if (char === '#') lastHash = i;
-		if (/[ ('"=,;{<>|]/.test(char)) { token = i + 1; rawToken = i + 1; rawStarts.length = 0; }
+		if (CONNECTION_TOKEN_BOUNDARY.test(char)) { token = i + 1; rawToken = i + 1; rawStarts.length = 0; }
 		else if (char === '[') { rawStarts.push(i); rawToken = i + 1; rawStarts.push(i + 1); }
 		else if (/[\s\x00-\x1f]/.test(char)) { rawToken = i + 1; rawStarts.push(i + 1); }
 		// Socket options are parsed with URLSearchParams directly. Only
@@ -614,6 +619,8 @@ function hasBareQueryHost(scan, rawStarts, token, minStart, end) {
 	return false;
 }
 
+const CONNECTION_TOKEN_BOUNDARY = /[ ('"\x60\u2018-\u201f\u200b=,;{<>|]/;
+const HOST_START = /[^ /?#]/;
 const SEPARATE_ADDRESS_USER_RE = /^[('"<]*(?:[._%+-]*[A-Za-z0-9][\w.%+-]*)?$/;
 const MAIL_LOCAL_RE = /^[('"<]*[._%+-]*[A-Za-z0-9][\w.%+-]*$/;
 const SINGLE_LABEL_HOST_RE = /^[A-Za-z0-9]+(?:[-_]+[A-Za-z0-9]+)*$/;
@@ -907,16 +914,13 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 	const headColon = head.indexOf(':');
 	let headActive = headColon !== -1 && (head.indexOf('@', headColon + 1) !== -1 || /(?:^|[\s('"=,;{<>|\[])postgres(?:ql)?:/i.test(head));
 	if (!headActive && headColon !== -1) {
-		let end = 0, at = -1;
-		while (end < scan.length && !'/#?'.includes(scan[end])) {
-			if (scan[end] === '@') at = end;
-			end++;
+		for (let end = 0; end < scan.length && !'/#?'.includes(scan[end]); end++) {
+			if (scan[end] === '@' && HOST_START.test(scan[end + 1] ?? '')) { headActive = true; break; }
 		}
-		if (at !== -1 && /[^ /?#]/.test(scan[at + 1] ?? '')) headActive = true;
 	}
 	let active = headActive, query = false, fragment = false, pendingQuery = headActive;
 	let socketPath = detailRootSocket, socketQuery = false;
-	let authorityEnd = -1, lastAt = -1;
+	let authorityEnd = -1, lastAt = -1, lastHostAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
 		const hadRawControl = controlCount !== null && i > 0 && controlCount[i] > controlCount[i - 1];
@@ -943,8 +947,12 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 			if (start >= authorityEnd) {
 				authorityEnd = start;
 				lastAt = -1;
+				lastHostAt = -1;
 				while (authorityEnd < scan.length && !'/#?'.includes(scan[authorityEnd])) {
-					if (scan[authorityEnd] === '@') lastAt = authorityEnd;
+					if (scan[authorityEnd] === '@') {
+						lastAt = authorityEnd;
+						if (HOST_START.test(scan[authorityEnd + 1] ?? '')) lastHostAt = authorityEnd;
+					}
 					authorityEnd++;
 				}
 			}
@@ -966,7 +974,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 					return false;
 				}
 			}
-			if (scheme || relative || pgScheme || (lastAt >= start && /[^ /?#]/.test(scan[lastAt + 1] ?? ''))) {
+			if (scheme || relative || pgScheme || lastHostAt >= start) {
 				active = true;
 				pendingQuery = true;
 				fragment = false;
@@ -985,7 +993,7 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 			lastQuestion = i;
 		}
 		if (char === '#') lastHash = i;
-		if (/[ ('"=,;{<>|]/.test(char)) { token = i + 1; rawToken = i + 1; rawStarts.length = 0; }
+		if (CONNECTION_TOKEN_BOUNDARY.test(char)) { token = i + 1; rawToken = i + 1; rawStarts.length = 0; }
 		else if (char === '[') { rawStarts.push(i); rawToken = i + 1; rawStarts.push(i + 1); }
 		else if (/[\s\x00-\x1f]/.test(char)) { rawToken = i + 1; rawStarts.push(i + 1); }
 		if (!active) continue;
