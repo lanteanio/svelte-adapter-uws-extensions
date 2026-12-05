@@ -1011,6 +1011,74 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('caller-numbered concurrency and lock ordering', () => {
+		it('keeps new-generation rows when periodic size cleanup held an older cutoff', async () => {
+			const readCutoff = Promise.withResolvers();
+			const resumeCleanup = Promise.withResolvers();
+			const handles = [];
+			let attemptedDelete = false;
+			let committed = false;
+			const pausedClient = {
+				...client,
+				async connect() {
+					const tx = await client.connect();
+					return {
+						async query(statement) {
+							const result = await tx.query(statement);
+							if (statement.text.includes('JOIN LATERAL (SELECT seq') && result.rowCount) {
+								readCutoff.resolve();
+								await resumeCleanup.promise;
+							}
+							if (statement.text.includes('SELECT 1 FROM removed_replay')) attemptedDelete = true;
+							if (statement.text === 'COMMIT') committed = true;
+							return result;
+						},
+						on: tx.on.bind(tx),
+						removeListener: tx.removeListener.bind(tx),
+						release: tx.release.bind(tx)
+					};
+				}
+			};
+			let retaining, pass;
+			try {
+				for (let i = 0; i < 4; i++) await replay.publish(platform, 'chat', 'old', i);
+				const oldEpoch = await replay.currentEpoch('chat');
+				setRuntimeEnv({
+					clock: { monotonic: () => 0 },
+					timers: {
+						set(cb) { const handle = { cb }; handles.push(handle); return handle; },
+						clear() {}
+					}
+				});
+				retaining = createReplay(pausedClient, { table: TABLE, size: 2, ttl: 0, cleanupInterval: 1000 });
+				await retaining.ready();
+				pass = handles[0].cb();
+				await Promise.race([readCutoff.promise, pass.then(() => { throw new Error('size cleanup did not find a cutoff'); })]);
+
+				await replay.clearTopic('chat');
+				await replay.publish(platform, 'chat', 'new', 10);
+				await replay.publish(platform, 'chat', 'new', 20);
+				const epoch = await replay.currentEpoch('chat');
+				expect(epoch).not.toBe(oldEpoch);
+
+				resumeCleanup.resolve();
+				await pass;
+				expect(attemptedDelete).toBe(true);
+				expect(committed).toBe(true);
+				await expect(replay.read('chat', 0, epoch)).resolves.toMatchObject({
+					seq: 2,
+					epoch,
+					complete: true,
+					events: [{ seq: 1, data: 10 }, { seq: 2, data: 20 }]
+				});
+			} finally {
+				resumeCleanup.resolve();
+				try { await pass; } finally {
+					retaining?.destroy();
+					resetRuntimeEnv();
+				}
+			}
+		});
+
 		it.each(['ttl', 'size'])('allows counter publishing while %s retention holds its transaction', async policy => {
 			const reachedDelete = Promise.withResolvers();
 			const resume = Promise.withResolvers();

@@ -103,7 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis aggregate generation stores refuse topic names with lone surrogates, preserving distinct markers in UTF-8. PostgreSQL aggregate generation stores report interrupted synchronous replication as an unconfirmed commit.
 - Replicated Redis replay closes its writer connection when WAIT misses the client deadline. Later batches start on a fresh connection, including when `replicationTimeoutMs` is `0`.
 - Redis webhook breaker probes release their slot when the adapter ends a delivery without recording a verdict. The next delivery can probe immediately with the shared failure count intact.
-- PostgreSQL replay trimming after `publish()` or `publishBatch()` checks the published epoch before deleting counter-numbered events. An earlier trim cannot delete the first events after a topic is cleared.
+- PostgreSQL replay size trims after `publish()` and `publishBatch()`, and during scheduled cleanup, check the epoch associated with their cutoff. A trim from an earlier generation cannot delete the first events after a topic is cleared.
 - Redis and PostgreSQL replay `since()` report a stale epoch even when the integer position exceeds the wire sequence range.
 - Redis single and composite rate limiters validate ban deadlines inside the same atomic operation that stores them, using the Redis clock.
 - Redis dead-letter `add()` resolves `null` when a new capture's `failedAt` is already outside the configured `ttlMs` window. Any tenant index keys rebuilt while handling the dropped capture retain the queue's expiry.
