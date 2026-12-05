@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { PUBLISH_ORDER, digestMismatches, earlierMembers, parseCandidates, readCandidates, registryTarballUrl, tarballDigests } from '../scripts/candidates.js';
-import { blobId, comparePackedTree, packedTreeErrors, parseTree, readCommitTree, readTarball } from '../scripts/check-packed-tree.js';
-import { CANDIDATES_ENV, packCheckout, readRegistryVersion, verifyCandidate } from '../scripts/verify-candidate.js';
+import { blobId, comparePackedInventory, comparePackedTree, packedInventoryErrors, packedTreeErrors, parseTree, readCommitTree, readTarball } from '../scripts/check-packed-tree.js';
+import { CANDIDATES_ENV, packCheckout, packInventory, parseArguments, readRegistryVersion, verifyCandidate } from '../scripts/verify-candidate.js';
 import { lockTrainAdapter } from '../scripts/lock-train-adapter.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -32,6 +32,19 @@ function git(directory, ...args) {
 	if (result.status !== 0) throw new Error('git ' + args.join(' ') + ': ' + result.stderr);
 	return result.stdout.trim();
 }
+
+// One tar entry with a ustar header.
+const entry = (name, body, { type = '0', prefix = '' } = {}) => {
+	const header = Buffer.alloc(512);
+	header.write(name, 0, 100, 'utf8');
+	header.write('0000644\0', 100, 8, 'latin1');
+	header.write(body.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'latin1');
+	header.write(type, 156, 1, 'latin1');
+	header.write('ustar\0', 257, 6, 'latin1');
+	header.write(prefix, 345, 155, 'utf8');
+	return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
+};
+const archive = (...entries) => gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
 
 /** A committed package checkout. Returns its directory and HEAD. */
 function repository(name, version, files = {}) {
@@ -114,7 +127,11 @@ function verify(overrides = {}, candidatesPath = set.file, directory = set.repos
 	return Promise.resolve().then(() => verifyCandidate({
 		directory, candidatesPath,
 		reportPaths: reportPaths ?? [qualificationFor(readCandidates(candidatesPath).packages)],
-		readers: { registry: registryOf(published(ADAPTER)), ...overrides }
+		readers: {
+			registry: registryOf(published(ADAPTER)),
+			inventory: () => [...readTarball(set.bytes[EXTENSIONS]).keys()],
+			...overrides
+		}
 	}));
 }
 
@@ -175,19 +192,6 @@ describe('candidates file', () => {
 });
 
 describe('packed tree comparison', () => {
-	// One tar entry with a ustar header.
-	const entry = (name, body, { type = '0', prefix = '' } = {}) => {
-		const header = Buffer.alloc(512);
-		header.write(name, 0, 100, 'utf8');
-		header.write('0000644\0', 100, 8, 'latin1');
-		header.write(body.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'latin1');
-		header.write(type, 156, 1, 'latin1');
-		header.write('ustar\0', 257, 6, 'latin1');
-		header.write(prefix, 345, 155, 'utf8');
-		return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
-	};
-	const archive = (...entries) => gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
-
 	it('reads the files of a real npm tarball and matches each with its committed blob', () => {
 		const { directory, commit } = set.repos[EXTENSIONS];
 		const files = readTarball(set.bytes[EXTENSIONS]);
@@ -240,6 +244,22 @@ describe('packed tree comparison', () => {
 		expect(() => parseTree('not a tree record')).toThrow('unreadable git ls-tree record');
 	});
 
+	it('compares the packed paths with the npm receipt in both directions', () => {
+		const files = new Map([['src/a.js', Buffer.from('a')], ['src/b.js', Buffer.from('b')]]);
+		expect(comparePackedInventory(files, ['src/a.js', 'src/c.js'])).toEqual({
+			compared: 2, missing: ['src/c.js'], unexpected: ['src/b.js']
+		});
+		const bytes = archive(...[...files].map(([path, body]) => entry('package/' + path, body)));
+		expect(packedInventoryErrors(bytes, ['src/a.js', 'src/c.js'])).toEqual({
+			compared: 2,
+			errors: [
+				'the tarball is missing 1 file(s) from the npm pack inventory: src/c.js',
+				'the tarball packs 1 file(s) outside the npm pack inventory: src/b.js'
+			]
+		});
+		expect(packedInventoryErrors(bytes, [...files.keys()])).toEqual({ compared: 2, errors: [] });
+	});
+
 	it('sees an ignored file inside a packed directory although git status is clean', () => {
 		const { directory, commit } = repository('fixture-ignored', '1.0.0');
 		writeFileSync(join(directory, 'src', 'debug.log'), 'left behind\n');
@@ -286,7 +306,7 @@ describe('packed tree comparison', () => {
 
 describe('verify step before npm publish', () => {
 	it('passes when this checkout publishes the qualified bytes and the adapter is already published', async () => {
-		const result = await verify();
+		const result = await verify({ inventory: () => packInventory(set.repos[EXTENSIONS].directory) });
 		expect(result.errors).toEqual([]);
 		expect(result).toMatchObject({ ok: true, name: EXTENSIONS, version: VERSIONS[EXTENSIONS], commit: set.repos[EXTENSIONS].commit });
 		expect(result.passed).toEqual(expect.arrayContaining([
@@ -298,6 +318,7 @@ describe('verify step before npm publish', () => {
 			EXTENSIONS + ' tarball matches its recorded integrity and shasum',
 			'npm pack yields the candidate integrity ' + set.value.packages[1].integrity,
 			'3 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit,
+			'3 packed files match the npm pack inventory',
 			ADAPTER + '@' + VERSIONS[ADAPTER] + ' is on the registry with its candidate integrity',
 			EXTENSIONS + '@' + VERSIONS[EXTENSIONS] + ' is not on the registry yet'
 		]));
@@ -330,15 +351,73 @@ describe('verify step before npm publish', () => {
 		} finally { rmSync(join(directory, 'src', 'extra.js')); }
 	}, 60_000);
 
-	it('refuses a linked worktree, which would publish without a gitHead', async () => {
+	it('checks a retained artifact from a linked worktree and requires a primary checkout for directory publication', async () => {
 		const { directory, commit } = set.repos[EXTENSIONS];
 		const linked = join(temporary('extensions-worktree-'), 'linked');
 		git(directory, 'worktree', 'add', '-q', '--detach', linked, commit);
 		try {
 			const result = await verify({}, set.file, linked);
 			expect(result.errors).toEqual(['.git is not a directory: npm records the registry gitHead only for a publish from the main checkout, not from a linked worktree']);
+			const reportPaths = [qualificationFor(set.value.packages)];
+			const options = parseArguments([set.file, '--report', reportPaths[0], '--retained'], {});
+			const retained = await verifyCandidate({
+				...options, directory: linked,
+				readers: {
+					registry: registryOf(published(ADAPTER)),
+					pack: () => { throw new Error('retained verification must not repack'); }
+				}
+			});
+			expect(retained.errors).toEqual([]);
+			expect(retained.passed).toContain('3 packed files are the blobs of commit ' + commit);
 		} finally { git(directory, 'worktree', 'remove', '--force', linked); }
 	}, 60_000);
+
+	it('compares the retained archive with the frozen tree even when its recorded digests match', async () => {
+		const tarball = 'different-tree.tgz';
+		const bytes = set.bytes[REALTIME];
+		writeFileSync(join(set.directory, tarball), bytes);
+		const candidatesPath = candidatesWith((_value, packages) => {
+			Object.assign(packages[1], { tarball, ...tarballDigests(bytes) });
+		});
+		const result = await verifyCandidate({
+			directory: set.repos[EXTENSIONS].directory,
+			candidatesPath,
+			reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
+			retained: true,
+			readers: {
+				registry: registryOf(published(ADAPTER)),
+				pack: () => { throw new Error('retained verification must not repack'); }
+			}
+		});
+		expect(result.ok).toBe(false);
+		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
+		expect(result.errors).toEqual([expect.stringContaining('whose bytes are not the blob of commit ' + set.repos[EXTENSIONS].commit)]);
+	});
+
+	it('refuses a retained archive that omits a file from the npm pack inventory', async () => {
+		const files = readTarball(set.bytes[EXTENSIONS]);
+		files.delete('src/index.js');
+		const bytes = archive(...[...files].map(([path, body]) => entry('package/' + path, body)));
+		const tarball = 'missing-file.tgz';
+		writeFileSync(join(set.directory, tarball), bytes);
+		const candidatesPath = candidatesWith((_value, packages) => {
+			Object.assign(packages[1], { tarball, ...tarballDigests(bytes) });
+		});
+		const result = await verifyCandidate({
+			directory: set.repos[EXTENSIONS].directory,
+			candidatesPath,
+			reportPaths: [qualificationFor(readCandidates(candidatesPath).packages)],
+			retained: true,
+			readers: {
+				registry: registryOf(published(ADAPTER)),
+				pack: () => { throw new Error('retained verification must not repack'); }
+			}
+		});
+		expect(result.ok).toBe(false);
+		expect(result.passed).toContain(EXTENSIONS + ' tarball matches its recorded integrity and shasum');
+		expect(result.passed).toContain('2 packed files are the blobs of commit ' + set.repos[EXTENSIONS].commit);
+		expect(result.errors).toEqual(['the tarball is missing 1 file(s) from the npm pack inventory: src/index.js']);
+	});
 
 	it('refuses until every earlier package is on the registry with its candidate integrity', async () => {
 		const adapter = set.value.packages[0], key = ADAPTER + '@' + VERSIONS[ADAPTER];

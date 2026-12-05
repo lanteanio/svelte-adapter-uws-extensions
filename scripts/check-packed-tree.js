@@ -143,6 +143,22 @@ export function comparePackedTree(files, tree) {
 	return { compared: files.size, untracked: untracked.sort(), changed: changed.sort() };
 }
 
+/**
+ * Compare packed paths with npm pack's receipt. Unlike the Git tree, this
+ * inventory knows which committed files npm's package rules include.
+ *
+ * @param {Map<string, Uint8Array>} files packed path -> bytes
+ * @param {string[]} inventory paths from the npm pack receipt
+ * @returns {{ compared: number, missing: string[], unexpected: string[] }}
+ */
+export function comparePackedInventory(files, inventory) {
+	const expected = new Set(inventory);
+	const missing = [], unexpected = [];
+	for (const path of expected) if (!files.has(path)) missing.push(path);
+	for (const path of files.keys()) if (!expected.has(path)) unexpected.push(path);
+	return { compared: files.size, missing: missing.sort(), unexpected: unexpected.sort() };
+}
+
 function list(paths) {
 	const shown = paths.slice(0, 12).join(', ');
 	return paths.length > 12 ? shown + ' and ' + (paths.length - 12) + ' more' : shown;
@@ -167,6 +183,22 @@ export function packedTreeErrors(tarball, tree, commit) {
 		errors.push('the tarball packs ' + result.changed.length + ' file(s) whose bytes are not the blob of commit ' + commit + ': ' + list(result.changed) +
 			'. A working tree that kept other line endings does this while git status stays clean; see git ls-files --eol.');
 	}
+	return { compared: result.compared, errors };
+}
+
+/**
+ * The reasons a tarball's paths differ from the npm pack receipt; empty when
+ * both inventories are identical.
+ *
+ * @param {Uint8Array} tarball
+ * @param {string[]} inventory paths from the npm pack receipt
+ * @returns {{ compared: number, errors: string[] }}
+ */
+export function packedInventoryErrors(tarball, inventory) {
+	const result = comparePackedInventory(readTarball(tarball), inventory);
+	const errors = [];
+	if (result.missing.length) errors.push('the tarball is missing ' + result.missing.length + ' file(s) from the npm pack inventory: ' + list(result.missing));
+	if (result.unexpected.length) errors.push('the tarball packs ' + result.unexpected.length + ' file(s) outside the npm pack inventory: ' + list(result.unexpected));
 	return { compared: result.compared, errors };
 }
 

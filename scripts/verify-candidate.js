@@ -3,7 +3,7 @@
  * The step before `npm publish`: prove that this checkout publishes exactly
  * the bytes that were qualified.
  *
- *   node scripts/verify-candidate.js <path/to/candidates.json> --report <report.json> [--report <report.json>]
+ *   node scripts/verify-candidate.js <path/to/candidates.json> --report <report.json> [--report <report.json>] [--retained]
  *
  * `prepublishOnly` runs it last and without arguments; the candidates file is
  * then read out of the RELEASE_CANDIDATES environment variable and the
@@ -26,9 +26,13 @@
  *     least one is named;
  *   - each retained tarball has the integrity and shasum in candidates.json,
  *     and `npm pack` of this checkout yields the same bytes as its tarball;
- *   - every packed file is the blob that commit holds (check-packed-tree);
+ *   - every packed file is the blob that commit holds (check-packed-tree),
+ *     and the packed paths equal npm pack's receipt inventory;
  *   - every package published earlier in the set is on the registry with its
  *     candidate integrity, and this version is not on the registry yet.
+ *
+ * `--retained` compares the retained tarball with the frozen commit directly.
+ * The primary-clone and fresh-pack checks apply to directory publication.
  *
  * Every failure is reported, not only the first.
  *
@@ -40,7 +44,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REGISTRY, digestMismatches, earlierMembers, readCandidates, readQualificationReports, registryTarballUrl } from './candidates.js';
-import { packedTreeErrors, readCommitTree } from './check-packed-tree.js';
+import { packedInventoryErrors, packedTreeErrors, readCommitTree } from './check-packed-tree.js';
 
 const here = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export { REGISTRY };
@@ -91,6 +95,35 @@ export function packCheckout(directory) {
 }
 
 /**
+ * Read npm's expected package paths without writing a tarball or running
+ * lifecycle scripts. The receipt makes archive completeness checkable even
+ * when the retained bytes, rather than a fresh pack, are under verification.
+ *
+ * @param {string} directory
+ * @returns {string[]}
+ */
+export function packInventory(directory) {
+	const result = runNpm(['pack', '--dry-run=true', '--ignore-scripts', '--json'], directory);
+	if (result.error || result.status !== 0) throw new Error('npm pack inventory failed: ' + (result.error?.message || result.stderr || result.stdout || result.status));
+	let records;
+	try { records = JSON.parse(result.stdout); }
+	catch (error) { throw new Error('npm pack inventory was not JSON: ' + error.message); }
+	if (!Array.isArray(records) || records.length !== 1) throw new Error('npm pack inventory did not describe exactly one package');
+	const files = records[0]?.files;
+	if (!Array.isArray(files) || files.length === 0) throw new Error('npm pack inventory has no files');
+	if (records[0].entryCount !== files.length) throw new Error('npm pack inventory entryCount does not match its files');
+	const paths = files.map(file => {
+		const path = file?.path;
+		if (typeof path !== 'string' || path.length === 0 || /[\x00-\x1f\x7f]/.test(path) || path.split('/').some(part => part === '' || part === '.' || part === '..')) {
+			throw new Error('npm pack inventory carries an invalid path: ' + JSON.stringify(path));
+		}
+		return path;
+	});
+	if (new Set(paths).size !== paths.length) throw new Error('npm pack inventory carries a duplicate path');
+	return paths.sort();
+}
+
+/**
  * Read one version's artifact identity from the registry, or `null` when the
  * registry does not hold that version.
  *
@@ -125,6 +158,7 @@ export function checkoutReaders(directory) {
 		gitDirectory: () => { try { return statSync(join(directory, '.git')).isDirectory(); } catch { return false; } },
 		tree: commit => readCommitTree(directory, commit).tree,
 		pack: () => packCheckout(directory),
+		inventory: () => packInventory(directory),
 		registry: (name, version) => readRegistryVersion(name, version),
 		json: name => JSON.parse(readFileSync(join(directory, name), 'utf8'))
 	};
@@ -134,10 +168,10 @@ export function checkoutReaders(directory) {
  * Check a checkout against a candidates file and the reports of its joint
  * qualification.
  *
- * @param {{ directory?: string, candidatesPath: string, reportPaths?: string[], readers?: Partial<ReturnType<typeof checkoutReaders>> }} options
+ * @param {{ directory?: string, candidatesPath: string, reportPaths?: string[], retained?: boolean, readers?: Partial<ReturnType<typeof checkoutReaders>> }} options
  * @returns {Promise<{ ok: boolean, name: string, version: string, commit: string, passed: string[], errors: string[] }>}
  */
-export async function verifyCandidate({ directory = here, candidatesPath, reportPaths = [], readers = {} }) {
+export async function verifyCandidate({ directory = here, candidatesPath, reportPaths = [], retained = false, readers = {} }) {
 	const read = { ...checkoutReaders(directory), ...readers };
 	const candidates = readCandidates(candidatesPath);
 	const pkg = read.json('package.json');
@@ -163,8 +197,10 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
 		if (dirty.length === 0) passed.push('the working tree is clean');
 		else errors.push('the working tree is not clean (' + dirty.length + ' path(s)): ' + dirty.slice(0, 8).map(line => line.trim()).join(', '));
 	});
-	if (read.gitDirectory()) passed.push('.git is a directory, so the publish records its gitHead');
-	else errors.push('.git is not a directory: npm records the registry gitHead only for a publish from the main checkout, not from a linked worktree');
+	if (!retained) {
+		if (read.gitDirectory()) passed.push('.git is a directory, so the publish records its gitHead');
+		else errors.push('.git is not a directory: npm records the registry gitHead only for a publish from the main checkout, not from a linked worktree');
+	}
 
 	// `npm ci` installs a lock entry by its `resolved` address and checks the
 	// bytes against its `integrity`. An entry for the candidate version of an
@@ -198,27 +234,38 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
 	errors.push(...qualification.errors);
 	for (const report of qualification.reports) passed.push('qualification report ' + report.path + ' (' + report.platform + ') passed for the three candidates');
 
+	let tarball = null;
 	for (const entry of candidates.packages) {
 		await attempt('cannot verify retained ' + entry.name + ' tarball', () => {
 			const path = candidates.tarballPath(entry);
-			const mismatches = digestMismatches(readFileSync(path), entry, entry.tarball);
+			const bytes = readFileSync(path);
+			const mismatches = digestMismatches(bytes, entry, entry.tarball);
 			if (mismatches.length) errors.push(...mismatches);
 			else passed.push(entry.name + ' tarball matches its recorded integrity and shasum');
+			if (retained && entry.name === own.name) tarball = bytes;
 		});
 	}
 
-	let tarball = null;
-	await attempt('cannot pack this checkout', () => {
-		tarball = read.pack();
-		const mismatches = digestMismatches(tarball, own, 'npm pack of this checkout');
-		if (mismatches.length) errors.push(...mismatches);
-		else passed.push('npm pack yields the candidate integrity ' + own.integrity);
-	});
+	if (!retained) {
+		await attempt('cannot pack this checkout', () => {
+			tarball = read.pack();
+			const mismatches = digestMismatches(tarball, own, 'npm pack of this checkout');
+			if (mismatches.length) errors.push(...mismatches);
+			else passed.push('npm pack yields the candidate integrity ' + own.integrity);
+		});
+	}
 	if (tarball !== null && head !== null) {
 		await attempt('cannot compare the packed files with commit ' + head, () => {
 			const { compared, errors: differences } = packedTreeErrors(tarball, read.tree(head), head);
 			if (differences.length) errors.push(...differences);
 			else passed.push(compared + ' packed files are the blobs of commit ' + head);
+		});
+	}
+	if (tarball !== null) {
+		await attempt('cannot compare the packed files with the npm pack inventory', () => {
+			const { compared, errors: differences } = packedInventoryErrors(tarball, read.inventory());
+			if (differences.length) errors.push(...differences);
+			else passed.push(compared + ' packed files match the npm pack inventory');
 		});
 	}
 
@@ -249,10 +296,11 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
  *
  * @param {string[]} argv
  * @param {NodeJS.ProcessEnv} env
- * @returns {{ candidatesPath: string, reportPaths: string[] }}
+ * @returns {{ candidatesPath: string, reportPaths: string[], retained: boolean }}
  */
 export function parseArguments(argv, env = process.env) {
 	let candidatesPath = null;
+	let retained = false;
 	const reportPaths = [];
 	for (let index = 0; index < argv.length; index++) {
 		const argument = argv[index];
@@ -260,7 +308,8 @@ export function parseArguments(argv, env = process.env) {
 			const path = argv[++index];
 			if (!path || path.startsWith('-')) throw new Error('--report needs the path of a qualification report');
 			reportPaths.push(path);
-		} else if (argument.startsWith('-')) throw new Error('unknown argument: ' + argument);
+		} else if (argument === '--retained') retained = true;
+		else if (argument.startsWith('-')) throw new Error('unknown argument: ' + argument);
 		else if (candidatesPath !== null) throw new Error('expected one candidates file, got ' + candidatesPath + ' and ' + argument);
 		else candidatesPath = argument;
 	}
@@ -270,21 +319,23 @@ export function parseArguments(argv, env = process.env) {
 			'or set ' + CANDIDATES_ENV + '=<path> before npm publish');
 	}
 	if (reportPaths.length === 0) reportPaths.push(...String(env[QUALIFICATION_ENV] || '').split(delimiter).filter(Boolean));
-	return { candidatesPath, reportPaths };
+	return { candidatesPath, reportPaths, retained };
 }
 
 async function main() {
-	const { candidatesPath, reportPaths } = parseArguments(process.argv.slice(2));
-	const result = await verifyCandidate({ candidatesPath, reportPaths });
+	const options = parseArguments(process.argv.slice(2));
+	const result = await verifyCandidate(options);
 	console.log('verify-candidate: ' + result.name + '@' + result.version);
 	for (const line of result.passed) console.log('  ok    ' + line);
 	if (!result.ok) {
-		if (reportPaths.length === 0) {
+		if (options.reportPaths.length === 0) {
 			result.errors.push('name the reports of the joint qualification of this set: --report <path>, or ' + QUALIFICATION_ENV + '=<path>[' + delimiter + '<path>] before npm publish');
 		}
 		throw new Error(result.errors.join('\n- '));
 	}
-	console.log('verify-candidate: this checkout publishes the qualified bytes');
+	console.log(options.retained
+		? 'verify-candidate: the retained tarball matches the qualified bytes and frozen commit'
+		: 'verify-candidate: this checkout publishes the qualified bytes');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
