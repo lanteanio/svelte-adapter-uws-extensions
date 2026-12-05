@@ -2,46 +2,81 @@
 // cursor slot, including when a prefix or topic contains an empty hash tag.
 export const ERASE_FIELD = '\0cursor.erase:';
 
+// A suffix keeps a non-empty first hash tag in the same slot. Without one,
+// Redis hashes the whole key and the suffix could move it, so the caller keeps
+// the one-key receipt fence instead.
+export function erasureStateKey(key) {
+	const open = key.indexOf('{');
+	if (open === -1) return null;
+	const close = key.indexOf('}', open + 1);
+	return close > open + 1 ? key + ':erase' : null;
+}
+
 // Match the activation written by the erasure in the same Redis operation
 // that stores the snapshot. A peer can erase after this worker submits a
 // write but before Redis executes it or before the relay reaches this worker.
 export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
+local quiet = false
+if #KEYS == 2 then
+  local state = redis.call('GET', KEYS[2])
+  -- Expiry bounds companion storage. The next snapshot rediscovers receipts
+  -- atomically, so steady-state writes do not need to refresh this TTL.
+  if not state then
+    state = '0'
+    local cursor = '0'
+    repeat
+      local scan = redis.call('HSCAN', KEYS[1], cursor, 'MATCH', ARGV[1] .. '*', 'COUNT', 256)
+      cursor = scan[1]
+      if #scan[2] > 0 then
+        state = '1'
+        break
+      end
+    until cursor == '0'
+    redis.call('SET', KEYS[2], state, 'EX', ARGV[2])
+  end
+  quiet = state == '0'
+end
 local stored = 0
 for first = 3, #ARGV, 256 do
   local last = math.min(first + 255, #ARGV)
-  local markers = {}
-  for i = first, last, 2 do markers[#markers + 1] = ARGV[1] .. ARGV[i] end
-  local receipts = redis.call('HMGET', KEYS[1], unpack(markers))
-  local hasReceipt = false
-  for _, receipt in ipairs(receipts) do
-    if receipt then hasReceipt = true; break end
-  end
-  if not hasReceipt then
+  if quiet then
     redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
-    stored = stored + #markers
+    stored = stored + (last - first + 1) / 2
   else
-    local fields = {}
-    for j, marker in ipairs(receipts) do
-      local i = first + (j - 1) * 2
-      local accept = not marker
-      if marker then
-        local ok, receipt = pcall(cjson.decode, marker)
-        local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
-        if erased then
-          local valid, entry = pcall(cjson.decode, ARGV[i + 1])
-          local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
-          accept = activation and activation > erased
+    local markers = {}
+    for i = first, last, 2 do markers[#markers + 1] = ARGV[1] .. ARGV[i] end
+    local receipts = redis.call('HMGET', KEYS[1], unpack(markers))
+    local hasReceipt = false
+    for _, receipt in ipairs(receipts) do
+      if receipt then hasReceipt = true; break end
+    end
+    if not hasReceipt then
+      redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
+      stored = stored + #markers
+    else
+      local fields = {}
+      for j, marker in ipairs(receipts) do
+        local i = first + (j - 1) * 2
+        local accept = not marker
+        if marker then
+          local ok, receipt = pcall(cjson.decode, marker)
+          local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
+          if erased then
+            local valid, entry = pcall(cjson.decode, ARGV[i + 1])
+            local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
+            accept = activation and activation > erased
+          end
+        end
+        if accept then
+          fields[#fields + 1] = ARGV[i]
+          fields[#fields + 1] = ARGV[i + 1]
         end
       end
-      if accept then
-        fields[#fields + 1] = ARGV[i]
-        fields[#fields + 1] = ARGV[i + 1]
+      if #fields > 0 then
+        redis.call('HSET', KEYS[1], unpack(fields))
+        stored = stored + #fields / 2
       end
-    end
-    if #fields > 0 then
-      redis.call('HSET', KEYS[1], unpack(fields))
-      stored = stored + #fields / 2
     end
   end
 end
@@ -121,6 +156,7 @@ elseif not retry and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.su
   return 0
 end
 local state = {subject=subject, activation=activation, nonce=ARGV[12], state='prepared', ts=ARGV[8]}
+if #KEYS == 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[9]) end
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
 if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[9]) * 1000) end
 redis.call('HDEL', KEYS[1], field)

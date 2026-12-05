@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT } from '../../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../../src/redis/cursor/erase.js';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
@@ -71,6 +71,7 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	await waitFor(() => removed(observer).length && removed(remote).length, 'erasure on both native observers');
 	expect(removed(observer)).toHaveLength(1); expect(removed(remote)).toHaveLength(1);
 	expect(await localClient.redis.hget(localClient.key('cursor:{' + topic + '}'), key)).toBeNull();
+	expect(await localClient.redis.get(erasureStateKey(localClient.key('cursor:{' + topic + '}')))).toBe('1');
 });
 
 it('keeps peer movement withdrawn through erasure until a fresh join', async () => {
@@ -196,6 +197,30 @@ it('fences mixed snapshot chunks against both current and legacy receipts', asyn
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD, 60, ...rows)).toBe(128);
 	expect(await client.redis.hmget(hash, 'field:0', 'field:1', 'field:127', 'field:128', 'field:129'))
 		.toEqual([null, value, null, value, value]);
+});
+
+it('initializes erasure state without overlooking retained receipts', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{receipts}'), state = hash + ':erase';
+	const now = Date.now();
+	const stale = JSON.stringify({ user: 'mover', activation: 1, data: { x: 1 }, ts: now });
+	const fresh = JSON.stringify({ user: 'mover', activation: 2, data: { x: 2 }, ts: now });
+	await client.redis.hset(hash, ERASE_FIELD + 'stale', JSON.stringify({ state: 'done', activation: '1', ts: String(now) }));
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', stale, 'fresh', fresh)).toBe(1);
+	expect(await client.redis.hmget(hash, 'stale', 'fresh')).toEqual([null, fresh]);
+	expect(await client.redis.get(state)).toBe('1');
+
+	const quietHash = client.key('cursor:{quiet}'), quietState = quietHash + ':erase';
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(1);
+	expect(await client.redis.get(quietState)).toBe('0');
+	expect(await client.redis.ttl(quietState)).toBeGreaterThan(0);
+
+	await client.redis.del(quietState);
+	await client.redis.hset(quietHash, ERASE_FIELD + 'fresh', JSON.stringify({ state: 'done', activation: '2', ts: String(now) }));
+	await client.redis.hdel(quietHash, 'fresh');
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(0);
+	expect(await client.redis.hget(quietHash, 'fresh')).toBeNull();
+	expect(await client.redis.get(quietState)).toBe('1');
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {

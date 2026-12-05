@@ -1,8 +1,8 @@
 import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ERASE_FIELD, ERASE_SCRIPT } from '../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, erasureStateKey } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
-import { execMultiSlot } from '../../src/shared/cluster.js';
+import { execMultiSlot, keySlot } from '../../src/shared/cluster.js';
 import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -15,6 +15,22 @@ afterEach(async () => {
 	for (const tracker of trackers.splice(0)) tracker.destroy();
 	for (const client of clients.splice(0)) await client.quit();
 	releaseRuntimeClock(); vi.useRealTimers();
+});
+
+describe('cursor erasure state keys', () => {
+	it.each([
+		'cursor:{room}',
+		'prefix{fixed}:cursor:{room}',
+		'prefix{unmatched:cursor:{room}'
+	])('keeps the companion in the cursor slot for %s', key => {
+		const state = erasureStateKey(key);
+		expect(state).toBe(key + ':erase');
+		expect(keySlot(state)).toBe(keySlot(key));
+	});
+
+	it.each(['cursor:room', 'prefix{}:cursor:{room}', 'prefix{unmatched'])('retains the one-key fence for %s', key => {
+		expect(erasureStateKey(key)).toBeNull();
+	});
 });
 
 describe('cursor erasure notifications', () => {

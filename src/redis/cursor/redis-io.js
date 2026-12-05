@@ -20,7 +20,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -400,7 +400,11 @@ export function createRedisIo({
 			// judge liveness against it, and a pending value is current until
 			// it is written.
 			const ts = wallEpoch();
-			const command = [evalCachedName(redis, SNAPSHOT_SCRIPT), 1, key, ERASE_FIELD, cursorTtl];
+			const stateKey = erasureStateKey(key);
+			const firstField = stateKey ? 6 : 5;
+			const command = stateKey
+				? [evalCachedName(redis, SNAPSHOT_SCRIPT), 2, key, stateKey, ERASE_FIELD, cursorTtl]
+				: [evalCachedName(redis, SNAPSHOT_SCRIPT), 1, key, ERASE_FIELD, cursorTtl];
 			const activations = activationOf ? [] : null;
 			for (const [field, entry] of entries) {
 				try {
@@ -409,24 +413,24 @@ export function createRedisIo({
 				}
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
 			}
-			if (command.length === 5) return;
+			if (command.length === firstField) return;
 			writing.add(key);
-			if (activations) snapshotOwners.set(command, { topic, activations });
+			if (activations) snapshotOwners.set(command, { topic, activations, firstField });
 			out.push(command);
 		},
 		currentCommand: activationOf ? command => {
-			const { topic, activations } = snapshotOwners.get(command);
+			const { topic, activations, firstField } = snapshotOwners.get(command);
 			let kept = 0;
 			for (let i = 0; i < activations.length; i++) {
-				const index = 5 + i * 2;
+				const index = firstField + i * 2;
 				const field = command[index];
 				const activation = activations[i];
 				if (activationOf(topic, field) !== activation) continue;
-				command[5 + kept * 2] = field;
-				command[6 + kept * 2] = command[index + 1];
+				command[firstField + kept * 2] = field;
+				command[firstField + kept * 2 + 1] = command[index + 1];
 				activations[kept++] = activation;
 			}
-			command.length = 5 + kept * 2;
+			command.length = firstField + kept * 2;
 			activations.length = kept;
 			return kept > 0;
 		} : null,
@@ -461,7 +465,9 @@ export function createRedisIo({
 			let value;
 			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 			try {
-				evalCached(redis, SNAPSHOT_SCRIPT, 1, hashKey(topic), ERASE_FIELD, cursorTtl, key, value)
+				const hash = hashKey(topic), stateKey = erasureStateKey(hash);
+				const keys = stateKey ? [2, hash, stateKey] : [1, hash];
+				evalCached(redis, SNAPSHOT_SCRIPT, ...keys, ERASE_FIELD, cursorTtl, key, value)
 					.then(() => b?.success(), (err) => { inputDropped('redis_failure', 'snapshot_write'); b?.failure(err); retryLocalRestore(); });
 			} catch (err) {
 				inputDropped('redis_failure', 'snapshot_write');
@@ -649,7 +655,9 @@ export function createRedisIo({
 		const pending = { topic, key, timer: null, delivered: false };
 		erasureEchoes.set(eraseId, pending);
 		try {
-			const reply = await evalCached(redis, ERASE_SCRIPT, 1, hashKey(topic),
+			const hash = hashKey(topic), stateKey = erasureStateKey(hash);
+			const keys = stateKey ? [2, hash, stateKey] : [1, hash];
+			const reply = await evalCached(redis, ERASE_SCRIPT, ...keys,
 				key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
 				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
 			const result = Array.isArray(reply) ? Number(reply[0]) : Number(reply);

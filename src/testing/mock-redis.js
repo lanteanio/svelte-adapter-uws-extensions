@@ -920,6 +920,19 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return result;
 			},
+			hscan(key, cursor, ...args) {
+				pruneExpiredFields(key);
+				let pattern = '*';
+				for (let i = 0; i < args.length; i++) {
+					if (String(args[i]).toUpperCase() === 'MATCH') pattern = String(args[++i]);
+					else if (String(args[i]).toUpperCase() === 'COUNT') i++;
+				}
+				const entries = [];
+				for (const [field, value] of hashes.get(key) || []) {
+					if (globMatch(pattern, field)) entries.push(field, value);
+				}
+				return ['0', entries];
+			},
 			hvals(key) {
 				pruneExpiredFields(key);
 				const h = hashes.get(key);

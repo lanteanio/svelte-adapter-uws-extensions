@@ -12,6 +12,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { keySlot } from '../../../src/shared/cluster.js';
+import { erasureStateKey } from '../../../src/redis/cursor/erase.js';
 
 describe.runIf(isClusterBackend())('keySlot parity with CLUSTER KEYSLOT (cluster only)', () => {
 	let client;
@@ -47,5 +48,8 @@ describe.runIf(isClusterBackend())('keySlot parity with CLUSTER KEYSLOT (cluster
 		}
 		// And co-located channels share a slot (the server agrees above).
 		expect(keySlot('uws:sharded:{co-located}:a')).toBe(keySlot('uws:sharded:{co-located}:b'));
+		const cursor = 'inttest-keyslot:cursor:{room}', state = erasureStateKey(cursor);
+		expect(Number(await client.redis.cluster('KEYSLOT', state))).toBe(Number(await client.redis.cluster('KEYSLOT', cursor)));
+		expect(erasureStateKey('inttest-keyslot:{}:cursor:{room}')).toBeNull();
 	});
 });
