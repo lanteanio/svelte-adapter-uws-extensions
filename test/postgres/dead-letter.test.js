@@ -230,7 +230,8 @@ function fakePg(nowFn = () => Date.now()) {
 			if (s.startsWith('WITH expired AS')) {
 				const cutoff = nowFn() - values[0];
 				const before = rows.length;
-				const victims = new Set(rows.filter(r => r.failed_at < cutoff).sort((a, b) => a.failed_at - b.failed_at).slice(0, values[1]));
+				const inclusive = s.includes('WHERE failed_at <= ');
+				const victims = new Set(rows.filter(r => inclusive ? r.failed_at <= cutoff : r.failed_at < cutoff).sort((a, b) => a.failed_at - b.failed_at).slice(0, values[1]));
 				rows = rows.filter(r => !victims.has(r));
 				return { rows: [], rowCount: before - rows.length };
 			}
@@ -258,6 +259,14 @@ function fakePg(nowFn = () => Date.now()) {
 				return { rows: [{ identity: 'fake-page-identity' }], rowCount: 1 };
 			}
 			if (s.startsWith('SELECT svti_dead_letter_id AS id, failed_at AS at, data_bytes AS bytes FROM svti_dead_letter')) {
+				if (s.includes('WHERE (topic, failed_at)')) {
+					const lower = /\(topic, failed_at\) (>=|>) \(\$1::text, \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)\)/.exec(s);
+					visible = visible.filter(r => r.topic === values[0]);
+					if (lower) {
+						const cutoff = nowFn() - Number(lower[2]);
+						visible = visible.filter(r => lower[1] === '>' ? r.failed_at > cutoff : r.failed_at >= cutoff);
+					}
+				}
 				const out = [...visible]
 					.sort((a, b) => b.failed_at - a.failed_at || b.svti_dead_letter_id - a.svti_dead_letter_id)
 					.slice(0, Number(values.at(-1)));
@@ -475,14 +484,16 @@ describe('postgres dead-letter store', () => {
 		} finally { scoped.destroy(); }
 	});
 
-	it('drops records older than ttlMs on write, clocked by the database', async () => {
+	it('physically drops records at or past ttlMs on write, clocked by the database', async () => {
 		let now = 100_000;
 		client = fakePg(() => now);
 		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
-		await store.add(rec({ failedAt: 99_000 }));
-		now = 100_500; // first record is now 1500ms old
-		await store.add(rec({ failedAt: 100_400 }));
-		expect((await store.list()).map((r) => r.failedAt)).toEqual([100_400]);
+		await store.add(rec({ failedAt: 99_001 }));
+		expect(client._rows()).toHaveLength(1);
+		now = 100_001;
+		await store.add(rec({ failedAt: 100_001 }));
+		expect((await store.list()).map((r) => r.failedAt)).toEqual([100_001]);
+		expect(client._rows()).toHaveLength(1);
 	});
 	it('bounds write cleanup and preserves the newest records across later passes', async () => {
 		store = createDeadLetter(client, { autoMigrate: false, max: 2, cleanupInterval: 0 });
@@ -511,6 +522,13 @@ describe('postgres dead-letter store', () => {
 		expect(await store.summary()).toEqual({ total: 1, byTopic: { live: 1 }, oldest: now, newest: now });
 		now += 1001;
 		expect(await store.summary()).toEqual({ total: 0, byTopic: {}, oldest: null, newest: null });
+	});
+	it('does not emit a continuation for a topic row at the expired TTL boundary', async () => {
+		client = fakePg(() => 100_000);
+		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
+		const id = await store.add(rec({ topic: 'orders', failedAt: 100_000 }));
+		client._rows().find(r => String(r.svti_dead_letter_id) === id).failed_at = 99_000;
+		expect(await store.page({ topic: 'orders', limit: 1 })).toEqual({ records: [], next: null });
 	});
 	it('coalesces captures committed during cleanup into one trailing pass with the timer disabled', async () => {
 		vi.useFakeTimers();

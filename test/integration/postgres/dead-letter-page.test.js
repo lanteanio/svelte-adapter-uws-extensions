@@ -57,6 +57,16 @@ it('continues past negative failure times retained from earlier writers', async 
 	}
 });
 
+it('does not continue a topic page from a row at the expired TTL boundary', async () => {
+	await a.clear();
+	const expiring = createDeadLetter(client, { table, ttlMs: 60000, cleanupInterval: 0 });
+	try {
+		await client.query(`INSERT INTO ${table} (topic, failed_at, data_bytes)
+			VALUES ('expired', (extract(epoch from now()) * 1000)::bigint - 60000, 0)`);
+		expect(await expiring.page({ topic: 'expired', limit: 1 })).toEqual({ records: [], next: null });
+	} finally { expiring.destroy(); }
+});
+
 it('loads only budgeted data, returning legacy and oversize payloads alone', async () => {
 	await a.clear();
 	const older = await a.add(record('t', 10, 0));

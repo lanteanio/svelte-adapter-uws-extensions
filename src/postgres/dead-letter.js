@@ -640,7 +640,7 @@ export function createDeadLetter(client, options = {}) {
 				// unrelated topics. Both endpoints and the order use the topic index.
 				values.push(topic);
 				const cutoff = ttlMs > 0 ? `(extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : "'-9223372036854775808'::bigint";
-				conditions.push(`(topic, failed_at) >= ($1::text, ${cutoff})`);
+				conditions.push(`(topic, failed_at) ${ttlMs > 0 ? '>' : '>='} ($1::text, ${cutoff})`);
 				if (boundary) {
 					values.push(boundary.failedAt, boundary.id);
 					conditions.push(`(topic, failed_at, ${pkCol}) < ($1::text, $2::bigint, $3::bigint)`);
