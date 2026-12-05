@@ -35,6 +35,11 @@ describe('PostgreSQL registered task claim plans', () => {
 		'Recheck Cond': "(status = 'pending')",
 		Plans: [{ 'Node Type': 'Bitmap Index Scan', 'Index Name': `idx_${table}_pending_age` }]
 	};
+	const scopeBitmap = { 'Node Type': 'Bitmap Index Scan', 'Index Name': `idx_${table}_pending_scope` };
+	const identityBitmap = { 'Node Type': 'Bitmap Index Scan', 'Index Name': `idx_${table}_identity` };
+	const bitmapAnd = (...Plans) => ({ 'Node Type': 'BitmapAnd', Plans });
+	const bitmapOr = (...Plans) => ({ 'Node Type': 'BitmapOr', Plans });
+	const bitmapCandidate = source => ({ ...bitmap, Plans: [source] });
 
 	it('accepts scoped candidates and row rechecks without inspecting unrelated nodes', () => {
 		const plan = {
@@ -80,6 +85,34 @@ describe('PostgreSQL registered task claim plans', () => {
 		const candidate = { ...scope, 'Rows Removed by Index Recheck': 200 };
 		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
 			'candidate Index Scan on identity_tasks had 200 rows removed by index recheck'
+		]);
+	});
+
+	it('accepts a BitmapAnd with scoped and identity inputs', () => {
+		const candidate = bitmapCandidate(bitmapAnd(identityBitmap, scopeBitmap));
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([]);
+	});
+
+	it('accepts nested bitmap combinations when every BitmapOr alternative is scoped', () => {
+		const scopedUnion = bitmapOr(scopeBitmap, bitmapAnd(scopeBitmap, identityBitmap));
+		const candidate = bitmapCandidate(bitmapAnd(identityBitmap, scopedUnion));
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([]);
+	});
+
+	it('rejects a BitmapOr with an unscoped alternative', () => {
+		const candidate = bitmapCandidate(bitmapOr(scopeBitmap, identityBitmap));
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
+			'unexpected candidate Bitmap Heap Scan using no index on identity_tasks',
+			'missing idx_identity_tasks_pending_scope read'
+		]);
+	});
+
+	it('rejects a nested scoped branch beside an unscoped BitmapOr alternative', () => {
+		const scopedIntersection = bitmapAnd(scopeBitmap, identityBitmap);
+		const candidate = bitmapCandidate(bitmapOr(scopedIntersection, bitmapAnd(identityBitmap)));
+		expect(taskClaimPlanErrors({ 'Node Type': 'Result', Plans: [candidate] }, table)).toEqual([
+			'unexpected candidate Bitmap Heap Scan using no index on identity_tasks',
+			'missing idx_identity_tasks_pending_scope read'
 		]);
 	});
 
