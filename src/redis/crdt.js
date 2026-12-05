@@ -38,8 +38,10 @@
  *     the final merged state once when the round ends if any peer differed; if
  *     a non-empty resync reply arrives after its round has ended (delayed past
  *     the window or re-sent after a failed reply publish) and the post-merge
- *     local state differs from what the peer sent, the topic is marked
- *     unrelayed and retried so the next round pushes the converged state.
+ *     local state differs from what the peer sent, a follow-up round pushes
+ *     the converged state. Once a full-state push has been confirmed, a late
+ *     reply to that round or an earlier one only needs another push if it
+ *     actually changes the local replica.
  *     Merging is idempotent, so a resync never harms a replica that lost
  *     nothing. Triggers: the breaker closing or probing, the subscriber
  *     restoring its channel, a failed or refused publish (retried with a
@@ -294,6 +296,11 @@ export function createCrdtCluster(client, options = {}) {
 	let activeRounds = 0;
 	/** @type {Map<string, any>} topic -> the resync round in flight */
 	const rounds = new Map();
+	// Round IDs are opaque to peers, which echo them. Their ordering lets
+	// each topic retain just its latest confirmed full-state push.
+	let roundNumber = 0;
+	/** @type {Map<string, number>} topic -> newest round with a confirmed full-state push */
+	const pushedRounds = new Map();
 	/** @type {Set<any>} resync rounds whose breaker admission has not settled yet */
 	const unsettledRounds = new Set();
 	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
@@ -376,6 +383,7 @@ export function createCrdtCluster(client, options = {}) {
 		unpushable.delete(topic);
 		reported.delete(topic);
 		joining.delete(topic);
+		pushedRounds.delete(topic);
 	}
 
 	/**
@@ -794,6 +802,11 @@ export function createCrdtCluster(client, options = {}) {
 		} else if (kind === KIND_SYNC_REPLY) {
 			// Targeted: only the requester applies a reply addressed to it.
 			if (parsed.to !== instanceId || !Array.isArray(parsed.b)) return;
+			const replyRound = typeof parsed.c === 'string' ? Number(parsed.c) : 0;
+			const alreadyPushed = parsed.b.length > 0 && Number.isSafeInteger(replyRound) && replyRound > 0
+				&& rounds.get(topic)?.id !== parsed.c && declKey === known.get(topic)
+				&& !oversize.has(topic) && pushedRounds.get(topic) >= replyRound;
+			const beforeMerge = alreadyPushed ? readState(declKey, topic) : null;
 			if (parsed.b.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, parsed.b);
 			if (declKey === known.get(topic)) {
 				const round = rounds.get(topic);
@@ -811,12 +824,12 @@ export function createCrdtCluster(client, options = {}) {
 					const digest = parsed.b.length > 0 ? digestOf(parsed.b) : round.digest;
 					round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
 				} else if (parsed.b.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
-					// A resync reply arrived after its round ended (delayed past the
-					// window or re-sent after its original publish failed). If the
-					// merged local state differs from what the peer sent, push it on
-					// the next retry round so that peer converges too.
+					// Before a full-state push, a late reply can reveal a peer
+					// that missed local edits. After a push, retry only when the
+					// reply adds edits that other peers may still lack.
 					const merged = readState(declKey, topic);
-					if (merged !== null && digestOf(merged) !== digestOf(parsed.b)) {
+					const digest = merged === null ? null : digestOf(merged);
+					if (digest !== null && digest !== digestOf(parsed.b) && (beforeMerge === null || digest !== digestOf(beforeMerge))) {
 						unrelayed.set(topic, ++marks);
 						scheduleRetry();
 					}
@@ -1014,7 +1027,15 @@ export function createCrdtCluster(client, options = {}) {
 		// A marked round already pushed its initial state. Only another
 		// peer's contribution can make a further broadcast necessary.
 		if (digest === round.peerDigest || (round.mark !== undefined && digest === round.digest)) return;
-		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged });
+		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }).then((count) => {
+			if (count !== null) confirmRoundPush(round, declKey);
+		});
+	}
+
+	function confirmRoundPush(round, declKey) {
+		if (destroyed || known.get(round.topic) !== declKey) return;
+		const number = Number(round.id);
+		if (number > (pushedRounds.get(round.topic) ?? 0)) pushedRounds.set(round.topic, number);
 	}
 
 	/**
@@ -1063,7 +1084,7 @@ export function createCrdtCluster(client, options = {}) {
 		const cancels = [];
 		/** @type {any} */
 		const round = {
-			id: randomBytes(6).toString('hex'), topic, mark, digest: digestOf(full), peerDigest: undefined,
+			id: String(++roundNumber), topic, mark, digest: digestOf(full), peerDigest: undefined,
 			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
 			done: false, timer: null, resolve: null, promise: null, sent: null,
 			release, admissionSettled: false, cancels
@@ -1078,7 +1099,10 @@ export function createCrdtCluster(client, options = {}) {
 		const pushed = mark === undefined
 			? Promise.resolve(0)
 			: publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full }, verdict).then((p) => {
-				if (p !== null && unrelayed.get(topic) === mark) unrelayed.delete(topic);
+				if (p !== null) {
+					confirmRoundPush(round, declKey);
+					if (unrelayed.get(topic) === mark) unrelayed.delete(topic);
+				}
 				return p;
 			});
 		// The push is encoded before publish returns, so a state the relay
@@ -1380,6 +1404,7 @@ export function createCrdtCluster(client, options = {}) {
 			unpushable.clear();
 			reported.clear();
 			joining.clear();
+			pushedRounds.clear();
 			owed.clear();
 			known.clear();
 			freshLeases.clear();

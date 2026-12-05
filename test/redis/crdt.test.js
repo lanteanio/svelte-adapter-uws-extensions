@@ -492,15 +492,71 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		}
 	});
 
+	it('bounds full-state retries when replies are slow and peers keep editing', async () => {
+		vi.useFakeTimers();
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = instance({ persistLeaseMs: 900 }, quiet);
+		const b = instance({ persistLeaseMs: 900 }, quiet);
+		try {
+			await a.join(TOPIC);
+			await b.join(TOPIC);
+			await vi.advanceTimersByTimeAsync(0);
+			await deaf(a, () => deaf(b, async () => {
+				a.edit(TOPIC, 'a', 1);
+				b.edit(TOPIC, 'b', 2);
+				await vi.advanceTimersByTimeAsync(0);
+			}));
+
+			const publish = client.redis.publish.bind(client.redis);
+			let rounds = 0;
+			let lateReplies = 0;
+			const spy = vi.spyOn(client.redis, 'publish').mockImplementation((channel, message) => {
+				const envelope = JSON.parse(message);
+				if (envelope.k === 'sreq' && envelope.i === a.crdt.instanceId && envelope.c) rounds++;
+				if (envelope.k === 'srep' && envelope.i === b.crdt.instanceId && envelope.to === a.crdt.instanceId && envelope.b.length > 0) {
+					lateReplies++;
+					setTimeout(() => publish(channel, message), 400);
+					return Promise.resolve(2);
+				}
+				if (envelope.k === 'u') {
+					setTimeout(() => publish(channel, message), 120);
+					return Promise.resolve(2);
+				}
+				return publish(channel, message);
+			});
+			let index = 0;
+			const edits = setInterval(() => {
+				const peer = index % 2 === 0 ? a : b;
+				peer.edit(TOPIC, 'edit-' + index, index);
+				index++;
+			}, 50);
+			try {
+				a.subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await vi.advanceTimersByTimeAsync(8000);
+				expect(rounds).toBe(2);
+				expect(lateReplies).toBe(2);
+			} finally {
+				clearInterval(edits);
+				await vi.advanceTimersByTimeAsync(400);
+				spy.mockRestore();
+			}
+			expect(backend.writes).toEqual([]);
+			expect(a.items(TOPIC)).toEqual(expect.objectContaining({ a: 1, b: 2, 'edit-159': 159 }));
+			expect(a.items(TOPIC)).toEqual(b.items(TOPIC));
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('converges when a late reply from round 1 arrives while round 2 is still open', async () => {
 		vi.useFakeTimers();
 		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 		const flushFake = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 		try {
-			// Default persistLeaseMs (6000ms) gives a 2000ms sync window, longer than the 1000ms first retry.
-			const a = instance({}, quiet);
-			const b = instance({}, quiet);
-			const c = instance({}, quiet);
+			// A 2000ms sync window lets the first retry fire while round 2 is still open.
+			const a = instance({ persistLeaseMs: 6000 }, quiet);
+			const b = instance({ persistLeaseMs: 6000 }, quiet);
+			const c = instance({ persistLeaseMs: 6000 }, quiet);
 			await a.join(TOPIC);
 			await b.join(TOPIC);
 			await c.join(TOPIC);
