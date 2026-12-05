@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
+import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
@@ -200,6 +203,45 @@ describe('postgres notify bridge', () => {
 	});
 
 	describe('source gap recovery', () => {
+		for (const [label, createBus] of [['ordinary', createPubSubBus], ['sharded', createShardedBus]]) {
+			for (const traced of [false, true]) {
+				it(`relays the advisory gap once on the ${label} bus with tracing=${traced} and no local listener`, async () => {
+					vi.useFakeTimers();
+					const redis = mockRedisClient('notify-gap:');
+					const sender = createBus(redis);
+					const receiver = createBus(redis);
+					const remote = mockPlatform();
+					platform.trace.enabled = traced;
+					if (traced) platform.traceContext = { traceparent: TRACE_A };
+					const topic = '@t/a/items';
+					try {
+						await sender.activate(platform);
+						await receiver.activate(remote);
+						if (label === 'sharded') await receiver.follow(topic);
+						const wrapped = sender.wrap(platform);
+						expect(platform.subscribers(topic)).toBe(0);
+						expect(wrapped.publish(topic, 'changed', null, { seq: false })).toBe(false);
+						expect(wrapped.publish(topic, '__realtime.gap', null, { seq: false, relay: false })).toBe(false);
+						bridge = createNotifyBridge(mockCluster().createReplica(), {
+							channel: 'changes', multiListener: 'advisory', lockId: 321, gapTopics: [topic]
+						});
+						await bridge.activate(wrapped);
+						await vi.advanceTimersByTimeAsync(5000);
+						const notices = remote.published.filter(item => item.event === '__realtime.gap');
+						expect(notices).toEqual([{
+							topic, event: '__realtime.gap',
+							data: { source: 'postgres-notify', reason: 'leader-handover' },
+							options: { relay: false, seq: false, jitterMs: 1000 }
+						}]);
+					} finally {
+						await bridge?.deactivate();
+						await Promise.all([sender.deactivate(), receiver.deactivate()]);
+						vi.useRealTimers();
+					}
+				});
+			}
+		}
+
 		it('keeps recovery local and scoped to previously observed concrete application topics', async () => {
 			vi.useFakeTimers();
 			try {
@@ -248,6 +290,39 @@ describe('postgres notify bridge', () => {
 				await vi.advanceTimersByTimeAsync(5000);
 				expect(platform.published).toHaveLength(0);
 			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
+		});
+
+		it('reports a persistently failing provider once and publishes after a later recovery', async () => {
+			vi.useFakeTimers();
+			const sink = captureRegistered();
+			try {
+				const provider = vi.fn().mockRejectedValue(new Error('private data from catalog dependency'));
+				bridge = createNotifyBridge(mockCluster().createReplica(), {
+					channel: 'changes', multiListener: 'advisory', lockId: 321, gapTopics: provider
+				});
+				await bridge.activate(platform);
+				await vi.advanceTimersByTimeAsync(1500);
+				expect(provider).toHaveBeenCalledTimes(5);
+				expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_GAP_TOPICS]);
+				expect(sink.records[0].attributes).toEqual({ channel: 'changes', reason: 'leader-handover', attempts: 5 });
+				expect(JSON.stringify(sink.records)).not.toContain('private data');
+				expect(platform.published).toHaveLength(0);
+
+				await vi.advanceTimersByTimeAsync(65000);
+				expect(provider).toHaveBeenCalledTimes(10);
+				expect(sink.ids()).toHaveLength(1);
+				provider.mockResolvedValue(['@t/a/items']);
+				const publish = vi.spyOn(platform, 'publish').mockReturnValue(true);
+				await vi.advanceTimersByTimeAsync(30000);
+				expect(publish).toHaveBeenCalledExactlyOnceWith('@t/a/items', '__realtime.gap',
+					{ source: 'postgres-notify', reason: 'leader-handover' }, { seq: false, jitterMs: 1000 });
+				await vi.advanceTimersByTimeAsync(30000);
+				expect(provider).toHaveBeenCalledTimes(11);
+			} finally {
+				await bridge?.deactivate();
+				sink.stop();
+				vi.useRealTimers();
+			}
 		});
 
 		it('retains recently active observed topics over older idle topics at the 8192 cap', async () => {

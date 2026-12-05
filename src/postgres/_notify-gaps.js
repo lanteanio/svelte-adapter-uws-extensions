@@ -1,16 +1,19 @@
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { isValidBusTopic } from '../shared/bus-validate.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { GAP_EVENT } from '../shared/source-gap.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
 
 const SLICE = 128;
 const MAX_ATTEMPTS = 5;
+const MAX_CATALOG_BACKOFF_MS = 30000;
 const MAX_OBSERVED = 8192;
 const LOCAL = Object.freeze({ seq: false, relay: false, jitterMs: 1000 });
 const RELAY = Object.freeze({ seq: false, jitterMs: 1000 });
 const applicationTopic = topic => isValidBusTopic(topic) && !topic.startsWith('__');
 
 /** Enumerate this bridge's concrete topics only after delivery resumes. */
-export function createNotifyGaps(catalog, advisory, platform) {
+export function createNotifyGaps(catalog, advisory, platform, channel) {
 	if (catalog != null && typeof catalog !== 'function' && !Array.isArray(catalog)) {
 		throw new TypeError('notify bridge: gapTopics must be an array of application topics or a function returning one');
 	}
@@ -58,6 +61,7 @@ export function createNotifyGaps(catalog, advisory, platform) {
 	}
 
 	async function load(job, attempt) {
+		if (!platform()) return;
 		try {
 			const topics = typeof catalog === 'function' ? await catalog() : catalog ?? job.observed;
 			if (job !== round) return;
@@ -65,8 +69,13 @@ export function createNotifyGaps(catalog, advisory, platform) {
 			offer(job, topics, 0, 1, []);
 		} catch {
 			if (job !== round) return;
-			if (attempt < MAX_ATTEMPTS) schedule(job, () => load(job, attempt + 1), backoff(attempt));
-			else round = null;
+			if (attempt === MAX_ATTEMPTS) {
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_GAP_TOPICS, {
+					attributes: { channel, reason: job.data.reason, attempts: attempt }
+				});
+			}
+			const delay = Math.min(backoff(attempt), MAX_CATALOG_BACKOFF_MS);
+			schedule(job, () => load(job, attempt + 1), delay);
 		}
 	}
 

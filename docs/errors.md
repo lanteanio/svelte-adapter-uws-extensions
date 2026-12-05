@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 90 diagnostic events. Each is one canonical line
+- 91 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -129,6 +129,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE](#extensions-err-topic-broadcast-subscribe) | `redis.topic-broadcast.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscribe.failed severity=error] The topic broadcast could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe) | `redis.cursor.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.subscribe.failed severity=error] The cursor relay could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection) | `postgres.notify.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.` |
+| [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics) | `postgres.notify.gap-topics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.` |
 | [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed) | `operational.sink.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.observability event=operational.sink.failed severity=error] The configured operational event sink failed; console fallback was restored for this event.` |
 | [EXTENSIONS-ERR-INVARIANT](#extensions-err-invariant) | `invariant.violated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.assertion event=invariant.violated severity=` |
 | [EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE](#extensions-err-diagnostic-record-shape) | `observability.diagnostic.record-shape` | `[extensions] operational event dropped, invalid record shape` |
@@ -138,7 +139,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 90 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 91 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -233,6 +234,7 @@ Indexed events:
 - `redis.topic-broadcast.subscribe.failed` - [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE](#extensions-err-topic-broadcast-subscribe)
 - `redis.cursor.subscribe.failed` - [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe)
 - `postgres.notify.connection.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection)
+- `postgres.notify.gap-topics.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics)
 - `operational.sink.failed` - [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed)
 - `invariant.violated` - [EXTENSIONS-ERR-INVARIANT](#extensions-err-invariant)
 
@@ -1464,6 +1466,18 @@ the stable ID tag on the line):
 - **Next action:** Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-connection`
 - **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)
+
+<a id="extensions-err-postgres-notify-gap-topics"></a>
+## `EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS`
+
+- **Code/event:** `postgres.notify.gap-topics.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.`
+- **Cause:** The gapTopics provider failed or did not return an array on five consecutive attempts.
+- **Consequence:** Views on the affected topics have not received a delivery-gap notice for this recovery round.
+- **Automatic recovery:** The bridge retries with a backoff capped at thirty seconds while it is listening. It publishes the notices once the provider returns a topic list.
+- **Next action:** Check the gapTopics provider and its dependencies. Use a static catalog if the channel affects a fixed set of topics.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-gap-topics`
+- **Runtime sources:** [src/postgres/_notify-gaps.js](../src/postgres/_notify-gaps.js)
 
 <a id="extensions-err-sink-failed"></a>
 ## `EXTENSIONS-ERR-SINK-FAILED`

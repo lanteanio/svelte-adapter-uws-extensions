@@ -987,8 +987,8 @@ export function createPubSubBus(client, options = {}) {
 				if (options && options.relay === false) return platform.publish(topic, event, data, options);
 				return traced((traceContext) => {
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
-					relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
-					return result;
+					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
+					return scheduled && event === GAP_EVENT ? true : result;
 				});
 			};
 			// A batch with nothing to relay opens no operation, like a publish
@@ -1128,9 +1128,9 @@ export function createPubSubBus(client, options = {}) {
 					const s = options ? carriedSeq(options.seq) : undefined;
 					if (s !== undefined) /** @type {any} */ (env).s = s;
 					if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
-					scheduleRelay(JSON.stringify(env), 1, topic);
-
-					return result;
+					const scheduled = scheduleRelay(JSON.stringify(env), 1, topic);
+					// Recovery notices retry only when neither local delivery nor relay admission occurred.
+					return scheduled && event === GAP_EVENT ? true : result;
 				},
 				batch: typeof platform.batch === 'function' ? batch : undefined,
 				publishBatched: typeof platform.publishBatched === 'function' ? publishBatched : undefined,

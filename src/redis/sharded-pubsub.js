@@ -1745,8 +1745,8 @@ export function createShardedBus(client, options = {}) {
 				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 				return traced((traceContext) => {
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
-					relayTraced(channelFor(topic), singleEnvelope(topic, event, data, opts), [topic], traceContext);
-					return result;
+					const scheduled = relayTraced(channelFor(topic), singleEnvelope(topic, event, data, opts), [topic], traceContext);
+					return scheduled && event === GAP_EVENT ? true : result;
 				});
 			};
 			// A batch with nothing to relay opens no operation, like a publish
@@ -1882,8 +1882,9 @@ export function createShardedBus(client, options = {}) {
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
-					scheduleRelay(channelFor(topic), JSON.stringify(singleEnvelope(topic, event, data, opts)), [topic]);
-					return result;
+					const scheduled = scheduleRelay(channelFor(topic), JSON.stringify(singleEnvelope(topic, event, data, opts)), [topic]);
+					// Recovery notices retry only when neither local delivery nor relay admission occurred.
+					return scheduled && event === GAP_EVENT ? true : result;
 				},
 				batch: typeof platform.batch === 'function' ? batch : undefined,
 				publishBatched: typeof platform.publishBatched === 'function' ? publishBatched : undefined,

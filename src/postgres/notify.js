@@ -215,7 +215,7 @@ export function createNotifyBridge(client, options) {
 	let pollTimer = null;
 	let isLeader = false;
 	let listened = false;
-	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null);
+	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null, channel);
 	let stopDashboard = null;
 	function startDashboard() {
 		if (stopDashboard) return;

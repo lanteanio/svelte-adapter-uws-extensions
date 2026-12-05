@@ -129,6 +129,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_SUBSCRIBER: 'EXTENSIONS-ERR-SMOOTH-SUBSCRIBER',
 	TOPIC_BROADCAST_SUBSCRIBER: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER',
 	POSTGRES_NOTIFY_CONNECTION: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION',
+	POSTGRES_NOTIFY_GAP_TOPICS: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS',
 	SINK_FAILED: 'EXTENSIONS-ERR-SINK-FAILED',
 	INVARIANT: 'EXTENSIONS-ERR-INVARIANT',
 	DIAGNOSTIC_RECORD_SHAPE: 'EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE',
@@ -1180,6 +1181,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener.',
 		nextAction: 'Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.',
 		sources: ['src/postgres/notify.js'], anchor: 'extensions-err-postgres-notify-connection'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_GAP_TOPICS,
+		event: 'postgres.notify.gap-topics.failed', component: 'runtime.postgres.notify', severity: 'error',
+		problemPrefix: 'The Postgres NOTIFY bridge could not load its recovery topics.',
+		cause: 'The gapTopics provider failed or did not return an array on five consecutive attempts.',
+		consequence: 'Views on the affected topics have not received a delivery-gap notice for this recovery round.',
+		automaticRecovery: 'The bridge retries with a backoff capped at thirty seconds while it is listening. It publishes the notices once the provider returns a topic list.',
+		nextAction: 'Check the gapTopics provider and its dependencies. Use a static catalog if the channel affects a fixed set of topics.',
+		sources: ['src/postgres/_notify-gaps.js'], anchor: 'extensions-err-postgres-notify-gap-topics'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.SINK_FAILED,
