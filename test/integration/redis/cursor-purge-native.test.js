@@ -35,6 +35,9 @@ async function connect(server, id) {
 	ws.on('message', (data, binary) => { if (!binary) { try { append(JSON.parse(data.toString())); } catch (error) { state.error = error; } } });
 	ws.on('error', error => { state.error = error; });
 	await waitFor(() => { if (state.error) throw state.error; return ws.readyState === WebSocket.OPEN; }, 'connection');
+	const attaching = server.cursorAttachments.get(id);
+	expect(attaching, 'server-side cursor attach for ' + id).toBeInstanceOf(Promise);
+	await attaching;
 	return { ws, frames, state };
 }
 async function subscribe(client, topic) {
@@ -43,12 +46,18 @@ async function subscribe(client, topic) {
 }
 
 async function cursorServer(tracker, topic) {
+	const attachments = new Map();
 	const server = await createTestServer({ handler: {
 		...tracker.hooks,
 		upgrade: ({ headers }) => ({ id: headers['x-id'] }),
-		async open(ws, { platform }) { await tracker.attach(ws, topic, platform); },
+		open(ws, { platform }) {
+			const attaching = tracker.attach(ws, topic, platform);
+			attachments.set(ws.getUserData().id, attaching);
+			return attaching;
+		},
 		subscribe(_ws, name) { return name === topic ? null : 'FORBIDDEN'; }
 	} });
+	server.cursorAttachments = attachments;
 	servers.push(server);
 	return server;
 }
@@ -221,6 +230,31 @@ it('initializes erasure state without overlooking retained receipts', async () =
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(0);
 	expect(await client.redis.hget(quietHash, 'fresh')).toBeNull();
 	expect(await client.redis.get(quietState)).toBe('1');
+});
+
+it('pins the stopped-writer boundary for one-key erasure scripts', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{deployment}'), state = erasureStateKey(hash);
+	const now = Date.now(), user = 'mover';
+	const value = JSON.stringify({ user, activation: 1, data: { x: 1 }, ts: now });
+	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 }, ts: now });
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
+	expect(await client.redis.get(state)).toBe('0');
+
+	// A one-key writer cannot maintain companion state it does not know. The
+	// deployment procedure keeps it stopped while two-key snapshots run.
+	const oneKeyErase = ERASE_SCRIPT.replace("if #KEYS == 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[9]) end\n", '');
+	expect(oneKeyErase).not.toBe(ERASE_SCRIPT);
+	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
+	const reply = await client.redis.eval(oneKeyErase, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
+		value, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
+	expect(Number(reply[0])).toBe(1);
+	expect(await client.redis.get(state)).toBe('0');
+	expect(await client.redis.hget(hash, 'stale')).toBeNull();
+	expect(await client.redis.hget(hash, 'other')).toBe(other);
+
+	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(1);
+	expect(await client.redis.hget(hash, 'stale')).toBe(value);
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {

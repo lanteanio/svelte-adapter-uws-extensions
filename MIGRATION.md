@@ -72,6 +72,46 @@ Upgrade all cursor workers for immediate cancellation of queued movements on
 every replica. Older workers can still flush a position they queued before
 another worker erased it.
 
+### Stop cursor writers for the erasure-state companion upgrade and rollback
+
+A cursor hash with a non-empty first Cluster hash tag can have a string
+companion formed by appending `:erase` to its full key. For example,
+`<keyPrefix>cursor:{board}:erase` belongs to the same slot as
+`<keyPrefix>cursor:{board}`. Hashes without such a tag keep the one-key receipt
+fence and have no companion. The companion contains `0` when no receipts were
+present at initialization and `1` when receipt checks are required. It expires
+after the cursor TTL. Snapshots do not refresh that TTL; a missing companion
+causes the next snapshot to rediscover retained receipts atomically.
+
+**Do not run one-key erasure writers and companion-based snapshot writers
+concurrently. A rolling deployment or rollback that mixes them is not
+supported.** An older erasure script does not know the companion and leaves a
+quiet `0` unchanged when it deletes a cursor and stores its receipt. A
+companion-based snapshot could then accept a delayed position for that cursor.
+A partial check for other movers or other receipts does not close this gap.
+
+For an upgrade, stop and disconnect every cursor worker running an erasure
+script without the companion `SET` before starting any worker with the
+companion-based snapshot script. Start the new workers only after the old
+writers have stopped. Initialization recognizes receipts already retained in
+existing hashes, so no data rewrite is needed once the old writers are gone.
+
+For a rollback, stop and disconnect every companion-based snapshot and erasure
+worker before restarting older erasure writers. Older snapshots ignore the
+companion and continue to check the retained receipt fields. Companions left
+by the stopped workers expire at the cursor TTL; no manual deletion is needed.
+Do not revoke the new key or command grants until all new workers have stopped.
+
+The new snapshot path issues `GET` on the companion and, when it is missing,
+`HSCAN` on the cursor hash followed by `SET ... EX <cursor TTL>` on the
+companion. Erasure issues `SET ... EX <cursor TTL>` with value `1`. Grant
+`+get`, `+set`, and `+hscan` to the Redis or Valkey user in addition to the
+existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
+both keys. An ACL that lists exact cursor keys must also grant the companion
+`<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is
+unchanged because a companion is created only when its suffix preserves the
+cursor hash's slot.
+
 ## PostgreSQL task enqueue capacity
 
 Task migration 7 keeps quota accounting atomic when dispatchers claim different pending rows concurrently. A claim releases its quota for other workers at commit. A rollback restores the task and its quota together. Run `migrate(client, { store: 'tasks' })` with the deployment role before starting runners configured with `autoMigrate: false`. Restore the deferred trigger on the pending counter table alongside the task-table triggers.
