@@ -34,7 +34,7 @@ locked, declared range floor, and latest. The scheduled workflow must be present
 on the repository's default branch for GitHub to start scheduled runs.
 
 <!-- ci-floors:start -->
-CI tests the declared client floors ioredis@5.10.1, pg@8.0.0, svelte-adapter-uws@0.6.0-next.97.
+CI tests the declared client floors ioredis@5.10.1, pg@8.0.3, svelte-adapter-uws@0.6.0-next.97.
 <!-- ci-floors:end -->
 
 The latest profile resolves the current stable ioredis and pg
