@@ -16,6 +16,7 @@ import {
 } from '../../src/redis/_gap-notices.js';
 import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
+import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 
 let uWS;
 try { uWS = (await import('uWebSockets.js')).default; } catch { uWS = null; }
@@ -708,16 +709,27 @@ describe('pubsub bus gap notices', () => {
 		expect(gaps(b.platform).map((f) => [f.topic, f.data])).toEqual([['chat', dropped('redis-pubsub')]]);
 	});
 
-	it('spreads listing many local connections and topics across slice-bounded timer turns', async () => {
+	it('bounds both subscription iteration and delivery in each timer turn', async () => {
 		const a = await instance();
-		for (let i = 0; i < 600; i++) a.platform.connect('room-' + i);
+		const ws = a.platform.connect(...Array.from({ length: 600 }, (_, i) => 'room-' + i));
+		const subscriptions = ws.getUserData()[WS_SUBSCRIPTIONS];
+		let visited = 0;
+		vi.spyOn(subscriptions, Symbol.iterator).mockImplementation(function* () {
+			for (const topic of this.values()) {
+				visited++;
+				yield topic;
+			}
+		});
 		a.subscriber()._listeners.get(SUBSCRIBER_RESTORING)();
 		a.subscriber()._listeners.get(SUBSCRIBER_RESTORED)();
 		await vi.advanceTimersToNextTimerAsync();
+		expect(visited).toBe(256);
 		expect(gaps(a.platform)).toHaveLength(256);
 		await vi.advanceTimersToNextTimerAsync();
+		expect(visited).toBe(512);
 		expect(gaps(a.platform)).toHaveLength(512);
 		await vi.advanceTimersToNextTimerAsync();
+		expect(visited).toBe(600);
 		expect(gaps(a.platform)).toHaveLength(600);
 		expect(vi.getTimerCount()).toBe(0);
 	});

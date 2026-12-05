@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Degradation policies limit each `streams` and `rpcs` list to 256 entries, and Redis buses discard health events with larger lists. See the [migration guide](MIGRATION.md#degradation-policy-affected-streams-and-rpcs).
+
 - The Redis testing double executes extension Lua bodies directly. Tests that run scripts or load Redis Functions need the optional `fengari@0.1.5` peer as a dev dependency. See the [migration guide](MIGRATION.md#redis-test-double-lua-execution).
 
 - `createNotifyBridge(..., { multiListener: 'advisory' })` now requires `gapTopics` (an array of application topics or a provider returning one) at construction, because advisory followers do not listen and cannot rely on locally observed topics after a leader handover. See the [migration guide](MIGRATION.md#postgresql-notify-advisory-gaptopics).
@@ -97,7 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL background queue metrics report repeated sampling failures once per streak and retry with backoff. Dead-letter stores leave shared depth and age gauges alone until they acquire an observation.
 - Redis alarm scripts report store errors as Redis replies such as `ERR redis alarm store: inconsistent generation authority`, without a Lua script location in the message.
 - Redis connection and Cluster listeners receive redacted backend errors without modifying the original error objects emitted by applications.
-- `createConnectionRegistry()` recognizes the `identifyIdentity` option, and `createTaskRunner()` recognizes `forgetIdentity`, without warning that these supported options are unknown.
+- `createConnectionRegistry()` recognizes the `identifyIdentity` option. `createDistributedSession()` and `createTaskRunner()` recognize `forgetIdentity`. These options no longer produce unknown-option warnings.
+- `createForgetStore()` identifies failed stores in `ERASURE_INCOMPLETE.failedStores`. A store whose result cannot be read is reported inside the same error.
+- Redis buses without a breaker deliver at most one peer refetch request every ten seconds. Per-topic gap notices still report subsequent losses.
 - Redis rate limiter floors keep active bans when evicting old buckets. Manual bans preserve longer Redis expirations and start an unseen bucket with no allowance.
 - Redis composite rate limiting preserves distinct buckets for lone surrogates and the Unicode replacement character. Well-formed strings retain their Redis keys.
 - The standard Redis pub/sub bus drops unsent relays after five seconds, keeps submitted work charged, and sends shutdown gap notices through the bounded queue. A partial Redis pipeline reply counts only confirmed envelopes as relayed.

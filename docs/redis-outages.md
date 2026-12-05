@@ -155,22 +155,24 @@ on its `degradation` store).
   its breaker recovers, or, when the breaker never opened, after the next
   relay that succeeds. The envelope carries the request and a timestamp,
   nothing about the sender's outage. An instance with a breaker answers it with
-  a `recovered` event of its own once its own breaker is healthy; an instance
-  without one delivers the envelope unchanged. A `recovered` envelope an
-  application relays itself, without `recovery.refetch`, is delivered as is.
+  a `recovered` event of its own once its own breaker is healthy. An instance
+  without a breaker delivers the first peer refetch request as received,
+  then drops additional peer refetch requests for ten seconds. Per-topic
+  gap notices still report later losses. A `recovered` envelope an
+  application relays without `recovery.refetch` is delivered as received.
 
 In an asymmetric partition, where one instance loses Redis and the others keep
 it, the clients on both sides are therefore asked to refetch.
 
-A `recovered` event that asks for a refetch waits one second, and every report
-that arrives meanwhile merges into it and extends the wait by another second.
+On the bus's breaker-managed health topic, a `recovered` event that asks for
+a refetch waits one second. Every report that arrives meanwhile merges into
+it and extends the wait by another second.
 After an outage every instance saw, each instance relays a request; a client
 gets one refetch event, not one per instance. The wait never exceeds ten
 seconds, and two refetch events are at least ten seconds apart: an instance
 that keeps dropping relays, for example while its relay queue sheds under
 overload, makes the clients of the other instances reload at most once every
-ten seconds, and no client stays stale longer than that after a loss was
-reported. When the breaker's own `recovered` event asks for a refetch, that
+ten seconds. When the breaker's own `recovered` event asks for a refetch, that
 event waits one second but not for the spacing; one that does not goes out at
 once, and a refetch event follows if requests arrive. A breaker that opens
 again during the wait drops the event, and its next recovery carries the

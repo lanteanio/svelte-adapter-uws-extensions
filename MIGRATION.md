@@ -18,6 +18,16 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Degradation policy affected streams and RPCs
+
+**Symptom:** A degradation policy throws if a `mitigation` or `recovery` value
+lists more than 256 entries in `streams` or `rpcs`. Static values are checked
+when the policy is created. Callback results are checked when the policy runs.
+
+**Action:** Limit each list to 256 entries. Redis bus receivers drop health
+events that exceed the same limit. Apply the limit to senders before upgrading
+receivers in a mixed-version fleet.
+
 ## Redis test double Lua execution
 
 **Symptom:** Tests using `mockRedisClient()` to run an extension's Redis scripts, `EVAL`, `SCRIPT LOAD`, or `FUNCTION LOAD` report that Fengari is required if it is missing. The double executes script bodies against its in-memory keyspace.
