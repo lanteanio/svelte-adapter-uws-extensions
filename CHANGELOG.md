@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- `createRedisClient()` and its `duplicate()` require successful authentication on each new socket when credentials are configured. A password-only connection to a passwordless Redis default user now closes instead of becoming ready. Waiting commands reject with `ConnectionError` on authentication refusal. Remove the password from a deliberately passwordless development configuration or use valid ACL credentials. See the [Redis authentication migration guide](MIGRATION.md#redis-authentication-during-startup).
 - Degradation policies limit each `streams` and `rpcs` list to 256 entries, and Redis buses discard health events with larger lists. See the [migration guide](MIGRATION.md#degradation-policy-affected-streams-and-rpcs).
 
 - The Redis testing double executes extension Lua bodies directly. Tests that run scripts or load Redis Functions need the optional `fengari@0.1.5` peer as a dev dependency. See the [migration guide](MIGRATION.md#redis-test-double-lua-execution).
@@ -121,7 +122,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CRDT resync rounds now broadcast the final merged document state once when any responding peer differed, and schedule a follow-up push when a delayed or re-sent resync reply merges into a state that differs from what the peer sent. Previously, edits published while both relay subscribers were offline succeeded at Redis without marking the topic unrelayed, so peers whose resync ran first never received those edits.
 - Redis cursor erasure cancels pending local and peer moves. Redis checks each snapshot's activation against the erasure receipt before storing it, so a delayed write from another worker cannot restore an erased cursor. A failure during discovery, durable removal or relay rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. A retry on any worker resumes pending notifications without retaining cursor data.
-- Redis clients and their duplicates wait for successful socket authentication before sending subsequent setup or application commands.
 
 - Replicated Redis replay and aggregate generation writes bound queued and in-flight work, including writes awaiting replica acknowledgement. Local saturation rejects with `REDIS_REPLICATION_CAPACITY`. A lost Cluster pipeline reply can no longer make ioredis automatically apply a non-idempotent write twice.
 - Redis cursor attach and the tap subscribe hook use the adapter's public pending-subscribe lifecycle when available (0.6.0-next.98 candidate). They settle base-room authorization and preserve independent grants. A declined pending lane returns `FORBIDDEN`, and an installed subscription registry at capacity returns `RATE_LIMITED`. On the published 0.6.0-next.97 peer, tracker detach and close cancel parked attaches. Wire and platform cancellation of an outstanding tap require the newer public lane.

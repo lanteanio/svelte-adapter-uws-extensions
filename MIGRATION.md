@@ -18,6 +18,12 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Redis authentication during startup
+
+**Symptom:** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.
+
+**Action:** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
+
 ## Degradation policy affected streams and RPCs
 
 **Symptom:** A degradation policy throws if a `mitigation` or `recovery` value

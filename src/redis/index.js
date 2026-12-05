@@ -36,6 +36,14 @@ function supportsSharedDeadlines() {
 	} catch { return false; }
 }
 
+function defaultUserHasNoPassword(error) {
+	const message = error?.message;
+	return typeof message === 'string' && (
+		message.startsWith('ERR Client sent AUTH, but no password is set') ||
+		message.startsWith('ERR AUTH <password> called without any password configured for the default user')
+	);
+}
+
 // Before ready ioredis writes its own handshake commands and any user command
 // of the same name (INFO, SELECT, CLIENT, AUTH). Only the handshake's own
 // commands may stay unsettled when that connection drops, so they are told
@@ -65,6 +73,7 @@ function trackHandshake(redis, startQueuedDeadline) {
 	let inReadyCheck = false;
 	let base = null;
 	let auth = null;
+	let passwordlessDefaultReported = false;
 	let attempts = redis.retryAttempts || 0;
 	let suppressRetryReset = false;
 	if (Object.getOwnPropertyDescriptor(redis, 'retryAttempts')?.configurable !== false) {
@@ -105,25 +114,32 @@ function trackHandshake(redis, startQueuedDeadline) {
 		}
 	}
 
-	function rejectWaiting(attempt) {
+	function rejectWaiting(attempt, detail = 'connection closed or authentication was not accepted before the command was sent') {
 		if (attempt.error) return;
-		attempt.error = new ConnectionError('redis', 'connection closed or authentication was not accepted before the command was sent');
+		attempt.error = new ConnectionError('redis', detail);
 		for (const command of attempt.waiting.keys()) command.reject(attempt.error);
 	}
 
-	function settleAuth(attempt, accepted) {
+	function settleAuth(attempt, accepted, passwordlessDefault = false) {
 		if (auth !== attempt || attempt.error) return;
 		if (!accepted || redis.stream !== attempt.socket || attempt.socket?.destroyed || redis.status !== 'connect') {
-			rejectWaiting(attempt);
+			rejectWaiting(attempt, passwordlessDefault
+				? 'password-only authentication refused because the Redis default user has no password'
+				: undefined);
 			// Some AUTH errors are warnings to the driver. This client was
 			// configured with credentials, so discard that unauthenticated socket.
 			if (redis.stream === attempt.socket && redis.status === 'connect') {
 				redis.flushQueue(attempt.error);
 				redis.disconnect(true);
 			}
+			if (passwordlessDefault && !passwordlessDefaultReported) {
+				passwordlessDefaultReported = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_AUTH_PASSWORDLESS_DEFAULT);
+			}
 			return;
 		}
 		auth = null;
+		passwordlessDefaultReported = false;
 		suppressRetryReset = false;
 		if (attempt.ready) {
 			redis.retryAttempts = 0;
@@ -142,8 +158,12 @@ function trackHandshake(redis, startQueuedDeadline) {
 			const attempt = auth;
 			if (!attempt.started && inConnect && command.name === 'auth') {
 				attempt.started = true;
+				const passwordOnly = command.args.length === 1;
 				const reply = base.call(this, command, stream);
-				reply.then(value => settleAuth(attempt, String(value) === 'OK'), () => settleAuth(attempt, false));
+				reply.then(
+					value => settleAuth(attempt, String(value) === 'OK'),
+					error => settleAuth(attempt, false, passwordOnly && defaultUserHasNoPassword(error))
+				);
 				return reply;
 			}
 			const pipeline = stream?.isPipeline ? stream : null;

@@ -55,6 +55,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CLOCK_LEADER_OFFSET: 'EXTENSIONS-ERR-CLOCK-LEADER-OFFSET',
 	CURSOR_SUBSCRIBER: 'EXTENSIONS-ERR-CURSOR-SUBSCRIBER',
 	CURSOR_INPUT_DROPPED: 'EXTENSIONS-ERR-CURSOR-INPUT-DROPPED',
+	REDIS_AUTH_PASSWORDLESS_DEFAULT: 'EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT',
 	REDIS_REPLAY_INPUT_DROPPED: 'EXTENSIONS-ERR-REDIS-REPLAY-INPUT-DROPPED',
 	REDIS_REPLAY_STREAM_INPUT_DROPPED: 'EXTENSIONS-ERR-REDIS-REPLAY-STREAM-INPUT-DROPPED',
 	CURSOR_CLEANUP: 'EXTENSIONS-ERR-CURSOR-CLEANUP',
@@ -1171,6 +1172,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'The connection is closed and a fresh one subscribes on the next cursor update, attach or `__cursor:` subscribe, and on a retry that backs off from one to thirty seconds while a connection on this instance uses the cursor; a subscribe that succeeds re-arms this report.',
 		nextAction: 'Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.',
 		sources: ['src/redis/cursor/redis-io.js'], anchor: 'extensions-err-cursor-subscribe'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.REDIS_AUTH_PASSWORDLESS_DEFAULT,
+		event: 'redis.auth.passwordless-default', component: 'runtime.redis.client', severity: 'error',
+		problemPrefix: 'Redis refused password-only authentication because the default user has no password.',
+		cause: 'The client supplied a password without an ACL username, but the server reported that its default user has no password.',
+		consequence: 'The socket closes and waiting commands reject with ConnectionError before being sent.',
+		automaticRecovery: 'Each new socket authenticates before sending further commands. The diagnostic is emitted once per connection failure streak.',
+		nextAction: 'Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the client configuration.',
+		sources: ['src/redis/index.js'], anchor: 'extensions-err-redis-auth-passwordless-default'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_CONNECTION,

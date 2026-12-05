@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 91 diagnostic events. Each is one canonical line
+- 92 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -128,6 +128,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBE](#extensions-err-smooth-subscribe) | `redis.smooth.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscribe.failed severity=error] The smooth relay could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE](#extensions-err-topic-broadcast-subscribe) | `redis.topic-broadcast.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscribe.failed severity=error] The topic broadcast could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe) | `redis.cursor.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.cursor event=redis.cursor.subscribe.failed severity=error] The cursor relay could not subscribe to its channel.` |
+| [EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT](#extensions-err-redis-auth-passwordless-default) | `redis.auth.passwordless-default` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.auth.passwordless-default severity=error] Redis refused password-only authentication because the default user has no password.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection) | `postgres.notify.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics) | `postgres.notify.gap-topics.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.gap-topics.failed severity=error] The Postgres NOTIFY bridge could not load its recovery topics.` |
 | [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed) | `operational.sink.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.observability event=operational.sink.failed severity=error] The configured operational event sink failed; console fallback was restored for this event.` |
@@ -139,7 +140,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 91 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 92 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -233,6 +234,7 @@ Indexed events:
 - `redis.smooth.subscribe.failed` - [EXTENSIONS-ERR-SMOOTH-SUBSCRIBE](#extensions-err-smooth-subscribe)
 - `redis.topic-broadcast.subscribe.failed` - [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE](#extensions-err-topic-broadcast-subscribe)
 - `redis.cursor.subscribe.failed` - [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe)
+- `redis.auth.passwordless-default` - [EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT](#extensions-err-redis-auth-passwordless-default)
 - `postgres.notify.connection.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection)
 - `postgres.notify.gap-topics.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics)
 - `operational.sink.failed` - [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed)
@@ -1454,6 +1456,18 @@ the stable ID tag on the line):
 - **Next action:** Check Redis connectivity and that the Redis user may SUBSCRIBE to the channel.
 - **Runtime help:** `docs/errors.md#extensions-err-cursor-subscribe`
 - **Runtime sources:** [src/redis/cursor/redis-io.js](../src/redis/cursor/redis-io.js)
+
+<a id="extensions-err-redis-auth-passwordless-default"></a>
+## `EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT`
+
+- **Code/event:** `redis.auth.passwordless-default`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.auth.passwordless-default severity=error] Redis refused password-only authentication because the default user has no password.`
+- **Cause:** The client supplied a password without an ACL username, but the server reported that its default user has no password.
+- **Consequence:** The socket closes and waiting commands reject with ConnectionError before being sent.
+- **Automatic recovery:** Each new socket authenticates before sending further commands. The diagnostic is emitted once per connection failure streak.
+- **Next action:** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the client configuration.
+- **Runtime help:** `docs/errors.md#extensions-err-redis-auth-passwordless-default`
+- **Runtime sources:** [src/redis/index.js](../src/redis/index.js)
 
 <a id="extensions-err-postgres-notify-connection"></a>
 ## `EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION`

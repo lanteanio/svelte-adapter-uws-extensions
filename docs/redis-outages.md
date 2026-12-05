@@ -131,10 +131,17 @@ see [Storage recovery](./recovery.md).
 
 Connections created by `createRedisClient()` and its `duplicate()` wait for the configured
 Redis credentials to be accepted before sending subsequent setup or application commands.
-If authentication fails, waiting calls reject and the socket closes. Each reconnect authenticates again.
+If authentication fails, waiting calls reject with `ConnectionError` and the socket closes.
+Each reconnect authenticates again. A password-only connection also fails if Redis reports
+that its default user has no password. The diagnostic `EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT`
+identifies that configuration. Configure matching ACL credentials or remove the password
+from an intentionally passwordless development configuration.
 
-For application-built clients, disable the Redis `default` user or restrict its permissions.
-An open default user can execute commands already sent by a driver while its AUTH reply is pending.
+Application-built clients and the node connections derived from an application-built Redis
+Cluster rely on their driver and Redis ACL configuration, including node duplicates the
+extensions open for subscriptions or replicated writes. Disable the Redis `default` user
+or restrict its permissions. An open default user can execute commands already sent by a
+driver while its AUTH reply is pending.
 
 ## Refetch after lost pub/sub delivery
 

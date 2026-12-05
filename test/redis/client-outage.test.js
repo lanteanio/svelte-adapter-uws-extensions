@@ -9,6 +9,55 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
+it.each([
+	'ERR Client sent AUTH, but no password is set',
+	'ERR AUTH <password> called without any password configured for the default user'
+])('reports a passwordless default authentication refusal without backend details (%s)', async reply => {
+	const sockets = new Set();
+	const server = createServer(socket => {
+		sockets.add(socket);
+		socket.on('close', () => sockets.delete(socket));
+		socket.on('error', () => {});
+		socket.once('data', () => socket.write('-' + reply + '. Test backend detail.\r\n'));
+	});
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	const sink = captureRegistered();
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const client = createRedisClient({
+		url: 'redis://127.0.0.1:' + server.address().port,
+		autoShutdown: false,
+		options: {
+			password: 'test-password',
+			lazyConnect: true,
+			retryStrategy: attempt => attempt === 1 ? 1 : null
+		}
+	});
+	try {
+		const replies = [];
+		client.redis.on('connect', () => {
+			replies.push(client.redis.ping().then(() => null, error => error));
+		});
+		const ended = new Promise(resolve => client.redis.once('end', resolve));
+		await client.redis.connect().catch(() => {});
+		await ended;
+		expect(replies).toHaveLength(2);
+		for (const result of replies) {
+			const error = await result;
+			expect(error).toBeInstanceOf(ConnectionError);
+			expect(error.message).toBe('redis: password-only authentication refused because the Redis default user has no password');
+			expect(error.cause).toBeUndefined();
+		}
+		expect(sink.ids().filter(id => id === EXTENSIONS_ERROR_IDS.REDIS_AUTH_PASSWORDLESS_DEFAULT)).toHaveLength(1);
+		expect(JSON.stringify(sink.records)).not.toMatch(/test-password|Test backend detail/);
+	} finally {
+		client.redis.disconnect();
+		sink.stop();
+		warn.mockRestore();
+		for (const socket of sockets) socket.destroy();
+		await new Promise(resolve => server.close(resolve));
+	}
+});
+
 it('bounds startup queue admission and removes rejected unsent commands', async () => {
 	const sockets = new Set();
 	const server = createServer((socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
