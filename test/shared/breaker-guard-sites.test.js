@@ -1,8 +1,7 @@
 // Internal circuit-breaker admissions go through guardBreaker() so every call
-// site receives the release function for its probe slot and cannot drop it on
-// an early return, validation error or cancelled operation. This AST scan
-// catches any direct .guard access or { guard } destructuring in src outside
-// shared/breaker-admission.js.
+// site has a release function for early returns, validation errors and
+// cancellations. This scan flags member access and destructuring with a
+// literal guard name outside shared/breaker-admission.js.
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';

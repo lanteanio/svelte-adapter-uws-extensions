@@ -1054,13 +1054,13 @@ export function createSmoothCluster(client, options = {}) {
 		 * @returns {Promise<void>}
 		 */
 		async writeSnapshot(wireTopic, payload, epoch) {
-			if (destroyed) return;
+			if (destroyed || typeof wireTopic !== 'string') return;
 			if (!isEpoch(epoch)) { reportMissingEpoch('writeSnapshot'); return; }
 			let releaseAdmission;
 			try { releaseAdmission = guardBreaker(b); } catch { return; }
 			let encoded;
 			try { encoded = JSON.stringify(payload); } catch { releaseAdmission(); return; }
-			if (destroyed) { releaseAdmission(); return; }
+			if (encoded === undefined || destroyed) { releaseAdmission(); return; }
 			const topic = leaseTopicOf(wireTopic);
 			try {
 				await evalCached(redis, SMOOTH_SNAPSHOT_SCRIPT, 2, leaseKey(topic), snapKey(topic), epoch + ' ' + instanceId, encoded, snapshotTtlMs);
@@ -1077,7 +1077,7 @@ export function createSmoothCluster(client, options = {}) {
 		 * @returns {Promise<any>}
 		 */
 		async readSnapshot(wireTopic) {
-			if (destroyed) return null;
+			if (destroyed || typeof wireTopic !== 'string') return null;
 			try { guardBreaker(b); } catch { return null; }
 			let raw;
 			try {

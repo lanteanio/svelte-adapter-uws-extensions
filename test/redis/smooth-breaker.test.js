@@ -140,7 +140,32 @@ describe('smooth circuit-breaker settlement', () => {
 			expect(breaker.failure).toHaveBeenCalledOnce();
 			expect(breaker.success).not.toHaveBeenCalled();
 		});
+		it(`leaves the probe available when ${method} is given a non-string topic`, async () => {
+			const { breaker, client, coordinator } = await setup();
+			const command = vi.spyOn(client.redis, method === 'readSnapshot' ? 'get' : 'eval');
+			const result = await coordinator[method](undefined, [], '7');
+			expect(result).toBe(method === 'readSnapshot' ? null : undefined);
+			expect(command).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('probing');
+			expect(breaker.success).not.toHaveBeenCalled();
+			expect(breaker.failure).not.toHaveBeenCalled();
+			await coordinator[method]('__smooth:room', [], '7');
+			expect(command).toHaveBeenCalledOnce();
+			expect(breaker.state).toBe('healthy');
+		});
 	}
+	it('releases the snapshot probe when the catalog has no JSON representation', async () => {
+		const { breaker, client, coordinator } = await setup();
+		const script = vi.spyOn(client.redis, 'eval');
+		await coordinator.writeSnapshot('__smooth:room', undefined, '7');
+		expect(script).not.toHaveBeenCalled();
+		expect(breaker.state).toBe('probing');
+		expect(breaker.success).not.toHaveBeenCalled();
+		expect(breaker.failure).not.toHaveBeenCalled();
+		await coordinator.writeSnapshot('__smooth:room', [], '7');
+		expect(script).toHaveBeenCalledOnce();
+		expect(breaker.state).toBe('healthy');
+	});
 	for (const fails of [false, true]) {
 		it(`settles a fenced relay probe once per script call with failure=${fails}`, async () => {
 			const { breaker, client, coordinator } = await setup();
