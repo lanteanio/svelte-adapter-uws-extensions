@@ -11,6 +11,33 @@ const tenant = socket => socket.getUserData().tenant;
 const control = { points: 20000, interval: 120000, keyBy: () => 'control' };
 afterEach(() => { resetRuntimeEnv(); vi.restoreAllMocks(); });
 
+it.each(['principal', 'tenant', 'composite'])('names the admin operation when %s tenant validation fails', async mode => {
+	const breaker = { guard: vi.fn() };
+	const client = mockRedisClient();
+	const dimension = { points: 2, interval: 60000, keyBy };
+	const limiter = mode === 'composite'
+		? createCompositeRateLimit(client, { breaker, dimensions: { account: dimension, control } })
+		: createRateLimit(client, { breaker, ...dimension, budget: mode });
+	const keyArgs = mode === 'composite' ? ['account', 'alice'] : ['alice'];
+	const operations = {
+		reset: [...keyArgs, 42],
+		ban: [...keyArgs, 1000, 42],
+		unban: [...keyArgs, 42],
+		clear: [42]
+	};
+	for (const [operation, args] of Object.entries(operations)) {
+		await expect(limiter[operation](...args)).rejects.toMatchObject({
+			name: 'TypeError',
+			message: expect.stringContaining(`the tenant id passed to ${operation} must be a string`)
+		});
+	}
+	await expect(limiter.clear('')).rejects.toMatchObject({
+		name: 'TypeError',
+		message: expect.stringContaining('clear needs a non-empty tenant id, or none to clear everything')
+	});
+	expect(breaker.guard).not.toHaveBeenCalled();
+});
+
 it('validates tenant-budget requests and erasure before the breaker', async () => {
 	const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
 	const limiter = createRateLimit(mockRedisClient(), { points: 2, interval: 60000, budget: 'tenant', tenant, breaker });

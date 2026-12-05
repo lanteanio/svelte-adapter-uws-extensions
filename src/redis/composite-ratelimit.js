@@ -431,10 +431,10 @@ export function createCompositeRateLimit(client, options) {
 	// tenant id is validated against the two characters that would break the
 	// layout: NUL (the dimension delimiter) and the brace that would truncate
 	// the hash tag.
-	function tagFor(tenantId) {
+	function tagFor(tenantId, source = 'from the `tenant` option') {
 		if (tenantId == null || tenantId === '') return '{t:}';
 		if (typeof tenantId !== 'string') {
-			throw new TypeError(`redis composite ratelimit: tenant id must be a string without NUL or braces, or none - got a value of type ${typeof tenantId}`);
+			throw new TypeError(`redis composite ratelimit: the tenant id ${source} must be a string without NUL or braces, or none - got a value of type ${typeof tenantId}`);
 		}
 		if (tenantId.indexOf('\0') !== -1 || tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
 			throw new Error('redis composite ratelimit: tenant id must not contain NUL or brace characters (key-layout delimiters)');
@@ -451,10 +451,11 @@ export function createCompositeRateLimit(client, options) {
 		return client.key(SCRIPT_VERSION + ':ratelimitc:' + tag + ':' + dimName + suffix);
 	}
 	function adminDimBucketKey(tenantId, dimName, key, op) {
+		const tag = tagFor(tenantId, 'passed to ' + op);
 		const principal = typeof key === 'string'
 			? key
 			: customKeyPrincipal(key, `redis composite ratelimit: ${op} takes a key that is`);
-		return dimBucketKey(tagFor(tenantId), dimName, encodeEscapedKey(principal));
+		return dimBucketKey(tag, dimName, encodeEscapedKey(principal));
 	}
 	function requestBucketKeys(ws) {
 		const tenantId = tenant ? tenant(ws) : null;
@@ -739,21 +740,15 @@ export function createCompositeRateLimit(client, options) {
 			if (arguments.length > 1) {
 				throw new TypeError('redis composite ratelimit: clear takes at most 1 argument (tenantId)');
 			}
-			// The same admin surface, and the same three ways a nominally
-			// tenant-scoped wipe silently becomes a global one. The `{...}`
-			// hash tag is NOT a barrier: braces are literal in a Redis glob, so
-			// `...:{t:*}:*` spans every tenant.
-			if (tenantId != null && typeof tenantId !== 'string') {
-				throw new Error(`redis composite ratelimit: clear tenant id must be a string or null/undefined, got ${typeof tenantId}`);
-			}
-			if (tenantId != null && /[\0*?[\]\\]/.test(tenantId)) {
-				throw new Error('redis composite ratelimit: clear tenant id must not contain NUL or glob metacharacters (* ? [ ] \\)');
-			}
 			if (tenantId === '') {
-				throw new Error('redis composite ratelimit: clear tenant id must not be empty - call clear() with no argument to clear every tenant');
+				throw new TypeError('redis composite ratelimit: clear needs a non-empty tenant id, or none to clear everything');
 			}
-			const pattern = tenantId
-				? client.key(SCRIPT_VERSION + ':ratelimitc:' + tagFor(tenantId).replace(/[\\*?\[\]]/g, '\\$&') + ':*')
+			const tag = tagFor(tenantId, 'passed to clear');
+			if (tenantId != null && /[*?[\]\\]/.test(tenantId)) {
+				throw new Error('redis composite ratelimit: clear tenant id must not contain glob metacharacters (* ? [ ] \\)');
+			}
+			const pattern = tenantId != null
+				? client.key(SCRIPT_VERSION + ':ratelimitc:' + tag.replace(/[\\*?\[\]]/g, '\\$&') + ':*')
 				: client.key(SCRIPT_VERSION + ':ratelimitc:*');
 			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		},

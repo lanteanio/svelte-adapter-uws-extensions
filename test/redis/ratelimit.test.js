@@ -95,7 +95,7 @@ describe('redis ratelimit', () => {
 			// it lands in the no-tenant branch and scans `*`. A caller whose
 			// tenant resolver returned '' would write to the untenanted segment
 			// and then wipe every OTHER tenant's buckets.
-			await expect(lim.clear('')).rejects.toThrow(/must not be empty/);
+			await expect(lim.clear('')).rejects.toThrow(/needs a non-empty tenant id/);
 			expect([...client._hashes.keys()].filter((k) => k.includes('ratelimit')).sort())
 				.toEqual(['test:v2:ratelimit:["a","1.1.1.1"]', 'test:v2:ratelimit:["b","1.1.1.1"]']);
 		});

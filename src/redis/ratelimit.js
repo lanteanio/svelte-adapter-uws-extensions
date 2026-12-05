@@ -622,8 +622,8 @@ export function createRateLimit(client, options) {
 	}
 
 	function adminBucketKey(key, tenantId, op) {
+		const scope = normalizePrincipalTenant(tenantId, 'passed to ' + op);
 		if (budget === 'tenant') {
-			const scope = normalizePrincipalTenant(tenantId, 'passed to ' + op);
 			if (scope === null) {
 				throw new Error(
 					"redis ratelimit: budget 'tenant' keeps one bucket per tenant, so reset/ban/unban " +
@@ -636,7 +636,7 @@ export function createRateLimit(client, options) {
 		const principal = typeof key === 'string'
 			? key
 			: customKeyPrincipal(key, `redis ratelimit: ${op} takes a key that is`);
-		return bucketKey(principal, tenantId);
+		return principalBucketKey(scope, principal);
 	}
 
 	// A connection's synthetic key never changes and its tenant rarely does, so
@@ -787,24 +787,22 @@ export function createRateLimit(client, options) {
 			if (arguments.length > 1) {
 				throw new TypeError('redis ratelimit: clear takes at most 1 argument (tenantId)');
 			}
-			if (budget === 'tenant' && tenantId != null) {
-				const bk = bucketKey('', tenantId);
+			if (tenantId === '') {
+				throw new TypeError('redis ratelimit: clear needs a non-empty tenant id, or none to clear everything');
+			}
+			const scope = normalizePrincipalTenant(tenantId, 'passed to clear');
+			if (budget === 'tenant' && scope !== null) {
+				const bk = client.key(bucketPrefix + scope);
 				await withBreaker(b, () => redis.del(bk));
 				return;
 			}
-			if (tenantId != null && typeof tenantId !== 'string') {
-				throw new Error(`redis ratelimit: clear tenant id must be a string or null/undefined, got ${typeof tenantId}`);
-			}
-			if (tenantId != null && /[\0*?[\]\\]/.test(tenantId)) {
-				throw new Error('redis ratelimit: clear tenant id must not contain NUL or glob metacharacters (* ? [ ] \\)');
-			}
-			if (tenantId === '') {
-				throw new Error('redis ratelimit: clear tenant id must not be empty - call clear() with no argument to clear every tenant');
+			if (scope !== null && /[*?[\]\\]/.test(scope)) {
+				throw new Error('redis ratelimit: clear tenant id must not contain glob metacharacters (* ? [ ] \\)');
 			}
 			// JSON quoting can add backslashes even when the tenant itself has
 			// no glob metacharacters. Escape the entire encoded literal prefix.
-			const scope = tenantId ? JSON.stringify([tenantId]).slice(0, -1) + ',' : '';
-			const escaped = scope.replace(/[\\*?\[\]]/g, '\\$&');
+			const prefix = scope === null ? '' : JSON.stringify([scope]).slice(0, -1) + ',';
+			const escaped = prefix.replace(/[\\*?\[\]]/g, '\\$&');
 			const pattern = client.key(bucketPrefix + escaped + '*');
 			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		},

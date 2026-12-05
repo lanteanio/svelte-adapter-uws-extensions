@@ -32,7 +32,7 @@ export function ratelimitIdentityContract(getClient) {
 				await limiter.consume(unscoped);
 				expect(await limiter.purgeUser('', key)).toBe(1);
 				expect((await limiter.peek(unscoped)).allowed).toBe(true);
-				await expect(limiter.clear('')).rejects.toThrow('tenant id must not be empty');
+				await expect(limiter.clear('')).rejects.toThrow('clear needs a non-empty tenant id');
 			});
 
 			it('refuses non-string tenant ids with a TypeError naming only the type', async () => {
