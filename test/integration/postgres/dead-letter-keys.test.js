@@ -39,6 +39,19 @@ describe('postgres dead-letter capture keys', () => {
 			async query(sql, values) {
 				if (typeof sql === 'string' && sql.trim().startsWith('WITH expired AS')) throw new Error('cleanup paused');
 				return base.query(sql, values);
+			},
+			async connect() {
+				const tx = await base.connect();
+				return {
+					...tx,
+					async query(sql, values) {
+						if (typeof sql === 'string' && sql.trim().startsWith('WITH expired AS')) throw new Error('cleanup paused');
+						return tx.query(sql, values);
+					},
+					release: error => tx.release(error),
+					on: (...args) => tx.on(...args),
+					removeListener: (...args) => tx.removeListener(...args)
+				};
 			}
 		});
 		const a = open({ ttlMs: 1000 }, withoutCleanup(client));
