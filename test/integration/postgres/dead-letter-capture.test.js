@@ -64,6 +64,16 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 		expect(rows).toEqual([{ id: seeded, data: { retained: true } }, { id, data: { retained: true } }]);
 		if (breaker) expect(breaker.state).toBe('broken');
 	});
+	it('refuses expired captures without discarding a live keyed receipt', async () => {
+		store = createDeadLetter(client, { table, ttlMs: 60000, cleanupInterval: 0 });
+		const expiredAt = Date.now() - 120000;
+		expect(await store.add(record({ failedAt: expiredAt }))).toBeNull();
+		expect(await store.add(record({ key: 'expired', failedAt: expiredAt }))).toBeNull();
+		const live = await store.add(record({ key: 'live', failedAt: Date.now() }));
+		expect(await store.add(record({ key: 'live', failedAt: expiredAt }))).toBe(live);
+		expect(await store.count()).toBe(1);
+		expect((await store.list()).map(r => r.id)).toEqual([live]);
+	});
 	it('rejects an insert that PostgreSQL refuses without returning a capture receipt', async () => {
 		store = createDeadLetter(client, { table, cleanupInterval: 0 });
 		await expect(store.add({ ...record(), topic: null })).rejects.toMatchObject({ code: '23502' });

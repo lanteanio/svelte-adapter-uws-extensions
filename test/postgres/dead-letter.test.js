@@ -89,12 +89,12 @@ function fakePg(nowFn = () => Date.now()) {
 			}
 			let visible = rows;
 			if (s.startsWith('SELECT')) {
-				const ttl = s.match(/failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)/);
+				const ttl = s.match(/failed_at > \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)/);
 				if (ttl) {
 					const cutoff = nowFn() - Number(ttl[1]);
-					visible = rows.filter(r => r.failed_at >= cutoff);
+					visible = rows.filter(r => r.failed_at > cutoff);
 				}
-				s = s.replace(/(?: AND| WHERE) (?:TRUE|failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - \d+)/, '');
+				s = s.replace(/(?: AND| WHERE) (?:TRUE|failed_at > \(extract\(epoch from now\(\)\) \* 1000\)::bigint - \d+)/, '');
 			}
 			if (s.startsWith('INSERT INTO svti_dead_letter_purges')) {
 				if (!s.endsWith('SET purged_at = GREATEST(svti_dead_letter_purges.purged_at, EXCLUDED.purged_at)')) {
@@ -106,13 +106,31 @@ function fakePg(nowFn = () => Date.now()) {
 				else purges.push({ scope: values[0], user_id: values[1], purged_at: at });
 				return { rows: [], rowCount: 1 };
 			}
+			// A capture already at or past its TTL produces no row and no receipt.
+			if (s.startsWith('INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes) SELECT') && !s.includes('svti_dead_letter_purges')) {
+				const ttl = Number(/::bigint - (\d+) RETURNING svti_dead_letter_id$/.exec(s)?.[1]);
+				int8(values[6]); int8(values[11]);
+				const dbNow = nowFn();
+				const failedAt = Number(values[6]) === 0 ? dbNow : Math.min(Number(values[6]), dbNow);
+				if (failedAt <= dbNow - ttl) return { rows: [], rowCount: 0 };
+				return insert(values, dbNow, { dataBytes: values[11] });
+			}
 			// The fenced capture, INSERT ... SELECT ... WHERE <predicate>. The
 			// predicate is evaluated from the SQL text against the fence rows, so
 			// a capture statement without a working fence keeps the payload.
 			const fenced = /^INSERT INTO svti_dead_letter \(webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes\) SELECT \$1::text, \$2::text, \$3::text, \$4::jsonb, \$5::integer, \$6::text, LEAST\(NULLIF\(\$7::bigint, 0\), \$(\d+)::bigint\), \$8::text, \$9::text, \$10::text, \$11::text, \$14::bigint WHERE (.+) RETURNING svti_dead_letter_id$/.exec(s);
 			if (fenced) {
 				int8(values[6]); int8(values[11]); int8(values[12]); int8(values[13]);
-				if (!capturePredicate(fenced[2], values)) return { rows: [], rowCount: 0 };
+				let predicate = fenced[2];
+				const expiryMarker = ' AND LEAST(NULLIF($7::bigint, 0), $13::bigint) > $13::bigint - ';
+				if (predicate.includes(expiryMarker)) {
+					const [fencePredicate, ttl] = predicate.split(expiryMarker);
+					predicate = fencePredicate;
+					const dbNow = Number(values[12]);
+					const failedAt = Number(values[6]) === 0 ? dbNow : Math.min(Number(values[6]), dbNow);
+					if (failedAt <= dbNow - Number(ttl)) return { rows: [], rowCount: 0 };
+				}
+				if (!capturePredicate(predicate, values)) return { rows: [], rowCount: 0 };
 				return insert(values, Number(values[Number(fenced[1]) - 1]), { dataBytes: values[13] });
 			}
 			// Keyed capture: the fence read, an expired holder's removal, the
@@ -122,15 +140,31 @@ function fakePg(nowFn = () => Date.now()) {
 				const hit = purges.some(p => p.scope === values[0] && p.user_id === values[1] && p.purged_at >= Number(values[2]) && p.purged_at >= Number(values[3]) - window);
 				return { rows: hit ? [{ '?column?': 1 }] : [], rowCount: hit ? 1 : 0 };
 			}
-			const expiredHolder = /^DELETE FROM svti_dead_letter WHERE capture_hash = \$1 AND NOT \(failed_at >= \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)\)$/.exec(s);
+			const expiredHolder = /^DELETE FROM svti_dead_letter WHERE capture_hash = \$1 AND NOT \(failed_at > \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)\)$/.exec(s);
 			if (expiredHolder) {
 				const before = rows.length;
-				rows = rows.filter(r => !(r.capture_hash === values[0] && r.failed_at < nowFn() - Number(expiredHolder[1])));
+				rows = rows.filter(r => !(r.capture_hash === values[0] && r.failed_at <= nowFn() - Number(expiredHolder[1])));
 				return { rows: [], rowCount: before - rows.length };
+			}
+			if (s.startsWith('INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes, capture_key, capture_identity, capture_hash) SELECT')) {
+				const ttl = Number(/::bigint - (\d+) ON CONFLICT/.exec(s)?.[1]);
+				int8(values[6]); int8(values[11]);
+				const dbNow = nowFn();
+				const failedAt = Number(values[6]) === 0 ? dbNow : Math.min(Number(values[6]), dbNow);
+				if (failedAt <= dbNow - ttl) return { rows: [], rowCount: 0 };
+				if (rows.some(r => r.capture_hash === values[14])) return { rows: [], rowCount: 0 };
+				return insert(values, dbNow, { dataBytes: values[11], key: values[12], identity: values[13], hash: values[14] });
 			}
 			if (s === 'INSERT INTO svti_dead_letter (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes, capture_key, capture_identity, capture_hash) VALUES ($1, $2, $3, $4, $5, $6, LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint), $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING RETURNING svti_dead_letter_id') {
 				if (rows.some(r => r.capture_hash === values[14])) return { rows: [], rowCount: 0 };
 				return insert(values, nowFn(), { dataBytes: values[11], key: values[12], identity: values[13], hash: values[14] });
+			}
+			if (s.startsWith('SELECT holder.svti_dead_letter_id, holder.capture_identity,')) {
+				const ttl = Number(/::bigint - (\d+)\) AS capture_expired/.exec(s)?.[1]);
+				const holder = rows.find(r => r.capture_hash === values[0]);
+				const dbNow = nowFn();
+				const failedAt = Number(values[1]) === 0 ? dbNow : Math.min(Number(values[1]), dbNow);
+				return { rows: [{ svti_dead_letter_id: holder?.svti_dead_letter_id ?? null, capture_identity: holder?.capture_identity ?? null, capture_expired: failedAt <= dbNow - ttl }], rowCount: 1 };
 			}
 			if (s === 'SELECT svti_dead_letter_id, capture_identity FROM svti_dead_letter WHERE capture_hash = $1') {
 				const holder = rows.filter(r => r.capture_hash === values[0]);
@@ -388,11 +422,11 @@ describe('postgres dead-letter store', () => {
 		const dbNow = vi.fn(() => 100_000);
 		client = fakePg(dbNow);
 		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
-		await store.add(rec({ topic: 'boundary', failedAt: 99_000 }));
+		await store.add(rec({ topic: 'boundary', failedAt: 99_001 }));
 		await store.add(rec({ topic: 'fresh', failedAt: 99_900 }));
 
 		dbNow.mockReturnValueOnce(100_000).mockReturnValue(100_001);
-		expect(await store.summary()).toEqual({ total: 2, byTopic: { boundary: 1, fresh: 1 }, oldest: 99_000, newest: 99_900 });
+		expect(await store.summary()).toEqual({ total: 2, byTopic: { boundary: 1, fresh: 1 }, oldest: 99_001, newest: 99_900 });
 		expect(await store.summary()).toEqual({ total: 1, byTopic: { fresh: 1 }, oldest: 99_900, newest: 99_900 });
 	});
 
@@ -419,6 +453,26 @@ describe('postgres dead-letter store', () => {
 		await store.add(rec({ failedAt: 3 }));
 		expect(await store.count()).toBe(2);
 		expect((await store.list()).map((r) => r.failedAt)).toEqual([3, 2]);
+	});
+
+	it('refuses captures already at or past ttlMs while preserving live keyed receipts', async () => {
+		let now = 100_000;
+		client = fakePg(() => now);
+		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
+		expect(await store.add(rec({ failedAt: 98_999 }))).toBeNull();
+		expect(await store.add(rec({ failedAt: 99_000 }))).toBeNull();
+		const receipt = await store.add(rec({ key: 'held', failedAt: 99_500 }));
+		expect(await store.add(rec({ key: 'held', failedAt: 1 }))).toBe(receipt);
+		expect(await store.add(rec({ key: 'new', failedAt: 99_000 }))).toBeNull();
+		expect(client._rows()).toHaveLength(1);
+		now = 100_500;
+		expect(await store.add(rec({ key: 'held', failedAt: 99_500 }))).toBeNull();
+		expect(client._rows()).toHaveLength(0);
+		const scoped = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0, forgetUserId: () => 'u1' });
+		try {
+			expect(await scoped.add(rec({ failedAt: 99_000 }))).toBeNull();
+			expect(client._rows()).toHaveLength(0);
+		} finally { scoped.destroy(); }
 	});
 
 	it('drops records older than ttlMs on write, clocked by the database', async () => {

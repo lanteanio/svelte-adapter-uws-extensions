@@ -118,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL replay size trims after `publish()` and `publishBatch()`, and during scheduled cleanup, check the epoch associated with their cutoff. A trim from an earlier generation cannot delete the first events after a topic is cleared.
 - Redis and PostgreSQL replay `since()` report a stale epoch even when the integer position exceeds the wire sequence range.
 - Redis single and composite rate limiters validate ban deadlines inside the same atomic operation that stores them, using the Redis clock.
-- Redis dead-letter `add()` resolves `null` when a new capture's `failedAt` is already outside the configured `ttlMs` window. Any tenant index keys rebuilt while handling the dropped capture retain the queue's expiry.
+- Redis and PostgreSQL dead-letter `add()` resolve `null` when a new capture's `failedAt` is already at or past the configured `ttlMs` boundary. An existing live keyed receipt is still returned. Any Redis tenant index keys rebuilt while handling the dropped capture retain the queue's expiry.
 - Redis cursor attach preserves the adapter's subscription refusal order when a platform cannot authorize or a socket closes during authorization.
 - Redis cursor viewport reports from closed sockets are ignored. Each connection keeps at most `maxTopics` reports and drops its oldest on a new report at capacity.
 - Redis smooth ownership honors `acquireOwner(topic, heldEpoch)`. A matching live lease keeps its epoch without extending it. Passing `null` after a local tenure ends replaces this instance's remaining lease with a greater epoch.

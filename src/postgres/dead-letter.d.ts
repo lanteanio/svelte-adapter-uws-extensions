@@ -69,7 +69,9 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	 * ID of the retained row already holding `key` for this webhook and tenant
 	 * (the repeat's content is not compared), or null when `purgeUser` erased
 	 * the record's user after its delivery started (within the 10-minute
-	 * fence). `key` is 1 to 256 characters; another value throws a `TypeError`
+	 * fence), or when `ttlMs > 0` and a new capture's `failedAt` is already at
+	 * or past that window. An existing live keyed receipt is still returned.
+	 * `key` is 1 to 256 characters; another value throws a `TypeError`
 	 * at once. `startedAt` is the monotonic delivery start and is never stored.
 	 * A rejected insert can have an ambiguous transport outcome: repeat a keyed
 	 * add to learn it. Settles within five seconds, with a `TimeoutError` if the

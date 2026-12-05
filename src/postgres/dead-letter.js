@@ -225,7 +225,7 @@ export function createDeadLetter(client, options = {}) {
 			const limit = budget.limit;
 			const count = await budget.remove(`WITH expired AS (
 				SELECT ${pkCol} FROM ${table}
-				WHERE failed_at < (extract(epoch from now()) * 1000)::bigint - $1
+				WHERE failed_at <= (extract(epoch from now()) * 1000)::bigint - $1
 				ORDER BY failed_at, ${pkCol} LIMIT $2 FOR UPDATE SKIP LOCKED
 			) DELETE FROM ${table} d USING expired WHERE d.${pkCol} = expired.${pkCol}`, [ttlMs, limit]);
 			if (count < limit) break;
@@ -346,7 +346,7 @@ export function createDeadLetter(client, options = {}) {
 		return reconciled;
 	}
 
-	const liveRows = ttlMs > 0 ? `failed_at >= (extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : 'TRUE';
+	const liveRows = ttlMs > 0 ? `failed_at > (extract(epoch from now()) * 1000)::bigint - ${ttlMs}` : 'TRUE';
 	let background = null;
 	let backgroundQueue = null;
 	if (m) {
@@ -442,11 +442,18 @@ export function createDeadLetter(client, options = {}) {
 			// whatever its payload, any other fails with the serialization error.
 			if (serializationError) return (await fenceHolds(tx, snap, scope, userId)) ? DROPPED : serializationError;
 			if (scope === null) {
+				const valuesClause = ttlMs > 0
+					? `SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
+					       LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+					       $8::text, $9::text, $10::text, $11::text, $12::bigint
+					   WHERE LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint) >
+					         (extract(epoch from now()) * 1000)::bigint - ${ttlMs}`
+					: `VALUES ($1, $2, $3, $4, $5, $6,
+					       LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+					       $8, $9, $10, $11, $12)`;
 				return { row: (await tx.query(
 					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes)
-					 VALUES ($1, $2, $3, $4, $5, $6,
-					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-					         $8, $9, $10, $11, $12) RETURNING ${pkCol}`,
+					 ${valuesClause} RETURNING ${pkCol}`,
 					[...values, dataBytes]
 				)).rows[0], added: true };
 			}
@@ -464,7 +471,7 @@ export function createDeadLetter(client, options = {}) {
 				         WHERE p.scope = $9 AND p.user_id = $8
 				           AND p.purged_at >= $12::bigint
 				           AND p.purged_at >= $13::bigint - ${FORGET_TOMBSTONE_MS}
-				  ) RETURNING ${pkCol}`,
+				  ) ${ttlMs > 0 ? `AND LEAST(NULLIF($7::bigint, 0), $13::bigint) > $13::bigint - ${ttlMs}` : ''} RETURNING ${pkCol}`,
 				[...values, deliveryStart(snap, dbNow), dbNow, dataBytes]
 			)).rows[0], added: true };
 		}, READ_COMMITTED_TX));
@@ -504,24 +511,42 @@ export function createDeadLetter(client, options = {}) {
 		for (let round = 0; round < KEYED_ROUNDS; round++) {
 			assertOpen();
 			if (!serializationError) {
+				const valuesClause = ttlMs > 0
+					? `SELECT $1::text, $2::text, $3::text, $4::jsonb, $5::integer, $6::text,
+					       LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+					       $8::text, $9::text, $10::text, $11::text, $12::bigint, $13::text, $14::text, $15::text
+					   WHERE LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint) >
+					         (extract(epoch from now()) * 1000)::bigint - ${ttlMs}`
+					: `VALUES ($1, $2, $3, $4, $5, $6,
+					       LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
+					       $8, $9, $10, $11, $12, $13, $14, $15)`;
 				const inserted = await tx.query(
 					`INSERT INTO ${table} (webhook_id, topic, event, data, attempts, error, failed_at, user_id, scope, traceparent, tracestate, data_bytes, capture_key, capture_identity, capture_hash)
-					 VALUES ($1, $2, $3, $4, $5, $6,
-					         LEAST(NULLIF($7::bigint, 0), (extract(epoch from now()) * 1000)::bigint),
-					         $8, $9, $10, $11, $12, $13, $14, $15)
+					 ${valuesClause}
 					 ON CONFLICT (capture_hash) WHERE capture_hash IS NOT NULL DO NOTHING
 					 RETURNING ${pkCol}`,
 					[...values, dataBytes, JSON.stringify(snap.key), identity, digest]
 				);
 				if (inserted.rows.length > 0) return { row: inserted.rows[0], added: true };
 			}
-			const holder = (await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest])).rows[0];
-			if (holder) {
+			const holderResult = ttlMs > 0
+				? await tx.query(
+					`SELECT holder.${pkCol}, holder.capture_identity,
+					        (LEAST(NULLIF($2::bigint, 0), (extract(epoch from now()) * 1000)::bigint) <=
+					         (extract(epoch from now()) * 1000)::bigint - ${ttlMs}) AS capture_expired
+					   FROM (SELECT 1) AS probe
+					   LEFT JOIN (SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1) AS holder ON TRUE`,
+					[digest, values[6]]
+				)
+				: await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest]);
+			const holder = holderResult.rows[0];
+			if (holder?.[pkCol] != null) {
 				if (holder.capture_identity !== identity) return { error: new Error('postgres dead-letter: capture identity digest collision') };
 				return { row: holder, added: false };
 			}
 			// Nothing to insert and nothing to answer with.
 			if (serializationError) return serializationError;
+			if (holder?.capture_expired) return DROPPED;
 		}
 		return { error: new Error(`postgres dead-letter: the record holding this capture key was removed during each of ${KEYED_ROUNDS} attempts; repeat the add`) };
 	}
@@ -537,10 +562,12 @@ export function createDeadLetter(client, options = {}) {
 		 * Retain an undeliverable event. Resolves the new record id, the id of
 		 * the retained record already holding `key` for this webhook and tenant
 		 * (the repeat's content is not compared), or `null` when purgeUser erased
-		 * the record's user after its delivery started. `startedAt` is the
-		 * delivery start as a monotonic stamp (threaded by svelte-realtime's
-		 * `_fireWebhookOut`), used only for that check and never stored. Settles
-		 * within five seconds.
+		 * the record's user after its delivery started or when `ttlMs > 0` and a
+		 * new capture's `failedAt` is already at or past that window. An existing
+		 * live keyed receipt is still returned. `startedAt` is the delivery start
+		 * as a monotonic stamp (threaded by svelte-realtime's `_fireWebhookOut`),
+		 * used only for the purge check and never stored. Settles within five
+		 * seconds.
 		 * @param {{ webhookId: string, topic: string, event: string, data: unknown, attempts: number, error: string, failedAt?: number, startedAt?: number, traceContext?: { traceparent: string, tracestate?: string } | null, key?: string | null }} rec
 		 * @returns {Promise<string | null>}
 		 */
