@@ -19,7 +19,7 @@ const renders = createIdempotencyStore(redis, {
   acquireTtl: 5,
   ttl: 3
 });
-const regenerate = coalesceRegeneration(renders, { waitMs: 2000 });
+const regenerate = coalesceRegeneration(renders, { waitMs: 2000, settleMs: 1000 });
 
 const key = JSON.stringify([tenantId, pageId, locale, revision]);
 const html = await regenerate(key, () => renderPage(tenantId, pageId, locale));
@@ -28,9 +28,9 @@ const html = await regenerate(key, () => renderPage(tenantId, pageId, locale));
 Give each coalescer a store prefix dedicated to this result format. Derive
 keys from trusted, authorized inputs. Include the tenant, any identity or
 variant that affects the result, and the version that must change on
-invalidation. Use compact keys and JSON-compatible results. The example
-returns an uncached value to the current callers when Redis cannot retain it,
-including an oversized or unserializable result.
+invalidation. Use compact keys and JSON-compatible results. The current
+callers keep their result when Redis refuses to retain it, including an
+oversized or unserializable result.
 
 - Set `acquireTtl` above normal regeneration time in seconds. A crashed
   worker leaves a slot only until that lease expires. A late commit or abort
@@ -43,6 +43,10 @@ including an oversized or unserializable result.
   has not replied. A late acquisition releases its lease. On timeout or Redis
   failure, one computation per process and key can continue locally without
   writing a shared result.
+- Set `settleMs` to the maximum time to wait for commit or release after
+  computing. When Redis has yet to reply at that deadline, the current callers
+  get their computed value or original error. Redis may already have stored a
+  result even if the commit reply has not arrived.
 - Set `localTtlMs` above the expected local wait and computation time. It
   limits how long another request can join a pending computation in the
   process. An existing computation keeps running. Apply your application's

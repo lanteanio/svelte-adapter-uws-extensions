@@ -1,23 +1,29 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-async function acquireBefore(store, key, deadline) {
+async function beforeDeadline(operation, deadline, onLateValue) {
 	let expired = false;
 	let timer;
-	const attempt = store.acquire(key).then(slot => {
+	const answer = operation.then(value => {
 		if (expired || performance.now() >= deadline) {
-			if (slot.acquired) void slot.abort().catch(() => {});
+			onLateValue?.(value);
 			return null;
 		}
-		return slot;
-	}, () => null);
+		return value;
+	});
+	const remaining = deadline - performance.now();
+	if (remaining <= 0) {
+		expired = true;
+		void answer.catch(() => {});
+		return null;
+	}
 	try {
 		return await Promise.race([
-			attempt,
+			answer,
 			new Promise(resolve => {
 				timer = setTimeout(() => {
 					expired = true;
 					resolve(null);
-				}, Math.max(0, deadline - performance.now()));
+				}, remaining);
 			})
 		]);
 	} finally {
@@ -25,14 +31,18 @@ async function acquireBefore(store, key, deadline) {
 	}
 }
 
+function abortBefore(slot, deadline) {
+	return beforeDeadline(slot.abort(), deadline).catch(() => {});
+}
+
 /**
  * Coalesce concurrent calls for the same key in the process and across Redis
  * workers. The store is dedicated to regeneration and holds only JSON results.
  */
-export function coalesceRegeneration(store, { waitMs = 2000, localTtlMs = 10000 } = {}) {
-	if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 2147483647
-		|| !Number.isInteger(localTtlMs) || localTtlMs < 1 || localTtlMs > 2147483647) {
-		throw new RangeError('waitMs and localTtlMs must be valid timer durations, with localTtlMs greater than zero');
+export function coalesceRegeneration(store, { waitMs = 2000, settleMs = 1000, localTtlMs = 10000 } = {}) {
+	if (![waitMs, settleMs, localTtlMs].every(ms => Number.isInteger(ms) && ms >= 0 && ms <= 2147483647)
+		|| localTtlMs === 0) {
+		throw new RangeError('waitMs, settleMs and localTtlMs must be valid timer durations, with localTtlMs greater than zero');
 	}
 	const inFlight = new Map();
 
@@ -40,23 +50,27 @@ export function coalesceRegeneration(store, { waitMs = 2000, localTtlMs = 10000 
 		const deadline = performance.now() + waitMs;
 		let remaining = deadline - performance.now();
 		while (remaining > 0) {
-			const slot = await acquireBefore(store, key, deadline);
+			const slot = await beforeDeadline(store.acquire(key), deadline, late => {
+				if (late.acquired) void late.abort().catch(() => {});
+			}).catch(() => null);
 			if (slot === null) break;
 			if (slot.acquired) {
 				let value;
 				try {
 					value = await regenerate();
 				} catch (error) {
-					await slot.abort().catch(() => {});
+					await abortBefore(slot, performance.now() + settleMs);
 					throw error;
 				}
+				const settleDeadline = performance.now() + settleMs;
 				try {
 					// An empty array keeps undefined distinct from a JSON null.
-					await slot.commit(value === undefined ? [] : [value]);
+					const settled = await beforeDeadline(slot.commit(value === undefined ? [] : [value]), settleDeadline);
+					if (settled === null) await abortBefore(slot, settleDeadline);
 				} catch {
 					// Release a result that could not be cached. A replaced
 					// lease or an already committed result stays untouched.
-					await slot.abort().catch(() => {});
+					await abortBefore(slot, settleDeadline);
 				}
 				return value;
 			}
