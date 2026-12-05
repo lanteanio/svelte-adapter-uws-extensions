@@ -164,7 +164,7 @@ function fakePg(nowFn = () => Date.now()) {
 				const holder = rows.find(r => r.capture_hash === values[0]);
 				const dbNow = nowFn();
 				const failedAt = Number(values[1]) === 0 ? dbNow : Math.min(Number(values[1]), dbNow);
-				return { rows: [{ svti_dead_letter_id: holder?.svti_dead_letter_id ?? null, capture_identity: holder?.capture_identity ?? null, capture_expired: failedAt <= dbNow - ttl }], rowCount: 1 };
+				return { rows: [{ svti_dead_letter_id: holder?.svti_dead_letter_id ?? null, capture_identity: holder?.capture_identity ?? null, holder_live: holder ? holder.failed_at > dbNow - ttl : null, capture_expired: failedAt <= dbNow - ttl }], rowCount: 1 };
 			}
 			if (s === 'SELECT svti_dead_letter_id, capture_identity FROM svti_dead_letter WHERE capture_hash = $1') {
 				const holder = rows.filter(r => r.capture_hash === values[0]);
@@ -240,6 +240,14 @@ function fakePg(nowFn = () => Date.now()) {
 				const before = rows.length;
 				rows = rows.filter(r => r.user_id !== values[0]
 					|| (scopedEq ? !r.topic.startsWith(values[1]) : r.topic.startsWith(values[1])));
+				return { rows: [], rowCount: before - rows.length };
+			}
+			const expiredId = /^DELETE FROM svti_dead_letter WHERE svti_dead_letter_id = \$1 AND NOT \(failed_at > \(extract\(epoch from now\(\)\) \* 1000\)::bigint - (\d+)\)$/.exec(s);
+			if (expiredId) {
+				const id = Number(values[0]);
+				const cutoff = nowFn() - Number(expiredId[1]);
+				const before = rows.length;
+				rows = rows.filter(r => r.svti_dead_letter_id !== id || r.failed_at > cutoff);
 				return { rows: [], rowCount: before - rows.length };
 			}
 			if (s === 'DELETE FROM svti_dead_letter WHERE svti_dead_letter_id = $1') {
@@ -901,6 +909,24 @@ describe('postgres dead-letter keyed writes', () => {
 		resume.resolve();
 		await released.promise;
 		expect(writes).toEqual([]);
+	});
+
+	it('rechecks holder liveness after the insert conflict before returning a receipt', async () => {
+		client = fakePg(() => 100_000);
+		store = createDeadLetter(client, { autoMigrate: false, ttlMs: 1000, cleanupInterval: 0 });
+		const expired = await store.add(rec({ key: 'conflicted', failedAt: 100_000 }));
+		client._rows()[0].failed_at = 99_000;
+		const query = client.query.bind(client);
+		client.query = (sql, values) => {
+			if (sql.trim().startsWith('DELETE FROM svti_dead_letter WHERE capture_hash = $1')) return { rows: [], rowCount: 0 };
+			return query(sql, values);
+		};
+		try {
+			const replacement = await store.add(rec({ key: 'conflicted', failedAt: 100_000 }));
+			expect(replacement).not.toBe(expired);
+			expect(await store.get(expired)).toBeNull();
+			expect((await store.get(replacement)).failedAt).toBe(100_000);
+		} finally { client.query = query; }
 	});
 
 	it('retries the insert when the holder disappears before it can be read', async () => {

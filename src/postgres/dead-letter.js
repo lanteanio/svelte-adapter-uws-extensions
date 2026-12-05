@@ -499,7 +499,9 @@ export function createDeadLetter(client, options = {}) {
 	// captures wait on each other in the index and settle on one row. Each
 	// statement reads committed rows afresh, so a holder removed between the
 	// conflict and the read (removed, erased or trimmed) lets the next round
-	// insert; KEYED_ROUNDS bounds a key that keeps changing hands.
+	// insert. A holder exposed by a conflict wait is checked for expiry again:
+	// the conflict winner may have committed an already-expired row after the
+	// initial cleanup. KEYED_ROUNDS bounds a key that keeps changing hands.
 	async function keyedInsert(tx, snap, scope, userId, values, dataBytes, serializationError, assertOpen) {
 		if (scope !== null && await fenceHolds(tx, snap, scope, userId)) return DROPPED;
 		const identity = receiptIdentity(snap);
@@ -532,15 +534,21 @@ export function createDeadLetter(client, options = {}) {
 			const holderResult = ttlMs > 0
 				? await tx.query(
 					`SELECT holder.${pkCol}, holder.capture_identity,
+					        (holder.failed_at > (extract(epoch from now()) * 1000)::bigint - ${ttlMs}) AS holder_live,
 					        (LEAST(NULLIF($2::bigint, 0), (extract(epoch from now()) * 1000)::bigint) <=
 					         (extract(epoch from now()) * 1000)::bigint - ${ttlMs}) AS capture_expired
 					   FROM (SELECT 1) AS probe
-					   LEFT JOIN (SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1) AS holder ON TRUE`,
+					   LEFT JOIN (SELECT ${pkCol}, capture_identity, failed_at FROM ${table} WHERE capture_hash = $1) AS holder ON TRUE`,
 					[digest, values[6]]
 				)
 				: await tx.query(`SELECT ${pkCol}, capture_identity FROM ${table} WHERE capture_hash = $1`, [digest]);
 			const holder = holderResult.rows[0];
 			if (holder?.[pkCol] != null) {
+				if (ttlMs > 0 && holder.holder_live === false) {
+					assertOpen();
+					await tx.query(`DELETE FROM ${table} WHERE ${pkCol} = $1 AND NOT (${liveRows})`, [holder[pkCol]]);
+					continue;
+				}
 				if (holder.capture_identity !== identity) return { error: new Error('postgres dead-letter: capture identity digest collision') };
 				return { row: holder, added: false };
 			}
