@@ -548,6 +548,56 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		}
 	});
 
+	it('shares new state from a late reply even when its sender already holds the full merge', async () => {
+		vi.useFakeTimers();
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = instance({ persistLeaseMs: 900 }, quiet);
+		const b = instance({ persistLeaseMs: 900 }, quiet);
+		const c = instance({ persistLeaseMs: 900 }, quiet);
+		try {
+			for (const holder of [a, b, c]) await holder.join(TOPIC);
+			await vi.advanceTimersByTimeAsync(0);
+			const publish = client.redis.publish.bind(client.redis);
+			let refuseInitial = true;
+			let request, reply;
+			const spy = vi.spyOn(client.redis, 'publish').mockImplementation((channel, message) => {
+				const envelope = JSON.parse(message);
+				if (refuseInitial && envelope.i === a.crdt.instanceId && envelope.k === 'u') {
+					refuseInitial = false;
+					return Promise.reject(new Error('initial update unavailable'));
+				}
+				if (!request && envelope.i === a.crdt.instanceId && envelope.k === 'sreq' && envelope.c) {
+					request = () => publish(channel, message);
+					return Promise.resolve(3);
+				}
+				if (!reply && envelope.i === b.crdt.instanceId && envelope.to === a.crdt.instanceId && envelope.k === 'srep') {
+					reply = () => publish(channel, message);
+					return Promise.resolve(3);
+				}
+				return publish(channel, message);
+			});
+			try {
+				a.edit(TOPIC, 'a', 1);
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(request).toBeTypeOf('function');
+				for (const holder of [b, c]) expect(holder.items(TOPIC)).toEqual({ a: 1 });
+				await deaf(a, () => deaf(c, async () => {
+					b.edit(TOPIC, 'b', 2);
+					await vi.advanceTimersByTimeAsync(0);
+				}));
+				await request();
+				await vi.advanceTimersByTimeAsync(400);
+				expect(reply).toBeTypeOf('function');
+				expect(a.items(TOPIC)).toEqual({ a: 1 });
+				await reply();
+				await vi.advanceTimersByTimeAsync(1500);
+				for (const holder of [a, b, c]) expect(holder.items(TOPIC)).toEqual({ a: 1, b: 2 });
+			} finally { spy.mockRestore(); }
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('converges when a late reply from round 1 arrives while round 2 is still open', async () => {
 		vi.useFakeTimers();
 		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };

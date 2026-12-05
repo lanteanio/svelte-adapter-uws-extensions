@@ -106,6 +106,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import Redis from 'ioredis';
 import { randomBytes, setTimer, clearTimer, setImmediateTimer, monotonicNow } from '../shared/runtime.js';
 import { guardBreaker, noCancellation } from '../shared/breaker-admission.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -115,7 +116,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
-import { isCluster } from '../shared/cluster.js';
+import { isCluster, keySlot } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
 
@@ -125,6 +126,16 @@ const KIND_SYNC_REQUEST = 'sreq';
 const KIND_SYNC_REPLY = 'srep';
 /** One slice of an envelope larger than `maxEnvelopeBytes`. */
 const KIND_PART = 'part';
+
+// Route a resync request and its state push through the same Cluster master.
+// The command remains an ordinary global-channel PUBLISH.
+class TopicPublish extends Redis.Command {
+	constructor(channel, message, slot) {
+		super('publish', [channel, message]);
+		this.slot = slot;
+	}
+	getSlot() { return this.slot; }
+}
 
 // Bounds on the envelopes being reassembled from parts: base64 characters
 // held across all of them, how many at once, and how long one may take.
@@ -238,6 +249,7 @@ export function createCrdtCluster(client, options = {}) {
 	// PUBLISH counts every receiver only on a standalone server; a Cluster
 	// reports the receiving node's subscribers alone.
 	const countsReceivers = !isCluster(redis);
+	const routeRounds = !countsReceivers && typeof redis.sendCommand === 'function';
 	const validator = createBusValidator({
 		label: 'crdt cluster',
 		maxBytes: options.maxEnvelopeBytes,
@@ -299,7 +311,7 @@ export function createCrdtCluster(client, options = {}) {
 	// Round IDs are opaque to peers, which echo them. Their ordering lets
 	// each topic retain just its latest confirmed full-state push.
 	let roundNumber = 0;
-	/** @type {Map<string, number>} topic -> newest round with a confirmed full-state push */
+	/** @type {Map<string, { confirmed: number }>} topic -> push history for its held replica */
 	const pushedRounds = new Map();
 	/** @type {Set<any>} resync rounds whose breaker admission has not settled yet */
 	const unsettledRounds = new Set();
@@ -322,7 +334,10 @@ export function createCrdtCluster(client, options = {}) {
 	/** Remember a topic this instance holds, so a recovery can resync it. */
 	function remember(declKey, topic) {
 		if (typeof declKey !== 'string' || typeof topic !== 'string') return;
-		known.set(topic, declKey);
+		if (known.get(topic) !== declKey) {
+			pushedRounds.delete(topic);
+			known.set(topic, declKey);
+		}
 		if (known.size > sweepAt && sweeping === null) {
 			sweeping = known.entries();
 			setImmediateTimer(sweep);
@@ -481,11 +496,13 @@ export function createCrdtCluster(client, options = {}) {
 	 * first error, there instead of on the breaker.
 	 * @param {any} obj
 	 * @param {{ reached: boolean, err: unknown } | null} [verdict]
+	 * @param {string[] | null} [encoded]
+	 * @param {number} [slot]
 	 * @returns {Promise<number | null>}
 	 */
-	function publish(obj, verdict = null) {
+	function publish(obj, verdict = null, encoded = undefined, slot = undefined) {
 		if (destroyed) return Promise.resolve(null);
-		const msgs = encode(obj);
+		const msgs = encoded === undefined ? encode(obj) : encoded;
 		if (msgs === null) {
 			relayImpossible(obj, operationError('RELAY_ENVELOPE_TOO_LARGE', 'crdt: the envelope exceeds the relay size limit even when sent in parts'));
 			return Promise.resolve(null);
@@ -508,7 +525,11 @@ export function createCrdtCluster(client, options = {}) {
 			if (destroyed || settled) { cancel(); return Promise.resolve(null); }
 			settled = true;
 			let pending;
-			try { pending = Promise.all(msgs.map((msg) => redis.publish(channel, msg))); }
+			try {
+				pending = Promise.all(msgs.map((msg) => slot === undefined
+					? redis.publish(channel, msg)
+					: redis.sendCommand(new TopicPublish(channel, msg, slot))));
+			}
 			catch (err) {
 				if (verdict) { if (verdict.err === null) verdict.err = err; }
 				else b?.failure(err);
@@ -805,8 +826,9 @@ export function createCrdtCluster(client, options = {}) {
 			const replyRound = typeof parsed.c === 'string' ? Number(parsed.c) : 0;
 			const alreadyPushed = parsed.b.length > 0 && Number.isSafeInteger(replyRound) && replyRound > 0
 				&& rounds.get(topic)?.id !== parsed.c && declKey === known.get(topic)
-				&& !oversize.has(topic) && pushedRounds.get(topic) >= replyRound;
+				&& !oversize.has(topic) && pushedRounds.get(topic)?.confirmed >= replyRound;
 			const beforeMerge = alreadyPushed ? readState(declKey, topic) : null;
+			const beforeDigest = beforeMerge === null ? null : digestOf(beforeMerge);
 			if (parsed.b.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, parsed.b);
 			if (declKey === known.get(topic)) {
 				const round = rounds.get(topic);
@@ -829,7 +851,7 @@ export function createCrdtCluster(client, options = {}) {
 					// reply adds edits that other peers may still lack.
 					const merged = readState(declKey, topic);
 					const digest = merged === null ? null : digestOf(merged);
-					if (digest !== null && digest !== digestOf(parsed.b) && (beforeMerge === null || digest !== digestOf(beforeMerge))) {
+					if (digest !== null && digest !== (beforeDigest ?? digestOf(parsed.b))) {
 						unrelayed.set(topic, ++marks);
 						scheduleRetry();
 					}
@@ -1027,15 +1049,15 @@ export function createCrdtCluster(client, options = {}) {
 		// A marked round already pushed its initial state. Only another
 		// peer's contribution can make a further broadcast necessary.
 		if (digest === round.peerDigest || (round.mark !== undefined && digest === round.digest)) return;
-		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }).then((count) => {
-			if (count !== null) confirmRoundPush(round, declKey);
+		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }, null, undefined, round.slot).then((count) => {
+			if (count !== null && (!countsReceivers || (round.receivers !== null && count >= round.receivers))) confirmRoundPush(round);
 		});
 	}
 
-	function confirmRoundPush(round, declKey) {
-		if (destroyed || known.get(round.topic) !== declKey) return;
-		const number = Number(round.id);
-		if (number > (pushedRounds.get(round.topic) ?? 0)) pushedRounds.set(round.topic, number);
+	function confirmRoundPush(round) {
+		if (pushedRounds.get(round.topic) === round.pushes) {
+			round.pushes.confirmed = Math.max(round.pushes.confirmed, Number(round.id));
+		}
 	}
 
 	/**
@@ -1082,12 +1104,14 @@ export function createCrdtCluster(client, options = {}) {
 		// meanwhile keeps it.
 		const mark = unrelayed.get(topic);
 		const cancels = [];
+		let pushes = pushedRounds.get(topic);
+		if (pushes === undefined) pushedRounds.set(topic, pushes = { confirmed: 0 });
 		/** @type {any} */
 		const round = {
 			id: String(++roundNumber), topic, mark, digest: digestOf(full), peerDigest: undefined,
 			unpushable: null, receivers: null, echo: false, replied: new Set(), asked: false,
 			done: false, timer: null, resolve: null, promise: null, sent: null,
-			release, admissionSettled: false, cancels
+			release, admissionSettled: false, cancels, pushes
 		};
 		round.promise = new Promise((resolve) => { round.resolve = resolve; });
 		rounds.set(topic, round);
@@ -1096,18 +1120,15 @@ export function createCrdtCluster(client, options = {}) {
 		if (round.timer && round.timer.unref) round.timer.unref();
 		const verdict = { reached: false, err: /** @type {unknown} */ (null), cancels };
 		unpushable.delete(topic);
-		const pushed = mark === undefined
-			? Promise.resolve(0)
-			: publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full }, verdict).then((p) => {
-				if (p !== null) {
-					confirmRoundPush(round, declKey);
-					if (unrelayed.get(topic) === mark) unrelayed.delete(topic);
-				}
-				return p;
-			});
-		// The push is encoded before publish returns, so a state the relay
-		// cannot carry is known here. It carries no edit the mark does not
-		// cover, so the round keeps the mark it settles.
+		const update = mark === undefined ? null : { i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full };
+		const encoded = update === null ? null : encode(update);
+		const slot = routeRounds && encoded !== null
+			? keySlot((redis.options?.keyPrefix ?? '') + client.key('crdt:persist:' + topic))
+			: undefined;
+		round.slot = slot;
+		// A state the relay cannot carry must be recorded before choosing
+		// the peer count for the request.
+		let pushed = update !== null && encoded === null ? publish(update, verdict, null) : Promise.resolve(0);
 		round.unpushable = unpushable.get(topic) ?? null;
 		if (round.unpushable !== null) unrelayed.set(topic, /** @type {number} */ (mark));
 		const request = { i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: [], c: round.id, a: 1, h: round.digest };
@@ -1118,14 +1139,23 @@ export function createCrdtCluster(client, options = {}) {
 		const counting = !countsReceivers && round.unpushable !== null;
 		const before = counting ? countSubscribers() : null;
 		const asked = before === null
-			? publish(request, verdict)
+			? publish(request, verdict, undefined, slot)
 			: before.then((count) => (count === null || round.done ? null : publish(request, verdict).then(async (n) => {
 				if (n === null) return null;
 				const after = await countSubscribers();
 				round.receivers = count === null || after === null ? null : Math.max(count, after);
 				return n;
 			})));
+		if (update !== null && encoded !== null) {
+			// Publish the request first so a peer already receiving it is
+			// subscribed before the ensuing state push on the same connection.
+			pushed = publish(update, verdict, encoded, slot).then((p) => {
+				if (p !== null && unrelayed.get(topic) === mark) unrelayed.delete(topic);
+				return p;
+			});
+		}
 		round.sent = Promise.all([pushed, asked]).then(([p, n]) => {
+			if (encoded !== null && p !== null && n !== null && (!countsReceivers || p >= n)) confirmRoundPush(round);
 			// The round's one admission gets one outcome.
 			if (!round.admissionSettled) {
 				round.admissionSettled = true;
@@ -1333,6 +1363,7 @@ export function createCrdtCluster(client, options = {}) {
 
 		/** Broadcast a cold-join sync request carrying this replica's state vector. */
 		requestSync(declKey, topic, sv) {
+			pushedRounds.delete(topic);
 			remember(declKey, topic);
 			ensureSubscriber(); // so the targeted reply finds a live subscriber
 			joining.set(topic, monotonicNow() + persistLeaseMs);
