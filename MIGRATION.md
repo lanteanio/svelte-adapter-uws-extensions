@@ -1960,12 +1960,13 @@ may observe stricter refusals and updated return values that match `svelte-adapt
   return `Promise<string | null>` and validate topic names (returning `'INVALID_TOPIC'`
   for invalid names). `unsubscribe` returns `true` when the socket held the topic and
   `false` otherwise (and clears a matching `grantPublish` binding). `subscribers()` and
-  `forEachSubscriber()` track live sockets subscribed via `subscribe()`. As on the
+  `forEachSubscriber()` track live subscriptions. Pass sockets in
+  `mockPlatform({ sockets: [ws] })` when a plugin subscribes them directly. As on the
   adapter, `publish`, `topic()` helpers, `publishWire`, and `publishWireBatch` now return
   `true` only when the topic has a live recipient (`false` with no subscribers), and
   `batch` returns the corresponding `boolean[]`, while still appending every valid publish
-  to `published`; subscribe a `mockWs` to the topic (or override `subscribers` /
-  `forEachSubscriber`) if a test asserts a `true` return value. All publish lanes and
+  to `published`. If a test asserts a `true` return value, use `platform.subscribe(ws, topic)`
+  or pass an already subscribed socket in `sockets`. All publish lanes and
   `publishGame` now advance one shared per-topic sequence counter (cleared by `reset()`),
   and `requestTopic` dispatches through `request()` to each live subscriber.
 

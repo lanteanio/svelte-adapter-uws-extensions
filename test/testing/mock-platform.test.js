@@ -4,11 +4,13 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { assertPlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { once } from 'node:events';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { createPresence } from '../../src/redis/presence.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 
 let uWS;
@@ -34,8 +36,8 @@ const codec = { capability: 'oracle.codec', schemaVersion: 1, encode: () => null
 
 /**
  * `call` makes the same call on either platform. `counted: false` marks a
- * member whose deliveries the mock does not model (it has no connection for
- * `sendTo` to filter, and no sibling for `relayCoalesced`).
+ * member whose deliveries the mock does not model (it has no sibling for
+ * `relayCoalesced`).
  */
 const MEMBERS = {
 	publish: { call: (p, ws, t, e, d) => p.publish(t, e, d) },
@@ -56,7 +58,7 @@ const MEMBERS = {
 	sendWireBatch: { call: (p, ws, t, e, d) => p.sendWireBatch(ws, t, e, [{ data: 1 }, { data: d }], codec) },
 	sendCoalesced: { call: (p, ws, t, e, d) => p.sendCoalesced(ws, { key: 'k', topic: t, event: e, data: d }) },
 	relayCoalesced: { counted: false, call: (p, ws, t, e, d) => p.relayCoalesced(t, e, d, 'k') },
-	sendTo: { counted: false, call: (p, ws, t, e, d) => p.sendTo(() => false, t, e, d) },
+	sendTo: { call: (p, ws, t, e, d) => p.sendTo(() => true, t, e, d) },
 	publishGame: { call: (p, ws, t, e, d) => p.publishGame(null, t, e, d, 1) },
 	request: { call: (p, ws, t, e, d) => p.request(ws, e, d) },
 	requestTopic: { call: (p, ws, t, e, d) => p.requestTopic(t, e, d) }
@@ -240,6 +242,9 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(refused.adapter).toEqual({ ended: 'threw', type: 'TypeError', message: 'Do not know how to serialize a BigInt', serialized: 0, count: 0 });
 		const sent = await both(MEMBERS.publish, ROOM, 'event', (cases) => cases.values['a value that counts its serializations']);
 		expect(sent.adapter).toEqual({ ended: 'returned', value: true, serialized: 1, count: 1 });
+		const filtered = await both(MEMBERS.sendTo, 'no-subscribers', 'event', (cases) => cases.values['a value that counts its serializations']);
+		expect(filtered.adapter).toEqual({ ended: 'returned', value: 1, serialized: 1, count: 1 });
+		expect(filtered.mock).toEqual(filtered.adapter);
 		const unsubscribed = await both({ ...MEMBERS.publish, counted: false }, 'no-subscribers', 'event', () => 1);
 		expect(unsubscribed.adapter.value).toBe(false);
 		expect(unsubscribed.mock).toEqual(unsubscribed.adapter);
@@ -249,6 +254,68 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(whole.adapter.count).toBe(0);
 		const rejected = await both(MEMBERS.request, ROOM, 'event', (cases) => cases.values['a cycle']);
 		expect(rejected.adapter.ended).toBe('rejected');
+	});
+
+	it('matches native membership and tracked plugin membership through attach and release', async () => {
+		async function sample(platform, ws) {
+			const topic = 'tracked-membership';
+			const walked = () => {
+				let count = 0;
+				platform.forEachSubscriber(topic, () => { count++; });
+				return count;
+			};
+			ws.subscribe(topic);
+			const native = [platform.subscribers(topic), walked()];
+			ws.unsubscribe(topic);
+			trackedSubscribe(ws, topic);
+			try {
+				const tracked = [platform.subscribers(topic), walked(), platform.publish(topic, 'put', 1)];
+				const game = platform.publishGame(null, topic, 'update', 2).delivered;
+				const replies = (await platform.requestTopic(topic, 'ready', null)).length;
+				return { native, tracked, game, replies };
+			} finally { trackedUnsubscribe(ws, topic); }
+		}
+		const mockWsOpen = mockWs();
+		const platform = mockPlatform({ sockets: [mockWsOpen] });
+		const before = delivered;
+		const real = await sample(server.platform, serverWs);
+		await drained();
+		expect(real).toEqual({ native: [1, 0], tracked: [1, 1, true], game: 1, replies: 1 });
+		expect(delivered - before).toBe(3);
+		expect(await sample(platform, mockWsOpen)).toEqual(real);
+		expect(platform.subscribers('tracked-membership')).toBe(0);
+		expect(server.platform.subscribers('tracked-membership')).toBe(0);
+	});
+
+	it('recognizes the presence subscription installed by the public join API', async () => {
+		async function sample(platform, ws) {
+			const presence = createPresence(mockRedisClient(), { key: 'id' });
+			try {
+				await presence.join(ws, 'room:lobby', platform);
+				const current = [
+					platform.subscribers('__presence:room:lobby'),
+					platform.publish('__presence:room:lobby', 'observation', 1)
+				];
+				await presence.leave(ws, platform, 'room:lobby');
+				return [...current, platform.subscribers('__presence:room:lobby')];
+			} finally { presence.destroy(); }
+		}
+		const peer = mockWs({ id: 'user-1' });
+		const adapter = await sample(server.platform, serverWs);
+		await drained();
+		expect(adapter).toEqual([1, true, 0]);
+		expect(await sample(mockPlatform({ sockets: [peer] }), peer)).toEqual(adapter);
+	});
+
+	it('matches observer refusal and the abort count without socket user data', async () => {
+		async function sample(platform) {
+			const before = platform.closedWsAborts;
+			const verdict = await platform.checkSubscribe({}, 'observer', { requireGrant: true });
+			return { verdict, aborts: platform.closedWsAborts - before };
+		}
+		const adapter = await sample(server.platform);
+		expect(adapter).toEqual({ verdict: 'FORBIDDEN', aborts: 1 });
+		expect(await sample(mockPlatform())).toEqual(adapter);
 	});
 
 	it('publishGame matches the installed adapter id serialization and sequence order', () => {
@@ -514,6 +581,21 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 describe('mockPlatform and the adapter test platform contract', () => {
 	it.each(['worker', 'connection'])('provides every declared member with its declared kind (%s context)', (context) => {
 		expect(() => assertPlatformContract(mockPlatform(), TEST_PLATFORM_CONTRACT, { context })).not.toThrow();
+	});
+
+	it('keeps socket membership when clearing recorded calls', async () => {
+		const seeded = mockWs();
+		const granted = mockWs();
+		const platform = mockPlatform({ sockets: [seeded] });
+		trackedSubscribe(seeded, ROOM);
+		await platform.subscribe(granted, ROOM);
+		platform.reset();
+		expect(platform.subscribed).toEqual([]);
+		expect(platform.subscribers(ROOM)).toBe(2);
+		const visited = [];
+		platform.forEachSubscriber(ROOM, ws => visited.push(ws));
+		expect(visited).toEqual([seeded, granted]);
+		expect(platform.sendTo(() => true, ROOM, 'event', 1)).toBe(2);
 	});
 });
 

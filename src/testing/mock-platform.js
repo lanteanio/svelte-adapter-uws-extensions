@@ -102,15 +102,16 @@ function batchEntrySequence(value, index) {
 /**
  * Create a mock platform that records publish/send calls.
  * Matches the core svelte-adapter-uws Platform interface.
+ * @param {{ sockets?: Iterable<import('./index.js').MockWs> }} [options]
  */
-export function mockPlatform() {
+export function mockPlatform({ sockets } = {}) {
 	const pressureSubscribers = new Set();
 	const publishRateSubscribers = new Set();
 	const grants = new WeakMap();
 	const coalescedAwaitingDrain = new WeakSet();
 	const epochs = new Map();
 	const topicSeqs = new Map();
-	const topicSubscribers = new Map();
+	const connected = new Set(sockets);
 	let strictWireSubscribe = false;
 	// Each wire call forwards its verified value with a fresh options object.
 	// A spy may make other calls before forwarding the original arguments.
@@ -129,36 +130,19 @@ export function mockPlatform() {
 		}
 		return resolved === false ? null : resolved;
 	}
-	function addSubscriber(topic, ws) {
-		let set = topicSubscribers.get(topic);
-		if (!set) { set = new Set(); topicSubscribers.set(topic, set); }
-		set.add(ws);
-	}
-	function removeSubscriber(topic, ws) {
-		const set = topicSubscribers.get(topic);
-		if (!set) return;
-		set.delete(ws);
-		if (set.size === 0) topicSubscribers.delete(topic);
-	}
-	function walkSubscribers(topic, fn) {
-		const set = topicSubscribers.get(topic);
-		if (!set) return;
-		for (const ws of [...set]) {
-			if (ws?._closed) {
-				set.delete(ws);
-				continue;
-			}
-			if (typeof ws?.isSubscribed === 'function') {
-				let held = false;
-				try { held = ws.isSubscribed(topic); } catch { set.delete(ws); continue; }
-				if (!held) { set.delete(ws); continue; }
-			}
+	function walkConnections(fn) {
+		for (const ws of connected) {
+			if (ws._closed) { connected.delete(ws); continue; }
 			let ud;
-			try { ud = typeof ws?.getUserData === 'function' ? ws.getUserData() : undefined; }
-			catch { set.delete(ws); continue; }
+			try { ud = ws.getUserData(); }
+			catch { connected.delete(ws); continue; }
 			fn(ws, ud);
 		}
-		if (set.size === 0) topicSubscribers.delete(topic);
+	}
+	function walkSubscribers(topic, fn) {
+		walkConnections((ws, ud) => {
+			if (ud?.[WS_SUBSCRIPTIONS]?.has(topic)) fn(ws, ud);
+		});
 	}
 	function forEachLiveSubscriber(topic, fn) {
 		const walk = typeof p.forEachSubscriber === 'function' ? p.forEachSubscriber : walkSubscribers;
@@ -620,22 +604,37 @@ export function mockPlatform() {
 			return messages.map((m) => p.publish(m.topic, m.event, m.data, m.options));
 		},
 		// The envelope is built, and so refused, before the filter is asked.
-		sendTo(filter, topic, event, data) {
+		sendTo(filter, topic, event, data, options) {
 			assertEnvelopeNames(topic, event);
 			assertJsonData(data);
-			return 0;
+			const targets = [];
+			walkConnections((ws, ud) => {
+				const decision = filter(ud);
+				if (decision && typeof decision.then !== 'function') targets.push(ws);
+			});
+			for (const ws of targets) {
+				if (ws._closed) p.closedWsAborts++;
+				else p.sent.push({ ws, topic, event, data, options });
+			}
+			return targets.length;
 		},
 		subscribers(topic) {
 			assertNativeTopic(topic);
 			let count = 0;
-			forEachLiveSubscriber(topic, () => { count++; });
+			if (typeof p.forEachSubscriber === 'function' && p.forEachSubscriber !== walkSubscribers) {
+				p.forEachSubscriber(topic, () => { count++; });
+			} else {
+				walkConnections((ws, ud) => {
+					try {
+						const held = typeof ws.isSubscribed === 'function' ? ws.isSubscribed(topic) : ud?.[WS_SUBSCRIPTIONS]?.has(topic);
+						if (held) count++;
+					} catch { connected.delete(ws); }
+				});
+			}
 			return count;
 		},
-		// Walks live sockets subscribed through platform.subscribe(). Tests
-		// that drive custom membership sets may still reassign this directly.
-		forEachSubscriber(topic, fn) {
-			walkSubscribers(topic, fn);
-		},
+		// Uses the same registry as the adapter's tracked subscription helpers.
+		forEachSubscriber: walkSubscribers,
 		// subscribe/unsubscribe mirror the connection's SUBSCRIPTION REGISTRY,
 		// as the adapter's own platform does. Recording the call without
 		// touching the registry makes a revoked socket still read as
@@ -649,8 +648,8 @@ export function mockPlatform() {
 			catch { p.closedWsAborts++; return null; }
 			const subs = ud?.[WS_SUBSCRIPTIONS];
 			if (!(subs instanceof Set)) return 'INVALID_TOPIC';
+			if (!ws._closed) connected.add(ws);
 			if (subs.has(topic)) {
-				if (!ws._closed) addSubscriber(topic, ws);
 				return null;
 			}
 			if (ws._closed) {
@@ -661,7 +660,6 @@ export function mockPlatform() {
 				if (ws._closed) { p.closedWsAborts++; return null; }
 				return 'RATE_LIMITED';
 			}
-			addSubscriber(topic, ws);
 			return null;
 		},
 		unsubscribe(ws, topic) {
@@ -673,16 +671,14 @@ export function mockPlatform() {
 			const subs = ud?.[WS_SUBSCRIPTIONS];
 			if (!(subs instanceof Set) || !subs.has(topic)) {
 				if (!ws._closed) trackedUnsubscribe(ws, topic);
-				removeSubscriber(topic, ws);
 				return false;
 			}
 			if (ws._closed) {
 				p.closedWsAborts++;
-				removeSubscriber(topic, ws);
+				connected.delete(ws);
 				return false;
 			}
 			const ok = trackedUnsubscribe(ws, topic);
-			removeSubscriber(topic, ws);
 			if (!ok) {
 				p.closedWsAborts++;
 				return false;
@@ -704,14 +700,10 @@ export function mockPlatform() {
 			p.checkedSubscribe.push({ ws, topic, options });
 			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
 			if (options?.requireGrant) {
-				if (typeof ws?.getUserData === 'function') {
-					let granted;
-					try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
-					catch { p.closedWsAborts++; return 'FORBIDDEN'; }
-					if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
-				} else if (p.wireSubscribeAuthorized) {
-					return 'FORBIDDEN';
-				}
+				let granted;
+				try { granted = ws.getUserData()?.[WS_SUBSCRIPTIONS]; }
+				catch { p.closedWsAborts++; return 'FORBIDDEN'; }
+				if (p.wireSubscribeAuthorized && (!(granted instanceof Set) || !granted.has(topic))) return 'FORBIDDEN';
 			}
 			return p.checkSubscribeDenial;
 		},

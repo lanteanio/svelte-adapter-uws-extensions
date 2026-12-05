@@ -1,3 +1,4 @@
+import { mockWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
@@ -67,14 +68,14 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 
 	it('correlates real stored history and an empty truncated end', async () => {
 		for (let n = 1; n <= 3; n++) await replay.publish(platform, 'wire', 'change', { n });
-		await replay.replay({}, 'wire', 0, platform, 'history');
+		await replay.replay(mockWs(), 'wire', 0, platform, 'history');
 		const messages = platform.sent.filter((frame) => frame.event === 'msg');
 		expect(messages.map((frame) => frame.data.seq)).toEqual([1, 2, 3]);
 		for (const frame of messages) expect(frame.data.reqId).toBe('history');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'history' });
 		await client.redis.del(client.key('replay:streambuf:{wire}'));
 		platform.reset();
-		await replay.replay({}, 'wire', 1, platform, 'expired');
+		await replay.replay(mockWs(), 'wire', 1, platform, 'expired');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'expired', truncated: true });
 	});
 
@@ -214,7 +215,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay({}, 'chat', 0, platform);
+			await replay.replay(mockWs(), 'chat', 0, platform);
 			expect(platform.sent.some((s) => s.event === 'truncated')).toBe(false);
 
 			for (let i = 2; i <= 500; i++) {
@@ -224,7 +225,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			expect((await replay.since('chat', 0))[0].seq).toBeGreaterThan(1);
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay({}, 'chat', 0, platform);
+			await replay.replay(mockWs(), 'chat', 0, platform);
 			const events = platform.sent.map((s) => s.event);
 			expect(events[0]).toBe('truncated');
 			expect(platform.sent.at(-1)).toMatchObject({ event: 'end', data: { truncated: true } });
@@ -253,7 +254,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -271,7 +272,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 
 		it('sends only end marker when caught up', async () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 			expect(platform.sent).toHaveLength(1);

@@ -1,3 +1,4 @@
+import { mockWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
 /**
  * Integration tests for redis/replay against a real Redis 7 server.
@@ -56,20 +57,20 @@ describeIntegration('redis replay (integration)', () => {
 		for (let n = 1; n <= 4; n++) await replay.publish(platform, 'holes', 'change', { n });
 		await client.redis.zremrangebyscore(client.key('replay:buf:{holes}'), 2, 2);
 		platform.reset();
-		await replay.replay({}, 'holes', 0, platform);
+		await replay.replay(mockWs(), 'holes', 0, platform);
 		expect(platform.sent.map((frame) => frame.event === 'msg' ? frame.data.seq : frame.event)).toEqual(['truncated', 1, 3, 4, 'end']);
 	});
 
 	it('correlates real stored history and an empty truncated end', async () => {
 		for (let n = 1; n <= 3; n++) await replay.publish(platform, 'wire', 'change', { n });
-		await replay.replay({}, 'wire', 0, platform, 'history');
+		await replay.replay(mockWs(), 'wire', 0, platform, 'history');
 		const messages = platform.sent.filter((frame) => frame.event === 'msg');
 		expect(messages.map((frame) => frame.data.seq)).toEqual([1, 2, 3]);
 		for (const frame of messages) expect(frame.data.reqId).toBe('history');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'history' });
 		await client.redis.del(client.key('replay:buf:{wire}'));
 		platform.reset();
-		await replay.replay({}, 'wire', 1, platform, 'expired');
+		await replay.replay(mockWs(), 'wire', 1, platform, 'expired');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'expired', truncated: true });
 	});
 
@@ -186,7 +187,7 @@ describeIntegration('redis replay (integration)', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay({}, 'chat', 0, platform);
+			await replay.replay(mockWs(), 'chat', 0, platform);
 			expect(platform.sent.some((s) => s.event === 'truncated')).toBe(false);
 
 			for (let i = 2; i <= 7; i++) {
@@ -194,7 +195,7 @@ describeIntegration('redis replay (integration)', () => {
 			}
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay({}, 'chat', 0, platform);
+			await replay.replay(mockWs(), 'chat', 0, platform);
 			const events = platform.sent.map((s) => s.event);
 			expect(events[0]).toBe('truncated');
 			expect(platform.sent.at(-1)).toMatchObject({ event: 'end', data: { truncated: true } });
@@ -212,7 +213,7 @@ describeIntegration('redis replay (integration)', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -233,7 +234,7 @@ describeIntegration('redis replay (integration)', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -250,7 +251,7 @@ describeIntegration('redis replay (integration)', () => {
 				await replay.publish(platform, 'private:room', 'created', { id: i, secret: 'leak' });
 			}
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			platform.checkSubscribe = (_ws, _topic) => 'FORBIDDEN';
 
@@ -270,7 +271,7 @@ describeIntegration('redis replay (integration)', () => {
 		it('async checkSubscribe returning a Promise<denial> still denies (no leak via async)', async () => {
 			await replay.publish(platform, 'private:room', 'created', { id: 1, secret: 'leak' });
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			platform.checkSubscribe = async () => 'UNAUTHENTICATED';
 
@@ -283,7 +284,7 @@ describeIntegration('redis replay (integration)', () => {
 		it('denies when the platform cannot authorize at all', async () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			platform.checkSubscribe = undefined;
 			await replay.replay(fakeWs, 'chat', 0, platform);
@@ -303,7 +304,7 @@ describeIntegration('redis replay (integration)', () => {
 			await replay.publish(platform, 'todos', 'msg', { id: 't2' });
 			await replay.publish(platform, 'todos', 'msg', { id: 't3' });
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			const hook = replay.resumeHook();
 			await hook(fakeWs, {
@@ -326,7 +327,7 @@ describeIntegration('redis replay (integration)', () => {
 				await replay.publish(platform, 'chat', 'msg', { id: i });
 			}
 
-			const fakeWs = {};
+			const fakeWs = mockWs();
 			platform.reset();
 			const hook = replay.resumeHook();
 			await hook(fakeWs, { lastSeenSeqs: { chat: 1 }, platform });
@@ -347,7 +348,7 @@ describeIntegration('redis replay (integration)', () => {
 			// adapter's replay-to-live cutover dedups its held live frames against
 			// exactly these values.
 			expect(covered).toEqual({ chat: 2, todos: 1 });
-			expect(await replay.replay({}, 'chat', 1, platform)).toBe(2);
+			expect(await replay.replay(mockWs(), 'chat', 1, platform)).toBe(2);
 		});
 
 		it('never trusts an offset above the real seq counter as a watermark', async () => {
@@ -359,7 +360,7 @@ describeIntegration('redis replay (integration)', () => {
 			// reports nothing and the hook omits the topic - the adapter falls
 			// back to its conservative pre-window floor instead of skipping
 			// frames below the inflated claim.
-			expect(await replay.replay({}, 'chat', 999, platform)).toBeUndefined();
+			expect(await replay.replay(mockWs(), 'chat', 999, platform)).toBeUndefined();
 			const hook = replay.resumeHook();
 			expect(await hook({}, { lastSeenSeqs: { chat: 999 }, platform })).toEqual({});
 		});

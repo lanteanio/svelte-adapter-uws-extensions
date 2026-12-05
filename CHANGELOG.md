@@ -96,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mockPlatform({ sockets })` sees subscriptions installed directly by plugins, applies `sendTo()` filters to live sockets, and refuses observer checks when the socket has no accessible user data.
 - Connection error messages mask passwords in bare addresses followed by diagnostic text and in backtick-quoted Redis and PostgreSQL connection strings.
 - PostgreSQL advisory NOTIFY bridges stop retrying a recovery notice once a Redis bus accepts it for relay, even when the leader has no local subscribers. A failing topic catalog provider is reported after five failures and retries with capped backoff while LISTEN remains active.
 - Redis cursor, presence, replay, CRDT, topic-broadcast and Smooth operations settle or release their breaker probes. A cancelled operation or invalid local value can no longer leave other plugins sharing the breaker stuck returning `CircuitBrokenError` until reset.

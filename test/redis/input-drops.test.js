@@ -54,7 +54,7 @@ describe('bounded corruption and drop diagnostics through Redis stores', () => {
 			expect(drops()[0].dataClass).toBe('operational');
 			expect(JSON.stringify(drops())).not.toContain(secret);
 			await replay.gap(secret, 1);
-			await replay.replay({}, secret, 0, mockPlatform());
+			await replay.replay(mockWs(), secret, 0, mockPlatform());
 			expect(count(metrics, 'replay', 'corrupt_entry', 'decode')).toBeGreaterThan(3);
 			expect(drops()).toHaveLength(1);
 		});

@@ -4719,13 +4719,13 @@ import { describe, it, expect } from 'vitest';
 describe('presence', () => {
   it('tracks users across topics', async () => {
     const client = mockRedisClient();
-    const platform = mockPlatform();
-    const presence = createPresence(client, { key: 'id' });
-
     const ws = mockWs({ id: 'user-1', name: 'Alice' });
+    const platform = mockPlatform({ sockets: [ws] });
+    const presence = createPresence(client, { key: 'id' });
     await presence.join(ws, 'room:lobby', platform);
 
     expect(await presence.count('room:lobby')).toBe(1);
+    expect(platform.subscribers('__presence:room:lobby')).toBe(1);
     expect(platform.published.some(p => p.event === 'join')).toBe(true);
 
     presence.destroy();
@@ -4751,7 +4751,7 @@ describe('rate limiting', () => {
 | Export | What it mocks | Supports |
 |---|---|---|
 | `mockRedisClient(prefix?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua and Redis Functions with `fengari@0.1.5` |
-| `mockPlatform()` | Platform API | `publish()`, `send()`, `batch()`, `topic()` - records all calls in `.published` and `.sent`, and refuses the names and the values with no JSON form (a BigInt, a cycle, a function, a symbol) that the adapter refuses, with its errors |
+| `mockPlatform({ sockets }?)` | Platform API | Seed live mock sockets so `sendTo()` and plugin-installed subscriptions follow the adapter's membership rules. Records publishes and sends and refuses names and values the adapter cannot serialize. |
 | `mockWs(userData?)` | uWS WebSocket | `subscribe()`, `unsubscribe()`, `isSubscribed()`, `getTopics()`, `send()`, `cork()`, `getUserData()`, `getBufferedAmount()`, `close()` |
 | `mockPgClient()` | `createPgClient()` | SQL parsing for replay buffer operations, sequence counters |
 

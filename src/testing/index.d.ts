@@ -139,7 +139,6 @@ interface MockPlatformState {
 	send(ws: any, topic: string, event: string, data?: any, options?: any): number;
 	batch(messages: Array<{ topic: string; event: string; data?: any; options?: any }>): boolean[];
 	publishBatched(messages: Array<{ topic: string; event: string; data?: any; coalesceKey?: string; options?: any }>, options?: { compress?: boolean }): void;
-	sendTo(filter: any, topic: string, event: string, data?: any): number;
 	subscribers(topic: string): number;
 	subscribe(ws: any, topic: string): Promise<string | null>;
 	unsubscribe(ws: any, topic: string): boolean;
@@ -176,8 +175,10 @@ export interface MockPlatform extends Omit<Platform, keyof MockPlatformState>, M
  * `publishBatched` and `publishWireBatch` record none of a batch with one
  * refused entry; `batch` and `sendWireBatch` record the entries ahead of it.
  * `request` rejects for a value `JSON.stringify` throws on.
+ * Pass mock sockets in `sockets` to model live connections, including those
+ * whose subscriptions are installed directly by a plugin.
  */
-export function mockPlatform(): MockPlatform;
+export function mockPlatform(options?: { sockets?: Iterable<MockWs> }): MockPlatform;
 
 /** Every public Platform member name: the adapter's `PLATFORM_MEMBERS` from `svelte-adapter-uws/platform-contract`. */
 export const PLATFORM_KEYS: ReadonlyArray<string>;

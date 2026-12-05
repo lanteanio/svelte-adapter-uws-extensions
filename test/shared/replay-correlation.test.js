@@ -1,3 +1,4 @@
+import { mockWs } from '../helpers/mock-ws.js';
 import { describe, it, expect } from 'vitest';
 import { createReplay as createRedisReplay } from '../../src/redis/replay.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
@@ -19,7 +20,7 @@ for (const backend of ['sorted-set', 'stream', 'postgres']) {
 			const { replay, platform } = setup();
 			try {
 				for (let n = 1; n <= 4; n++) await replay.publish(platform, 'room', 'change', { n });
-				await replay.replay({}, 'room', 1, platform, reqId);
+				await replay.replay(mockWs(), 'room', 1, platform, reqId);
 				// Observe the wire representation, including omission of undefined properties.
 				const frames = JSON.parse(JSON.stringify(platform.sent));
 				const requestFrames = frames.filter((frame) => frame.data?.reqId === reqId);
@@ -36,7 +37,7 @@ for (const backend of ['sorted-set', 'stream', 'postgres']) {
 				for (let n = 1; n <= 3; n++) await replay.publish(platform, 'room', 'change', { n });
 				if (backend === 'postgres') await client.query('DELETE FROM svti_replay WHERE topic = $1', ['room']);
 				else await client.redis.del(client.key(backend === 'stream' ? 'replay:streambuf:{room}' : 'replay:buf:{room}'));
-				await replay.replay({}, 'room', 1, platform, 'expired');
+				await replay.replay(mockWs(), 'room', 1, platform, 'expired');
 				expect(platform.sent.filter((frame) => frame.event === 'msg')).toEqual([]);
 				expect(platform.sent.at(-1).data).toEqual({ reqId: 'expired', truncated: true });
 			} finally { replay.destroy?.(); }
@@ -47,8 +48,8 @@ for (const backend of ['sorted-set', 'stream', 'postgres']) {
 			try {
 				for (let n = 1; n <= 4; n++) await replay.publish(platform, 'room', 'change', { n });
 				await Promise.all([
-					replay.replay({}, 'room', 1, platform, 'old'),
-					replay.replay({}, 'room', 3, platform, 'current')
+					replay.replay(mockWs(), 'room', 1, platform, 'old'),
+					replay.replay(mockWs(), 'room', 3, platform, 'current')
 				]);
 				const current = platform.sent.filter((frame) => frame.data?.reqId === 'current');
 				expect(current.map((frame) => frame.event)).toEqual(['msg', 'end']);
@@ -62,7 +63,7 @@ for (const backend of ['sorted-set', 'stream', 'postgres']) {
 			const { replay, platform } = setup();
 			try {
 				await replay.publish(platform, 'room', 'change', 1);
-				await replay.replay({}, 'room', 0, platform);
+				await replay.replay(mockWs(), 'room', 0, platform);
 				const frames = JSON.parse(JSON.stringify(platform.sent));
 				expect(frames.map((frame) => frame.event)).toEqual(['msg', 'end']);
 				for (const frame of frames) expect(frame.data).not.toHaveProperty('reqId');
