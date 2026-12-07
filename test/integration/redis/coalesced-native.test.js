@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -81,8 +82,8 @@ for (const mode of ['classic', 'sharded']) describe(`${mode} coalesced relay ove
 		const target = await createTestServer({ handler });
 		servers.push(target);
 		const factory = mode === 'classic'
-			? client => createPubSubBus(client, { channel, systemChannel: false })
-			: client => createShardedBus(client, { channelPrefix: channel + ':' });
+			? client => createPubSubBus(client, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT })
+			: client => createShardedBus(client, { channelPrefix: channel + ':', platformContract: TEST_PLATFORM_CONTRACT });
 		const sender = factory(senderClient);
 		buses.push(sender);
 		const receiver = factory(receiverClient);

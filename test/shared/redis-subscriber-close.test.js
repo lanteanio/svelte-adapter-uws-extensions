@@ -9,6 +9,7 @@ import { closeConnection } from '../../src/shared/redis-subscriber.js';
 import { createRedisClient } from '../../src/redis/index.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
 
 const HANG = Symbol('hang');
 const within = (promise, ms = 2000) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms, HANG))]);
@@ -148,7 +149,7 @@ describe('bus deactivate() while the subscriber waits to reconnect', () => {
 		const { client, dups } = trackedClient(await closedPort());
 		cleanup.push(() => client.redis.disconnect());
 		const bus = createPubSubBus(client);
-		const activation = settled(bus.activate({ publish: () => true }));
+		const activation = settled(bus.activate(mockPlatform()));
 		await until(() => dups.length === 1 && dups[0].status === 'reconnecting');
 
 		await bus.deactivate();
@@ -164,7 +165,7 @@ describe('bus deactivate() while the subscriber waits to reconnect', () => {
 		const { client, dups } = trackedClient(server.port);
 		cleanup.push(() => client.redis.disconnect());
 		const bus = createShardedBus(client);
-		await bus.activate({ publish: () => true });
+		await bus.activate(mockPlatform());
 		await until(() => dups.length === 1 && dups[0].status === 'ready');
 		await server.down();
 		await until(() => dups[0].status === 'reconnecting');
@@ -277,7 +278,7 @@ describe('client quit with queued reconnecting connections', () => {
 		const { client, dups } = trackedClient(await closedPort(), options);
 		const bus = createPubSubBus(client);
 		cleanup.push(async () => { closeTracked(client, dups); await bus.deactivate(); });
-		const activation = settled(bus.activate({ publish: () => true }));
+		const activation = settled(bus.activate(mockPlatform()));
 		await until(() => dups.length === 1 && dups[0].status === 'reconnecting');
 
 		expect(await within(settled(client.quit()))).toBe('resolved');
@@ -296,7 +297,7 @@ describe('client quit with queued reconnecting connections', () => {
 		const { client, dups } = trackedClient(server.port, options);
 		const bus = createShardedBus(client);
 		cleanup.push(async () => { closeTracked(client, dups); await bus.deactivate(); });
-		await bus.activate({ publish: () => true });
+		await bus.activate(mockPlatform());
 		await until(() => dups.length === 1 && dups[0].status === 'ready');
 		await server.down();
 		await until(() => dups[0].status === 'reconnecting');

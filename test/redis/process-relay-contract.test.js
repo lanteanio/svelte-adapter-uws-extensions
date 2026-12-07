@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { MULTI_WORKER_RUNTIME } from '../../src/shared/sequence-authority.js';
 import { assertClusterSequenceAuthority } from '../../node_modules/svelte-adapter-uws/src/runtime/handler/cluster-sequence-policy.js';
 
@@ -44,7 +44,7 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 				if (relayed.length) sibling.publishBatched(relayed.map(entry => ({ ...entry, options: { relay: false, seq: false } })), options);
 			};
 			const nodes = [source, sibling, remote].map(platform => {
-				const bus = factory(client);
+				const bus = factory(client, processAware ? undefined : { platformContract: mockPlatformContractWithout('processId') });
 				buses.push(bus);
 				return { bus, platform };
 			});

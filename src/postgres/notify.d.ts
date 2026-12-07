@@ -1,4 +1,5 @@
 import type { Platform } from 'svelte-adapter-uws';
+import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -16,6 +17,8 @@ export interface NotifyEnvelope {
 }
 
 export interface NotifyBridgeOptions {
+	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
+	platformContract?: PlatformContract;
 	/** Postgres LISTEN channel name. Required. */
 	channel: string;
 

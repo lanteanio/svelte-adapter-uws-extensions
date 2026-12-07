@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { createGroup } from '../../src/redis/groups.js';
@@ -94,7 +95,7 @@ describeUWS('plugin subscribe hooks keep the server-grant gate armed', () => {
 async function startSharded(pick, extra = {}) {
 	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const redis = mockRedisClient('sharded-se:');
-	const bus = createShardedBus(redis);
+	const bus = createShardedBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
 	const sockets = [];
 	const server = await createTestServer({
 		authorizeWireSubscribe: true,
@@ -144,7 +145,7 @@ describeUWS('sharded bus subscribe hooks keep the server-grant gate armed', () =
 		expect(started.bus.localSubjects(started.server.platform)).toEqual([{ topic: 'lobby', count: 1 }]);
 		// A second instance on the same Redis publishes; the frame arrives
 		// because the marked hook still ran and followed the shard channel.
-		const peer = createShardedBus(started.redis);
+		const peer = createShardedBus(started.redis, { platformContract: TEST_PLATFORM_CONTRACT });
 		const peerPlatform = mockPlatform();
 		await peer.activate(peerPlatform);
 		cleanups.push(() => peer.deactivate());

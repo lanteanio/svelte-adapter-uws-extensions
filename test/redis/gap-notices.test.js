@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -959,7 +960,7 @@ describeUWS('gap notices on the adapter test server', () => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const redis = mockRedisClient('gap-server:');
 		const subs = [];
-		const bus = createPubSubBus({ ...redis, duplicate: (o) => { const dup = redis.duplicate(o); subs.push(dup); return dup; } });
+		const bus = createPubSubBus({ ...redis, duplicate: (o) => { const dup = redis.duplicate(o); subs.push(dup); return dup; } }, { platformContract: TEST_PLATFORM_CONTRACT });
 		const server = await createTestServer({ handler: {} });
 		cleanups.push(async () => {
 			await bus.deactivate();

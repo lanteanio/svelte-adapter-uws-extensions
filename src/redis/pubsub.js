@@ -19,6 +19,7 @@ import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
+import { resolvePlatformContract, PLATFORM_ACTIVATION_FAILED } from '../shared/platform-contract.js';
 import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
@@ -56,6 +57,7 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusOptions
+ * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
  * @property {string} [channel='uws:pubsub'] - Redis channel name for pub/sub messages
  * @property {string | null | false} [systemChannel='__realtime'] - Topic used for auto-emitted `degraded` / `recovered` events on the local platform. Set to `null` or `false` to disable auto-emission.
  * @property {() => void} [onDegraded] - Called once when the breaker leaves the healthy state. Requires a `breaker` to be passed.
@@ -100,6 +102,7 @@ const validateOptions = defineOptions({
 }, {
 	// Compared with the string channel ioredis delivers.
 	channel: option.string,
+	platformContract: option.known,
 	// null turns the health events off, so it is not "not set" here.
 	systemChannel: option.nullable,
 	onDegraded: option.known,
@@ -138,6 +141,7 @@ const validateOptions = defineOptions({
 export function createPubSubBus(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
+	const receiving = resolvePlatformContract(options.platformContract, 'pubsub bus', ['publish']);
 	const channel = options.channel || 'uws:pubsub';
 	const instanceId = randomBytes(8).toString('hex');
 
@@ -221,6 +225,7 @@ export function createPubSubBus(client, options = {}) {
 
 	/** @type {import('svelte-adapter-uws').Platform | null} */
 	let activePlatform = null;
+	let platformActivationFailing = false;
 	// Whether activePlatform has a tracing provider, read once at activate.
 	let activeTracing = false;
 	let clearIncomingContext = null;
@@ -320,7 +325,7 @@ export function createPubSubBus(client, options = {}) {
 	// deduplicates lazily across GAP_SLICE-bounded timer turns so a round over
 	// many connections yields to I/O.
 	function* localTopics(platform) {
-		if (typeof platform.sendTo !== 'function') return;
+		if (!receiving.sendTo) return;
 		/** @type {Set<string>[]} */
 		const sets = [];
 		platform.sendTo((userData) => {
@@ -329,7 +334,7 @@ export function createPubSubBus(client, options = {}) {
 			return false;
 		}, GAP_SOURCE, GAP_EVENT, null);
 		if (sets.length === 0) return;
-		if (typeof platform.subscribers === 'function') {
+		if (receiving.subscribers) {
 			/** @type {Set<string>} */
 			const seen = new Set();
 			let skipped = 0;
@@ -494,7 +499,7 @@ export function createPubSubBus(client, options = {}) {
 			// the value goes out as a plain publish: every subscriber still gets
 			// it, as the wire branch below falls back to JSON. Unsequenced, like the
 			// coalesced send it stands in for.
-			if (typeof platform.sendCoalesced !== 'function' || typeof platform.forEachSubscriber !== 'function') {
+			if (!receiving.coalesced) {
 				platform.publish(parsed.topic, parsed.event, parsed.data, UNSEQUENCED_DELIVERY);
 				return;
 			}
@@ -523,7 +528,7 @@ export function createPubSubBus(client, options = {}) {
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			const codec = wireCodecs.codecs.get(parsed.capability);
-			if (codec && typeof platform.publishWire === 'function') {
+			if (codec && receiving.publishWire) {
 				wireCodecs.receiving(platform, parsed.topic);
 				platform.publishWire(parsed.topic, parsed.event, parsed.data, codec,
 					receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined));
@@ -552,7 +557,7 @@ export function createPubSubBus(client, options = {}) {
 			mReceived?.inc(local.length);
 			// A peer's platform batched these; this one may not have the batched
 			// lane, and then each message goes out on its own.
-			if (typeof platform.publishBatched === 'function') {
+			if (receiving.batch) {
 				platform.publishBatched(local, parsed.compress === true ? { compress: true } : undefined);
 			} else {
 				for (let i = 0; i < local.length; i++) {
@@ -1309,6 +1314,8 @@ export function createPubSubBus(client, options = {}) {
 		},
 
 		async activate(platform) {
+			if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
+			platformActivationFailing = false;
 			startDashboard();
 			// Always update the platform reference so remote messages
 			// are forwarded through the latest platform, even if a
@@ -1332,6 +1339,7 @@ export function createPubSubBus(client, options = {}) {
 			stopRetry();
 			retryMs = 0;
 			activateFailing = false;
+			platformActivationFailing = false;
 			hints?.detach();
 			hints = null;
 			healthPlatform = null;
@@ -1382,7 +1390,14 @@ export function createPubSubBus(client, options = {}) {
 				// activation reported the failure and retries it.
 				try {
 					await bus.activate(platform);
-				} catch { /* reported once per failure streak and retried */ }
+				} catch (error) {
+					// Redis failures are reported by activation and retried.
+					// A mismatched platform needs a configuration change.
+					if (error?.code === PLATFORM_ACTIVATION_FAILED && !platformActivationFailing) {
+						platformActivationFailing = true;
+						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE, { error });
+					}
+				}
 			}
 		}
 	};

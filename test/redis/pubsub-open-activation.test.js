@@ -7,6 +7,7 @@
 // failure streak, and the bus activates on a later open or when the breaker
 // lets a probe through.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -112,7 +113,7 @@ describe('pub/sub bus open hook when activation fails', () => {
 		const lines = reports();
 		const refuse = { on: true };
 		const { client } = refusingClient(refuse);
-		const bus = createPubSubBus(client);
+		const bus = createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT });
 		cleanups.push(() => bus.deactivate());
 		const platform = mockPlatform();
 		const escaped = [];
@@ -134,7 +135,7 @@ describe('pub/sub bus open hook when activation fails', () => {
 	it('resolves while the breaker is open', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		cleanups.push(() => breaker.destroy());
-		const bus = createPubSubBus(mockRedisClient('open-activation:'), { breaker });
+		const bus = createPubSubBus(mockRedisClient('open-activation:'), { breaker, platformContract: TEST_PLATFORM_CONTRACT });
 		cleanups.push(() => bus.deactivate());
 		breaker.failure(new Error('down'));
 		reports();
@@ -147,7 +148,7 @@ describe('pub/sub bus open hook when activation fails', () => {
 			const lines = reports();
 			const refuse = { on: true };
 			const { client } = refusingClient(refuse);
-			const bus = createPubSubBus(client);
+			const bus = createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT });
 			cleanups.push(() => bus.deactivate());
 			const platform = mockPlatform();
 			await bus.hooks.open({ id: 1 }, { platform });
@@ -167,7 +168,7 @@ describe('pub/sub bus open hook when activation fails', () => {
 			reports();
 			const refuse = { on: true };
 			const { client, subscribers } = refusingClient(refuse);
-			const bus = createPubSubBus(client);
+			const bus = createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT });
 			await bus.hooks.open({ id: 1 }, { platform: mockPlatform() });
 			await bus.deactivate();
 			await vi.advanceTimersByTimeAsync(120000);
@@ -186,7 +187,7 @@ describeUWS('pub/sub bus open hook through the real adapter when activation fail
 		const lines = reports();
 		const refuse = { on: true };
 		const { client } = refusingClient(refuse);
-		const bus = createPubSubBus(client);
+		const bus = createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT });
 		const server = await serve(bus);
 
 		const first = await connect(server.wsUrl);
@@ -228,7 +229,7 @@ describeUWS('pub/sub bus open hook through the real adapter when activation fail
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: RESET_MS });
 		cleanups.push(() => breaker.destroy());
 		const client = mockRedisClient('open-activation:');
-		const bus = createPubSubBus(client, { breaker });
+		const bus = createPubSubBus(client, { breaker, platformContract: TEST_PLATFORM_CONTRACT });
 		const server = await serve(bus);
 		breaker.failure(new Error('down'));
 

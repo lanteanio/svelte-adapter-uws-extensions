@@ -8,8 +8,9 @@
 // the caller's options untouched.
 
 import { describe, it, expect } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
-import { mockPlatform } from '../../src/testing/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { MULTI_WORKER_RUNTIME, carriedSeq, receivedSeq } from '../../src/shared/sequence-authority.js';
@@ -65,21 +66,22 @@ describe('carriedSeq and receivedSeq', () => {
 });
 
 const BUSES = [
-	['pubsub bus', (client) => createPubSubBus(client), async () => {},
+	['pubsub bus', (client, options) => createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT, ...options }), async () => {},
 		(client, envelope) => client.redis.publish('uws:pubsub', JSON.stringify(envelope))],
-	['sharded bus', (client) => createShardedBus(client), async (bus, topic) => { await bus.follow(topic); },
+	['sharded bus', (client, options) => createShardedBus(client, { platformContract: TEST_PLATFORM_CONTRACT, ...options }), async (bus, topic) => { await bus.follow(topic); },
 		(client, envelope) => client.redis.spublish('uws:sharded:chat', JSON.stringify(envelope))]
 ];
 
 // Each bus with and without a tracing provider: wrap() picks the traced or the
 // untraced publish paths once, from the platform it wraps.
 describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name + ', traced', ...rest, true]]))('the %s on a single worker', (_name, createBus, follow, inject, traced) => {
-	async function pair(prefix, makePlatform = mockPlatform) {
+	async function pair(prefix, makePlatform = mockPlatform, peerOptions = {}) {
 		const client = mockRedisClient(prefix);
 		const busA = createBus(client);
-		const busB = createBus(client);
+		const busB = createBus(client, peerOptions);
 		const a = makePlatform();
 		const b = makePlatform();
+		if (peerOptions.platformContract && !peerOptions.platformContract.members.publishBatched) delete b.publishBatched;
 		a.trace.enabled = traced;
 		b.trace.enabled = traced;
 		await busA.activate(a);
@@ -159,8 +161,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each([undefined, { compress: false }, { compress: true }])('keeps compression %j when a peer falls back from a batch to individual publishes', async options => {
-		const { b, wrapped, close } = await pair('batch-compression-fallback:');
-		b.publishBatched = undefined;
+		const { b, wrapped, close } = await pair('batch-compression-fallback:', mockPlatform, { platformContract: mockPlatformContractWithout('publishBatched') });
 		try {
 			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data: 1, options: { seq: false } }], options);
 			await until(() => b.published.length === 1);
@@ -182,9 +183,8 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each([false, true])('coalesces before relay filtering and shard routing (individual fallback=%s)', async fallback => {
-		const { a, b, busB, wrapped, close } = await pair('batch-coalesce:');
+		const { a, b, busB, wrapped, close } = await pair('batch-coalesce:', mockPlatform, fallback ? { platformContract: mockPlatformContractWithout('publishBatched') } : {});
 		await follow(busB, 'other');
-		if (fallback) b.publishBatched = undefined;
 		try {
 			wrapped.publishBatched([
 				{ topic: 'chat', event: 'msg', data: 0, coalesceKey: 'position' },

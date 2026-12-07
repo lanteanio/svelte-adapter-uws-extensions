@@ -25,6 +25,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -109,8 +110,8 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 			});
 			const senderClient = createBackendClient();
 			const channelPrefix = uniqueChannelPrefix('wire');
-			const sender = createShardedBus(senderClient, { channelPrefix });
-			const receiver = track(createShardedBus(client, { channelPrefix }));
+			const sender = createShardedBus(senderClient, { channelPrefix, platformContract: TEST_PLATFORM_CONTRACT });
+			const receiver = track(createShardedBus(client, { channelPrefix, platformContract: TEST_PLATFORM_CONTRACT }));
 			const members = isClusterBackend() ? client.redis.nodes('master') : [client.redis];
 			async function followerCount(topic) {
 				const counts = await Promise.all(members.map(node => node.pubsub('SHARDNUMSUB', channelPrefix + topic)));

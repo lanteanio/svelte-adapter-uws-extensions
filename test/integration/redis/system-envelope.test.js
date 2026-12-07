@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -20,7 +21,7 @@ describe('health controls through Redis and the native WebSocket transport', () 
 			mitigation: { source: 'local', custom: 'degraded' },
 			recovery: { source: 'local', custom: 'recovered' }
 		});
-		const bus = createPubSubBus(client, { channel, breaker, degradationPolicy });
+		const bus = createPubSubBus(client, { channel, breaker, degradationPolicy, platformContract: TEST_PLATFORM_CONTRACT });
 		let readyResolve, readyReject;
 		const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
 		let server, ws;

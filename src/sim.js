@@ -23,6 +23,7 @@ import {
 	resetRuntimeEnv as adapterResetRuntimeEnv, resetProcessEpoch, FIXED_EPOCH
 } from 'svelte-adapter-uws/sim';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv } from './shared/runtime.js';
 import { checkSubscriptionBookkeeping, checkRedisReplaySeqRegression, checkSharedStoreConvergence } from './shared/invariants.js';
 import { runSteadyState, faultClasses } from './shared/steadystate.js';
@@ -369,7 +370,7 @@ export async function runRedisSim(config = {}) {
 				server.platform.topicEpoch = (t) => plugins.replay.cachedEpoch(t);
 			}
 			const platform = server.platform;
-			const bus = createPubSubBus(sharedClient, { channel, systemChannel: false });
+			const bus = createPubSubBus(sharedClient, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT });
 			const wrapped = bus.wrap(platform);
 			await bus.activate(platform);
 			instancesArr.push({ id: i, app, server, bus, wrapped, plugins, clients: [] });
@@ -634,7 +635,7 @@ export async function runPgSim(config = {}) {
 				server.platform.topicEpoch = (t) => plugins.replay.cachedEpoch(t);
 			}
 			const platform = server.platform;
-			const bridge = createNotifyBridge(sharedClient, { channel, multiListener: 'all', autoReconnect: false });
+			const bridge = createNotifyBridge(sharedClient, { channel, multiListener: 'all', autoReconnect: false, platformContract: TEST_PLATFORM_CONTRACT });
 			await bridge.activate(platform);
 			instancesArr.push({ id: i, app, server, bridge, platform, plugins, clients: [] });
 		}

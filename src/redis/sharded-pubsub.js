@@ -37,6 +37,7 @@ import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
 import { createRelayQueue } from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
+import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -88,6 +89,7 @@ const GAP_SOURCE = 'redis-sharded-pubsub';
 
 /**
  * @typedef {Object} ShardedBusOptions
+ * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
  * @property {string} [channelPrefix='uws:sharded:'] - Prefix for sharded pub/sub channels.
  * @property {(topic: string) => string} [shardKey] - Map a topic to a shard label. The channel name is `channelPrefix + shardKey(topic)`. Default: identity (one channel per topic).
  * @property {{ subscribersOf(topic: string): number }} [subscribersAggregator] - Optional aggregator (typically from `redis/publish-rate`) wired with this bus's `localSubjects` as its `subjects` source. When present, `bus.subscribers(topic)` returns the cluster-wide count. When absent, `bus.subscribers(topic)` returns the local count only.
@@ -109,6 +111,7 @@ const validateOptions = defineOptions({
 	types: 'ShardedBusOptions in redis/sharded-pubsub.d.ts'
 }, {
 	channelPrefix: option.known,
+	platformContract: option.known,
 	shardKey: option.known,
 	subscribersAggregator: option.known,
 	maxEnvelopeBytes: option.known,
@@ -127,6 +130,7 @@ const validateOptions = defineOptions({
 export function createShardedBus(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
+	const receiving = resolvePlatformContract(options.platformContract, 'sharded bus', ['publish', 'subscribers']);
 	const channelPrefix = options.channelPrefix ?? 'uws:sharded:';
 	if (typeof channelPrefix !== 'string') {
 		throw new Error('sharded bus: channelPrefix must be a string');
@@ -375,7 +379,7 @@ export function createShardedBus(client, options = {}) {
 		gapEverywhere = false;
 		const channels = new Set(gapChannels);
 		gapChannels.clear();
-		if ((!everywhere && channels.size === 0) || typeof platform.subscribers !== 'function') return;
+		if (!everywhere && channels.size === 0) return;
 		const topics = [...followCounts.keys()];
 		let skipped = 0;
 		for (let i = 0; i < topics.length; i++) {
@@ -498,7 +502,7 @@ export function createShardedBus(client, options = {}) {
 			// the value goes out as a plain publish: every subscriber still gets
 			// it, as the wire branch below falls back to JSON. Unsequenced, like the
 			// coalesced send it stands in for.
-			if (typeof platform.sendCoalesced !== 'function' || typeof platform.forEachSubscriber !== 'function') {
+			if (!receiving.coalesced) {
 				platform.publish(parsed.topic, parsed.event, parsed.data, UNSEQUENCED_DELIVERY);
 				return;
 			}
@@ -523,7 +527,7 @@ export function createShardedBus(client, options = {}) {
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc({ topic: mt(parsed.topic) });
 			const codec = wireCodecs.codecs.get(parsed.capability);
-			if (codec && typeof platform.publishWire === 'function') {
+			if (codec && receiving.publishWire) {
 				wireCodecs.receiving(platform, parsed.topic);
 				platform.publishWire(parsed.topic, parsed.event, parsed.data, codec,
 					receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined));
@@ -552,7 +556,7 @@ export function createShardedBus(client, options = {}) {
 			if (local.length === 0) return;
 			// A peer's platform batched these; this one may not have the batched
 			// lane, and then each message goes out on its own.
-			if (typeof platform.publishBatched === 'function') {
+			if (receiving.batch) {
 				platform.publishBatched(local, parsed.compress === true ? { compress: true } : undefined);
 			} else {
 				for (let i = 0; i < local.length; i++) {
@@ -1251,6 +1255,7 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	async function activate(platform) {
+		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
 		startDashboard();
 		activePlatform = platform;
 		activeTracing = traceEnabled(platform);

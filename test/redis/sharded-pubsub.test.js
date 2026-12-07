@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 
@@ -359,7 +359,7 @@ describe('redis sharded bus', () => {
 
 		it('cross-instance: a receiver without publishBatched publishes each batched message on its own', async () => {
 			const busA = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
-			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
+			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0], platformContract: mockPlatformContractWithout('publishBatched') });
 			const platformA = mockPlatform();
 			const platformB = mockPlatform();
 			delete platformB.publishBatched;
@@ -386,7 +386,7 @@ describe('redis sharded bus', () => {
 
 		it.each(['sendCoalesced', 'forEachSubscriber'])('cross-instance: a receiver without %s publishes the coalesced value', async (missing) => {
 			const busA = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
-			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
+			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0], platformContract: mockPlatformContractWithout(missing) });
 			const platformA = mockPlatform();
 			const platformB = mockPlatform();
 			delete platformB[missing];
@@ -1574,7 +1574,7 @@ describe('redis sharded bus delivery across a reactivation', () => {
 
 	it('publishes the rest of a batch envelope to the platform it arrived on', async () => {
 		const client = mockRedisClient();
-		const bus = createShardedBus(client);
+		const bus = createShardedBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
 		const first = mockPlatform();
 		const next = mockPlatform();
 		delete first.publishBatched;

@@ -13,6 +13,7 @@
 
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import { onPgShutdown } from './_client-lifecycle.js';
+import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { pgFailure } from './_breaker.js';
 import { createNotifyGaps } from './_notify-gaps.js';
@@ -34,6 +35,7 @@ import { defineOptions, option } from '../shared/options.js';
 
 /**
  * @typedef {Object} NotifyBridgeOptions
+ * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
  * @property {string} channel - Postgres LISTEN channel name (required)
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
@@ -118,6 +120,7 @@ const validateOptions = defineOptions({
 	types: 'NotifyBridgeOptions in postgres/notify.d.ts'
 }, {
 	channel: option.known,
+	platformContract: option.known,
 	parse: option.known,
 	gapTopics: option.known,
 	autoReconnect: option.boolean,
@@ -136,6 +139,7 @@ export function createNotifyBridge(client, options) {
 		throw new Error('notify bridge: channel must be a non-empty string');
 	}
 	options = validateOptions(options);
+	const platformCaps = resolvePlatformContract(options.platformContract, 'notify bridge', ['publish']);
 
 	const channel = options.channel;
 	// Validate the channel name against the same `[a-zA-Z_][a-zA-Z0-9_]*`
@@ -576,6 +580,7 @@ export function createNotifyBridge(client, options) {
 
 	return {
 		async activate(platform) {
+			if (platform !== activePlatform || !platform) platformCaps.assertWorker(platform);
 			if (deactivating) await deactivating;
 			startDashboard();
 			if (active && activePlatform !== platform) gaps.clear();

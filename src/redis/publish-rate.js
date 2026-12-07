@@ -34,6 +34,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber, closeConnection } from '../shared/redis-subscriber.js';
+import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { operationError } from '../shared/errors.js';
 import { registerAdmissionRate } from '../shared/_publish-rate-admission.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
@@ -46,6 +47,7 @@ import { defineOptions, option, timerCeiling } from '../shared/options.js';
 
 /**
  * @typedef {Object} PublishRateAggregatorOptions
+ * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
  * @property {string} [channel='uws:pressure:rates'] - Redis pub/sub channel for slice broadcasts.
  * @property {number} [publishInterval=5000] - How often this instance broadcasts its slice (ms).
  * @property {number} [staleAfter=12000] - Drop a remote instance's slice from the merge if no fresher one arrives within this window (ms). Should be at least 2x `publishInterval` to tolerate a missed beat.
@@ -76,6 +78,7 @@ const validateOptions = defineOptions({
 }, {
 	// Compared with the string channel ioredis delivers.
 	channel: option.string,
+	platformContract: option.known,
 	publishInterval: timerCeiling(),
 	staleAfter: option.known,
 	topN: option.known,
@@ -88,6 +91,7 @@ const validateOptions = defineOptions({
 export function createPublishRateAggregator(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
+	const platformCaps = resolvePlatformContract(options.platformContract, 'publish-rate', [['pressure', 'object']]);
 	if (!client || !client.redis) {
 		throw new Error('publish-rate: client (from createRedisClient) is required');
 	}
@@ -252,6 +256,7 @@ export function createPublishRateAggregator(client, options = {}) {
 	}
 
 	async function activate(platform) {
+		if (platform !== activePlatform || !platform) platformCaps.assertWorker(platform);
 		if (activated || activation) {
 			activePlatform = platform || activePlatform;
 			if (activation) return activation;

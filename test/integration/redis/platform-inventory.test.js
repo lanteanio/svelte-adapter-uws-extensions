@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
+import { PLATFORM_MEMBERS, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -14,8 +14,8 @@ describe('published Platform capabilities through native Redis wrappers', () => 
 		const channel = 'platform_' + randomUUID();
 		const topic = 'application';
 		const create = () => kind === 'classic'
-			? createPubSubBus(client, { channel, systemChannel: false })
-			: createShardedBus(client, { channelPrefix: channel + ':' });
+			? createPubSubBus(client, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT })
+			: createShardedBus(client, { channelPrefix: channel + ':', platformContract: TEST_PLATFORM_CONTRACT });
 		const buses = [create(), create()];
 		const servers = [];
 		let nativeSocket, socket;

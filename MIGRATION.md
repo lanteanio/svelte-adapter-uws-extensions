@@ -18,6 +18,12 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Platform capability contracts during activation
+
+**Symptom:** `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, or `createPublishRateAggregator` rejects `activate(platform)` with `TypeError` (`code: 'PLATFORM_ACTIVATION_FAILED'`) before opening its subscriber or `LISTEN` connection when given an incomplete uWS platform, a `createTestServer` platform without `TEST_PLATFORM_CONTRACT`, or an alternate adapter platform without its declared contract.
+
+**Action:** Production uWS platforms work with no configuration change (default `PLATFORM_CONTRACT`). Under `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract` to the factory. For `svelte-adapter-bunserve` or another adapter, pass that adapter's declared contract.
+
 ## Redis authentication during startup
 
 **Symptom:** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.

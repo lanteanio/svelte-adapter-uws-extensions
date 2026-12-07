@@ -13,6 +13,7 @@ import { afterEach, expect, it } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
 const cleanups = [];
@@ -49,7 +50,9 @@ for (const [name, factory, source] of [
 		};
 
 		const channel = 'inttest-gap:' + name.replace('/', '') + ':' + Date.now();
-		const options = { channel, channelPrefix: channel + ':' };
+		const options = name === 'sharded'
+			? { channelPrefix: channel + ':', platformContract: TEST_PLATFORM_CONTRACT }
+			: { channel, platformContract: TEST_PLATFORM_CONTRACT };
 		const client = createBackendClient();
 		cleanups.push(() => client.quit());
 		const bus = factory(client, options);

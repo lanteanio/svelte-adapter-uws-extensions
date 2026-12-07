@@ -1,4 +1,5 @@
 import type { Platform } from 'svelte-adapter-uws';
+import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -10,6 +11,8 @@ export interface ClusterSubject {
 }
 
 export interface PublishRateAggregatorOptions {
+	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
+	platformContract?: PlatformContract;
 	/**
 	 * Redis pub/sub channel for slice broadcasts.
 	 * @default 'uws:pressure:rates'

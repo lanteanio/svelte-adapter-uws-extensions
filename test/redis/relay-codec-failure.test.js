@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -36,13 +37,13 @@ function sharedCodec(encode) {
 
 const buses = {
 	pubsub: {
-		create: (redis) => createPubSubBus(redis),
+		create: (redis) => createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT }),
 		follow: async () => {},
 		id: EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_CODEC_FAILED,
 		event: 'redis.pubsub.relay.codec.failed'
 	},
 	sharded: {
-		create: (redis) => createShardedBus(redis),
+		create: (redis) => createShardedBus(redis, { platformContract: TEST_PLATFORM_CONTRACT }),
 		follow: (bus) => bus.follow(TOPIC),
 		id: EXTENSIONS_ERROR_IDS.SHARDED_RELAY_CODEC_FAILED,
 		event: 'redis.sharded-pubsub.relay.codec.failed'

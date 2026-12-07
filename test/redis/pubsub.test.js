@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createMetrics } from '../../src/prometheus/index.js';
@@ -291,6 +291,7 @@ describe('redis pubsub bus', () => {
 		});
 
 		it('receiver publishes each batched message on its own when the platform has no publishBatched', async () => {
+			bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
 			delete platform.publishBatched;
 			await bus.activate(platform);
 			platform.reset();
@@ -378,6 +379,7 @@ describe('redis pubsub bus', () => {
 		});
 
 		it.each(['sendCoalesced', 'forEachSubscriber'])('receiver publishes an inbound coalesced value when the platform has no %s', async (missing) => {
+			bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout(missing) });
 			delete platform[missing];
 			await bus.activate(platform);
 			platform.reset();
@@ -2234,7 +2236,7 @@ describe('redis pubsub delivery across a reactivation', () => {
 	it('publishes the rest of a batch envelope to the platform it arrived on', async () => {
 		const client = mockRedisClient();
 		const deliver = trackSubscribers(client);
-		const bus = createPubSubBus(client);
+		const bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
 		const first = mockPlatform();
 		const next = mockPlatform();
 		delete first.publishBatched;

@@ -2,6 +2,7 @@ import { createServer } from 'node:net';
 import Redis from 'ioredis';
 import { describe, it, expect, vi } from 'vitest';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
 
 function encode(value) {
 	if (Array.isArray(value)) return '*' + value.length + '\r\n' + value.map(encode).join('');
@@ -95,16 +96,15 @@ describe.each([
 		let nextActivation;
 		let delivered;
 		const received = new Promise((resolve) => { delivered = resolve; });
-		const current = {
-			publish(_topic, _event, data) { seen.push({ platform: 'new', data }); }
-		};
-		const replaced = {
-			publish(_topic, _event, data) {
-				seen.push({ platform: 'old', data });
-				void bus.deactivate();
-				nextActivation = bus.activate(current);
-				delivered();
-			}
+		const current = mockPlatform();
+		current.publish = (_topic, _event, data) => { seen.push({ platform: 'new', data }); return true; };
+		const replaced = mockPlatform();
+		replaced.publish = (_topic, _event, data) => {
+			seen.push({ platform: 'old', data });
+			void bus.deactivate();
+			nextActivation = bus.activate(current);
+			delivered();
+			return true;
 		};
 		try {
 			await bus.activate(replaced);

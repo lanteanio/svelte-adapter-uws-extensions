@@ -4,6 +4,7 @@
 // every connection for as long as activation fails. `init` runs once at
 // startup and activates the bus for every connection after it.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 
@@ -69,7 +70,7 @@ function probedBus(refuse) {
 		probes.count++;
 		return refuse.on ? Promise.reject(new Error('INFO refused')) : info(...args);
 	};
-	const bus = createShardedBus(client);
+	const bus = createShardedBus(client, { platformContract: TEST_PLATFORM_CONTRACT });
 	cleanups.push(() => bus.deactivate());
 	return { client, bus, probes };
 }
