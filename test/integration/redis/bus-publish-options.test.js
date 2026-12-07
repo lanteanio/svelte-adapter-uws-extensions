@@ -1,9 +1,18 @@
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
+import { PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+
+const FALLBACK_CONTRACT = {
+	...PLATFORM_CONTRACT,
+	adapter: 'custom-fallback-adapter',
+	members: Object.fromEntries(
+		Object.entries(PLATFORM_CONTRACT.members).filter(([name]) => name !== 'publishBatched')
+	)
+};
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check) {
@@ -17,10 +26,10 @@ async function until(check) {
 const cases = ['pubsub', 'sharded'].filter(kind => kind !== 'sharded' || shardedPubsub).flatMap(kind => [false, true].flatMap(traced => [false, true].map(fallback => [kind, traced, fallback])));
 it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=%s)', async (kind, traced, fallback) => {
 	const client = createBackendClient({ keyPrefix: 'inttest-bus-options:' });
-	const create = kind === 'pubsub'
-		? () => createPubSubBus(client, { channel: client.key('bus:') })
-		: () => createShardedBus(client, { channelPrefix: client.key('sharded:') });
-	const a = create(), b = create();
+	const create = (extra = {}) => (kind === 'pubsub'
+		? createPubSubBus(client, { channel: client.key('bus:'), ...extra })
+		: createShardedBus(client, { channelPrefix: client.key('sharded:'), ...extra }));
+	const a = create(), b = create(fallback ? { platformContract: FALLBACK_CONTRACT } : {});
 	const local = mockPlatform(), remote = mockPlatform();
 	local.trace.enabled = traced;
 	remote.trace.enabled = traced;
