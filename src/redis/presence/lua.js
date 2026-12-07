@@ -8,6 +8,8 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lua
  */
 
+import { LEASE_HELPERS } from './lease.js';
+
 // Cold-path identity comparison ignores object insertion order. Durable fields
 // and timestamps deliberately do not participate in the legacy-writer fence.
 const IDENTITY_HELPERS = `
@@ -41,7 +43,8 @@ end
  * Reserve membership and an identity generation. The public roster contains
  * committed identities only; private metadata never enters the UPDATE path.
  * KEYS: membership hash, topic hash, private pending hash, all on {topic}.
- * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token.
+ * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token,
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
  * Tokenless callers retain the legacy immediate-write behavior.
  * Returns {firstInstance, previousEntry, reserved, generation, incarnation, fallback}.
  */
@@ -77,9 +80,17 @@ if reserved then
   version = (tonumber(metadata.version) or 0) + 1
   metadata.version, metadata.ts, metadata.token = version, ts, token
 end
+local pendingTTL = ARGV[7] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
-redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, user)
-redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
+redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
+if ARGV[7] == '1' then
+  local topicTTL = redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1]
+  if topicTTL ~= -2 then
+    redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
+  end
+else
+  redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
+end
 return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.epoch, not value and 1 or 0}
 `;
 
@@ -89,7 +100,8 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
  * that changes public identity remains authoritative. Returns {entry, created, authority};
  * the created token makes a lost-reply retry report the same first promotion.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, token,
- * incarnation, generation, selected JSON, timestamp, field TTL.
+ * incarnation, generation, selected JSON, timestamp, field TTL,
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
  */
 export const FINALIZE_JOIN_SCRIPT = `
 -- PRESENCE_FINALIZE
@@ -111,10 +123,12 @@ if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   if not value then metadata.createdToken = token end
   metadata.data, metadata.committedVersion, metadata.committedToken = incoming.data, version, token
   raw = cjson.encode(incoming)
+  local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
+  local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
   redis.call('HSET', topicKey, user, raw)
-  redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
+  redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
-  redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, user)
+  redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
 end
 return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or ''} or false
 `;
@@ -124,17 +138,21 @@ return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committ
  * or has never been visible, so compensation never rewrites it. Private state
  * expires per user even when unrelated users keep the topic active.
  * Returns {currentOrRemovedEntry, ownCommittedToken, removedVisibleEntry}.
- * KEYS: membership, topic, pending hashes. ARGV: instance, user, token, remove, TTL.
+ * KEYS: membership, topic, pending hashes, optional lease witness hash (KEYS[4]).
+ * ARGV: instance, user, token, remove, TTL.
  */
 export const ROLLBACK_JOIN_SCRIPT = `
 -- PRESENCE_ROLLBACK
+${LEASE_HELPERS}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local instance, user, token = ARGV[1], ARGV[2], ARGV[3]
 if ARGV[4] == '1' and redis.call('HGET', userKey, instance) == token then redis.call('HDEL', userKey, instance) end
-if #redis.call('HKEYS', userKey) == 0 then
+local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, pendingKey, user) or #redis.call('HKEYS', userKey)
+if remaining == 0 then
   local removed = redis.call('HGET', topicKey, user)
   redis.call('HDEL', topicKey, user)
   redis.call('HDEL', pendingKey, user)
+  if removed and KEYS[4] then redis.call('DEL', KEYS[4]) end
   return {removed or false, 0, removed and 1 or 0}
 end
 local raw = redis.call('HGET', topicKey, user)
@@ -152,7 +170,8 @@ return {raw or false, committed and 1 or 0, 0}
  * Membership and pending join generations remain untouched. A reserved join can
  * still finalize after this write; a committed peer identity prevents the write.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, expected identity,
- * selected identity, timestamp, field TTL, expected authority, new authority.
+ * selected identity, timestamp, field TTL, expected authority, new authority,
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
  * Returns {writtenEntry, authority}, or false.
  */
 export const RESTORE_IDENTITY_SCRIPT = `
@@ -169,11 +188,13 @@ if not sameIdentity(metadata.data, value.data) then return false end
 value.data = cjson.decode(ARGV[4])
 value.ts = math.max(tonumber(value.ts) or 0, tonumber(ARGV[5]))
 local raw = cjson.encode(value)
+local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
+local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
 redis.call('HSET', topicKey, user, raw)
-redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
+redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
 metadata.data, metadata.committedToken = value.data, ARGV[8]
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
-redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, user)
+redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
 return {raw, ARGV[8]}
 `;
 
@@ -185,17 +206,20 @@ return {raw, ARGV[8]}
  * KEYS[1] = userHashKey  (presence:user:{topic}:{userKey})
  * KEYS[2] = topicHashKey (presence:topic:{topic})
  * KEYS[3] = pendingHashKey (presence:pending:{topic})
- * ARGV[1] = instanceId
+ * KEYS[4] = optional leaseHashKey (presence:grace:{topic}:{userKey}, when grace > 0)
+ * ARGV[1] = instanceId (or generation-specific owner when grace > 0)
  * ARGV[2] = userKey
  * ARGV[3] = optional event channel for the leave broadcast
  * ARGV[4] = optional leave event envelope, published on ARGV[3] when the
- *           committed public row is removed
+ *           committed public row is removed (or a retired hold announces departure)
+ * ARGV[5] = optional retire flag ('1' retires all held leases on intentional leave)
+ * ARGV[6] = optional prior local held owner retired alongside this leave
  *
  * Returns 1 if this instance was the last one presenting this user on the
  * topic -> the per-topic hash entry is removed and the leave event, when
  * given, is published to peers in the same atomic step. Returns 0 if another
  * instance still has the user (no broadcast, per-topic hash unchanged), or if
- * no committed public row existed.
+ * no committed public row or retired hold existed.
  *
  * Publishing from the script means peers learn of the leave as soon as Redis
  * runs it, even when the leaving instance stops before reading the reply.
@@ -209,17 +233,31 @@ return {raw, ARGV[8]}
  */
 export const LEAVE_SCRIPT = `
 -- PRESENCE_LEAVE
+${LEASE_HELPERS}
 local userKey = KEYS[1]
 local topicKey = KEYS[2]
 local instanceId = ARGV[1]
 local userKeyStr = ARGV[2]
 
-redis.call('HDEL', userKey, instanceId)
-if #redis.call('HKEYS', userKey) == 0 then
+local removedOwner = redis.call('HDEL', userKey, instanceId)
+local hadHold = false
+if KEYS[4] then
+  if ARGV[6] and ARGV[6] ~= '' then
+    local hadGrace = eraseHold(userKey, KEYS[4], ARGV[6]) == 1
+    local hadPrior = redis.call('HDEL', userKey, ARGV[6]) == 1
+    hadHold = hadGrace or hadPrior
+  end
+  if removedOwner == 0 and not hadHold then return 0 end
+  if ARGV[5] == '1' and eraseHolds(userKey, KEYS[4]) == 1 then hadHold = true end
+end
+local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, KEYS[3], userKeyStr) or #redis.call('HKEYS', userKey)
+if remaining == 0 then
   local removed = redis.call('HDEL', topicKey, userKeyStr)
   if KEYS[3] then redis.call('HDEL', KEYS[3], userKeyStr) end
-  if removed == 1 and ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
-  return removed
+  local announce = removed == 1 or hadHold
+  if announce and KEYS[4] then redis.call('DEL', KEYS[4]) end
+  if announce and ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
+  return announce and 1 or 0
 end
 return 0
 `;
@@ -239,6 +277,7 @@ return 0
  *           join cannot overwrite the merged value)
  * ARGV[4] = ttlMs (numeric, for HPEXPIRE - HSET clears the field TTL so it is
  *           re-armed in the same atomic block, matching JOIN_SCRIPT)
+ * ARGV[5] = optional preserveLease ('1' to preserve a longer held roster TTL)
  *
  * Returns 1 if the merge was applied, 0 if the user is not present on the
  * topic (already left, or never joined) - the durable value is dropped, which
@@ -266,8 +305,9 @@ if not okd or type(durable) ~= 'table' then return 0 end
 if type(parsed.fields) ~= 'table' then parsed.fields = {} end
 for k, v in pairs(durable) do parsed.fields[k] = v end
 parsed.ts = newTs
+local topicTTL = ARGV[5] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
 redis.call('HSET', topicKey, userKey, cjson.encode(parsed))
-redis.call('HPEXPIRE', topicKey, ttlMs, 'FIELDS', 1, userKey)
+redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
 return 1
 `;
 

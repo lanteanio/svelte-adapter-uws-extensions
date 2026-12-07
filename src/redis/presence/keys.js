@@ -20,6 +20,7 @@
  * @returns {{
  *   topicHashKey: (topic: string) => string,
  *   pendingHashKey: (topic: string) => string,
+ *   leaseHashKey: (topic: string, userKey: string) => string,
  *   userHashKey: (topic: string, userKey: string) => string,
  *   eventChannel: (topic: string) => string
  * }}
@@ -41,9 +42,14 @@ export function makeKeys(client) {
 		return client.key('presence:pending:{' + topic + '}');
 	}
 
+	// Lease witness hash for held grace generations. Shares the {topic} slot.
+	function leaseHashKey(topic, userKey) {
+		return client.key('presence:grace:{' + topic + '}:' + userKey);
+	}
+
 	function eventChannel(topic) {
 		return client.key('presence:events:' + topic);
 	}
 
-	return { topicHashKey, userHashKey, pendingHashKey, eventChannel };
+	return { topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel };
 }

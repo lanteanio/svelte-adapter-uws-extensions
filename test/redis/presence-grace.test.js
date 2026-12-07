@@ -246,6 +246,400 @@ describe('presence grace', () => {
 		expect(c.a.releaseHeld('room', '__conn:user:__conn:user:__conn:1')).toBe(false);
 		expect((await c.b.list('room')).map((entry) => entry.id).filter((id) => id.startsWith('__conn:'))).toEqual([]);
 	});
+
+	it('retires a cross-node hold on peer reconnect so a willful close on the peer leaves immediately', async () => {
+		const c = await cluster({ grace: 10000, heartbeat: 500 });
+		const dropped = mockWs({ id: 'alice' });
+		await c.a.join(dropped, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(dropped, { platform: c.pa, code: 1006 });
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+
+		await vi.advanceTimersByTimeAsync(1000);
+		const resumed = mockWs({ id: 'alice' });
+		await c.b.join(resumed, 'room', c.pb);
+		expect(aliceDiffs(c)).toEqual([]);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+		expect(await c.client.redis.hkeys(c.client.key('presence:user:{room}:alice'))).toHaveLength(1);
+
+		await c.b.hooks.close(resumed, { platform: c.pb, code: LEAVE_CLOSE_CODE });
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await listed(c.a)).toBe(false);
+		expect(await listed(c.b)).toBe(false);
+
+		reset(c);
+		await vi.advanceTimersByTimeAsync(15000);
+		expect(aliceDiffs(c)).toEqual([]);
+		const heartbeatsA = c.pa.published.filter((frame) => frame.event === 'heartbeat');
+		expect(heartbeatsA.length).toBeGreaterThan(0);
+		expect(heartbeatsA.some((frame) => 'alice' in frame.data)).toBe(false);
+	});
+
+	it('does not resurrect or overwrite a peer-resumed member from the original worker heartbeat', async () => {
+		const c = await cluster({ grace: 10000, heartbeat: 400, select: (u) => ({ id: u.id, name: u.name }) });
+		const dropped = mockWs({ id: 'alice', name: 'Old' });
+		await c.a.join(dropped, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(dropped, { platform: c.pa, code: 1006 });
+		const resumed = mockWs({ id: 'alice', name: 'New' });
+		await c.b.join(resumed, 'room', c.pb);
+		reset(c);
+
+		await vi.advanceTimersByTimeAsync(1000);
+		const heartbeatsA = c.pa.published.filter((frame) => frame.event === 'heartbeat');
+		expect(heartbeatsA.length).toBeGreaterThan(0);
+		expect(heartbeatsA.some((frame) => 'alice' in frame.data)).toBe(false);
+		const heartbeatsB = c.pb.published.filter((frame) => frame.event === 'heartbeat');
+		expect(heartbeatsB.some((frame) => frame.data.alice?.name === 'New')).toBe(true);
+	});
+
+	it('expires a held member on Redis at grace without heartbeat renewal when the holding worker stops', async () => {
+		const c = await cluster({ ttl: 90, grace: 2000, heartbeat: 500 });
+		const alice = mockWs({ id: 'alice' });
+		await c.a.join(alice, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
+		// Simulate the disconnecting worker crashing before its grace timer runs.
+		c.a.destroy();
+
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await listed(c.b)).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(await listed(c.b)).toBe(false);
+	});
+
+	it('lets a peer take back a held member after the holding worker stops', async () => {
+		const c = await cluster({ ttl: 90, grace: 3000, heartbeat: 500 });
+		const alice = mockWs({ id: 'alice' });
+		await c.a.join(alice, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
+		c.a.destroy();
+
+		await vi.advanceTimersByTimeAsync(1000);
+		await c.b.join(mockWs({ id: 'alice' }), 'room', c.pb);
+		expect(aliceDiffs({ a: { flushDiffs() {} }, b: c.b, pa: c.pa, pb: c.pb })).toEqual([]);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(await listed(c.b)).toBe(true);
+	});
+
+	it('preserves a longer grace TTL across durable updates on another worker', async () => {
+		const c = await cluster({ ttl: 1, grace: 4000, heartbeat: 300 });
+		const wsA = mockWs({ id: 'alice' });
+		const wsB = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		await c.b.join(wsB, 'room', c.pb);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		await c.b.update(wsB, 'room', { status: 'busy' }, c.pb);
+		// Worker B stops without closing gracefully; Worker A's grace TTL must remain intact.
+		c.b.destroy();
+
+		await vi.advanceTimersByTimeAsync(2500);
+		const entries = await c.a.list('room');
+		expect(entries).toContainEqual({ id: 'alice', status: 'busy' });
+	});
+
+	it('restores the held grace TTL when a reconnecting join rolls back before committing', async () => {
+		const c = await cluster({ ttl: 90, grace: 2000, heartbeat: 500 });
+		const wsA = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		c.a.destroy();
+
+		const aborted = mockWs({ id: 'alice' });
+		vi.spyOn(c.client.redis, 'hgetall').mockRejectedValueOnce(new Error('snapshot failed'));
+		await expect(c.b.join(aborted, 'room', c.pb)).rejects.toThrow('snapshot failed');
+
+		// Rollback must preserve the held member AND restore its remaining grace TTL (not 90s).
+		expect(await listed(c.b)).toBe(true);
+		const topicTtl = await c.client.redis.hpttl(c.client.key('presence:topic:{room}'), 'FIELDS', 1, 'alice');
+		expect(topicTtl[0]).toBeGreaterThan(0);
+		expect(topicTtl[0]).toBeLessThanOrEqual(2000);
+
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(await listed(c.b)).toBe(false);
+	});
+
+	it('announces leave exactly once when two workers hold and expire the same member together', async () => {
+		const c = await cluster({ grace: 2000, heartbeat: 500 });
+		const wsA = mockWs({ id: 'alice' });
+		const wsB = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		await c.b.join(wsB, 'room', c.pb);
+		reset(c);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		await c.b.hooks.close(wsB, { platform: c.pb, code: 1006 });
+		await vi.advanceTimersByTimeAsync(2500);
+
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await listed(c.b)).toBe(false);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+	});
+
+	it('serializes a same-instance reconnect behind an in-flight hold write and cleans up failed holds', async () => {
+		const c = await cluster({ grace: 5000, heartbeat: 500 });
+		const first = mockWs({ id: 'alice' });
+		await c.a.join(first, 'room', c.pa);
+		reset(c);
+
+		const origPipe = c.client.redis.pipeline.bind(c.client.redis);
+		let releaseHoldWrite;
+		const holdBlocked = new Promise((resolve) => { releaseHoldWrite = resolve; });
+		let interceptNext = true;
+		c.client.redis.pipeline = () => {
+			const pipe = origPipe();
+			if (!interceptNext) return pipe;
+			interceptNext = false;
+			const origExec = pipe.exec.bind(pipe);
+			pipe.exec = async () => {
+				await holdBlocked;
+				return origExec();
+			};
+			return pipe;
+		};
+
+		const closePromise = c.a.hooks.close(first, { platform: c.pa, code: 1006 });
+		const second = mockWs({ id: 'alice' });
+		const joinPromise = c.a.join(second, 'room', c.pa);
+		releaseHoldWrite();
+		await Promise.all([closePromise, joinPromise]);
+		c.client.redis.pipeline = origPipe;
+
+		expect(aliceDiffs(c)).toEqual([]);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+		expect(await c.client.redis.hkeys(c.client.key('presence:user:{room}:alice'))).toHaveLength(1);
+
+		await c.a.hooks.close(second, { platform: c.pa, code: LEAVE_CLOSE_CODE });
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await listed(c.b)).toBe(false);
+	});
+
+	it('cleans up an orphaned live generation when a hold write fails before same-instance reconnect', async () => {
+		const c = await cluster({ grace: 5000, heartbeat: 500 });
+		const first = mockWs({ id: 'alice' });
+		await c.a.join(first, 'room', c.pa);
+		reset(c);
+
+		const origPipe = c.client.redis.pipeline.bind(c.client.redis);
+		let failOnce = true;
+		c.client.redis.pipeline = () => {
+			const pipe = origPipe();
+			if (!failOnce) return pipe;
+			failOnce = false;
+			pipe.exec = async () => [[new Error('transient'), undefined]];
+			return pipe;
+		};
+		await c.a.hooks.close(first, { platform: c.pa, code: 1006 });
+		c.client.redis.pipeline = origPipe;
+
+		const second = mockWs({ id: 'alice' });
+		await c.a.join(second, 'room', c.pa);
+		expect(await c.client.redis.hkeys(c.client.key('presence:user:{room}:alice'))).toHaveLength(1);
+
+		await c.a.hooks.close(second, { platform: c.pa, code: LEAVE_CLOSE_CODE });
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await listed(c.b)).toBe(false);
+	});
+
+	it('erases lingering grace witness keys in purgeUser even after the roster entry expired', async () => {
+		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const alice = mockWs({ id: 'alice' });
+		await c.a.join(alice, 'room', c.pa);
+		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
+		c.a.destroy();
+
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(await listed(c.b)).toBe(false);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+
+		expect(await c.b.purgeUser(null, 'alice')).toBe(1);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+	});
+
+	it('preserves a pending grace witness across a rolled-back uncommitted peer join after Redis expiry', async () => {
+		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const wsA = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		// Advance mock Redis server time past grace WITHOUT firing JS timers yet (simulating a delayed timer).
+		vi.setSystemTime(Date.now() + 1500);
+		expect(await listed(c.b)).toBe(false);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+
+		// Peer B starts an uncommitted join that rolls back before writing topicKey.
+		vi.spyOn(c.client.redis, 'hgetall').mockRejectedValueOnce(new Error('snapshot failed'));
+		await expect(c.b.join(mockWs({ id: 'alice' }), 'room', c.pb)).rejects.toThrow('snapshot failed');
+
+		// Worker A's witness must survive so Worker A's late timer still announces the final leave once.
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+	});
+
+	it('announces leave once when a willful close on an uncommitted peer join retires an expired grace witness', async () => {
+		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const wsA = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		vi.setSystemTime(Date.now() + 1500);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+
+		const wsB = mockWs({ id: 'alice' });
+		const origHgetall = c.client.redis.hgetall.bind(c.client.redis);
+		let closed = false;
+		c.client.redis.hgetall = async (...args) => {
+			if (!closed) {
+				closed = true;
+				await c.b.hooks.close(wsB, { platform: c.pb, code: LEAVE_CLOSE_CODE });
+			}
+			return origHgetall(...args);
+		};
+		await expect(c.b.join(wsB, 'room', c.pb)).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		c.client.redis.hgetall = origHgetall;
+
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		reset(c);
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(aliceDiffs(c)).toEqual([]);
+	});
+
+	it('preserves a pending grace witness on a non-retiring close of an uncommitted peer join after expiry', async () => {
+		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const wsA = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		reset(c);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		vi.setSystemTime(Date.now() + 1500);
+
+		const wsB = mockWs({ id: 'alice' });
+		const origHgetall = c.client.redis.hgetall.bind(c.client.redis);
+		let closed = false;
+		c.client.redis.hgetall = async (...args) => {
+			if (!closed) {
+				closed = true;
+				await c.b.hooks.close(wsB, { platform: c.pb, code: 1006 });
+			}
+			return origHgetall(...args);
+		};
+		await expect(c.b.join(wsB, 'room', c.pb)).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		c.client.redis.hgetall = origHgetall;
+
+		expect(aliceDiffs(c)).toEqual([]);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+	});
+
+	it('does not double-count an in-flight same-instance reconnect against maxConnections', async () => {
+		vi.useFakeTimers();
+		const client = mockRedisClient();
+		const opts = { binary: false, heartbeat: 1000, grace: 5000, maxConnections: 2, select: (u) => ({ id: u.id }) };
+		const a = createPresence(client, opts);
+		const b = createPresence(client, opts);
+		trackers.push(a, b);
+		const pa = mockPlatform(), pb = mockPlatform();
+		await b.join(mockWs({ id: 'observer' }), 'room', pb);
+
+		const ws1 = mockWs({ id: 'alice' });
+		await a.join(ws1, 'room', pa);
+		await a.hooks.close(ws1, { platform: pa, code: 1006 });
+		reset({ a, b, pa, pb });
+
+		// Pause alice's reconnect before JOIN_SCRIPT runs while bob joins under maxConnections: 2.
+		const origInfo = client.redis.info.bind(client.redis);
+		let releaseInfo;
+		const infoGate = new Promise((resolve) => { releaseInfo = resolve; });
+		const origHgetall = client.redis.hgetall.bind(client.redis);
+		let pauseFirst = true;
+		client.redis.hgetall = async (...args) => {
+			if (pauseFirst) {
+				pauseFirst = false;
+				await infoGate;
+			}
+			return origHgetall(...args);
+		};
+
+		const ws2 = mockWs({ id: 'alice' });
+		const aliceRejoin = a.join(ws2, 'room', pa);
+		const bobJoin = a.join(mockWs({ id: 'bob' }), 'room', pa);
+		releaseInfo();
+		await Promise.all([aliceRejoin, bobJoin]);
+		client.redis.hgetall = origHgetall;
+		client.redis.info = origInfo;
+
+		expect(aliceDiffs({ a, b, pa, pb })).toEqual([]);
+		expect((await b.list('room')).map((e) => e.id).sort()).toEqual(['alice', 'bob', 'observer']);
+	});
+
+	it('releases the local hold when a reconnect aborts right after RESUME_MEMBERSHIP_SCRIPT succeeds', async () => {
+		const c = await cluster({ grace: 5000, heartbeat: 500 });
+		const ws1 = mockWs({ id: 'alice' });
+		await c.a.join(ws1, 'room', c.pa);
+		await c.a.hooks.close(ws1, { platform: c.pa, code: 1006 });
+		reset(c);
+
+		const ws2 = mockWs({ id: 'alice' });
+		const origEval = c.client.redis.eval.bind(c.client.redis);
+		c.client.redis.eval = async (...args) => {
+			const res = await origEval(...args);
+			if (typeof args[0] === 'string' && args[0].includes('PRESENCE_RESUME_MEMBERSHIP')) {
+				ws2.getBufferedAmount = () => { throw new Error('closed'); };
+			}
+			return res;
+		};
+		await expect(c.a.join(ws2, 'room', c.pa)).rejects.toMatchObject({ code: 'WS_CLOSED' });
+		c.client.redis.eval = origEval;
+
+		expect(c.a.releaseHeld('room', 'alice')).toBe(false);
+		expect(await listed(c.b)).toBe(false);
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+	});
+
+	it('does not retire a peer grace lease when heartbeat reaps a dead socket on another worker', async () => {
+		const c = await cluster({ grace: 5000, heartbeat: 500, selfPreservation: false });
+		const wsA = mockWs({ id: 'alice' });
+		const wsB = mockWs({ id: 'alice' });
+		await c.a.join(wsA, 'room', c.pa);
+		await c.b.join(wsB, 'room', c.pb);
+		reset(c);
+
+		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
+		// Simulate dropped close event on Worker B -> heartbeat reaps wsB.
+		wsB.getBufferedAmount = () => { throw new Error('closed'); };
+		await vi.advanceTimersByTimeAsync(600);
+
+		expect(await listed(c.b)).toBe(true);
+		expect(aliceDiffs(c)).toEqual([]);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(1);
+	});
+
+	it('writes no grace witness keys and keeps plain instanceId fields when grace is 0', async () => {
+		const c = await cluster({ grace: 0 });
+		const alice = mockWs({ id: 'alice' });
+		await c.a.join(alice, 'room', c.pa);
+
+		const userFields = await c.client.redis.hkeys(c.client.key('presence:user:{room}:alice'));
+		expect(userFields).toHaveLength(1);
+		expect(userFields[0]).toMatch(/^[0-9a-f]{16}$/);
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+
+		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
+		expect(await c.client.redis.exists(c.client.key('presence:grace:{room}:alice'))).toBe(0);
+		expect(await listed(c.b)).toBe(false);
+	});
 });
 
 describe('the hold rule', () => {

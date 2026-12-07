@@ -602,15 +602,16 @@ async function countPersistentKeys(client, pattern) {
 
 /**
  * Every roster entry closed clients can leave behind, named so a failure says
- * what was kept. Presence keeps three structures per topic and the group one:
+ * what was kept. Presence keeps four structures per topic and the group one:
  *
  *   presence:user:{topic}:{userKey}   a hash per user; the key itself is the entry
+ *   presence:grace:{topic}:{userKey}  a lease witness hash while grace holds are active
  *   presence:topic:{topic}            a field per user on the topic
  *   presence:pending:{topic}          a field per user's private identity state
  *   group:{name}:members              a field per member
  */
 export const ROSTER_KEYS = Object.freeze({
-	perKey: ['presence:user:*'],
+	perKey: ['presence:user:*', 'presence:grace:*'],
 	perField: ['presence:topic:*', 'presence:pending:*', 'group:*:members']
 });
 

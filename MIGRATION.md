@@ -524,7 +524,8 @@ families: `replay:vacant:{<topic>}`, `replay:epoch:{<topic>}`, `replay:used:{<to
 `replay:seed:{replay-topics}` and `replay:topics:{replay-topics}`;
 `presence:pending:{<topic>}`, the private
 identity generations and committed-identity fence that every join writes
-(excluded from roster reads); the idempotency and session erasure indexes under
+(excluded from roster reads), and `presence:grace:{<topic>}:<userKey>`, the
+colocated grace-lease witness written when `grace > 0`; the idempotency and session erasure indexes under
 `<keyPrefix>byuser:` (`idem:byuser:v2...` and `sess:byuser:...` with the default
 prefixes) when erasure is wired; `lock-fences:<key>` for fenced locks;
 `v1:ratelimit-tenant:`, `v1:ratelimits-tenant:` and `v1:ratelimitg-tenant:` for
@@ -541,7 +542,7 @@ is shown and a custom value replaces it:
 | Module | Key patterns |
 |---|---|
 | Replay (sorted set and stream) | `replay:*` (sequence, buffer, stream buffer, epoch, last use, producer cache, seed state, topic registry) |
-| Presence | `presence:*` (roster, per-user connections, pending identity) |
+| Presence | `presence:*` (roster, per-user connections, pending identity, grace witnesses) |
 | Cursor, groups | `cursor:*`, `group:*` |
 | CRDT, smooth cluster | `crdt:*`, `smooth:*` |
 | Dead letters | `dlq:*` |

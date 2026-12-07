@@ -18,11 +18,14 @@ export interface RedisPresenceOptions {
 	topicThrottle?: number;
 	/**
 	 * Milliseconds a member whose last connection on this instance dropped
-	 * stays in the roster before its `leave` goes out. A connection that joins
-	 * the topic under the same presence key inside that window takes the entry
-	 * back with no leave or join diff, on this instance or on any other: the
-	 * held member keeps this instance's entry in Redis, renewed by the
-	 * heartbeat, so the cluster roster still holds the user.
+	 * stays in the roster before its `leave` goes out. A drop writes a
+	 * TTL-keyed Redis grace lease (`grace:<owner>` plus a colocated witness
+	 * hash `presence:grace:{topic}:{userKey}`) that expires on Redis at
+	 * `grace` ms without heartbeat renewal, even if the disconnecting worker
+	 * restarts. A connection that joins the topic under the same presence key
+	 * inside that window takes the entry back with no leave or join diff, on
+	 * this instance or on any other, and retires the held lease atomically so
+	 * a subsequent intentional leave broadcasts immediately cluster-wide.
 	 *
 	 * Pass the whole close context to `hooks.close`. On the next.97 peer,
 	 * grace covers 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the
@@ -30,7 +33,8 @@ export interface RedisPresenceOptions {
 	 * `svelte-adapter-uws/connection` supply the rule, including 1013 with
 	 * the runtime's recovery flag on next.98. Explicit leave, unsubscribe,
 	 * revocation, missing close metadata and anonymous connections leave
-	 * immediately. Erasure ends any hold for the user.
+	 * immediately and retire any held leases for that user. Erasure deletes
+	 * any held leases and witnesses for the user.
 	 *
 	 * @default 0
 	 */

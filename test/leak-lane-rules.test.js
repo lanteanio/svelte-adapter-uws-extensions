@@ -210,7 +210,7 @@ describe('leak lane self-check', () => {
 
 describe('leak lane roster coverage', () => {
 	it('checks every roster structure presence and the group write', () => {
-		expect(ROSTER_KEYS.perKey).toEqual(['presence:user:*']);
+		expect(ROSTER_KEYS.perKey).toEqual(['presence:user:*', 'presence:grace:*']);
 		expect(ROSTER_KEYS.perField).toEqual(['presence:topic:*', 'presence:pending:*', 'group:*:members']);
 	});
 });

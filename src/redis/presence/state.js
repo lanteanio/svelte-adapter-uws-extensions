@@ -293,7 +293,7 @@ export function createPresenceState(client, options = {}) {
 	// Redis key + channel builders. The {topic} hash-tag colocation that keeps a
 	// topic's keys on one cluster slot lives in keys.js (kept in lockstep with
 	// the KEYS arity documented in lua.js).
-	const { topicHashKey, userHashKey, pendingHashKey, eventChannel } = makeKeys(client);
+	const { topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel } = makeKeys(client);
 
 	function coalesceHgetall(topic) {
 		const key = topicHashKey(topic);
@@ -349,6 +349,7 @@ export function createPresenceState(client, options = {}) {
 		topicHashKey,
 		userHashKey,
 		pendingHashKey,
+		leaseHashKey,
 		eventChannel,
 		coalesceHgetall
 	};

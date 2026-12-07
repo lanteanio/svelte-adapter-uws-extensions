@@ -21,6 +21,9 @@ import { hashFieldTtl } from '../helpers/capabilities.js';
  * additive and asserts properties that only show up on a real server.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys, setBackendConfig } from '../helpers/backend.js';
 import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createPresence } from '../../../src/redis/presence.js';
@@ -1363,6 +1366,188 @@ describeIntegration('redis presence (integration)', () => {
 				local.flushDiffs();
 				expect(joinDiffsFor(platform, 'remote').length).toBeGreaterThan(0);
 			}, { timeout: 3000 });
+		});
+	});
+
+	describe('cross-node Redis grace lease over real WebSockets', () => {
+		const servers = [];
+		const sockets = [];
+
+		afterEach(async () => {
+			for (const ws of sockets.splice(0)) {
+				try { ws.terminate(); } catch { /* ignore */ }
+			}
+			for (const srv of servers.splice(0)) {
+				await srv.close();
+			}
+		});
+
+		async function openPresenceServer(presence) {
+			const server = await createTestServer({
+				handler: {
+					upgrade: ({ headers }) => ({
+						id: headers['x-id'],
+						name: headers['x-name'] || headers['x-id'],
+						observe: headers['x-observe'] === '1'
+					}),
+					subscribe(ws, topic, ctx) {
+						if (ws.getUserData().observe) return null;
+						return presence.hooks.subscribe(ws, topic, ctx);
+					},
+					unsubscribe: presence.hooks.unsubscribe,
+					message: presence.hooks.message,
+					close: presence.hooks.close
+				}
+			});
+			servers.push(server);
+			return server;
+		}
+
+		async function connectWs(server, id, name = id, observe = false) {
+			const headers = { 'x-id': id, 'x-name': name };
+			if (observe) headers['x-observe'] = '1';
+			const socket = server.track(new WebSocket(server.wsUrl, { headers }));
+			sockets.push(socket);
+			const frames = [];
+			const receive = (frame) => {
+				if (frame && frame.type === 'batch' && Array.isArray(frame.events)) {
+					for (const entry of frame.events) receive(entry);
+				} else if (frame) {
+					frames.push(frame);
+				}
+			};
+			socket.on('message', (raw, binary) => {
+				if (binary) return;
+				try { receive(JSON.parse(raw.toString())); } catch { /* ignore */ }
+			});
+			await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.OPEN), { timeout: 5000 });
+			return { socket, frames };
+		}
+
+		async function subscribeWs(conn, topic) {
+			const ref = randomUUID();
+			conn.socket.send(JSON.stringify({ type: 'subscribe', topic, ref }));
+			await vi.waitFor(
+				() => expect(conn.frames.some((f) => f.type === 'subscribed' && f.topic === topic && f.ref === ref)).toBe(true),
+				{ timeout: 5000 }
+			);
+		}
+
+		it('holds across an abrupt drop, silently re-binds on another node, and leaves immediately on 4410', async () => {
+			const room = 'grace-ws-' + randomUUID();
+			const presenceA = makeTracker({ grace: 5000, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const presenceB = makeTracker({ grace: 5000, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const serverA = await openPresenceServer(presenceA);
+			const serverB = await openPresenceServer(presenceB);
+
+			const bob = await connectWs(serverB, 'bob', 'Bob');
+			await subscribeWs(bob, room);
+
+			const aliceA = await connectWs(serverA, 'alice', 'Alice');
+			await subscribeWs(aliceA, room);
+			await vi.waitFor(() => {
+				expect(bob.frames.some((f) => f.topic === '__presence:' + room && f.event === 'diff' && f.data?.joins?.alice)).toBe(true);
+			}, { timeout: 5000 });
+
+			const leaseKey = client.key('presence:grace:{' + room + '}:alice');
+			bob.frames.length = 0;
+
+			// Abrupt network drop on Server A (code 1006).
+			aliceA.socket.terminate();
+			await vi.waitFor(async () => {
+				expect(await client.redis.exists(leaseKey)).toBe(1);
+			}, { timeout: 5000 });
+
+			// Public roster row is capped to graceMs (5s), not ttl (180s), and bob sees no leave.
+			const topicTtl = await client.redis.hpttl(topicHashKey(room), 'FIELDS', 1, 'alice');
+			expect(topicTtl[0]).toBeGreaterThan(0);
+			expect(topicTtl[0]).toBeLessThanOrEqual(5000);
+			expect(await presenceB.count(room)).toBe(2);
+			await wait(150);
+			expect(bob.frames.filter((f) => f.topic === '__presence:' + room && f.event === 'diff' && (f.data?.leaves?.alice || f.data?.joins?.alice))).toEqual([]);
+
+			// Reconnect on Server B inside the grace window -> silent takeover, old lease retired.
+			const aliceB = await connectWs(serverB, 'alice', 'Alice');
+			await subscribeWs(aliceB, room);
+			await vi.waitFor(async () => {
+				expect(await client.redis.exists(leaseKey)).toBe(0);
+			}, { timeout: 5000 });
+			expect(await client.redis.hkeys(userHashKey(room, 'alice'))).toHaveLength(1);
+			await wait(150);
+			expect(bob.frames.filter((f) => f.topic === '__presence:' + room && f.event === 'diff' && (f.data?.leaves?.alice || f.data?.joins?.alice))).toEqual([]);
+
+			// Willful disconnect (code 4410) on Server B -> immediate leave across cluster, well before 5s grace.
+			const leaveStarted = Date.now();
+			aliceB.socket.close(4410);
+			await vi.waitFor(() => {
+				expect(bob.frames.some((f) => f.topic === '__presence:' + room && f.event === 'diff' && f.data?.leaves?.alice)).toBe(true);
+			}, { timeout: 2500 });
+			expect(Date.now() - leaveStarted).toBeLessThan(2500);
+			expect(await presenceA.count(room)).toBe(1);
+			expect(await client.redis.exists(leaseKey)).toBe(0);
+		});
+
+		it('expires a held lease on Redis at grace without heartbeat renewal when the holding server dies', async () => {
+			const room = 'grace-crash-' + randomUUID();
+			await setBackendConfig(client, 'notify-keyspace-events', 'Eg');
+			const presenceA = makeTracker({ grace: 1200, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const presenceB = makeTracker({ grace: 1200, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0, keyspaceNotifications: true });
+			const serverA = await openPresenceServer(presenceA);
+			const serverB = await openPresenceServer(presenceB);
+
+			const observer = await connectWs(serverB, 'obs', 'Observer', true);
+			observer.socket.send(JSON.stringify({ type: 'presence-snapshot', topic: room }));
+			await vi.waitFor(() => {
+				expect(observer.frames.some((f) => f.topic === '__presence:' + room && f.event === 'state')).toBe(true);
+			}, { timeout: 5000 });
+
+			const alice = await connectWs(serverA, 'alice', 'Alice');
+			await subscribeWs(alice, room);
+			await vi.waitFor(() => expect(presenceB.count(room)).resolves.toBe(1), { timeout: 5000 });
+
+			const leaseKey = client.key('presence:grace:{' + room + '}:alice');
+			alice.socket.terminate();
+			await vi.waitFor(async () => expect(await client.redis.exists(leaseKey)).toBe(1), { timeout: 5000 });
+
+			// Destroy Server A's tracker so its local grace timer never runs.
+			presenceA.destroy();
+
+			// Still present briefly inside the 1200ms grace window.
+			expect(await presenceB.count(room)).toBe(1);
+
+			// Redis itself expires the roster row at ~1200ms (not 180s) and fires keyspace del.
+			await vi.waitFor(async () => {
+				expect(await presenceB.count(room)).toBe(0);
+			}, { timeout: 5000 });
+			await vi.waitFor(() => {
+				const states = observer.frames.filter((f) => f.topic === '__presence:' + room && f.event === 'state');
+				expect(states.length).toBeGreaterThanOrEqual(2);
+				expect(states.at(-1).data).toEqual({});
+			}, { timeout: 4000 });
+
+			// Lingering witness key is erasable via purgeUser.
+			expect(await presenceB.purgeUser(null, 'alice')).toBe(1);
+			expect(await client.redis.exists(leaseKey)).toBe(0);
+		});
+
+		it('preserves a grace TTL longer than ttl across durable updates on real Redis', async () => {
+			const room = 'grace-long-' + randomUUID();
+			const presenceA = makeTracker({ grace: 3000, ttl: 1, heartbeat: 60000, binary: false });
+			const presenceB = makeTracker({ grace: 3000, ttl: 1, heartbeat: 60000, binary: false });
+			const wsA = mockWs({ id: 'alice', name: 'Alice' });
+			const wsB = mockWs({ id: 'alice', name: 'Alice' });
+			await presenceA.join(wsA, room, platform);
+			await presenceB.join(wsB, room, mockPlatform());
+
+			await presenceA.hooks.close(wsA, { code: 1006, platform });
+			await presenceB.update(wsB, room, { status: 'focused' }, mockPlatform());
+			presenceB.destroy();
+
+			const ttlAfterUpdate = await client.redis.hpttl(topicHashKey(room), 'FIELDS', 1, 'alice');
+			expect(ttlAfterUpdate[0]).toBeGreaterThan(1500);
+			await waitRedisMs(client, 1300);
+			const entries = await presenceA.list(room);
+			expect(entries).toContainEqual({ id: 'alice', name: 'Alice', status: 'focused' });
 		});
 	});
 });
