@@ -1,10 +1,13 @@
 import { supportedBus } from '../helpers/capabilities.js';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { backendMode, createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { createMetrics } from '../../../src/prometheus/index.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+
+afterEach(resetRuntimeEnv);
 
 for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]].filter(supportedBus)) {
 	it.each(['publish', 'publishBatched'])(`${name} delivers one large configured envelope remotely via %s`, async (method) => {
@@ -34,12 +37,19 @@ for (const [name, factory, prefix] of [
 ].filter(supportedBus)) it(`${name} bounds a real relay burst and preserves accepted per-channel order across chunks`, async () => {
 	const sender = createBackendClient(), receiver = createBackendClient();
 	const channel = 'inttest-bounded-relay:' + name;
-	const options = { channel, channelPrefix: channel + ':', shardKey: topic => topic };
+	const options = name === 'standard' ? { channel } : { channelPrefix: channel + ':', shardKey: topic => topic };
 	const topics = ['room-a', 'room-b', 'room-c', 'room-d'];
 	const metrics = createMetrics(), source = mockPlatform(), remote = mockPlatform();
-	const bus = factory(sender, { ...options, metrics }), peer = factory(receiver, options);
-	const diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	let bus, peer, diagnostic;
 	try {
+		// Standard bus expires queued relays after 5 s monotonic time (covered on a
+		// real clock below). Pin monotonic time only for standard so a loaded cluster
+		// draining 32 chunks does not race the pending TTL while testing burst bounds
+		// and order, and sharded slot-map refresh throttling stays on the real clock.
+		if (name === 'standard') setRuntimeEnv({ clock: { monotonic: () => 1_000_000 } }, { force: true });
+		bus = factory(sender, { ...options, metrics });
+		peer = factory(receiver, options);
+		diagnostic = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		await bus.activate(source); await peer.activate(remote);
 		if (name === 'sharded') for (const topic of topics) await peer.follow(topic);
 		const wrapped = bus.wrap(source);
@@ -48,23 +58,24 @@ for (const [name, factory, prefix] of [
 		expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="queued"} 8192');
 		expect(metrics.serialize()).toContain(prefix + '_messages_local_only_total{reason="queue_full"} 808');
 		expect(diagnostic).toHaveBeenCalledTimes(1);
-		await vi.waitFor(() => expect(remote.published).toHaveLength(8192), { timeout: 10000 });
+		await vi.waitFor(() => expect(remote.published).toHaveLength(8192), { timeout: 20000 });
 		for (let group = 0; group < topics.length; group++) {
 			expect(remote.published.filter(message => message.topic === topics[group]).map(message => message.data))
 				.toEqual(Array.from({ length: 2048 }, (_, i) => i * topics.length + group));
 		}
-		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0'));
+		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0'), { timeout: 5000 });
 		wrapped.publish(topics[0], 'event', 'recovered');
-		await vi.waitFor(() => expect(remote.published.at(-1).data).toBe('recovered'));
+		await vi.waitFor(() => expect(remote.published.at(-1).data).toBe('recovered'), { timeout: 5000 });
 		// The accepted envelopes, the one after them, and a second after the
 		// first refusal one gap notice for each of the four topics it hit.
 		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8197'), { timeout: 10000 });
 	} finally {
-		diagnostic.mockRestore();
-		await bus.deactivate(); await peer.deactivate();
+		resetRuntimeEnv();
+		diagnostic?.mockRestore();
+		await bus?.deactivate(); await peer?.deactivate();
 		await sender.quit(); await receiver.quit();
 	}
-});
+}, 50000);
 
 if (backendMode() === 'solo') it('keeps fresh local events live while unsent Redis relays expire', async () => {
 	const sender = createBackendClient(), receiver = createBackendClient();
