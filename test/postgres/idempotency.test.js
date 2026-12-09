@@ -72,6 +72,14 @@ describe('postgres idempotency', () => {
 			s.destroy();
 		});
 
+		it('refuses non-JSON result values and leaves the owner able to commit', async () => {
+			const s = createIdempotencyStore(client, { cleanupInterval: 0 });
+			const slot = await s.acquire('no-json');
+			await expect(slot.commit(Symbol())).rejects.toThrow('result must be JSON serializable');
+			await expect(slot.commit('valid')).resolves.toBeUndefined();
+			s.destroy();
+		});
+
 		it('commit succeeds for results under the cap', async () => {
 			const s = createIdempotencyStore(client, { cleanupInterval: 0 });
 			const slot = await s.acquire('k-ok');

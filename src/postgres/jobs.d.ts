@@ -17,6 +17,8 @@ export interface JobQueueOptions {
 	 * @default 30000
 	 */
 	visibilityTimeout?: number;
+	/** Maximum UTF-8 bytes of one JSON payload. @default 262144 */
+	maxPayloadBytes?: number;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */

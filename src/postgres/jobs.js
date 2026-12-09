@@ -42,12 +42,14 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
 import { assertPgOpen } from './_client-lifecycle.js';
 import { createBackgroundMetrics, createJobMeasurements } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
+import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { monotonicNow } from '../shared/runtime.js';
 
 /**
  * @typedef {Object} JobQueueOptions
  * @property {string} [table='svti_jobs']
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
+ * @property {number} [maxPayloadBytes=262144] - Maximum UTF-8 bytes of one JSON payload.
  * @property {number} [visibilityTimeout=30000] - Default ms a claim is held before another worker can re-claim
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
@@ -71,6 +73,7 @@ const validateOptions = defineOptions({
 	table: option.known,
 	autoMigrate: option.boolean,
 	visibilityTimeout: option.known,
+	maxPayloadBytes: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -92,6 +95,10 @@ export function createJobQueue(client, options = {}) {
 		throw new Error('postgres jobs: visibilityTimeout must be a positive number (ms)');
 	}
 
+	const maxPayloadBytes = options.maxPayloadBytes ?? MAX_STORE_PAYLOAD_BYTES;
+	if (!Number.isSafeInteger(maxPayloadBytes) || maxPayloadBytes < 1) {
+		throw new RangeError('postgres jobs: maxPayloadBytes must be a positive safe integer');
+	}
 	const b = options.breaker;
 	const m = options.metrics;
 	const queueLabels = m && singleLabel('queue');
@@ -285,6 +292,11 @@ export function createJobQueue(client, options = {}) {
 				throw new Error('postgres jobs: queue must be a non-empty string');
 			}
 			const requestId = resolveRequestId(opts);
+			const encodedPayload = JSON.stringify(payload ?? null);
+			if (typeof encodedPayload !== 'string') throw new TypeError('postgres jobs: payload must be JSON serializable');
+			if (Buffer.byteLength(encodedPayload) > maxPayloadBytes) {
+				throw new RangeError('postgres jobs: encoded payload exceeds maxPayloadBytes (' + maxPayloadBytes + ')');
+			}
 			const insert = (traceContext) => withBreaker(b, async () => {
 				await ensureTable();
 				if (traceContext === null) {
@@ -293,7 +305,7 @@ export function createJobQueue(client, options = {}) {
 						text: `INSERT INTO ${table} (queue, payload, request_id)
 						            VALUES ($1, $2, $3)
 						        RETURNING svti_jobs_id AS id`,
-						values: [queue, JSON.stringify(payload ?? null), requestId]
+						values: [queue, encodedPayload, requestId]
 					});
 				}
 				return client.query({
@@ -303,7 +315,7 @@ export function createJobQueue(client, options = {}) {
 					        RETURNING svti_jobs_id AS id`,
 					values: [
 						queue,
-						JSON.stringify(payload ?? null),
+						encodedPayload,
 						requestId,
 						traceContext.traceparent,
 						traceContext.tracestate ?? null

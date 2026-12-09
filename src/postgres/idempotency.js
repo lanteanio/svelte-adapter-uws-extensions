@@ -169,6 +169,7 @@ export function createIdempotencyStore(client, options = {}) {
 				return;
 			}
 			const payload = JSON.stringify(result === undefined ? null : result);
+			if (typeof payload !== 'string') throw new TypeError('postgres idempotency: result must be JSON serializable');
 			const bytes = Buffer.byteLength(payload);
 			if (bytes > maxResultBytes) {
 				// Throw BEFORE writing so the row stays in the pending state.

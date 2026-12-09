@@ -58,6 +58,18 @@ describe('postgres job queue', () => {
 			expect(claimed[0].payload).toEqual({ to: 'a@b.c', subject: 'hi' });
 		});
 
+		it('bounds encoded bytes and keeps serialization failures outside the breaker', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const bounded = createJobQueue(client, { maxPayloadBytes: 4, breaker });
+			for (const value of ['abc', 1n, Symbol(), { toJSON: () => undefined }]) {
+				await expect(bounded.enqueue('q', value)).rejects.toThrow();
+			}
+			expect(breaker.failures).toBe(0);
+			await bounded.enqueue('q', 'é');
+			await expect(bounded.enqueue('q', 'éé')).rejects.toThrow('maxPayloadBytes');
+			expect((await bounded.claim('q')).map(job => job.payload)).toEqual(['é']);
+		});
+
 		it('handles null payload', async () => {
 			await queue.enqueue('ping', null);
 			const claimed = await queue.claim('ping');
