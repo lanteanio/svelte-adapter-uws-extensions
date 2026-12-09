@@ -13,6 +13,7 @@
  * exhaustive behavior surface; this file focuses on what only a real server
  * can prove.
  */
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createCrdtCluster } from '../../../src/redis/crdt.js';
@@ -180,7 +181,10 @@ describe('redis crdt cluster coordinator (integration)', () => {
 	}, 60000);
 
 	describe('repair after a lost relay', () => {
-		const TOPIC = 'doc:repair';
+		let topic;
+		beforeEach(() => {
+			topic = 'doc:repair:' + randomUUID();
+		});
 		const docs = [];
 		afterEach(() => {
 			while (docs.length > 0) docs.pop().destroy();
@@ -197,20 +201,20 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			// a stores nothing during the test, so b is the sole persister.
 			const a = doc(backend, { breaker }, { debounceWait: 60000, debounceMaxWait: 60000 });
 			const b = doc(backend);
-			await a.join(TOPIC);
-			await b.join(TOPIC);
+			await a.join(topic);
+			await b.join(topic);
 			await wait(150);
-			expect(await b.crdt.acquirePersist(TOPIC)).toBe(true);
+			expect(await b.crdt.acquirePersist(topic)).toBe(true);
 
 			breaker.failure(new Error('redis down'));
-			a.edit(TOPIC, 'u1', 1);
-			b.edit(TOPIC, 'u2', 2);
-			await waitFor(() => 'u2' in a.items(TOPIC));
-			expect(b.items(TOPIC)).toEqual({ u2: 2 });
+			a.edit(topic, 'u1', 1);
+			b.edit(topic, 'u2', 2);
+			await waitFor(() => 'u2' in a.items(topic));
+			expect(b.items(topic)).toEqual({ u2: 2 });
 
 			breaker.reset();
-			await waitFor(() => 'u1' in b.items(TOPIC), 3000);
-			await b.authority.persistNow(TOPIC);
+			await waitFor(() => 'u1' in b.items(topic), 3000);
+			await b.authority.persistNow(topic);
 			expect(itemsOf(backend.blob)).toEqual({ u1: 1, u2: 2 });
 		});
 
@@ -220,18 +224,32 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 			const a = doc(backend, {}, quiet);
 			const b = doc(backend, {}, quiet);
-			await a.join(TOPIC);
-			await b.join(TOPIC);
-			await wait(150);
-			const sub = b.subscribers[0];
 			const channel = client.key('crdt:events');
+			const seen = [];
+			for (const replica of [a, b]) {
+				const subscriber = replica.subscribers[0];
+				subscriber.on('message', (name, message) => {
+					if (name !== channel) return;
+					const frame = JSON.parse(message);
+					if (frame.t === topic) seen.push({ receiver: replica, frame });
+				});
+				await subscriber.subscribe(channel);
+			}
+			await a.join(topic);
+			await b.join(topic);
+			// Finish b's cold join before creating the gap, so only lease
+			// acquisition can supply the missing update.
+			await waitFor(() => seen.some(({ receiver, frame }) =>
+				receiver === b && frame.k === 'srep' && frame.to === b.crdt.instanceId));
+			const sub = b.subscribers[0];
 			await sub.unsubscribe(channel);
-			a.edit(TOPIC, 'u1', 1);
-			await wait(150);
+			a.edit(topic, 'u1', 1);
+			await waitFor(() => seen.some(({ receiver, frame }) =>
+				receiver === a && frame.k === 'u' && frame.i === a.crdt.instanceId));
 			await sub.subscribe(channel);
-			expect(b.items(TOPIC)).toEqual({}); // b missed u1
-			expect(await b.crdt.acquirePersist(TOPIC)).toBe(true); // fresh lease
-			expect(b.items(TOPIC)).toEqual({ u1: 1 }); // merged before the write
+			expect(b.items(topic)).toEqual({}); // b missed u1
+			expect(await b.crdt.acquirePersist(topic)).toBe(true); // fresh lease
+			expect(b.items(topic)).toEqual({ u1: 1 }); // merged before the write
 		});
 
 		it('resyncs a held document after the subscriber connection drops and restores', async () => {
@@ -246,19 +264,19 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const a = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
 			const b = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
 			docs.push(a, b);
-			await a.join(TOPIC);
-			await b.join(TOPIC);
+			await a.join(topic);
+			await b.join(topic);
 			// A fixed warmup races a cold cluster's slot map and node handshakes.
 			// Wait until both relay subscriptions exist before dropping them.
 			let subs = [];
 			await waitFor(async () => (subs = await namedPubsubClients(client, name)).length === 2, 10000);
 			const killed = await Promise.all(subs.map(({ server, id }) => server.call('CLIENT', 'KILL', 'ID', id)));
 			expect(killed.reduce((total, count) => total + Number(count), 0)).toBe(2);
-			a.edit(TOPIC, 'u1', 1);
-			b.edit(TOPIC, 'u2', 2);
-			await waitFor(() => 'u1' in b.items(TOPIC) && 'u2' in a.items(TOPIC), 10000);
-			expect(a.items(TOPIC)).toEqual({ u1: 1, u2: 2 });
-			expect(b.items(TOPIC)).toEqual(a.items(TOPIC));
+			a.edit(topic, 'u1', 1);
+			b.edit(topic, 'u2', 2);
+			await waitFor(() => 'u1' in b.items(topic) && 'u2' in a.items(topic), 10000);
+			expect(a.items(topic)).toEqual({ u1: 1, u2: 2 });
+			expect(b.items(topic)).toEqual(a.items(topic));
 			expect(backend.writes).toEqual([]);
 		});
 
@@ -267,11 +285,11 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 			const a = doc(backend, {}, quiet);
 			const b = doc(backend, {}, quiet);
-			await a.join(TOPIC);
-			await b.join(TOPIC);
+			await a.join(topic);
+			await b.join(topic);
 			await wait(150);
-			a.edit(TOPIC, 'big', 'x'.repeat(50000));
-			await waitFor(() => 'big' in b.items(TOPIC));
+			a.edit(topic, 'big', 'x'.repeat(50000));
+			await waitFor(() => 'big' in b.items(topic));
 			const publish = client.redis.publish;
 			const sent = [];
 			client.redis.publish = function (channel, message) {
@@ -279,7 +297,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 				return publish.call(this, channel, message);
 			};
 			try {
-				expect(await b.crdt.acquirePersist(TOPIC)).toBe(true); // fresh lease
+				expect(await b.crdt.acquirePersist(topic)).toBe(true); // fresh lease
 				await wait(100);
 			} finally {
 				client.redis.publish = publish;
@@ -294,17 +312,17 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 			const a = doc(backend, { breaker, maxEnvelopeBytes: 8000 }, quiet);
 			const b = doc(backend, { maxEnvelopeBytes: 8000 }, quiet);
-			await a.join(TOPIC);
-			await b.join(TOPIC);
+			await a.join(topic);
+			await b.join(topic);
 			await wait(150);
-			a.edit(TOPIC, 'big', 'y'.repeat(4000));
-			b.edit(TOPIC, 'big2', 'z'.repeat(4000));
-			await waitFor(() => 'big' in b.items(TOPIC) && 'big2' in a.items(TOPIC));
+			a.edit(topic, 'big', 'y'.repeat(4000));
+			b.edit(topic, 'big2', 'z'.repeat(4000));
+			await waitFor(() => 'big' in b.items(topic) && 'big2' in a.items(topic));
 			breaker.failure(new Error('redis down'));
-			a.edit(TOPIC, 'u1', 1);
+			a.edit(topic, 'u1', 1);
 			breaker.reset(); // the resync pushes a full state larger than the cap
-			await waitFor(() => 'u1' in b.items(TOPIC), 5000);
-			expect(await a.crdt.acquirePersist(TOPIC)).toBe(true);
+			await waitFor(() => 'u1' in b.items(topic), 5000);
+			expect(await a.crdt.acquirePersist(topic)).toBe(true);
 		});
 	});
 });
