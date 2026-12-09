@@ -40,6 +40,16 @@ for (const [name, factory, prefix] of [
 	const options = name === 'standard' ? { channel } : { channelPrefix: channel + ':', shardKey: topic => topic };
 	const topics = ['room-a', 'room-b', 'room-c', 'room-d'];
 	const metrics = createMetrics(), source = mockPlatform(), remote = mockPlatform();
+	// An acknowledged PUBLISH can still be in transit to the subscriber.
+	// A recovery marker on each channel follows that channel's data.
+	const recovered = new Map(topics.map(topic => [topic, Promise.withResolvers()]));
+	const deliveryMethod = typeof remote.deliverReceived === 'function' ? 'deliverReceived' : 'publish';
+	const deliver = remote[deliveryMethod].bind(remote);
+	remote[deliveryMethod] = (topic, event, data, options) => {
+		const result = deliver(topic, event, data, options);
+		if (event === 'event' && data === 'recovered') recovered.get(topic)?.resolve();
+		return result;
+	};
 	let bus, peer, diagnostic;
 	try {
 		// Standard bus expires queued relays after 5 s monotonic time (covered on a
@@ -58,17 +68,21 @@ for (const [name, factory, prefix] of [
 		expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="queued"} 8192');
 		expect(metrics.serialize()).toContain(prefix + '_messages_local_only_total{reason="queue_full"} 808');
 		expect(diagnostic).toHaveBeenCalledTimes(1);
-		await vi.waitFor(() => expect(remote.published).toHaveLength(8192), { timeout: 20000 });
+		await vi.waitFor(() => {
+			const snapshot = metrics.serialize();
+			expect(snapshot).toContain(prefix + '_relay_queue_envelopes{state="queued"} 0');
+			expect(snapshot).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0');
+		}, { timeout: 20000 });
+		for (const topic of topics) wrapped.publish(topic, 'event', 'recovered');
+		await Promise.all([...recovered.values()].map(completion => completion.promise));
+		expect(remote.published).toHaveLength(8192 + topics.length);
 		for (let group = 0; group < topics.length; group++) {
+			const expected = Array.from({ length: 2048 }, (_, i) => i * topics.length + group);
 			expect(remote.published.filter(message => message.topic === topics[group]).map(message => message.data))
-				.toEqual(Array.from({ length: 2048 }, (_, i) => i * topics.length + group));
+				.toEqual([...expected, 'recovered']);
 		}
-		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0'), { timeout: 5000 });
-		wrapped.publish(topics[0], 'event', 'recovered');
-		await vi.waitFor(() => expect(remote.published.at(-1).data).toBe('recovered'), { timeout: 5000 });
-		// The accepted envelopes, the one after them, and a second after the
-		// first refusal one gap notice for each of the four topics it hit.
-		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8197'), { timeout: 10000 });
+		// 8192 accepted data frames, four recovery probes and four gap notices.
+		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8200'), { timeout: 10000 });
 	} finally {
 		resetRuntimeEnv();
 		diagnostic?.mockRestore();
