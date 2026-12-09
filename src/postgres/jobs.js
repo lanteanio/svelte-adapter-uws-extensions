@@ -82,8 +82,9 @@ const validateOptions = defineOptions({
  */
 export function createJobQueue(client, options = {}) {
 	options = validateOptions(options);
-	const table = options.table || 'svti_jobs';
-	assertSafeTableName(table, 'postgres jobs');
+	const rawTable = options.table || 'svti_jobs';
+	assertSafeTableName(rawTable, 'postgres jobs');
+	const table = rawTable.toLowerCase();
 	const autoMigrate = options.autoMigrate !== false;
 	const defaultVisibilityTimeout = options.visibilityTimeout ?? 30000;
 	if (typeof defaultVisibilityTimeout !== 'number' || !Number.isFinite(defaultVisibilityTimeout) || defaultVisibilityTimeout <= 0) {

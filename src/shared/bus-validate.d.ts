@@ -72,9 +72,9 @@ export interface BusValidator {
 
 	/**
 	 * Post-parse envelope check. Returns `true` if the envelope is safe
-	 * to republish on the local platform. Validates topic shape (string,
-	 * 1-256 chars, no control chars), event shape (string, 1-256 chars),
-	 * and the `__`-prefix policy.
+	 * to republish on the local platform. Validates topic and event shape
+	 * (string, 1-256 chars, no control chars, quotes, backslashes, or lone
+	 * surrogates) and the `__`-prefix policy.
 	 *
 	 * The `data` field is not inspected: any JSON-encodable shape is
 	 * acceptable. Apps that need stricter data validation should wrap

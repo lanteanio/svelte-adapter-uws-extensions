@@ -161,6 +161,8 @@ export function createBusValidator(options = {}) {
 		 */
 		acceptRaw(message) {
 			if (typeof message === 'string') {
+				if (message.length * 3 <= maxBytes) return true;
+				if (message.length > maxBytes) return false;
 				return Buffer.byteLength(message) <= maxBytes;
 			}
 			if (Buffer.isBuffer(message)) {
@@ -175,8 +177,8 @@ export function createBusValidator(options = {}) {
 		/**
 		 * Post-parse envelope check. Returns true if the envelope is
 		 * safe to republish on the local platform. Validates:
-		 *  - topic shape (string, 1-256 chars, no control chars)
-		 *  - event shape (string, 1-256 chars)
+		 *  - topic shape (string, 1-256 chars, no control chars, quotes, backslashes, or lone surrogates)
+		 *  - event shape (string, 1-256 chars, same framable-wire character rules as topic)
 		 *  - `__`-prefix policy (off when allowSystemTopics=false unless
 		 *    the topic is in the explicit allowlist)
 		 *
@@ -189,7 +191,7 @@ export function createBusValidator(options = {}) {
 		 */
 		acceptEnvelope(topic, event) {
 			if (!isValidBusTopic(topic)) return false;
-			if (typeof event !== 'string' || event.length === 0 || event.length > MAX_EVENT_LEN) return false;
+			if (typeof event !== 'string' || event.length === 0 || event.length > MAX_EVENT_LEN || !isFramableTopic(event)) return false;
 			if (!allowSystemTopics &&
 				/** @type {string} */ (topic).charCodeAt(0) === 95 &&
 				/** @type {string} */ (topic).charCodeAt(1) === 95 &&

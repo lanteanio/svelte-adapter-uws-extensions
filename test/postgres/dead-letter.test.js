@@ -335,6 +335,7 @@ function fakePg(nowFn = () => Date.now()) {
 }
 
 function aliasedPg(base, table, coordination) {
+	const folded = table.toLowerCase();
 	const releases = [];
 	async function query(sql, values) {
 		const text = sql.text ?? sql;
@@ -355,10 +356,23 @@ function aliasedPg(base, table, coordination) {
 			coordination.captureEntered();
 			await coordination.captureGate;
 		}
-		return base.query(
-			text.replaceAll(`${table}_purges`, 'svti_dead_letter_purges').replaceAll(table, 'svti_dead_letter'),
+		const result = await base.query(
+			text.replaceAll(`${folded}_purges`, 'svti_dead_letter_purges').replaceAll(`${folded}_scopes`, 'svti_dead_letter_scopes').replaceAll(folded, 'svti_dead_letter'),
 			values
 		);
+		// Real PostgreSQL returns lowercase column names matching folded identifiers.
+		if (result?.rows?.length) {
+			return {
+				...result,
+				rows: result.rows.map((row) => {
+					if (!row || !Object.prototype.hasOwnProperty.call(row, 'svti_dead_letter_id')) return row;
+					const copy = { ...row, [`${folded}_id`]: row.svti_dead_letter_id };
+					delete copy.svti_dead_letter_id;
+					return copy;
+				})
+			};
+		}
+		return result;
 	}
 	return {
 		...base,
@@ -1089,13 +1103,40 @@ describe('postgres dead-letter erasure fences', () => {
 			expect(new Set(coordination.identities)).toEqual(new Set(['case_dlq_purges']));
 			expect(purgeSettled).toBe(false);
 			resumeCapture();
-			expect(await capturing).not.toBeNull();
+			const capturedId = await capturing;
+			expect(capturedId).toBe('1');
 			expect(await purging).toBe(1);
 			expect(await upper.count()).toBe(0);
 		} finally {
 			resumeCapture();
 			upper.destroy();
 			lower.destroy();
+		}
+	});
+
+	it('folds mixed-case table names to lowercase so add/get/list/page/keyedAdd return real ids instead of "undefined"', async () => {
+		const mixedPg = aliasedPg(client, 'Case_DLQ', { identities: ['case-ns'], pauseCapture: false });
+		const mixed = createDeadLetter(mixedPg, {
+			table: 'Case_DLQ', autoMigrate: false, cleanupInterval: 0
+		});
+		try {
+			const id = await mixed.add(rec({ topic: 'orders', event: 'created' }));
+			expect(id).toBe('1');
+			expect(id).not.toBe('undefined');
+			const fetched = await mixed.get(id);
+			expect(fetched).toMatchObject({ id: '1', topic: 'orders', event: 'created' });
+			const listed = await mixed.list();
+			expect(listed).toHaveLength(1);
+			expect(listed[0].id).toBe('1');
+			const paged = await mixed.page({ limit: 10 });
+			expect(paged.records).toHaveLength(1);
+			expect(paged.records[0]).toMatchObject({ id: '1', topic: 'orders', event: 'created' });
+			const keyed1 = await mixed.add(rec({ topic: 'orders', event: 'created', key: 'k1' }));
+			const keyed2 = await mixed.add(rec({ topic: 'orders', event: 'created', key: 'k1' }));
+			expect(keyed1).not.toBe('undefined');
+			expect(keyed2).toBe(keyed1);
+		} finally {
+			mixed.destroy();
 		}
 	});
 

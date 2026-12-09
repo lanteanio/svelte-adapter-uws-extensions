@@ -90,11 +90,12 @@ export function createAlarmStore(client, options = {}) {
 	if (!Number.isInteger(dueBatch) || dueBatch < 1) {
 		throw new Error(`postgres alarm store: dueBatch must be a positive integer, got ${describeValue(dueBatch)}`);
 	}
-	const table = options.table || 'svti_alarms';
+	const rawTable = options.table || 'svti_alarms';
+	assertSafeTableName(rawTable, 'postgres alarm store');
+	const table = rawTable.toLowerCase();
 	const authority = table + '_generations';
 	const executions = table + '_executions';
 	const autoMigrate = options.autoMigrate !== false;
-	assertSafeTableName(table, 'postgres alarm store');
 
 	const b = options.breaker;
 	const m = options.metrics;

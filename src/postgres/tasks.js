@@ -375,8 +375,9 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	const table = options.table || 'svti_tasks';
-	assertSafeTableName(table, 'postgres tasks');
+	const rawTable = options.table || 'svti_tasks';
+	assertSafeTableName(rawTable, 'postgres tasks');
+	const table = rawTable.toLowerCase();
 
 	const fenceTtl = options.fenceTtl || 60;
 	const heartbeatInterval = (options.heartbeatInterval === 0 ? undefined : options.heartbeatInterval) ?? Math.min(2147483647, Math.max(1, Math.floor(fenceTtl * 1000 / 3)));

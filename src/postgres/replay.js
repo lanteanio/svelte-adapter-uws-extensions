@@ -201,7 +201,9 @@ export function createReplay(client, options = {}) {
 	// Unset => buffered events are not user-purgeable.
 	const forgetUserId = options.forgetUserId;
 
-	const table = options.table || 'svti_replay';
+	const rawTable = options.table || 'svti_replay';
+	assertSafeTableName(rawTable, 'postgres replay');
+	const table = rawTable.toLowerCase();
 	const seqTable = table + '_seq';
 	const pkCol = table + '_id';
 	const maxSize = options.size || 1000;
@@ -211,8 +213,6 @@ export function createReplay(client, options = {}) {
 	}
 	const autoMigrate = options.autoMigrate !== false;
 	const cleanupInterval = options.cleanupInterval !== undefined ? options.cleanupInterval : 60000;
-
-	assertSafeTableName(table, 'postgres replay');
 
 	const b = options.breaker;
 	const m = options.metrics;

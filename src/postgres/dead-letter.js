@@ -163,7 +163,9 @@ export function createDeadLetter(client, options = {}) {
 	// from the record at write time into a user_id column so `live.forget` can drop
 	// the user's undelivered payloads. Unset => not user-purgeable.
 	const forgetUserId = options.forgetUserId;
-	const table = options.table || 'svti_dead_letter';
+	const rawTable = options.table || 'svti_dead_letter';
+	assertSafeTableName(rawTable, 'postgres dead-letter');
+	const table = rawTable.toLowerCase();
 	const purgeTable = table + '_purges';
 	const scopeTable = table + '_scopes';
 	const pkCol = table + '_id';
@@ -174,8 +176,6 @@ export function createDeadLetter(client, options = {}) {
 	}
 	const autoMigrate = options.autoMigrate !== false;
 	const cleanupInterval = options.cleanupInterval !== undefined ? options.cleanupInterval : 60000;
-
-	assertSafeTableName(table, 'postgres dead-letter');
 
 	const b = options.breaker;
 	const m = options.metrics;
@@ -633,7 +633,7 @@ export function createDeadLetter(client, options = {}) {
 			const identity = await withBreaker(b, () => client.query(`SELECT identity FROM ${table}_pages WHERE slot = 'store'`));
 			const namespace = identity.rows[0]?.identity;
 			if (typeof namespace !== 'string') throw new Error('postgres dead-letter: missing page identity');
-			const store = 'pg:' + createHash('sha256').update(JSON.stringify([table.toLowerCase(), namespace])).digest('base64url');
+			const store = 'pg:' + createHash('sha256').update(JSON.stringify([table, namespace])).digest('base64url');
 			const boundary = decodeBoundary(after, store, topic);
 			const conditions = [], values = [];
 			let ordering = `failed_at DESC, ${pkCol} DESC`;

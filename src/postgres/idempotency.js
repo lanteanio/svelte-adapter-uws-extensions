@@ -106,13 +106,13 @@ export function createIdempotencyStore(client, options = {}) {
 		throw new Error(`postgres idempotency: maxResultBytes must be a positive integer or Infinity, got ${describeValue(maxResultBytes)}`);
 	}
 
-	const table = options.table || 'svti_idempotency';
+	const rawTable = options.table || 'svti_idempotency';
+	assertSafeTableName(rawTable, 'postgres idempotency');
+	const table = rawTable.toLowerCase();
 	const ttl = options.ttl || 48 * 3600;
 	const acquireTtl = options.acquireTtl || 60;
 	const autoMigrate = options.autoMigrate !== false;
 	const cleanupInterval = options.cleanupInterval !== undefined ? options.cleanupInterval : 60000;
-
-	assertSafeTableName(table, 'postgres idempotency');
 
 	const b = options.breaker;
 	const m = options.metrics;
