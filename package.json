@@ -294,7 +294,7 @@
 		"ioredis": "^5.10.1"
 	},
 	"optionalDependencies": {
-		"pg": "^8.0.3"
+		"pg": "^8.3.0"
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "^0.18.5",

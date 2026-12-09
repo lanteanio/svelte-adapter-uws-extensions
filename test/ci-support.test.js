@@ -86,7 +86,7 @@ describe('supported CI combinations', () => {
 
 	it('derives client floors from package ranges and tracks current stable clients', () => {
 		const fixture = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '>=0.6.0-next.96' } };
-		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.10.1', 'pg@8.0.3', 'svelte-adapter-uws@0.6.0-next.96']);
+		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.10.1', 'pg@8.3.0', 'svelte-adapter-uws@0.6.0-next.96']);
 		expect(clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11', '0.6.0-next.96', '0.6.0-next.97'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@0.6.0-next.97']);
 		expect(() => clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11'] })).toThrow('Cannot resolve');
 	});

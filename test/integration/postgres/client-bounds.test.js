@@ -14,6 +14,18 @@ function create(options = {}) {
 afterEach(async () => { await Promise.all(clients.splice(0).map((client) => client.end())); });
 
 describe('PostgreSQL pool bounds against the real driver', () => {
+	it('applies startup options to pooled and dedicated sessions before their first query', async () => {
+		const client = create({ options: { options: '-c search_path=pg_catalog -c default_transaction_read_only=on' } });
+		const sql = "SELECT current_schema() AS schema, current_setting('transaction_read_only') AS readonly";
+		const expected = [{ schema: 'pg_catalog', readonly: 'on' }];
+		expect((await client.query(sql)).rows).toEqual(expected);
+		const dedicated = client.createClient();
+		try {
+			await dedicated.connect();
+			expect((await dedicated.query(sql)).rows).toEqual(expected);
+		} finally { await dedicated.end(); }
+	});
+
 	it('sheds five excess writes in a healthy 105-call burst without opening the store breaker', async () => {
 		const client = create({ options: { max: 1 } });
 		const breaker = createCircuitBreaker({ failureThreshold: 5 });
