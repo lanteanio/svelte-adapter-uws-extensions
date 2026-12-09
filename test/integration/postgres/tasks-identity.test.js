@@ -222,7 +222,7 @@ describe('postgres tasks per-tenant dispatch (integration)', () => {
 		let statement;
 		const capture = {
 			query(config) {
-				if (config.name === 'tasks_claim_registered_' + TABLE) statement = config;
+				if (config.name === 'tasks_claim_reg_' + TABLE) statement = config;
 				return connection.query(config);
 			}
 		};
