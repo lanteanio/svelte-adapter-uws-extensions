@@ -14,6 +14,7 @@
  * can prove.
  */
 import { randomUUID } from 'node:crypto';
+import Redis from 'ioredis';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createCrdtCluster } from '../../../src/redis/crdt.js';
@@ -47,8 +48,7 @@ function namedDuplicates(client, name) {
 }
 
 /** The pubsub connections called `name` on every node, as `{ server, id }`. */
-async function namedPubsubClients(client, name) {
-	const servers = isClusterBackend() ? client.redis.nodes('all') : [client.redis];
+async function namedPubsubClients(servers, name) {
 	const found = [];
 	await Promise.all(servers.map(async (server) => {
 		const list = String(await server.call('CLIENT', 'LIST', 'TYPE', 'pubsub'));
@@ -65,10 +65,16 @@ async function namedPubsubClients(client, name) {
 
 describe('redis crdt cluster coordinator (integration)', () => {
 	let client;
+	let servers;
 	const coordinators = [];
 
 	beforeAll(() => {
 		client = createBackendClient({ keyPrefix: 'inttest-crdt:' });
+		// Independent Cluster clients can learn their replicas at different
+		// times. Query every fixture node directly for its local CLIENT LIST.
+		servers = isClusterBackend() ? process.env.INTEGRATION_REDIS_CLUSTER_NODES.split(',').map(address =>
+			new Redis('redis://' + address, { lazyConnect: true, maxRetriesPerRequest: 1 })
+		) : [client.redis];
 	});
 
 	beforeEach(async () => {
@@ -83,6 +89,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 	});
 
 	afterAll(async () => {
+		for (const server of servers ?? []) if (server !== client?.redis) server.disconnect();
 		if (client && typeof client.quit === 'function') await client.quit().catch(() => {});
 	});
 
@@ -110,7 +117,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 		const b = track(createCrdtCluster(named));
 		const ra = recorder(a);
 		const rb = recorder(b);
-		await waitFor(async () => (await namedPubsubClients(client, name)).length === 2, 10000);
+		await waitFor(async () => (await namedPubsubClients(servers, name)).length === 2, 10000);
 		return { a, b, ra, rb };
 	}
 
@@ -264,20 +271,48 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const a = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
 			const b = createDocInstance(named, backend, { persistLeaseMs: 900 }, quiet);
 			docs.push(a, b);
-			await a.join(topic);
-			await b.join(topic);
-			// A fixed warmup races a cold cluster's slot map and node handshakes.
-			// Wait until both relay subscriptions exist before dropping them.
-			let subs = [];
-			await waitFor(async () => (subs = await namedPubsubClients(client, name)).length === 2, 10000);
-			const killed = await Promise.all(subs.map(({ server, id }) => server.call('CLIENT', 'KILL', 'ID', id)));
-			expect(killed.reduce((total, count) => total + Number(count), 0)).toBe(2);
-			a.edit(topic, 'u1', 1);
-			b.edit(topic, 'u2', 2);
-			await waitFor(() => 'u1' in b.items(topic) && 'u2' in a.items(topic), 10000);
-			expect(a.items(topic)).toEqual({ u1: 1, u2: 2 });
-			expect(b.items(topic)).toEqual(a.items(topic));
-			expect(backend.writes).toEqual([]);
+			const channel = client.key('crdt:events');
+			const observer = servers[0].duplicate({ lazyConnect: true });
+			const frames = [];
+			observer.on('message', (name, message) => {
+				if (name !== channel) return;
+				const frame = JSON.parse(message);
+				if (frame.t === topic) frames.push(frame);
+			});
+			try {
+				await observer.connect();
+				await observer.subscribe(channel);
+				const subscribers = [a.subscribers[0], b.subscribers[0]];
+				await Promise.all(subscribers.map(sub => sub.subscribe(channel)));
+				await a.join(topic);
+				await b.join(topic);
+				await waitFor(() => frames.some(frame => frame.k === 'srep' && frame.to === b.crdt.instanceId));
+
+				// Establish a real gap before either connection can recover. A fast
+				// reconnect after CLIENT KILL could otherwise deliver both live edits.
+				await Promise.all(subscribers.map(sub => sub.unsubscribe(channel)));
+				a.edit(topic, 'u1', 1);
+				b.edit(topic, 'u2', 2);
+				await waitFor(() => [a, b].every(doc => frames.some(frame => frame.k === 'u' && frame.i === doc.crdt.instanceId)));
+				await Promise.all(subscribers.map(sub => sub.subscribe(channel)));
+				expect(a.items(topic)).toEqual({ u1: 1 });
+				expect(b.items(topic)).toEqual({ u2: 2 });
+
+				let subs;
+				await waitFor(async () => (subs = await namedPubsubClients(servers, name)).length === 2, 10000);
+				const start = frames.length;
+				const killed = await Promise.all(subs.map(({ server, id }) => server.call('CLIENT', 'KILL', 'ID', id)));
+				expect(killed.map(Number)).toEqual([1, 1]);
+				await waitFor(() => 'u1' in b.items(topic) && 'u2' in a.items(topic), 10000);
+				await waitFor(() => {
+					const repair = frames.slice(start);
+					return repair.some(request => request.k === 'sreq' && request.c &&
+						repair.some(reply => reply.k === 'srep' && reply.c === request.c && reply.to === request.i && reply.b?.length));
+				});
+				expect(a.items(topic)).toEqual({ u1: 1, u2: 2 });
+				expect(b.items(topic)).toEqual(a.items(topic));
+				expect(backend.writes).toEqual([]);
+			} finally { observer.disconnect(); }
 		});
 
 		it('moves no document bytes when a fresh lease finds the replicas converged', async () => {
@@ -293,12 +328,16 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const publish = client.redis.publish;
 			const sent = [];
 			client.redis.publish = function (channel, message) {
-				sent.push(JSON.parse(message));
+				if (channel === client.key('crdt:events')) {
+					const frame = JSON.parse(message);
+					if (frame.t === topic) sent.push(frame);
+				}
 				return publish.call(this, channel, message);
 			};
 			try {
 				expect(await b.crdt.acquirePersist(topic)).toBe(true); // fresh lease
-				await wait(100);
+				await waitFor(() => sent.some(request => request.k === 'sreq' && request.c && request.i === b.crdt.instanceId &&
+					sent.some(reply => reply.k === 'srep' && reply.c === request.c && reply.i === a.crdt.instanceId && reply.to === request.i)));
 			} finally {
 				client.redis.publish = publish;
 			}
