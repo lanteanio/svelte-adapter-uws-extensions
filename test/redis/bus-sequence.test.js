@@ -219,6 +219,111 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); await server.close(); }
 	});
 
+	it('keeps native validation and skips payload serialization on egress refusal with receipts', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {}, egress: { topic: { messages: 1 }, windowMs: 30000 } });
+		const { b, busA, close } = await pair('refused-receipts:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		const wrapped = busA.wrap(platform);
+		const calls = [];
+		const opts = { onCommit: receipt => calls.push(receipt) };
+		try {
+			for (const lane of ['publish', 'batch', 'publishWire']) {
+				let reads = 0;
+				const data = { toJSON() { reads++; return undefined; } };
+				const send = () => {
+					if (lane === 'batch') return wrapped.batch([{ topic: lane, event: 'msg', data }], opts);
+					if (lane === 'publishWire') return wrapped.publishWire(lane, 'msg', data, sharedCodec, opts);
+					return wrapped.publish(lane, 'msg', data, opts);
+				};
+				expect(send).toThrow(/no JSON form/);
+				expect(reads).toBe(1);
+				server.platform.publish(lane, 'prime', null);
+				expect(send()).toEqual(lane === 'batch' ? [false] : false);
+				expect(reads).toBe(1);
+			}
+			expect(calls).toEqual([]);
+			expect(b.published).toEqual([]);
+		} finally { await close(); await server.close(); }
+	});
+
+	it.each(['batch', 'deferred batch', 'deferred publish', 'deferred publishWire'])(
+		'keeps native and sibling data, topic and authority together for a %s receipt', async lane => {
+			const { createTestServer } = await import('svelte-adapter-uws/testing');
+			const { WebSocket } = await import('ws');
+			let serverWs;
+			const server = await createTestServer({ handler: { open(ws) { serverWs = ws; } } });
+			const { b, busA, busB, close } = await pair('mutable-receipts:');
+			const platform = Object.create(server.platform);
+			Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+			platform.trace.enabled = traced;
+			const wrapped = busA.wrap(platform);
+			const client = new WebSocket(server.wsUrl);
+			const local = [];
+			client.on('message', raw => { local.push(JSON.parse(raw.toString())); });
+			const data = { value: 7 };
+			const second = { topic: 'chat', event: 'second', data, options: { seq: 2, epoch: 15 } };
+			function mutate() {
+				data.value = 19;
+				second.topic = 'other';
+				second.event = 'changed';
+				second.data = { value: 99 };
+				second.options.seq = 42;
+				second.options.epoch = 96;
+			}
+			const commits = [];
+			const encodes = [];
+			const codec = { ...sharedCodec, encode(_event, input) { encodes.push([this, input]); return null; } };
+			const batch = [
+				{ topic: 'chat', event: 'first', data: 1, options: { seq: 1, onCommit: mutate } },
+				second
+			];
+			try {
+				await new Promise((resolve, reject) => { client.once('open', resolve); client.once('error', reject); });
+				await until(() => Boolean(serverWs));
+				if (lane === 'deferred publishWire') {
+					wrapped.registerWireCodec(codec);
+					client.send(JSON.stringify({ type: 'hello', caps: [codec.capability] }));
+				}
+				client.send(JSON.stringify({ type: 'subscribe', topic: 'chat', ref: 1 }));
+				await until(() => local.some(m => m.type === 'subscribed' && m.topic === 'chat'));
+				await follow(busB, 'other');
+				if (lane === 'batch') {
+					wrapped.batch(batch, { onCommit: r => commits.push(r.seq) });
+				} else {
+					server.platform.authorizeDelivery((_ws, ctx) => {
+						if (ctx.event === 'outer') {
+							if (lane === 'deferred batch') wrapped.batch(batch, { onCommit: r => commits.push(r.seq) });
+							else {
+								const options = { ...second.options, onCommit: r => commits.push(r.seq) };
+								if (lane === 'deferred publishWire') wrapped.publishWire('chat', 'second', data, codec, options);
+								else wrapped.publish('chat', 'second', data, options);
+							}
+							mutate();
+						}
+						return true;
+					});
+					server.platform.send(serverWs, 'chat', 'outer', null);
+				}
+				const batched = lane.endsWith('batch');
+				await until(() => b.published.length === (batched ? 2 : 1) && local.some(m => m.event === 'second'));
+				expect(commits).toEqual(batched ? [1, 2] : [2]);
+				if (lane === 'deferred publishWire') {
+					expect(encodes).toHaveLength(1);
+					expect(encodes[0][0]).toBe(codec);
+					expect(encodes[0][1]).toBe(data);
+				}
+				const firstCopy = local.find(m => m.event === 'second');
+				expect(firstCopy).toMatchObject({ topic: 'chat', event: 'second', data: { value: lane === 'batch' ? 19 : 7 }, seq: 2 });
+				expect(b.published.at(-1)).toMatchObject({
+					topic: firstCopy.topic, event: firstCopy.event, data: firstCopy.data, options: { seq: firstCopy.seq, epoch: 15 }
+				});
+			} finally { client.terminate(); await close(); await server.close(); }
+		}
+	);
+
 	it('preserves per-entry compression for ordinary batch publishes', async () => {
 		const { b, wrapped, close } = await pair('batch-entry-compression:');
 		try {

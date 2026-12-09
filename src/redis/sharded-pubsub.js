@@ -1,4 +1,4 @@
-import { deliverAdmittedBatch, hasBatchReceipts, relayBatchWithReceipts } from './_publish-receipts.js';
+import { deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts } from './_publish-receipts.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
@@ -2097,12 +2097,18 @@ export function createShardedBus(client, options = {}) {
 				const local = relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event));
 				const delivery = { ...local };
 				const report = delivery.onCommit;
+				// A frame carried only by the native worker relay must keep its
+				// original structured-clone payload for the sibling worker codec.
+				const nativeWireRelay = wire && MULTI_WORKER_RUNTIME && local?.relay !== false;
+				const capturedData = nativeWireRelay ? data : receiptData(data);
+				const envelope = wire ? wireEnvelope(topic, event, capturedData, wire, delivery) : singleEnvelope(topic, event, capturedData, delivery);
 				delivery.onCommit = receipt => {
-					const envelope = wire ? wireEnvelope(topic, event, data, wire, delivery) : singleEnvelope(topic, event, data, delivery);
 					queued = relayTraced(channelFor(topic), envelope, [topic], traceContext);
 					report(receipt);
 				};
-				const result = wire ? platform.publishWire(topic, event, data, wire, delivery) : platform.publish(topic, event, data, delivery);
+				const result = wire
+					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
+					: platform.publish(topic, event, capturedData, delivery);
 				return !wire && queued && event === GAP_EVENT ? true : result;
 			}
 			const publishTraced = (topic, event, data, opts) => {
