@@ -95,17 +95,20 @@ export function receivedSeq(s) {
  * @param {unknown} s
  * @param {unknown} [j]
  * @param {boolean} [compress]
+ * @param {unknown} [epoch]
  * @returns {Record<string, any>}
  */
-export function receivedOptions(s, j, compress) {
+export function receivedOptions(s, j, compress, epoch) {
 	const seq = receivedSeq(s);
-	if (j === undefined && typeof compress !== 'boolean') {
+	const hasEpoch = seq !== false && typeof epoch === 'number' && Number.isInteger(epoch) && epoch >= 0 && epoch <= 0xffffffff;
+	if (j === undefined && typeof compress !== 'boolean' && !hasEpoch) {
 		if (seq === undefined) return RECEIVED_COUNTER;
 		if (seq === false) return RECEIVED_UNSEQUENCED;
 	}
 	/** @type {Record<string, any>} */
 	const opts = { relay: false };
 	if (seq !== undefined) opts.seq = seq;
+	if (hasEpoch) opts.epoch = epoch;
 	if (j !== undefined) opts.jitterMs = j;
 	if (typeof compress === 'boolean') opts.compress = compress;
 	return opts;
@@ -174,6 +177,7 @@ export function relayEntry(m) {
 		if (typeof o.jitterMs === 'number' && o.jitterMs > 0) entry.j = o.jitterMs;
 		const s = carriedSeq(o.seq);
 		if (s !== undefined) entry.s = s;
+		if (s !== false && o.epoch != null) entry.epoch = o.epoch;
 	}
 	return entry;
 }

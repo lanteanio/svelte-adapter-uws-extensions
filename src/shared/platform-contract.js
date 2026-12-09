@@ -44,6 +44,7 @@ export function resolvePlatformContract(input, label, required = []) {
 		}
 	}
 	return {
+		commitReceipts: contract.adapter === 'svelte-adapter-uws' || contract.adapter === 'svelte-adapter-uws/testing',
 		receive: hasWorkerFunction('deliverReceived') ? 'deliverReceived' : 'publish',
 		publishWire: hasWorkerFunction('publishWire'),
 		batch: hasWorkerFunction('publishBatched'),

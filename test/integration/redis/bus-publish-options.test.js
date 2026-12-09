@@ -43,15 +43,15 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 		await b.activate(remote);
 		if (kind === 'sharded') for (const topic of topics) await b.follow(topic);
 		const wrapped = a.wrap(local);
-		wrapped.publish('chat', 'msg', 101, { compress: false });
+		wrapped.publish('chat', 'msg', 101, { compress: false, seq: 10, epoch: 0 });
 		wrapped.batch([
-			{ topic: 'chat', event: 'msg', data: 102, options: { compress: true } },
+			{ topic: 'chat', event: 'msg', data: 102, options: { compress: true, seq: 11, epoch: 4294967295 } },
 			{ topic: 'chat', event: 'msg', data: 103, options: { compress: false } }
 		]);
 		wrapped.publishBatched([
 			{ topic: 'chat', event: 'msg', data: 0, coalesceKey: 'position' },
 			{ topic: 'chat', event: 'msg', data: 1 },
-			{ topic: 'chat', event: 'msg', data: 2, coalesceKey: 'position' },
+			{ topic: 'chat', event: 'msg', data: 2, coalesceKey: 'position', options: { seq: 12, epoch: 31 } },
 			{ topic: 'chat', event: 'msg', data: 3, coalesceKey: 'local' },
 			{ topic: 'chat', event: 'msg', data: 4, coalesceKey: 'local', options: { relay: false } },
 			{ topic: 'other', event: 'msg', data: 5, coalesceKey: 'cross-topic' },
@@ -65,6 +65,7 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 		const data = remote.published.filter(frame => frame.event === 'msg');
 		expect(remote.published).toHaveLength(6 + topics.length);
 		expect(data.map(frame => [frame.topic, frame.data])).toEqual([101, 102, 103, 1, 2, 6].map(value => ['chat', value]));
+		expect(data.map(frame => frame.options.epoch)).toEqual([0, 4294967295, undefined, undefined, 31, undefined]);
 		expect(data.slice(0, 3).map(frame => frame.options.compress)).toEqual([false, true, false]);
 		if (fallback) expect(data.slice(3).map(frame => frame.options.compress)).toEqual([false, false, false]);
 		else expect(remote.publishedBatches[0].options).toBeUndefined();

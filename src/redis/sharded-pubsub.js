@@ -1,3 +1,4 @@
+import { deliverAdmittedBatch, hasBatchReceipts, relayBatchWithReceipts } from './_publish-receipts.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
@@ -545,11 +546,11 @@ export function createShardedBus(client, options = {}) {
 			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
-				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined);
+				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined, parsed.epoch);
 				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
 				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
-				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true));
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch));
 			}
 			return;
 		}
@@ -567,7 +568,7 @@ export function createShardedBus(client, options = {}) {
 					topic: m.topic,
 					event: m.event,
 					data: m.data,
-					options: receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined)
+					options: receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch)
 				});
 			}
 			if (local.length === 0) return;
@@ -596,7 +597,7 @@ export function createShardedBus(client, options = {}) {
 			}
 			// Re-apply the de-herd window (`j`) and the origin's seq choice (`s`);
 			// `relay: false` stops the re-relay.
-			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress));
+			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch));
 		}
 	}
 
@@ -619,6 +620,7 @@ export function createShardedBus(client, options = {}) {
 		}
 		const s = opts ? carriedSeq(opts.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
+		if (s !== false && opts?.epoch != null) /** @type {any} */ (env).epoch = opts.epoch;
 		if (typeof opts?.compress === 'boolean') /** @type {any} */ (env).compress = opts.compress;
 		return env;
 	}
@@ -678,6 +680,7 @@ export function createShardedBus(client, options = {}) {
 		if (opts && opts.compress === true) /** @type {any} */ (env).compress = true;
 		const s = opts ? carriedSeq(opts.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
+		if (s !== false && opts?.epoch != null) /** @type {any} */ (env).epoch = opts.epoch;
 		return env;
 	}
 
@@ -2089,9 +2092,25 @@ export function createShardedBus(client, options = {}) {
 			// its lifetime and the choice is made once, here.
 			const traced = (fn) => runTraceOperation(platform, 'redis.sharded-pubsub.publish', 'producer',
 				liveTraceContext(platform), REDIS_TRACE_ATTRIBUTES, fn);
+			function publishWithReceipt(topic, event, data, wire, options, traceContext) {
+				let queued = false;
+				const local = relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event));
+				const delivery = { ...local };
+				const report = delivery.onCommit;
+				delivery.onCommit = receipt => {
+					const envelope = wire ? wireEnvelope(topic, event, data, wire, delivery) : singleEnvelope(topic, event, data, delivery);
+					queued = relayTraced(channelFor(topic), envelope, [topic], traceContext);
+					report(receipt);
+				};
+				const result = wire ? platform.publishWire(topic, event, data, wire, delivery) : platform.publish(topic, event, data, delivery);
+				return !wire && queued && event === GAP_EVENT ? true : result;
+			}
 			const publishTraced = (topic, event, data, opts) => {
 				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 				return traced((traceContext) => {
+					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, null, opts, traceContext);
+					}
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(channelFor(topic), singleEnvelope(topic, event, data, opts), [topic], traceContext);
 					return scheduled && event === GAP_EVENT ? true : result;
@@ -2109,8 +2128,12 @@ export function createShardedBus(client, options = {}) {
 				}
 				return false;
 			};
-			const batchTraced = (messages) => (!relaysAny(messages) ? platform.batch(messages) : traced((traceContext) => {
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings));
+			const batchTraced = (messages, options) => (!relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+						m => relayTraced(channelFor(m.topic), singleEnvelope(m.topic, m.event, m.data, m.options), [m.topic], traceContext));
+				}
+				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
 				for (let i = 0; i < messages.length; i++) {
 					const mes = messages[i];
 					if (!mes.options || mes.options.relay !== false) {
@@ -2141,7 +2164,11 @@ export function createShardedBus(client, options = {}) {
 						prepared[index++] = topics;
 					}
 					const admitted = admitBatch(prepared);
-					try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
+					const local = relayedBatchLocally(messages, entryReachesSiblings);
+					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+						return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, prepared.length / 4));
+					}
+					try { platform.publishBatched(local, options); }
 					catch (err) { relayQueue.withdraw(admitted, prepared.length / 4); throw err; }
 				});
 			};
@@ -2154,6 +2181,9 @@ export function createShardedBus(client, options = {}) {
 					return platform.publishWire(topic, event, data, wire, opts);
 				}
 				return traced((traceContext) => {
+					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, wire, opts, traceContext);
+					}
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					relayTraced(channelFor(topic), wireEnvelope(topic, event, data, wire, opts), [topic], traceContext);
 					return result;
@@ -2163,8 +2193,12 @@ export function createShardedBus(client, options = {}) {
 			// messages produce N wire frames per subscriber. Use
 			// `publishBatched` instead when you want one wire frame per
 			// subscriber per call.
-			const batchUntraced = (messages) => {
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings));
+			const batchUntraced = (messages, options) => {
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+						m => scheduleRelay(channelFor(m.topic), JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), [m.topic]));
+				}
+				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
 				for (let i = 0; i < messages.length; i++) {
 					const mes = messages[i];
 					if (!mes.options || mes.options.relay !== false) {
@@ -2196,7 +2230,11 @@ export function createShardedBus(client, options = {}) {
 					prepared[index++] = topics;
 				}
 				const admitted = admitBatch(prepared);
-				try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
+				const local = relayedBatchLocally(messages, entryReachesSiblings);
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, prepared.length / 4));
+				}
+				try { platform.publishBatched(local, options); }
 				catch (err) { relayQueue.withdraw(admitted, prepared.length / 4); throw err; }
 			};
 			const tracing = traceEnabled(platform);
@@ -2230,6 +2268,9 @@ export function createShardedBus(client, options = {}) {
 					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
+					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, null, opts, null);
+					}
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = scheduleRelay(channelFor(topic), JSON.stringify(singleEnvelope(topic, event, data, opts)), [topic]);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
@@ -2268,6 +2309,9 @@ export function createShardedBus(client, options = {}) {
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, opts) => {
 					if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
 						return platform.publishWire(topic, event, data, wire, opts);
+					}
+					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, wire, opts, null);
 					}
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					// excludeWs is NOT carried: the excluded socket is local to this
@@ -2350,6 +2394,7 @@ export function createShardedBus(client, options = {}) {
 				sendWireBatch: typeof platform.sendWireBatch === 'function' ? platform.sendWireBatch.bind(platform) : undefined,
 				get assertions() { return platform.assertions; },
 				get metrics() { return platform.metrics; },
+				setMetrics: platform.setMetrics?.bind(platform),
 				get maxPayloadLength() { return platform.maxPayloadLength; },
 				bufferedAmount: typeof platform.bufferedAmount === 'function' ? platform.bufferedAmount.bind(platform) : undefined,
 				get closedWsAborts() { return platform.closedWsAborts ?? 0; },

@@ -198,7 +198,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			expect(platform.publishedWire[0].event).toBe('snapshot');
 			expect(platform.publishedWire[0].data).toEqual({ tick: 9 });
 			expectRegisteredCodec(platform.publishedWire[0].wire, codec);
-			expect(platform.publishedWire[0].options).toEqual({ relay: false });
+			expect(platform.publishedWire[0].options).toEqual({ relay: false, seq: false });
 			// NOT the JSON publish path.
 			expect(platform.published.filter((p) => p.event === 'snapshot')).toHaveLength(0);
 		});
@@ -216,7 +216,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			}));
 
 			expect(platform.publishedWire).toHaveLength(1);
-			expect(platform.publishedWire[0].options).toEqual({ relay: false, compress: true });
+			expect(platform.publishedWire[0].options).toEqual({ relay: false, seq: false, compress: true });
 		});
 
 		it('delivers relayed data as JSON when the named codec requires connection state', async () => {
@@ -321,7 +321,7 @@ describe('pubsub bus: shared binary fan-out relay', () => {
 			expect(platformB.publishedWire).toHaveLength(1);
 			expect(platformB.publishedWire[0].topic).toBe('world');
 			expectRegisteredCodec(platformB.publishedWire[0].wire, codec);
-			expect(platformB.publishedWire[0].options).toEqual({ relay: false });
+			expect(platformB.publishedWire[0].options).toEqual({ relay: false, seq: false });
 			expect(platformB.published.filter((p) => p.event === 'snapshot')).toHaveLength(0);
 		});
 	});
@@ -350,7 +350,7 @@ describe('sharded bus: shared binary fan-out relay', () => {
 		expect(platformB.publishedWire).toHaveLength(1);
 		expect(platformB.publishedWire[0].topic).toBe('world:1');
 		expectRegisteredCodec(platformB.publishedWire[0].wire, codec);
-		expect(platformB.publishedWire[0].options).toEqual({ relay: false });
+		expect(platformB.publishedWire[0].options).toEqual({ relay: false, seq: false });
 
 		await busA.deactivate();
 		await busB.deactivate();

@@ -1,3 +1,4 @@
+import { deliverAdmittedBatch, hasBatchReceipts, relayBatchWithReceipts } from './_publish-receipts.js';
 import { createClusterPublisher, publisherStartupCancelled } from './_cluster-publisher.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
@@ -528,11 +529,11 @@ export function createPubSubBus(client, options = {}) {
 			const codec = wireCodecs.codecs.get(parsed.capability);
 			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
-				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined);
+				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined, parsed.epoch);
 				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
 				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
-				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true));
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch));
 			}
 			return;
 		}
@@ -549,7 +550,7 @@ export function createPubSubBus(client, options = {}) {
 					topic: m.topic,
 					event: m.event,
 					data: m.data,
-					options: receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined)
+					options: receivedOptions(m.s, m.j, parsed.compress === true ? true : undefined, m.epoch)
 				});
 			}
 			if (local.length === 0) return;
@@ -580,7 +581,7 @@ export function createPubSubBus(client, options = {}) {
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
 			// choice (carried as `s`) so this node's subscribers stagger AND dedup
 			// against the origin's seq space; `relay: false` stops the re-relay.
-			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress));
+			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch));
 		}
 	}
 
@@ -602,6 +603,7 @@ export function createPubSubBus(client, options = {}) {
 		}
 		const s = options ? carriedSeq(options.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
+		if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 		if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
 		return env;
 	}
@@ -659,6 +661,7 @@ export function createPubSubBus(client, options = {}) {
 		if (options && options.compress === true) /** @type {any} */ (env).compress = true;
 		const s = options ? carriedSeq(options.seq) : undefined;
 		if (s !== undefined) /** @type {any} */ (env).s = s;
+		if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 		return env;
 	}
 
@@ -1005,9 +1008,25 @@ export function createPubSubBus(client, options = {}) {
 			// its lifetime and the choice is made once, here.
 			const traced = (fn) => runTraceOperation(platform, 'redis.pubsub.publish', 'producer',
 				liveTraceContext(platform), REDIS_TRACE_ATTRIBUTES, fn);
+			function publishWithReceipt(topic, event, data, wire, options, traceContext) {
+				let queued = false;
+				const local = relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event));
+				const delivery = { ...local };
+				const report = delivery.onCommit;
+				delivery.onCommit = receipt => {
+					const envelope = wire ? wireEnvelope(topic, event, data, wire, delivery) : singleEnvelope(topic, event, data, delivery);
+					queued = relayTraced(envelope, 1, traceContext);
+					report(receipt);
+				};
+				const result = wire ? platform.publishWire(topic, event, data, wire, delivery) : platform.publish(topic, event, data, delivery);
+				return !wire && queued && event === GAP_EVENT ? true : result;
+			}
 			const publishTraced = (topic, event, data, options) => {
 				if (options && options.relay === false) return platform.publish(topic, event, data, options);
 				return traced((traceContext) => {
+					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, null, options, traceContext);
+					}
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
 					return scheduled && event === GAP_EVENT ? true : result;
@@ -1025,8 +1044,12 @@ export function createPubSubBus(client, options = {}) {
 				}
 				return false;
 			};
-			const batchTraced = (messages) => (!relaysAny(messages) ? platform.batch(messages) : traced((traceContext) => {
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings));
+			const batchTraced = (messages, options) => (!relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+						m => relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext));
+				}
+				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
 				for (let i = 0; i < messages.length; i++) {
 					const m = messages[i];
 					if (!m.options || m.options.relay !== false) {
@@ -1046,7 +1069,11 @@ export function createPubSubBus(client, options = {}) {
 					if (relayable.length === 0) return platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options);
 					const msg = prepareBatch(relayable, options, traceContext);
 					const admitted = admitBatch(msg, relayable.length, relayable);
-					try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
+					const local = relayedBatchLocally(messages, entryReachesSiblings);
+					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+						return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, 1));
+					}
+					try { platform.publishBatched(local, options); }
 					catch (err) { relayQueue.withdraw(admitted, 1); throw err; }
 				});
 			};
@@ -1059,6 +1086,9 @@ export function createPubSubBus(client, options = {}) {
 					return platform.publishWire(topic, event, data, wire, options);
 				}
 				return traced((traceContext) => {
+					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, wire, options, traceContext);
+					}
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					relayTraced(wireEnvelope(topic, event, data, wire, options), 1, traceContext);
 					return result;
@@ -1068,8 +1098,12 @@ export function createPubSubBus(client, options = {}) {
 			// messages produce N wire frames per subscriber. Use
 			// `publishBatched` instead when you want one wire frame per
 			// subscriber per call.
-			const batchUntraced = (messages) => {
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings));
+			const batchUntraced = (messages, options) => {
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+						m => scheduleRelay(JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic));
+				}
+				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
 				for (let i = 0; i < messages.length; i++) {
 					const m = messages[i];
 					if (!m.options || m.options.relay !== false) {
@@ -1098,7 +1132,11 @@ export function createPubSubBus(client, options = {}) {
 				const msg = encodeBatch(env);
 				if (msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) oversizedBatch(null);
 				const admitted = admitBatch(msg, relayable.length, relayable);
-				try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
+				const local = relayedBatchLocally(messages, entryReachesSiblings);
+				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+					return deliverAdmittedBatch(platform, local, options, () => relayQueue.withdraw(admitted, 1));
+				}
+				try { platform.publishBatched(local, options); }
 				catch (err) { relayQueue.withdraw(admitted, 1); throw err; }
 			};
 			const tracing = traceEnabled(platform);
@@ -1132,6 +1170,9 @@ export function createPubSubBus(client, options = {}) {
 					if (options && options.relay === false) return platform.publish(topic, event, data, options);
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
+					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, null, options, null);
+					}
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 
 					// Carry the de-herd window across the cluster so subscribers on
@@ -1150,6 +1191,7 @@ export function createPubSubBus(client, options = {}) {
 					// the common counter-stamped publish (byte-identical relay wire).
 					const s = options ? carriedSeq(options.seq) : undefined;
 					if (s !== undefined) /** @type {any} */ (env).s = s;
+					if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 					if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
 					const scheduled = scheduleRelay(JSON.stringify(env), 1, topic);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
@@ -1191,6 +1233,9 @@ export function createPubSubBus(client, options = {}) {
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, options) => {
 					if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
 						return platform.publishWire(topic, event, data, wire, options);
+					}
+					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
+						return publishWithReceipt(topic, event, data, wire, options, null);
 					}
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					// excludeWs is NOT carried: the excluded socket is local to this
@@ -1274,6 +1319,7 @@ export function createPubSubBus(client, options = {}) {
 				sendWireBatch: typeof platform.sendWireBatch === 'function' ? platform.sendWireBatch.bind(platform) : undefined,
 				get assertions() { return platform.assertions; },
 				get metrics() { return platform.metrics; },
+				setMetrics: platform.setMetrics?.bind(platform),
 				get maxPayloadLength() { return platform.maxPayloadLength; },
 				bufferedAmount: typeof platform.bufferedAmount === 'function' ? platform.bufferedAmount.bind(platform) : undefined,
 				get closedWsAborts() { return platform.closedWsAborts ?? 0; },

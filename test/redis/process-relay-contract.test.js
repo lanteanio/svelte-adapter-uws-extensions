@@ -123,8 +123,8 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 		it('preserves sibling order between single publishes and coalesced values', async () => {
 			const { source, sibling, wrapped } = await setup();
 			const received = [];
-			const publish = sibling.publish;
-			sibling.publish = (...args) => { received.push(args[1]); return publish(...args); };
+			const receive = sibling.deliverReceived;
+			sibling.deliverReceived = (...args) => { received.push(args[1]); return receive(...args); };
 			const socket = {};
 			sibling.forEachSubscriber = (_, visit) => visit(socket);
 			const sendCoalesced = sibling.sendCoalesced;

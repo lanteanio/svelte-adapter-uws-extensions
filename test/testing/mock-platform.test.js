@@ -15,7 +15,7 @@ import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }
@@ -331,14 +331,22 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		};
 		const adapter = seqs(server.platform);
 		expect(seqs(mock)).toEqual(adapter);
-		expect(adapter).toEqual([
-			'TypeError: Do not know how to serialize a BigInt',
-			2,
-			'Error: refused id',
-			4,
-			5,
-			6
-		]);
+		const refusal = 'GameSerializationError: game data or id has no wire representation';
+		expect(adapter).toEqual([refusal, 1, refusal, refusal, refusal, 2]);
+	});
+
+	it('keeps received JSON and binary frames outside the origin sequence and commit reports', () => {
+		const topic = 'external-receive-room';
+		for (const p of [server.platform, mockPlatform()]) {
+			const seen = [];
+			const onCommit = receipt => seen.push(receipt);
+			for (const wire of [undefined, codec]) {
+				p.deliverReceived(topic, 'e', 1, { wire, onCommit });
+				p.deliverReceived(topic, 'e', 1, { seq: 25, epoch: 0, wire, onCommit });
+			}
+			expect(seen).toEqual([]);
+			expect(p.publishGame(null, topic, 'e', 1).seq).toBe(1);
+		}
 	});
 
 	it('shares one per-topic sequence counter across every publish lane', () => {
@@ -406,7 +414,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			return { result, seen };
 		};
 		const expected = { result: true, seen: [
-			{ index: 0, data: 'a', seq: 4 }, { index: 1, data: 'b', seq: false }, { index: 2, data: 'c', seq: undefined }
+			{ index: 0, data: 'a', seq: 4, relayed: false }, { index: 1, data: 'b', seq: false, relayed: false }, { index: 2, data: 'c', seq: undefined, relayed: false }
 		] };
 		const subscribedMock = mockPlatform();
 		await subscribedMock.subscribe(mockWs(), ROOM);

@@ -171,6 +171,54 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		}
 	});
 
+	it.each(['publish', 'publishWire'])('keeps a committed %s relay when its caller callback throws', async lane => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {} });
+		const { b, busA, close } = await pair('single-receipts:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		const wrapped = busA.wrap(platform);
+		const calls = [];
+		const failure = new Error('test callback');
+		const options = { seq: 12, epoch: 0, onCommit(receipt) { calls.push(receipt); throw failure; } };
+		try {
+			const args = lane === 'publish' ? [options] : [sharedCodec, options];
+			expect(() => wrapped[lane]('chat', 'one', 42, ...args)).toThrow(failure);
+			expect(calls).toEqual([{ seq: 12, relayed: false }]);
+			await until(() => b.published.length === 1);
+			expect(b.published[0]).toMatchObject({ event: 'one', data: 42, options: { seq: 12, epoch: 0 } });
+		} finally { await close(); await server.close(); }
+	});
+
+	it.each(['batch', 'publishBatched'])('preserves %s delivery when its commit callback throws', async lane => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {} });
+		const { b, busA, close } = await pair('batch-receipts:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		const wrapped = busA.wrap(platform);
+		const calls = [];
+		const failure = new Error('test callback');
+		const entries = [
+			{ topic: 'chat', event: 'one', data: 1, options: { seq: 5, epoch: 0, onCommit: receipt => calls.push(receipt.seq) } },
+			{ topic: 'chat', event: 'local', data: 2, options: { relay: false, seq: false } },
+			{ topic: 'chat', event: 'three', data: 3, options: { seq: 7, epoch: 4294967295 } }
+		];
+		try {
+			expect(() => wrapped[lane](entries, { onCommit(entry) {
+				calls.push(entry.event);
+				if (entry.index === 0) throw failure;
+			} })).toThrow(failure);
+			expect(calls).toEqual([5, 'one', 'local', 'three']);
+			await until(() => b.published.length === 2);
+			expect(b.published.map(m => [m.event, m.options.seq, m.options.epoch])).toEqual([
+				['one', 5, 0], ['three', 7, 4294967295]
+			]);
+		} finally { await close(); await server.close(); }
+	});
+
 	it('preserves per-entry compression for ordinary batch publishes', async () => {
 		const { b, wrapped, close } = await pair('batch-entry-compression:');
 		try {
