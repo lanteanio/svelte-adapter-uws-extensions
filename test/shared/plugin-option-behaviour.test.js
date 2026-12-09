@@ -47,10 +47,16 @@ beforeEach(() => {
 	setRuntimeEnv({ clock, timers });
 	created = [];
 });
-afterEach(async () => {
-	for (const value of created) {
+async function finishScenario() {
+	for (const value of created.splice(0)) {
 		try { await value?.destroy?.(); } catch { /* best-effort */ }
 	}
+	// Some in-memory plugins own an interval and expose no destroy method.
+	// Each option's observation must start with an independent timer queue.
+	vi.clearAllTimers();
+}
+afterEach(async () => {
+	await finishScenario();
 	leadRuntime.resetRuntimeEnv();
 	resetRuntimeEnv();
 	vi.useRealTimers();
@@ -457,6 +463,7 @@ describe('options shared with the in-memory plugins behave the same', () => {
 		for (const value of ODD_VALUES) {
 			if (!constructs(sides.lead, key, value)) continue;
 			records.add(JSON.stringify(await scenario(sides.lead, { [key]: value })));
+			await finishScenario();
 		}
 		expect(records.size).toBeGreaterThanOrEqual(2);
 	});
