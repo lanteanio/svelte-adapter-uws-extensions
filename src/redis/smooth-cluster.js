@@ -142,6 +142,7 @@ const MAX_LEASE_TOPIC_CACHE = 4096;
  * when another instance's tenure is live.
  */
 const SMOOTH_ACQUIRE_SCRIPT = `-- SMOOTH_ACQUIRE_V1
+pcall(redis.replicate_commands)
 local held = redis.call('GET', KEYS[1])
 local replaced = nil
 if held then

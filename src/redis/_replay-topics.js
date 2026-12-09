@@ -144,6 +144,7 @@ local nowMs = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]
  */
 const RESERVE_SCRIPT = `
 -- REPLAY_TOPIC_RESERVE
+pcall(redis.replicate_commands)
 local seedKey = KEYS[1]
 local registryKey = KEYS[2]
 local topic = ARGV[1]
@@ -295,6 +296,7 @@ return removed
  */
 export const TOUCH_SCRIPT = `
 -- REPLAY_TOPIC_TOUCH
+pcall(redis.replicate_commands)
 local pttl = redis.call('pttl', KEYS[1])
 if pttl == -2 then
   return 0
@@ -316,6 +318,7 @@ return 1
  */
 const SEED_LEASE_SCRIPT = `
 -- REPLAY_SEED_LEASE
+pcall(redis.replicate_commands)
 local seedKey = KEYS[1]
 if redis.call('hget', seedKey, 'seeded') == '1' then
   return 2
@@ -343,6 +346,7 @@ return 1
  */
 const SEED_PROGRESS_SCRIPT = `
 -- REPLAY_SEED_PROGRESS
+pcall(redis.replicate_commands)
 local seedKey = KEYS[1]
 local registryKey = KEYS[2]
 if redis.call('hget', seedKey, 'lease') ~= ARGV[1] then
@@ -394,6 +398,7 @@ return redis.call('zcard', KEYS[2])
  */
 const CLEAR_TOPIC_SCRIPT = `
 -- REPLAY_CLEAR_TOPIC
+pcall(redis.replicate_commands)
 local ttl = tonumber(ARGV[2])
 if ttl == nil or tonumber(ARGV[1]) == nil then
   return redis.error_reply('REPLAY_CLEAR_TOPIC: epoch/ttl must be numeric')

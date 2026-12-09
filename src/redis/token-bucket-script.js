@@ -42,6 +42,7 @@
  */
 
 export const CONSUME_SCRIPT = `
+pcall(redis.replicate_commands)
 local key = KEYS[1]
 local maxPoints = tonumber(ARGV[1])
 local interval = tonumber(ARGV[2])
@@ -180,6 +181,7 @@ return {0, math.max(0, points), resetAt - now}
 // bannedUntil. Same ARGV[1..5] and emergency-scale clamp as CONSUME_SCRIPT.
 export const SLIDING_SCRIPT = `
 -- SLIDING_CONSUME
+pcall(redis.replicate_commands)
 local key = KEYS[1]
 local maxPoints = tonumber(ARGV[1])
 local interval = tonumber(ARGV[2])
@@ -346,6 +348,7 @@ return {0, math.floor(remaining), resetMs}
 // stored-points clamp is needed. State fields: tat, bannedUntil.
 export const GCRA_SCRIPT = `
 -- GCRA_CONSUME
+pcall(redis.replicate_commands)
 local key = KEYS[1]
 local maxPoints = tonumber(ARGV[1])
 local interval = tonumber(ARGV[2])

@@ -168,6 +168,7 @@ end
 // timestamp and a fresh generation. The generation distinguishes purges even
 // when the server clock repeats or moves backward between read and write.
 const FENCE_CLOCK = `-- DLQ_FENCE_CLOCK
+pcall(redis.replicate_commands)
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local prior = redis.call('GET', KEYS[1])
@@ -190,6 +191,7 @@ return { now, prior, generation }
 // 2 the retained receipt of the same key, 0 dropped by the tombstone or
 // already expired against ttlMs, -1 not serializable and no receipt to return.
 const ADD_SCRIPT = `-- DLQ_ADD
+pcall(redis.replicate_commands)
 ${PRELUDE}
 ${PAGE_INDEX}
 local time = redis.call('TIME')

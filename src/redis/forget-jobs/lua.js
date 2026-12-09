@@ -1,7 +1,7 @@
 /** Fixed same-slot collection indexes; opaque job references are hash fields. */
 export const FORGET_JOBS_SCRIPT = `
 -- FORGET_JOBS
-redis.replicate_commands()
+pcall(redis.replicate_commands)
 local op, req = ARGV[1], cjson.decode(ARGV[2])
 local maximum, retention = tonumber(ARGV[3]), 2592000000
 local time = redis.call('TIME')

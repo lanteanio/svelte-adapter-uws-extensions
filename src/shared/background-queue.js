@@ -241,6 +241,7 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 }
 
 const REDIS_DLQ_METRICS_SCRIPT = `-- DLQ_BACKGROUND_METRICS svti:background-dlq-metrics
+pcall(redis.replicate_commands)
 local owner = redis.call('GET', KEYS[1])
 if owner and owner ~= ARGV[1] then return {0} end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])

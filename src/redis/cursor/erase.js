@@ -17,6 +17,7 @@ export function erasureStateKey(key) {
 // write but before Redis executes it or before the relay reaches this worker.
 export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
+pcall(redis.replicate_commands)
 local quiet = false
 if #KEYS == 2 then
   local state = redis.call('GET', KEYS[2])

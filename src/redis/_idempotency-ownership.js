@@ -8,6 +8,7 @@ export const RESULT_PREFIX = '__idem_result_v2__:';
 // still match the original pending token and cannot extend its pending lease.
 export const OWNERSHIP_SCRIPT = `
 -- IDEM_OWNERSHIP
+pcall(redis.replicate_commands)
 local key, op, owner, primary = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
 local metadata = redis.call('HMGET', key, '@unarmed', '@expires')
 local unarmed = tonumber(metadata[1] or '0')

@@ -1,8 +1,9 @@
-import { beforeEach, it, expect } from 'vitest';
+import { beforeEach, describe, it, expect } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { sessionIdentityContract } from '../helpers/session-identity-contract.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { identityKey } from '../../src/shared/forget-identity.js';
 let client;
 beforeEach(() => { client = mockRedisClient('session-identity:'); });
 sessionIdentityContract(() => client);
@@ -122,4 +123,220 @@ it('renews with a plain SET on a server without PEXPIRE GT', async () => {
 	}
 	expect(calls).toBe(1);
 	expect(await client.redis.exists(coverageKey())).toBe(1);
+});
+
+describe('purgeUser on Redis 6 (perField === false)', () => {
+	// Configure the mock client to advertise Redis 6.2 and reject Redis 7+
+	// PEXPIRE NX/GT/XX/LT flags on both direct calls and MULTI transactions.
+	function makeRedis6Client() {
+		const c = mockRedisClient('session-redis6:');
+		c.redis._info = '# Server\nredis_version:6.2.14\n';
+
+		const pexpireFlags = [];
+		const rejectFlags = (args) => {
+			if (args.length > 2) {
+				pexpireFlags.push(args);
+				throw new Error("ERR wrong number of arguments for 'pexpire' command");
+			}
+		};
+
+		const origPexpire = c.redis.pexpire;
+		c.redis.pexpire = async function (...args) {
+			rejectFlags(args);
+			return origPexpire.apply(this, args);
+		};
+
+		const origMulti = c.redis.multi;
+		c.redis.multi = function (...mArgs) {
+			const tx = origMulti.apply(this, mArgs);
+			const proxy = new Proxy(tx, {
+				get(target, prop) {
+					const value = Reflect.get(target, prop);
+					if (typeof value !== 'function') return value;
+					if (prop === 'pexpire') {
+						return (...args) => {
+							rejectFlags(args);
+							const result = value.apply(target, args);
+							return result === target ? proxy : result;
+						};
+					}
+					return (...args) => {
+						const result = value.apply(target, args);
+						return result === target ? proxy : result;
+					};
+				}
+			});
+			return proxy;
+		};
+
+		const origEval = c.redis.eval;
+		c.redis.eval = async function (lua, ...rest) {
+			if (/redis\.p?call\s*\(\s*['"]pexpire['"][^)]*['"](?:NX|GT|XX|LT)['"]/i.test(String(lua))) {
+				pexpireFlags.push([lua]);
+				throw new Error("ERR wrong number of arguments for 'pexpire' command");
+			}
+			return origEval.call(this, lua, ...rest);
+		};
+
+		return { client: c, pexpireFlags };
+	}
+
+	const owner = (tenantId, userId) => ({ owner: { tenantId, userId } });
+	const idxKeyFor = (c, tenantId, userId) =>
+		c.key('sess:identity:v1:byuser:' + identityKey({ tenantId, userId }));
+
+	it('purges indexed sessions without PEXPIRE NX/GT flags and increments the erasure fence', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 30_000
+		});
+		// Mark legacy check clean so purgeUser completes without residue.
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+
+		await s.set('tok-a', owner('ta', 'u1'));
+		await s.set('tok-b', owner('ta', 'u1'));
+		await s.set('tok-other', owner('tb', 'u1'));
+
+		const removed = await s.purgeUser('ta', 'u1');
+		expect(removed).toBe(2);
+		expect(pexpireFlags).toEqual([]);
+		expect(await s.get('tok-a')).toBeNull();
+		expect(await s.get('tok-b')).toBeNull();
+		expect(await s.get('tok-other')).toEqual(owner('tb', 'u1'));
+
+		const idxKey = idxKeyFor(c, 'ta', 'u1');
+		expect(await c.redis.hget(idxKey, 'identity:erasure')).toBe('1');
+		expect(await c.redis.hkeys(idxKey)).toEqual(['identity:erasure']);
+
+		// A second purge increments the fence again and lists no tokens.
+		expect(await s.purgeUser('ta', 'u1')).toBe(0);
+		expect(await c.redis.hget(idxKey, 'identity:erasure')).toBe('2');
+	});
+
+	it('sets TTL to ERASURE_FENCE_MS when index key has no expiry', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 30_000
+		});
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+
+		// Case 1: missing index key (user has never had a session).
+		const missingIdx = idxKeyFor(c, 'ta', 'fresh');
+		expect(await s.purgeUser('ta', 'fresh')).toBe(0);
+		expect(await c.redis.hget(missingIdx, 'identity:erasure')).toBe('1');
+		const freshPttl = await c.redis.pttl(missingIdx);
+		expect(freshPttl).toBeGreaterThan(50_000);
+		expect(freshPttl).toBeLessThanOrEqual(60_000);
+
+		// Case 2: existing persistent index key (pttl == -1).
+		await s.set('tok-persist', owner('ta', 'u-persist'));
+		const persistIdx = idxKeyFor(c, 'ta', 'u-persist');
+		await c.redis.persist(persistIdx);
+		expect(await c.redis.pttl(persistIdx)).toBe(-1);
+
+		expect(await s.purgeUser('ta', 'u-persist')).toBe(1);
+		const afterPttl = await c.redis.pttl(persistIdx);
+		expect(afterPttl).toBeGreaterThan(50_000);
+		expect(afterPttl).toBeLessThanOrEqual(60_000);
+		expect(pexpireFlags).toEqual([]);
+	});
+
+	it('extends a shorter TTL to ERASURE_FENCE_MS', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 30_000
+		});
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+
+		await s.set('tok-short', owner('ta', 'u-short'));
+		const idxKey = idxKeyFor(c, 'ta', 'u-short');
+		await c.redis.pexpire(idxKey, 5_000);
+		expect(await c.redis.pttl(idxKey)).toBeLessThanOrEqual(5_000);
+
+		expect(await s.purgeUser('ta', 'u-short')).toBe(1);
+		const afterPttl = await c.redis.pttl(idxKey);
+		expect(afterPttl).toBeGreaterThan(50_000);
+		expect(afterPttl).toBeLessThanOrEqual(60_000);
+		expect(pexpireFlags).toEqual([]);
+	});
+
+	it('preserves a longer TTL on the index key without shortening it', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 300_000
+		});
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+
+		await s.set('tok-long', owner('ta', 'u-long'));
+		const idxKey = idxKeyFor(c, 'ta', 'u-long');
+		const beforePttl = await c.redis.pttl(idxKey);
+		expect(beforePttl).toBeGreaterThan(300_000);
+
+		expect(await s.purgeUser('ta', 'u-long')).toBe(1);
+		const afterPttl = await c.redis.pttl(idxKey);
+		expect(afterPttl).toBeGreaterThan(300_000);
+		expect(pexpireFlags).toEqual([]);
+	});
+
+	it('fences a concurrent write that races purgeUser on Redis 6', async () => {
+		const { client: c, pexpireFlags } = makeRedis6Client();
+		const s = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 30_000
+		});
+		const eraser = createDistributedSession(c, {
+			forgetIdentity: (data) => data?.owner,
+			refreshOnGet: false,
+			ttlMs: 30_000
+		});
+		await c.redis.set(c.key('sess:identity:v1:legacy'), JSON.stringify({ since: 0, state: 'clean' }));
+
+		// Intercept the first MULTI (indexOwner in s.set) and run purgeUser
+		// before s.set stores the session key: confirmIndexed must observe the
+		// incremented fence and delete the raced record.
+		const origMulti = c.redis.multi;
+		let intercepted = false;
+		c.redis.multi = function (...args) {
+			const tx = origMulti.apply(this, args);
+			if (intercepted) return tx;
+			intercepted = true;
+			const proxy = new Proxy(tx, {
+				get(target, prop) {
+					const value = Reflect.get(target, prop);
+					if (typeof value !== 'function') return value;
+					if (prop !== 'exec') {
+						return (...callArgs) => {
+							const result = value.apply(target, callArgs);
+							return result === target ? proxy : result;
+						};
+					}
+					return async (...execArgs) => {
+						const res = await value.apply(target, execArgs);
+						expect(await eraser.purgeUser('ta', 'raced')).toBe(0);
+						return res;
+					};
+				}
+			});
+			return proxy;
+		};
+
+		try {
+			await expect(s.set('tok-raced', owner('ta', 'raced'))).rejects.toMatchObject({
+				code: 'ERASURE_INDEX_INCOMPLETE'
+			});
+		} finally {
+			c.redis.multi = origMulti;
+		}
+		expect(await c.redis.get(c.key('sess:tok-raced'))).toBeNull();
+		expect(pexpireFlags).toEqual([]);
+	});
 });

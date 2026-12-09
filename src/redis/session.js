@@ -122,6 +122,24 @@ return 0
 `;
 const ERASURE_FENCE_MS = INDEX_GRACE_MS;
 
+// Increment the identity's erasure counter, ensure the index key lives at
+// least ERASURE_FENCE_MS without shortening a longer TTL, and list its fields
+// in one atomic call. Used when per-field hash TTL is unavailable, avoiding
+// Redis 7+ PEXPIRE NX/GT flags on Redis 6.
+const FENCE_AND_LIST = `
+-- SESSION_FENCE_AND_LIST
+local ttl = tonumber(ARGV[2])
+if not ttl or ttl <= 0 then
+  return redis.error_reply('SESSION_FENCE_AND_LIST: ttl must be numeric')
+end
+redis.call('HINCRBY', KEYS[1], ARGV[1], 1)
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl < ttl then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return redis.call('HKEYS', KEYS[1])
+`;
+
 // Qualified mode wraps the record the legacy layout would store with the
 // identity extracted when it was written. Refreshes, replacements and purges
 // read the identity from here and never call the extractor again.
@@ -1379,20 +1397,19 @@ export function createDistributedSession(client, options = {}) {
 		return false;
 	}
 
-	// Move the identity's erasure counter, then list its indexed tokens, in one
-	// transaction: every write whose index field this listing misses read the
+	// Move the identity's erasure counter, then list its indexed tokens,
+	// atomically: every write whose index field this listing misses read the
 	// old counter and deletes its own record when it sees the new one. The
 	// counter field outlives the purge by ERASURE_FENCE_MS.
 	async function fenceAndList(idxKey) {
 		const perField = await hexpireProbe.ready();
+		if (!perField) {
+			const fields = await evalCached(redis, FENCE_AND_LIST, 1, idxKey, ERASURE_FIELD, ERASURE_FENCE_MS);
+			return fields.filter((field) => field !== ERASURE_FIELD);
+		}
 		const tx = redis.multi();
 		tx.hincrby(idxKey, ERASURE_FIELD, 1);
-		if (perField) {
-			tx.hpexpire(idxKey, ERASURE_FENCE_MS, 'FIELDS', 1, ERASURE_FIELD);
-		} else {
-			tx.pexpire(idxKey, ERASURE_FENCE_MS, 'NX');
-			tx.pexpire(idxKey, ERASURE_FENCE_MS, 'GT');
-		}
+		tx.hpexpire(idxKey, ERASURE_FENCE_MS, 'FIELDS', 1, ERASURE_FIELD);
 		tx.hkeys(idxKey);
 		const result = await tx.exec();
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: erasure transaction discarded');

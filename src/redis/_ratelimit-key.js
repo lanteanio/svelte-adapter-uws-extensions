@@ -20,6 +20,7 @@ function describeKind(value) {
 
 const BAN_SCRIPT = `
 -- RATELIMIT_MANUAL_BAN
+pcall(redis.replicate_commands)
 local key = KEYS[1]
 local duration = tonumber(ARGV[1])
 local points = tonumber(ARGV[2])

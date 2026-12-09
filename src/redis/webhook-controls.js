@@ -101,6 +101,7 @@ export class WebhookCircuitOpenError extends Error {
 // Returns 1 when a token was taken, 0 when none was left.
 const ADMISSION_TAKE_SCRIPT = `
 -- WEBHOOK_ADMISSION_TAKE_V1
+pcall(redis.replicate_commands)
 local tokensKey = KEYS[1]
 local fullKey = KEYS[2]
 local capacity = tonumber(ARGV[1])

@@ -114,6 +114,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
  * with its entries.
  */
 const PUBLISH_SCRIPT = `
+pcall(redis.replicate_commands)
 local seqKey = KEYS[1]
 local bufKey = KEYS[2]
 local epochKey = KEYS[3]

@@ -95,6 +95,7 @@ const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !
  * PUBLISH_SCRIPT below for the rationale).
  */
 const IDMP_PUBLISH_SCRIPT = `
+pcall(redis.replicate_commands)
 local idmpKey = KEYS[1]
 local seqKey = KEYS[2]
 local bufKey = KEYS[3]
@@ -210,6 +211,7 @@ return {0, seq}
  * top id would otherwise refuse the restarted ids.
  */
 const PUBLISH_SCRIPT = `
+pcall(redis.replicate_commands)
 local seqKey = KEYS[1]
 local bufKey = KEYS[2]
 local epochKey = KEYS[3]

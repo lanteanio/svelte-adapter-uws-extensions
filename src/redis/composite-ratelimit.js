@@ -83,6 +83,7 @@ const DIM_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
  */
 const COMPOSITE_CONSUME_SCRIPT = `
 -- COMPOSITE_CONSUME
+pcall(redis.replicate_commands)
 local n = tonumber(ARGV[1])
 local cost = tonumber(ARGV[2])
 local scale = tonumber(ARGV[3])
