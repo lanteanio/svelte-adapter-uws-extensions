@@ -6,6 +6,11 @@ import { installSteppedClock } from './helpers/stepped-clock.js';
 import { EXTENSIONS_ERROR_IDS } from '../src/error-registry.js';
 import { registeredRecord } from './helpers/diagnostic-line.js';
 
+vi.mock('node:crypto', async (importOriginal) => {
+	const crypto = await importOriginal();
+	return { ...crypto, createHmac: vi.fn(crypto.createHmac) };
+});
+
 const COOKIE_NAME = 'sauws_cap';
 
 /** Build a Response-like object that records appended Set-Cookie headers. */
@@ -506,6 +511,30 @@ describe('capabilityCookie', () => {
 	});
 
 	describe('bounded parsing, subdomain cookie-tossing, and canonical encoding', () => {
+		it.each([false, true])('performs one verification per key for a malformed header (rotation=%s)', (rotate) => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const previousSecret = '95ecfa71d3b8402ca3f9c1d7e5b24086';
+			const cap = capabilityCookie({ secret, ...(rotate ? { previousSecret } : {}) });
+			const res = mockResponse();
+			cap.issue(mockEvent(), res);
+			const signed = cookieValueFrom(res.setCookies[0]);
+			const malformed = COOKIE_NAME + '=';
+			const keys = rotate ? 2 : 1;
+			for (const header of [malformed, malformed + '; ' + malformed]) {
+				createHmac.mockClear();
+				expect(cap.verify(header, { required: true })).toBe(false);
+				expect(createHmac).toHaveBeenCalledTimes(keys);
+			}
+			const other = mockResponse();
+			capabilityCookie({ secret: 'da74b326e9f80c51c73094e1f6b2ac85' }).issue(mockEvent(), other);
+			createHmac.mockClear();
+			expect(cap.verify(cookieValueFrom(other.setCookies[0]) + '; ' + malformed)).toBe(false);
+			expect(createHmac).toHaveBeenCalledTimes(keys);
+			createHmac.mockClear();
+			expect(cap.verify(malformed + '; ' + signed)).toBe(true);
+			expect(createHmac).toHaveBeenCalledTimes(keys);
+		});
+
 		it('rejects oversized cookies (>256 chars) and non-canonical fields even if HMAC-signed', () => {
 			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
 			const cap = capabilityCookie({ secret, previousSecret: 'b7e2d4a90c8f16352affe9d0c47b1836' });

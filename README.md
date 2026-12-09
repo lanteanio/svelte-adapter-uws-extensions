@@ -4347,7 +4347,7 @@ const cap = capabilityCookie({
 | `refresh(event, response)` | Re-issue from a still-valid presented cookie; falls back to a fresh issue. |
 | `verify(cookieHeader, { required })` | Validate a presented `Cookie` header. Accepts the current or previous secret. Returns `true` to admit. |
 
-`verify` is a single HMAC computation and a constant-time compare - no allocation beyond it, safe on the upgrade hot path.
+Verification checks each well-formed candidate against every configured key using constant-time signature comparison until one succeeds. A header containing only malformed candidates incurs one dummy check per key.
 
 ---
 

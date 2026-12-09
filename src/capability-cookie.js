@@ -397,26 +397,13 @@ export function capabilityCookie(options) {
 		return b64u(nonce) + '.' + issuedAt + '.' + salt + '.' + sig;
 	}
 
-	/**
-	 * Parse + verify a cookie value against the current OR previous secret.
-	 * Returns the decoded fields on success, null otherwise.
-	 *
-	 * @param {string} value
-	 */
-	// A malformed cookie exits before any real verification; burn the same
-	// number of signatures + compares over fixed inputs first so "unparseable"
-	// is not separable from "wrong signature" (including during key rotation).
-	function burnAndFail() {
-		safeEqual(sign(secret, '', 0, ''), DUMMY_SIG);
-		if (previousSecret) safeEqual(sign(previousSecret, '', 0, ''), DUMMY_SIG);
-		return null;
-	}
-
-	function decode(value) {
+	// null means the public token format ruled this candidate out before
+	// signature verification. A boolean means every configured key was tried.
+	function verifyCandidate(value) {
 		if (typeof value !== 'string') return null;
-		if (value.length === 0 || value.length > MAX_COOKIE_VALUE_LENGTH) return burnAndFail();
+		if (value.length === 0 || value.length > MAX_COOKIE_VALUE_LENGTH) return null;
 		const parts = value.split('.');
-		if (parts.length !== 4) return burnAndFail();
+		if (parts.length !== 4) return null;
 		const [sidB64, issuedRaw, salt, presentedSig] = parts;
 		if (
 			sidB64.length % 4 === 1 ||
@@ -425,13 +412,13 @@ export function capabilityCookie(options) {
 			!BASE64URL_SALT_RE.test(salt) ||
 			!BASE64URL_SIG_RE.test(presentedSig)
 		) {
-			return burnAndFail();
+			return null;
 		}
 
 		const issuedAt = Number(issuedRaw);
-		if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0) return burnAndFail();
+		if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0) return null;
 		const nonce = unb64u(sidB64);
-		if (nonce.length === 0 || b64u(nonce) !== sidB64) return burnAndFail();
+		if (nonce.length === 0 || b64u(nonce) !== sidB64) return null;
 
 		// Signature FIRST: authentication is the constant-work step, so every
 		// parseable cookie costs the same HMAC work whether it turns out to be
@@ -439,9 +426,8 @@ export function capabilityCookie(options) {
 		const expectCurrent = sign(secret, nonce, issuedAt, salt);
 		const matchCurrent = safeEqual(expectCurrent, presentedSig);
 		const matchPrev = previousSecret ? safeEqual(sign(previousSecret, nonce, issuedAt, salt), presentedSig) : false;
-		if (!matchCurrent && !matchPrev) return null;
-		if (wallEpoch() - issuedAt > ttlMs) return null;
-		return { nonce, issuedAt };
+		if (!matchCurrent && !matchPrev) return false;
+		return wallEpoch() - issuedAt <= ttlMs;
 	}
 
 	function serializeCookie(value) {
@@ -482,8 +468,17 @@ export function capabilityCookie(options) {
 			// MAX_MATCHING_COOKIES matching pairs and accept if any verifies,
 			// so a sibling subdomain planting a junk cookie ahead of the
 			// host-only cookie cannot lock out valid clients.
-			for (let i = 0; i < values.length; i++) {
-				if (decode(values[i]) !== null) return true;
+			let checkedSignature = false;
+			for (const value of values) {
+				const valid = verifyCandidate(value);
+				if (valid === true) return true;
+				if (valid === false) checkedSignature = true;
+			}
+			// Even a wholly malformed header pays for one signature check per
+			// configured key, regardless of how many malformed pairs it carries.
+			if (!checkedSignature) {
+				safeEqual(sign(secret, '', 0, ''), DUMMY_SIG);
+				if (previousSecret) safeEqual(sign(previousSecret, '', 0, ''), DUMMY_SIG);
 			}
 			mMisses?.inc(invalidLabels);
 			return false;
