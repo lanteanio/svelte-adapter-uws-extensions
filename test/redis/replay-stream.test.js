@@ -811,9 +811,10 @@ describe('redis replay (stream backend)', () => {
 		});
 
 		it('on a Redis Cluster refuses an idempotent publish whose keys span slots alone', async () => {
-			// A producerId with braces moves the dedup key to another slot. The
-			// server refuses such a script; the client would refuse the whole
-			// pipeline the write shares with others.
+			// An application key builder routes one dedup key to a different
+			// slot. Refuse that script without losing its pipeline neighbor.
+			const key = client.key.bind(client);
+			client.key = name => name.startsWith('replay:idmp:other:') ? '{elsewhere}:' + key(name) : key(name);
 			client.redis.nodes = () => [];
 			const replicated = createReplay(client, {
 				storage: 'stream',
@@ -823,7 +824,7 @@ describe('redis replay (stream backend)', () => {
 			});
 
 			const [bad, good] = await Promise.allSettled([
-				replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, { producerId: 'p{elsewhere}', requestId: 'r1' }),
+				replicated.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, { producerId: 'other', requestId: 'r1' }),
 				replicated.publishIdempotent(platform, 'chat', 'msg', { id: 2 }, { producerId: 'p2', requestId: 'r2' })
 			]);
 
