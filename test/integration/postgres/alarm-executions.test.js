@@ -82,6 +82,19 @@ describe('PostgreSQL retained alarm executions', () => {
 		expect(await first.get('edge:late')).toMatchObject({ generation: late });
 	});
 
+	it('keeps tenant capacity independent from a full backlog and restores its counter on completion', async () => {
+		await fillRetained(MAX_ALARM_EXECUTIONS);
+		const full = await schedule(first, 'full');
+		await expect(first.claim('full', full)).rejects.toMatchObject({ code: 'ALARM_CAPACITY' });
+		const other = '@t/acme/room';
+		const generation = await schedule(second, other);
+		expect(await second.claim(other, generation)).toEqual({ attempt: 1 });
+		expect(await first.complete(other, generation, 1)).toBe(true);
+		expect((await admin.query("SELECT * FROM svti_alarms_counts WHERE scope = 'acme'")).rows).toEqual([]);
+		const { rows } = await admin.query("SELECT count(*)::int AS shards, sum(records)::int AS records FROM svti_alarms_counts WHERE scope = '~'");
+		expect(rows[0]).toEqual({ shards: 32, records: MAX_ALARM_EXECUTIONS });
+	});
+
 	it('generated identifiers fit PostgreSQL limits for the longest table name', async () => {
 		const table = 'a'.repeat(42);
 		const store = createAlarmStore(a, { table });
@@ -145,7 +158,7 @@ describe('PostgreSQL retained alarm executions', () => {
 		await admin.query(`DROP SCHEMA ${schema} CASCADE`);
 		await admin.query(`CREATE SCHEMA ${schema}`);
 		const versions = postgresMigrations({ store: 'alarm-store' });
-		expect(versions.map(version => version.version)).toEqual([1, 2, 3, 4]);
+		expect(versions.map(version => version.version)).toEqual([1, 2, 3, 4, 5]);
 		const owner = connect();
 		try {
 			await owner.query('CREATE TABLE svti_schema_migrations (table_name TEXT NOT NULL, store TEXT NOT NULL, version INTEGER NOT NULL, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (table_name, version))');
@@ -162,7 +175,7 @@ describe('PostgreSQL retained alarm executions', () => {
 			expect(await store.get('kept')).toEqual({ topic: 'kept', at: 77, meta: { alarmId: 'k' }, generation: '3' });
 			expect(await store.claim('kept', '3')).toEqual({ attempt: 1 });
 			expect((await owner.query('SELECT count(*)::int AS count FROM svti_alarms_executions')).rows[0].count).toBe(1);
-			expect((await owner.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows.map(row => row.version)).toEqual([1, 2, 3, 4]);
+			expect((await owner.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5]);
 		} finally {
 			await owner.end();
 		}

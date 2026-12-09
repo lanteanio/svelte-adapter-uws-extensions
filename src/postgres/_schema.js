@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { alarmCapacitySchema } from './_alarm-capacity.js';
 import { taskCapacitySchema } from './_task-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
@@ -389,6 +390,13 @@ END` };
 		main.columns = [...main.columns, ...traceColumns];
 		versions.push(traceColumns.map(column => `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(column)}`));
 		schema.checkpoints[7] = schema.tables;
+	}
+	if (store === 'alarm-store') {
+		const capacity = alarmCapacitySchema(table);
+		schema.tables = schema.tables.map(relation => relation.name === table + '_executions' ? { ...relation, triggers: capacity.triggers } : relation);
+		schema.tables.push(capacity.relation);
+		versions.push(capacity.statements);
+		schema.checkpoints[5] = schema.tables;
 	}
 	if (['jobs', 'tasks', 'dead-letter'].includes(store)) {
 		const lease = { name: table + '_sampler', columns: [integer('slot', null), ['owner', 'uuid', true], timestamp('expires_at', true)],

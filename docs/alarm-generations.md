@@ -56,19 +56,13 @@ repeated `fail` for the same attempt returns true and keeps the first
 `failedAt`. `complete` on a failed record is the operator's way to discard it
 after inspection.
 
-Both stores refuse a claim once 100000 unresolved executions are retained in
-their namespace: `claim` rejects with code `ALARM_CAPACITY`, the schedule stays
-in place, and the claim can be retried after executions are resolved. Retained
-records are never evicted to make room. Redis checks the size of its execution
-index inside the claim script, so its bound is exact. A PostgreSQL claim counts
-retained rows in the claim statement, stopping at the bound, so the check reads
-at most min(retained, 100000) rows. The count comes from the statement
-snapshot, which does not include executions that concurrent claims have not yet
-committed, so concurrent claims can pass the bound by fewer than the number of
-claims in flight at that moment. The check writes no shared row: claims and
-outcomes on different topics never wait for each other's commit. Failed
-executions still count until they are completed or requeued; resolve or
-discard them rather than letting them accumulate.
+Redis allows 100000 unresolved executions per namespace. PostgreSQL allows
+100000 per wire-topic tenant, with a separate allowance for untenanted topics.
+At capacity, `claim` rejects with code `ALARM_CAPACITY` and keeps the schedule.
+PostgreSQL sums up to 32 indexed counters per tenant. Its statement snapshot
+can admit concurrent claims beyond the limit by fewer than the number in
+flight. Completion and requeue release capacity. Failed executions count
+until an operator resolves them.
 
 `getExecution(topic, generation)` reads one record; `executions({ limit, after })`
 pages them by topic, then generation, in byte order of their text (so generation
@@ -94,7 +88,7 @@ to this store's namespace.
 ## Storage layout
 
 - **Redis.** The due-index ZSET (`{alarms}:due`) and metadata hash (`{alarms}:meta`) share a slot with three generation hashes (`{alarms}:reserved`, `{alarms}:committed`, `{alarms}:current`), the retry attempt hash `{alarms}:attempt`, the retained execution hash `{alarms}:executions` and its lexical index ZSET `{alarms}:execution-order`. Atomic scripts reserve generations, conditionally commit, cancel or claim a schedule, and fence execution outcomes by attempt. All eight keys are checked for the same slot at construction. Run the alarm namespace under a `noeviction` memory policy so Redis never evicts retained work.
-- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. A claim counts retained executions up to the 100000 bound from its statement snapshot, so the check reads at most min(retained, 100000) rows and writes no shared row; concurrent claims can pass the bound by fewer than the number in flight. Restore all three tables with the migration ledger.
+- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. Version 5 adds `<table>_counts` and statement triggers that charge every execution insertion and release every removal to its wire-topic tenant. Restore the counts, triggers, execution, authority and schedule tables with the migration ledger. Grant runtime SELECT, INSERT, UPDATE and DELETE on the counts table.
 
 ## PostgreSQL rollout and recovery
 

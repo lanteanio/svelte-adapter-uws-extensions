@@ -35,6 +35,7 @@
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
+import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import {
 	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
@@ -207,12 +208,9 @@ export function createAlarmStore(client, options = {}) {
 				// observed row only while retained storage is below its bound. The
 				// bound is read from the statement snapshot, so concurrent claims can
 				// pass it by fewer than the claims in flight; nothing is ever evicted.
-				// The count stops at the bound, so it reads at most that many rows.
-				// It deliberately updates no shared counter: a counter row is locked
-				// from the update until commit, which would serialize every claim and
-				// outcome in the namespace behind one another's commit flush.
+				// Scope accounting reads at most 32 rows independent of backlog.
 				text: `WITH authority AS (SELECT topic FROM ${authority} WHERE topic = $1 AND committed = $2::bigint FOR UPDATE),
-				       capacity AS MATERIALIZED (SELECT count(*) < $3::bigint AS available FROM (SELECT 1 FROM ${executions} LIMIT $3::bigint) retained),
+				       capacity AS MATERIALIZED (SELECT coalesce(sum(records), 0) < $3::bigint AS available FROM ${table}_counts WHERE scope = ${topicTenantScopeSql('$1::text')}),
 				       claimed AS (DELETE FROM ${table} a USING authority g, capacity c WHERE a.topic = g.topic AND a.generation = $2::bigint AND c.available
 				         RETURNING a.topic, a.generation, a.fire_at, a.meta, a.tenant, a.attempt),
 				       moved AS (INSERT INTO ${executions} (topic, generation, fire_at, meta, tenant, attempt, status, claimed_at)
