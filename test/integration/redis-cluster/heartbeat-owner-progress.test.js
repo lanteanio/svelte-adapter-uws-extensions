@@ -1,5 +1,5 @@
 import { hashFieldTtl } from '../helpers/capabilities.js';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { resetBackendKeys } from '../helpers/backend.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
@@ -18,7 +18,7 @@ afterEach(resetRuntimeEnv);
 function clusterRedisClient(keyPrefix) {
 	const redis = clusterClient();
 	const duplicates = [];
-	return {
+	const client = {
 		redis,
 		keyPrefix,
 		key: (k) => keyPrefix + k,
@@ -27,6 +27,11 @@ function clusterRedisClient(keyPrefix) {
 			for (const connection of [redis, ...duplicates]) await connection.quit().catch(() => connection.disconnect());
 		}
 	};
+	// Report cleanup failures separately from the assertion or startup failure.
+	onTestFinished(async () => {
+		try { await resetBackendKeys(client); } finally { await client.quit(); }
+	});
+	return client;
 }
 
 function captureIntervals() {
@@ -82,8 +87,6 @@ it('keeps registry TTLs fresh on a healthy master while another master is paused
 		expect(Date.now() - started).toBeLessThan(2500);
 	} finally {
 		await tracker?.destroy();
-		await resetBackendKeys(client);
-		await client.quit();
 	}
 });
 
@@ -117,8 +120,6 @@ it.skipIf(!hashFieldTtl)('keeps presence field TTLs fresh on a healthy master wh
 		for (let i = 2; i < 5; i++) expect(latencies[i]).toBeGreaterThan(latencies[i - 1]);
 	} finally {
 		await presence?.destroy();
-		await resetBackendKeys(client);
-		await client.quit();
 	}
 });
 
@@ -151,8 +152,6 @@ it('keeps cursor snapshots and sweeps landing on a healthy master while another 
 		expect(Date.now() - started).toBeLessThan(2500);
 	} finally {
 		io?.dispose();
-		await resetBackendKeys(client);
-		await client.quit();
 	}
 });
 
@@ -197,7 +196,5 @@ it.each(heartbeatKinds)('%s leaves a probing breaker its probe while the only ma
 		io?.dispose();
 		await tracker?.destroy();
 		breaker.destroy();
-		await resetBackendKeys(client);
-		await client.quit();
 	}
 });

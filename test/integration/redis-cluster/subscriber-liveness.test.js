@@ -110,8 +110,9 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 		const text = String(await nodes()[0].call('CLUSTER', 'NODES'));
 		return text.split('\n').filter(Boolean).map((line) => {
 			const [id, addr, flags, master] = line.split(' ');
-			const internal = addr.split('@')[0];
-			return { id, internal, port: natMap[internal].port, replica: flags.includes('slave'), master };
+			const [internal, announcedBus] = addr.split('@');
+			const busPort = Number(announcedBus.split(',')[0]);
+			return { id, internal, busPort, port: natMap[internal].port, replica: flags.includes('slave'), master };
 		});
 	}
 
@@ -122,6 +123,8 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 	 * cluster before then never connects to it.
 	 */
 	async function healthy() {
+		if (nodes().length !== 6) await remap();
+		if (nodes().length !== 6) return false;
 		for (const node of nodes()) {
 			const info = String(await node.cluster('INFO'));
 			if (!/cluster_state:ok/.test(info) || !/cluster_known_nodes:6\b/.test(info)) return false;
@@ -157,8 +160,13 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 	afterEach(async () => {
 		sink?.stop();
 		sink = null;
-		while (cleanups.length > 0) await cleanups.shift()().catch(() => {});
+		const errors = [];
+		while (cleanups.length) {
+			try { await cleanups.shift()(); } catch (error) { errors.push(error); }
+		}
 		resetRuntimeEnv();
+		if (errors.length === 1) throw errors[0];
+		if (errors.length) throw new AggregateError(errors, 'cluster fixture cleanup failed');
 	});
 
 	afterAll(async () => {
@@ -192,7 +200,9 @@ describe('cluster subscribers on nodes that stop answering or leave (cluster)', 
 		// Removed as redis-cli --cluster del-node does, except that a hard reset
 		// gives the node a new id, which lets it rejoin at once afterwards.
 		cleanups.unshift(async () => {
-			await replicaNode.call('CLUSTER', 'MEET', master.internal.split(':')[0], master.internal.split(':')[1]);
+			// A TLS cluster bus need not be the plaintext client port + 10000.
+			const [host, port] = master.internal.split(':');
+			await replicaNode.call('CLUSTER', 'MEET', host, port, master.busPort);
 			await waitFor(async () => String(await replicaNode.call('CLUSTER', 'NODES')).split('\n').filter(Boolean).length === 6, 20000);
 			await replicaNode.call('CLUSTER', 'REPLICATE', master.id);
 			await waitFor(healthy, 30000);

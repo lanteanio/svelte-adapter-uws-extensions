@@ -83,36 +83,44 @@ function compose(args, opts = {}) {
 	return result;
 }
 
-// Bitnami / docker-compose `--wait` waits for healthchecks, but the cluster-
-// init service is short-lived (one-shot create). We poll the cluster state
-// directly until `cluster_state=ok` from any node, with backoff. Bootstrap
-// is typically 5-15 seconds; allow up to 60.
+// A fresh ioredis Cluster can discover or run its ready check on any of
+// the six endpoints. Wait for every node to advertise the full, reachable
+// plaintext topology, including a synchronized replica for each master.
 async function waitForClusterReady() {
 	const { default: Redis } = await import('ioredis');
-	const probeUrl = `redis://127.0.0.1:${NODE_PORTS[0]}`;
 	const deadlineMs = Date.now() + 60_000;
-	let lastErr = null;
-	while (Date.now() < deadlineMs) {
-		const r = new Redis(probeUrl, { maxRetriesPerRequest: 0, lazyConnect: true });
+	let lastError;
+	async function checkNode(port) {
+		const redis = new Redis(port, '127.0.0.1', {
+			lazyConnect: true, retryStrategy: null, connectTimeout: 1500, commandTimeout: 1500
+		});
 		try {
-			await r.connect();
-			const info = await r.cluster('info');
-			const state = /cluster_state:(\w+)/.exec(info)?.[1];
-			const slotsOk = /cluster_slots_ok:(\d+)/.exec(info)?.[1];
-			if (state === 'ok' && Number(slotsOk) === 16384) {
-				// A healthy master map can precede replica synchronization.
-				const slots = await r.cluster('slots');
-				if (slots.length && slots.every(range => range.length >= 4)) return;
+			await redis.connect();
+			const [info, slots] = await Promise.all([redis.cluster('INFO'), redis.cluster('SLOTS')]);
+			const owners = new Set();
+			for (const range of slots) {
+				if (range.length < 4) throw new Error('a slot range has no replica');
+				for (const [host, memberPort] of range.slice(2)) {
+					const address = host + ':' + memberPort;
+					if (!NAT_MAP[address]) throw new Error('unmapped cluster address ' + address);
+					owners.add(address);
+				}
 			}
-			lastErr = new Error(`cluster_state=${state}, cluster_slots_ok=${slotsOk}`);
-		} catch (err) {
-			lastErr = err;
-		} finally {
-			r.disconnect();
-		}
-		await new Promise((res) => setTimeout(res, 500));
+			if (!/cluster_state:ok\b/.test(info) || !/cluster_slots_ok:16384\b/.test(info) || owners.size !== NODE_PORTS.length) {
+				throw new Error('incomplete slot map (' + owners.size + ' reachable members)');
+			}
+		} catch (error) {
+			throw new Error('127.0.0.1:' + port + ': ' + error.message, { cause: error });
+		} finally { redis.disconnect(); }
 	}
-	throw new Error('Cluster never reached cluster_state=ok within 60s. Last: ' + (lastErr?.message || 'unknown'));
+	while (Date.now() < deadlineMs) {
+		const checks = await Promise.allSettled(NODE_PORTS.map(checkNode));
+		const failed = checks.find(result => result.status === 'rejected');
+		if (!failed) return;
+		lastError = failed.reason;
+		await new Promise(resolve => setTimeout(resolve, 500));
+	}
+	throw new Error('Redis cluster was not ready on all six endpoints within 60s', { cause: lastError });
 }
 
 /**
