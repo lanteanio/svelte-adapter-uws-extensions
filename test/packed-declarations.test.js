@@ -90,7 +90,7 @@ import { createForgetJobStore, type RedisForgetJobStore } from 'svelte-adapter-u
 import { createForgetJobStore as createPgForgetJobStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
 import type { PgClient, PostgresStoreStatus } from 'svelte-adapter-uws-extensions/postgres';
 import { createAggregateGenerationStore, type PgAggregateGenerationStore } from 'svelte-adapter-uws-extensions/postgres/aggregate-generations';
-import type { RedisAggregateGenerationStore } from 'svelte-adapter-uws-extensions/redis/aggregate-generations';
+import { createAggregateGenerationStore as createRedisGenerations, type RedisAggregateGenerationStore } from 'svelte-adapter-uws-extensions/redis/aggregate-generations';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import type { Platform } from 'svelte-adapter-uws';
@@ -130,6 +130,7 @@ const capacityLimit: TaskEnqueueCapacityLimit = new TaskEnqueueCapacityError('ma
 createTaskRunner(jobPgClient, { maxPending: '8' });
 const pgGenerations: PgAggregateGenerationStore = createAggregateGenerationStore(jobPgClient, { namespace: 'consumer', maxTopics: 10, autoMigrate: false });
 const aggregateGenerationStore: RedisAggregateGenerationStore = pgGenerations;
+createRedisGenerations(redis, { namespace: 'consumer' }).destroy();
 void aggregateGenerationStore.issueErasure().then(token => aggregateGenerationStore.advanceGeneration('topic', token));
 void pgGenerations.ready();
 const generationSchema: Promise<PostgresStoreStatus> = pgGenerations.recheck();

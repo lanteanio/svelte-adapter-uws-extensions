@@ -29,8 +29,6 @@ export interface AggregateErasureToken {
  * or with the Redis error.
  */
 export interface RedisAggregateGenerationStore {
-	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
-	destroy(): void;
 	readonly namespace: string;
 	/** Durably allocate the next erasure identity: the last sequence plus one, starting at 1, never reused. Refuses at 2^128-1. */
 	issueErasure(): Promise<AggregateErasureToken>;
@@ -48,4 +46,7 @@ export interface RedisAggregateGenerationStore {
  * same namespace; the application issues one token per logical erasure and
  * hands it to `live.forget(userId, { aggregateErasure })` on every worker.
  */
-export function createAggregateGenerationStore(client: RedisClient, options: AggregateGenerationStoreOptions): RedisAggregateGenerationStore;
+export function createAggregateGenerationStore(client: RedisClient, options: AggregateGenerationStoreOptions): RedisAggregateGenerationStore & {
+	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
+	destroy(): void;
+};
