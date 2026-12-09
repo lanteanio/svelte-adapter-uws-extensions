@@ -94,8 +94,8 @@ describe('shared/safe-url: blocked IPv6 ranges', () => {
 		expect(checkUrl('http://[fd00:ec2::254]/')).toEqual({ safe: false, reason: 'metadata' });
 	});
 
-	it('allows a public IPv6 literal', () => {
-		expect(checkUrl('http://[2001:db8::1]/')).toEqual({ safe: true });
+	it('distinguishes documentation IPv6 from globally routable addresses', () => {
+		expect(checkUrl('http://[2001:db8::1]/')).toEqual({ safe: false, reason: 'reserved' });
 		expect(checkUrl('http://[2606:4700:4700::1111]/')).toEqual({ safe: true });
 	});
 
@@ -240,7 +240,7 @@ describe('shared/safe-url: checkUrlResolved (DNS-rebinding closer)', () => {
 
 	it('blocks when the name resolves to the metadata IP', async () => {
 		const r = await checkUrlResolved('http://innocent.example/', {
-			resolve: async () => ['203.0.113.10', '169.254.169.254']
+			resolve: async () => ['93.184.216.34', '169.254.169.254']
 		});
 		expect(r).toEqual({ safe: false, reason: 'metadata' });
 	});
@@ -249,7 +249,7 @@ describe('shared/safe-url: checkUrlResolved (DNS-rebinding closer)', () => {
 		const r = await checkUrlResolved('http://good.example/', {
 			resolve: async () => ['93.184.216.34', '2606:4700:4700::1111']
 		});
-		expect(r).toEqual({ safe: true });
+		expect(r).toEqual({ safe: true, hostname: 'good.example', addresses: ['93.184.216.34', '2606:4700:4700::1111'] });
 	});
 
 	it('returns unresolved-host when the resolver throws', async () => {
@@ -280,7 +280,7 @@ describe('shared/safe-url: checkUrlResolved (DNS-rebinding closer)', () => {
 		const r = await checkUrlResolved('http://8.8.8.8/', {
 			resolve: async () => { called = true; return '127.0.0.1'; }
 		});
-		expect(r).toEqual({ safe: true });
+		expect(r).toEqual({ safe: true, hostname: '8.8.8.8', addresses: ['8.8.8.8'] });
 		expect(called).toBe(false);
 	});
 
