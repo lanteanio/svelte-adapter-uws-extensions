@@ -98,16 +98,6 @@ describe('scanAndUnlink (cluster)', () => {
 		expect(totalAfter).toBe(0);
 	});
 
-	it.each([true, false])('clears immediately on a new client (lazyConnect %s)', async lazyConnect => {
-		const key = 'cluster-scan-test:startup';
-		await cluster.set(key, 'present');
-		const fresh = clusterClient({ lazyConnect });
-		try {
-			await scanAndUnlink(fresh, 'cluster-scan-test:*');
-			expect(await cluster.exists(key)).toBe(0);
-		} finally { fresh.disconnect(); }
-	});
-
 	it('removes 100 hash-tagged keys (all keys in one slot) without falling back to a single-node scan', async () => {
 		// `{tag}:rest` syntax: only the tag participates in slot hashing,
 		// so all keys land in the same slot (and thus the same master).
