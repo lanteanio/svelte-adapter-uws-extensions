@@ -2,7 +2,7 @@
 // The prefix cannot occur at the start of a legacy JSON-encoded result.
 export const RESULT_PREFIX = '__idem_result_v2__:';
 
-// Every invocation touches only the user's index slot. Unacknowledged primary
+// Register can read a colocated primary. Unacknowledged primary
 // acquisitions remain unarmed and keep the hash persistent. After SET returns,
 // acquireTtl + resultTtl bounds the latest possible primary expiry: commit must
 // still match the original pending token and cannot extend its pending lease.
@@ -10,6 +10,10 @@ export const OWNERSHIP_SCRIPT = `
 -- IDEM_OWNERSHIP
 pcall(redis.replicate_commands)
 local key, op, owner, primary = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
+if op == 'register' and KEYS[2] then
+  local existing = redis.call('GET', KEYS[2])
+  if existing then return {existing} end
+end
 local metadata = redis.call('HMGET', key, '@unarmed', '@expires')
 local unarmed = tonumber(metadata[1] or '0')
 local expires = tonumber(metadata[2] or '0')
@@ -18,10 +22,22 @@ if ((not metadata[1] or not metadata[2]) and redis.call('EXISTS', key) ~= 0)
   or not expires or expires < 0 or expires > 9007199254740991 or expires ~= math.floor(expires) then
   return redis.error_reply('invalid idempotency ownership metadata')
 end
--- HKEYS, not HLEN: HLEN still counts an owner field whose TTL has passed
--- until the server reclaims it, which would keep an empty index alive.
-local function expireIndex()
-  if #redis.call('HKEYS', key) <= 2 then
+-- Only two metadata fields exist. A bounded sample of distinct live fields
+-- also excludes passively expired owners, which HLEN can still count.
+local function hasOwner()
+  local fields = redis.pcall('HRANDFIELD', key, 3)
+  if not fields.err then return #fields > 2 end
+  -- Redis versions without HRANDFIELD also lack hash field expiry. A
+  -- command ACL can hide HRANDFIELD on newer servers, so check live fields
+  -- with the previously supported command in that case.
+  if string.find(string.lower(fields.err), 'unknown', 1, true) then
+    local count = redis.pcall('HLEN', key)
+    if type(count) == 'number' then return count > 2 end
+  end
+  return #redis.call('HKEYS', key) > 2
+end
+local function expireIndex(arming)
+  if not arming and unarmed == 0 and not hasOwner() then
     redis.call('DEL', key)
   elseif unarmed == 0 then
     redis.call('PEXPIREAT', key, string.format('%.0f', expires))
@@ -52,7 +68,7 @@ elseif op == 'arm' then
   redis.call('HSET', key, owner, 'a' .. primary, '@unarmed', unarmed, '@expires', string.format('%.0f', expires))
   -- Establish the safe hash deadline before optional field expiry. Lua errors
   -- do not roll back HSET; an ACL-denied HPEXPIRE must not leave it persistent.
-  expireIndex()
+  expireIndex(true)
   if ARGV[5] == '1' then redis.call('HPEXPIRE', key, ttl, 'FIELDS', 1, owner) end
   return 1
 elseif op == 'drop' then
@@ -143,7 +159,11 @@ if ok then
   return {1, '', 0}
 end
 local v = redis.call('GET', KEYS[1])
-if v ~= false and string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
+if not v then
+  if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return {1, '', 0} end
+  return {0, '', 1}
+end
+if string.sub(v, 1, string.len(ARGV[3])) == ARGV[3] then
   return {0, '', 1}
 end
 return {0, v, 0}

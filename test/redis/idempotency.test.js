@@ -18,6 +18,19 @@ describe('redis idempotency', () => {
 			expect(typeof store.clear).toBe('function');
 		});
 
+		it('rejects deadlines that cannot be represented before writing a pending claim', async () => {
+			for (const opt of ['ttl', 'acquireTtl']) {
+				expect(() => createIdempotencyStore(client, { [opt]: Number.MAX_SAFE_INTEGER })).toThrow('at most');
+			}
+			await expect(store.acquire('long', Number.MAX_SAFE_INTEGER, { user: 'one' })).rejects.toThrow('at most');
+			expect(await client.redis.get(client.key('idem:long'))).toBeNull();
+		});
+
+		it('does not interpret an absent driver reply as a committed JSON null', async () => {
+			client.redis.eval = async () => [0, null, 0];
+			expect(await store.acquire('missing')).toEqual({ acquired: false, pending: true });
+		});
+
 		it('throws on non-positive ttl', () => {
 			expect(() => createIdempotencyStore(client, { ttl: 0 })).toThrow('positive integer');
 			expect(() => createIdempotencyStore(client, { ttl: -1 })).toThrow('positive integer');

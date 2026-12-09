@@ -59,7 +59,7 @@ import {
 	setIntervalTimer,
 	clearIntervalTimer
 } from '../shared/runtime.js';
-import { evalCached } from '../shared/eval-cached.js';
+import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
@@ -67,7 +67,7 @@ import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS } from '../shared/caps.js';
+import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
@@ -226,7 +226,7 @@ export function createPresence(client, options = {}) {
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
 		mSelfPreserveActivations, selfPreservation, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
-		coalesceHgetall
+		readRoster
 	} = ctx;
 
 	let lastHeartbeatLatency = 0;
@@ -326,18 +326,22 @@ export function createPresence(client, options = {}) {
 		const pendingHash = pendingHashKey(topic);
 		const counts = localCounts.get(topic);
 		if (!counts) return;
+		const fields = [];
+		function renewTopicFields() {
+			if (!fields.length) return;
+			const expiry = leaseEnabled ? [presenceTtlMs, 'GT', 'FIELDS'] : [presenceTtlMs, 'FIELDS'];
+			out.push(['hpexpire', topicHash, ...expiry, fields.length, ...fields]);
+			out.push(['hpexpire', pendingHash, ...expiry, fields.length, ...fields]);
+			fields.length = 0;
+		}
 		for (const userKey of data.keys()) {
 			const owner = ownerFor(counts, userKey);
 			if (!owner || !counts.has(userKey)) continue;
 			out.push(['hpexpire', userHashKey(topic, userKey), presenceTtlMs, 'FIELDS', 1, owner]);
-			if (leaseEnabled) {
-				out.push(['hpexpire', topicHash, presenceTtlMs, 'GT', 'FIELDS', 1, userKey]);
-				out.push(['hpexpire', pendingHash, presenceTtlMs, 'GT', 'FIELDS', 1, userKey]);
-			} else {
-				out.push(['hpexpire', topicHash, presenceTtlMs, 'FIELDS', 1, userKey]);
-				out.push(['hpexpire', pendingHash, presenceTtlMs, 'FIELDS', 1, userKey]);
-			}
+			fields.push(userKey);
+			if (fields.length === 256) renewTopicFields();
 		}
+		renewTopicFields();
 	}
 	// The latency covers the tick's own Redis completion and any refresh still
 	// outstanding from an earlier tick, so a stuck owner shows as a growing value.
@@ -545,6 +549,8 @@ export function createPresence(client, options = {}) {
 	// observer is about to rely on.
 	/** @type {Map<string, number>} */
 	const pendingObservers = new Map();
+	let observerMemberships = 0;
+	let pendingSyncs = 0;
 
 	/** Whether anything on this instance still needs the topic's event channel. */
 	function channelHeld(topic) {
@@ -947,6 +953,7 @@ export function createPresence(client, options = {}) {
 
 				removeWsSubscription(ws, '__presence:' + topic);
 
+				observerMemberships--;
 				const count = (syncCounts.get(topic) || 1) - 1;
 				if (count <= 0) {
 					syncCounts.delete(topic);
@@ -1060,6 +1067,7 @@ export function createPresence(client, options = {}) {
 
 		if (syncTopics) {
 			for (const topic of syncTopics) {
+				observerMemberships--;
 				const count = (syncCounts.get(topic) || 1) - 1;
 				if (count <= 0) {
 					syncCounts.delete(topic);
@@ -1094,11 +1102,12 @@ export function createPresence(client, options = {}) {
 		// leave event, so peers hear it without this instance reading replies.
 		const commands = [];
 		for (const { topic, key, data, owner, heldOwner } of pendingLeaves) {
-			commands.push(['eval', ...leaveCommand(topic, key, data, owner, retireHolds, heldOwner)]);
+			const [script, ...args] = leaveCommand(topic, key, data, owner, retireHolds, heldOwner);
+			commands.push([evalCachedName(redis, script), ...args]);
 		}
 		const activeHolds = pendingHolds.filter((record) => heldMembers.get(record.topic)?.get(record.key) === record);
 		for (const { topic, key, owner } of activeHolds) {
-			commands.push(['eval', HOLD_MEMBERSHIP_SCRIPT, 4, ...leaseKeys(topic, key),
+			commands.push([evalCachedName(redis, HOLD_MEMBERSHIP_SCRIPT), 4, ...leaseKeys(topic, key),
 				owner, key, Math.ceil(graceMs), presenceTtlMs]);
 		}
 
@@ -1205,6 +1214,35 @@ export function createPresence(client, options = {}) {
 		consistencyAuditor.start();
 	}
 
+	// Redis returns JSON trees. Copy shared projections iteratively so a
+	// socket can mutate its own roster and deeply nested legacy data does
+	// not overflow the call stack.
+	function copyRosterData(data) {
+		const copy = Array.isArray(data) ? [...data] : { ...data };
+		let pending;
+		let current = copy;
+		do {
+			for (const field of Object.keys(current)) {
+				const value = current[field];
+				if (value === null || typeof value !== 'object') continue;
+				const child = Array.isArray(value) ? [...value] : { ...value };
+				current[field] = child;
+				(pending ??= []).push(child);
+			}
+			current = pending?.pop();
+		} while (current);
+		return copy;
+	}
+
+	function rosterState(entries, shared) {
+		const state = Object.create(null);
+		for (const [userKey, entry] of entries) {
+			const data = publicData(entry);
+			state[userKey] = shared ? copyRosterData(data) : data;
+		}
+		return state;
+	}
+
 	/**
 	 * Emit the current roster for `topic` to one socket. Resolves the denial
 	 * reason when the platform refuses the topic: `hooks.subscribe` returns it
@@ -1248,20 +1286,24 @@ export function createPresence(client, options = {}) {
 			if (denial === false) return 'FORBIDDEN';
 			if (denial) return denial;
 		}
+		if (observerMemberships + pendingSyncs >= MAX_PRESENCE_SYNC_OBSERVERS) return 'RATE_LIMITED';
 		guardBreaker(b);
+		pendingSyncs++;
 		pendingObservers.set(topic, (pendingObservers.get(topic) || 0) + 1);
 		let pending = true;
 		const settlePending = () => {
 			if (!pending) return;
 			pending = false;
+			pendingSyncs--;
 			const left = (pendingObservers.get(topic) || 1) - 1;
 			if (left > 0) pendingObservers.set(topic, left);
 			else pendingObservers.delete(topic);
 		};
-		let all;
+		let state;
 		try {
 			await subscribeToTopic(topic, platform);
-			all = await coalesceHgetall(topic);
+			const { entries, shared } = await readRoster(topic);
+			state = rosterState(entries, shared);
 			b?.success();
 		} catch (err) {
 			b?.failure(err);
@@ -1271,12 +1313,6 @@ export function createPresence(client, options = {}) {
 			throw err;
 		}
 		const presenceTopic = '__presence:' + topic;
-		const entries = parseEntries(all, fieldNames.fromServer);
-		/** @type {Record<string, Record<string, any>>} */
-		const state = Object.create(null);
-		for (const [userKey, entry] of entries) {
-			state[userKey] = publicData(entry);
-		}
 
 		let topics = syncObservers.get(ws);
 		if (!topics) {
@@ -1285,6 +1321,7 @@ export function createPresence(client, options = {}) {
 		}
 		if (!topics.has(topic)) {
 			topics.add(topic);
+			observerMemberships++;
 			syncCounts.set(topic, (syncCounts.get(topic) || 0) + 1);
 		}
 		settlePending();
@@ -1301,6 +1338,7 @@ export function createPresence(client, options = {}) {
 		if (observed?.has(topic)) {
 			observed.delete(topic);
 			if (observed.size === 0) syncObservers.delete(ws);
+			observerMemberships--;
 			const count = (syncCounts.get(topic) || 1) - 1;
 			if (count <= 0) {
 				syncCounts.delete(topic);
@@ -1511,9 +1549,9 @@ export function createPresence(client, options = {}) {
 				}
 			}
 
-			let all;
+			let entries, shared;
 			try {
-				all = await coalesceHgetall(topic);
+				({ entries, shared } = await readRoster(topic));
 			} catch (err) {
 				b?.failure(err);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
@@ -1553,7 +1591,10 @@ export function createPresence(client, options = {}) {
 					if (!current?.[0]) throw new Error('presence join expired before identity commit');
 					isNewUser = current[1] === 1;
 					authorityToken = current[2];
-					all = { ...all, [key]: current[0] };
+					const updated = parseEntries({ [key]: current[0] }, fieldNames.fromServer).get(key);
+					entries = new Map(entries);
+					if (updated) entries.set(key, updated);
+					else entries.delete(key);
 				} catch (err) {
 					b?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
@@ -1612,7 +1653,6 @@ export function createPresence(client, options = {}) {
 				topicData = new Map();
 				localData.set(topic, topicData);
 			}
-			const entries = parseEntries(all, fieldNames.fromServer);
 			const stored = entries.get(key);
 			const matchesSelection = !stored || deepEqual(stored.data, data);
 			let committed = topicData.get(key);
@@ -1659,11 +1699,7 @@ export function createPresence(client, options = {}) {
 			// Send current snapshot to this connection. Flat `{[key]: data}`
 			// shape mirrors the adapter's bundled presence plugin so a single
 			// client decoder handles both implementations.
-			/** @type {Record<string, Record<string, any>>} */
-			const state = Object.create(null);
-			for (const [userKey, entry] of entries) {
-				state[userKey] = publicData(entry);
-			}
+			const state = rosterState(entries, shared);
 			try {
 				emitTo(ws, '__presence:' + topic, 'state', state, platform);
 			} catch {
@@ -2015,6 +2051,7 @@ export function createPresence(client, options = {}) {
 			clearIndex();
 			activeTopics.clear();
 			syncObservers.clear();
+			observerMemberships = 0;
 			syncCounts.clear();
 			disposeDiffBuffer();
 			spHeld.clear();
@@ -2113,6 +2150,7 @@ export function createPresence(client, options = {}) {
 							removeWsSubscription(ws, topic);
 						}
 
+						observerMemberships--;
 						const count = (syncCounts.get(realTopic) || 1) - 1;
 						if (count <= 0) {
 							syncCounts.delete(realTopic);

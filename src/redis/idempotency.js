@@ -32,6 +32,7 @@
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
+import { isCluster, keySlot } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -44,6 +45,8 @@ export { IdempotencyResultTooLargeError, IdempotencyLeaseLostError };
 
 const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 
+// Leave room for both leases and the server epoch in exact millisecond arithmetic.
+const MAX_TTL_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 4000);
 const PENDING_PREFIX = '__idem_pending__';
 
 /**
@@ -103,13 +106,13 @@ export function createIdempotencyStore(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	if (options.ttl !== undefined) {
-		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl)) {
-			throw new Error(`redis idempotency: ttl must be a positive integer, got ${describeValue(options.ttl)}`);
+		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl) || options.ttl > MAX_TTL_SECONDS) {
+			throw new Error(`redis idempotency: ttl must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.ttl)}`);
 		}
 	}
 	if (options.acquireTtl !== undefined) {
-		if (typeof options.acquireTtl !== 'number' || options.acquireTtl < 1 || !Number.isInteger(options.acquireTtl)) {
-			throw new Error(`redis idempotency: acquireTtl must be a positive integer, got ${describeValue(options.acquireTtl)}`);
+		if (typeof options.acquireTtl !== 'number' || options.acquireTtl < 1 || !Number.isInteger(options.acquireTtl) || options.acquireTtl > MAX_TTL_SECONDS) {
+			throw new Error(`redis idempotency: acquireTtl must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.acquireTtl)}`);
 		}
 	}
 	const maxResultBytes = options.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
@@ -124,6 +127,8 @@ export function createIdempotencyStore(client, options = {}) {
 	const ttl = options.ttl || 48 * 3600;
 	const acquireTtl = options.acquireTtl || 60;
 	const redis = client.redis;
+	const clustered = isCluster(redis);
+	const driverPrefix = redis.options?.keyPrefix ?? '';
 	// Soft capability gate for per-field index TTLs. Valkey-aware: routes off
 	// valkey_version (9.0+ has HPEXPIRE), not the pinned redis_version:7.2.4.
 	const hexpireProbe = createHashFieldTTLProbe(redis);
@@ -189,8 +194,8 @@ export function createIdempotencyStore(client, options = {}) {
 		async acquire(userKey, ttlSec, meta) {
 			validateKey(userKey);
 			const resultTtl = ttlSec === undefined ? ttl : ttlSec;
-			if (!Number.isInteger(resultTtl) || resultTtl < 0) {
-				throw new Error('redis idempotency: ttlSec must be a non-negative integer');
+			if (!Number.isInteger(resultTtl) || resultTtl < 0 || resultTtl > MAX_TTL_SECONDS) {
+				throw new Error(`redis idempotency: ttlSec must be a non-negative integer at most ${MAX_TTL_SECONDS}`);
 			}
 			const k = fullKey(userKey);
 			// The realtime idempotent wrapper passes the raw (user, tenant) so this
@@ -214,13 +219,20 @@ export function createIdempotencyStore(client, options = {}) {
 				evalCached(redis, OWNERSHIP_SCRIPT, 1, idxKey, op, ownerToken, k, ...args));
 			let raw;
 			if (idxKey !== null) {
-				// Cache hits need no new owner registration. A miss is only a hint:
-				// the later SET NX still decides ownership atomically.
-				const existing = await withBreaker(b, () => redis.get(k));
-				if (existing !== null) raw = existing.startsWith(PENDING_PREFIX) ? [0, '', 1] : [0, existing, 0];
+				let existing = null;
+				if (!clustered || keySlot(driverPrefix + k) === keySlot(driverPrefix + idxKey)) {
+					// When the primary and index share a server, check the hit and
+					// conditionally register a miss in the same round trip.
+					const checked = await withBreaker(b, () => evalCached(redis, OWNERSHIP_SCRIPT, 2, idxKey, k, 'register', ownerToken, k));
+					if (Array.isArray(checked)) [existing] = checked;
+					else if (checked !== 1) throw new IdempotencyLeaseLostError(userKey);
+				} else {
+					existing = await withBreaker(b, () => redis.get(k));
+					if (existing === null && await ownership('register') !== 1) throw new IdempotencyLeaseLostError(userKey);
+				}
+				if (existing !== null) raw = typeof existing === 'string' && existing.startsWith(PENDING_PREFIX) ? [0, '', 1] : [0, existing, 0];
 			}
 			if (raw === undefined) {
-				if (idxKey !== null && await ownership('register') !== 1) throw new IdempotencyLeaseLostError(userKey);
 				// A command error can have an ambiguous outcome. Keep its durable
 				// registration so a later purge can retry erasing the primary.
 				raw = await withBreaker(b, () =>
@@ -294,10 +306,10 @@ export function createIdempotencyStore(client, options = {}) {
 				return { acquired: false, pending: true };
 			}
 
-			mHits?.inc();
+			if (typeof value !== 'string') return { acquired: false, pending: true };
 			let parsed;
 			try {
-				if (typeof value === 'string' && value.startsWith(RESULT_PREFIX)) {
+				if (value.startsWith(RESULT_PREFIX)) {
 					const envelope = JSON.parse(value.slice(RESULT_PREFIX.length));
 					if (!Array.isArray(envelope) || envelope.length !== 2 || typeof envelope[0] !== 'string') throw new Error('invalid idempotency result envelope');
 					parsed = envelope[1];
@@ -306,6 +318,7 @@ export function createIdempotencyStore(client, options = {}) {
 				// Stored value is not JSON: treat as missing so the caller can retry.
 				return { acquired: false, pending: true };
 			}
+			mHits?.inc();
 			return { acquired: false, result: parsed };
 		},
 

@@ -258,7 +258,9 @@ export function createScheduler({
 				}
 				const n = flushEntries.length;
 				const fullTopic = '__cursor:' + topic;
-				const indexed = viewportEnabled && n >= INDEX_CROSSOVER;
+				// Many small viewports can amortize the grid even at the default
+				// 64-mover flush budget. Keep direct tests for a handful of viewers.
+				const indexed = viewportEnabled && (n >= INDEX_CROSSOVER || (n >= 64 && topicReporters.get(topic) >= 256));
 				if (indexed) culler.buildFlushCells(flushPos, n);
 				flushPlatform.forEachSubscriber(fullTopic, (ws) => {
 					if (bpEnabled && flushPlatform.bufferedAmount(ws) > bpMaxBufferedBytes) {
@@ -269,7 +271,7 @@ export function createScheduler({
 					if (viewportEnabled) {
 						const rect = lookupViewport(ws, topic);
 						// A non-reporter (null rect) is whole-board and never culled.
-						if (rect !== null) slice = indexed ? culler.cullIndexed(rect, flushEntries, flushPos, alwaysVisible) : culler.cullDirect(rect, flushEntries, flushPos);
+						if (rect !== null) slice = indexed ? culler.cullIndexed(rect, flushEntries, flushPos, alwaysVisible, n < INDEX_CROSSOVER) : culler.cullDirect(rect, flushEntries, flushPos);
 					}
 					const len = slice.length;
 					// Count entries withheld by the cull, including a fully culled slice.

@@ -31,9 +31,14 @@ import { openSubscriber, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../..
 // topic's slot keeps Cluster's usual routing and reconnection handling while
 // sending consecutive moves through the same master. No Lua runs per frame.
 class TopicPublish extends Redis.Command {
-	constructor(channel, message, routeSlot) {
+	constructor(channel, message, routeSlot, routeKey = undefined) {
 		super('publish', [channel, message]);
 		this.routeSlot = routeSlot;
+		this.routeKey = routeKey;
+	}
+	// ioredis uses getKeys for a pipeline and getSlot for a single command.
+	getKeys() {
+		return this.routeKey === undefined ? super.getKeys() : [this.routeKey];
 	}
 	getSlot() {
 		return this.routeSlot;
@@ -95,6 +100,7 @@ export function createRedisIo({
 
 	const cleanupInterval = Math.max(cursorTtlMs, 10000);
 	const hashKeyPrefix = client.key('cursor:{');
+	const acceptRaw = validator?.acceptRaw ?? (message => !validator?.maxBytes || Buffer.byteLength(message) <= validator.maxBytes);
 	const clustered = isCluster(redis);
 	const driverPrefix = redis.options?.keyPrefix ?? '';
 	const relaySlots = clustered ? new Map() : null;
@@ -113,7 +119,7 @@ export function createRedisIo({
 	/** @type {import('svelte-adapter-uws').Platform | null} */
 	let activePlatform = null;
 	let subscriberReady = null;
-	/** @type {Array<{ topic: string, event: string, key: any, message: string | null, send: (msg: string) => void }> | null} */
+	/** Pending subscription relays in send order, with a bound on retained UTF-8 bytes. */
 	let subscriberParked = null;
 	// One report per failure streak: every cursor update retries a failed subscribe.
 	let subscribeFailing = false;
@@ -261,7 +267,7 @@ export function createRedisIo({
 		});
 		sub.on('message', (ch, message) => {
 			if (ch !== channel) return;
-			if (!validator.acceptRaw(message)) { inputDropped('invalid_raw', 'relay_receive'); return; }
+			if (!acceptRaw(message)) { inputDropped('invalid_raw', 'relay_receive'); return; }
 			let parsed;
 			try { parsed = JSON.parse(message); } catch { inputDropped('invalid_json', 'relay_receive'); return; }
 			try {
@@ -277,7 +283,7 @@ export function createRedisIo({
 				inputDropped('delivery_failed', 'relay_receive');
 			}
 		});
-		const parkedQueue = [];
+		const parkedQueue = { entries: new Set(), bytes: 0 };
 		const ready = sub.subscribe(channel).then(() => {
 			subscribeFailing = false;
 			subscribeRetryMs = SUBSCRIBE_RETRY_MIN_MS;
@@ -299,8 +305,9 @@ export function createRedisIo({
 			// microtask running right after settlement cannot overtake them. Guard
 			// each entry and always reset the queue so ready never rejects or wedges.
 			try {
-				for (let i = 0; i < parkedQueue.length; i++) {
-					const entry = parkedQueue[i];
+				for (const entry of parkedQueue.entries) {
+					parkedQueue.entries.delete(entry);
+					parkedQueue.bytes -= entry.bytes;
 					if (entry.message === null) continue;
 					const parked = parkedByTopic.get(entry.topic);
 					if (parked) {
@@ -310,7 +317,8 @@ export function createRedisIo({
 					try { entry.send(entry.message); } catch {}
 				}
 			} finally {
-				parkedQueue.length = 0;
+				parkedQueue.entries.clear();
+				parkedQueue.bytes = 0;
 				// A newer subscribe may have started after this one failed.
 				if (subscriberReady === ready) {
 					subscriberReady = null;
@@ -507,6 +515,7 @@ export function createRedisIo({
 	let moveFlushQueued = false;
 
 	function publishCluster(topic, message, count) {
+		if (!acceptRaw(message)) { inputDropped('invalid_raw', 'relay_send'); return; }
 		function failed(error) {
 			for (let i = 0; i < count; i++) {
 				inputDropped('redis_failure', 'relay_send');
@@ -564,6 +573,8 @@ export function createRedisIo({
 					continue;
 				}
 			} else if (entry.key !== key) continue;
+			entry.queue.entries.delete(entry);
+			entry.queue.bytes -= entry.bytes;
 			entry.message = null;
 			parked.delete(entry);
 		}
@@ -571,11 +582,18 @@ export function createRedisIo({
 	}
 
 	function parkRelay(topic, event, key, message, send) {
-		const entry = { topic, event, key, message, send };
+		const queue = subscriberParked;
+		const bytes = Buffer.byteLength(message);
+		if (queue.entries.size >= MAX_REDIS_QUEUED_COMMANDS || queue.bytes + bytes > 8 * 1024 * 1024) {
+			inputDropped('queue_overflow', 'relay_send');
+			return;
+		}
+		const entry = { topic, event, key, message, send, bytes, queue };
+		queue.bytes += bytes;
 		let parked = parkedByTopic.get(topic);
 		if (!parked) parkedByTopic.set(topic, parked = new Set());
 		parked.add(entry);
-		subscriberParked.push(entry);
+		queue.entries.add(entry);
 	}
 
 	function relay(topic, event, payload, activation = undefined) {
@@ -583,6 +601,7 @@ export function createRedisIo({
 		let msg;
 		try { msg = JSON.stringify(move ? payload : { instanceId, topic, event, payload, activation }); }
 		catch { inputDropped('serialization_failed', 'relay_send'); return; }
+		if (!acceptRaw(msg)) { inputDropped('invalid_raw', 'relay_send'); return; }
 		const send = (msg) => {
 			if (disposed) return;
 			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
@@ -680,6 +699,29 @@ export function createRedisIo({
 		}
 	}
 
+	// Issue publications synchronously before a rejoin can send its next frame.
+	// Each Cluster pipeline has one owner slot, even while the slot map moves.
+	async function publishRemovals(slot, messages) {
+		const replies = [];
+		for (let i = 0; i < messages.length; i += 256) {
+			const batch = messages.slice(i, i + 256);
+			const pipe = batch.length > 1 ? redis.pipeline() : null;
+			if (pipe && (!clustered || typeof pipe.sendCommand === 'function')) {
+				for (const { ownerKey, message } of batch) {
+					if (clustered) pipe.sendCommand(new TopicPublish(channel, message, slot, driverPrefix + ownerKey));
+					else pipe.publish(channel, message);
+				}
+				replies.push(pipe.exec().then(firstCommandError, error => error));
+			} else {
+				for (const { message } of batch) {
+					const result = clustered ? redis.sendCommand(new TopicPublish(channel, message, slot)) : redis.publish(channel, message);
+					replies.push(result.then(() => null, error => error));
+				}
+			}
+		}
+		return (await Promise.all(replies)).find(Boolean);
+	}
+
 	/**
 	 * Remove the owned (topic, cursor key) pairs. Discard parked moves and
 	 * publish REMOVE before execMultiSlot waits behind the client budget
@@ -692,7 +734,7 @@ export function createRedisIo({
 		if (clustered) flushClusterMoves();
 		const hdelCommands = [];
 		const initialActivations = activationOf ? new Map() : null;
-		const publishPromises = [];
+		const publishes = new Map();
 		for (const [topic, key] of rows) {
 			discardParked(topic, key);
 			const ownerKey = hashKey(topic);
@@ -700,15 +742,16 @@ export function createRedisIo({
 			if (initialActivations) initialActivations.set(hdel, { topic, activation: activationOf(topic, key) });
 			hdelCommands.push(hdel);
 			const msg = JSON.stringify({ instanceId, topic, event: EVENTS.REMOVE, payload: { key } });
-			try {
-				const publish = clustered
-					? redis.sendCommand(new TopicPublish(channel, msg, relaySlot(topic, ownerKey)))
-					: redis.publish(channel, msg);
-				publishPromises.push(Promise.resolve(publish).then(() => null, error => error));
-			} catch (error) {
-				publishPromises.push(Promise.resolve(error));
-			}
+			if (acceptRaw(msg)) {
+				const slot = clustered ? relaySlot(topic, ownerKey) : 0;
+				let group = publishes.get(slot);
+				if (!group) publishes.set(slot, group = []);
+				group.push({ ownerKey, message: msg });
+			} else inputDropped('invalid_raw', 'relay_send');
 		}
+		const published = Promise.all(Array.from(publishes, ([slot, group]) =>
+			publishRemovals(slot, group).catch(error => error))).then(errors => errors.find(Boolean));
+
 		const currentCommand = initialActivations ? command => {
 			const { topic, activation } = initialActivations.get(command);
 			const current = activationOf(topic, command[2]);
@@ -722,8 +765,8 @@ export function createRedisIo({
 			hdelError = err;
 		}
 		hdelError ||= firstCommandError(results);
-		const publishErrors = await Promise.all(publishPromises);
-		const err = hdelError || publishErrors.find(Boolean);
+		const publishError = await published;
+		const err = hdelError || publishError;
 		if (err) { inputDropped('redis_failure', 'remove'); b?.failure(err); }
 		else b?.success();
 		return !hdelError;
@@ -733,7 +776,11 @@ export function createRedisIo({
 	function resetPending() {
 		redisPending = new Map();
 		for (const parked of parkedByTopic.values()) {
-			for (const entry of parked) entry.message = null;
+			for (const entry of parked) {
+				entry.message = null;
+				entry.queue.entries.delete(entry);
+				entry.queue.bytes -= entry.bytes;
+			}
 			parked.clear();
 		}
 		parkedByTopic.clear();
@@ -747,13 +794,17 @@ export function createRedisIo({
 		flushClusterMoves();
 		relaySlots?.clear();
 		for (const parked of parkedByTopic.values()) {
-			for (const entry of parked) entry.message = null;
+			for (const entry of parked) {
+				entry.message = null;
+				entry.queue.entries.delete(entry);
+				entry.queue.bytes -= entry.bytes;
+			}
 			parked.clear();
 		}
 		parkedByTopic.clear();
 		if (subscriberParked) {
-			for (const entry of subscriberParked) entry.message = null;
-			subscriberParked.length = 0;
+			subscriberParked.entries.clear();
+			subscriberParked.bytes = 0;
 			subscriberParked = null;
 		}
 		disposed = true;

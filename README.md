@@ -2132,7 +2132,7 @@ The store exposes three states via `acquire(key)`:
 - **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
 - **result** - a previous run committed. The cached value is returned.
 
-A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttl` (default 48 hours) governs the cache lifetime.
+A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttl` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds.
 
 The Redis and Postgres idempotency stores share the same contract: pick whichever your stack already runs. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
 

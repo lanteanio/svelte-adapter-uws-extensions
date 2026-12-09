@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
+import { createLocalIndex } from '../../src/redis/presence/local-index.js';
 import { createPresence, WsClosedError } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
@@ -17,6 +18,18 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
+
+it('keeps delimiter-containing topic and user keys distinct in the local reverse index', () => {
+	const index = createLocalIndex(new Map());
+	const first = {}, second = {};
+	index.indexAdd('a|b', 'c', first);
+	index.indexAdd('a', 'b|c', second);
+	expect(index.topicKeyCount('a')).toBe(1);
+	expect(index.topicKeyCount('a|b')).toBe(1);
+	index.indexRemove('a', 'b|c', second);
+	expect(index.topicKeyCount('a')).toBe(0);
+	expect(index.topicKeyCount('a|b')).toBe(1);
+});
 
 function diffsOf(platform) {
 	return platform.published.filter((p) => p.event === 'diff');
@@ -354,6 +367,20 @@ describe('redis presence', () => {
 
 			// Sync did not add the observer to presence
 			expect(await presence.count('room')).toBe(1);
+		});
+
+		it('coalesces overlapping roster reads and isolates nested data for each observer', async () => {
+			await presence.join(mockWs({ id: 'alice', name: { display: 'Alice' } }), 'room', platform);
+			platform.reset();
+			const read = vi.spyOn(client.redis, 'hgetall');
+			await Promise.all([
+				presence.sync(mockWs({ id: 'first' }), 'room', platform),
+				presence.sync(mockWs({ id: 'second' }), 'room', platform)
+			]);
+			expect(read).toHaveBeenCalledTimes(1);
+			const [first, second] = statesOf(platform);
+			first.data.alice.name.display = 'changed';
+			expect(second.data.alice.name.display).toBe('Alice');
 		});
 
 		it('sends empty snapshot for an unknown topic', async () => {

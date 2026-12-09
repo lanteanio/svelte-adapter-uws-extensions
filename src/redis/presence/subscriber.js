@@ -827,9 +827,15 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				channels.add(ch);
 			}
 			subscribedChannels.clear();
+			const batch = [];
 			for (const ch of channels) {
-				await subscriber.unsubscribe(ch).catch(() => {});
+				batch.push(ch);
+				if (batch.length === 256) {
+					await subscriber.unsubscribe(...batch).catch(() => {});
+					batch.length = 0;
+				}
 			}
+			if (batch.length) await subscriber.unsubscribe(...batch).catch(() => {});
 		}
 	}
 

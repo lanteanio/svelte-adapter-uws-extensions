@@ -21,19 +21,11 @@ pcall(redis.replicate_commands)
 local quiet = false
 if #KEYS == 2 then
   local state = redis.call('GET', KEYS[2])
-  -- Expiry bounds companion storage. The next snapshot rediscovers receipts
-  -- atomically, so steady-state writes do not need to refresh this TTL.
-  if not state then
+  -- An empty hash has no receipts. For an existing hash with an expired
+  -- companion, check only the fields in this write. A rolling upgrade
+  -- or delayed snapshot must still respect every older receipt.
+  if not state and redis.call('EXISTS', KEYS[1]) == 0 then
     state = '0'
-    local cursor = '0'
-    repeat
-      local scan = redis.call('HSCAN', KEYS[1], cursor, 'MATCH', ARGV[1] .. '*', 'COUNT', 256)
-      cursor = scan[1]
-      if #scan[2] > 0 then
-        state = '1'
-        break
-      end
-    until cursor == '0'
     redis.call('SET', KEYS[2], state, 'EX', ARGV[2])
   end
   quiet = state == '0'

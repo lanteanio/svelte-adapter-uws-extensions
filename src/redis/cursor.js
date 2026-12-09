@@ -41,6 +41,7 @@
  * @module svelte-adapter-uws-extensions/redis/cursor
  */
 
+import { types } from 'node:util';
 import { createHash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import {
@@ -225,6 +226,28 @@ function isShallow(data) {
 	} catch {
 		return false;
 	}
+}
+
+// A plain position object with primitive fields has a cheap upper bound:
+// an escaped UTF-16 code unit takes at most six JSON bytes, and the longest
+// number produced by JSON.stringify fits in 25 ASCII bytes. Custom JSON
+// conversion, accessors and nested values take the ordinary encoder path.
+function fitsFlatData(data, limit) {
+	if (typeof data !== 'object' || types.isProxy(data) || Object.getPrototypeOf(data) !== Object.prototype ||
+		'toJSON' in data) return false;
+	let bytes = 2;
+	for (const key of Object.keys(data)) {
+		const descriptor = Object.getOwnPropertyDescriptor(data, key);
+		if (!descriptor || !('value' in descriptor)) return false;
+		const value = descriptor.value;
+		bytes += 4 + 6 * key.length;
+		if (typeof value === 'number') bytes += 25;
+		else if (typeof value === 'string') bytes += 2 + 6 * value.length;
+		else if (value === null || typeof value === 'boolean') bytes += 5;
+		else return false;
+		if (bytes > limit) return false;
+	}
+	return bytes <= limit;
 }
 
 /**
@@ -1091,13 +1114,24 @@ export function createCursor(client, options = {}) {
 		if (state.topics.size === 0 && state.member.size === 0 && !subViewport.has(state.key)) wsState.delete(ws);
 	}
 
+	const pendingReads = new Map();
+
 	/**
 	 * Read a topic's persisted cursor hash as stored, through the breaker.
 	 * Rethrows the breaker's open-circuit throw and any Redis rejection.
 	 * @param {string} topic
 	 * @returns {Promise<Record<string, string>>}
 	 */
-	async function readPersisted(topic) {
+	function readPersisted(topic) {
+		let pending = pendingReads.get(topic);
+		if (!pending) {
+			pending = read(topic).finally(() => pendingReads.delete(topic));
+			pendingReads.set(topic, pending);
+		}
+		return pending;
+	}
+
+	async function read(topic) {
 		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
 			const all = await redis.hgetall(hashKey(topic));
@@ -1288,11 +1322,13 @@ export function createCursor(client, options = {}) {
 			if (typeof topic !== 'string' || topic.length === 0 || topic.length > maxTopicLength) { inputDropped('invalid_envelope', 'update'); return; }
 			if (data !== undefined && data !== null) {
 				try {
-					// A UTF-16 code unit encodes to at most three UTF-8 bytes, so a
-					// short payload is within the cap without being measured.
-					const json = JSON.stringify(data);
-					if (json.length * 3 > maxDataBytes && Buffer.byteLength(json) > maxDataBytes) { inputDropped('data_limit', 'update'); return; }
-					if (!isShallow(data) && exceedsDepth(data, MAX_PROJECTION_DEPTH)) { inputDropped('data_limit', 'update'); return; }
+					if (!fitsFlatData(data, maxDataBytes)) {
+						// A UTF-16 code unit encodes to at most three UTF-8 bytes, so a
+						// short payload is within the cap without being measured.
+						const json = JSON.stringify(data);
+						if (json.length * 3 > maxDataBytes && Buffer.byteLength(json) > maxDataBytes) { inputDropped('data_limit', 'update'); return; }
+						if (!isShallow(data) && exceedsDepth(data, MAX_PROJECTION_DEPTH)) { inputDropped('data_limit', 'update'); return; }
+					}
 				} catch { inputDropped('serialization_failed', 'update'); return; }
 			}
 			if (!topics.has(topic) && !isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');

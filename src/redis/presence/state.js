@@ -19,7 +19,7 @@ import { isSensitiveFieldName, isStructurallyUnsafeFieldName } from '../../share
 import { hashFieldTTLSupport } from '../../shared/redis-version.js';
 import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
 import { makeKeys } from './keys.js';
-import { makePublicData, makeDefaultPresenceSelect } from './data.js';
+import { parseEntries, makePublicData, makeDefaultPresenceSelect } from './data.js';
 import { createFieldNameRule, createReservedFieldWarner } from './field-policy.js';
 
 const EMIT_OPTIONS = Object.freeze({ compress: true, seq: false });
@@ -286,7 +286,7 @@ export function createPresenceState(client, options = {}) {
 	/**
 	 * Dedup in-flight HGETALL requests for the same topic. Multiple callers
 	 * awaiting the same key share one Redis round trip.
-	 * @type {Map<string, Promise<Record<string, string>>>}
+	 * @type {Map<string, { shared: boolean, read: Promise<{ entries: ReturnType<typeof parseEntries>, shared: boolean }> }>}
 	 */
 	const hgetallInflight = new Map();
 
@@ -295,14 +295,20 @@ export function createPresenceState(client, options = {}) {
 	// the KEYS arity documented in lua.js).
 	const { topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel } = makeKeys(client);
 
-	function coalesceHgetall(topic) {
+	function readRoster(topic) {
 		const key = topicHashKey(topic);
 		let pending = hgetallInflight.get(key);
-		if (!pending) {
-			pending = redis.hgetall(key).finally(() => hgetallInflight.delete(key));
-			hgetallInflight.set(key, pending);
+		if (pending) {
+			pending.shared = true;
+			return pending.read;
 		}
-		return pending;
+		const read = redis.hgetall(key).then(all => ({
+			entries: parseEntries(all, fieldNames.fromServer),
+			get shared() { return pending.shared; }
+		})).finally(() => hgetallInflight.delete(key));
+		pending = { shared: false, read };
+		hgetallInflight.set(key, pending);
+		return read;
 	}
 
 	return {
@@ -351,6 +357,6 @@ export function createPresenceState(client, options = {}) {
 		pendingHashKey,
 		leaseHashKey,
 		eventChannel,
-		coalesceHgetall
+		readRoster
 	};
 }

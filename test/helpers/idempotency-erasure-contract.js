@@ -98,7 +98,7 @@ export function idempotencyErasureContract(getClient) {
 				const command = evalCachedName(client.redis, OWNERSHIP_SCRIPT);
 				const original = client.redis[command].bind(client.redis);
 				const spy = vi.spyOn(client.redis, command).mockImplementation(async (...args) => {
-					if (args[2] !== op) return original(...args);
+					if (args[1 + args[0]] !== op) return original(...args);
 					if (afterWrite) await original(...args);
 					throw new Error('index acknowledgement lost');
 				});

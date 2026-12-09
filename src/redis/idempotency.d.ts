@@ -2,6 +2,7 @@ import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
+/** TTL options and per-call result TTLs have a maximum of 2251799813685 seconds. */
 export interface RedisIdempotencyOptions {
 	/** Prefix prepended (after the client keyPrefix) to every key. @default 'idem:' */
 	keyPrefix?: string;

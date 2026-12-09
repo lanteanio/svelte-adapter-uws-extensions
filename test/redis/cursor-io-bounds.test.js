@@ -164,6 +164,27 @@ it.each([false, true])('keeps REMOVE ahead of a rejoin with a busy client budget
 	expect(await redis.hget(io.hashKey('room'), 'socket')).toBe('rejoined-snapshot');
 });
 
+it('bounds relays while subscribe is pending and rejects oversized outbound frames', async () => {
+	const client = mockRedisClient('test:');
+	const subscriber = client.duplicate(), gate = Promise.withResolvers();
+	subscriber.subscribe = () => gate.promise;
+	client.duplicate = () => subscriber;
+	const send = vi.spyOn(client.redis, 'publish').mockResolvedValue(1);
+	const dropped = vi.fn();
+	io = createRedisIo({
+		client, redis: client.redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 1,
+		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
+		validator: { maxBytes: 512 }, inputDropped: dropped
+	});
+	const ready = io.ensureSubscriber({});
+	io.relay('room', 'update', { key: 'one', data: 'x'.repeat(513) });
+	for (let i = 0; i < 4097; i++) io.relay('room', 'update', { key: String(i) });
+	expect(dropped.mock.calls).toEqual([['invalid_raw', 'relay_send'], ['queue_overflow', 'relay_send']]);
+	gate.resolve(1);
+	await ready;
+	expect(send).toHaveBeenCalledTimes(4096);
+});
+
 it.each([true, false])('drains parked relays before an earlier readiness callback can overtake them (Cluster: %s)', async clustered => {
 	const client = mockRedisClient('test:');
 	const { redis } = client;

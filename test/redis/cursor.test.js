@@ -9,6 +9,18 @@ import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/break
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv } from '../../src/shared/runtime.js';
 
+it('shares simultaneous snapshot reads for the same topic and refreshes the next read', async () => {
+	const client = mockRedisClient('read:');
+	const cursor = createCursor(client);
+	const read = vi.spyOn(client.redis, 'hgetall');
+	try {
+		await Promise.all([cursor.list('one'), cursor.list('one'), cursor.list('two')]);
+		expect(read).toHaveBeenCalledTimes(2);
+		await cursor.list('one');
+		expect(read).toHaveBeenCalledTimes(3);
+	} finally { cursor.destroy(); }
+});
+
 describe('redis cursor', () => {
 	let client;
 	let cursors;

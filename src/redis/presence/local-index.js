@@ -1,7 +1,7 @@
 /**
  * Local reverse index for the Redis-backed presence tracker.
  *
- * Maps `topic + '|' + userKey` to the set of ws connections tracking that
+ * Maps each topic and user key to the set of ws connections tracking that
  * (topic, key) on this instance, so the leave path can find another live
  * connection for the same user without scanning every ws. Purely local
  * bookkeeping - no Redis, no slot concerns. findOtherWsData reads the shared
@@ -25,52 +25,28 @@
  * }}
  */
 export function createLocalIndex(wsTopics) {
-	/**
-	 * Reverse index from `topic + '|' + userKey` to the set of ws connections
-	 * tracking that (topic, key) on this instance. Mirrors `wsTopics` so the
-	 * leave path can find another live connection for the same user without
-	 * scanning every ws on the instance.
-	 * @type {Map<string, Set<any>>}
-	 */
-	const topicKeyToWs = new Map();
-
-	/**
-	 * Per-topic count of distinct user keys currently in the index (the number of
-	 * `topic + '|' + userKey` entries for that topic). Maintained alongside
-	 * `topicKeyToWs` so the consistency auditor reads it in O(1) per topic without
-	 * scanning. It moves in lockstep with the presence tracker's per-topic
-	 * member-count map: both are updated in the same synchronous frame on join,
-	 * leave, and rollback, so the two cardinalities must always agree.
-	 * @type {Map<string, number>}
-	 */
-	const topicKeyCounts = new Map();
+	/** @type {Map<string, Map<string, Set<any>>>} */
+	const members = new Map();
 
 	function indexAdd(topic, userKey, ws) {
-		const k = topic + '|' + userKey;
-		let set = topicKeyToWs.get(k);
-		if (!set) {
-			set = new Set();
-			topicKeyToWs.set(k, set);
-			topicKeyCounts.set(topic, (topicKeyCounts.get(topic) || 0) + 1);
-		}
-		set.add(ws);
+		let topicMembers = members.get(topic);
+		if (!topicMembers) members.set(topic, topicMembers = new Map());
+		let sockets = topicMembers.get(userKey);
+		if (!sockets) topicMembers.set(userKey, sockets = new Set());
+		sockets.add(ws);
 	}
 
 	function indexRemove(topic, userKey, ws) {
-		const k = topic + '|' + userKey;
-		const set = topicKeyToWs.get(k);
-		if (!set) return;
-		set.delete(ws);
-		if (set.size === 0) {
-			topicKeyToWs.delete(k);
-			const n = (topicKeyCounts.get(topic) || 0) - 1;
-			if (n > 0) topicKeyCounts.set(topic, n);
-			else topicKeyCounts.delete(topic);
-		}
+		const topicMembers = members.get(topic);
+		const sockets = topicMembers?.get(userKey);
+		if (!sockets) return;
+		sockets.delete(ws);
+		if (sockets.size === 0) topicMembers.delete(userKey);
+		if (topicMembers.size === 0) members.delete(topic);
 	}
 
 	function findOtherWsData(topic, userKey, exceptWs) {
-		const set = topicKeyToWs.get(topic + '|' + userKey);
+		const set = members.get(topic)?.get(userKey);
 		if (!set) return null;
 		let newest = null;
 		for (const ws of set) {
@@ -88,7 +64,7 @@ export function createLocalIndex(wsTopics) {
 	 * @returns {number}
 	 */
 	function topicKeyCount(topic) {
-		return topicKeyCounts.get(topic) || 0;
+		return members.get(topic)?.size ?? 0;
 	}
 
 	/**
@@ -98,8 +74,7 @@ export function createLocalIndex(wsTopics) {
 	 * clear (and the consistency auditor would then see a phantom divergence).
 	 */
 	function clear() {
-		topicKeyToWs.clear();
-		topicKeyCounts.clear();
+		members.clear();
 	}
 
 	return { indexAdd, indexRemove, findOtherWsData, topicKeyCount, clear };

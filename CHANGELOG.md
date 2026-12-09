@@ -105,6 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Capability cookie verification performs a single dummy signature check per configured key when a header contains only malformed candidates.
 - Redis function libraries restore missing installations for subsequent calls. NTP reads support IPv6, alarm retries preserve JSON metadata, and erasure job cancellation retirement yields between bounded Lua calls. The Redis erasure job store accepts an optional maintenance breaker.
+- Redis idempotency bounds ownership checks and rejects unrepresentable deadlines. Concurrent presence and cursor roster reads share work. Presence heartbeats batch hash field renewals, and cursor snapshots check erasure receipts without scanning a room.
+
 - Redis Cluster stores validate the effective key prefix and refuse names that would produce an empty hash tag. Stream replay keeps idempotent retries on the topic's slot for producer IDs containing braces. Clearing upgrade buckets visits every master and reports failures.
 
 - Prometheus metrics reuse stable labels and require own enumerable labels. A failing gauge collector no longer interrupts other metrics. Application WebSocket close codes 3000-4999 share the `app` series.

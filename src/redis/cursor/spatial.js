@@ -122,18 +122,20 @@ export function createViewportCuller({ viewportCell, viewportPadding }) {
 	 * @param {number[]} alwaysVisible - entry indices with no resolvable position (delivered to all)
 	 * @returns {Array<{ key: string, data: any }>}
 	 */
-	function cullIndexed(rect, flushEntries, flushPos, alwaysVisible) {
+	function cullIndexed(rect, flushEntries, flushPos, alwaysVisible, exact = false) {
 		const bb = rectBounds(rect);
 		const cx0 = Math.floor(bb.minX / viewportCell);
 		const cy0 = Math.floor(bb.minY / viewportCell);
 		const cx1 = Math.floor(bb.maxX / viewportCell);
 		const cy1 = Math.floor(bb.maxY / viewportCell);
 		if (!Number.isSafeInteger(cx0) || !Number.isSafeInteger(cy0)
-			|| !Number.isSafeInteger(cx1) || !Number.isSafeInteger(cy1)) return flushEntries;
+			|| !Number.isSafeInteger(cx1) || !Number.isSafeInteger(cy1)) return exact ? cullDirect(rect, flushEntries, flushPos) : flushEntries;
 		const columns = cx1 - cx0 + 1;
 		const rows = cy1 - cy0 + 1;
 		// The axis bounds also keep the area product exact.
-		if (columns > 0x10000 || rows > 0x10000 || columns * rows > flushEntries.length) return flushEntries;
+		if (columns > 0x10000 || rows > 0x10000 || columns * rows > flushEntries.length) {
+			return exact ? cullDirect(rect, flushEntries, flushPos) : flushEntries;
+		}
 		cullOut.length = 0;
 		for (let a = 0; a < alwaysVisible.length; a++) cullOut.push(flushEntries[alwaysVisible[a]]);
 		// Counters relative to the first cell always advance, and the clamp
