@@ -250,16 +250,20 @@ it.each([false, true])('does not resend a timed-out applied write (already recon
 
 it.each(['reset', 'socket deadline'])('does not resend an applied write after %s', async cause => {
 	const key = 'inttest-outage:reset-applied-write';
-	const fixture = await proxyClient(cause === 'reset' ? {} : { commandTimeout: 1000, socketTimeout: 100 }, key);
+	const fixture = await proxyClient({}, key);
 	const { client, admin, gate } = fixture;
 	try {
 		await admin.redis.del(key);
 		await client.redis.ping();
+		// Apply the short socket deadline only to the reply we deliberately drop.
+		const normalTimeout = client.redis.options.socketTimeout;
+		if (cause === 'socket deadline') client.redis.options.socketTimeout = 100;
 		gate.inbound = true;
 		const result = client.redis.incr(key).catch(error => error);
 		await vi.waitFor(async () => expect(await admin.redis.get(key)).toBe('1'));
 		if (cause === 'reset') client.redis.stream.destroy();
 		expect(await result).toMatchObject({ name: 'ConnectionError' });
+		client.redis.options.socketTimeout = normalTimeout;
 		gate.inbound = false;
 		await ready(client.redis);
 		expect(await client.redis.ping()).toBe('PONG');

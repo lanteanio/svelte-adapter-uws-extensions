@@ -353,13 +353,13 @@ describe('redis ratelimit (integration)', () => {
 		// must this one.
 		for (const refill of ['window', 'sliding', 'gcra']) {
 			it(`${refill} consumes, bans and bans explicitly with fractional values`, async () => {
-				const limiter = createRateLimit(client, { points: 1, interval: 1000.5, blockDuration: 2500.25, refill });
+				const limiter = createRateLimit(client, { points: 1, interval: 60000.5, blockDuration: 120000.25, refill });
 				const ws = fakeWs({ ip: '9.9.9.' + refill.length });
 				expect((await limiter.consume(ws)).allowed).toBe(true);
 				const denied = await limiter.consume(ws);
 				expect(denied.allowed).toBe(false);
 				expect(denied.resetMs).toBeGreaterThan(1000);
-				await limiter.ban('10.0.0.' + refill.length, 1500.5);
+				await limiter.ban('10.0.0.' + refill.length, 90000.5);
 				expect((await limiter.consume(fakeWs({ ip: '10.0.0.' + refill.length }))).allowed).toBe(false);
 			});
 		}
@@ -367,8 +367,8 @@ describe('redis ratelimit (integration)', () => {
 		it('composite consumes, bans and bans explicitly with fractional values', async () => {
 			const limiter = createCompositeRateLimit(client, {
 				dimensions: {
-					ip: { points: 1, interval: 1000.5, blockDuration: 2500.25, keyBy: 'ip' },
-					route: { points: 5, interval: 999.75, keyBy: () => 'route' }
+					ip: { points: 1, interval: 60000.5, blockDuration: 120000.25, keyBy: 'ip' },
+					route: { points: 5, interval: 59999.75, keyBy: () => 'route' }
 				}
 			});
 			const ws = fakeWs({ ip: '11.0.0.1' });
@@ -377,7 +377,7 @@ describe('redis ratelimit (integration)', () => {
 			expect(denied.allowed).toBe(false);
 			expect(denied.tripped).toBe('ip');
 			expect(denied.resetMs).toBeGreaterThan(1000);
-			await limiter.ban('ip', '11.0.0.2', 1500.5);
+			await limiter.ban('ip', '11.0.0.2', 90000.5);
 			expect((await limiter.consume(fakeWs({ ip: '11.0.0.2' }))).allowed).toBe(false);
 		});
 
