@@ -291,38 +291,57 @@ describe.each([
 				expect((await store.since(topic, before)).map(event => event.data)).toEqual([{ recovered: true }]);
 			} finally { await probe.quit(); }
 		});
-
-		// Last in this block: it moves the topic's slot to another master for good.
-		it('follows an ASK redirect while the topic slot moves to another master', async () => {
-			const [src, dst] = masters;
-			const slot = keySlot(src.topic);
-			const nodes = new Map(masters.map(master => [master.id, master.node]));
-			// A counter and a caller-numbered topic move in the same slot.
-			let callerTopic;
-			for (let i = 0; ; i++) {
-				callerTopic = 'caller-ask-' + i;
-				if (keySlot(callerTopic) === slot) break;
-			}
-			await replay.publish(platform, callerTopic, 'created', 'before', { seq: 10 });
-			const callerEpoch = await replay.currentEpoch(callerTopic);
-			expect(await importSlotKeys(nodes, slot, src.id, dst.id)).toBeGreaterThan(0);
-			let published;
-			let before;
-			try {
-				// Every key of the topic has moved: the source answers ASK.
-				before = await waitCalls(dst.node);
-				published = await replay.publish(platform, src.topic, 'created', { asked: true }).then(() => 'confirmed', (err) => err);
-				await replay.publish(platform, callerTopic, 'created', 'after', { seq: 17 });
-				expect(await replay.read(callerTopic, 9, callerEpoch)).toMatchObject({
-					seq: 17, epoch: callerEpoch, complete: true, events: [{ seq: 10 }, { seq: 17 }]
-				});
-			} finally {
-				await finishSlotMigration(nodes, slot, src.id, dst.id);
-			}
-			expect(published).toBe('confirmed');
-			expect(await waitCalls(dst.node) - before).toBeGreaterThanOrEqual(1);
-			const stored = await replay.since(src.topic, 0);
-			expect(stored[stored.length - 1].data).toEqual({ asked: true });
-		}, 30000);
 	}
+
+	// Run last for each store because this changes the slot owner.
+	it('follows an ASK redirect while the topic slot moves to another master', async () => {
+		const [src, dst] = masters;
+		const slot = keySlot(src.topic);
+		const nodes = new Map(masters.map(master => [master.id, master.node]));
+		// A counter and a caller-numbered topic move in the same slot.
+		let callerTopic;
+		for (let i = 0; ; i++) {
+			callerTopic = 'caller-ask-' + i;
+			if (keySlot(callerTopic) === slot) break;
+		}
+		await replay.publish(platform, callerTopic, 'created', 'before', { seq: 10 });
+		const callerEpoch = await replay.currentEpoch(callerTopic);
+		const ids = { producerId: 'reshard', requestId: 'retry' };
+		const original = name === 'stream' ? await replay.publishIdempotent(platform, src.topic, 'created', { once: true }, ids) : null;
+		const initialSeq = await replay.seq(src.topic);
+		expect(await importSlotKeys(nodes, slot, src.id, dst.id)).toBeGreaterThan(0);
+		try {
+			// All topic keys have moved. The source answers ASK and can still
+			// satisfy WAIT. Its reply must never confirm the importer's write.
+			await caughtUp(dst.node);
+			await dst.replica.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'WRITE');
+			try {
+				await expect(replay.publish(platform, src.topic, 'created', { held: true }))
+					.rejects.toBeInstanceOf(ReplicationTimeoutError);
+			} finally {
+				await dst.replica.call('CLIENT', 'UNPAUSE');
+			}
+			await caughtUp(dst.node);
+			const before = await waitCalls(dst.node);
+			await replay.publish(platform, src.topic, 'created', { asked: true });
+			expect(await waitCalls(dst.node) - before).toBe(1);
+			if (original) {
+				expect(await replay.publishIdempotent(platform, src.topic, 'created', { once: true }, ids))
+					.toEqual({ seq: original.seq, isDuplicate: true });
+			}
+			await replay.publish(platform, callerTopic, 'created', 'after', { seq: 17 });
+			expect(await replay.read(callerTopic, 9, callerEpoch)).toMatchObject({
+				seq: 17, epoch: callerEpoch, complete: true, events: [{ seq: 10 }, { seq: 17 }]
+			});
+		} finally {
+			await finishSlotMigration(nodes, slot, src.id, dst.id);
+		}
+		// The slot now returns MOVED to the writer's old route. Its next
+		// write must also wait on the new master and append only once.
+		const confirmed = await waitCalls(dst.node);
+		await replay.publish(platform, src.topic, 'created', { moved: true });
+		expect(await waitCalls(dst.node) - confirmed).toBe(1);
+		const stored = await replay.since(src.topic, initialSeq);
+		expect(stored.map(event => event.data)).toEqual([{ held: true }, { asked: true }, { moved: true }]);
+	}, 30000);
 });

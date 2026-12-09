@@ -228,11 +228,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (onCluster) {
 				if (shared.status === 'end') throw new ConnectionError('redis', 'client is shut down');
 				closeAskConnections();
-				// A Cluster pipeline has its own failover and cluster-down
-				// retries in addition to the node's resend setting. A missing
-				// reply cannot establish whether a non-idempotent script ran,
-				// and CLUSTERDOWN is handled per write above.
+				// ioredis can redirect a single EVAL out of its pipeline. Its
+				// original WAIT would then confirm the wrong master's offset.
+				// Handle redirects here by resending the write and WAIT together.
+				// Never repeat an ambiguous non-idempotent write after a disconnect.
 				conn = shared.duplicate([], {
+					maxRedirections: 0,
 					retryDelayOnFailover: 0,
 					retryDelayOnClusterDown: 0,
 					redisOptions: { ...shared.options?.redisOptions, ...connectionOptions }

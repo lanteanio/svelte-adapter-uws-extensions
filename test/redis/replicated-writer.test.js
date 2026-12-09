@@ -135,7 +135,7 @@ describe('replicated writer admission across cluster owners', () => {
 		expect((await run(keys[0])).reply).toBe(1);
 	});
 
-	it('disables Cluster pipeline failover and cluster-down auto-retries on the writer duplicate', async () => {
+	it('disables automatic redirects and failover retries only on the writer duplicate', async () => {
 		const key = 'replicated-cluster-opts';
 		const slots = [];
 		slots[keySlot(key)] = ['master-1'];
@@ -162,6 +162,8 @@ describe('replicated writer admission across cluster owners', () => {
 		};
 		const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
 		expect((await writer.run(undefined, 'return 1', [key], [], () => true)).reply).toBe(1);
+		expect(redis.options.maxRedirections).toBe(3);
+		expect(duplicatedOptions.maxRedirections).toBe(0);
 		expect(duplicatedOptions.retryDelayOnFailover).toBe(0);
 		expect(duplicatedOptions.retryDelayOnClusterDown).toBe(0);
 		expect(duplicatedOptions.redisOptions.autoResendUnfulfilledCommands).toBe(false);
