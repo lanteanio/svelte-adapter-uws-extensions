@@ -48,7 +48,7 @@ it('executes the ownership cleanup and both lease guards from their actual Lua',
 		await redis.hset('index', '@unarmed', '1', '@expires', '10000', 'owner', 'uprimary', 'stale', 'aother');
 		await redis.hpexpire('index', 1, 'FIELDS', 1, 'stale');
 		time += 2;
-		const ownership = mutant ? OWNERSHIP_SCRIPT.replace("#redis.call('HKEYS'", "redis.call('HLEN'") : OWNERSHIP_SCRIPT;
+		const ownership = mutant ? OWNERSHIP_SCRIPT.replace("redis.pcall('HRANDFIELD', key, 3)", "{ err = 'unknown command' }") : OWNERSHIP_SCRIPT;
 		expect(await redis.eval(ownership, 1, 'index', 'drop', 'owner', 'primary')).toBe(1);
 		expect(await redis.exists('index')).toBe(mutant ? 1 : 0);
 		await redis.set('lease', 'winner', 'PX', 10);
