@@ -1,4 +1,5 @@
 import { isCluster } from './cluster.js';
+import { ConnectionError } from './errors.js';
 
 /** Escape a literal key component for Redis SCAN MATCH. */
 export function escapeScanLiteral(value) {
@@ -34,7 +35,9 @@ async function scanNodeBatches(node, pattern, onKeys) {
  * @returns {Array<import('ioredis').Redis>}
  */
 function scanTargets(redis) {
-	return isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
+	const nodes = isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
+	if (nodes.length === 0) throw new ConnectionError('redis', 'cluster has no known masters to scan');
+	return nodes;
 }
 
 /**

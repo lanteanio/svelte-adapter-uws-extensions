@@ -211,6 +211,16 @@ describe('redis upgrade-bucket', () => {
 			expect(await bucket.admit('one')).toBe(true);
 		});
 
+		it('refuses to confirm a cluster clear until masters are available', async () => {
+			const bucket = createUpgradeBucket(client, { perMinute: 1 });
+			await bucket.admit('one');
+			client.redis.nodes = () => [];
+			await expect(bucket.clear()).rejects.toThrow('no known masters');
+			client.redis.nodes = () => [client.redis];
+			await bucket.clear();
+			expect(await bucket.admit('one')).toBe(true);
+		});
+
 		it('reset is best-effort when Redis throws', async () => {
 			const bucket = createUpgradeBucket(client, { perMinute: 1 });
 			vi.spyOn(client.redis, 'del').mockRejectedValue(new Error('down'));
