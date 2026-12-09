@@ -25,7 +25,7 @@ import { isCluster } from '../../shared/cluster.js';
 import { createBusValidator } from '../../shared/bus-validate.js';
 import { mergeFields, newFieldMap } from './field-policy.js';
 import { INTERNAL_EVENTS } from './lua.js';
-import { makePublicData, parseEntries, deepEqual } from './data.js';
+import { makePublicData, parseEntries, deepEqual, acceptsDurable } from './data.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
@@ -107,6 +107,8 @@ function isRecord(value) {
  */
 function isValidPresencePayload(event, payload) {
 	if (!isRecord(payload) || typeof payload.key !== 'string') return false;
+	if (payload.incarnation !== undefined && (typeof payload.incarnation !== 'string' || !payload.incarnation)) return false;
+	if (payload.revision !== undefined && (!payload.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision < 1)) return false;
 	if (event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.UPDATED) {
 		return isRecord(payload.data) && (payload.identity === undefined || payload.identity === true || isRecord(payload.identity)) && (payload.fields === undefined || isRecord(payload.fields)) && (payload.authority === undefined || typeof payload.authority === 'string');
 	}
@@ -673,6 +675,11 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					if (ev === INTERNAL_EVENTS.JOIN || ev === INTERNAL_EVENTS.UPDATED) {
 						const snapshot = mergeFields(newFieldMap(), payload.data);
 						const localEntry = localData.get(topic)?.get(payload.key);
+						const clock = localEntry?.relayClock;
+						if (clock && typeof payload.incarnation === 'string') {
+							if (payload.incarnation !== clock.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision <= clock.identity) return;
+							clock.identity = payload.revision;
+						}
 						let reconcile = false;
 						if (localEntry) {
 							// Public roster values cannot identify fields shadowing selected
@@ -720,6 +727,9 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						// consistent (transient is held but stripped by publicData).
 						const key = payload?.key;
 						if (typeof key === 'string') {
+							const localEntry = localData.get(topic)?.get(key);
+							const clock = localEntry?.relayClock;
+							if (clock && typeof payload.incarnation === 'string' && payload.incarnation !== clock.incarnation) return;
 							const durable = (payload.durable && typeof payload.durable === 'object') ? payload.durable : {};
 							const transient = (payload.transient && typeof payload.transient === 'object') ? payload.transient : {};
 							// Filtered BEFORE the emptiness test, not after. A
@@ -728,19 +738,17 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 							// rejects - so an all-reserved envelope passed the
 							// test and fanned an `update` diff carrying nothing
 							// out to every local subscriber.
-							const changed = mergeFields(newFieldMap(), durable, acceptsField);
+							const changed = mergeFields(newFieldMap(), durable, name => acceptsField(name) && acceptsDurable(clock, name, payload.revision));
 							mergeFields(changed, transient, acceptsField);
 							if (Object.keys(changed).length > 0) {
 								bufferUpdate(topic, key, changed, activePlatform);
-								const localEntry = localData.get(topic)?.get(key);
 								if (localEntry) {
 									if (!localEntry.fields) localEntry.fields = newFieldMap();
 									// The server rule of update(): a forged envelope
 									// must not land a field name a server call cannot
 									// write, or the bus becomes a way to plant an
 									// identity or a private field in every roster frame.
-									mergeFields(localEntry.fields, durable, acceptsField);
-									mergeFields(localEntry.fields, transient, acceptsField);
+									mergeFields(localEntry.fields, changed, acceptsField);
 									if (localEntry.fieldRevisions) for (const name of Object.keys(changed)) localEntry.fieldRevisions[name] = (localEntry.fieldRevisions[name] || 0) + 1;
 									localEntry.fieldsBytes = undefined;
 								}

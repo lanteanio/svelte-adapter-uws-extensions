@@ -76,7 +76,7 @@ import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
-import { deepEqual, parseEntries, setLocalData, makePublicData } from './presence/data.js';
+import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
 import { newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
@@ -691,6 +691,10 @@ export function createPresence(client, options = {}) {
 	function identityPayload(key, entry) {
 		const payload = { key, data: publicData(entry), identity: entry.fields ? entry.data : true };
 		if (entry.authorityToken) payload.authority = entry.authorityToken;
+		if (entry.relayClock) {
+			payload.incarnation = entry.relayClock.incarnation;
+			payload.revision = entry.relayClock.identity;
+		}
 		if (entry.fields) {
 			const fields = newFieldMap();
 			for (const name of Object.keys(entry.fields)) {
@@ -799,6 +803,7 @@ export function createPresence(client, options = {}) {
 				if (restored && current && current === cached && current.data === cachedIdentity && current.legacyData === cachedLegacy && !deepEqual(current.data, restored.data)) {
 					setLocalData(localData.get(topic), key, restored.data);
 					localData.get(topic).get(key).remoteIdentity = true;
+					snapshotClock(localData.get(topic).get(key), result[3], result[4]);
 				}
 				if (restored && result[2] === 1) {
 					mLeaves?.inc({ topic: mt(topic) });
@@ -806,6 +811,7 @@ export function createPresence(client, options = {}) {
 					bufferDiff(topic, 'leave', key, data, platform);
 					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data });
 				} else if (restored && result[1] === 1) {
+					snapshotClock(restored, result[3], result[4]);
 					await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 				}
 			}
@@ -834,6 +840,7 @@ export function createPresence(client, options = {}) {
 			setLocalData(topicData, key, restored.data);
 			const entry = topicData.get(key);
 			entry.authorityToken = result[1];
+			snapshotClock(entry, result[2], result[3]);
 			if (restored.fields) {
 				entry.fields ||= newFieldMap();
 				for (const name of Object.keys(restored.fields)) {
@@ -1500,6 +1507,7 @@ export function createPresence(client, options = {}) {
 					);
 					joinWrite.version = joinResult[3];
 					joinWrite.epoch = joinResult[4];
+					joinWrite.revision = joinResult[6];
 					joinWrite.fallback = !joinResult[2] && joinResult[5] === 1;
 					isNewUser = joinResult[0] === 1;
 					reservedIdentity = joinResult[2] === 1;
@@ -1534,6 +1542,7 @@ export function createPresence(client, options = {}) {
 					);
 					joinWrite.version = joinResult[3];
 					joinWrite.epoch = joinResult[4];
+					joinWrite.revision = joinResult[6];
 					joinWrite.fallback = !joinResult[2] && joinResult[5] === 1;
 					reservedIdentity = joinResult[2] === 1;
 					identityChanged = reservedIdentity;
@@ -1591,6 +1600,8 @@ export function createPresence(client, options = {}) {
 					if (!current?.[0]) throw new Error('presence join expired before identity commit');
 					isNewUser = current[1] === 1;
 					authorityToken = current[2];
+					joinWrite.epoch = current[3];
+					joinWrite.revision = current[4];
 					const updated = parseEntries({ [key]: current[0] }, fieldNames.fromServer).get(key);
 					entries = new Map(entries);
 					if (updated) entries.set(key, updated);
@@ -1654,18 +1665,23 @@ export function createPresence(client, options = {}) {
 				localData.set(topic, topicData);
 			}
 			const stored = entries.get(key);
-			const matchesSelection = !stored || deepEqual(stored.data, data);
 			let committed = topicData.get(key);
-			if (!matchesSelection || committed?.serializedIdentity !== serializedData) {
+			const newerIdentity = joinWrite?.epoch && committed?.relayClock?.incarnation === joinWrite.epoch && committed.relayClock.identity > joinWrite.revision;
+			const matchesSelection = newerIdentity ? deepEqual(committed.data, data) : !stored || deepEqual(stored.data, data);
+			if (!newerIdentity && (!matchesSelection || committed?.serializedIdentity !== serializedData)) {
 				setLocalData(topicData, key, stored ? stored.data : data);
 				committed = topicData.get(key);
 			}
-			if (authorityToken !== undefined) committed.authorityToken = authorityToken;
+			if (newerIdentity) {
+				isNewUser = false;
+				identityChanged = false;
+			} else if (authorityToken !== undefined) committed.authorityToken = authorityToken;
+			snapshotClock(committed, joinWrite?.epoch, joinWrite?.revision);
 			if (matchesSelection) {
 				// join already encoded this selection for its eager JSON check.
 				// Reuse it for the next local join's identity equality guard.
 				committed.serializedIdentity = serializedData;
-				if (reservedIdentity) {
+				if (reservedIdentity && !newerIdentity) {
 					committed.remoteIdentity = false;
 					delete committed.legacyData;
 				}
@@ -1674,8 +1690,12 @@ export function createPresence(client, options = {}) {
 			}
 			if (stored?.fields) {
 				const committed = topicData.get(key);
-				committed.fields = Object.assign(newFieldMap(), committed.fields, stored.fields);
-				if (committed.fieldRevisions) for (const name of Object.keys(stored.fields)) committed.fieldRevisions[name] = (committed.fieldRevisions[name] || 0) + 1;
+				committed.fields ||= newFieldMap();
+				for (const name of Object.keys(stored.fields)) {
+					if (committed.relayClock && Math.max(committed.relayClock.floor, committed.relayClock.fields.get(name) || 0) > joinWrite?.revision) continue;
+					committed.fields[name] = stored.fields[name];
+					if (committed.fieldRevisions) committed.fieldRevisions[name] = (committed.fieldRevisions[name] || 0) + 1;
+				}
 				committed.fieldsBytes = undefined;
 			}
 			reservation.committed = true;
@@ -1822,6 +1842,8 @@ export function createPresence(client, options = {}) {
 			// state read (HGETALL) reconstructs them. Best-effort under the breaker:
 			// the field still relays + buffers locally if the write is skipped, and
 			// a later durable update reconciles the cross-instance read.
+			const clock = entry.relayClock;
+			let revision;
 			if (changedDurable) {
 				let release = null;
 				try { release = guardBreaker(b); } catch { /* breaker open */ }
@@ -1831,11 +1853,24 @@ export function createPresence(client, options = {}) {
 					if (encoded !== null) {
 						try {
 							const ts = wallEpoch();
-							await evalCached(redis,
-								UPDATE_SCRIPT, 1, topicHashKey(topic),
-								key, encoded, ts, presenceTtlMs, preserveLease
+							const keys = clock ? [topicHashKey(topic), pendingHashKey(topic)] : [topicHashKey(topic)];
+							const result = await evalCached(redis,
+								UPDATE_SCRIPT, keys.length, ...keys,
+								key, encoded, ts, presenceTtlMs, preserveLease, ...(clock ? [clock.incarnation] : [])
 							);
 							b?.success();
+							if (result === -1) return;
+							if (clock && result > 0) {
+								revision = result;
+								const current = localData.get(topic)?.get(key);
+								if (current?.relayClock !== clock) return;
+								for (const name of Object.keys(changedDurable)) {
+									if (acceptsDurable(clock, name, revision) && !deepEqual(current.fields[name], changedDurable[name])) {
+										current.fields[name] = changedDurable[name];
+										current.fieldsBytes = undefined;
+									}
+								}
+							}
 						} catch (err) {
 							b?.failure(err);
 						}
@@ -1847,7 +1882,10 @@ export function createPresence(client, options = {}) {
 			// subscribers see the same field-level update. The receiving instance
 			// buffers it as an `updates` diff entry and, if it also presents the
 			// user, merges the durable value into its own field view.
-			await publishEvent(topic, INTERNAL_EVENTS.FIELDS, { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS });
+			const payload = { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS };
+			if (clock) payload.incarnation = clock.incarnation;
+			if (revision) payload.revision = revision;
+			await publishEvent(topic, INTERNAL_EVENTS.FIELDS, payload);
 		},
 
 		async list(topic) {

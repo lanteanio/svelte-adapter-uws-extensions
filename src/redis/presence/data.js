@@ -103,7 +103,7 @@ export function makePublicData(transientFields) {
  */
 export function setLocalData(topicData, key, data) {
 	const existing = topicData.get(key);
-	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions } : { data, fields: null };
+	const next = existing ? { data, fields: existing.fields, authorityToken: existing.authorityToken, fieldRevisions: existing.fieldRevisions, relayClock: existing.relayClock } : { data, fields: null };
 	if (existing?.remoteIdentity && deepEqual(existing.data, data)) {
 		next.remoteIdentity = true;
 		if (existing.legacyData) next.legacyData = existing.legacyData;
@@ -233,4 +233,31 @@ export function parseEntries(all, acceptsField) {
 		seen.set(userKey, entry);
 	}
 	return seen;
+}
+
+// A Redis row's incarnation survives identity changes but ends on the final leave.
+// A full snapshot covers every durable field at its revision. Later partial updates
+// advance only the fields they actually contain, including updates from other tabs.
+export function snapshotClock(entry, incarnation, revision) {
+	if (typeof incarnation !== 'string' || !Number.isSafeInteger(revision) || revision < 1) return;
+	const prior = entry.relayClock;
+	if (!prior || prior.incarnation !== incarnation) {
+		if (prior) {
+			entry.fields = null;
+			entry.fieldsBytes = undefined;
+			entry.fieldRevisions = undefined;
+		}
+		entry.relayClock = { incarnation, identity: revision, floor: revision, fields: new Map() };
+	} else {
+		prior.identity = Math.max(prior.identity, revision);
+		prior.floor = Math.max(prior.floor, revision);
+		for (const [field, revision] of prior.fields) if (revision <= prior.floor) prior.fields.delete(field);
+	}
+}
+
+export function acceptsDurable(clock, name, revision) {
+	if (!clock || !Number.isSafeInteger(revision) || revision < 1) return true;
+	if (revision <= (clock.fields.get(name) ?? clock.floor)) return false;
+	clock.fields.set(name, revision);
+	return true;
 }

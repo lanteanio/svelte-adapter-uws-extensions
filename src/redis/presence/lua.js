@@ -41,7 +41,7 @@ end
 
 /**
  * Reserve membership and an identity generation. The public roster contains
- * committed identities only; private metadata never enters the UPDATE path.
+ * committed identities only. Ordered field writes share the private revision.
  * KEYS: membership hash, topic hash, private pending hash, all on {topic}.
  * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
@@ -91,7 +91,7 @@ if ARGV[7] == '1' then
 else
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
 end
-return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.epoch, not value and 1 or 0}
+return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.epoch, not value and 1 or 0, tonumber(metadata.revision) or 0}
 `;
 
 /**
@@ -118,6 +118,7 @@ if metadata.epoch ~= epoch or (tonumber(metadata.version) or 0) < version then r
 if not sameIdentity(metadata.data, value and value.data) then return raw and {raw, 0, ''} or false end
 local fallback = version == 0 and not value
 if fallback or version > (tonumber(metadata.committedVersion) or 0) then
+  metadata.revision = (tonumber(metadata.revision) or 0) + 1
   local incoming = {data=cjson.decode(ARGV[6]), ts=math.max(value and tonumber(value.ts) or 0, ts)}
   if value and type(value.fields) == 'table' then incoming.fields = value.fields end
   if not value then metadata.createdToken = token end
@@ -130,7 +131,7 @@ if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
   redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
 end
-return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or ''} or false
+return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committedToken or '', metadata.epoch, tonumber(metadata.revision) or 0} or false
 `;
 
 /**
@@ -158,11 +159,15 @@ end
 local raw = redis.call('HGET', topicKey, user)
 local private = redis.call('HGET', pendingKey, user)
 local committed = false
+local epoch, revision = '', 0
 if private then
   local ok, value = pcall(cjson.decode, private)
-  committed = ok and type(value) == 'table' and value.committedToken == token
+  if ok and type(value) == 'table' then
+    committed = value.committedToken == token
+    epoch, revision = value.epoch or '', tonumber(value.revision) or 0
+  end
 end
-return {raw or false, committed and 1 or 0, 0}
+return {raw or false, committed and 1 or 0, 0, epoch, revision}
 `;
 
 /**
@@ -186,6 +191,7 @@ local metadata = decode(redis.call('HGET', pendingKey, user))
 if not metadata or not ARGV[7] or ARGV[7] == '' or metadata.committedToken ~= ARGV[7] then return false end
 if not sameIdentity(metadata.data, value.data) then return false end
 value.data = cjson.decode(ARGV[4])
+metadata.revision = (tonumber(metadata.revision) or 0) + 1
 value.ts = math.max(tonumber(value.ts) or 0, tonumber(ARGV[5]))
 local raw = cjson.encode(value)
 local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
@@ -195,7 +201,7 @@ redis.call('HPEXPIRE', topicKey, math.max(ttl, topicTTL), 'FIELDS', 1, user)
 metadata.data, metadata.committedToken = value.data, ARGV[8]
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
 redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
-return {raw, ARGV[8]}
+return {raw, ARGV[8], metadata.epoch, metadata.revision}
 `;
 
 /**
@@ -297,17 +303,32 @@ if newTs == nil or ttlMs == nil then
   return redis.error_reply('PRESENCE_UPDATE: newTs/ttlMs must be numeric')
 end
 local existing = redis.call('HGET', topicKey, userKey)
-if not existing then return 0 end
+if not existing then return ARGV[6] and -1 or 0 end
 local ok, parsed = pcall(cjson.decode, existing)
 if not ok or type(parsed) ~= 'table' then return 0 end
 local okd, durable = pcall(cjson.decode, ARGV[2])
 if not okd or type(durable) ~= 'table' then return 0 end
+local revision = 0
+if ARGV[6] then
+  -- The public roster remains compatible with writers that replace it in full.
+  -- Membership and its shared revision live together on the private field.
+  local raw = redis.call('HGET', KEYS[2], userKey)
+  if not raw then return -1 end
+  local known, metadata = pcall(cjson.decode, raw)
+  if not known or type(metadata) ~= 'table' or metadata.epoch ~= ARGV[6] then return -1 end
+  revision = (tonumber(metadata.revision) or 0) + 1
+  metadata.revision = revision
+  local remaining = ARGV[5] == '1' and redis.call('HPTTL', KEYS[2], 'FIELDS', 1, userKey)[1] or 0
+  redis.call('HSET', KEYS[2], userKey, cjson.encode(metadata))
+  redis.call('HPEXPIRE', KEYS[2], math.max(ttlMs, remaining), 'FIELDS', 1, userKey)
+end
 if type(parsed.fields) ~= 'table' then parsed.fields = {} end
 for k, v in pairs(durable) do parsed.fields[k] = v end
 parsed.ts = newTs
 local topicTTL = ARGV[5] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, userKey)[1] or 0
 redis.call('HSET', topicKey, userKey, cjson.encode(parsed))
 redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
+if ARGV[6] then return revision end
 return 1
 `;
 

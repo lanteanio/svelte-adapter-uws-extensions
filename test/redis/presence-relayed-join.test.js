@@ -462,6 +462,6 @@ for (const scenario of ['repair', 'local-update', 'peer-update', 'leave', 'destr
 		await vi.advanceTimersByTimeAsync(100);
 		if (scenario === 'leave' || scenario === 'destroy') expect(pa.published).toEqual([]);
 		else expect(pa.published.findLast(frame => frame.event === 'heartbeat').data.alice.color).toBe(['repair', 'coalesce'].includes(scenario) ? 'red' : 'blue');
-		if (scenario === 'coalesce') expect(calls).toBe(2);
+		if (scenario === 'coalesce') expect(calls).toBe(1);
 	} finally { release?.(); client.redis.hget = read; client.redis.publish = publish; a.destroy(); b.destroy(); vi.useRealTimers(); }
 });
