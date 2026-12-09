@@ -72,6 +72,7 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
+import { needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { createHash } from 'node:crypto';
@@ -410,6 +411,7 @@ export function createDeadLetter(client, options = {}) {
 		? options.forgetTombstoneMs
 		: FORGET_TOMBSTONE_MS;
 
+	needsClusterTag(client);
 	const redis = client.redis;
 	const b = options.breaker;
 	const m = options.metrics;

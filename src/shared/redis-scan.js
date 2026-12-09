@@ -1,5 +1,10 @@
 import { isCluster } from './cluster.js';
 
+/** Escape a literal key component for Redis SCAN MATCH. */
+export function escapeScanLiteral(value) {
+	return value.replace(/[\\*?[\]]/g, '\\$&');
+}
+
 /**
  * Iterate `SCAN MATCH pattern COUNT 100` over one node to exhaustion, invoking
  * `onKeys` with each non-empty batch of matched keys. The single definition of
@@ -102,8 +107,18 @@ export async function scanEach(redis, pattern, onKeys) {
  */
 export async function scanAndUnlink(redis, pattern) {
 	const cluster = isCluster(redis);
+	const outer = redis.options?.keyPrefix || '';
 	for (const node of scanTargets(redis)) {
-		await scanNodeBatches(node, pattern, async (keys) => {
+		// SCAN returns physical keys. UNLINK applies the node connection's
+		// keyPrefix itself, which can differ from the Cluster router's prefix.
+		const nodePrefix = node.options?.keyPrefix || '';
+		await scanNodeBatches(node, escapeScanLiteral(outer) + pattern, async (keys) => {
+			if (nodePrefix) {
+				keys = keys.map(key => {
+					if (!key.startsWith(nodePrefix)) throw new Error('Redis scan returned a key outside the node prefix');
+					return key.slice(nodePrefix.length);
+				});
+			}
 			if (cluster) {
 				// Cluster: UNLINK is multi-key and rejects with CROSSSLOT if the
 				// batch spans hash slots. Per-key UNLINK is slower but correct.

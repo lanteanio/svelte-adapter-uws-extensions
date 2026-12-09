@@ -34,7 +34,7 @@
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
-import { keySlot } from '../shared/cluster.js';
+import { needsClusterTag, keySlot } from '../shared/cluster.js';
 import { wallEpoch } from '../shared/runtime.js';
 import {
 	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
@@ -126,7 +126,10 @@ export function createAlarmStore(client, options = {}) {
 
 	const keys = ['due', 'meta', 'reserved', 'committed', 'current', 'attempt', 'executions', 'execution-order']
 		.map(name => client.key(keyPrefix + '{alarms}:' + name));
-	if (keys.some(key => keySlot(key) !== keySlot(keys[0]))) {
+	needsClusterTag(client, keyPrefix);
+	const outer = redis.options?.keyPrefix || '';
+	const slot = keySlot(outer + keys[0]);
+	if (keys.some(key => keySlot(outer + key) !== slot)) {
 		throw new Error('redis alarm store: alarm keys hash to different cluster slots; atomic operations require them co-located');
 	}
 	if (typeof redis[COMMAND] !== 'function') redis.defineCommand(COMMAND, { lua: ALARM_GENERATION_SCRIPT });

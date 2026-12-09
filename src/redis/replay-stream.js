@@ -19,6 +19,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay-stream
  */
 
+import { needsClusterTag, clusterTag, keySlot } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
@@ -333,6 +334,8 @@ export function createStreamReplay(client, options = {}) {
 	// `live.forget` can XDEL the user's stream entries. Unset => not purgeable.
 	const forgetUserId = options.forgetUserId;
 	const redis = client.redis;
+	const tagRequired = needsClusterTag(client);
+	const outerPrefix = redis.options?.keyPrefix || '';
 	if (ttl === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_RETENTION_UNBOUNDED)) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_RETENTION_UNBOUNDED);
 	}
@@ -371,15 +374,21 @@ export function createStreamReplay(client, options = {}) {
 		: null;
 
 	function idmpKey(producerId, topic) {
-		return client.key('replay:idmp:' + producerId + ':{' + topic + '}');
+		const legacy = client.key('replay:idmp:' + producerId + ':{' + clusterTag(topic, tagRequired) + '}');
+		if (tagRequired && producerId.includes('{') && keySlot(outerPrefix + legacy) !== keySlot(outerPrefix + seqKey(topic))) {
+			// Preserve every usable legacy dedup hash, including a producer
+			// whose own tag already routes to the topic's slot.
+			return client.key('replay:idmp2:{' + topic + '}:' + JSON.stringify([topic, producerId]));
+		}
+		return legacy;
 	}
 
 	function seqKey(topic) {
-		return client.key('replay:seq:{' + topic + '}');
+		return client.key('replay:seq:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	function bufKey(topic) {
-		return client.key('replay:streambuf:{' + topic + '}');
+		return client.key('replay:streambuf:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Per-topic seq-space epoch. Same hash tag as seq:/buf: so all keys for
@@ -388,16 +397,16 @@ export function createStreamReplay(client, options = {}) {
 	// so the key may expire or be evicted with the rest of the topic: a
 	// recreated topic draws again.
 	function epochKey(topic) {
-		return client.key('replay:epoch:{' + topic + '}');
+		return client.key('replay:epoch:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Last publish time, read by `maxTopics` eviction (see _replay-topics.js).
 	function usedKey(topic) {
-		return client.key('replay:used:{' + topic + '}');
+		return client.key('replay:used:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	function vacantKey(topic) {
-		return client.key('replay:vacant:{' + topic + '}');
+		return client.key('replay:vacant:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Last epoch this process observed for a topic, so the synchronous

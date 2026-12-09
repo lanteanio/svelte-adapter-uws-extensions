@@ -30,6 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/webhook-controls
  */
 
+import { needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -304,6 +305,7 @@ function createSharedBuckets(client, label, options, base) {
 	if (!Number.isInteger(maxKeys) || maxKeys < 1) {
 		throw new Error(label + ': maxKeys must be a positive integer');
 	}
+	needsClusterTag(client);
 	const redis = client.redis;
 	const b = options.breaker;
 	const tokensKey = client.key(base + ':tokens');

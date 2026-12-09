@@ -44,7 +44,7 @@ export interface UpgradeBucket {
 	admit(ip: string, posture?: string): Promise<boolean>;
 	/** Clear the bucket for one IP. */
 	reset(ip: string): Promise<void>;
-	/** Reset all per-IP state. */
+	/** Reset all per-IP state. The Redis variant rejects if any master cannot be cleared. */
 	clear(): Promise<void>;
 }
 

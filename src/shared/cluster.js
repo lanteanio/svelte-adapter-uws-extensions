@@ -18,6 +18,31 @@ export function isCluster(redis) {
 }
 
 /**
+ * Check the bytes before a store's hash tag at construction. A complete
+ * outer tag pins every key to one slot. Without one, the key builder must
+ * supply a nonempty tag for each topic or group.
+ */
+export function needsClusterTag(client, storePrefix = '') {
+	if (!isCluster(client.redis)) return false;
+	const prefix = (client.redis.options?.keyPrefix || '') + client.key(storePrefix);
+	const open = prefix.indexOf('{');
+	if (open < 0) return true;
+	const close = prefix.indexOf('}', open + 1);
+	if (close <= open + 1) {
+		throw new TypeError('Redis Cluster key prefix contains an empty tag or unmatched "{": use a complete nonempty hash tag');
+	}
+	return false;
+}
+
+/** Preserve the key spelling while refusing values that create an empty tag. */
+export function clusterTag(value, required) {
+	if (required && (value === '' || value[0] === '}')) {
+		throw new TypeError('Redis Cluster key requires a nonempty hash tag');
+	}
+	return value;
+}
+
+/**
  * A fingerprint of a Cluster's slot ownership, for telling whether it moved
  * between two reads: each master's id and slot ranges from CLUSTER NODES,
  * sorted. Every master is asked, since a slot that is migrating shows as such

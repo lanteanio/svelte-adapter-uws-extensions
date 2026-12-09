@@ -69,7 +69,7 @@
 import { randomBytes, microtask, monotonicNow } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator, isValidBusTopic } from '../shared/bus-validate.js';
-import { isCluster, keySlot } from '../shared/cluster.js';
+import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -306,6 +306,7 @@ export function createSmoothCluster(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options ?? {});
 	const redis = client.redis;
+	const tagRequired = needsClusterTag(client);
 	const channel = client.key('smooth:events');
 	const instanceId = randomBytes(8).toString('hex');
 	const leaseMs = positive(options.leaseMs, 10000);
@@ -791,17 +792,17 @@ export function createSmoothCluster(client, options = {}) {
 
 	/** Lease key for a logical topic's tick ownership; the value is `<epoch> <instanceId>`. */
 	function leaseKey(topic) {
-		return client.key('smooth:lease:{' + topic + '}');
+		return client.key('smooth:lease:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	/** Epoch counter key for a logical topic (outlives its leases). */
 	function epochKey(topic) {
-		return client.key('smooth:epoch:{' + topic + '}');
+		return client.key('smooth:epoch:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	/** Snapshot key for a logical topic's warm-handoff state (one string blob). */
 	function snapKey(topic) {
-		return client.key('smooth:snap:{' + topic + '}');
+		return client.key('smooth:snap:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// A key prefix with an unmatched `{` moves the hash tag into the prefix and

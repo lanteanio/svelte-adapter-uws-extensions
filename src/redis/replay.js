@@ -25,6 +25,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay
  */
 
+import { needsClusterTag, clusterTag } from '../shared/cluster.js';
 import { singleLabel } from '../shared/metric-labels.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createStreamReplay } from './replay-stream.js';
@@ -229,6 +230,7 @@ export function createReplay(client, options = {}) {
 	}
 
 	const redis = client.redis;
+	const tagRequired = needsClusterTag(client);
 
 	const b = options.breaker;
 	const m = options.metrics;
@@ -256,11 +258,11 @@ export function createReplay(client, options = {}) {
 		: null;
 
 	function seqKey(topic) {
-		return client.key('replay:seq:{' + topic + '}');
+		return client.key('replay:seq:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	function bufKey(topic) {
-		return client.key('replay:buf:{' + topic + '}');
+		return client.key('replay:buf:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Recover a topic from its `replay:buf:{<topic>}` key for the erasure scan,
@@ -278,18 +280,18 @@ export function createReplay(client, options = {}) {
 	// and no count, so the key may expire or be evicted with the rest of the
 	// topic: a recreated topic draws again.
 	function epochKey(topic) {
-		return client.key('replay:epoch:{' + topic + '}');
+		return client.key('replay:epoch:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Last publish time, read by `maxTopics` eviction (see _replay-topics.js).
 	function usedKey(topic) {
-		return client.key('replay:used:{' + topic + '}');
+		return client.key('replay:used:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// The generation of the topic while it has no seq space (VACANT_EPOCH),
 	// adopted by the seq space its next publish creates.
 	function vacantKey(topic) {
-		return client.key('replay:vacant:{' + topic + '}');
+		return client.key('replay:vacant:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Last epoch this process observed for a topic, so a synchronous caller (the

@@ -28,6 +28,7 @@
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { CONSUME_SCRIPT } from './token-bucket-script.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { now, monotonicNow } from '../shared/runtime.js';
 import { createEmergencyScaleReader } from './emergency-scale.js';
@@ -233,29 +234,10 @@ export function createUpgradeBucket(client, options) {
 		},
 
 		async clear() {
-			try {
-				await withBreaker(b, () => scanAndClear(redis, client.key(SCRIPT_VERSION + ':upgrade-bucket:*')));
-			} catch {
-				/* best-effort clear */
-			}
+			const pattern = escapeScanLiteral(bucketKey('')) + '*';
+			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		}
 	};
-}
-
-/**
- * SCAN + UNLINK the bucket's versioned key space. Inlined (rather than importing
- * the shared scanner) so this module pulls in only the Lua script and the breaker.
- */
-async function scanAndClear(redis, pattern) {
-	let cursor = '0';
-	do {
-		const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-		cursor = next;
-		if (keys.length) {
-			if (typeof redis.unlink === 'function') await redis.unlink(...keys);
-			else await redis.del(...keys);
-		}
-	} while (cursor !== '0');
 }
 
 const validateLocalOptions = defineOptions({

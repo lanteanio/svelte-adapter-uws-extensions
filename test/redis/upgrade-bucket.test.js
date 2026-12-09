@@ -201,6 +201,16 @@ describe('redis upgrade-bucket', () => {
 			expect(await bucket.admit('1.2.3.4')).toBe(true);
 		});
 
+		it('reports a failed administrative clear and permits a retry', async () => {
+			const bucket = createUpgradeBucket(client, { perMinute: 1 });
+			await bucket.admit('one');
+			vi.spyOn(client.redis, 'unlink').mockRejectedValueOnce(new Error('unavailable'));
+			await expect(bucket.clear()).rejects.toThrow('unavailable');
+			expect(await bucket.admit('one')).toBe(false);
+			await bucket.clear();
+			expect(await bucket.admit('one')).toBe(true);
+		});
+
 		it('reset is best-effort when Redis throws', async () => {
 			const bucket = createUpgradeBucket(client, { perMinute: 1 });
 			vi.spyOn(client.redis, 'del').mockRejectedValue(new Error('down'));

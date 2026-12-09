@@ -355,6 +355,16 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			expect(await r.gap('chat', 1)).toEqual({ truncated: false, missingFrom: null });
 		});
 
+		it('keeps producer names containing braces in the topic slot and deduplicates retries', async () => {
+			for (const producerId of ['worker-{0}', 'empty{}tag', 'open{', 'same{chat}']) {
+				const options = { producerId, requestId: 'retry' };
+				const first = await replay.publishIdempotent(platform, 'chat', 'msg', 1, options);
+				expect(first.isDuplicate).toBe(false);
+				await expect(replay.publishIdempotent(platform, 'chat', 'msg', 1, options))
+					.resolves.toEqual({ seq: first.seq, isDuplicate: true });
+			}
+		});
+
 		it('different requestId on the same producer is treated as fresh', async () => {
 			const r = createReplay(client, { storage: 'stream', size: 50 });
 			const a = await r.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, {

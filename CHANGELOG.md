@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis Cluster stores validate the effective key prefix and refuse names that would produce an empty hash tag. Stream replay keeps idempotent retries on the topic's slot for producer IDs containing braces. Clearing upgrade buckets visits every master and reports failures.
+
 - Prometheus metrics reuse stable labels and require own enumerable labels. A failing gauge collector no longer interrupts other metrics. Application WebSocket close codes 3000-4999 share the `app` series.
 
 - PostgreSQL prepared statement names across all stores now stay within PostgreSQL's 63-byte identifier limit for maximum-length table names without prefix collisions, `createPgClient()` accepts `preparedStatements?: boolean` (default `true`) to strip statement names on pooled and dedicated queries without poisoning shared pools across `release()`, and `migrate()` explicitly unlocks acquired advisory locks in `finally` while emitting a credential-free `POSTGRES_MIGRATIONS_TRANSACTION_POOLER` warning on transaction-pooled connections.

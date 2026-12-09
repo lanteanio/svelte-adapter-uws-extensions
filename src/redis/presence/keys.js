@@ -13,6 +13,8 @@
  * @module svelte-adapter-uws-extensions/redis/presence/keys
  */
 
+import { needsClusterTag, clusterTag } from '../../shared/cluster.js';
+
 /**
  * Build the per-tracker key + channel helpers bound to a Redis client.
  *
@@ -26,25 +28,26 @@
  * }}
  */
 export function makeKeys(client) {
+	const tagRequired = needsClusterTag(client);
 	// Per-topic hash: one field per unique user on the topic. Backs list() / count().
 	function topicHashKey(topic) {
-		return client.key('presence:topic:{' + topic + '}');
+		return client.key('presence:topic:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Per-user hash for a topic: one field per instance currently presenting this
 	// user. Its live fields decide when the final membership leaves.
 	function userHashKey(topic, userKey) {
-		return client.key('presence:user:{' + topic + '}:' + userKey);
+		return client.key('presence:user:{' + clusterTag(topic, tagRequired) + '}:' + userKey);
 	}
 
 	// Private identity generations never enlarge the public UPDATE payload.
 	function pendingHashKey(topic) {
-		return client.key('presence:pending:{' + topic + '}');
+		return client.key('presence:pending:{' + clusterTag(topic, tagRequired) + '}');
 	}
 
 	// Lease witness hash for held grace generations. Shares the {topic} slot.
 	function leaseHashKey(topic, userKey) {
-		return client.key('presence:grace:{' + topic + '}:' + userKey);
+		return client.key('presence:grace:{' + clusterTag(topic, tagRequired) + '}:' + userKey);
 	}
 
 	function eventChannel(topic) {

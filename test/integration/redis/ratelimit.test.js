@@ -391,6 +391,24 @@ describe('redis ratelimit (integration)', () => {
 		});
 	});
 
+	it('clears only upgrade buckets beneath literal application and driver prefixes', async () => {
+		const scoped = createBackendClient({ keyPrefix: 'tenant*:a:', options: { keyPrefix: 'outer?:' } });
+		const bucket = createUpgradeBucket(scoped, { perMinute: 1 });
+		const unrelated = 'tenantX:a:v1:upgrade-bucket:other';
+		try {
+			await scoped.redis.set(unrelated, 'keep');
+			for (const ip of ['a', 'b', 'c', 'd']) {
+				expect(await bucket.admit(ip)).toBe(true);
+				expect(await bucket.admit(ip)).toBe(false);
+			}
+			await bucket.clear();
+			for (const ip of ['a', 'b', 'c', 'd']) expect(await bucket.admit(ip)).toBe(true);
+			expect(await scoped.redis.get(unrelated)).toBe('keep');
+		} finally {
+			await scoped.quit();
+		}
+	});
+
 	describe('keyBy modes', () => {
 		it('ip mode shares a bucket across two ws with the same IP', async () => {
 			const limiter = createRateLimit(client, { points: 5, interval: 60_000 });

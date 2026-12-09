@@ -1,4 +1,5 @@
 /** Durable erasure jobs with server-clock leases and cancellation fences. */
+import { needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -48,6 +49,7 @@ export function createForgetJobStore(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
 	const max = Number.isInteger(options?.max) && options.max > 0 ? options.max : 10000;
+	needsClusterTag(client);
 	const redis = client.redis;
 	if (redis.status === 'end') throw new Error('forget job store: Redis client has ended');
 	const keys = ['records', 'created', 'due', 'exhausted-due', 'cancelled', 'terminal-expiry', 'finished', 'exhausted', 'sequence',

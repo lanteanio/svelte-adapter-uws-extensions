@@ -32,6 +32,7 @@
  * @module svelte-adapter-uws-extensions/redis/composite-ratelimit
  */
 
+import { needsClusterTag } from '../shared/cluster.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -381,6 +382,7 @@ export function createCompositeRateLimit(client, options) {
 		throw new Error('redis composite ratelimit: localFloorOnStorageFailure must be a boolean (floors mirror each dimension\'s own budget)');
 	}
 
+	needsClusterTag(client);
 	const redis = client.redis;
 	const b = options.breaker;
 	const m = options.metrics;

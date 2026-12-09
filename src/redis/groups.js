@@ -27,7 +27,7 @@ import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
 import { addWsSubscription, removeWsSubscription, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { firstCommandError } from '../shared/cluster.js';
+import { needsClusterTag, clusterTag, firstCommandError } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
@@ -325,6 +325,7 @@ export function createGroup(client, name, options = {}) {
 	const mGroupLeaves = m?.counter('group_leaves_total', 'Group leave events', ['group']);
 	const mPublishes = m?.counter('group_publishes_total', 'Group publish events', ['group']);
 
+	clusterTag(name, needsClusterTag(client));
 	const metaKey = client.key('group:{' + name + '}:meta');
 	const membersKey = client.key('group:{' + name + '}:members');
 	const expKey = client.key('group:{' + name + '}:exp');
