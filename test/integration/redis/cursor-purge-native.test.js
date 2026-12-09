@@ -2,6 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../../src/redis/cursor/erase.js';
 import { WebSocket } from 'ws';
+import { READ_REDIS_NOW } from '../../../src/shared/scripts.js';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
@@ -194,31 +195,51 @@ it('keeps the cursor erased when a submitted snapshot arrives after a peer purge
 	}
 });
 
+// Snapshot writers send the unstamped JSON. Erasers compare the exact bytes
+// returned by Redis, including the primary's timestamp.
+function expectStoredSnapshot(raw, input) {
+	const { ts } = JSON.parse(raw);
+	expect(Number.isSafeInteger(ts)).toBe(true);
+	expect(raw).toBe(input.slice(0, -1) + ',"ts":' + ts + '}');
+	return ts;
+}
+
 it('fences mixed snapshot chunks against both current and legacy receipts', async () => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const hash = client.key('cursor:{receipts}');
 	const now = Date.now();
-	const value = JSON.stringify({ user: 'mover', activation: 3, data: { x: 4 }, ts: now });
+	const value = JSON.stringify({ user: 'mover', activation: 3, data: { x: 4, ts: 42, nested: [[], { n: 1.2345678901234567 }] } });
 	const rows = Array.from({ length: 130 }, (_, i) => ['field:' + i, value]).flat();
 	await client.redis.hset(hash,
 		ERASE_FIELD + 'field:0', JSON.stringify({ state: 'done', ts: String(now) }),
 		ERASE_FIELD + 'field:127', JSON.stringify({ state: 'done', activation: '3', ts: String(now) }),
 		ERASE_FIELD + 'field:128', JSON.stringify({ state: 'done', activation: '2', ts: String(now) }));
+	const before = await client.redis.eval(READ_REDIS_NOW, 1, hash);
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD, 60, ...rows)).toBe(128);
-	expect(await client.redis.hmget(hash, 'field:0', 'field:1', 'field:127', 'field:128', 'field:129'))
-		.toEqual([null, value, null, value, value]);
+	const after = await client.redis.eval(READ_REDIS_NOW, 1, hash);
+	const stored = await client.redis.hmget(hash, 'field:0', 'field:1', 'field:127', 'field:128', 'field:129');
+	expect(stored[0]).toBeNull();
+	expect(stored[2]).toBeNull();
+	const ts = expectStoredSnapshot(stored[1], value);
+	expect(ts).toBeGreaterThanOrEqual(before);
+	expect(ts).toBeLessThanOrEqual(after);
+	expect(stored[3]).toBe(stored[1]);
+	expect(stored[4]).toBe(stored[1]);
 });
 
 it('initializes erasure state without overlooking retained receipts', async () => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const hash = client.key('cursor:{receipts}'), state = hash + ':erase';
 	const now = Date.now();
-	const stale = JSON.stringify({ user: 'mover', activation: 1, data: { x: 1 }, ts: now });
-	const fresh = JSON.stringify({ user: 'mover', activation: 2, data: { x: 2 }, ts: now });
+	const stale = JSON.stringify({ user: 'mover', activation: 1, data: { x: 1 } });
+	const fresh = JSON.stringify({ user: 'mover', activation: 2, data: { x: 2 } });
 	await client.redis.hset(hash, ERASE_FIELD + 'stale', JSON.stringify({ state: 'done', activation: '1', ts: String(now) }));
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', stale, 'fresh', fresh)).toBe(1);
-	expect(await client.redis.hmget(hash, 'stale', 'fresh')).toEqual([null, fresh]);
-	expect(await client.redis.get(state)).toBe('1');
+	const [blocked, stored] = await client.redis.hmget(hash, 'stale', 'fresh');
+	expect(blocked).toBeNull();
+	expectStoredSnapshot(stored, fresh);
+	// Existing hashes use per-field receipt checks while the companion is missing.
+	expect(await client.redis.get(state)).toBeNull();
 
 	const quietHash = client.key('cursor:{quiet}'), quietState = quietHash + ':erase';
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(1);
@@ -230,47 +251,53 @@ it('initializes erasure state without overlooking retained receipts', async () =
 	await client.redis.hdel(quietHash, 'fresh');
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(0);
 	expect(await client.redis.hget(quietHash, 'fresh')).toBeNull();
-	expect(await client.redis.get(quietState)).toBe('1');
+	expect(await client.redis.get(quietState)).toBeNull();
 });
 
 it('pins the stopped-writer boundary for one-key erasure scripts', async () => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const hash = client.key('cursor:{deployment}'), state = erasureStateKey(hash);
 	const now = Date.now(), user = 'mover';
-	const value = JSON.stringify({ user, activation: 1, data: { x: 1 }, ts: now });
-	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 }, ts: now });
+	const value = JSON.stringify({ user, activation: 1, data: { x: 1 } });
+	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 } });
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
+	const [observed, untouched] = await client.redis.hmget(hash, 'stale', 'other');
+	expectStoredSnapshot(observed, value);
+	expectStoredSnapshot(untouched, other);
 	expect(await client.redis.get(state)).toBe('0');
 
 	// A one-key writer cannot maintain companion state it does not know. The
 	// deployment procedure keeps it stopped while two-key snapshots run.
 	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
 	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
-		value, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
+		observed, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
 	expect(Number(reply[0])).toBe(1);
 	expect(await client.redis.get(state)).toBe('0');
 	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(other);
+	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
 
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(1);
-	expect(await client.redis.hget(hash, 'stale')).toBe(value);
+	expectStoredSnapshot(await client.redis.hget(hash, 'stale'), value);
 });
 
 it('rediscovers a rollback receipt after the required companion cleanup', async () => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const hash = client.key('cursor:{reupgrade}'), state = erasureStateKey(hash);
 	const now = Date.now(), user = 'mover';
-	const value = JSON.stringify({ user, activation: 1, data: { x: 1 }, ts: now });
-	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 }, ts: now });
+	const value = JSON.stringify({ user, activation: 1, data: { x: 1 } });
+	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 } });
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
+	const [observed, untouched] = await client.redis.hmget(hash, 'stale', 'other');
+	expectStoredSnapshot(observed, value);
+	expectStoredSnapshot(untouched, other);
 	expect(await client.redis.get(state)).toBe('0');
 
 	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
 	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
-		value, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
+		observed, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
 	expect(Number(reply[0])).toBe(1);
 	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(other);
+	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
 	expect(await client.redis.get(state)).toBe('0');
 	expect(await client.redis.pttl(state)).toBeGreaterThan(0);
 
@@ -279,8 +306,8 @@ it('rediscovers a rollback receipt after the required companion cleanup', async 
 	expect(await client.redis.del(state)).toBe(1);
 	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(0);
 	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(other);
-	expect(await client.redis.get(state)).toBe('1');
+	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
+	expect(await client.redis.get(state)).toBeNull();
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {
@@ -290,10 +317,10 @@ it.each(['no replacement', 'same user', 'different user'])('settles an interrupt
 	const value = JSON.stringify({ user, data: { x: 1 }, activation: 1, ts: Date.now() });
 	await client.redis.hset(key, field, value);
 	// Simulate failure after HDEL on the real Lua engine. Earlier Redis writes survive.
-	const interrupted = ERASE_SCRIPT.replace("redis.call('PUBLISH', ARGV[10], cjson.encode(frame))", "error('injected publish refusal')");
+	const interrupted = ERASE_SCRIPT.replace("redis.call('PUBLISH', ARGV[9], cjson.encode(frame))", "error('injected publish refusal')");
 	expect(interrupted).not.toBe(ERASE_SCRIPT);
 	await expect(client.redis.eval(interrupted, 1, key, field, ERASE_FIELD + field, subject,
-		value, '', user, '0', String(Date.now()), 60, client.key('cursor:events'), '{}', randomUUID(), '1')
+		value, '', user, '0', 60, client.key('cursor:events'), '{}', randomUUID(), '1')
 	).rejects.toThrow();
 	expect(JSON.parse(await client.redis.hget(key, ERASE_FIELD + field))).toMatchObject({ state: 'deleted', activation: '1' });
 	expect(await client.redis.hget(key, field)).toBeNull();
