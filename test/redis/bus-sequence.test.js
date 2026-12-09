@@ -219,6 +219,22 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); await server.close(); }
 	});
 
+	it('records the committed JSON value on both mock platforms for every receipt lane', async () => {
+		const { a, b, wrapped, close } = await pair('mock-receipt-data:');
+		const options = { onCommit() {} };
+		try {
+			const data = { value: 7 };
+			wrapped.publish('chat', 'one', data, options);
+			wrapped.publishWire('chat', 'two', data, sharedCodec, options);
+			wrapped.batch([{ topic: 'chat', event: 'three', data }], options);
+			data.value = 19;
+			await until(() => b.published.length === 3);
+			for (const platform of [a, b]) {
+				expect(platform.published.map(item => item.data.value)).toEqual([7, 7, 7]);
+			}
+		} finally { await close(); }
+	});
+
 	it('keeps native validation and skips payload serialization on egress refusal with receipts', async () => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {}, egress: { topic: { messages: 1 }, windowMs: 30000 } });

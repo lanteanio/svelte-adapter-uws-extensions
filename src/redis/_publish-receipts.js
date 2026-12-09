@@ -1,19 +1,17 @@
 import { relayedBatchLocally } from '../shared/sequence-authority.js';
+import { originalReceiptData, receiptData } from '../shared/receipt-data.js';
 
-const receiptInputs = new WeakMap();
+export { receiptData };
+
 const receiptCodecs = new WeakMap();
-
-function originalData(data) {
-	return receiptInputs.get(data) ?? data;
-}
 
 // Leave application codecs the original input and receiver, even when the
 // native JSON cohort and the Redis sibling need a frozen JSON projection.
 export function receiptWire(wire) {
 	let codec = receiptCodecs.get(wire);
 	if (!codec) {
-		const encode = (event, data, ...state) => wire.encode(event, originalData(data), ...state);
-		const canEncode = (event, data) => wire.canEncode(event, originalData(data));
+		const encode = (event, data, ...state) => wire.encode(event, originalReceiptData(data), ...state);
+		const canEncode = (event, data) => wire.canEncode(event, originalReceiptData(data));
 		codec = {
 			get capability() { return wire.capability; },
 			get schemaVersion() { return wire.schemaVersion; },
@@ -25,27 +23,6 @@ export function receiptWire(wire) {
 		receiptCodecs.set(wire, codec);
 	}
 	return codec;
-}
-
-// The adapter first serializes plain publications after admission (or when
-// deferring inside delivery authorization). Memoize the JSON projection at
-// that same point, so refusal does not execute application serialization.
-export function receiptData(data) {
-	if (data === null || typeof data !== 'object') return data;
-	let captured = false;
-	let value;
-	const body = {
-		toJSON() {
-			if (!captured) {
-				const json = JSON.stringify(data);
-				value = json === undefined ? undefined : JSON.parse(json);
-				captured = true;
-			}
-			return value;
-		}
-	};
-	receiptInputs.set(body, data);
-	return body;
 }
 
 export function hasBatchReceipts(messages, options) {
@@ -82,7 +59,7 @@ export function relayBatchWithReceipts(platform, messages, options, viaRedis, re
 	});
 	// The adapter's public receipt carries the caller's original data object.
 	const delivery = typeof report === 'function' ? { ...options, onCommit(receipt) {
-		const data = originalData(receipt.data);
+		const data = originalReceiptData(receipt.data);
 		report(data === receipt.data ? receipt : { ...receipt, data });
 	} } : options;
 	return platform.batch(entries, delivery);

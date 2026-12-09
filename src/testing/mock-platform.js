@@ -1,4 +1,5 @@
 import { isNativeError, isArrayBuffer } from 'node:util/types';
+import { recordedReceiptData } from '../shared/receipt-data.js';
 import { throwUncarryableSeq } from '../shared/replay-sequence.js';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
@@ -212,7 +213,7 @@ export function mockPlatform({ sockets } = {}) {
 		assertNames(topic, event, { seq: seqOption });
 		if (!serialized) assertJsonData(data);
 		const seq = stampTopicSeq(seqOption, topic);
-		p.published.push({ topic, event, data, options });
+		p.published.push({ topic, event, data: recordedReceiptData(data), options });
 		report?.({ relayed: false, seq });
 		return p.subscribers(topic) > 0;
 	}
