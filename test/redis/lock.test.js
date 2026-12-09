@@ -100,6 +100,15 @@ describe('redis distributed lock', () => {
 			).rejects.toThrow(/ttlMs/);
 		});
 
+		it('rejects fractional and unsafe per-call lease lengths before Redis SET', async () => {
+			const lock = createDistributedLock(client);
+			const set = vi.spyOn(client.redis, 'set');
+			for (const ttlMs of [1.5, 2 ** 53]) {
+				await expect(lock.withLock('key', () => {}, { ttlMs })).rejects.toThrow('ttlMs');
+			}
+			expect(set).not.toHaveBeenCalled();
+		});
+
 		it('rejects per-call maxWaitMs that is negative', async () => {
 			const lock = createDistributedLock(client);
 			await expect(

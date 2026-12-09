@@ -43,7 +43,7 @@ import {
 	LEASE_RENEW_SCRIPT as HEARTBEAT_SCRIPT,
 	LEASE_RELEASE_SCRIPT as RELEASE_SCRIPT
 } from '../shared/lease-scripts.js';
-import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { defineOptions, option, assertWholeExpiry, timerCeiling, wholeExpiry } from '../shared/options.js';
 
 /**
  * @typedef {Object} DistributedLockOptions
@@ -180,6 +180,8 @@ export function createDistributedLock(client, options = {}) {
 		if (!Number.isFinite(ttlMs) || ttlMs < 1) {
 			throw new Error('lock.withLock: ttlMs must be a positive number (ms)');
 		}
+		assertWholeExpiry('lock.withLock: ttlMs', ttlMs);
+		if (!Number.isSafeInteger(ttlMs)) throw new RangeError('lock.withLock: ttlMs must be a safe integer');
 		const callMaxWaitMs = callOpts.maxWaitMs ?? maxWaitMs;
 		if (!Number.isFinite(callMaxWaitMs) || callMaxWaitMs < 0) {
 			throw new Error('lock.withLock: maxWaitMs must be a non-negative number (ms)');

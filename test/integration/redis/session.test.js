@@ -216,17 +216,17 @@ describe('redis distributed session (integration)', () => {
 		});
 
 		it('does not touch keys outside the session prefix', async () => {
-			const sessions = createDistributedSession(client);
+			const sessions = createDistributedSession(client, { keyPrefix: 'sess?:' });
 			await sessions.set('tok-1', { v: 1 });
 			// Plant unrelated keys under the same client prefix but a
 			// different sub-prefix. clear() must not touch these.
-			await client.redis.set(client.key('other:keep-1'), 'k1');
+			await client.redis.set(client.key('sessX:keep-1'), 'k1');
 			await client.redis.set(client.key('lock:keep-2'), 'k2');
 
 			await sessions.clear();
 
 			expect(await sessions.get('tok-1')).toBe(null);
-			expect(await client.redis.get(client.key('other:keep-1'))).toBe('k1');
+			expect(await client.redis.get(client.key('sessX:keep-1'))).toBe('k1');
 			expect(await client.redis.get(client.key('lock:keep-2'))).toBe('k2');
 		});
 

@@ -30,7 +30,7 @@
  */
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { scanAndUnlink } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
@@ -368,7 +368,7 @@ export function createIdempotencyStore(client, options = {}) {
 		},
 
 		async clear() {
-			await withBreaker(b, () => scanAndUnlink(redis, client.key(keyPrefix + '*')));
+			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key(keyPrefix)) + '*'));
 		},
 
 		// Symmetry with the Postgres idempotency store. The Redis backend

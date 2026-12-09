@@ -212,8 +212,8 @@ describe('redis idempotency (integration)', () => {
 		});
 
 		it('clear wipes only keys under the prefix and leaves the rest', async () => {
-			const idem = createIdempotencyStore(client, { keyPrefix: 'idem:' });
-			const other = createIdempotencyStore(client, { keyPrefix: 'other:' });
+			const idem = createIdempotencyStore(client, { keyPrefix: 'idem*:' });
+			const other = createIdempotencyStore(client, { keyPrefix: 'idem-other:' });
 
 			const sa = await idem.acquire('k');
 			await sa.commit('A');

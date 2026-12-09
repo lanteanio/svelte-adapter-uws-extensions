@@ -55,7 +55,8 @@ import {
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
-import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { escapeScanLiteral } from '../shared/redis-scan.js';
+import { defineOptions, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError } from '../shared/forget-identity.js';
 
 /**
@@ -174,6 +175,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
  * same call would succeed or time out depending on where a reconnect landed.
  */
 const MAX_INBOUND_REQUEST_TIMEOUT_MS = 60_000;
+
+const validateRequestTimeout = interval({ min: 1 });
 
 const validateOptions = defineOptions({
 	factory: 'createConnectionRegistry',
@@ -390,7 +393,7 @@ export function createConnectionRegistry(client, options) {
 		return client.key(keyPrefix + (qualified ? 'identity:v1:push:' : '__push:') + targetInstanceId);
 	}
 	function userKeyPattern() {
-		return client.key(keyPrefix + usersNs + '*');
+		return escapeScanLiteral((redis.options?.keyPrefix || '') + client.key(keyPrefix + usersNs)) + '*';
 	}
 	const ownPushChannel = pushChannel(instanceId);
 	const eventsChannel = client.key(keyPrefix + (qualified ? 'identity:v1:registry-events' : '__registry-events'));
@@ -941,16 +944,6 @@ export function createConnectionRegistry(client, options) {
 		return writes;
 	}
 
-	async function refreshTtl(userId) {
-		const key = userKey(userId);
-		try {
-			await redis.expire(key, ttl);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
-		}
-	}
-
 	async function lookup(target) {
 		return lookupUser(qualified ? identityKey(targetIdentity(target, 'registry.lookup')) : target);
 	}
@@ -1220,7 +1213,8 @@ export function createConnectionRegistry(client, options) {
 			});
 			try {
 				const pipe = node.pipeline();
-				for (const k of keys) pipe.hgetall(k);
+				const prefixLength = node.options?.keyPrefix?.length || 0;
+				for (const k of keys) pipe.hgetall(k.slice(prefixLength));
 				results = await pipe.exec();
 				breaker?.success();
 			} catch (err) {
@@ -1259,7 +1253,7 @@ export function createConnectionRegistry(client, options) {
 		// keyPrefix + 'conns:' + userId`. `client.key(...)` builds it; we
 		// invert by matching the same prefix back off. A qualified key whose
 		// segment is not a canonical identity is skipped, never guessed at.
-		const builtPrefix = client.key(keyPrefix + usersNs);
+		const builtPrefix = (redis.options?.keyPrefix || '') + client.key(keyPrefix + usersNs);
 		if (!fullKey.startsWith(builtPrefix)) return null;
 		const userId = fullKey.slice(builtPrefix.length);
 		return !qualified || identityFromKey(userId) !== null ? userId : null;
@@ -1549,6 +1543,7 @@ export function createConnectionRegistry(client, options) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_EVENT));
 		}
 		const timeoutMs = opts.timeoutMs ?? defaultRequestTimeoutMs;
+		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
 		const entry = await lookupUser(identity ? identityKey(identity) : target);
 		if (!entry) {
@@ -1665,6 +1660,7 @@ export function createConnectionRegistry(client, options) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_EVENT));
 		}
 		const timeoutMs = opts.timeoutMs ?? defaultRequestTimeoutMs;
+		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
 		const entry = await lookupSession(target);
 		if (!entry) {

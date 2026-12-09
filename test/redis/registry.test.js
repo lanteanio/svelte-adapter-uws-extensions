@@ -42,6 +42,14 @@ describe('redis connection registry', () => {
 		await registry.destroy();
 	});
 
+	it.each(['request', 'requestSession'])('validates %s timeout before Redis lookup', async method => {
+		const lookup = vi.spyOn(client.redis, 'hgetall');
+		for (const timeoutMs of [0, -1, NaN, Infinity, '10', 2 ** 31]) {
+			await expect(registry[method]('target', 'event', null, { timeoutMs })).rejects.toThrow('timeoutMs');
+		}
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
 	describe('construction', () => {
 		it('requires options with identify', () => {
 			expect(() => createConnectionRegistry(client)).toThrow();

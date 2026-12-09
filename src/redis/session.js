@@ -30,7 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/session
  */
 
-import { scanAndUnlink } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
 import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
@@ -652,11 +652,13 @@ export function createDistributedSession(client, options = {}) {
 		const started = monotonicNow();
 		const topology = await clusterTopology(redis);
 		if (topology === null) return 'residue';
-		const pattern = client.key(keyPrefix) + '*';
+		const outer = redis.options?.keyPrefix || '';
+		const pattern = escapeScanLiteral(outer + client.key(keyPrefix)) + '*';
 		for (const node of isCluster(redis) ? redis.nodes('master') : [redis]) {
 			let cursor = '0';
 			do {
-				const [next, keys] = await node.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+				const [next, physicalKeys] = await node.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+				const keys = outer ? physicalKeys.map(key => key.slice(outer.length)) : physicalKeys;
 				cursor = String(next);
 				const heads = await readValues(keys.map((key) => ['getrange', key, 0, QUALIFIED_HEAD.length - 1]));
 				const others = keys.filter((_, i) => heads[i] != null && heads[i] !== '' && heads[i] !== QUALIFIED_HEAD);
@@ -1051,7 +1053,7 @@ export function createDistributedSession(client, options = {}) {
 		// and span hash slots, so a batched multi-key UNLINK would
 		// CROSSSLOT). On standalone it batches into a single SCAN loop with
 		// batched UNLINK, preserving the original throughput shape.
-		const pattern = client.key(keyPrefix + '*');
+		const pattern = escapeScanLiteral(client.key(keyPrefix)) + '*';
 		try {
 			// The coverage key is put back: stores without forgetIdentity that
 			// still run rely on it until it expires.

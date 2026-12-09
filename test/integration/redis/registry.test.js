@@ -367,7 +367,8 @@ describe('redis connection registry (integration)', () => {
 
 		it('bootstraps the secondary index via SCAN against pre-existing entries', async () => {
 			const platformExisting = mockPlatform();
-			const regExisting = makeRegistryWithAttrs();
+			const keyPrefix = 'registry[x]:';
+			const regExisting = makeRegistryWithAttrs({ keyPrefix });
 
 			// Pre-existing registration on regExisting; the events broadcast
 			// went out, but a brand-new instance starting later cannot
@@ -379,7 +380,7 @@ describe('redis connection registry (integration)', () => {
 			// fires bootstrapIndex which SCANs and pulls bob's attrs into the
 			// fresh index without seeing the original `open` event.
 			const platformLate = mockPlatform();
-			const regLate = makeRegistryWithAttrs();
+			const regLate = makeRegistryWithAttrs({ keyPrefix });
 			const fillerLate = wsWithAttrs('filler-late', 's-fl', { role: 'noop' });
 			await regLate.hooks.open(fillerLate, { platform: platformLate });
 			// Bootstrap is async (best-effort); allow SCAN + hgetall round trips.
