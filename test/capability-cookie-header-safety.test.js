@@ -134,3 +134,31 @@ describe('sameSite lookup safety', () => {
 		expect(() => capabilityCookie({ secret: SECRET, sameSite: 'Loose' })).toThrow(/sameSite/);
 	});
 });
+
+describe('browser-drop configuration guards', () => {
+	it('rejects sub-second ttlSeconds that would serialize Max-Age=0', () => {
+		for (const ttlSeconds of [0.001, 0.5, 0.999]) {
+			expect(() => capabilityCookie({ secret: SECRET, ttlSeconds })).toThrow(/at least 1 second/);
+		}
+		expect(() => capabilityCookie({ secret: SECRET, ttlSeconds: 1 })).not.toThrow();
+	});
+
+	it('rejects sameSite "None" without secure: true', () => {
+		expect(() => capabilityCookie({ secret: SECRET, sameSite: 'None', secure: false })).toThrow(/requires secure: true/);
+		expect(() => capabilityCookie({ secret: SECRET, sameSite: 'none', secure: false })).toThrow(/requires secure: true/);
+		expect(() => capabilityCookie({ secret: SECRET, sameSite: 'None', secure: true })).not.toThrow();
+	});
+
+	it('enforces RFC 6265bis __Secure- and __Host- cookie prefix invariants case-insensitively', () => {
+		for (const name of ['__Secure-cap', '__secure-cap', '__SECURE-cap']) {
+			expect(() => capabilityCookie({ secret: SECRET, cookieName: name, secure: false })).toThrow(/__Secure-/);
+			expect(() => capabilityCookie({ secret: SECRET, cookieName: name, secure: true, path: '/app' })).not.toThrow();
+		}
+
+		for (const name of ['__Host-cap', '__host-cap', '__HOST-cap']) {
+			expect(() => capabilityCookie({ secret: SECRET, cookieName: name, secure: false, path: '/' })).toThrow(/__Host-/);
+			expect(() => capabilityCookie({ secret: SECRET, cookieName: name, secure: true, path: '/app' })).toThrow(/__Host-/);
+			expect(() => capabilityCookie({ secret: SECRET, cookieName: name, secure: true, path: '/' })).not.toThrow();
+		}
+	});
+});

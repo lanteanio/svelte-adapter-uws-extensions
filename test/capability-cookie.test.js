@@ -504,4 +504,88 @@ describe('capabilityCookie', () => {
 			}
 		});
 	});
+
+	describe('bounded parsing, subdomain cookie-tossing, and canonical encoding', () => {
+		it('rejects oversized cookies (>256 chars) and non-canonical fields even if HMAC-signed', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const cap = capabilityCookie({ secret, previousSecret: 'b7e2d4a90c8f16352affe9d0c47b1836' });
+			const now = Date.now();
+			const nonce = 'nonce-1234567890';
+			const sidB64 = Buffer.from(nonce, 'utf8').toString('base64url');
+			const salt = 'abcdefghijkl';
+
+			// Valid canonical cookie works.
+			const validSig = createHmac('sha256', secret).update(`${nonce}|${now}|${salt}`).digest('base64url');
+			expect(cap.verify(`${COOKIE_NAME}=${sidB64}.${now}.${salt}.${validSig}`, { required: true })).toBe(true);
+
+			// Non-canonical issuedAt forms (hex, scientific, leading zero, whitespace) must be rejected
+			// even if signed with the exact numeric value.
+			for (const badIssued of ['0x' + now.toString(16), String(now) + 'e0', '0' + now, ' ' + now, '9007199254740992']) {
+				expect(cap.verify(`${COOKIE_NAME}=${sidB64}.${badIssued}.${salt}.${validSig}`, { required: true })).toBe(false);
+			}
+
+			// Non-canonical sidB64: len % 4 === 1 or mutated unused trailing bits must be rejected.
+			const issuedRes = mockResponse();
+			cap.issue(mockEvent(), issuedRes);
+			const freshVal = cookieValueFrom(issuedRes.setCookies[0]).slice((COOKIE_NAME + '=').length);
+			const [freshSid, freshTs, freshSalt, freshSig] = freshVal.split('.');
+			// Fresh 22-byte nonce -> 30-char base64url (30 % 4 === 2, 4 trailing unused bits).
+			// Canonical base64url final char for 22 bytes is always A, Q, g, or w; adding 1
+			// flips only an unused trailing bit without crossing a 16-value boundary.
+			const flippedLast = String.fromCharCode(freshSid.charCodeAt(freshSid.length - 1) + 1);
+			const malleableSid = freshSid.slice(0, -1) + flippedLast;
+			expect(Buffer.from(malleableSid, 'base64url').toString('utf8')).toBe(Buffer.from(freshSid, 'base64url').toString('utf8'));
+			expect(cap.verify(`${COOKIE_NAME}=${malleableSid}.${freshTs}.${freshSalt}.${freshSig}`, { required: true })).toBe(false);
+			// Appending one char to a 4-aligned sidB64 (len % 4 === 1) must be rejected.
+			const alignedNonce = '123456789012'; // 12 bytes -> 16 base64url chars
+			const alignedB64 = Buffer.from(alignedNonce, 'utf8').toString('base64url');
+			const alignedSig = createHmac('sha256', secret).update(`${alignedNonce}|${now}|${salt}`).digest('base64url');
+			expect(cap.verify(`${COOKIE_NAME}=${alignedB64}.${now}.${salt}.${alignedSig}`, { required: true })).toBe(true);
+			expect(cap.verify(`${COOKIE_NAME}=${alignedB64}A.${now}.${salt}.${alignedSig}`, { required: true })).toBe(false);
+
+			// Invalid base64url characters in nonce, salt, or signature length != 43.
+			expect(cap.verify(`${COOKIE_NAME}=${sidB64}+.${now}.${salt}.${validSig}`, { required: true })).toBe(false);
+			expect(cap.verify(`${COOKIE_NAME}=${sidB64}.${now}.${salt}!.${validSig}`, { required: true })).toBe(false);
+			expect(cap.verify(`${COOKIE_NAME}=${sidB64}.${now}.${salt}.${validSig.slice(0, 42)}`, { required: true })).toBe(false);
+
+			// Oversized forged cookie (>256 chars) is rejected cleanly.
+			const huge = `${COOKIE_NAME}=${'a'.repeat(4000)}.${now}.${'b'.repeat(4000)}.${validSig}`;
+			expect(cap.verify(huge, { required: true })).toBe(false);
+		});
+
+		it('resists subdomain cookie-tossing and handles readCookies edge cases', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const counts = new Map();
+			const metrics = {
+				counter: () => ({ inc: ({ reason }) => counts.set(reason, (counts.get(reason) || 0) + 1) })
+			};
+			const cap = capabilityCookie({ secret, metrics });
+			const res = mockResponse();
+			cap.issue(mockEvent(), res);
+			const validPair = cookieValueFrom(res.setCookies[0]);
+
+			// Sibling subdomain plants junk cookie, empty cookie, or oversized cookie ahead of the host-only cookie.
+			expect(cap.verify(`${COOKIE_NAME}=junk-from-subdomain; ${validPair}`, { required: false })).toBe(true);
+			expect(cap.verify(`${COOKIE_NAME}=junk-from-subdomain; ${validPair}`, { required: true })).toBe(true);
+			expect(cap.verify(`${COOKIE_NAME}=; \t${validPair}\t `, { required: true })).toBe(true);
+			expect(cap.verify(`${COOKIE_NAME}=${'x'.repeat(4000)}; ${validPair}`, { required: true })).toBe(true);
+			// Prefix collision does not count as a matching cookie.
+			expect(cap.verify(`${COOKIE_NAME}_extra=junk; ${validPair}`, { required: true })).toBe(true);
+			expect(cap.verify(`${COOKIE_NAME}_extra=junk`, { required: false })).toBe(true);
+			expect(counts.get('invalid') || 0).toBe(0);
+
+			// Many unrelated cookies before the valid pair still verify.
+			const manyUnrelated = Array.from({ length: 100 }, (_, i) => `u${i}=v`).join('; ') + '; ' + validPair;
+			expect(cap.verify(manyUnrelated, { required: true })).toBe(true);
+
+			// 7 junk cookies ahead of valid (8th match) still succeeds.
+			const sevenJunk = Array.from({ length: 7 }, () => `${COOKIE_NAME}=bad`).join('; ') + '; ' + validPair;
+			expect(cap.verify(sevenJunk, { required: true })).toBe(true);
+
+			// 8 junk cookies ahead of valid (9th match exceeds cap of 8) is rejected.
+			const eightJunk = Array.from({ length: 8 }, () => `${COOKIE_NAME}=bad`).join('; ') + '; ' + validPair;
+			expect(cap.verify(eightJunk, { required: true })).toBe(false);
+			expect(counts.get('invalid')).toBe(1);
+		});
+	});
 });

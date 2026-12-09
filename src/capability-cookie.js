@@ -38,6 +38,18 @@ const DEFAULT_TTL_SECONDS = 300;
 /** Bytes of random salt mixed into every signature. */
 const SALT_BYTES = 9; // 12 base64url chars, no padding
 
+/** Maximum accepted raw cookie value length before HMAC work. */
+const MAX_COOKIE_VALUE_LENGTH = 256;
+
+/** Maximum duplicate cookies of the configured name inspected per request. */
+const MAX_MATCHING_COOKIES = 8;
+
+const BASE64URL_NONCE_RE = /^[A-Za-z0-9_-]{1,172}$/;
+const CANONICAL_ISSUED_RE = /^[1-9]\d{0,15}$/;
+const BASE64URL_SALT_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const BASE64URL_SIG_RE = /^[A-Za-z0-9_-]{43}$/;
+const DUMMY_SIG = '0'.repeat(43);
+
 /**
  * Encode a string as base64url (no padding) so it survives a cookie value
  * unescaped and contains none of the `.` field delimiter.
@@ -88,22 +100,38 @@ function safeEqual(a, b) {
 }
 
 /**
- * Read one cookie value out of a raw `Cookie` header string.
+ * Read up to `maxMatches` cookie values with the given name out of a raw
+ * `Cookie` header string, without splitting an unbounded header into arrays.
+ * Checking multiple pairs prevents subdomain cookie-tossing (e.g. a sibling
+ * subdomain setting `sauws_cap=junk; Domain=.example.com` ahead of the
+ * host-only cookie) from locking out valid clients.
  *
  * @param {string | null | undefined} header
  * @param {string} name
- * @returns {string | null}
+ * @param {number} [maxMatches=MAX_MATCHING_COOKIES]
+ * @returns {string[]}
  */
-function readCookie(header, name) {
-	if (!header || typeof header !== 'string') return null;
+function readCookies(header, name, maxMatches = MAX_MATCHING_COOKIES) {
+	if (!header || typeof header !== 'string') return [];
 	const prefix = name + '=';
-	for (const part of header.split(';')) {
-		const trimmed = part.trim();
-		if (trimmed.startsWith(prefix)) {
-			return trimmed.slice(prefix.length);
+	const prefixLen = prefix.length;
+	const matches = [];
+	const len = header.length;
+	let pos = 0;
+	while (pos < len && matches.length < maxMatches) {
+		let semi = header.indexOf(';', pos);
+		if (semi === -1) semi = len;
+		let start = pos;
+		while (start < semi && (header.charCodeAt(start) === 32 || header.charCodeAt(start) === 9)) start++;
+		let end = semi;
+		while (end > start && (header.charCodeAt(end - 1) === 32 || header.charCodeAt(end - 1) === 9)) end--;
+		if (end - start >= prefixLen && header.startsWith(prefix, start)) {
+			const valStart = start + prefixLen;
+			matches.push(end - valStart > MAX_COOKIE_VALUE_LENGTH ? '' : header.slice(valStart, end));
 		}
+		pos = semi + 1;
 	}
-	return null;
+	return matches;
 }
 
 /**
@@ -254,6 +282,9 @@ export function capabilityCookie(options) {
 	if (typeof ttlSeconds !== 'number' || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
 		throw new Error('capability-cookie: ttlSeconds must be a positive number');
 	}
+	if (ttlSeconds < 1) {
+		throw new Error('capability-cookie: ttlSeconds must be at least 1 second (sub-second values emit Max-Age=0)');
+	}
 
 	const cookieName = options.cookieName ?? DEFAULT_COOKIE_NAME;
 	if (typeof cookieName !== 'string' || cookieName.length === 0) {
@@ -264,7 +295,7 @@ export function capabilityCookie(options) {
 	// emitted. CR/LF would split the response and ';' would smuggle an
 	// attribute, but the check is the full RFC 6265 token set for the same
 	// reason: a name like 'my cookie' or 'a=b' produces a header the browser
-	// silently drops, readCookie never matches it again, and the capability
+	// silently drops, readCookies never matches it again, and the capability
 	// check degrades to permanently-absent with nothing logged anywhere.
 	// Failing at construction is the only place an operator can see it.
 	if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(cookieName)) {
@@ -313,6 +344,16 @@ export function capabilityCookie(options) {
 			`whitespace, ";", "," and '"'; got ${describeValue(path)}`
 		);
 	}
+	const lowerCookieName = cookieName.toLowerCase();
+	if (sameSite === 'None' && !secure) {
+		throw new Error('capability-cookie: sameSite "None" requires secure: true');
+	}
+	if (lowerCookieName.startsWith('__secure-') && !secure) {
+		throw new Error('capability-cookie: "__Secure-" cookieName requires secure: true');
+	}
+	if (lowerCookieName.startsWith('__host-') && (!secure || path !== '/')) {
+		throw new Error('capability-cookie: "__Host-" cookieName requires secure: true and path: "/"');
+	}
 	const ttlMs = ttlSeconds * 1000;
 	const maxAge = BigInt(Math.floor(ttlSeconds));
 
@@ -360,41 +401,43 @@ export function capabilityCookie(options) {
 	 *
 	 * @param {string} value
 	 */
-	// A malformed cookie exits before any real verification; burn one
-	// signature + compare over fixed inputs first so "unparseable" is not
-	// separable from "wrong signature" by the missing HMAC's timing.
+	// A malformed cookie exits before any real verification; burn the same
+	// number of signatures + compares over fixed inputs first so "unparseable"
+	// is not separable from "wrong signature" (including during key rotation).
 	function burnAndFail() {
-		safeEqual(sign(secret, '', 0, ''), 'x');
+		safeEqual(sign(secret, '', 0, ''), DUMMY_SIG);
+		if (previousSecret) safeEqual(sign(previousSecret, '', 0, ''), DUMMY_SIG);
 		return null;
 	}
 
 	function decode(value) {
 		if (typeof value !== 'string') return null;
+		if (value.length === 0 || value.length > MAX_COOKIE_VALUE_LENGTH) return burnAndFail();
 		const parts = value.split('.');
 		if (parts.length !== 4) return burnAndFail();
 		const [sidB64, issuedRaw, salt, presentedSig] = parts;
-
-		let nonce;
-		try {
-			nonce = unb64u(sidB64);
-		} catch {
+		if (
+			sidB64.length % 4 === 1 ||
+			!BASE64URL_NONCE_RE.test(sidB64) ||
+			!CANONICAL_ISSUED_RE.test(issuedRaw) ||
+			!BASE64URL_SALT_RE.test(salt) ||
+			!BASE64URL_SIG_RE.test(presentedSig)
+		) {
 			return burnAndFail();
 		}
+
 		const issuedAt = Number(issuedRaw);
-		if (!Number.isInteger(issuedAt) || issuedAt <= 0) return burnAndFail();
+		if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0) return burnAndFail();
+		const nonce = unb64u(sidB64);
+		if (nonce.length === 0 || b64u(nonce) !== sidB64) return burnAndFail();
 
 		// Signature FIRST: authentication is the constant-work step, so every
 		// parseable cookie costs the same HMAC work whether it turns out to be
-		// expired or forged - the check order no longer separates the two by
-		// timing. Expiry stays independent of the secret: an expired cookie is
-		// invalid even when signed with the current key.
+		// expired, forged, or signed with the current vs previous secret.
 		const expectCurrent = sign(secret, nonce, issuedAt, salt);
-		let authentic = safeEqual(expectCurrent, presentedSig);
-		if (!authentic && previousSecret) {
-			const expectPrev = sign(previousSecret, nonce, issuedAt, salt);
-			authentic = safeEqual(expectPrev, presentedSig);
-		}
-		if (!authentic) return null;
+		const matchCurrent = safeEqual(expectCurrent, presentedSig);
+		const matchPrev = previousSecret ? safeEqual(sign(previousSecret, nonce, issuedAt, salt), presentedSig) : false;
+		if (!matchCurrent && !matchPrev) return null;
 		if (wallEpoch() - issuedAt > ttlMs) return null;
 		return { nonce, issuedAt };
 	}
@@ -423,8 +466,8 @@ export function capabilityCookie(options) {
 
 		verify(cookieHeader, opts) {
 			const required = !!(opts && opts.required);
-			const value = readCookie(cookieHeader, cookieName);
-			if (value == null) {
+			const values = readCookies(cookieHeader, cookieName, MAX_MATCHING_COOKIES);
+			if (values.length === 0) {
 				// Absent cookie: a hard fail only when the caller marked it required
 				// (typically under elevated/siege posture). Optional otherwise, so a
 				// quiet site never locks out a first-time visitor - and no metric
@@ -433,15 +476,15 @@ export function capabilityCookie(options) {
 				return !required;
 			}
 			// A presented cookie that fails to verify is a signal in every
-			// posture, so it counts regardless of `required`. Expired cookies
-			// from idle real users land here too (`refresh()` on page responses
-			// keeps live users out of this bucket); expiry is deliberately not
-			// its own reason - `issuedAt` is sender-supplied, so an "expired"
-			// bucket would be forgeable, and decode's rejection is uniform
-			// (signature-first, same HMAC work) across every failure cause.
-			const ok = decode(value) !== null;
-			if (!ok) mMisses?.inc({ reason: 'invalid' });
-			return ok;
+			// posture, so it counts regardless of `required`. Scan up to
+			// MAX_MATCHING_COOKIES matching pairs and accept if any verifies,
+			// so a sibling subdomain planting a junk cookie ahead of the
+			// host-only cookie cannot lock out valid clients.
+			for (let i = 0; i < values.length; i++) {
+				if (decode(values[i]) !== null) return true;
+			}
+			mMisses?.inc({ reason: 'invalid' });
+			return false;
 		}
 	};
 }
