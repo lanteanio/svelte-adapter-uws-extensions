@@ -46,7 +46,7 @@ end
  * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
  * Tokenless callers retain the legacy immediate-write behavior.
- * Returns {firstInstance, previousEntry, reserved, generation, incarnation, fallback}.
+ * Returns {firstInstance, previousEntry, reserved, generation, incarnation, fallback, revision}.
  */
 export const JOIN_SCRIPT = `
 ${IDENTITY_HELPERS}
@@ -71,8 +71,15 @@ if not token then
   return {first and 1 or 0, raw or false, wrote and 1 or 0, 0, '', 0}
 end
 local metadata = decode(redis.call('HGET', pendingKey, user))
-if first or not metadata or not sameIdentity(metadata.data, value and value.data) then
+if first or not metadata or (not value and metadata.data) then
   metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, data=value and value.data}
+elseif not sameIdentity(metadata.data, value and value.data) then
+  -- A legacy writer replaced the public identity while members were still live.
+  -- Fence older reservations without invalidating those members' durable writes.
+  metadata.committedVersion = tonumber(metadata.version) or 0
+  metadata.committedToken, metadata.createdToken = nil, nil
+  metadata.data, metadata.ts = value.data, value.ts
+  metadata.revision = (tonumber(metadata.revision) or 0) + 1
 end
 local reserved = ts >= math.max(tonumber(metadata.ts) or 0, value and tonumber(value.ts) or 0)
 local version = 0
@@ -97,7 +104,7 @@ return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.e
 /**
  * Promote a successfully admitted generation using current durable fields.
  * The private incarnation fences expired/recreated membership. A legacy writer
- * that changes public identity remains authoritative. Returns {entry, created, authority};
+ * that changes public identity remains authoritative. Returns {entry, created, authority, incarnation, revision};
  * the created token makes a lost-reply retry report the same first promotion.
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, token,
  * incarnation, generation, selected JSON, timestamp, field TTL,
@@ -177,7 +184,7 @@ return {raw or false, committed and 1 or 0, 0, epoch, revision}
  * KEYS: membership, topic, pending hashes. ARGV: instance, user, expected identity,
  * selected identity, timestamp, field TTL, expected authority, new authority,
  * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
- * Returns {writtenEntry, authority}, or false.
+ * Returns {writtenEntry, authority, incarnation, revision}, or false.
  */
 export const RESTORE_IDENTITY_SCRIPT = `
 -- PRESENCE_RESTORE
@@ -285,14 +292,10 @@ return 0
  *           re-armed in the same atomic block, matching JOIN_SCRIPT)
  * ARGV[5] = optional preserveLease ('1' to preserve a longer held roster TTL)
  *
- * Returns 1 if the merge was applied, 0 if the user is not present on the
- * topic (already left, or never joined) - the durable value is dropped, which
- * is correct: there is no user to carry it.
- *
- * Single-key (the topic hash only), so an instance's own subscribers' durable
- * fields persist without touching the per-user ownership hash. cjson round-trips
- * the existing value faithfully (an empty `data` object stays `{}`, verified on
- * Redis 7.4), so the identity payload is preserved byte-for-byte.
+ * ARGV[6] = optional active incarnation, checked against KEYS[2], the private
+ * pending hash in the same slot. A fenced update returns its shared revision
+ * on success, or -1 if that membership has ended. Legacy single-key callers
+ * receive 1 for an applied write and 0 for an absent user.
  */
 export const UPDATE_SCRIPT = `
 local topicKey = KEYS[1]

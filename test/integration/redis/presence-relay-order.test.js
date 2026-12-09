@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { createPresence } from '../../../src/redis/presence.js';
-import { UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
+import { JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
@@ -104,6 +104,31 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		expect((await row()).fields).toEqual({ color: 'red' });
 	});
 
+	it('recovers observer-only public diffs through an authorized snapshot without presenting an absent user', async () => {
+		const reader = connection(), held = parkFrame(reader, frame => frame.payload?.durable?.color === 'red');
+		const observer = worker(reader), owner = worker();
+		const viewer = mockWs({ id: 'viewer' });
+		const sync = async () => {
+			await observer.tracker.sync(viewer, 'room', observer.platform);
+			return observer.platform.sent.findLast(frame => frame.event === 'state').data;
+		};
+		expect(await sync()).toEqual({});
+		const ws = await join(owner, 'alice', 'Alice');
+		await expect.poll(() => observer.platform.published.some(frame => frame.data.joins?.alice)).toBe(true);
+		await owner.tracker.update(ws, 'room', { color: 'red', typing: true }, owner.platform);
+		const release = await held;
+		await owner.tracker.update(ws, 'room', { color: 'blue' }, owner.platform);
+		await expect.poll(() => observer.platform.published.some(frame => frame.data.updates?.alice?.color === 'blue')).toBe(true);
+		release();
+		await Promise.resolve();
+		expect(await sync()).toEqual({ alice: { id: 'alice', name: 'Alice', color: 'blue' } });
+		await owner.tracker.leave(ws, owner.platform);
+		await expect.poll(() => observer.platform.published.some(frame => frame.data.leaves?.alice)).toBe(true);
+		expect(await sync()).toEqual({});
+		expect(observer.platform.published.filter(frame => frame.event === 'heartbeat')).toHaveLength(0);
+		expect(await observer.tracker.list('room')).toEqual([]);
+	});
+
 	it('fences a durable Redis write that executes after its membership ended', async () => {
 		const client = connection(), a = worker(client), b = worker();
 		const first = await join(a, 'alice', 'Old');
@@ -128,18 +153,35 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		} finally { proceed.resolve(); client.redis.sendCommand = send; await pending; }
 	});
 
-	it('updates a legacy row and accepts an unversioned field envelope', async () => {
+	it('preserves field revisions across a legacy identity join and accepts unversioned envelopes', async () => {
 		const a = worker();
 		const ws = await join(a, 'alice', 'Alice');
 		const b = worker();
 		await join(b, 'alice', 'Alice');
 		await a.tracker.update(ws, 'room', { color: 'blue' }, a.platform);
 		await expect.poll(() => heartbeat(b)?.color).toBe('blue');
-		const legacy = await row();
-		await admin.redis.hset(admin.key('presence:topic:{room}'), 'alice', JSON.stringify({ data: legacy.data, fields: legacy.fields, ts: legacy.ts }));
+		const topic = admin.key('presence:topic:{room}');
+		const user = admin.key('presence:user:{room}:alice');
+		const pending = admin.key('presence:pending:{room}');
+		const metadata = async () => JSON.parse(await admin.redis.hget(pending, 'alice'));
+		const before = await metadata();
+		const data = { id: 'alice', name: 'Legacy' }, ts = (await row()).ts + 1;
+		// Pre-fence workers write the roster immediately with the two-key ABI.
+		const [, , wrote] = await admin.redis.eval(JOIN_SCRIPT, 2, user, topic, 'legacy', 'alice', JSON.stringify({ data, ts }), ts, 60000);
+		expect(wrote).toBe(1);
+		expect((await row()).data).toEqual(data);
+		expect((await metadata()).revision).toBe(before.revision);
 		await a.tracker.update(ws, 'room', { color: 'red' }, a.platform);
 		expect((await row()).fields).toEqual({ color: 'red' });
 		await expect.poll(() => heartbeat(b)?.color).toBe('red');
+		expect((await metadata()).revision).toBeGreaterThan(before.revision);
+		// A later modern identity join must keep still-active writers in this
+		// incarnation, even though the legacy join changed the public identity.
+		await join(worker(), 'alice', 'After legacy');
+		expect((await metadata()).epoch).toBe(before.epoch);
+		await a.tracker.update(ws, 'room', { color: 'purple' }, a.platform);
+		await expect.poll(() => heartbeat(b)?.color).toBe('purple');
+		expect((await row()).fields).toEqual({ color: 'purple' });
 		await admin.redis.publish(admin.key('presence:events:room'), JSON.stringify({
 			instanceId: 'legacy', topic: 'room', event: 'fields', payload: { key: 'alice', durable: { color: 'green' }, transient: {} }
 		}));
