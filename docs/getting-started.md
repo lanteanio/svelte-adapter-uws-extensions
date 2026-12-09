@@ -75,6 +75,13 @@ Redis server. If the process is forcibly killed, list leftovers with
 `docker ps -a --filter name=extensions-smoke-`; remove the specific container
 shown with `docker rm --force <container-name>`.
 
+For a CI runner with a separate Redis service, set `SMOKE_REDIS_URL` to its
+`redis://` or `rediss://` connection URL before running the same command.
+The service must support `INFO server`, the cursor store's hash and scripting
+commands, and pub/sub. The two clients share a fresh per-run key and channel
+prefix. Short-lived cursor bookkeeping expires in Redis after the check. The
+runner leaves the service running.
+
 ## When a prerequisite fails
 
 | Failure | Next action |

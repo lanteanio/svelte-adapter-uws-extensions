@@ -28,6 +28,23 @@ function cleanupContainer() {
 	docker(['rm', '--force', name]);
 }
 
+function smokeRedisUrl() {
+	const configured = process.env.SMOKE_REDIS_URL;
+	if (configured !== undefined) {
+		let endpoint;
+		try { endpoint = new URL(configured); } catch { /* the URL can contain credentials */ }
+		if (!endpoint?.hostname || (endpoint.protocol !== 'redis:' && endpoint.protocol !== 'rediss:')) {
+			throw new Error('SMOKE_REDIS_URL must be a redis:// or rediss:// URL with a hostname');
+		}
+		return configured;
+	}
+	docker(['info', '--format', '{{.ServerVersion}}']);
+	container = 'extensions-smoke-' + randomUUID();
+	docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', 'redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541', 'redis-server', '--save', '', '--appendonly', 'no']);
+	const port = docker(['port', container, '6379/tcp']).split(':').at(-1);
+	return 'redis://127.0.0.1:' + port;
+}
+
 async function until(check, message) {
 	for (let attempt = 0; attempt < 300; attempt++) {
 		if (await check()) return;
@@ -98,12 +115,12 @@ async function main() {
 	}
 	let first, second;
 	try {
-		docker(['info', '--format', '{{.ServerVersion}}']);
-		container = 'extensions-smoke-' + randomUUID();
-		docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', 'redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541', 'redis-server', '--save', '', '--appendonly', 'no']);
-		const port = docker(['port', container, '6379/tcp']).split(':').at(-1);
-		const url = 'redis://127.0.0.1:' + port;
-		const options = { url, keyPrefix: 'smoke:', autoShutdown: false, options: { connectTimeout: 3000, maxRetriesPerRequest: 1, retryStrategy: (attempt) => attempt < 4 ? 50 : null } };
+		const options = {
+			url: smokeRedisUrl(),
+			keyPrefix: 'smoke:' + randomUUID() + ':',
+			autoShutdown: false,
+			options: { connectTimeout: 3000, maxRetriesPerRequest: 1, retryStrategy: (attempt) => attempt < 4 ? 50 : null }
+		};
 		first = createRedisClient(options);
 		second = createRedisClient(options);
 		const info = await first.redis.info('server');
@@ -114,7 +131,9 @@ async function main() {
 		await Promise.allSettled([first?.quit(), second?.quit()]);
 		cleanupContainer();
 	}
-	console.log('smoke: all checks passed; clients and container closed');
+	console.log(process.env.SMOKE_REDIS_URL === undefined
+		? 'smoke: all checks passed; clients and container closed'
+		: 'smoke: all checks passed; clients closed');
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	main().catch((error) => { console.error('smoke failed: ' + error.message); process.exitCode = 1; });
