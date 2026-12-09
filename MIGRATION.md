@@ -154,6 +154,8 @@ cursor hash's slot.
 
 Task migration 7 keeps quota accounting atomic when dispatchers claim different pending rows concurrently. A claim releases its quota for other workers at commit. A rollback restores the task and its quota together. Run `migrate(client, { store: 'tasks' })` with the deployment role before starting runners configured with `autoMigrate: false`. Restore the deferred trigger on the pending counter table alongside the task-table triggers.
 
+Stop Redis alarm writers before upgrading to the bucket-floor allocator. Back up the durable `{alarms}:floors` hash with the existing alarm keys. Grant the runtime access to this hash and the three temporary clear keys. After the upgrade, call `compactHistory()` to reclaim settled legacy authority. The [durable alarm guide](docs/alarm-generations.md) lists the required Redis commands and restore steps.
+
 PostgreSQL alarm migration 5 adds tenant-scoped execution counters. Migration 6 folds idle generation records into 256 durable watermarks. Stop older alarm writers before applying these migrations. Back up the schedules, executions, counters, generation authority and watermarks together. Grant runtime DELETE on the authority, SELECT/INSERT/UPDATE on `<table>_floors` and SELECT/INSERT/UPDATE/DELETE on `<table>_counts`. See [durable alarm generations](docs/alarm-generations.md).
 
 Jobs, tasks and dead-letter migrations add a per-store `<table>_sampler` table. Apply the store migrations before deploying with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on each companion. A metrics-enabled store takes an expiring lease in that table, including through PgBouncer transaction pooling.

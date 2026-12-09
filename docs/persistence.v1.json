@@ -661,10 +661,30 @@
 					"id": "execution-order",
 					"type": "zset",
 					"template": "<prefix>{alarms}:execution-order"
+				},
+				{
+					"id": "floors",
+					"type": "hash",
+					"template": "<prefix>{alarms}:floors"
+				},
+				{
+					"id": "clear-lock",
+					"type": "string",
+					"template": "<prefix>{alarms}:clear-lock"
+				},
+				{
+					"id": "clear-reserved",
+					"type": "hash",
+					"template": "<prefix>{alarms}:clear-reserved"
+				},
+				{
+					"id": "clear-committed",
+					"type": "hash",
+					"template": "<prefix>{alarms}:clear-committed"
 				}
 			],
 			"defaultPrefix": "alarm:",
-			"notes": "Restore schedule, resolver metadata, all generation hashes, retry attempt counters and retained executions together, including authority for deleted or pending topics. Do not expire allocation or commit watermarks or retained executions. Reconcile external side effects before enabling due work or requeueing retained executions."
+			"notes": "Restore schedule, resolver metadata, all generation hashes including the retired-bucket floors, retry attempt counters and retained executions together. Exclude the transient clear-lock, clear-reserved and clear-committed preparation keys from a logical backup. Do not expire allocation or commit watermarks or retained executions. Reconcile external side effects before enabling due work or requeueing retained executions."
 		},
 		{
 			"id": "idempotency",

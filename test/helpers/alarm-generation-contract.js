@@ -61,6 +61,50 @@ export function alarmGenerationContract(stores, client) {
 		expect(await b.nextGeneration('active')).toBe('3');
 		expect(await b.nextGeneration('pending')).toBe('2');
 	});
+	it('compacts retired history without reviving an old token or overtaking an active reservation in the same bucket', async () => {
+		const [a, b] = stores(), redis = client().redis;
+		const pending = await b.nextGeneration('topic167'); // shares room's floor bucket
+		for (let i = 0; i < 5; i++) {
+			const generation = await a.nextGeneration('room');
+			await a.set('room', 1, null, generation);
+			await a.delete('room', generation);
+		}
+		expect(await redis.hget(key('reserved'), 'room')).toBeNull();
+		expect(await redis.hget(key('committed'), 'room')).toBeNull();
+		expect(await redis.hget(key('floors'), '29')).toBe('5');
+		expect(await b.set('topic167', 1, null, pending)).toBe(true);
+		expect(await b.set('room', 2, null, '5')).toBe(false);
+		expect(await a.nextGeneration('room')).toBe('6');
+	});
+
+	it('preserves older retained executions and the latest retry through clear', async () => {
+		const [a, b] = stores(), redis = client().redis;
+		const first = await a.nextGeneration('room');
+		await a.set('room', 10, null, first);
+		await a.claim('room', first);
+		const second = await a.nextGeneration('room');
+		await a.set('room', 20, null, second);
+		await a.claim('room', second);
+		await a.clear();
+		expect(await b.requeue('room', first, 1, { at: 1, allowAbandoned: true })).toBe(false);
+		expect(await b.requeue('room', second, 1, { at: 2, allowAbandoned: true })).toBe(true);
+		await b.delete('room', second);
+		expect(await redis.hget(key('reserved'), 'room')).toBeNull();
+		expect(await a.getExecution('room', first)).toMatchObject({ generation: first });
+		expect(await a.nextGeneration('room')).toBe('3');
+	});
+
+	it('can compact pre-upgrade history while keeping reservations and exhaustion isolated', async () => {
+		const [a] = stores(), redis = client().redis;
+		await redis.hset(key('reserved'), 'room', '9', 'pending', '15', 'high', '9223372036854775807');
+		await redis.hset(key('committed'), 'room', '9', 'pending', '14', 'high', '9223372036854775807');
+		await a.compactHistory();
+		expect(await redis.hlen(key('reserved'))).toBe(2);
+		expect(await a.nextGeneration('topic167')).toBe('10');
+		expect(await a.set('pending', 1, null, '15')).toBe(true);
+		await expect(a.nextGeneration('high')).rejects.toThrow(/exhausted/);
+	});
+
 	it('adopts legacy rows atomically without rewriting metadata', async () => {
 		const [a, b] = stores(), redis = client().redis;
 		const raw = '{ "at": 12, "meta": {"alarmId":"legacy","tenantId":"acme"} }';

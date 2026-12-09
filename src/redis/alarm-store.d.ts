@@ -104,7 +104,9 @@ export interface RedisAlarmStore {
 	requeue(topic: string, generation: string, attempt: number, options: { at: number; allowAbandoned?: boolean }): Promise<boolean>;
 	/** Return the alarms whose `at <= nowMs` (capped at `dueBatch`) for the poll. */
 	due(nowMs: number): Promise<AlarmRow[]>;
-	/** Maintenance operation: remove schedules and invalidate reservations, traversing retained topic history atomically. Retained executions are kept. */
+	/** Compact pre-upgrade settled per-topic watermarks in bounded pages without clearing schedules. */
+	compactHistory(): Promise<void>;
+	/** Atomically remove schedules and invalidate reservations after bounded preparation. Retained executions are kept. */
 	clear(): Promise<void>;
 	/** No-op (no background loop); present for parity with the other factories. */
 	destroy(): Promise<void>;

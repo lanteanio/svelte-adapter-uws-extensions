@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Redis alarm stores compact settled generation authority into durable bucket floors. Stop older alarm writers before upgrading and include the floors in backups. Administrative clear prepares bounded pages and retains retryable executions. See [alarm rollout and recovery](docs/alarm-generations.md#redis-rollout-and-recovery).
+
 - PostgreSQL job queues limit each encoded payload to 256 KiB by default. Configure `maxPayloadBytes` to change the limit. Serialization and size errors leave the database circuit breaker healthy. New jobs also persist their claim ceiling (10 by default, configurable with `maxAttempts`). Workers retain exhausted rows for inspection and continue to the next eligible job.
 
 - `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, and `createPublishRateAggregator` validate the worker platform against `platformContract` (default `PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract`) inside `activate(platform)` before opening any Redis subscriber or PostgreSQL `LISTEN` connection, throwing `PLATFORM_ACTIVATION_FAILED` on missing or wrong-kind capabilities instead of degrading silently. Pass `platformContract: TEST_PLATFORM_CONTRACT` under `createTestServer`, or an alternate adapter's declared contract. The Redis buses derive receive lanes (`publishWire`, `publishBatched`, `sendCoalesced`/`forEachSubscriber`, `sendTo`, `subscribers`) from the declared contract rather than runtime method probes. See the [platform capability contract migration guide](MIGRATION.md#platform-capability-contracts-during-activation).

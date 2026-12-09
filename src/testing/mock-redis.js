@@ -559,6 +559,21 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				}
 				return count;
 			},
+			rename(key, destination) {
+				if (!commands.exists(key)) throw new Error('ERR no such key');
+				if (key === destination) return 'OK';
+				const collections = [store, hashes, sortedSets, streams];
+				const source = collections.find(map => map.has(key));
+				const value = source.get(key);
+				const expiry = source === store ? stringExpiry : collectionExpiry;
+				const deadline = expiry.get(key), fieldExpiry = hashFieldExpiry.get(key), lastId = streamLastIds.get(key);
+				commands.del(destination, key);
+				source.set(destination, value);
+				if (deadline !== undefined) expiry.set(destination, deadline);
+				if (fieldExpiry) hashFieldExpiry.set(destination, fieldExpiry);
+				if (lastId) streamLastIds.set(destination, lastId);
+				return 'OK';
+			},
 			unlink(...keys) {
 				return commands.del(...keys);
 			},

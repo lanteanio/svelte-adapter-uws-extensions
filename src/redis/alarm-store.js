@@ -9,7 +9,7 @@
  * data-access object - mirroring how `redis/registry` backs `live.push` routing
  * and `redis/idempotency` backs `live.idempotent`.
  *
- * Storage layout (eight keys, one Redis hash slot via the `{alarms}` tag):
+ * Storage layout (all keys use the `{alarms}` slot):
  *   - `{alarms}:due`  ZSET  score = `at` (epoch-ms), member = wire topic. The
  *     recovery poll reads `ZRANGEBYSCORE -inf now` to find overdue alarms.
  *   - `{alarms}:meta` HASH  field = wire topic, value = `JSON({ at, meta })`. Holds
@@ -18,8 +18,8 @@
  *     authoritative; recovery does not fall back to the path.
  *
  *   - `{alarms}:reserved`, `:committed`, `:current` HASHes hold exact decimal
- *     generation strings. Reservation and committed watermarks survive deletion
- *     and clear. Legacy schedules acquire generation 1 without rewriting meta.
+ *     generation strings. Settled authority is folded into the persistent
+ *     `:floors` hash. Legacy schedules acquire generation 1 without rewriting meta.
  * `set` accepts only the latest reservation above the committed watermark;
  * `delete(topic, generation)` removes only the observed scheduled generation.
  *
@@ -35,7 +35,7 @@
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
 import { needsClusterTag, keySlot } from '../shared/cluster.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { randomUuid, setTimer, wallEpoch } from '../shared/runtime.js';
 import {
 	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
 	assertAlarmFailure, assertAlarmGeneration, assertAlarmRequeue
@@ -43,7 +43,7 @@ import {
 import { ALARM_GENERATION_SCRIPT } from './_alarm-scripts.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 
-const COMMAND = 'orderedAlarmGenerationV2';
+const COMMAND = 'orderedAlarmGenerationV3';
 const LABEL = 'redis alarm store';
 
 /** Default cap on the rows returned by one `due(now)` sweep. */
@@ -124,7 +124,7 @@ export function createAlarmStore(client, options = {}) {
 	const mClaimed = m?.counter('alarm_store_claimed_total', 'Alarms claimed into retained execution storage');
 	const mDue = m?.counter('alarm_store_due_total', 'Due alarms returned to the recovery poll');
 
-	const keys = ['due', 'meta', 'reserved', 'committed', 'current', 'attempt', 'executions', 'execution-order']
+	const keys = ['due', 'meta', 'reserved', 'committed', 'current', 'attempt', 'executions', 'execution-order', 'floors', 'clear-lock', 'clear-reserved', 'clear-committed']
 		.map(name => client.key(keyPrefix + '{alarms}:' + name));
 	needsClusterTag(client, keyPrefix);
 	const outer = redis.options?.keyPrefix || '';
@@ -133,7 +133,26 @@ export function createAlarmStore(client, options = {}) {
 		throw new Error('redis alarm store: alarm keys hash to different cluster slots; atomic operations require them co-located');
 	}
 	if (typeof redis[COMMAND] !== 'function') redis.defineCommand(COMMAND, { lua: ALARM_GENERATION_SCRIPT });
-	const execute = (operation, ...args) => withBreaker(b, () => redis[COMMAND](keys.length, ...keys, operation, ...args));
+	const raw = (operation, ...args) => withBreaker(b, () => redis[COMMAND](keys.length, ...keys, operation, ...args));
+	async function execute(operation, ...args) {
+		for (;;) {
+			const reply = await raw(operation, ...args);
+			if (!Array.isArray(reply) || reply.length !== 1 || reply[0] !== '@alarm-clear-busy') return reply;
+			await new Promise(resolve => setTimer(resolve, 25));
+		}
+	}
+
+	// SCAN's COUNT is a hint. Compact-encoded hashes can return their whole
+	// page, so break the actual field list into hard-bounded script calls.
+	async function visitHash(key, visit) {
+		let cursor = '0';
+		do {
+			const page = await withBreaker(b, () => redis.hscan(key, cursor, 'COUNT', 64));
+			cursor = page[0];
+			const fields = page[1].filter((_, index) => index % 2 === 0);
+			for (let i = 0; i < fields.length; i += 64) await visit(fields.slice(i, i + 64));
+		} while (cursor !== '0');
+	}
 
 	function assertTopic(topic) {
 		if (typeof topic !== 'string' || topic.length === 0) {
@@ -250,8 +269,38 @@ export function createAlarmStore(client, options = {}) {
 			if (rows.length) mDue?.inc(rows.length);
 			return rows;
 		},
+		async compactHistory() {
+			await visitHash(keys[2], fields => execute('compact', ...fields));
+		},
 		async clear() {
-			await execute('clear');
+			const token = randomUuid();
+			const floors = new Map();
+			let currentCount = 0;
+			const visit = async (source, fields) => {
+				const result = await raw('clear-page', token, source, ...fields);
+				currentCount += result[0];
+				for (let i = 1; i < result.length; i += 2) {
+					const value = result[i + 1], previous = floors.get(result[i]);
+					if (!previous || value.length > previous.length || (value.length === previous.length && value > previous)) {
+						floors.set(result[i], value);
+					}
+				}
+			};
+			try {
+				await execute('clear-begin', token);
+				// Validate both directions, including orphan current/committed
+				// metadata and legacy due members without any authority hashes.
+				await visitHash(keys[2], fields => visit('reserved', fields));
+				for (let offset = 0; ; offset += 64) {
+					const fields = await withBreaker(b, () => redis.zrange(keys[0], offset, offset + 63));
+					if (fields.length) await visit('scheduled', fields);
+					if (fields.length < 64) break;
+				}
+				await raw('clear-commit', token, currentCount, ...Array.from(floors).flat());
+			} catch (error) {
+				try { await raw('clear-abort', token); } catch { /* the lease and staging keys expire */ }
+				throw error;
+			}
 		},
 
 		// No background loop to tear down - the recovery poll lives in the realtime

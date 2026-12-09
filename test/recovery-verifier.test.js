@@ -243,8 +243,8 @@ it('requires PostgreSQL alarm rows, retained generation authority and executions
 	}
 });
 
-function alarmFixture({ due = [], metadata = [], reserved = [], committed = [], current = [], attempt = [], executions = [], order = executions.map(([id]) => id) } = {}) {
-	const hashes = new Map([['meta', metadata.map(topic => [topic, '{}'])], ['reserved', reserved], ['committed', committed], ['current', current], ['attempt', attempt], ['executions', executions]].map(([role, entries]) => ['alarm:{alarms}:' + role, new Map(entries)]).filter(([, entries]) => entries.size));
+function alarmFixture({ due = [], metadata = [], reserved = [], committed = [], current = [], floors = [], attempt = [], executions = [], order = executions.map(([id]) => id) } = {}) {
+	const hashes = new Map([['meta', metadata.map(topic => [topic, '{}'])], ['reserved', reserved], ['floors', floors], ['committed', committed], ['current', current], ['attempt', attempt], ['executions', executions]].map(([role, entries]) => ['alarm:{alarms}:' + role, new Map(entries)]).filter(([, entries]) => entries.size));
 	const sorted = new Map([['due', due], ['execution-order', order]].map(([role, members]) => ['alarm:{alarms}:' + role, members]).filter(([, members]) => members.length));
 	return {
 		scan: async () => ['0', [...hashes.keys(), ...sorted.keys()]],
@@ -262,6 +262,8 @@ it.each([
 	[{ due: ['room'], metadata: ['room'], reserved: [['room', '1']], committed: [['room', '1']], current: [['room', '1']], attempt: [['room', '1:2']] }, true],
 	[{ reserved: [['room', '2']], committed: [['room', '1']], executions: [retained('room', '2')] }, false],
 	[{ executions: [retained('room', '1')] }, false],
+	[{ floors: [['29', '2']], executions: [retained('room', '1')] }, true],
+	[{ floors: [['29', '2']], executions: [retained('room', '2')] }, false],
 	[{ reserved: [['room', '1']], committed: [['room', '1']], executions: [retained('room', '1')], order: [] }, false],
 	[{ reserved: [['room', '1']], committed: [['room', '1']], executions: [[retained('other', '1')[0], retained('room', '1')[1]]] }, false],
 	[{ reserved: [['room', '1']], committed: [['room', '1']], executions: [retained('room', '1', { status: 'failed' })] }, false],
@@ -285,6 +287,10 @@ it.each([
 it.each([
 	[{ reserved: [['deleted', '9007199254740993']], committed: [['deleted', '9007199254740992']] }, true],
 	[{ reserved: [['pending', '1']], committed: [['pending', '0']] }, true],
+	[{ floors: [['29', '2']] }, true],
+	[{ floors: [['256', '2']] }, false],
+	[{ floors: [['02', '2']] }, false],
+	[{ floors: [['2', '4611686018427387904']] }, false],
 	[{ due: ['active'], metadata: ['active'], reserved: [['active', '4']], committed: [['active', '3']], current: [['active', '3']] }, true],
 	[{ due: ['legacy'], metadata: ['legacy'] }, false],
 	[{ reserved: [['deleted', '5']] }, false],

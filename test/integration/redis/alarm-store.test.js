@@ -40,6 +40,54 @@ describe('redis ordered alarm generations (integration)', { retry: 0 }, () => {
 			return missing`, 2, clientA.key('alarm:{alarms}:executions'), clientA.key('alarm:{alarms}:execution-order'), count)
 	});
 	realtimeAlarmContract('redis', () => storeA);
+	it('holds concurrent allocators until the bounded clear commits', async () => {
+		const topic = 'during-clear';
+		const previous = await storeA.nextGeneration(topic);
+		await storeA.set(topic, 1, null, previous);
+		const entered = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		const blocked = Promise.withResolvers();
+		const originalA = clientA.redis.orderedAlarmGenerationV3;
+		const originalB = clientB.redis.orderedAlarmGenerationV3;
+		clientA.redis.orderedAlarmGenerationV3 = async function (...args) {
+			if (args[args[0] + 1] === 'clear-page') {
+				entered.resolve();
+				await resume.promise;
+			}
+			return originalA.apply(this, args);
+		};
+		clientB.redis.orderedAlarmGenerationV3 = async function (...args) {
+			const result = await originalB.apply(this, args);
+			if (result?.[0] === '@alarm-clear-busy') blocked.resolve();
+			return result;
+		};
+		try {
+			const clearing = storeA.clear();
+			await entered.promise;
+			const reservation = storeB.nextGeneration(topic);
+			await blocked.promise;
+			expect(await clientB.redis.zcard(clientB.key('alarm:{alarms}:due'))).toBe(1);
+			resume.resolve();
+			await clearing;
+			const next = await reservation;
+			expect(BigInt(next)).toBeGreaterThan(BigInt(previous));
+			expect(await storeB.set(topic, 2, null, next)).toBe(true);
+		} finally {
+			resume.resolve();
+			clientA.redis.orderedAlarmGenerationV3 = originalA;
+			clientB.redis.orderedAlarmGenerationV3 = originalB;
+		}
+	});
+	it('preserves the live namespace when a late clear validation fails', async () => {
+		const topic = 'valid-schedule';
+		const generation = await storeA.nextGeneration(topic);
+		await storeA.set(topic, 1, null, generation);
+		const key = name => clientA.key('alarm:{alarms}:' + name);
+		await clientA.redis.hset(key('current'), 'orphan', '7');
+		await expect(storeA.clear()).rejects.toThrow(/inconsistent generation/);
+		expect(await storeB.get(topic)).toMatchObject({ topic, generation });
+		expect(await clientA.redis.exists(key('clear-lock'), key('clear-reserved'), key('clear-committed'))).toBe(0);
+	});
 	it('orders execution ids by topic bytes even when topics contain NUL', async () => {
 		const accented = 'a' + String.fromCharCode(0xe9);
 		for (const topic of ['ab', 'a\0b', 'a', 'a\0', accented]) {

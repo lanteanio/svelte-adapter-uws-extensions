@@ -370,7 +370,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 				pairOk &&= members.every(member => fields.has(member));
 				if (family === 'alarms') {
 					const authority = [];
-					for (const role of ['reserved', 'committed', 'current']) {
+					for (const role of ['reserved', 'committed', 'current', 'floors']) {
 						const key = roles[role], values = new Map();
 						if (key) {
 							alarmOk &&= await read('pttl', key) === -1;
@@ -385,7 +385,13 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 						}
 						authority.push(values);
 					}
-					const [reserved, committed, current] = authority;
+					const [reserved, committed, current, floors] = authority;
+					alarmOk &&= !roles['clear-lock'] && !roles['clear-reserved'] && !roles['clear-committed'];
+					for (const [bucket, watermark] of floors) {
+						const n = Number(bucket);
+						alarmOk &&= Number.isInteger(n) && n >= 0 && n < 256 && String(n) === bucket
+							&& generation(watermark) && BigInt(watermark) < 4611686018427387904n;
+					}
 					alarmOk &&= reserved.size === committed.size && current.size === members.length;
 					for (const [topic, value] of reserved) {
 						const watermark = committed.get(topic);
@@ -395,7 +401,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
 						const value = current.get(topic);
 						alarmOk &&= generation(value) && value === committed.get(topic) && reserved.has(topic);
 					}
-					executionOk &&= await verifyAlarmExecutions(roles, { committed, current }, config, read);
+					executionOk &&= await verifyAlarmExecutions(roles, { committed, current, floors }, config, read);
 				}
 				if (family === 'dead-letter' && (roles.sequence || hashCount)) {
 					const seq = roles.sequence ? await read('get', roles.sequence) : null;
@@ -450,7 +456,7 @@ export async function verifyRedis(redis, config, remaining = () => {}) {
  * generation, so one left behind by a cancelled or replaced schedule is inert:
  * a committed generation is never scheduled again by `set`.
  */
-async function verifyAlarmExecutions(roles, { committed, current }, config, read) {
+async function verifyAlarmExecutions(roles, { committed, current, floors }, config, read) {
 	let ok = true;
 	const records = roles.executions, order = roles['execution-order'], attempts = roles.attempt;
 	for (const key of [records, order, attempts]) if (key) ok &&= await read('pttl', key) === -1;
@@ -466,11 +472,19 @@ async function verifyAlarmExecutions(roles, { committed, current }, config, read
 			let record = null;
 			try { record = JSON.parse(values[index]); } catch { /* reported below */ }
 			const failed = record?.status === 'failed';
+			let bucket = 0;
+			if (typeof record?.topic === 'string') {
+				for (const byte of Buffer.from(record.topic)) bucket = (bucket * 33 + byte) % 256;
+			}
+			const watermark = committed.get(record?.topic);
+			const retired = floors.get(String(bucket));
 			ok &&= Boolean(record) && typeof record.topic === 'string' && generation(record.generation)
 				&& id === record.topic.replaceAll('\0', '\0\x01') + '\0\0' + record.generation
 				&& attempt(record.attempt) && typeof record.claimedAt === 'string' && Number.isFinite(Number(record.claimedAt))
 				&& (failed ? record.errorClass === 'handler' && Number.isFinite(Number(record.failedAt)) : record.status === 'claimed' && record.failedAt === undefined && record.errorClass === undefined)
-				&& generation(committed.get(record.topic), true) && BigInt(record.generation) <= BigInt(committed.get(record.topic));
+				&& (watermark !== undefined
+					? generation(watermark, true) && BigInt(record.generation) <= BigInt(watermark)
+					: generation(retired) && BigInt(record.generation) < BigInt(retired));
 		});
 	}
 	if (attempts) {
