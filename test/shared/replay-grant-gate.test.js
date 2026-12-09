@@ -192,6 +192,40 @@ describe.each(STORES)('direct replay admission on $name', ({ make }) => {
 	});
 });
 
+it('retains accepted slots through storage and bounds the request id on terminal frames', async () => {
+	const client = mockPgClient(), platform = mockPlatform(), ws = subscribedWs('room');
+	const store = createPgReplay(client, { cleanupInterval: 0 });
+	const gate = Promise.withResolvers(), allReading = Promise.withResolvers();
+	const original = client.query.bind(client);
+	let reads = 0;
+	await store.publish(platform, 'room', 'msg', 1);
+	client.query = async (statement, ...args) => {
+		if (statement?.text?.includes('SELECT c.current_seq')) {
+			if (++reads === 64) allReading.resolve();
+			await gate.promise;
+		}
+		return original(statement, ...args);
+	};
+	const boundary = '??'.repeat(128);
+	const ids = [boundary, boundary + 'x', ...Array.from({ length: 62 }, (_, i) => i)];
+	const pending = ids.map(id => store.replay(ws, 'room', 0, platform, id));
+	try {
+		await allReading.promise;
+		await store.replay(ws, 'room', 0, platform, 'extra');
+		expect(reads).toBe(64);
+		expect(platform.sent.map(frame => frame.data)).toEqual([{ code: 'RATE_LIMITED', reqId: 'extra' }]);
+	} finally {
+		gate.resolve();
+		await Promise.all(pending);
+		store.destroy();
+	}
+	const endIds = platform.sent.filter(frame => frame.event === 'end').map(frame => frame.data?.reqId);
+	expect(endIds).toHaveLength(64);
+	expect(endIds).toContain(boundary);
+	expect(endIds.filter(id => id === undefined)).toHaveLength(1);
+	expect(endIds).not.toContain(boundary + 'x');
+});
+
 describeUWS('replay reads only what the connection holds under the wire-subscribe gate', () => {
 	for (const backend of STORES) {
 		describe(backend.name, () => {
