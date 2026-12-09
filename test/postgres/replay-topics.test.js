@@ -16,7 +16,7 @@ beforeEach(() => {
 	clock = 1_700_000_000_000;
 	ticks = [];
 	setRuntimeEnv({
-		clock: { now: () => clock, wallEpoch: () => clock },
+		clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock },
 		rng: { float: () => 1 },
 		timers: { set(cb, ms) { const handle = { cb, ms }; ticks.push(handle); return handle; }, clear() {} }
 	});
