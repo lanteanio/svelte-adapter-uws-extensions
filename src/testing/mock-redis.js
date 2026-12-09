@@ -976,28 +976,6 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const h = hashes.get(key);
 				return h ? [...h.keys()] : [];
 			},
-			hrandfield(key, count, withValues) {
-				pruneExpiredFields(key);
-				const hash = hashes.get(key);
-				const fields = hash ? [...hash.keys()] : [];
-				if (count === undefined) return fields.length ? fields[randomU32() % fields.length] : null;
-				const n = Number(count);
-				if (!Number.isSafeInteger(n)) throw new Error('ERR value is not an integer or out of range');
-				if (withValues !== undefined && String(withValues).toUpperCase() !== 'WITHVALUES') throw new Error('ERR syntax error');
-				const result = [];
-				const samples = n < 0 ? Math.abs(n) : Math.min(n, fields.length);
-				for (let i = 0; i < samples && fields.length; i++) {
-					const j = randomU32() % fields.length;
-					const field = fields[j];
-					result.push(field);
-					if (withValues !== undefined) result.push(hash.get(field));
-					if (n > 0) {
-						fields[j] = fields[fields.length - 1];
-						fields.pop();
-					}
-				}
-				return result;
-			},
 			hincrby(key, field, delta) {
 				const fs = String(field);
 				pruneExpiredFields(key, [fs]);

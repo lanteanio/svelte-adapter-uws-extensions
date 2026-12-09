@@ -48,7 +48,7 @@ it('executes the ownership cleanup and both lease guards from their actual Lua',
 		await redis.hset('index', '@unarmed', '1', '@expires', '10000', 'owner', 'uprimary', 'stale', 'aother');
 		await redis.hpexpire('index', 1, 'FIELDS', 1, 'stale');
 		time += 2;
-		const ownership = mutant ? OWNERSHIP_SCRIPT.replace("redis.pcall('HRANDFIELD', key, 3)", "{ err = 'unknown command' }") : OWNERSHIP_SCRIPT;
+		const ownership = mutant ? OWNERSHIP_SCRIPT.replace("return fields.err ~= nil or #fields > 2", "return count > 2") : OWNERSHIP_SCRIPT;
 		expect(await redis.eval(ownership, 1, 'index', 'drop', 'owner', 'primary')).toBe(1);
 		expect(await redis.exists('index')).toBe(mutant ? 1 : 0);
 		await redis.set('lease', 'winner', 'PX', 10);
@@ -57,6 +57,25 @@ it('executes the ownership cleanup and both lease guards from their actual Lua',
 		expect(await redis.pttl('lease')).toBe(mutant ? 1000 : 10);
 		expect(await redis.eval(guard(LEASE_RELEASE_SCRIPT), 1, 'lease', 'stale')).toBe(mutant ? 1 : 0);
 		expect(await redis.get('lease')).toBe(mutant ? null : 'winner');
+	}
+});
+
+it('examines up to 32 physical ownership fields and defers larger hashes to their deadline', async () => {
+	let time = 100;
+	setRuntimeEnv({ clock: { wallEpoch: () => time } }, { force: true });
+	const extended = OWNERSHIP_SCRIPT.replace('if count > 32 then return true end', 'if count > 33 then return true end');
+	expect(extended).not.toBe(OWNERSHIP_SCRIPT);
+	for (const [script, threshold] of [[OWNERSHIP_SCRIPT, 32], [extended, 33]]) {
+		for (const count of [32, 33, 34]) {
+			const { redis } = mockRedisClient();
+			const stale = Array.from({ length: count - 2 }, (_, i) => 'expired-' + i);
+			await redis.hset('index', '@unarmed', '1', '@expires', '10000', 'owner', 'uprimary', ...stale.flatMap(field => [field, 'aold']));
+			await redis.hpexpire('index', 1, 'FIELDS', stale.length, ...stale);
+			time += 2;
+			expect(await redis.eval(script, 1, 'index', 'drop', 'owner', 'primary')).toBe(1);
+			expect(await redis.exists('index')).toBe(count > threshold ? 1 : 0);
+			if (count > threshold) expect(await redis.pttl('index')).toBe(10000 - time);
+		}
 	}
 });
 
