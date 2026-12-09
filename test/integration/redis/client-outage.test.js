@@ -162,7 +162,7 @@ async function proxyClient(options = {}, key) {
 	});
 	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 	const client = createRedisClient({ url: 'redis://127.0.0.1:' + server.address().port, autoShutdown: false, options });
-	return { admin, client, gate,
+	return { admin, client, gate, source,
 		unblock() { gate.outbound = false; for (const [socket, data] of buffered.splice(0)) if (!socket.destroyed) socket.write(data); },
 		async close() { client.redis.disconnect(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); await admin.quit(); }
 	};
@@ -301,7 +301,8 @@ it('settles a handshake publish according to whether the driver already wrote it
 	const key = 'inttest-outage:handshake-written';
 	const fixture = await proxyClient({ lazyConnect: true, disableClientInfo: true, retryStrategy: () => 50 }, key);
 	const { client, admin, gate } = fixture;
-	const subscriber = admin.duplicate();
+	// Cluster PUBLISH counts only subscribers connected to the issuing node.
+	const subscriber = client.duplicate({ host: fixture.source.host, port: fixture.source.port, lazyConnect: false });
 	const received = [];
 	try {
 		await admin.redis.del(key);
