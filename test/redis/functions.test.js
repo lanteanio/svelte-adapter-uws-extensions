@@ -169,6 +169,17 @@ describe('redis function library', () => {
 		await expect(lib.load()).rejects.toThrow('no known masters');
 		await expect(lib.delete()).rejects.toThrow('no known masters');
 	});
+	it('preserves the original call error when restoring the library fails', async () => {
+		const lib = createFunctionLibrary(client, SAMPLE_LIB);
+		await lib.load();
+		const failure = new Error('ERR Function not found');
+		const call = vi.spyOn(client.redis, 'fcall').mockRejectedValue(failure);
+		const load = vi.spyOn(client.redis, 'function').mockRejectedValue(new Error('installation refused'));
+		await expect(lib.call('cleanup')).rejects.toBe(failure);
+		expect(call).toHaveBeenCalledTimes(1);
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
 	it('restores a lost library after a failed call and leaves intentional deletion in place', async () => {
 		const lib = createFunctionLibrary(client, SAMPLE_LIB);
 		await lib.load();

@@ -185,7 +185,7 @@ export function createFunctionLibrary(client, code, options = {}) {
 					try { return await client.redis.fcall(funcName, keys.length, ...keys, ...args); }
 					catch (error) {
 						if (error?.message === 'ERR Function not found' || error?.message === 'ERR Function not found: ' + funcName) {
-							await restoreMissing();
+							try { await restoreMissing(); } catch { /* an explicit load() can report the installation failure */ }
 						}
 						// A function can return this error after writing. Preserve the
 						// original failure and never automatically replay FCALL.
