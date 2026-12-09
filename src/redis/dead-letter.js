@@ -72,14 +72,14 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
-import { needsClusterTag } from '../shared/cluster.js';
+import { execMultiSlot, firstCommandError, needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { createHash } from 'node:crypto';
 import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, PRUNE_PAGES, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
 import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
 import { withBreaker } from '../shared/breaker.js';
-import { evalCached } from '../shared/eval-cached.js';
+import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { sampleRedisBackgroundQueue } from '../shared/background-queue.js';
@@ -451,7 +451,7 @@ export function createDeadLetter(client, options = {}) {
 		return topic.startsWith(TENANT_TOPIC_NS) ? scope : null;
 	}
 	async function serverTime() {
-		const t = await redis.time();
+		const t = await evalCached(redis, "return redis.call('TIME')", 1, orderKey);
 		return Number(t[0]) * 1000 + Math.floor(Number(t[1]) / 1000);
 	}
 
@@ -488,15 +488,20 @@ export function createDeadLetter(client, options = {}) {
 		let cursor = '0';
 		do {
 			const [next, entries] = await withBreaker(b, () => redis.zscan(orderKey, cursor, 'COUNT', PREPARE_BATCH));
-			for (let i = 0; i < entries.length; i += 2) {
-				const id = entries[i];
-				if (await withBreaker(b, () => redis.hexists(keys[12], id))) continue;
-				const json = await withBreaker(b, () => redis.hget(recsKey, id));
-				// A record that does not parse has no topic. It joins the global
-				// order only, so the index stays complete, and reads skip it as
-				// they skip it in get(), list() and summary().
-				const topic = pageTopic(parseRecord(id, json)?.topic);
-				await withBreaker(b, () => evalCached(redis, BACKFILL_PAGE, keys.length, ...keys, id, topic, generation));
+			for (let i = 0; i < entries.length; i += PREPARE_BATCH * 2) {
+				const ids = entries.slice(i, i + PREPARE_BATCH * 2).filter((_, j) => j % 2 === 0);
+				const indexed = await withBreaker(b, () => redis.hmget(keys[12], ...ids));
+				const missing = ids.filter((_, j) => indexed[j] == null);
+				if (!missing.length) continue;
+				const jsons = await withBreaker(b, () => redis.hmget(recsKey, ...missing));
+				const command = evalCachedName(redis, BACKFILL_PAGE);
+				await withBreaker(b, async () => {
+					const results = await execMultiSlot(redis, missing.map((id, j) => [
+						command, keys.length, ...keys, id, pageTopic(parseRecord(id, jsons[j])?.topic), generation
+					]));
+					const error = firstCommandError(results);
+					if (error) throw error;
+				});
 			}
 			cursor = String(next);
 		} while (cursor !== '0');
@@ -711,14 +716,25 @@ export function createDeadLetter(client, options = {}) {
 			const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 100;
 			// Newest-first by failedAt via the order set, then hydrate from the hash.
 			const cutoff = await readCutoff();
-			const ids = await withBreaker(b, () => redis.zrevrange(orderKey, 0, -1));
-			if (!ids || ids.length === 0) return [];
-			const jsons = await withBreaker(b, () => redis.hmget(recsKey, ...ids));
 			const out = [];
-			for (let i = 0; i < ids.length && out.length < limit; i++) {
-				const rec = parseRecord(ids[i], jsons[i]);
-				if (!live(rec, cutoff)) continue;
-				if (filter.topic === undefined || rec.topic === filter.topic) out.push(rec);
+			const seen = new Set();
+			let batchSize = Math.min(PREPARE_BATCH, limit);
+			let end = Infinity;
+			for (let offset = 0; offset < end;) {
+				const ids = await withBreaker(b, () => redis.zrevrange(orderKey, offset, offset + batchSize - 1));
+				if (!ids.length) break;
+				const jsons = await withBreaker(b, () => redis.hmget(recsKey, ...ids));
+				for (let i = 0; i < ids.length; i++) {
+					const rec = parseRecord(ids[i], jsons[i]);
+					if (!live(rec, cutoff) || seen.has(ids[i]) || (filter.topic !== undefined && rec.topic !== filter.topic)) continue;
+					seen.add(ids[i]);
+					out.push(rec);
+					if (out.length === limit) return out;
+				}
+				if (ids.length < batchSize) break;
+				offset += ids.length;
+				batchSize = PREPARE_BATCH;
+				if (end === Infinity) end = await withBreaker(b, () => redis.zcard(orderKey));
 			}
 			return out;
 		},

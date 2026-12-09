@@ -1,4 +1,4 @@
-import { isCluster } from './cluster.js';
+import { execMultiSlot, firstCommandError, isCluster } from './cluster.js';
 import { ConnectionError } from './errors.js';
 
 /** Escape a literal key component for Redis SCAN MATCH. */
@@ -83,6 +83,19 @@ export async function scanEach(redis, pattern, onKeys) {
 	}
 }
 
+async function unlinkBatch(node, keys, cluster) {
+	if (!cluster) {
+		await node.unlink(...keys);
+		return;
+	}
+	// Each command addresses one slot. Queue the batch on the master that
+	// supplied the SCAN cursor and surface individual Redis errors.
+	const replies = await execMultiSlot(node, keys.map(key => ['unlink', key]));
+	if (!replies || replies.length !== keys.length) throw new ConnectionError('redis', 'missing UNLINK pipeline replies');
+	const error = firstCommandError(replies);
+	if (error) throw error;
+}
+
 /**
  * SCAN with COUNT 100 across the keyspace and UNLINK every match.
  * Used by `clear()` admin methods to delete all keys for a given pattern
@@ -122,15 +135,7 @@ export async function scanAndUnlink(redis, pattern) {
 					return key.slice(nodePrefix.length);
 				});
 			}
-			if (cluster) {
-				// Cluster: UNLINK is multi-key and rejects with CROSSSLOT if the
-				// batch spans hash slots. Per-key UNLINK is slower but correct.
-				// `clear()` is an admin / test-reset operation, not on the hot
-				// path, so the throughput delta does not matter.
-				for (const key of keys) await node.unlink(key);
-			} else {
-				await node.unlink(...keys);
-			}
+			await unlinkBatch(node, keys, cluster);
 		});
 	}
 }
@@ -167,11 +172,7 @@ export async function scanUnlinkExcept(redis, pattern, keep, onKept) {
 		await scanNodeBatches(node, pattern, async (keys) => {
 			const drop = keys.filter((key) => !keep(key));
 			if (drop.length === 0) return;
-			if (cluster) {
-				for (const key of drop) await node.unlink(key);
-			} else {
-				await node.unlink(...drop);
-			}
+			await unlinkBatch(node, drop, cluster);
 		});
 	}
 }

@@ -2,6 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { scanAndUnlink, scanUnlinkExcept } from '../../src/shared/redis-scan.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 
+function unlinkPipeline() {
+	const node = this;
+	const keys = [];
+	return {
+		unlink(key) { keys.push(key); },
+		exec() { return Promise.all(keys.map(async key => [null, await node.unlink(key)])); }
+	};
+}
+
 describe('scanAndUnlink', () => {
 	describe('standalone path', () => {
 		it('removes every key matching the pattern via batched UNLINK', async () => {
@@ -69,6 +78,7 @@ describe('scanAndUnlink', () => {
 						}
 						return deleted;
 					},
+					pipeline: unlinkPipeline,
 					_store: store,
 					_calls: calls
 				};
@@ -222,6 +232,7 @@ describe('scanUnlinkExcept', () => {
 						for (const k of keys) if (store.delete(k)) deleted++;
 						return deleted;
 					},
+					pipeline: unlinkPipeline,
 					_store: store,
 					_calls: calls
 				};
