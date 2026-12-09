@@ -75,6 +75,14 @@ const RECONCILE_RETRY_MAX_MS = 30000;
 // outstanding command absorbs the reply. Inspect that local state off the
 // message path; no additional Redis commands or public options are needed.
 const SHARD_STATE_CHECK_MS = 1000;
+const SHARD_STATE_SLICE = 2048;
+
+// Upper bound on how long a queued relay batch waits before expiring as lost.
+const MAX_PENDING_RELAY_MS = 5000;
+
+// Bounds for shard subscription batching and concurrent slot reconciliations.
+const MAX_SHARD_SUB_CHUNK = 512;
+const MAX_SHARD_SUB_CONCURRENCY = 64;
 
 // With a breaker, the bus publishes `degraded` / `recovered` on this topic,
 // the pub/sub bus's default systemChannel, and peers exchange refetch
@@ -359,8 +367,13 @@ export function createShardedBus(client, options = {}) {
 	// choice the 0.5.7 cursor always-tick rewrite locked in.
 	const relayQueue = createRelayQueue({
 		submit: flushRelay, metrics: m, prefix: 'sharded_pubsub', maxEnvelopeBytes: validator.maxBytes,
+		maxPendingMs: MAX_PENDING_RELAY_MS,
+		expired: (batch) => {
+			const submitted = gapNotices.generation;
+			for (let i = 0; i < batch.length; i++) gapNotices.lostOutbound(batch[i].topics, submitted);
+		},
 		dropped: (reason, envelopes, messages) => {
-			if (reason === 'queue_full') hints?.lostOutbound();
+			if (reason === 'queue_full' || reason === 'expired') hints?.lostOutbound();
 			relayMetrics?.dropped(reason, envelopes, messages);
 		},
 		overflow: attributes => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RELAY_BURST, { attributes })
@@ -880,6 +893,15 @@ export function createShardedBus(client, options = {}) {
 				s.on('smessage', (ch, message) => {
 					if (subByNodeId.get(id) === s) handleSMessage(ch, message);
 				});
+				s.on('sunsubscribe', (ch) => {
+					if (subByNodeId.get(id) !== s || typeof ch !== 'string') return;
+					if (channelNode.get(ch) === id && subscribedChannels.has(ch)) {
+						channelNode.delete(ch);
+						topologyDirty = true;
+						refreshSlotMap();
+						scheduleReconcile();
+					}
+				});
 				// ioredis gives cluster node connections no retry strategy and a
 				// duplicate inherits it, so this connection never reconnects: one
 				// the master drops ends for good.
@@ -977,24 +999,50 @@ export function createShardedBus(client, options = {}) {
 		return Promise.race([promise, timeout]).finally(() => clearTimer(timer));
 	}
 
-	// Subscribe one channel on the master that currently owns its slot, recording
-	// the owner so a later reshard can be detected and reconciled. A stale cache
-	// would resolve the old owner, where ssubscribe hangs, so a timeout triggers
-	// one topology refresh + retry on the true owner.
-	async function subscribeChannelOnOwner(channel, admissionOwnsCleanup = false) {
+	/** Group channels by CRC16 slot, splitting large same-slot groups into bounded chunks. */
+	function groupChannelsBySlot(channels) {
+		/** @type {Map<number, string[]>} */
+		const bySlot = new Map();
+		for (const channel of channels) {
+			const slot = keySlot(channel);
+			let list = bySlot.get(slot);
+			if (!list) {
+				list = [];
+				bySlot.set(slot, list);
+			}
+			list.push(channel);
+		}
+		/** @type {Array<{ slot: number, channels: string[] }>} */
+		const groups = [];
+		for (const [slot, list] of bySlot) {
+			for (let i = 0; i < list.length; i += MAX_SHARD_SUB_CHUNK) {
+				groups.push({ slot, channels: list.slice(i, i + MAX_SHARD_SUB_CHUNK) });
+			}
+		}
+		return groups;
+	}
+
+	/** Run async work over `items` with at most `concurrency` in flight. */
+	async function runBounded(items, concurrency, fn) {
+		let next = 0;
+		const workers = Math.min(concurrency, items.length);
+		await Promise.all(Array.from({ length: workers }, async () => {
+			while (next < items.length) {
+				const idx = next++;
+				await fn(items[idx]);
+			}
+		}));
+	}
+
+	// Subscribe one or more same-slot channels on the master that currently owns
+	// their slot, recording the owner so a later reshard can be detected and
+	// reconciled. A stale cache would resolve the old owner, where ssubscribe
+	// hangs, so a timeout triggers one topology refresh + retry on the true owner.
+	async function subscribeSlotBatchOnOwner(slot, channels, admissionOwnsCleanup = false) {
 		const generation = subGeneration;
-		const slot = keySlot(channel);
-		// If a reshard was signaled, the cached owner map may be stale and an
-		// ssubscribe on the old owner would hang, so refresh before resolving.
-		// Each wait below can outlive a close; stop there rather than resolve an
-		// owner from a cleared slot map.
 		if (topologyDirty) await subRefreshTopology();
 		if (generation !== subGeneration) return;
 		let ownerId = ownerIdForSlot(slot);
-		// No owner in the map, or an owner whose connection ended since the map
-		// was read: a refresh resolves the owner and opens its connection. One
-		// that was already past this master when its connection ended does not
-		// reopen it, so a second one runs.
 		for (let attempt = 0; attempt < 2 && (ownerId === null || !subByNodeId.has(ownerId)); attempt++) {
 			await subRefreshTopology();
 			if (generation !== subGeneration) return;
@@ -1003,7 +1051,7 @@ export function createShardedBus(client, options = {}) {
 		let conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 		if (!conn) throw noOwner(slot);
 		try {
-			await withSubTimeout(conn.ssubscribe(channel), 'ssubscribe on slot ' + slot);
+			await withSubTimeout(conn.ssubscribe(...channels), 'ssubscribe on slot ' + slot);
 		} catch {
 			if (generation !== subGeneration) return;
 			await subRefreshTopology();
@@ -1011,27 +1059,20 @@ export function createShardedBus(client, options = {}) {
 			ownerId = ownerIdForSlot(slot);
 			conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 			if (!conn) throw noOwner(slot);
-			await withSubTimeout(conn.ssubscribe(channel), 'ssubscribe on slot ' + slot + ' (retry)');
+			await withSubTimeout(conn.ssubscribe(...channels), 'ssubscribe on slot ' + slot + ' (retry)');
 		}
-		// The bus closed while the subscribe was in flight: its connections are
-		// already quit.
 		if (generation !== subGeneration) return;
-		// A reply queued before the connection ended cannot confirm its
-		// replacement. An admission prunes a channel left without an owner
-		// connection itself; a reconciliation has to count it as failed, or
-		// nothing would subscribe it again.
 		if (subByNodeId.get(ownerId) !== conn) {
 			if (admissionOwnsCleanup) return;
 			throw operationError('SHARDED_OWNER_CLOSED', 'sharded bus: the connection to the owner of slot ' + slot + ' ended during ssubscribe');
 		}
-		// A reconcile retry can outlive the last unfollow. Shared admissions
-		// instead retain every physical subscription until all channels settle:
-		// another follower can arrive while a different channel is still pending.
-		if (!admissionOwnsCleanup && !channelRefcounts.has(channel)) {
-			withSubTimeout(conn.sunsubscribe(channel), 'sunsubscribe on slot ' + slot).catch(() => {});
-			return;
+		for (const channel of channels) {
+			if (!admissionOwnsCleanup && !channelRefcounts.has(channel)) {
+				withSubTimeout(conn.sunsubscribe(channel), 'sunsubscribe on slot ' + slot).catch(() => {});
+				continue;
+			}
+			channelNode.set(channel, ownerId);
 		}
-		channelNode.set(channel, ownerId);
 	}
 
 	// Re-establish every wanted channel on its current owner. A slot migration
@@ -1062,25 +1103,36 @@ export function createShardedBus(client, options = {}) {
 		// What peers published on a moved channel until it is subscribed again
 		// never arrives.
 		if (moved.length > 0) hints?.restoreStarted();
-		// Re-subscribe the moved channels in parallel for fast recovery; the
-		// topology was refreshed above, so none resolves a stale owner. One
-		// failure does not abort the rest.
+		// Re-subscribe moved channels grouped by slot with bounded concurrency
+		// so large reshard events cannot flood client or server command queues.
 		let restored = 0;
 		let failed = 0;
 		let first = null;
-		await Promise.all(moved.map((channel) =>
-			subscribeChannelOnOwner(channel).then(
-				() => {
+		async function reconcileSlice(slot, slice) {
+			if (generation !== subGeneration) return;
+			const wanted = slice.filter((channel) => subscribedChannels.has(channel));
+			if (wanted.length === 0) return;
+			try {
+				await subscribeSlotBatchOnOwner(slot, wanted);
+				if (generation !== subGeneration) return;
+				for (const channel of wanted) {
 					mResubscribes?.inc();
 					gapChannels.add(channel);
 					restored++;
-				},
-				(err) => {
-					failed++;
-					first ??= { err, channel };
 				}
-			)
-		));
+			} catch (err) {
+				if (generation !== subGeneration) return;
+				if (wanted.length === 1) {
+					failed++;
+					first ??= { err, channel: wanted[0] };
+					return;
+				}
+				const mid = wanted.length >> 1;
+				await reconcileSlice(slot, wanted.slice(0, mid));
+				await reconcileSlice(slot, wanted.slice(mid));
+			}
+		}
+		await runBounded(groupChannelsBySlot(moved), MAX_SHARD_SUB_CONCURRENCY, ({ slot, channels }) => reconcileSlice(slot, channels));
 		// A close during the reconciliation ends it; nothing is left to report,
 		// and the report latches belong to whatever bus is active now.
 		if (generation !== subGeneration) return true;
@@ -1133,29 +1185,85 @@ export function createShardedBus(client, options = {}) {
 		if (reconcileTimer.unref) reconcileTimer.unref();
 	}
 
+	/** @type {IterableIterator<[string, string]> | null} */
+	let shardStateCursor = null;
+	/** @type {(() => void) | null} */
+	let detachClusterEvents = null;
+
 	function watchShardState(generation) {
 		if (!subOpen || generation !== subGeneration || shardStateTimer !== null) return;
 		function tick() {
 			if (!subOpen || generation !== subGeneration) return;
 			shardStateTimer = null;
-			// Each confirmed channel is visited once, bounded by the topic cap.
-			// Snapshot each node's local set once rather than per channel.
-			const reported = new Map();
-			for (const [id, conn] of subByNodeId) {
-				if (conn.status !== 'ready' || !conn.condition) continue;
-				const state = conn.condition.subscriber;
-				if (state === false) reported.set(id, new Set());
-				else if (typeof state?.channels === 'function') reported.set(id, new Set(state.channels('ssubscribe')));
-			}
-			let lost = false;
-			for (const [channel, id] of channelNode) {
-				if (!subscribedChannels.has(channel) || !reported.has(id) || reported.get(id).has(channel)) continue;
-				channelNode.delete(channel);
-				lost = true;
-			}
-			if (lost) {
-				refreshSlotMap();
-				scheduleReconcile();
+			if (channelNode.size === 0) {
+				shardStateCursor = null;
+			} else {
+				// Prefer direct O(1) lookups against ioredis's internal subscription map
+				// to avoid allocating an Array+Set per node on every tick; fall back to
+				// channels('ssubscribe') only for mock/custom condition objects.
+				/** @type {Map<string, { kind: 'empty' } | { kind: 'obj', map: Record<string, unknown> } | { kind: 'set', set: Set<string> }>} */
+				const reported = new Map();
+				let anyEmpty = false;
+				for (const [id, conn] of subByNodeId) {
+					if (conn.status !== 'ready' || !conn.condition) continue;
+					const state = conn.condition.subscriber;
+					if (state === false) {
+						reported.set(id, { kind: 'empty' });
+						anyEmpty = true;
+					} else if (state && typeof state === 'object' && state.set && typeof state.set.ssubscribe === 'object' && state.set.ssubscribe !== null) {
+						reported.set(id, { kind: 'obj', map: state.set.ssubscribe });
+					} else if (typeof state?.channels === 'function') {
+						reported.set(id, { kind: 'set', set: new Set(state.channels('ssubscribe')) });
+					}
+				}
+				let lost = false;
+				if (anyEmpty) {
+					for (const [channel, id] of channelNode) {
+						if (!subscribedChannels.has(channel)) continue;
+						const entry = reported.get(id);
+						if (!entry) continue;
+						const present = entry.kind === 'obj'
+							? Object.hasOwn(entry.map, channel)
+							: entry.kind === 'set' && entry.set.has(channel);
+						if (!present) {
+							channelNode.delete(channel);
+							lost = true;
+						}
+					}
+					shardStateCursor = null;
+				} else if (reported.size > 0) {
+					if (shardStateCursor === null) shardStateCursor = channelNode.entries();
+					let checked = 0;
+					while (checked < SHARD_STATE_SLICE) {
+						let step = shardStateCursor.next();
+						if (step.done) {
+							if (checked === 0 && channelNode.size > 0) {
+								shardStateCursor = channelNode.entries();
+								step = shardStateCursor.next();
+								if (step.done) { shardStateCursor = null; break; }
+							} else {
+								shardStateCursor = null;
+								break;
+							}
+						}
+						checked++;
+						const [channel, id] = step.value;
+						if (!subscribedChannels.has(channel)) continue;
+						const entry = reported.get(id);
+						if (!entry) continue;
+						const present = entry.kind === 'obj'
+							? Object.hasOwn(entry.map, channel)
+							: entry.set.has(channel);
+						if (!present) {
+							channelNode.delete(channel);
+							lost = true;
+						}
+					}
+				}
+				if (lost) {
+					refreshSlotMap();
+					scheduleReconcile();
+				}
 			}
 			shardStateTimer = setTimer(tick, SHARD_STATE_CHECK_MS);
 			shardStateTimer.unref?.();
@@ -1170,6 +1278,26 @@ export function createShardedBus(client, options = {}) {
 		const generation = subGeneration;
 		if (isCluster(client.redis)) {
 			if (subLiveness === null) subLiveness = watchLiveness('sharded-pubsub', () => subByNodeId.values(), closeConnection, { identify: (s) => subIdOf.get(s) });
+			if (detachClusterEvents === null && typeof client.redis.on === 'function') {
+				const onTopologyChange = () => {
+					if (!subOpen || generation !== subGeneration) return;
+					topologyDirty = true;
+					scheduleReconcile();
+				};
+				client.redis.on('-node', onTopologyChange);
+				client.redis.on('+node', onTopologyChange);
+				client.redis.on('node error', onTopologyChange);
+				detachClusterEvents = () => {
+					const remove = typeof client.redis.off === 'function'
+						? client.redis.off.bind(client.redis)
+						: (typeof client.redis.removeListener === 'function' ? client.redis.removeListener.bind(client.redis) : null);
+					if (remove) {
+						remove('-node', onTopologyChange);
+						remove('+node', onTopologyChange);
+						remove('node error', onTopologyChange);
+					}
+				};
+			}
 			await subRefreshTopology();
 			// A deactivate() during the refresh closed what this opened.
 			if (generation !== subGeneration) return;
@@ -1198,17 +1326,29 @@ export function createShardedBus(client, options = {}) {
 
 	async function subSubscribe(channels) {
 		if (channels.length === 0) return;
+		const generation = subGeneration;
 		if (!isCluster(client.redis)) {
-			await subStandalone.ssubscribe(...channels);
+			const sub = subStandalone;
+			for (let i = 0; i < channels.length; i += MAX_SHARD_SUB_CHUNK) {
+				if (generation !== subGeneration || !sub) return;
+				await sub.ssubscribe(...channels.slice(i, i + MAX_SHARD_SUB_CHUNK));
+			}
 			return;
 		}
 		// On a cluster, SSUBSCRIBE requires every channel in one call to share a
 		// slot (same owning node is not enough), and node.ssubscribe only resolves
-		// on the slot's owning master (Cluster.ssubscribe hangs), so subscribe each
-		// channel individually on its owner.
-		const results = await Promise.allSettled(channels.map((ch) => subscribeChannelOnOwner(ch, true)));
-		const failed = results.find((result) => result.status === 'rejected');
-		if (failed) throw failed.reason;
+		// on the slot's owning master (Cluster.ssubscribe hangs). Group by slot
+		// and bound concurrent slot subscriptions.
+		let firstError = null;
+		await runBounded(groupChannelsBySlot(channels), MAX_SHARD_SUB_CONCURRENCY, async ({ slot, channels: batch }) => {
+			if (generation !== subGeneration || firstError !== null) return;
+			try {
+				await subscribeSlotBatchOnOwner(slot, batch, true);
+			} catch (err) {
+				if (generation === subGeneration && firstError === null) firstError = err;
+			}
+		});
+		if (generation === subGeneration && firstError !== null) throw firstError;
 	}
 
 	async function subUnsubscribe(channel) {
@@ -1229,6 +1369,11 @@ export function createShardedBus(client, options = {}) {
 		subOpen = false;
 		subGeneration++;
 		if (shardStateTimer !== null) { clearTimer(shardStateTimer); shardStateTimer = null; }
+		shardStateCursor = null;
+		if (detachClusterEvents !== null) {
+			detachClusterEvents();
+			detachClusterEvents = null;
+		}
 		topologyRefresh = null;
 		if (reconcileTimer !== null) {
 			clearTimer(reconcileTimer);
@@ -1374,17 +1519,19 @@ export function createShardedBus(client, options = {}) {
 	// Subscribe the health topic's shard channel, where peer requests arrive.
 	// Not part of the activation, which subscribes no channel of its own: a
 	// failure is reported once per streak and retried while the bus is active.
+	// Coordinates through pendingChannels so concurrent follow() calls on the
+	// same shard channel share one subscription attempt instead of racing.
 	function holdHealthChannel() {
 		healthRetry = null;
-		if (hintShard === null || !active || subscribedChannels.has(hintShard)) return;
-		const generation = subGeneration;
-		subSubscribe([hintShard]).then(() => {
-			if (generation !== subGeneration) return;
+		if (hintShard === null || !active) return;
+		if (subscribedChannels.has(hintShard)) {
 			healthRetryMs = 0;
 			healthFailing = false;
-			subscribedChannels.add(hintShard);
-		}, (err) => {
-			if (generation !== subGeneration) return;
+			return;
+		}
+		const generation = subGeneration;
+		const onFailure = (err) => {
+			if (generation !== subGeneration || !active) return;
 			if (!healthFailing) {
 				healthFailing = true;
 				// The channel is built from a topic; cut it should the error repeat it.
@@ -1397,7 +1544,39 @@ export function createShardedBus(client, options = {}) {
 			healthRetryMs = healthRetryMs === 0 ? RECONCILE_RETRY_FIRST_MS : Math.min(healthRetryMs * 2, RECONCILE_RETRY_MAX_MS);
 			healthRetry = setTimer(holdHealthChannel, healthRetryMs);
 			healthRetry.unref?.();
-		});
+		};
+		const existing = pendingChannels.get(hintShard);
+		if (existing) {
+			existing.then(() => {
+				if (generation !== subGeneration || !active) return;
+				if (subscribedChannels.has(hintShard)) {
+					healthRetryMs = 0;
+					healthFailing = false;
+				} else {
+					holdHealthChannel();
+				}
+			}, onFailure);
+			return;
+		}
+		const pending = (async () => {
+			try {
+				await subSubscribe([hintShard]);
+				if (generation !== subGeneration) throw operationError('BUS_DEACTIVATED', 'sharded bus: closed during health channel follow');
+				if (!isCluster(client.redis) || channelNode.has(hintShard)) {
+					subscribedChannels.add(hintShard);
+				} else {
+					throw operationError('SHARDED_OWNER_CLOSED', 'sharded bus: health channel owner closed during ssubscribe');
+				}
+			} finally {
+				if (pendingChannels.get(hintShard) === pending) pendingChannels.delete(hintShard);
+			}
+		})();
+		pendingChannels.set(hintShard, pending);
+		pending.then(() => {
+			if (generation !== subGeneration) return;
+			healthRetryMs = 0;
+			healthFailing = false;
+		}, onFailure);
 	}
 
 	function deactivatedError() {

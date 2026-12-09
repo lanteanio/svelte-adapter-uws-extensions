@@ -988,4 +988,115 @@ describe('createSmoothCluster degraded relay owner', () => {
 			b.destroy?.();
 		}
 	});
+
+	it('revalidates pubTarget when the pinned master is demoted or a topology event fires', async () => {
+		const client = mockRedisClient('smooth-demote:');
+		const master1 = client.redis.duplicate();
+		const master2 = client.redis.duplicate();
+		const published1 = [];
+		const published2 = [];
+		master1.publish = async (ch, msg) => { published1.push(msg); return 1; };
+		master2.publish = async (ch, msg) => { published2.push(msg); return 1; };
+		master1.cluster = async (cmd) => (cmd === 'MYID' ? 'm1' : []);
+		master2.cluster = async (cmd) => (cmd === 'MYID' ? 'm2' : []);
+
+		let activeMasters = [master1, master2];
+		let ownerId = 'm1';
+		client.redis.nodes = () => activeMasters;
+		client.redis.cluster = async () => [[0, 16383, ['127.0.0.1', 6379, ownerId]]];
+
+		const a = createSmoothCluster(client);
+		try {
+			a.relayCommand('__smooth:room:1', 'p1', a.instanceId, [{ id: 1 }]);
+			await settle();
+			expect(published1).toHaveLength(1);
+			expect(published2).toHaveLength(0);
+
+			// Demote master1 (PUBLISH would not reject, but master1 is no longer a master).
+			ownerId = 'm2';
+			activeMasters = [master2];
+			a.relayCommand('__smooth:room:1', 'p1', a.instanceId, [{ id: 2 }]);
+			await settle();
+			expect(published2).toHaveLength(1);
+
+			// Also test topology event invalidation while both masters remain listed.
+			activeMasters = [master1, master2];
+			ownerId = 'm1';
+			client.redis._listeners.get('-node')?.();
+			a.relayCommand('__smooth:room:1', 'p1', a.instanceId, [{ id: 3 }]);
+			await settle();
+			expect(published1).toHaveLength(2);
+		} finally {
+			a.destroy();
+		}
+	});
+
+	it('drops oversized outbound publish and publishFenced envelopes before reaching Redis and releases breaker probes', async () => {
+		const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
+		const client = mockRedisClient('smooth-oversize:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0, probeConcurrency: 1 });
+		const pubSpy = vi.spyOn(client.redis, 'publish');
+		const evalSpy = vi.spyOn(client.redis, 'eval');
+		const a = createSmoothCluster(client, { maxEnvelopeBytes: 256, breaker });
+		try {
+			const { epoch } = await a.acquireOwner('__smooth:room:1');
+			evalSpy.mockClear();
+			pubSpy.mockClear();
+			// Trip and move breaker into probing so an unreleased admission would block future calls.
+			breaker.failure(new Error('trip'));
+			await new Promise((r) => setTimeout(r, 10));
+			expect(breaker.state).toBe('probing');
+			const huge = 'x'.repeat(512);
+			a.relayCommand('__smooth:room:1', 'p1', a.instanceId, [{ data: huge }]);
+			a.relayBroadcast('__smooth:room:1', 'ev', { data: huge }, [], 1, epoch);
+			await settle();
+			expect(pubSpy).not.toHaveBeenCalled();
+			expect(evalSpy).not.toHaveBeenCalled();
+			// Probe slot must have been released so a normal command can still be admitted.
+			expect(() => breaker.guard()).not.toThrow();
+		} finally {
+			a.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('bounds total fencedLanes queued bytes globally across many topics during an outage', async () => {
+		const client = mockRedisClient('smooth-global-cap:');
+		const a = createSmoothCluster(client);
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			// Gate eval so in-flight fenced publishes stall while many topics queue.
+			let releaseEval;
+			const evalGate = new Promise((r) => { releaseEval = r; });
+			const origEval = client.redis.eval.bind(client.redis);
+			const origEvalsha = client.redis.evalsha.bind(client.redis);
+			const { epoch } = await a.acquireOwner('__smooth:t0');
+			let deliveredFrames = 0;
+			const block = async (fn, ...args) => {
+				await evalGate;
+				const result = await fn(...args);
+				deliveredFrames += Math.max(0, args.length - 5);
+				return result;
+			};
+			client.redis.eval = (...args) => block(origEval, ...args);
+			client.redis.evalsha = (...args) => block(origEvalsha, ...args);
+
+			// Queue 40 topics x 3 x 400 KB (~48 MB > 32 MB global cap).
+			const payload = 'a'.repeat(400 * 1024);
+			for (let t = 0; t < 40; t++) {
+				a.relayBroadcast('__smooth:t' + t, 'ev', payload, [], 1, epoch);
+				a.relayBroadcast('__smooth:t' + t, 'ev', payload, [], 2, epoch);
+				a.relayBroadcast('__smooth:t' + t, 'ev', payload, [], 3, epoch);
+			}
+			// Backlog warning must have fired due to the 32 MB global cap (each topic only has 3 batches < 64).
+			expect(warn).toHaveBeenCalledOnce();
+			releaseEval();
+			await settle();
+			// 32 MiB / 400 KiB = ~81 frames fit globally (far below 120).
+			expect(deliveredFrames).toBeLessThanOrEqual(82);
+		} finally {
+			warn.mockRestore();
+			a.destroy();
+		}
+	});
 });

@@ -49,9 +49,14 @@ const { ReplyError } = Redis;
 const KINDS = Object.freeze([
 	Object.freeze({ name: 'subscribe', undo: 'unsubscribe', batch: true }),
 	Object.freeze({ name: 'psubscribe', undo: 'punsubscribe', batch: true }),
-	// Restored one channel per command, as ioredis does.
-	Object.freeze({ name: 'ssubscribe', undo: 'sunsubscribe', batch: false })
+	// Standalone Redis accepts multiple channels per SSUBSCRIBE; Cluster excludes
+	// ssubscribe via CLUSTER_KINDS and manages shard subscriptions per slot owner.
+	Object.freeze({ name: 'ssubscribe', undo: 'sunsubscribe', batch: true })
 ]);
+
+// Upper bound per batched restore command so reconnects with many channels do
+// not exceed server or client command limits.
+const RESTORE_CHUNK_SIZE = 512;
 
 // A shard channel lives on the node owning its slot, which one node
 // connection cannot follow, so a Cluster's SSUBSCRIBE is left to ioredis.
@@ -631,19 +636,51 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		);
 	}
 
-	function restoreKind(kind, channels) {
-		if (!kind.batch || channels.length === 1) {
-			return Promise.all(channels.map((channel) => restoreOne(kind, channel)));
+	/**
+	 * Restore a slice via one batched command; on refusal, binary-split so
+	 * accepted channels still restore without launching N concurrent commands.
+	 * Channels released while restoring are skipped so unsubscribed channels
+	 * are never re-added.
+	 */
+	async function restoreSlice(kind, slice, set, id, out) {
+		if (id !== round || ended) return;
+		const active = slice.filter((channel) => set.has(channel));
+		if (active.length === 0) return;
+		if (active.length === 1) {
+			const res = await restoreOne(kind, active[0]);
+			if (res !== null) out.push(res);
+			return;
 		}
-		// One refused channel fails the whole command, so on a refusal each
-		// channel the owner still holds is asked for alone and the accepted ones
-		// are restored. A channel released meanwhile already had its unsubscribe
-		// sent, so subscribing it now would leave it subscribed.
+		try {
+			await restore(kind.name, active);
+		} catch {
+			if (id !== round || ended || !isUp()) return;
+			const mid = active.length >> 1;
+			await restoreSlice(kind, active.slice(0, mid), set, id, out);
+			if (id !== round || ended || !isUp()) return;
+			await restoreSlice(kind, active.slice(mid), set, id, out);
+		}
+	}
+
+	async function restoreKind(kind, channels, id) {
 		const set = /** @type {Set<string>} */ (held.get(kind.name));
-		return restore(kind.name, channels).then(
-			() => [],
-			() => Promise.all(channels.filter((channel) => set.has(channel)).map((channel) => restoreOne(kind, channel)))
-		);
+		/** @type {Array<{ kind: typeof KINDS[number], channel: string, err: unknown }>} */
+		const out = [];
+		if (!kind.batch) {
+			for (let i = 0; i < channels.length; i++) {
+				if (id !== round || ended || (i > 0 && !isUp())) break;
+				const channel = channels[i];
+				if (!set.has(channel)) continue;
+				const res = await restoreOne(kind, channel);
+				if (res !== null) out.push(res);
+			}
+			return out;
+		}
+		for (let i = 0; i < channels.length; i += RESTORE_CHUNK_SIZE) {
+			if (id !== round || ended || (i > 0 && !isUp())) break;
+			await restoreSlice(kind, channels.slice(i, i + RESTORE_CHUNK_SIZE), set, id, out);
+		}
+		return out;
 	}
 
 	function settle(id, results) {
@@ -684,7 +721,7 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		const attempts = [];
 		for (const kind of kinds) {
 			const channels = [.../** @type {Set<string>} */ (held.get(kind.name))];
-			if (channels.length > 0) attempts.push(restoreKind(kind, channels));
+			if (channels.length > 0) attempts.push(restoreKind(kind, channels, id));
 		}
 		if (attempts.length === 0) {
 			// Nothing held is nothing refused, whatever state the connection is in.
@@ -701,11 +738,22 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 		// While the connection is down the next one restores everything.
 		if (ended || !isUp()) return;
 		const id = ++round;
-		const attempts = [];
+		/** @type {Map<typeof KINDS[number], string[]>} */
+		const byKind = new Map();
 		for (const { kind, channel } of refused) {
-			if (held.get(kind.name)?.has(channel)) attempts.push(restoreOne(kind, channel));
+			if (!held.get(kind.name)?.has(channel)) continue;
+			let list = byKind.get(kind);
+			if (!list) {
+				list = [];
+				byKind.set(kind, list);
+			}
+			list.push(channel);
 		}
-		Promise.all(attempts).then((results) => settle(id, results));
+		const attempts = [];
+		for (const [kind, channels] of byKind) {
+			attempts.push(restoreKind(kind, channels, id));
+		}
+		Promise.all(attempts).then((results) => settle(id, results.flat()));
 	}
 
 	return {

@@ -1630,3 +1630,144 @@ describe('redis sharded bus delivery across a reactivation', () => {
 		}
 	});
 });
+
+describe('sharded bus reconcile concurrency, health pendingChannels, and relay expiry', () => {
+	it('coordinates holdHealthChannel through pendingChannels so concurrent follow does not double-ssubscribe', async () => {
+		const client = mockRedisClient();
+		let ssubCalls = 0;
+		let releaseHealth;
+		const healthGate = new Promise((r) => { releaseHealth = r; });
+		const origDup = client.duplicate.bind(client);
+		client.duplicate = (o) => {
+			const dup = origDup(o);
+			const origSsub = dup.ssubscribe.bind(dup);
+			dup.ssubscribe = async (...chs) => {
+				if (chs.includes('uws:sharded:__realtime')) {
+					ssubCalls++;
+					await healthGate;
+				}
+				return origSsub(...chs);
+			};
+			return dup;
+		};
+		const breaker = createCircuitBreaker({ failureThreshold: 5 });
+		const bus = createShardedBus(client, { breaker });
+		try {
+			await bus.activate(mockPlatform());
+			expect(ssubCalls).toBe(1);
+			const followP = bus.follow('__realtime');
+			await Promise.resolve();
+			expect(ssubCalls).toBe(1);
+			releaseHealth();
+			await followP;
+			expect(ssubCalls).toBe(1);
+		} finally {
+			await bus.deactivate();
+			breaker.destroy();
+		}
+	});
+
+	it('bounds concurrent cluster ssubscribe calls during large slot migrations and migrates all channels', async () => {
+		const client = mockRedisClient();
+		const nodeA = client.redis.duplicate();
+		const nodeB = client.redis.duplicate();
+		let owner = 'master-a';
+		const slots = () => [[0, 16383, ['127.0.0.1', 6379, owner]]];
+		nodeA.cluster = async (cmd) => (cmd === 'MYID' ? 'master-a' : slots());
+		nodeB.cluster = async (cmd) => (cmd === 'MYID' ? 'master-b' : slots());
+		client.redis.nodes = () => [nodeA, nodeB];
+		client.redis.cluster = async (cmd) => (cmd === 'SLOTS' ? slots() : 'master-a');
+		client.redis.refreshSlotsCache = (cb) => cb?.();
+
+		let inFlight = 0;
+		let peak = 0;
+		const subsByNode = new Map();
+		const wrapNode = (name, node) => {
+			const origDup = node.duplicate.bind(node);
+			node.duplicate = (...args) => {
+				const sub = origDup(...args);
+				sub.status = 'ready';
+				sub.condition = { subscriber: { set: { ssubscribe: {} } } };
+				subsByNode.set(name, sub);
+				const origSsub = sub.ssubscribe.bind(sub);
+				sub.ssubscribe = async (...chs) => {
+					inFlight++;
+					if (inFlight > peak) peak = inFlight;
+					try {
+						await new Promise((r) => setTimeout(r, 2));
+						const res = await origSsub(...chs);
+						for (const ch of chs) sub.condition.subscriber.set.ssubscribe[ch] = true;
+						return res;
+					} finally {
+						inFlight--;
+					}
+				};
+				return sub;
+			};
+		};
+		wrapNode('master-a', nodeA);
+		wrapNode('master-b', nodeB);
+
+		const bus = createShardedBus(client);
+		try {
+			await bus.activate(mockPlatform());
+			const topics = Array.from({ length: 140 }, (_, i) => 'room-' + i);
+			await bus.followBatch(topics);
+			peak = 0;
+			// Simulate reshard of all 140 channels to master-b.
+			owner = 'master-b';
+			client.redis._listeners.get('-node')?.();
+			const deadline = Date.now() + 2000;
+			while (Object.keys(subsByNode.get('master-b').condition.subscriber.set.ssubscribe).length < 140 && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			expect(peak).toBeGreaterThan(0);
+			expect(peak).toBeLessThanOrEqual(64);
+			expect(Object.keys(subsByNode.get('master-b').condition.subscriber.set.ssubscribe)).toHaveLength(140);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('expires stalled outbound relay batches after maxPendingMs and records expired drop metrics', async () => {
+		const { setRuntimeEnv, resetRuntimeEnv } = await import('../../src/shared/runtime.js');
+		const { createMetrics } = await import('../../src/prometheus/index.js');
+		let nowMs = 1000;
+		setRuntimeEnv({ clock: { monotonic: () => nowMs } });
+		const client = mockRedisClient();
+		let releaseFirst;
+		const firstGate = new Promise((r) => { releaseFirst = r; });
+		let calls = 0;
+		const origPipeline = client.redis.pipeline.bind(client.redis);
+		client.redis.pipeline = () => {
+			const pipe = origPipeline();
+			const origExec = pipe.exec.bind(pipe);
+			pipe.exec = async () => {
+				if (++calls === 1) await firstGate;
+				return origExec();
+			};
+			return pipe;
+		};
+		const metrics = createMetrics();
+		const bus = createShardedBus(client, { metrics });
+		const platform = mockPlatform();
+		try {
+			await bus.activate(platform);
+			const wrapped = bus.wrap(platform);
+			// First batch occupies the in-flight slot.
+			wrapped.publish('chat', 'ev', { n: 1 });
+			await new Promise((r) => setTimeout(r, 10));
+			// Second batch queues while first is stalled, then ages past maxPendingMs (5000ms).
+			wrapped.publish('chat', 'ev', { n: 2 });
+			nowMs += 6000;
+			releaseFirst();
+			await new Promise((r) => setTimeout(r, 20));
+			const output = metrics.serialize();
+			expect(output).toMatch(/sharded_pubsub_messages_local_only_total\{reason="expired"\}\s+1/);
+		} finally {
+			releaseFirst?.();
+			await bus.deactivate();
+			resetRuntimeEnv();
+		}
+	});
+});

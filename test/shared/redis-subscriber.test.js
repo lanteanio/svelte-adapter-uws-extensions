@@ -144,12 +144,11 @@ describe('guarded subscriber connections', () => {
 		expect(conn.server.subscribe).toEqual(new Set(['a', 'b']));
 		expect(conn.server.psubscribe).toEqual(new Set(['p:*']));
 		expect(conn.server.ssubscribe).toEqual(new Set(['s:1', 's:2']));
-		// One command per kind, except shard channels, which go one per command.
+		// One batched command per kind (chunked on large channel sets).
 		expect(conn.calls).toEqual([
 			['subscribe', 'a', 'b'],
 			['psubscribe', 'p:*'],
-			['ssubscribe', 's:1'],
-			['ssubscribe', 's:2']
+			['ssubscribe', 's:1', 's:2']
 		]);
 	});
 
@@ -2054,4 +2053,70 @@ it('rejects unanswered commands from the previous ready socket when held calls f
 	expect(previous).toHaveLength(0);
 	expect(conn.prevCommandQueue).toBeNull();
 	conn.emit('end');
+});
+
+describe('chunked restore and binary-split refusal fallback', () => {
+	it('chunks standalone ssubscribe restores to at most 512 channels per command', async () => {
+		const raw = fakeConn();
+		let inFlight = 0;
+		let peak = 0;
+		const origSsub = raw.ssubscribe;
+		raw.ssubscribe = async function (...args) {
+			inFlight++;
+			if (inFlight > peak) peak = inFlight;
+			try {
+				return await origSsub.apply(this, args);
+			} finally {
+				inFlight--;
+			}
+		};
+		const conn = guardSubscriber(raw, 'sharded-pubsub');
+		conn.emit('ready');
+		const channels = Array.from({ length: 1200 }, (_, i) => 's:' + i);
+		await conn.ssubscribe(...channels);
+		raw.calls.length = 0;
+
+		raw.reconnect();
+		await flush();
+		await flush();
+		expect(raw.server.ssubscribe.size).toBe(1200);
+		expect(peak).toBe(1);
+		expect(raw.calls).toHaveLength(3);
+		expect(raw.calls.map((c) => c.length - 1)).toEqual([512, 512, 176]);
+		conn.emit('end');
+	});
+
+	it('isolates a refused channel via binary split without launching N concurrent commands', async () => {
+		const raw = fakeConn();
+		let inFlight = 0;
+		let peak = 0;
+		const origSub = raw.subscribe;
+		raw.subscribe = async function (...args) {
+			inFlight++;
+			if (inFlight > peak) peak = inFlight;
+			try {
+				return await origSub.apply(this, args);
+			} finally {
+				inFlight--;
+			}
+		};
+		const conn = guardSubscriber(raw, 'pubsub');
+		conn.emit('ready');
+		const channels = Array.from({ length: 128 }, (_, i) => 'ch:' + i);
+		await conn.subscribe(...channels);
+		raw.calls.length = 0;
+		sink = captureRegistered();
+
+		raw.refuse = (_kind, chs) => chs.includes('ch:73');
+		raw.reconnect();
+		for (let i = 0; i < 30; i++) await flush();
+
+		expect(peak).toBe(1);
+		expect(raw.server.subscribe.size).toBe(127);
+		expect(raw.server.subscribe.has('ch:73')).toBe(false);
+		// Binary splitting 128 items to find 1 bad item takes ~15 calls, far fewer than 128.
+		expect(raw.calls.length).toBeLessThan(25);
+		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE]);
+		conn.emit('end');
+	});
 });

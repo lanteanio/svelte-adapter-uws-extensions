@@ -118,6 +118,12 @@ const MAX_FENCED_BYTES = 512 * 1024;
  */
 const MAX_FENCED_WAITING = 64;
 
+/**
+ * Global memory cap across all fenced topic lanes combined so many active
+ * topics cannot accumulate unbounded waiting batches during an outage.
+ */
+const MAX_FENCED_TOTAL_BYTES = 32 * 1024 * 1024;
+
 /** Tenures tracked before expired ones are swept on the next new tenure. */
 const MAX_HELD_SWEEP = 1024;
 
@@ -375,6 +381,7 @@ export function createSmoothCluster(client, options = {}) {
 	/** @typedef {{ busy: boolean, scheduled: boolean, waiting: FencedBatch[] }} FencedLane */
 	/** @type {Map<string, FencedLane>} */
 	const fencedLanes = new Map();
+	let fencedTotalBytes = 0;
 	/** @type {Array<[string, FencedLane]>} idle lanes to start at the end of this turn */
 	let fencedReady = [];
 	let fencedScheduled = false;
@@ -424,11 +431,35 @@ export function createSmoothCluster(client, options = {}) {
 	// slot, which serializes every frame of that topic the same way.
 	/** @type {Promise<any> | null} resolves to the connection to PUBLISH through (cluster only) */
 	let pubTarget = null;
+	/** @type {any} cached resolved node for staleness checks */
+	let pubTargetNode = null;
+	let pubTargetGen = 0;
 	let degradedPubWarned = false;
+	const invalidatePubTarget = () => {
+		pubTargetGen++;
+		pubTarget = null;
+		pubTargetNode = null;
+	};
 
 	function resolvePubTarget() {
-		if (pubTarget) return pubTarget;
-		pubTarget = (async () => {
+		if (pubTarget) {
+			if (pubTargetNode !== null) {
+				const staleStatus = pubTargetNode.status === 'end' || pubTargetNode.status === 'close';
+				let demoted = false;
+				if (!staleStatus && pubTargetNode !== redis && typeof redis.nodes === 'function') {
+					try {
+						const masters = redis.nodes('master');
+						if (Array.isArray(masters) && !masters.includes(pubTargetNode)) demoted = true;
+					} catch { /* ignore */ }
+				}
+				if (staleStatus || demoted) invalidatePubTarget();
+				else return pubTarget;
+			} else {
+				return pubTarget;
+			}
+		}
+		const gen = ++pubTargetGen;
+		const pending = (async () => {
 			try {
 				const slot = keySlot(channel);
 				const ranges = await redis.cluster('SLOTS');
@@ -438,13 +469,18 @@ export function createSmoothCluster(client, options = {}) {
 				}
 				if (ownerId !== null) {
 					for (const node of redis.nodes('master')) {
-						try { if ((await node.cluster('MYID')) === ownerId) return node; } catch { /* try next master */ }
+						try {
+							if ((await node.cluster('MYID')) === ownerId) {
+								if (gen === pubTargetGen) pubTargetNode = node;
+								return node;
+							}
+						} catch { /* try next master */ }
 					}
 				}
 			} catch { /* fall through to the degraded fallback */ }
 			// Unresolved (transient SLOTS error, or a freshly-resharded owner ioredis
 			// has not discovered yet). Re-resolve on the next publish.
-			pubTarget = null;
+			if (gen === pubTargetGen) invalidatePubTarget();
 			// Degraded fallback: still pin to a SINGLE node so a burst stays in order.
 			// A keyless cluster PUBLISH would route to a varying node and the bus would
 			// reorder it - the exact failure this pinning prevents - so any one master
@@ -462,7 +498,8 @@ export function createSmoothCluster(client, options = {}) {
 			} catch { /* not a cluster / no nodes(): use the client below */ }
 			return redis;
 		})();
-		return pubTarget;
+		if (gen === pubTargetGen) pubTarget = pending;
+		return pending;
 	}
 
 	/**
@@ -528,13 +565,13 @@ export function createSmoothCluster(client, options = {}) {
 		try { releaseAdmission = guardBreaker(b); } catch { return; }
 		let msg;
 		try { msg = JSON.stringify(obj); } catch (err) { releaseAdmission(); throw err; }
-		if (destroyed) { releaseAdmission(); return; }
+		if (destroyed || !validator.acceptRaw(msg)) { releaseAdmission(); return; }
 		afterSubscribed(releaseAdmission, (begin, failed) => {
 			const send = (t) => {
 				if (!begin()) return;
 				const rejected = onCluster ? (err) => {
 					// A failed pinned owner must be resolved again after failover.
-					if (t !== redis) pubTarget = null;
+					if (t !== redis) invalidatePubTarget();
 					failed(err);
 				} : failed;
 				try {
@@ -553,6 +590,30 @@ export function createSmoothCluster(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_EPOCH_MISSING, { attributes: { method } });
 	}
 
+	function reportBacklog() {
+		if (backlogReported) return;
+		backlogReported = true;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_RELAY_BACKLOG, { attributes: { frames: MAX_FENCED_FRAMES, waiting: MAX_FENCED_WAITING } });
+	}
+
+	/** Drop oldest waiting batches across lanes until global queued bytes fit `needed`. */
+	function evictFencedForGlobalCap(needed, currentLane) {
+		if (needed > MAX_FENCED_TOTAL_BYTES) return false;
+		if (fencedTotalBytes + needed <= MAX_FENCED_TOTAL_BYTES) return true;
+		for (const [key, lane] of fencedLanes) {
+			while (lane.waiting.length > 0 && fencedTotalBytes + needed > MAX_FENCED_TOTAL_BYTES) {
+				const dropped = lane.waiting.shift();
+				fencedTotalBytes -= dropped.bytes;
+				reportBacklog();
+			}
+			if (lane !== currentLane && lane.waiting.length === 0 && !lane.busy && !lane.scheduled) {
+				fencedLanes.delete(key);
+			}
+			if (fencedTotalBytes + needed <= MAX_FENCED_TOTAL_BYTES) return true;
+		}
+		return fencedTotalBytes + needed <= MAX_FENCED_TOTAL_BYTES;
+	}
+
 	/**
 	 * Queue one authoritative frame for the fenced publish of its tenure. Frames
 	 * of one topic go out in call order, many per script call, each call after
@@ -569,6 +630,7 @@ export function createSmoothCluster(client, options = {}) {
 			lastValidEpoch = epoch;
 		}
 		const msg = JSON.stringify(obj);
+		if (!validator.acceptRaw(msg)) return;
 		const bytes = Buffer.byteLength(msg);
 		const topic = leaseTopicOf(wireTopic);
 		let lane = fencedLanes.get(topic);
@@ -576,20 +638,23 @@ export function createSmoothCluster(client, options = {}) {
 			lane = { busy: false, scheduled: false, waiting: [] };
 			fencedLanes.set(topic, lane);
 		}
+		if (!evictFencedForGlobalCap(bytes, lane)) {
+			if (lane.waiting.length === 0 && !lane.busy && !lane.scheduled) fencedLanes.delete(topic);
+			return;
+		}
 		let batch = lane.waiting[lane.waiting.length - 1];
 		if (batch === undefined || batch.epoch !== epoch || batch.frames.length >= MAX_FENCED_FRAMES || batch.bytes + bytes > MAX_FENCED_BYTES) {
 			if (lane.waiting.length >= MAX_FENCED_WAITING) {
-				lane.waiting.shift();
-				if (!backlogReported) {
-					backlogReported = true;
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_RELAY_BACKLOG, { attributes: { frames: MAX_FENCED_FRAMES, waiting: MAX_FENCED_WAITING } });
-				}
+				const dropped = lane.waiting.shift();
+				fencedTotalBytes -= dropped.bytes;
+				reportBacklog();
 			}
 			batch = { topic, epoch, expected: epoch + ' ' + instanceId, frames: [], bytes: 0 };
 			lane.waiting.push(batch);
 		}
 		batch.frames.push(msg);
 		batch.bytes += bytes;
+		fencedTotalBytes += bytes;
 		if (!lane.busy && !lane.scheduled) {
 			lane.scheduled = true;
 			fencedReady.push([topic, lane]);
@@ -612,13 +677,19 @@ export function createSmoothCluster(client, options = {}) {
 
 	/** Send the next batch of a lease topic once the previous one has settled. */
 	function pumpFenced(topic, lane) {
+		if (destroyed) {
+			lane.waiting.length = 0;
+			lane.busy = false;
+			return;
+		}
 		const batch = lane.waiting.shift();
-		if (batch === undefined || destroyed) {
+		if (batch === undefined) {
 			lane.busy = false;
 			if (fencedLanes.get(topic) === lane) fencedLanes.delete(topic);
 			backlogReported = false;
 			return;
 		}
+		fencedTotalBytes -= batch.bytes;
 		lane.busy = true;
 		sendFenced(batch, () => pumpFenced(topic, lane));
 	}
@@ -742,6 +813,12 @@ export function createSmoothCluster(client, options = {}) {
 		const lease = keySlot(outer + leaseKey(probe));
 		if (lease !== keySlot(outer + epochKey(probe)) || lease !== keySlot(outer + snapKey(probe))) {
 			throw new Error('smooth cluster: the key prefix contains an unmatched "{", which splits a topic\'s keys across Cluster slots; use a prefix without braces or with a complete {tag}');
+		}
+		if (typeof redis.on === 'function') {
+			redis.on('-node', invalidatePubTarget);
+			redis.on('+node', invalidatePubTarget);
+			redis.on('node error', invalidatePubTarget);
+			redis.on('reconnecting', invalidatePubTarget);
 		}
 	}
 
@@ -1095,8 +1172,22 @@ export function createSmoothCluster(client, options = {}) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			invalidatePubTarget();
+			if (onCluster && typeof redis.off === 'function') {
+				redis.off('-node', invalidatePubTarget);
+				redis.off('+node', invalidatePubTarget);
+				redis.off('node error', invalidatePubTarget);
+				redis.off('reconnecting', invalidatePubTarget);
+			} else if (onCluster && typeof redis.removeListener === 'function') {
+				redis.removeListener('-node', invalidatePubTarget);
+				redis.removeListener('+node', invalidatePubTarget);
+				redis.removeListener('node error', invalidatePubTarget);
+				redis.removeListener('reconnecting', invalidatePubTarget);
+			}
 			fencedReady = [];
+			for (const lane of fencedLanes.values()) lane.waiting.length = 0;
 			fencedLanes.clear();
+			fencedTotalBytes = 0;
 			held.clear();
 			leaseTopics.clear();
 			for (const cancel of waitingPublishes) cancel();
