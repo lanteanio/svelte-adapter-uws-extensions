@@ -113,6 +113,10 @@
 			"types": "./src/redis/upgrade-bucket.d.ts",
 			"default": "./src/redis/upgrade-bucket.js"
 		},
+		"./redis/revocation": {
+			"types": "./src/redis/revocation.d.ts",
+			"default": "./src/redis/revocation.js"
+		},
 		"./redis/groups": {
 			"types": "./src/redis/groups.d.ts",
 			"default": "./src/redis/groups.js"

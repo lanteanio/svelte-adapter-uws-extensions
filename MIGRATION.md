@@ -9,6 +9,8 @@
 
 # 0.5.x to 0.6.x
 
+Applications replacing a custom logout or erasure broadcaster can use [Redis identity revocation](docs/redis-revocation.md). Deploy the open and close hooks on every worker and await registration before switching publishers.
+
 Ordered by **when the change reaches you**, because that is what decides how
 much of it you can discover in staging. Some changes fail at install, import or
 construction, so a misconfigured deployment stops at boot rather than at the

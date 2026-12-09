@@ -274,6 +274,14 @@
 			"status": "Supported API"
 		},
 		{
+			"path": "./redis/revocation",
+			"goal": "Revoke an identity across workers",
+			"backend": "Redis",
+			"heading": "Connection registry",
+			"prerequisites": "Redis persistence, worker ids and a shared HMAC key",
+			"status": "Supported API"
+		},
+		{
 			"path": "./redis/publish-rate",
 			"goal": "Aggregate cluster publish pressure",
 			"backend": "Redis",
