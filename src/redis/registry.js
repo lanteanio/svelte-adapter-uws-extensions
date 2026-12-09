@@ -750,7 +750,7 @@ export function createConnectionRegistry(client, options) {
 			if (openEnvelope) tx.publish(eventsChannel, openEnvelope);
 			const results = await tx.exec();
 			const txErr = !Array.isArray(results) || results.length === 0
-				? new Error('registry: transaction aborted')
+				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: transaction aborted')
 				: firstCommandError(results);
 			if (txErr) throw txErr;
 			breaker?.success();
@@ -820,7 +820,7 @@ export function createConnectionRegistry(client, options) {
 			tx.expire(key, ttl);
 			const results = await tx.exec();
 			const txErr = !Array.isArray(results) || results.length === 0
-				? new Error('registry: session transaction aborted')
+				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: session transaction aborted')
 				: firstCommandError(results);
 			if (txErr) throw txErr;
 			breaker?.success();

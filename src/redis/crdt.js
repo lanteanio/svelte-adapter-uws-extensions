@@ -616,11 +616,11 @@ export function createCrdtCluster(client, options = {}) {
 	function execPipeline(pipe, expected) {
 		return Promise.resolve(pipe.exec()).then((results) => {
 			if (!Array.isArray(results) || results.length !== expected) {
-				throw new Error('crdt: pipeline publish returned an unexpected result');
+				throw operationError('CRDT_PIPELINE_FAILED', 'crdt: pipeline publish returned an unexpected result');
 			}
 			for (let i = 0; i < results.length; i++) {
 				const entry = results[i];
-				if (!Array.isArray(entry)) throw new Error('crdt: pipeline publish returned a malformed reply');
+				if (!Array.isArray(entry)) throw operationError('CRDT_PIPELINE_FAILED', 'crdt: pipeline publish returned a malformed reply');
 				if (entry[0] != null) throw entry[0];
 			}
 			return Number(results[0][1]);
