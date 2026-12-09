@@ -28,6 +28,7 @@
  *   - `{prefix}dlq:topic-page:{dlq}`    - sorted set of exact encoded topic + page member
  *   - `{prefix}dlq:page-member:{dlq}`   - HASH id -> topic page member for atomic removal
  *   - `{prefix}dlq:page-generation:{dlq}` - logical cursor identity until sequence reset
+ *   - `{prefix}dlq:repair:{dlq}`        - short-lived token fencing legacy index repair
  *
  * The literal `{dlq}` braces are a Redis Cluster hash tag, so every key shares
  * one slot and each mutation is one Lua script over all of them: a record can
@@ -159,8 +160,9 @@ local function drop(id)
 	end
 	return rerank(scope, function()
 		redis.call('HDEL', KEYS[4], id)
-		redis.call('ZREM', KEYS[5], entry(scope, id))
-		if tonumber(redis.call('ZINCRBY', KEYS[6], -1, scope)) <= 0 then redis.call('ZREM', KEYS[6], scope) end
+		if redis.call('ZREM', KEYS[5], entry(scope, id)) == 1 then
+			if tonumber(redis.call('ZINCRBY', KEYS[6], -1, scope)) <= 0 then redis.call('ZREM', KEYS[6], scope) end
+		end
 		redis.call('ZREM', KEYS[3], id)
 		return redis.call('HDEL', KEYS[2], id)
 	end)
@@ -193,97 +195,155 @@ end
 return { now, prior, generation }
 `;
 
+// A repair may span many commands. The token fences clear() and competing
+// repairs. Rechecking the live index in every step allows purge/remove to
+// proceed between pages, and ZADD's result makes repeated pages idempotent.
+const ACCOUNTING = `
+local function needs_repair()
+	local records = redis.call('ZCARD', KEYS[3])
+	return redis.call('HLEN', KEYS[10]) > records or redis.call('HLEN', KEYS[9]) > records
+		or redis.call('HLEN', KEYS[4]) ~= records or redis.call('ZCARD', KEYS[5]) ~= records
+		or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6])
+end
+local function rearm_accounting(ttl)
+	if ttl <= 0 then return end
+	local remaining = redis.call('PTTL', KEYS[3])
+	if remaining < 0 then remaining = ttl end
+	for i = 4, 7 do
+		if redis.call('PTTL', KEYS[i]) == -1 then redis.call('PEXPIRE', KEYS[i], remaining) end
+	end
+end
+`;
+
+const REPAIR_SCRIPT = `-- DLQ_REPAIR
+${PRELUDE}
+${ACCOUNTING}
+if redis.call('GET', KEYS[15]) ~= ARGV[1] then return 0 end
+redis.call('PEXPIRE', KEYS[15], 60000)
+if ARGV[2] == 'complete' then
+	if not needs_repair() then redis.call('DEL', KEYS[15]) end
+	return 0
+end
+for i = 4, #ARGV do
+	local id = ARGV[i]
+	if not redis.call('ZSCORE', KEYS[3], id) then
+		drop(id)
+	elseif ARGV[2] == 'order' then
+		local scope = redis.call('HGET', KEYS[4], id)
+		if not scope then
+			local record = redis.call('HGET', KEYS[2], id)
+			if record then
+				scope = scope_of(record)
+				redis.call('HSET', KEYS[4], id, scope)
+			else
+				drop(id)
+			end
+		end
+		if scope then
+			rerank(scope, function()
+				if redis.call('ZADD', KEYS[5], 0, entry(scope, id)) == 1 then redis.call('ZINCRBY', KEYS[6], 1, scope) end
+			end)
+		end
+	end
+end
+rearm_accounting(tonumber(ARGV[3]))
+return 1
+`;
+
 // One capture, atomic on the collection's slot, timed by the server clock.
 // ARGV: the record JSON without its failedAt field and closing brace, the
 // caller's failedAt (0 for none), tenant scope, max, ttlMs, capture identity
 // ('' for an unkeyed capture), the delivery start on the server clock (with
-// KEYS[15], the tombstone of the record's tenant and user), '1' when the
+// KEYS[16], the tombstone of the record's tenant and user), '1' when the
 // record could not be serialized, the data byte length, the previously observed
-// generation of the purge (KEYS[16]), the topic index prefix and a proposed cursor generation.
+// generation of the purge (KEYS[17]), the topic index prefix and a proposed cursor generation.
 // Returns { id, records evicted by the max cap, outcome }: outcome 1 stored,
 // 2 the retained receipt of the same key, 0 dropped by the tombstone or
-// already expired against ttlMs, -1 not serializable and no receipt to return.
+// already expired against ttlMs, -1 not serializable and no receipt to return,
+// -2 repair followed by retry, -3 continue retention before capture.
 const ADD_SCRIPT = `-- DLQ_ADD
 pcall(redis.replicate_commands)
 ${PRELUDE}
+${ACCOUNTING}
 ${PAGE_INDEX}
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 -- The tombstone first, so a repeat of an erased user's capture stays dropped.
-if KEYS[15] then
-	local tomb = redis.call('GET', KEYS[15])
-	local generation = redis.call('GET', KEYS[16])
+if KEYS[16] then
+	local tomb = redis.call('GET', KEYS[16])
+	local generation = redis.call('GET', KEYS[17])
 	if (generation and generation ~= ARGV[10]) or (tomb and tonumber(tomb) >= tonumber(ARGV[7])) then return { '', 0, 0 } end
 end
 local ttl = tonumber(ARGV[5])
--- Dropping an expired record can remove and recreate the last rank entry.
--- On a return without an insert, restore the recreated key's retention.
-local function rearm_rank()
-	if ttl > 0 and redis.call('PTTL', KEYS[7]) == -1 then redis.call('PEXPIRE', KEYS[7], ttl) end
+local budget = ${PREPARE_BATCH}
+local function sweep_expired()
+	local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl, 'LIMIT', 0, budget)
+	for _, id in ipairs(expired) do drop(id) end
+	budget = budget - #expired
+	if #expired > 0 then rearm_accounting(ttl) end
+	return budget == 0
 end
--- A key is held exactly as long as its record, so an expired holder goes
--- before the lookup.
-if ttl > 0 and ARGV[6] ~= '' then
-	for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl)) do drop(expired) end
-end
+-- Keyed repeats and serialization refusals also reclaim expired records.
+-- On a backlog, yield between bounded sweeps before resolving the holder.
+if ttl > 0 and ARGV[6] ~= '' and sweep_expired() then return { '', 0, -3 } end
 if ARGV[6] ~= '' then
 	local holder = redis.call('HGET', KEYS[8], ARGV[6])
 	if holder then
 		if redis.call('HEXISTS', KEYS[2], holder) == 1 then
-			rearm_rank()
 			return { holder, 0, 2 }
 		end
 		redis.call('HDEL', KEYS[8], ARGV[6])
 		redis.call('HDEL', KEYS[9], holder)
 	end
 end
-if ARGV[8] == '1' then
-	rearm_rank()
-	return { '', 0, -1 }
+if ARGV[8] == '1' then return { '', 0, -1 } end
+local repair = redis.call('GET', KEYS[15])
+if repair then return { repair, 0, -2 } end
+local function start_repair(evicted)
+	redis.call('SET', KEYS[15], ARGV[12], 'PX', 60000)
+	redis.call('UNLINK', KEYS[5], KEYS[6], KEYS[7])
+	return { ARGV[12], evicted, -2 }
 end
-local records = redis.call('ZCARD', KEYS[3])
-if redis.call('HLEN', KEYS[10]) > records or redis.call('HLEN', KEYS[9]) > records then
-	-- A byte length or receipt left behind by a record that is gone.
-	for _, index in ipairs({ 10, 9 }) do
-		for _, id in ipairs(redis.call('HKEYS', KEYS[index])) do
-			if not redis.call('ZSCORE', KEYS[3], id) then drop(id) end
-		end
-	end
-end
-if redis.call('HLEN', KEYS[4]) ~= redis.call('ZCARD', KEYS[3]) or redis.call('ZCARD', KEYS[7]) ~= redis.call('ZCARD', KEYS[6]) then
-	-- Records without a tenant entry (stored by an earlier release) get the
-	-- scope of their stored topic; entries whose record is gone are dropped,
-	-- and the index, counts and ranks are rebuilt from the order set.
-	redis.call('DEL', KEYS[5], KEYS[6], KEYS[7])
-	for _, id in ipairs(redis.call('HKEYS', KEYS[4])) do
-		if not redis.call('ZSCORE', KEYS[3], id) then redis.call('HDEL', KEYS[4], id) end
-	end
-	for _, id in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
-		local scope = redis.call('HGET', KEYS[4], id)
-		if not scope then
-			scope = scope_of(redis.call('HGET', KEYS[2], id))
-			redis.call('HSET', KEYS[4], id, scope)
-		end
-		redis.call('ZADD', KEYS[5], 0, entry(scope, id))
-		redis.call('ZINCRBY', KEYS[6], 1, scope)
-	end
-	for _, scope in ipairs(redis.call('ZRANGE', KEYS[6], 0, -1)) do
-		local rank = rank_of(scope)
-		if rank then redis.call('ZADD', KEYS[7], 0, rank) end
-	end
-end
+if needs_repair() then return start_repair(0) end
 -- The caller's stamp is display data, clamped to (0, now].
 local failedAt = tonumber(ARGV[2])
 if not (failedAt > 0 and failedAt <= now) then failedAt = now end
 if ttl > 0 and failedAt <= now - ttl then
-	-- The rebuild can leave new keys without expiry. Tie their lifetime to
-	-- the remaining queue lifetime without extending it for a dropped capture.
-	local remaining = redis.call('PTTL', KEYS[3])
-	if remaining < 0 then remaining = ttl end
-	for i = 4, 7 do
-		if redis.call('PTTL', KEYS[i]) == -1 then redis.call('PEXPIRE', KEYS[i], remaining) end
-	end
 	return { '', 0, 0 }
+end
+if ttl > 0 and ARGV[6] == '' and sweep_expired() then return { '', 0, -3 } end
+local max = tonumber(ARGV[4])
+local evicted = 0
+local function evict()
+	local top = redis.call('ZRANGEBYLEX', KEYS[7], '-', '+', 'LIMIT', 0, 1)[1]
+	if not top then return false end
+	local scope = string.sub(top, 38)
+	if rank_of(scope) ~= top then return false end
+	local incoming = ARGV[3]
+	-- During catch-up the new capture is still pending. Include its scope
+	-- in the fair-share comparison exactly as if it were already inserted.
+	if incoming ~= scope then
+		local current = rank_of(incoming)
+		if current then
+			local projected = string.format('%015.0f', tonumber(string.sub(current, 1, 15)) - 1) .. string.sub(current, 16)
+			if projected < top then scope = incoming end
+		end
+	end
+	local oldest = redis.call('ZRANGEBYLEX', KEYS[5], '[' .. scope .. '/', '(' .. scope .. '0', 'LIMIT', 0, 1)[1]
+	local victim = oldest and string.match(string.sub(oldest, #scope + 2), '^0*(%d+)$')
+	if not victim or redis.call('HGET', KEYS[4], victim) ~= scope or not redis.call('ZSCORE', KEYS[3], victim) then return false end
+	evicted = evicted + drop(victim)
+	return true
+end
+-- Make the last slot and insert in the same script. A capture has the
+-- newest id, so an incoming scope with no records cannot win an oldest-id tie.
+local excess = redis.call('ZCARD', KEYS[3]) - max + 1
+for i = 1, math.min(excess, budget) do
+	if not evict() then return start_repair(evicted) end
+end
+if excess > budget then
+	rearm_accounting(ttl)
+	return { '', evicted, -3 }
 end
 local separator = ARGV[1] == '{' and '' or ','
 local json = ARGV[1] .. separator .. '"failedAt":' .. string.format('%.0f', failedAt) .. '}'
@@ -304,26 +364,6 @@ rerank(ARGV[3], function()
 	redis.call('ZADD', KEYS[5], 0, entry(ARGV[3], id))
 	redis.call('ZINCRBY', KEYS[6], 1, ARGV[3])
 end)
-if ttl > 0 then
-	for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl)) do drop(expired) end
-end
-local max = tonumber(ARGV[4])
-local evicted = 0
-while redis.call('ZCARD', KEYS[3]) > max do
-	-- The lowest rank member: the largest scope, ties to the oldest record.
-	local top = redis.call('ZRANGEBYLEX', KEYS[7], '-', '+', 'LIMIT', 0, 1)[1]
-	if not top then break end
-	local scope = string.sub(top, 38)
-	local oldest = redis.call('ZRANGEBYLEX', KEYS[5], '[' .. scope .. '/', '(' .. scope .. '0', 'LIMIT', 0, 1)[1]
-	local victim = oldest and string.match(string.sub(oldest, #scope + 2), '^0*(%d+)$')
-	if victim then evicted = evicted + drop(victim) end
-	-- An index or rank entry left without its record goes too, so each
-	-- round removes something and the loop ends.
-	if oldest then redis.call('ZREM', KEYS[5], oldest) end
-	redis.call('ZREM', KEYS[7], top)
-	local rank = rank_of(scope)
-	if rank then redis.call('ZADD', KEYS[7], 0, rank) end
-end
 -- Last, because a drop can empty a key and recreate it without a TTL.
 if ttl > 0 then
 	for i = 1, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end
@@ -425,7 +465,7 @@ export function createDeadLetter(client, options = {}) {
 	const background = m ? createBackgroundMetrics(m, 'dlq', false) : null;
 	const backgroundQueue = background ? sampleRedisBackgroundQueue(client, orderKey, ttlMs, background) : null;
 	const keys = [seqKey, recsKey, orderKey, client.key('dlq:tenant:{dlq}'), client.key('dlq:tenant-order:{dlq}'), client.key('dlq:tenant-size:{dlq}'), client.key('dlq:tenant-rank:{dlq}'), client.key('dlq:capture:{dlq}'), client.key('dlq:capture-owner:{dlq}'), client.key('dlq:bytes:{dlq}'),
-		client.key('dlq:page:{dlq}'), client.key('dlq:topic-page:{dlq}'), client.key('dlq:page-member:{dlq}'), client.key('dlq:page-generation:{dlq}')];
+		client.key('dlq:page:{dlq}'), client.key('dlq:topic-page:{dlq}'), client.key('dlq:page-member:{dlq}'), client.key('dlq:page-generation:{dlq}'), client.key('dlq:repair:{dlq}')];
 
 	// Forget tombstone for one (tenant, user) pair. The purge deletes only
 	// records whose topic is inside its tenant scope, so the tombstone carries
@@ -578,6 +618,25 @@ export function createDeadLetter(client, options = {}) {
 		return { prefix: '{' + parts.join(','), dataBytes };
 	}
 
+	const repairs = new Map();
+	async function repairAccounting(token) {
+		const step = (phase, ids = []) => withBreaker(b, () => evalCached(redis, REPAIR_SCRIPT,
+			keys.length, ...keys, token, phase, ttlMs, ...ids));
+		for (const [command, key] of [['hscan', keys[9]], ['hscan', keys[8]], ['hscan', keys[3]], ['zscan', orderKey]]) {
+			let cursor = '0';
+			do {
+				const [next, entries] = await withBreaker(b, () => redis[command](key, cursor, 'COUNT', PREPARE_BATCH));
+				// COUNT is a hint, especially for compact hashes and sorted sets.
+				for (let i = 0; i < entries.length; i += 2 * PREPARE_BATCH) {
+					const ids = entries.slice(i, i + 2 * PREPARE_BATCH).filter((_, j) => j % 2 === 0);
+					if (!Number(await step(command === 'zscan' ? 'order' : 'orphans', ids))) return;
+				}
+				cursor = String(next);
+			} while (cursor !== '0');
+		}
+		await step('complete');
+	}
+
 	async function capture(snap, assertOpen) {
 		// Forget tombstone (right-to-erasure completeness): if this record's
 		// owning user was purged (live.forget) while this delivery was already
@@ -624,22 +683,28 @@ export function createDeadLetter(client, options = {}) {
 		const failedAt = typeof snap.failedAt === 'number' && Number.isFinite(snap.failedAt) && snap.failedAt > 0
 			? Math.floor(snap.failedAt)
 			: 0;
-		assertOpen();
 		const scriptKeys = tombstone === null ? keys : [...keys, tombstone, tombstone + ':generation'];
-		const [id, evicted, outcome] = await withBreaker(b, () => evalCached(
-			redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
-			record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
-			snap.key === null ? '' : receiptIdentity(snap), serverStart,
-			record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, indexedTopic, randomUuid()
-		));
-		const result = Number(outcome);
-		if (result === -1) throw serializationError;
-		if (result === 0) return null;
-		if (result === 1) {
-			mAdded?.inc({ topic: mt(snap.topic) });
+		for (;;) {
+			assertOpen();
+			const [id, evicted, outcome] = await withBreaker(b, () => evalCached(
+				redis, ADD_SCRIPT, scriptKeys.length, ...scriptKeys,
+				record?.prefix ?? '', failedAt, topicTenantScope(snap.topic) ?? '', max, ttlMs,
+				snap.key === null ? '' : receiptIdentity(snap), serverStart,
+				record === undefined ? '1' : '0', record?.dataBytes ?? 0, observedGeneration, indexedTopic, randomUuid()
+			));
+			const result = Number(outcome);
 			if (Number(evicted) > 0) mEvicted?.inc(Number(evicted));
+			if (result === -3) continue;
+			if (result === -2) {
+				if (!repairs.has(id)) repairs.set(id, repairAccounting(id).finally(() => repairs.delete(id)));
+				await repairs.get(id);
+				continue;
+			}
+			if (result === -1) throw serializationError;
+			if (result === 0) return null;
+			if (result === 1) mAdded?.inc({ topic: mt(snap.topic) });
+			return String(id);
 		}
-		return String(id);
 	}
 
 	return {

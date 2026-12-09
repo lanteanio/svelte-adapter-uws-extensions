@@ -607,6 +607,18 @@
 			"notes": "Preserve erasure tombstones and reconcile erasures completed after the backup before retrying captured deliveries."
 		},
 		{
+			"id": "dead-letter-repair",
+			"restore": "rebuild",
+			"roles": [
+				{
+					"id": "token",
+					"type": "string",
+					"template": "dlq:repair:{dlq}"
+				}
+			],
+			"notes": "Exclude the transient repair token from logical backups. Captures check restored indexes and resume incomplete repairs."
+		},
+		{
 			"id": "dead-letter-metrics-owner",
 			"restore": "rebuild",
 			"roles": [

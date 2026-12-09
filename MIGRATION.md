@@ -18,6 +18,10 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Redis dead-letter maintenance
+
+Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection. Existing `dlq:*` grants cover the new key. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.
+
 ## Smooth room and inbox channels
 
 For a fleet already using ownership version 1, upgrade the coordinator on every instance with `roomTopics` omitted. Room traffic continues on the legacy `smooth:events` channel. Each upgraded instance listens to its own `smooth:inbox:<id>`, the legacy channel, and the `smooth:room:*` pattern. Existing passive consumers still see all rooms. Give the Redis ACL account `SUBSCRIBE`, `PSUBSCRIBE`, and `PUBLISH` access to these app-prefixed channels before the rollout. Previously deployed owners and requesters continue to exchange acknowledgements and sync replies on the legacy channel.

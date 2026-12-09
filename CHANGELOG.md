@@ -78,6 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Redis dead-letter capture limits each expiry, fair-share eviction and legacy index repair script to 100 records. A short-lived `dlq:repair:{dlq}` token coordinates repair across writers.
+
 - Redis smooth coordinators route acknowledgements and sync replies to recipient inboxes. Hosts can configure room channels and Redis 7+ shard routing. See the [smooth channel rollout](MIGRATION.md#smooth-room-and-inbox-channels).
 
 - `postgresReadiness(client, components)` now rejects when a selected store's last observed status is failed (for example after `recheck()` detects schema drift), rather than treating the latched `ready()` result as healthy.

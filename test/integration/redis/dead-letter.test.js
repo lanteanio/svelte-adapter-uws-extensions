@@ -236,6 +236,76 @@ describe('redis dead-letter (integration)', () => {
 		expect(await client.redis.zcard(client.key('dlq:tenant-rank:{dlq}'))).toBe(4);
 	});
 
+	it('repairs and trims a large legacy queue in bounded writes and respects removals between scan and apply', async () => {
+		const key = name => client.key(`dlq:${name}:{dlq}`);
+		const now = await redisNowMs(client);
+		const seeded = client.redis.pipeline();
+		const live = [];
+		// 130 expired, 220 live. A lower cap then forces a second maintenance round.
+		for (let n = 1; n <= 350; n++) {
+			const id = String(n);
+			const scope = n % 3 === 0 ? 'b' : 'a';
+			const failedAt = n <= 130 ? now - 240_000 : now;
+			seeded.hset(key('recs'), id, JSON.stringify(rec({ topic: `@t/${scope}/orders`, failedAt })));
+			seeded.zadd(key('order'), failedAt, id);
+			seeded.hset(key('bytes'), id, '3');
+			if (n > 130) live.push({ n, scope });
+		}
+		seeded.hset(key('bytes'), '888', '7');
+		seeded.set(key('seq'), '350');
+		expect((await seeded.exec()).every(([error]) => error === null)).toBe(true);
+		const store = createDeadLetter(client, { max: 6, ttlMs: 120_000 });
+		const repairs = [], maintenance = [];
+		let removed;
+		const redis = {
+			hscan: (...args) => client.redis.hscan(...args),
+			zscan: async (...args) => {
+				const page = await client.redis.zscan(...args);
+				if (!removed) {
+					removed = page[1][0];
+					expect(await store.remove(removed)).toBe(true);
+				}
+				return page;
+			},
+			defineCommand(name, { lua }) {
+				this[name] = async (count, ...args) => {
+					const result = await client.redis.eval(lua, count, ...args);
+					if (lua.startsWith('-- DLQ_REPAIR') && args[count + 1] === 'order') {
+						repairs.push(args.length - count - 3);
+						if (repairs.length === 1) throw new Error('lost repair response');
+					}
+					if (lua.startsWith('-- DLQ_ADD') && Number(result[2]) === -3) maintenance.push(Number(result[1]));
+					return result;
+				};
+			}
+		};
+		const capture = createDeadLetter({ ...client, redis }, { max: 6, ttlMs: 120_000 });
+		const incoming = rec({ key: 'operation1', topic: '@t/b/orders' });
+		await expect(capture.add(incoming)).rejects.toThrow('lost repair response');
+		expect(await client.redis.get(key('seq'))).toBe('350');
+		expect(await client.redis.exists(key('repair'))).toBe(1);
+		expect(await capture.add(incoming)).toBe('351');
+		expect(await capture.add(incoming)).toBe('351');
+		expect(repairs.length).toBeGreaterThan(1);
+		expect(Math.max(...repairs)).toBeLessThanOrEqual(100);
+		expect(maintenance).toContain(0);
+		expect(maintenance.length).toBeGreaterThanOrEqual(3);
+		expect(Math.max(...maintenance)).toBeLessThanOrEqual(100);
+		expect(await client.redis.hget(key('bytes'), '888')).toBeNull();
+		expect(await client.redis.exists(key('repair'))).toBe(0);
+		const retained = live.filter(row => row.n !== Number(removed)).concat({ n: 351, scope: 'b' });
+		while (retained.length > 6) {
+			const a = retained.filter(row => row.scope === 'a').length;
+			const b = retained.length - a;
+			const scope = a === b ? retained[0].scope : (a > b ? 'a' : 'b');
+			retained.splice(retained.findIndex(row => row.scope === scope), 1);
+		}
+		const stored = (await store.list()).map(row => Number(row.id)).sort((a, b) => a - b);
+		expect(stored).toEqual(retained.map(row => row.n));
+		expect(await client.redis.zcard(key('tenant-order'))).toBe(6);
+		expect(await client.redis.hlen(key('bytes'))).toBe(6);
+	});
+
 	it.each([30_000, null])('expires rebuilt tenant indexes when a new capture is already past its retention window (previous TTL: %s)', async (previousTtl) => {
 		const now = await redisNowMs(client);
 		const ttlMs = 120_000;
