@@ -199,6 +199,13 @@ evictExpired(key, expKey, now, memberTtl)
 return redis.call('zcard', expKey)
 `;
 
+// The retirement marker and roster removal share a slot. A delayed close
+// notification must never resume by deleting a later roster after expiry.
+const CLOSE_DISPOSABLE_SCRIPT = `
+redis.call('SET', KEYS[1], '1', 'PX', ARGV[1])
+return redis.call('DEL', KEYS[2], KEYS[3])
+`;
+
 const GROUP_CLEANUP_SCRIPT = `-- GROUP_CLEANUP
 local key = KEYS[1]
 local expKey = KEYS[2]
@@ -244,6 +251,7 @@ return count
  * @typedef {Object} RedisGroupOptions
  * @property {number} [maxMembers=1_000_000] - Maximum members allowed; `Infinity` disables the cap
  * @property {Record<string, any>} [meta] - Initial group metadata
+ * @property {number} [closedRetentionMs] - Retain closure for this long on Redis after close. Omit for permanent closure.
  * @property {number} [memberTtl=120] - Member entry TTL in seconds. Entries from crashed instances expire after this.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound bus envelopes larger than this many bytes BEFORE `JSON.parse` runs, and refuse to publish outbound events past the same bound (every peer would drop them on receipt). Defends against bus-side DoS in shared-Redis deployments.
  * @property {(ws: any, role: GroupRole) => GroupRole | false | void} [onJoin] - Synchronous admission decision before membership side effects.
@@ -274,6 +282,7 @@ const validateOptions = defineOptions({
 	types: 'RedisGroupOptions in redis/groups.d.ts'
 }, {
 	maxMembers: option.known,
+	closedRetentionMs: option.positiveInteger,
 	// Refused as the adapter's in-memory groups plugin refuses it, so an app
 	// moving between the two never meets a refusal only one of them makes.
 	meta: option.plainObject,
@@ -316,8 +325,7 @@ export function createGroup(client, name, options = {}) {
 	// leaking its member roster forever. The heartbeat refreshes this while any
 	// instance holds the group open; it comfortably exceeds the heartbeat
 	// cadence (memberTtlMs/3 or 5s), so a live group is never reaped underneath
-	// itself. The `closed` flag is deliberately NOT expired - closing a group is
-	// a terminal decision and its tombstone must outlive the roster.
+	// itself. Closure retention is independent of member heartbeat timing.
 	const keyExpiryMs = 2 * memberTtlMs;
 	const onJoin = options.onJoin ?? null;
 	const onLeave = options.onLeave ?? null;
@@ -1067,34 +1075,22 @@ export function createGroup(client, name, options = {}) {
 		async close(platform) {
 			guardBreaker(b);
 			try {
-				const alreadyClosed = await redis.get(closedKey);
-				if (alreadyClosed === '1') {
-					isClosed = true;
-					platform.publish(internalTopic, EVENTS.CLOSE, null, FRAME_OPTIONS);
-					await publishEvent(EVENTS.CLOSE, null);
-					for (const [ws] of localMembers) {
-										removeWsSubscription(ws, internalTopic);
-					}
-					localMembers.clear();
-					await redis.del(membersKey, expKey);
-					pendingRemovals.clear();
-					b?.success();
-					if (onClose) onClose();
-					return;
+				if (options.closedRetentionMs !== undefined) {
+					await evalCached(redis, CLOSE_DISPOSABLE_SCRIPT, 3, closedKey, membersKey, expKey, options.closedRetentionMs);
+				} else if (await redis.get(closedKey) !== '1') {
+					await redis.set(closedKey, '1');
 				}
-
-				await redis.set(closedKey, '1');
 				isClosed = true;
 
 				platform.publish(internalTopic, EVENTS.CLOSE, null, FRAME_OPTIONS);
 				await publishEvent(EVENTS.CLOSE, null);
 
 				for (const [ws] of localMembers) {
-								removeWsSubscription(ws, internalTopic);
+					removeWsSubscription(ws, internalTopic);
 				}
 				localMembers.clear();
 
-				await redis.del(membersKey, expKey);
+				if (options.closedRetentionMs === undefined) await redis.del(membersKey, expKey);
 				pendingRemovals.clear();
 				b?.success();
 			} catch (err) {

@@ -1486,11 +1486,11 @@ export async function close(ws, { platform }) {
 |---|---|---|
 | `maxMembers` | `1_000_000` | Maximum members allowed (enforced atomically); `Infinity` disables the cap |
 | `meta` | `{}` | Initial group metadata |
-| `memberTtl` | `120` | Member entry TTL in seconds. Entries from crashed instances expire after this period. |
+| `memberTtl` | `120` | Member entry TTL in seconds. |
+| `closedRetentionMs` | Permanent | Retain a closure for this many milliseconds after the last close. Use a unique name per room lifetime and retire admission to that name before closing it. |
 | `onJoin` | - | Called after a member joins |
 | `onLeave` | - | Called after a member leaves |
-| `onFull` | - | Called with the requested role when a join is rejected (full); a full group never reaches `onJoin` |
-| `onClose` | - | Called when the group is closed |
+| `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
 
 #### API
 

@@ -821,7 +821,7 @@
 					"template": "group:{<group>}:closed"
 				}
 			],
-			"notes": "Preserve group metadata and closure decisions, but reconcile connection-bound memberships."
+			"notes": "Preserve group metadata, permanent closures and the remaining TTL of disposable closure markers. Reconcile connection-bound memberships."
 		},
 		{
 			"id": "smooth",

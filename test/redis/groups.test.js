@@ -82,6 +82,10 @@ describe('redis groups', () => {
 			expect(() => createGroup(client, 'x', { onClose: [] })).toThrow('function');
 		});
 
+		it.each([0, -1, 0.1, Infinity, '5000'])('rejects invalid closedRetentionMs %s', invalid => {
+			expect(() => createGroup(client, 'room', { closedRetentionMs: invalid })).toThrow(/closedRetentionMs/);
+		});
+
 		it('throws on invalid memberTtl', () => {
 			expect(() => createGroup(client, 'x', { memberTtl: 0 })).toThrow('positive number');
 			expect(() => createGroup(client, 'x', { memberTtl: -1 })).toThrow('positive number');

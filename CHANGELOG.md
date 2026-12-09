@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redis replay erasure and stream migration read histories in pages of 256. Migration pipelines ordered stream writes and preserves caller-numbered floors across trims.
 
+- Disposable Redis groups can set `closedRetentionMs` when their application retires admission to unique room names. Permanent group closure remains the default.
+
 ### Breaking Changes
 
 - Redis alarm stores compact settled generation authority into durable bucket floors. Stop older alarm writers before upgrading and include the floors in backups. Administrative clear prepares bounded pages and retains retryable executions. See [alarm rollout and recovery](docs/alarm-generations.md#redis-rollout-and-recovery).

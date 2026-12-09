@@ -16,6 +16,10 @@ export interface RedisGroupOptions {
 	meta?: Record<string, any>;
 	/** Member entry TTL in seconds. Entries from crashed instances expire after this. @default 120 */
 	memberTtl?: number;
+	/** Optional positive retention in milliseconds from the last close. Omit for permanent closure.
+	 * Use only for unique lifetime-specific names whose admission the application retires.
+	 * Once the marker expires, a new handle can join that name. */
+	closedRetentionMs?: number;
 	/**
 	 * Synchronous admission hook, called before membership is installed.
 	 * Return `false` to reject, a role to override the requested role, or

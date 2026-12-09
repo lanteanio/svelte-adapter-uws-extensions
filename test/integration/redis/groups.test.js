@@ -56,6 +56,24 @@ describeIntegration('redis groups (integration)', () => {
 		return g;
 	}
 
+	it('keeps permanent closures across fresh handles and expires disposable markers', async () => {
+		const permanent = makeGroup('durable-room');
+		await permanent.close(platform);
+		expect(await client.redis.pttl(client.key('group:{durable-room}:closed'))).toBe(-1);
+		expect(await makeGroup('durable-room').join(mockWs(), platform)).toBe(false);
+
+		const disposable = makeGroup('round-23', { closedRetentionMs: 2000 });
+		await disposable.join(mockWs(), platform);
+		await disposable.close(platform);
+		const key = client.key('group:{round-23}:closed');
+		expect(await client.redis.pttl(key)).toBeGreaterThan(0);
+		expect(await makeGroup('round-23').join(mockWs(), platform)).toBe(false);
+		await expect.poll(() => client.redis.exists(key), { timeout: 15000 }).toBe(0);
+		expect(await disposable.join(mockWs(), platform)).toBe(false);
+		expect(await makeGroup('round-23', { onJoin: () => false }).join(mockWs(), platform)).toBe(false);
+		expect(await makeGroup('round-24').join(mockWs(), platform)).toBe(true);
+	});
+
 	describe('JOIN_SCRIPT atomicity', () => {
 		it('judges membership on Redis time across skewed workers', async () => {
 			const a = makeGroup('skewed', { memberTtl: 5 });
