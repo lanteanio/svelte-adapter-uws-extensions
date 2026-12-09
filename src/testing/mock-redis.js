@@ -621,22 +621,33 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// Sorted set ops
 			zadd(key, ...args) {
 				const mode = ['NX', 'XX'].includes(String(args[0]).toUpperCase()) ? String(args.shift()).toUpperCase() : null;
-				const [rawScore, member] = args;
-				const score = redisScore(rawScore);
+				if (args.length < 2 || args.length % 2 !== 0) throw new Error('ERR syntax error');
+				// Validate and parse all pairs before mutating the keyspace.
+				const pairs = [];
+				for (let i = 0; i < args.length; i += 2) {
+					pairs.push([redisScore(args[i]), args[i + 1]]);
+				}
 				if (mode === 'XX' && !sortedSets.has(key)) return 0;
 				if (!sortedSets.has(key)) sortedSets.set(key, []);
 				const set = sortedSets.get(key);
+				const byMember = new Map();
+				for (const entry of set) byMember.set(String(entry.member), entry);
 				// Real Redis ZADD upserts: a sorted set holds unique members, so an
 				// existing member's score is updated in place rather than duplicated.
 				// Returns the count of NEW members added (0 on a pure update).
-				const existing = set.find((e) => String(e.member) === String(member));
-				if ((existing && mode === 'NX') || (!existing && mode === 'XX')) return 0;
 				let added = 0;
-				if (existing) {
-					existing.score = score;
-				} else {
-					set.push({ score, member });
-					added = 1;
+				for (const [score, member] of pairs) {
+					const mKey = String(member);
+					const existing = byMember.get(mKey);
+					if ((existing && mode === 'NX') || (!existing && mode === 'XX')) continue;
+					if (existing) {
+						existing.score = score;
+					} else {
+						const entry = { score, member };
+						set.push(entry);
+						byMember.set(mKey, entry);
+						added++;
+					}
 				}
 				set.sort((a, b) => a.score - b.score || Buffer.compare(Buffer.from(String(a.member)), Buffer.from(String(b.member))));
 				return added;

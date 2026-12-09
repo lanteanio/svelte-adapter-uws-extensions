@@ -12,6 +12,7 @@
  * group share a Redis hash tag and co-locate on a single cluster slot):
  *   - Key `{prefix}group:{name}:meta`     - hash (group metadata)
  *   - Key `{prefix}group:{name}:members`  - hash (field=memberId, value=JSON {role, instanceId, ts})
+ *   - Key `{prefix}group:{name}:exp`      - sorted set (member=memberId, score=ts ms)
  *   - Key `{prefix}group:{name}:closed`   - string flag ("1" if closed)
  *   - Channel `{prefix}group:{name}:events` - pub/sub for cross-instance events
  *
@@ -21,7 +22,6 @@
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { randomBytes, wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { CLEANUP_SCRIPT, COUNT_SCRIPT } from '../shared/scripts.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
@@ -62,24 +62,86 @@ const EVENTS = Object.freeze({
 	ROLE_FILTERED: '__role_filtered'
 });
 
+// Shared Lua helper: evict expired members using the sorted-set expiry index
+// in O(log N + K) with <=512-element chunks (avoiding Lua 5.1 LUAI_MAXCSTACK
+// unpack overflows). If the hash and sorted set diverge (for example after a
+// direct HSET or partial key expiry), rebuild the index once in chunked calls.
+const EVICT_EXPIRED_LUA = `
+local function rebuildExp(key, expKey, now, memberTtl)
+  local all = redis.call('hgetall', key)
+  local stale = {}
+  local live = {}
+  for i = 1, #all, 2 do
+    local ok, val = pcall(cjson.decode, all[i+1])
+    local ts = ok and val and tonumber(val.ts) or nil
+    if ts and (now - ts) <= memberTtl then
+      live[#live + 1] = string.format('%.0f', ts)
+      live[#live + 1] = all[i]
+    else
+      stale[#stale + 1] = all[i]
+    end
+  end
+  local removed = 0
+  if #stale > 0 then
+    for i = 1, #stale, 512 do
+      local stop = math.min(i + 511, #stale)
+      removed = removed + redis.call('hdel', key, unpack(stale, i, stop))
+    end
+  end
+  redis.call('del', expKey)
+  if #live > 0 then
+    for i = 1, #live, 512 do
+      local stop = math.min(i + 511, #live)
+      redis.call('zadd', expKey, unpack(live, i, stop))
+    end
+    local pttl = redis.call('pttl', key)
+    if pttl > 0 then
+      redis.call('pexpire', expKey, pttl)
+    end
+  end
+  return removed
+end
+
+local function evictExpired(key, expKey, now, memberTtl)
+  local cutoff = string.format('(%.0f', now - memberTtl)
+  if redis.call('hlen', key) ~= redis.call('zcard', expKey) then
+    return rebuildExp(key, expKey, now, memberTtl)
+  end
+  local removed = 0
+  while true do
+    local expired = redis.call('zrangebyscore', expKey, '-inf', cutoff, 'LIMIT', 0, 512)
+    if #expired == 0 then break end
+    local hdelCount = redis.call('hdel', key, unpack(expired))
+    redis.call('zrem', expKey, unpack(expired))
+    removed = removed + hdelCount
+    if hdelCount ~= #expired then
+      return removed + rebuildExp(key, expKey, now, memberTtl)
+    end
+  end
+  return removed
+end
+`;
+
 /**
- * Lua script for atomic join: check closed flag, check capacity
- * (excluding stale entries), clean up stale entries, and insert
- * the new member in one roundtrip.
+ * Lua script for atomic join: check closed flag, evict stale entries via
+ * the sorted-set expiry index, check capacity, and insert the new member
+ * in one roundtrip.
  *
  * KEYS[1] = members hash key
  * KEYS[2] = closed flag key
+ * KEYS[3] = expiry sorted-set key
  * ARGV[1] = maxMembers
  * ARGV[2] = memberId
  * ARGV[3] = member data JSON
  * ARGV[4] = now (ms)
  * ARGV[5] = memberTtl (ms)
  *
- * Returns {-1} if closed, {0} if full, {1, count, ...live} on success.
+ * Returns {-1} if closed, {0} if full, {1, count} on success.
  */
 const JOIN_SCRIPT = `
 local key = KEYS[1]
 local closedFlag = KEYS[2]
+local expKey = KEYS[3]
 local maxMembers = tonumber(ARGV[1])
 local memberId = ARGV[2]
 local memberData = ARGV[3]
@@ -92,56 +154,68 @@ end
 if redis.call('get', closedFlag) == '1' then
   return {-1}
 end
+` + EVICT_EXPIRED_LUA + `
+evictExpired(key, expKey, now, memberTtl)
 
-local all = redis.call('hgetall', key)
-local liveCount = 0
-local stale = {}
-local live = {}
-for i = 1, #all, 2 do
-  local ok, val = pcall(cjson.decode, all[i+1])
-  local ts = ok and val and tonumber(val.ts) or nil
-  if ts and (now - ts) <= memberTtl then
-    liveCount = liveCount + 1
-    live[#live + 1] = all[i+1]
-  else
-    stale[#stale + 1] = all[i]
-  end
-end
-if #stale > 0 then
-  redis.call('hdel', key, unpack(stale))
-end
-
+local liveCount = redis.call('zcard', expKey)
 if liveCount >= maxMembers then
   return {0}
 end
 redis.call('hset', key, memberId, memberData)
-live[#live + 1] = memberData
-return {1, liveCount + 1, unpack(live)}
+redis.call('zadd', expKey, string.format('%.0f', now), memberId)
+return {1, redis.call('zcard', expKey)}
 `;
 
 const LEAVE_SCRIPT = `
 -- GROUP_LEAVE
 local key = KEYS[1]
+local expKey = KEYS[2]
 local memberId = ARGV[1]
 local now = tonumber(ARGV[2])
 local memberTtl = tonumber(ARGV[3])
+if now == nil or memberTtl == nil then
+  return redis.error_reply('LEAVE: now/memberTtl must be numeric')
+end
 redis.call('hdel', key, memberId)
+redis.call('zrem', expKey, memberId)
+` + EVICT_EXPIRED_LUA + `
+evictExpired(key, expKey, now, memberTtl)
+return redis.call('zcard', expKey)
+`;
+
+const GROUP_CLEANUP_SCRIPT = `-- GROUP_CLEANUP
+local key = KEYS[1]
+local expKey = KEYS[2]
+local now = tonumber(ARGV[1])
+local memberTtl = tonumber(ARGV[2])
+if now == nil or memberTtl == nil then
+  return redis.error_reply('CLEANUP: now/memberTtl must be numeric')
+end
+` + EVICT_EXPIRED_LUA + `
+return evictExpired(key, expKey, now, memberTtl)
+`;
+
+const GROUP_COUNT_SCRIPT = `-- GROUP_COUNT
+local key = KEYS[1]
+local expKey = KEYS[2]
+local now = tonumber(ARGV[1])
+local memberTtl = tonumber(ARGV[2])
+if now == nil or memberTtl == nil then
+  return redis.error_reply('COUNT: now/memberTtl must be numeric')
+end
+if redis.call('hlen', key) == redis.call('zcard', expKey) then
+  return redis.call('zcount', expKey, string.format('%.0f', now - memberTtl), '+inf')
+end
 local all = redis.call('hgetall', key)
-local liveCount = 0
-local stale = {}
+local count = 0
 for i = 1, #all, 2 do
-  local ok, val = pcall(cjson.decode, all[i+1])
-  local ts = ok and val and tonumber(val.ts) or nil
+  local ok, parsed = pcall(cjson.decode, all[i+1])
+  local ts = ok and parsed and tonumber(parsed.ts) or nil
   if ts and (now - ts) <= memberTtl then
-    liveCount = liveCount + 1
-  else
-    stale[#stale + 1] = all[i]
+    count = count + 1
   end
 end
-if #stale > 0 then
-  redis.call('hdel', key, unpack(stale))
-end
-return liveCount
+return count
 `;
 
 /**
@@ -253,6 +327,7 @@ export function createGroup(client, name, options = {}) {
 
 	const metaKey = client.key('group:{' + name + '}:meta');
 	const membersKey = client.key('group:{' + name + '}:members');
+	const expKey = client.key('group:{' + name + '}:exp');
 	const closedKey = client.key('group:{' + name + '}:closed');
 	const eventChannel = client.key('group:{' + name + '}:events');
 	const internalTopic = '__group:' + name;
@@ -328,7 +403,7 @@ export function createGroup(client, name, options = {}) {
 	// pipeline as a CACHED command (registered before the first pipeline is
 	// built, so every batch carries the SHA-backed name, not the script body -
 	// this was the one remaining per-call full-script eval on a hot cadence).
-	const cleanupCmd = evalCachedName(redis, CLEANUP_SCRIPT);
+	const cleanupCmd = evalCachedName(redis, GROUP_CLEANUP_SCRIPT);
 	// Group failures name the group. A group owns its own subscriber
 	// connection and heartbeat timer, so its name identifies a long-lived
 	// deployment resource, like a channel name, and it is already a metric
@@ -350,9 +425,18 @@ export function createGroup(client, name, options = {}) {
 		const nowTs = wallEpoch();
 		const beatAt = monotonicNow();
 		const pipe = redis.pipeline();
-		for (const [, entry] of localMembers) {
-			const memberData = JSON.stringify({ role: entry.role, instanceId, ts: nowTs });
-			pipe.hset(membersKey, entry.memberId, memberData);
+		if (localMembers.size > 0) {
+			const hsetArgs = [];
+			const zaddArgs = [];
+			for (const [, entry] of localMembers) {
+				const memberData = JSON.stringify({ role: entry.role, instanceId, ts: nowTs });
+				hsetArgs.push(entry.memberId, memberData);
+				zaddArgs.push(nowTs, entry.memberId);
+			}
+			for (let i = 0; i < hsetArgs.length; i += 512) {
+				pipe.hset(membersKey, ...hsetArgs.slice(i, i + 512));
+				pipe.zadd(expKey, ...zaddArgs.slice(i, i + 512));
+			}
 		}
 		/** @type {string[]} */
 		const removals = [];
@@ -360,11 +444,16 @@ export function createGroup(client, name, options = {}) {
 			if (beatAt - queuedAt > memberTtlMs) pendingRemovals.delete(memberId);
 			else removals.push(memberId);
 		}
-		if (removals.length > 0) pipe.hdel(membersKey, ...removals);
-		pipe[cleanupCmd](1, membersKey, nowTs, memberTtlMs);
+		for (let i = 0; i < removals.length; i += 512) {
+			const chunk = removals.slice(i, i + 512);
+			pipe.hdel(membersKey, ...chunk);
+			pipe.zrem(expKey, ...chunk);
+		}
+		pipe[cleanupCmd](2, membersKey, expKey, nowTs, memberTtlMs);
 		// Refresh the key-level TTL so the roster and meta persist while this
 		// instance holds the group open, and expire once every instance stops.
 		pipe.pexpire(membersKey, keyExpiryMs);
+		pipe.pexpire(expKey, keyExpiryMs);
 		pipe.pexpire(metaKey, keyExpiryMs);
 		// A beat fails when exec() rejects or when any command in it failed
 		// (exec() resolves with READONLY, OOM or NOPERM as per-command entries).
@@ -650,7 +739,7 @@ export function createGroup(client, name, options = {}) {
 			}
 		}
 		try {
-			const count = await evalCached(redis, LEAVE_SCRIPT, 1, membersKey, memberId, wallEpoch(), memberTtlMs);
+			const count = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, wallEpoch(), memberTtlMs);
 			b?.success();
 			return count;
 		} catch (err) {
@@ -742,15 +831,15 @@ export function createGroup(client, name, options = {}) {
 			// The hash also
 			// holds stale entries, so HLEN never undercounts the live members:
 			// below the cap it proves there is room. Only when the stored
-			// entries reach the cap does COUNT_SCRIPT (an HGETALL that skips
-			// stale entries the way the JOIN script does) decide. Joins only,
-			// never messages.
+			// entries reach the cap does GROUP_COUNT_SCRIPT (an O(log N) ZCOUNT
+			// on the expiry index, falling back to a hash scan on divergence)
+			// decide. Joins only, never messages.
 			const requestedRole = role;
 			if (onJoin && Number.isFinite(maxMembers)) {
 				const stored = await withBreaker(b, () => redis.hlen(membersKey));
 				const live = Number(stored) < maxMembers
 					? Number(stored)
-					: await withBreaker(b, () => evalCached(redis, COUNT_SCRIPT, 1, membersKey, wallEpoch(), memberTtlMs));
+					: await withBreaker(b, () => evalCached(redis, GROUP_COUNT_SCRIPT, 2, membersKey, expKey, wallEpoch(), memberTtlMs));
 				if (isClosed) return false;
 				if (localMembers.has(ws)) return true;
 				if (Number(live) >= maxMembers) {
@@ -791,7 +880,7 @@ export function createGroup(client, name, options = {}) {
 			let result;
 			try {
 				result = await evalCached(redis,
-					JOIN_SCRIPT, 2, membersKey, closedKey,
+					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
 					effectiveMax, memberId, memberData, nowTs, memberTtlMs
 				);
 				b?.success();
@@ -819,6 +908,7 @@ export function createGroup(client, name, options = {}) {
 			try {
 				const ttlPipe = redis.pipeline();
 				ttlPipe.pexpire(membersKey, keyExpiryMs);
+				ttlPipe.pexpire(expKey, keyExpiryMs);
 				if (hasInitialMeta) ttlPipe.pexpire(metaKey, keyExpiryMs);
 				await ttlPipe.exec();
 			} catch { /* best-effort; the heartbeat re-applies the TTL */ }
@@ -832,6 +922,7 @@ export function createGroup(client, name, options = {}) {
 				mRejected?.inc({ group: metricGroup });
 				if (onFull) onFull(ws, requestedRole);
 				try { await redis.hdel(membersKey, memberId); } catch { /* ignore */ }
+				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 				return false;
 			}
 
@@ -846,6 +937,7 @@ export function createGroup(client, name, options = {}) {
 				} catch (rollbackErr) {
 					throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 				}
+				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 				return false;
 			}
 
@@ -854,12 +946,13 @@ export function createGroup(client, name, options = {}) {
 				freshAll = await redis.hgetall(membersKey);
 			} catch (err) {
 				localMembers.delete(ws);
-						removeWsSubscription(ws, internalTopic);
+				removeWsSubscription(ws, internalTopic);
 				try {
 					await redis.hdel(membersKey, memberId);
 				} catch (rollbackErr) {
 					throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
 				}
+				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
 				throw err;
 			}
 
@@ -951,7 +1044,7 @@ export function createGroup(client, name, options = {}) {
 
 		async count() {
 			const nowTs = wallEpoch();
-			return withBreaker(b, () => evalCached(redis, COUNT_SCRIPT, 1, membersKey, nowTs, memberTtlMs));
+			return withBreaker(b, () => evalCached(redis, GROUP_COUNT_SCRIPT, 2, membersKey, expKey, nowTs, memberTtlMs));
 		},
 
 		has(ws) {
@@ -970,7 +1063,7 @@ export function createGroup(client, name, options = {}) {
 										removeWsSubscription(ws, internalTopic);
 					}
 					localMembers.clear();
-					await redis.del(membersKey);
+					await redis.del(membersKey, expKey);
 					pendingRemovals.clear();
 					b?.success();
 					if (onClose) onClose();
@@ -988,7 +1081,7 @@ export function createGroup(client, name, options = {}) {
 				}
 				localMembers.clear();
 
-				await redis.del(membersKey);
+				await redis.del(membersKey, expKey);
 				pendingRemovals.clear();
 				b?.success();
 			} catch (err) {

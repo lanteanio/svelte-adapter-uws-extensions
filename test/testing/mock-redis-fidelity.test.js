@@ -240,3 +240,28 @@ describe('PEXPIRE with a timeout that is not in the future', () => {
 		expect(await r.exists(key)).toBe(1);
 	});
 });
+
+describe('multi-pair ZADD and Lua 5.1 unpack stack cap', () => {
+	it('handles multi-pair ZADD with NX/XX, duplicate updates, odd args, and atomic score validation', async () => {
+		const r = mockRedisClient('').redis;
+		expect(await r.zadd('z', 1, 'a', 2, 'b', 3, 'a')).toBe(2);
+		expect(await r.zrange('z', 0, -1, 'WITHSCORES')).toEqual(['b', '2', 'a', '3']);
+		expect(await r.zadd('z', 'NX', 10, 'a', 4, 'c')).toBe(1);
+		expect(await r.zrange('z', 0, -1, 'WITHSCORES')).toEqual(['b', '2', 'a', '3', 'c', '4']);
+		expect(await r.zadd('z', 'XX', 1, 'a', 9, 'missing')).toBe(0);
+		expect(await r.zrange('z', 0, -1, 'WITHSCORES')).toEqual(['a', '1', 'b', '2', 'c', '4']);
+		await expect(r.zadd('z', 1)).rejects.toThrow(/syntax error/);
+		await expect(r.zadd('atomic', 1, 'ok', 'not-a-float', 'bad')).rejects.toThrow();
+		expect(await r.exists('atomic')).toBe(0);
+	});
+
+	it('rejects Lua unpack above 7999 items like Redis Lua 5.1 LUAI_MAXCSTACK', async () => {
+		const r = mockRedisClient('').redis;
+		const script = `
+			local t = {}
+			for i = 1, 8000 do t[i] = i end
+			return {unpack(t)}
+		`;
+		await expect(r.eval(script, 0)).rejects.toThrow(/too many results to unpack/);
+	});
+});

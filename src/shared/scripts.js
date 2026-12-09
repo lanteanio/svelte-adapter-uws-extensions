@@ -26,7 +26,10 @@ for i = 1, #all, 2 do
   end
 end
 if #stale > 0 then
-  redis.call('hdel', key, unpack(stale))
+  for i = 1, #stale, 512 do
+    local stop = math.min(i + 511, #stale)
+    redis.call('hdel', key, unpack(stale, i, stop))
+  end
 end
 return #stale
 `;

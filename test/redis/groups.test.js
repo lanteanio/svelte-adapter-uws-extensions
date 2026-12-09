@@ -7,7 +7,8 @@ import { createGroup as createLocalGroup } from 'svelte-adapter-uws/plugins/grou
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
-import { COUNT_SCRIPT } from '../../src/shared/scripts.js';
+import { CLEANUP_SCRIPT } from '../../src/shared/scripts.js';
+import { evalCached } from '../../src/shared/eval-cached.js';
 
 function interceptNextGroupLeave(redis, handler) {
 	const originalDefine = redis.defineCommand.bind(redis);
@@ -239,7 +240,7 @@ describe('redis groups', () => {
 				const evalSpy = vi.spyOn(client.redis, 'eval');
 				const hlenSpy = vi.spyOn(client.redis, 'hlen');
 				await g.join(mockWs({ id: 'a' }), platform);
-				const counted = { hlen: hlenSpy.mock.calls.length, count: evalSpy.mock.calls.filter(([script]) => script === COUNT_SCRIPT).length };
+				const counted = { hlen: hlenSpy.mock.calls.length, count: evalSpy.mock.calls.filter(([script]) => String(script).includes('GROUP_COUNT')).length };
 				evalSpy.mockRestore();
 				hlenSpy.mockRestore();
 				g.destroy();
@@ -302,7 +303,7 @@ describe('redis groups', () => {
 			await client.redis.hset(members, 'live', JSON.stringify({ role: 'member', instanceId: 'other', ts: Date.now() }));
 			const evalSpy = vi.spyOn(client.redis, 'eval');
 			const joined = await g.join(mockWs({ id: 'a' }), platform);
-			const countRuns = evalSpy.mock.calls.filter(([script]) => script === COUNT_SCRIPT).length;
+			const countRuns = evalSpy.mock.calls.filter(([script]) => String(script).includes('GROUP_COUNT')).length;
 			evalSpy.mockRestore();
 			expect(joined).toBe(true);
 			expect(countRuns).toBe(1);
@@ -2068,6 +2069,192 @@ describe('redis groups', () => {
 
 			expect(disconnectCalled).toBe(true);
 			expect(unhandled).toBeNull();
+		});
+	});
+
+	describe('large rosters and chunked Lua expiry cleanup', () => {
+		it('JOIN_SCRIPT handles >8500 live and stale entries without Lua unpack overflow and uses the ZSET index without HGETALL in steady state', async () => {
+			const g = createGroup(client, 'large-roster', { maxMembers: 20_000, memberTtl: 120 });
+			const membersKey = client.key('group:{large-roster}:members');
+			const expKey = client.key('group:{large-roster}:exp');
+			const now = Date.now();
+			const staleTs = now - 600_000;
+
+			// Seed 8500 stale entries + 8500 live entries in synced hash + expiry ZSET.
+			// Give live:0 a non-JSON payload: if JOIN_SCRIPT ran HGETALL + cjson.decode
+			// in steady state, live:0 would be evicted as corrupt. Its survival proves
+			// JOIN_SCRIPT stayed on the O(log N) ZSET path without HGETALL.
+			const hsetArgs = [];
+			const zaddArgs = [];
+			for (let i = 0; i < 8500; i++) {
+				hsetArgs.push('stale:' + i, JSON.stringify({ role: 'member', instanceId: 'dead', ts: staleTs }));
+				zaddArgs.push(staleTs, 'stale:' + i);
+				hsetArgs.push('live:' + i, i === 0 ? 'non-json-sentinel' : JSON.stringify({ role: 'member', instanceId: 'peer', ts: now }));
+				zaddArgs.push(now, 'live:' + i);
+			}
+			await client.redis.hset(membersKey, ...hsetArgs);
+			await client.redis.zadd(expKey, ...zaddArgs);
+
+			const ws = mockWs();
+			const joined = await g.join(ws, platform);
+			expect(joined).toBe(true);
+			expect(await client.redis.hget(membersKey, 'live:0')).toBe('non-json-sentinel');
+			expect(await g.count()).toBe(8501);
+			expect(await client.redis.hlen(membersKey)).toBe(8501);
+			expect(await client.redis.zcard(expKey)).toBe(8501);
+
+			await g.leave(ws, platform);
+			expect(await g.count()).toBe(8500);
+			g.destroy();
+		});
+
+		it('LEAVE_SCRIPT and heartbeat cleanup handle >8500 stale entries without Lua unpack overflow', async () => {
+			vi.useFakeTimers();
+			try {
+				const base = 1_700_000_000_000;
+				setRuntimeEnv({ clock: { wallEpoch: () => base, now: () => base, monotonic: () => 0 } });
+				const g = createGroup(client, 'large-leave', { maxMembers: 20_000, memberTtl: 10 });
+				const membersKey = client.key('group:{large-leave}:members');
+				const expKey = client.key('group:{large-leave}:exp');
+
+				const ws = mockWs();
+				expect(await g.join(ws, platform)).toBe(true);
+
+				// Plant 8500 expired synced entries before leaving.
+				const staleTs = base - 60_000;
+				const hsetArgs = [];
+				const zaddArgs = [];
+				for (let i = 0; i < 8500; i++) {
+					hsetArgs.push('stale-l:' + i, JSON.stringify({ role: 'member', instanceId: 'dead', ts: staleTs }));
+					zaddArgs.push(staleTs, 'stale-l:' + i);
+				}
+				await client.redis.hset(membersKey, ...hsetArgs);
+				await client.redis.zadd(expKey, ...zaddArgs);
+
+				await g.leave(ws, platform);
+				expect(await g.count()).toBe(0);
+				expect(await client.redis.hlen(membersKey)).toBe(0);
+				expect(await client.redis.zcard(expKey)).toBe(0);
+
+				// Re-seed 8500 stale entries and verify heartbeat GROUP_CLEANUP_SCRIPT cleans them.
+				await client.redis.hset(membersKey, ...hsetArgs);
+				await client.redis.zadd(expKey, ...zaddArgs);
+				await vi.advanceTimersByTimeAsync(3500);
+				expect(await client.redis.hlen(membersKey)).toBe(0);
+				expect(await client.redis.zcard(expKey)).toBe(0);
+
+				g.destroy();
+			} finally {
+				resetRuntimeEnv();
+				vi.useRealTimers();
+			}
+		});
+
+		it('reconciles >8500 raw-HSET stale entries, heals same-cardinality divergence, and preserves expKey TTL', async () => {
+			const g = createGroup(client, 'large-reconcile', { maxMembers: 100, memberTtl: 120 });
+			const membersKey = client.key('group:{large-reconcile}:members');
+			const expKey = client.key('group:{large-reconcile}:exp');
+			const now = Date.now();
+			const staleTs = now - 600_000;
+			const hsetArgs = [];
+			for (let i = 0; i < 8500; i++) {
+				hsetArgs.push('old:' + i, JSON.stringify({ role: 'member', instanceId: 'dead', ts: staleTs }));
+			}
+			await client.redis.hset(membersKey, ...hsetArgs);
+
+			const ws = mockWs();
+			expect(await g.join(ws, platform)).toBe(true);
+			expect(await g.count()).toBe(1);
+			expect(await client.redis.hlen(membersKey)).toBe(1);
+			expect(await client.redis.pttl(expKey)).toBeGreaterThan(0);
+
+			// Force same-cardinality divergence: replace hash entry with a different live member
+			// while expKey holds an expired phantom id, then verify eviction rebuilds cleanly
+			// and preserves key TTL on expKey.
+			await client.redis.del(membersKey, expKey);
+			await client.redis.hset(membersKey, 'real-live', JSON.stringify({ role: 'member', instanceId: 'peer', ts: now }));
+			await client.redis.pexpire(membersKey, 180_000);
+			await client.redis.zadd(expKey, staleTs, 'phantom-stale');
+
+			const g2 = createGroup(client, 'large-reconcile', { maxMembers: 1, memberTtl: 120 });
+			// Group is full because real-live is still live; rebuild must NOT undercount or strip expKey TTL.
+			expect(await g2.join(mockWs(), platform)).toBe(false);
+			expect(await client.redis.zcard(expKey)).toBe(1);
+			expect(await client.redis.pttl(expKey)).toBeGreaterThan(0);
+
+			g.destroy();
+			g2.destroy();
+		});
+
+		it('enforces exact TTL boundary (now - ts == memberTtl live, +1 stale) and negative cutoffs', async () => {
+			let wall = 50_000;
+			setRuntimeEnv({ clock: { wallEpoch: () => wall, now: () => wall, monotonic: () => wall } });
+			try {
+				const g = createGroup(client, 'boundary', { maxMembers: 5, memberTtl: 120 });
+				const membersKey = client.key('group:{boundary}:members');
+				const expKey = client.key('group:{boundary}:exp');
+				// wall (50_000) < memberTtlMs (120_000) -> negative cutoff (-70_000).
+				const ws = mockWs();
+				expect(await g.join(ws, platform)).toBe(true);
+				expect(await g.count()).toBe(1);
+
+				// Exactly at memberTtl boundary: now - ts == 120_000 -> still live.
+				wall = 50_000 + 120_000;
+				expect(await g.count()).toBe(1);
+				const ws2 = mockWs();
+				expect(await g.join(ws2, platform)).toBe(true);
+				expect(await client.redis.hlen(membersKey)).toBe(2);
+				expect(await client.redis.zcard(expKey)).toBe(2);
+
+				// 1 ms past boundary for ws (ts=50_000): now - ts == 120_001 -> evicted.
+				wall = 50_000 + 120_001;
+				expect(await g.count()).toBe(1);
+				const ws3 = mockWs();
+				expect(await g.join(ws3, platform)).toBe(true);
+				expect(await client.redis.hlen(membersKey)).toBe(2);
+				expect(await client.redis.zcard(expKey)).toBe(2);
+				g.destroy();
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it('maintains expKey lifecycle on pexpire, rollback, close, and Redis Cluster mode', async () => {
+			const clusterClient = mockRedisClient('cluster:', { cluster: true });
+			const g = createGroup(clusterClient, 'cluster-room', { maxMembers: 5, memberTtl: 60 });
+			const expKey = clusterClient.key('group:{cluster-room}:exp');
+			const membersKey = clusterClient.key('group:{cluster-room}:members');
+
+			const ws = mockWs();
+			expect(await g.join(ws, platform)).toBe(true);
+			expect(await clusterClient.redis.pttl(expKey)).toBeGreaterThan(0);
+			expect(await g.count()).toBe(1);
+
+			// Rollback on closed-socket subscribe refusal cleans expKey as well as membersKey.
+			const badWs = mockWs();
+			badWs.close();
+			expect(await g.join(badWs, platform)).toBe(false);
+			expect(await clusterClient.redis.hlen(membersKey)).toBe(1);
+			expect(await clusterClient.redis.zcard(expKey)).toBe(1);
+
+			await g.close(platform);
+			expect(await clusterClient.redis.exists(membersKey)).toBe(0);
+			expect(await clusterClient.redis.exists(expKey)).toBe(0);
+			g.destroy();
+		});
+
+		it('shared CLEANUP_SCRIPT chunks HDEL above 8500 stale entries without unpack overflow', async () => {
+			const key = client.key('shared-cleanup-large');
+			const staleTs = Date.now() - 600_000;
+			const hsetArgs = [];
+			for (let i = 0; i < 8500; i++) {
+				hsetArgs.push('entry:' + i, JSON.stringify({ ts: staleTs }));
+			}
+			await client.redis.hset(key, ...hsetArgs);
+
+			const removed = await evalCached(client.redis, CLEANUP_SCRIPT, 1, key, Date.now(), 120_000);
+			expect(removed).toBe(8500);
+			expect(await client.redis.hlen(key)).toBe(0);
 		});
 	});
 });

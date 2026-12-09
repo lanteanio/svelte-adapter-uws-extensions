@@ -127,7 +127,13 @@ export function createMockLua(command) {
 		dofile, loadfile, print = nil, nil, nil
 		local original = tonumber
 		tonumber = function(v, base) local n = original(v, base); if n then return n + 0.0 end end
-		unpack = table.unpack
+		local rawUnpack = table.unpack
+		unpack = function(t, i, j)
+			local first = i or 1
+			local last = j or #t
+			if last - first + 1 > 7999 then error('too many results to unpack') end
+			return rawUnpack(t, first, last)
+		end
 		-- The paging index uses the binary representation of a Redis double.
 		struct = {pack = function(format, value)
 			if format ~= '>d' then error('unsupported Redis struct format') end
