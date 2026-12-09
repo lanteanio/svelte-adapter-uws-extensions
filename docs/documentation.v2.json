@@ -69,5 +69,5 @@
 			"owner": "README.md"
 		}
 	],
-	"compatibilitySource": "svelte-adapter-uws/docs/compatibility.v1.csv"
+	"compatibilitySource": "svelte-adapter-uws/docs/compatibility.v2.csv"
 }
