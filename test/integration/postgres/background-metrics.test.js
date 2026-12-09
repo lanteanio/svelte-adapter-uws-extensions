@@ -41,8 +41,8 @@ describe('PostgreSQL background queue metrics', () => {
 		stores.push(jobs);
 		await jobs.enqueue('work', 1);
 		await client.query(`UPDATE ${JOBS} SET created_at = now() - interval '5 seconds'`);
-		await until(() => gauge(m, 'queued', 'job') === 1);
-		expect(gauge(m, 'oldest_age_seconds', 'job')).toBeGreaterThanOrEqual(4.9);
+		// Depth can already be one from a sample taken before the backdate.
+		await until(() => gauge(m, 'queued', 'job') === 1 && gauge(m, 'oldest_age_seconds', 'job') >= 4.9);
 		const [claim] = await jobs.claim('work');
 		await until(() => gauge(m, 'queued', 'job') === 0);
 		expect(gauge(m, 'inflight', 'job')).toBe(1);
