@@ -1199,34 +1199,35 @@ export function createShardedBus(client, options = {}) {
 			if (channelNode.size === 0) {
 				shardStateCursor = null;
 			} else {
-				// Prefer direct O(1) lookups against ioredis's internal subscription map
-				// to avoid allocating an Array+Set per node on every tick; fall back to
-				// channels('ssubscribe') only for mock/custom condition objects.
-				/** @type {Map<string, { kind: 'empty' } | { kind: 'obj', map: Record<string, unknown> } | { kind: 'set', set: Set<string> }>} */
+				// Read driver membership directly, without copying all channels per tick.
+				/** @type {Map<string, (channel: string) => boolean>} */
 				const reported = new Map();
 				let anyEmpty = false;
 				for (const [id, conn] of subByNodeId) {
 					if (conn.status !== 'ready' || !conn.condition) continue;
 					const state = conn.condition.subscriber;
+					const channels = state?.set?.ssubscribe;
 					if (state === false) {
-						reported.set(id, { kind: 'empty' });
+						reported.set(id, () => false);
 						anyEmpty = true;
-					} else if (state && typeof state === 'object' && state.set && typeof state.set.ssubscribe === 'object' && state.set.ssubscribe !== null) {
-						reported.set(id, { kind: 'obj', map: state.set.ssubscribe });
+					} else if (channels instanceof Map) {
+						// ioredis 6 stores the display name under the channel's bytes
+						// interpreted as Latin-1. ASCII names usually need no conversion.
+						reported.set(id, channel => channels.get(channel) === channel ||
+							channels.has(Buffer.from(channel).toString('latin1')));
+					} else if (channels && typeof channels === 'object') {
+						reported.set(id, channel => Object.hasOwn(channels, channel));
 					} else if (typeof state?.channels === 'function') {
-						reported.set(id, { kind: 'set', set: new Set(state.channels('ssubscribe')) });
+						const snapshot = new Set(state.channels('ssubscribe'));
+						reported.set(id, channel => snapshot.has(channel));
 					}
 				}
 				let lost = false;
 				if (anyEmpty) {
 					for (const [channel, id] of channelNode) {
 						if (!subscribedChannels.has(channel)) continue;
-						const entry = reported.get(id);
-						if (!entry) continue;
-						const present = entry.kind === 'obj'
-							? Object.hasOwn(entry.map, channel)
-							: entry.kind === 'set' && entry.set.has(channel);
-						if (!present) {
+						const hasChannel = reported.get(id);
+						if (hasChannel && !hasChannel(channel)) {
 							channelNode.delete(channel);
 							lost = true;
 						}
@@ -1250,12 +1251,8 @@ export function createShardedBus(client, options = {}) {
 						checked++;
 						const [channel, id] = step.value;
 						if (!subscribedChannels.has(channel)) continue;
-						const entry = reported.get(id);
-						if (!entry) continue;
-						const present = entry.kind === 'obj'
-							? Object.hasOwn(entry.map, channel)
-							: entry.set.has(channel);
-						if (!present) {
+						const hasChannel = reported.get(id);
+						if (hasChannel && !hasChannel(channel)) {
 							channelNode.delete(channel);
 							lost = true;
 						}

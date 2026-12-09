@@ -1667,6 +1667,46 @@ describe('sharded bus reconcile concurrency, health pendingChannels, and relay e
 		}
 	});
 
+	it('keeps healthy binary-keyed shard subscriptions and restores only a missing channel', async () => {
+		vi.useFakeTimers();
+		const client = mockRedisClient();
+		const node = client.redis.duplicate();
+		const sub = node.duplicate();
+		const slots = [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+		client.redis.nodes = () => [node];
+		node.cluster = async (command) => command === 'MYID' ? 'master' : slots;
+		node.duplicate = () => sub;
+		const channels = new Map();
+		const keyFor = name => Buffer.from(name).toString('latin1');
+		const seen = [];
+		sub.status = 'ready';
+		sub.condition = { subscriber: { set: { ssubscribe: channels } } };
+		sub.ssubscribe = async (...names) => {
+			for (const name of names) { seen.push(name); channels.set(keyFor(name), name); }
+			return channels.size;
+		};
+		const bus = createShardedBus(client);
+		try {
+			await bus.activate(mockPlatform());
+			await bus.followBatch(['room', 'ü', 'Ã¼']);
+			expect(seen).toHaveLength(3);
+			seen.length = 0;
+			await vi.advanceTimersByTimeAsync(2100);
+			expect(seen).toEqual([]);
+
+			// Its display name is still a binary map key for the other topic.
+			// Only the missing name should be admitted again.
+			const missing = 'uws:sharded:Ã¼';
+			channels.delete(keyFor(missing));
+			expect(channels.has(missing)).toBe(true);
+			await vi.advanceTimersByTimeAsync(2100);
+			expect(seen).toEqual([missing]);
+		} finally {
+			await bus.deactivate();
+			vi.useRealTimers();
+		}
+	});
+
 	it('bounds concurrent cluster ssubscribe calls during large slot migrations and migrates all channels', async () => {
 		const client = mockRedisClient();
 		const nodeA = client.redis.duplicate();
