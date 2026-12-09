@@ -1626,6 +1626,7 @@ describeIntegration('redis presence (integration)', () => {
 			const serverB = await openPresenceServer(presenceB);
 
 			const observer = await connectWs(serverB, 'obs', 'Observer', true);
+			await subscribeWs(observer, room);
 			observer.socket.send(JSON.stringify({ type: 'presence-snapshot', topic: room }));
 			await vi.waitFor(() => {
 				expect(observer.frames.some((f) => f.topic === '__presence:' + room && f.event === 'state')).toBe(true);

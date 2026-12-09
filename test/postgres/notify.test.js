@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -638,11 +638,12 @@ describe('postgres notify bridge', () => {
 			warnSpy.mockRestore();
 		});
 
-		it('reports a failing publish of the parsed result with its message, escaped for the console', async () => {
+		it.each(['deliverReceived', 'publish'])('escapes a %s failure while delivering a parsed notification', async (method) => {
 			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			const hostile = 'bad ' + String.fromCodePoint(0x85, 0x202e, 0x5e9);
-			platform.publish = () => { throw new Error(hostile); };
+			platform[method] = () => { throw new Error(hostile); };
 			bridge = createNotifyBridge(client, {
+				platformContract: method === 'publish' ? mockPlatformContractWithout('deliverReceived') : undefined,
 				channel: 'changes',
 				parse: () => ({ topic: 'rows', event: 'changed', data: 1 })
 			});

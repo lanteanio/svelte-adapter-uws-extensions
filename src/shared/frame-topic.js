@@ -1,3 +1,6 @@
+// Maximum base topic length accepted by the adapter subscription registry.
+export const MAX_WIRE_TOPIC_UNITS = 256;
+
 /**
  * Whether a topic name can be put into a frame at all.
  *

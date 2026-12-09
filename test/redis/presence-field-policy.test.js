@@ -556,25 +556,36 @@ describe('presence bus ingress', () => {
 		await presence.destroy?.();
 	});
 
-	it('takes a peer\'s events for a topic longer than the wire-topic limit', async () => {
-		// presence.join() tracks any topic but a `__` one, and the adapter
-		// frames a topic of any length, so participants joined server-side get
-		// each other's events whatever the topic's length.
-		const topic = 'r'.repeat(300);
+	it('delivers peer updates on a derived tap longer than the wire limit and refuses an overlong base before storage', async () => {
+		const topic = 'r'.repeat(256);
 		const client = mockRedisClient('p8:');
 		const platformA = mockPlatform();
 		const platformB = mockPlatform();
 		const a = createPresence(client, opts);
 		const b = createPresence(client, opts);
-		await b.join(mockWs({ id: 'bob' }), topic, platformB);
-		await waitForDiffFlush(platformB);
-		platformB.reset();
+		try {
+			const subscriber = mockWs({ id: 'bob' });
+			const writer = vi.spyOn(client.redis, 'eval');
+			for (const overlong of [topic + 'r', 'r'.repeat(300)]) {
+				await b.join(subscriber, overlong, platformB);
+				expect(subscriber.isSubscribed('__presence:' + overlong)).toBe(false);
+			}
+			expect(writer).not.toHaveBeenCalled();
+			expect(platformB.sent).toEqual([]);
+			expect(platformB.published).toEqual([]);
 
-		await a.join(mockWs({ id: 'alice' }), topic, platformA);
-		await waitForDiffFlush(platformB);
-		expect(frames(platformB)).toContain('"id":"alice"');
-		await a.destroy?.();
-		await b.destroy?.();
+			await b.join(subscriber, topic, platformB);
+			expect(subscriber.isSubscribed('__presence:' + topic)).toBe(true);
+			await waitForDiffFlush(platformB);
+			platformB.reset();
+
+			await a.join(mockWs({ id: 'alice' }), topic, platformA);
+			await waitForDiffFlush(platformB);
+			expect(frames(platformB)).toContain('"id":"alice"');
+		} finally {
+			await a.destroy?.();
+			await b.destroy?.();
+		}
 	});
 });
 

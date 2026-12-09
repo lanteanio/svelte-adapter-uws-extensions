@@ -97,9 +97,9 @@ describe.each([
 		let delivered;
 		const received = new Promise((resolve) => { delivered = resolve; });
 		const current = mockPlatform();
-		current.publish = (_topic, _event, data) => { seen.push({ platform: 'new', data }); return true; };
+		current.deliverReceived = (_topic, _event, data) => { seen.push({ platform: 'new', data }); return true; };
 		const replaced = mockPlatform();
-		replaced.publish = (_topic, _event, data) => {
+		replaced.deliverReceived = (_topic, _event, data) => {
 			seen.push({ platform: 'old', data });
 			void bus.deactivate();
 			nextActivation = bus.activate(current);

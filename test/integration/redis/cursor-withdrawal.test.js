@@ -194,6 +194,11 @@ it('sends no roster from a real backend read in flight when the tap is withdrawn
 	const { topic, actor, marker, observer } = fx;
 	move(marker, topic, 7);
 	await waitFor(() => seen(observer, topic, 7), 'persisted marker move');
+	// Cursor attachment owns its tap. A client-named snapshot additionally
+	// requires a confirmed subscription to the base room.
+	const ref = randomUUID();
+	actor.socket.send(JSON.stringify({ type: 'subscribe', topic, ref }));
+	await waitFor(() => actor.frames.some(frame => frame.type === 'subscribed' && frame.ref === ref), 'base room grant');
 	const from = actor.frames.length;
 	await command(actor, 'begin-snapshot');
 	await command(actor, 'raw-unsubscribe');

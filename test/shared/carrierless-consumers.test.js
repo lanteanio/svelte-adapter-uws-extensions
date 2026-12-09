@@ -42,7 +42,7 @@ function observeDelivery(platform) {
 		descendants.push(Promise.resolve().then(() => [platform.trace.current(), platform.traceContext]));
 		platform.trace.run('nested.publish', { kind: 'producer', parent: null }, () => {});
 	};
-	for (const method of ['publish', 'publishBatched']) {
+	for (const method of ['publish', 'deliverReceived', 'publishBatched']) {
 		const original = platform[method].bind(platform);
 		platform[method] = (...args) => { capture(); return original(...args); };
 	}

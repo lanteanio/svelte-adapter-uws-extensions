@@ -3,7 +3,7 @@ import { throwUncarryableSeq } from '../shared/replay-sequence.js';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
-import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
+import { assertEnvelopeName, isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
 
 /** Re-exported from the adapter. A member added there fails the parity test until the mock and both bus wraps provide it. */
@@ -14,13 +14,12 @@ let mockProcesses = 0;
 /** The options `authorizeDelivery` takes, as the adapter's test platform reads them. */
 const DELIVERY_OPTION_KEYS = new Set(['maxPendingBytes', 'timeoutMs']);
 const MAX_TIMER_MS = 2147483647;
-const MAX_TOPIC_UNITS = 256;
 const REQUEST_CLOSED_NEVER_SENT =
 	'connection closed; the request frame was never sent [ADAPTER-ERR-REQUEST-CLOSED] See: https://svti.me/request-closed';
 
 /** @param {unknown} topic @param {boolean} [allowNonAscii] */
 function isValidWireTopic(topic, allowNonAscii = false) {
-	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_TOPIC_UNITS) return false;
+	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_WIRE_TOPIC_UNITS) return false;
 	if (allowNonAscii) return isFramableTopic(topic);
 	for (let i = 0; i < topic.length; i++) {
 		const c = topic.charCodeAt(i);

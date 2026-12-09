@@ -69,7 +69,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
-import { isFramableTopic } from '../shared/frame-topic.js';
+import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
@@ -1388,7 +1388,14 @@ export function createPresence(client, options = {}) {
 		async join(ws, topic, platform) {
 			if (typeof topic !== 'string') throw new TypeError('Topic must be a string');
 			if (!isFramableTopic(topic)) throw new TypeError('Topic must not contain quotes, backslashes, control characters, or unpaired surrogates');
+			// The adapter can account for a derived tap longer than 256 units
+			// only when its base topic is within the wire subscription limit.
+			// Refuse before exposing a transient roster entry to another worker.
 			if (topic.startsWith('__')) return;
+			if (topic.length > MAX_WIRE_TOPIC_UNITS) {
+				mJoinsAborted?.inc({ topic: mt(topic), reason: 'subscription_refused' });
+				return;
+			}
 			startHeartbeat();
 
 			let connTopics = wsTopics.get(ws);

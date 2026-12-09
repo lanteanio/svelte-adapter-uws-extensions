@@ -25,11 +25,10 @@
  * channels (e.g. pubsub's `__realtime` degraded/recovered events).
  */
 
-import { isFramableTopic } from './frame-topic.js';
+import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from './frame-topic.js';
 import { defineOptions, describeValue, option } from './options.js';
 
 const DEFAULT_MAX_ENVELOPE_BYTES = 1024 * 1024; // 1 MB
-const MAX_TOPIC_LEN = 256;
 const MAX_EVENT_LEN = 256;
 
 /**
@@ -50,7 +49,7 @@ const MAX_EVENT_LEN = 256;
  * @returns {boolean}
  */
 export function isValidBusTopic(topic) {
-	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_TOPIC_LEN) return false;
+	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_WIRE_TOPIC_UNITS) return false;
 	return isFramableTopic(topic);
 }
 

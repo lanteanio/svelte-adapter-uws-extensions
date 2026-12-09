@@ -660,8 +660,8 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					if (typeof parsed.instanceId !== 'string' || parsed.instanceId.length === 0) return;
 					// The topic is the one the channel names, and this instance
 					// subscribes only the channels of topics it tracks. No
-					// wire-topic shape rule here: its 256-character limit would
-					// drop a peer's events for a longer topic both instances track.
+					// second authorization or validation of a Redis channel name
+					// is needed for a topic already admitted by the tracker.
 					if (parsed.topic !== topic) return;
 					if (!isValidPresencePayload(parsed.event, parsed.payload)) return;
 					if (parsed.instanceId === instanceId) return;
