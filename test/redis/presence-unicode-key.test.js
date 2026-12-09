@@ -7,7 +7,7 @@ import { createReservedFieldWarner } from '../../src/redis/presence/field-policy
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 
 let uWS;
-try { uWS = (await import('uWebSockets.js')).default; } catch { uWS = null; }
+try { uWS = (await import('svelte-adapter-uws/internal/native')).default; } catch { uWS = null; }
 if (!uWS && process.env.REQUIRE_UWS === '1') throw new Error('uWebSockets.js is required');
 const describeUWS = uWS ? describe : describe.skip;
 const ROOM = 'unicode-presence';
@@ -61,8 +61,14 @@ async function start(redis, key, clientUpdateFields) {
 	return server;
 }
 
+async function subscribeRoom(client) {
+	client.send({ type: 'subscribe', topic: ROOM, ref: 'room' });
+	expect(await client.waitFor((frame) => frame.ref === 'room')).toMatchObject({ type: 'subscribed' });
+}
+
 async function snapshot(server) {
 	const client = await connect(server.wsUrl + '?id=observer');
+	await subscribeRoom(client);
 	client.send({ type: 'presence-snapshot', topic: ROOM });
 	const state = await client.waitFor((m) => m.topic === TOPIC && m.event === 'state');
 	return { client, state: state.data };
@@ -95,6 +101,7 @@ describeUWS('wire subscription to a Redis presence tap', () => {
 		});
 		cleanups.push(() => tracker.destroy(), () => server.close());
 		const client = await connect(server.wsUrl);
+		await subscribeRoom(client);
 		client.send({ type: 'subscribe', topic: TOPIC, ref: 1 });
 		expect(await client.waitFor(frame => frame.ref === 1)).toMatchObject({ type: 'subscribe-denied', reason: 'RATE_LIMITED' });
 		expect(verdicts).toEqual(['RATE_LIMITED']);

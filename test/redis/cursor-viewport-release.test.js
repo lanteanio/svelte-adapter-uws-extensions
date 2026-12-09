@@ -7,7 +7,7 @@ import { mockWs } from '../../src/testing/mock-ws.js';
 import { walkPlatform } from '../helpers/walk-platform.js';
 
 let uWS;
-try { uWS = (await import('uWebSockets.js')).default; } catch { uWS = null; }
+try { uWS = (await import('svelte-adapter-uws/internal/native')).default; } catch { uWS = null; }
 if (!uWS && process.env.REQUIRE_UWS === '1') throw new Error('uWebSockets.js is required');
 const describeUWS = uWS ? describe : describe.skip;
 

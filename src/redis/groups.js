@@ -33,7 +33,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
 import { operationError } from '../shared/errors.js';
-import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { defineOptions, describeKind, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 
 const VALID_ROLES = new Set(['member', 'admin', 'viewer']);
 
@@ -884,12 +884,12 @@ export function createGroup(client, name, options = {}) {
 				if (VALID_ROLES.has(decision)) {
 					role = decision;
 				} else if (typeof decision === 'string') {
-					throw new Error(`group ${name}: onJoin returned invalid role ${decision}`);
+					throw new Error(`group: onJoin returned invalid role (${describeKind(decision)})`);
 				} else if (decision && typeof decision.then === 'function') {
 					void Promise.resolve(decision).catch((err) => {
 						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.GROUPS_JOIN_HOOK, { error: err, attributes: { group: name } });
 					});
-					throw new Error(`group ${name}: onJoin must be synchronous`);
+					throw new Error('group: onJoin must be synchronous');
 				}
 			}
 

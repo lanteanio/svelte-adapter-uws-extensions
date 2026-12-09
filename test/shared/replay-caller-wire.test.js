@@ -7,7 +7,7 @@ import { createReplay as pgReplay } from '../../src/postgres/replay.js';
 
 const leadPath = process.env.REPLAY_LEAD_ENTRY;
 const testing = leadPath ? new URL('../../testing.js', leadPath).href : 'svelte-adapter-uws/testing';
-const native = await import('uWebSockets.js').then(() => true, () => false);
+const native = await import('svelte-adapter-uws/internal/native').then(() => true, () => false);
 const cleanup = [];
 afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
 

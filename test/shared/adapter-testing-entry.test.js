@@ -118,7 +118,7 @@ describe('the adapter testing entry and production modules', () => {
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }

@@ -20,7 +20,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 
 let uWS;
-try { uWS = (await import('uWebSockets.js')).default; } catch { uWS = null; }
+try { uWS = (await import('svelte-adapter-uws/internal/native')).default; } catch { uWS = null; }
 if (!uWS && process.env.REQUIRE_UWS === '1') throw new Error('uWebSockets.js is required');
 const describeUWS = uWS ? describe : describe.skip;
 

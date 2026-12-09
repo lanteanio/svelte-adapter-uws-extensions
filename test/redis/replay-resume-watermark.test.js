@@ -15,7 +15,7 @@ import { createReplay } from '../../src/redis/replay.js';
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }

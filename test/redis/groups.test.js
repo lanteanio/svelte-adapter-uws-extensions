@@ -379,7 +379,7 @@ describe('redis groups', () => {
 		it('does not install membership when onJoin returns a Promise', async () => {
 			const g = createGroup(client, 'async-admission', { onJoin: () => Promise.resolve('admin') });
 
-			await expect(g.join(mockWs(), platform)).rejects.toThrow('group async-admission: onJoin must be synchronous');
+			await expect(g.join(mockWs(), platform)).rejects.toThrow('group: onJoin must be synchronous');
 			expect(await g.count()).toBe(0);
 			expect(g.localMembers()).toEqual([]);
 			expect(platform.published).toEqual([]);

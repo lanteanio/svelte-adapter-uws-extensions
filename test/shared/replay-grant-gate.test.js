@@ -14,7 +14,7 @@ import { registerPluginOwnedPrefix, markSideEffectHooks, trackedSubscribe } from
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }
@@ -244,7 +244,7 @@ describeUWS('replay reads only what the connection holds under the wire-subscrib
 				expect(msgs(d.frames, topic)).toHaveLength(3);
 			});
 
-			it('legacy gate with an app subscribe hook: the hook decides', async () => {
+			it('legacy gate with an app subscribe hook requires a confirmed grant', async () => {
 				const posture = { authorizeWireSubscribe: true, subscribe: (ws, topic) => !topic.startsWith('tenant-b:') };
 				const server = await start(backend.make(), posture);
 				const c = await connect(server.wsUrl);
@@ -252,12 +252,13 @@ describeUWS('replay reads only what the connection holds under the wire-subscrib
 				c.send({ type: 'replay', topic: SECRET, since: 0, reqId: 1 });
 				c.send({ type: 'replay', topic: 'tenant-c:orders', since: 0, reqId: 2 });
 				const denied = await c.waitFor(settled(SECRET, 1));
-				const allowed = await c.waitFor(settled('tenant-c:orders', 2));
+				const ungranted = await c.waitFor(settled('tenant-c:orders', 2));
 
-				// The app hook refuses tenant-b and allows an ungranted tenant-c
-				// topic: in legacy mode the app owns the decision.
+				// Even a permissive hook cannot authorize an observer before membership.
 				expect(denied.event).toBe('denied');
-				expect(allowed.event).toBe('end');
+				expect(ungranted.event).toBe('denied');
+				expect(ungranted.data.code).toBe('FORBIDDEN');
+				expect(msgs(c.frames, 'tenant-c:orders')).toHaveLength(0);
 			});
 
 			it('gate off: replay stays open to every topic, as the contract states', async () => {

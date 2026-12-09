@@ -10,7 +10,7 @@ import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }

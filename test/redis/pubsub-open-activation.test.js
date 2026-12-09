@@ -18,7 +18,7 @@ import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 
 let uWS;
 try {
-	uWS = (await import('uWebSockets.js')).default;
+	uWS = (await import('svelte-adapter-uws/internal/native')).default;
 } catch {
 	uWS = null;
 }
