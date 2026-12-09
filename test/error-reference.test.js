@@ -193,6 +193,8 @@ describe('console call-site gate', () => {
 	const consoleKey = keyById.get(consoleEntry.id);
 	const consoleMethodFor = (entry) => entry.severity === 'warn' ? 'warn' : 'error';
 	const declaredSite = consoleEntry.sources[0].replace(/^src\//, '');
+	// Both end-to-end assertions parse the complete source tree.
+	const sourceAuditTimeout = 30000;
 
 	it('accounts for every console failure under src', () => {
 		const { failures, indexed, modules } = auditRuntimeConsoleFailures();
@@ -200,7 +202,7 @@ describe('console call-site gate', () => {
 		// A tree that stopped being scanned would also report no failures.
 		expect(modules).toBeGreaterThan(50);
 		expect(indexed).toBeGreaterThan(0);
-	});
+	}, sourceAuditTimeout);
 
 	it('refuses a new console failure that is neither indexed nor recorded', () => {
 		const source = "console.warn('[extensions] the widget lane collapsed:', err);\n";
@@ -353,7 +355,7 @@ describe('console call-site gate', () => {
 		const stale = new Map([['redis/gone.js::[extensions] a line that was deleted:', 'no longer emitted']]);
 		const { failures } = auditRuntimeConsoleFailures(stale);
 		expect(failures.some((f) => f.includes('stale UNINDEXED entry'))).toBe(true);
-	});
+	}, sourceAuditTimeout);
 
 	// console.log and friends are not failures - an informational line has
 	// nothing to index.

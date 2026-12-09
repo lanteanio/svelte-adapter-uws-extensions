@@ -1,12 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
 import { createIdempotencyStore } from '../../src/redis/idempotency.js';
 import { createClusterClock } from '../../src/redis/clock.js';
+import { installSteppedClock } from '../helpers/stepped-clock.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 
 describe('ratelimit clear scoping', () => {
+	beforeEach(() => { installSteppedClock(); });
+	afterEach(() => { resetRuntimeEnv(); });
+
 	it('refuses a tenant id that would widen the SCAN glob', async () => {
 		const rl = createRateLimit(mockRedisClient('rl:'), { points: 1, interval: 60, keyBy: (ws) => ws.getUserData().k });
 		// clear('*') would be a nominally tenant-scoped call that wipes

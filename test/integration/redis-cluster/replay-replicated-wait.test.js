@@ -230,11 +230,26 @@ describe.each([
 			expect(await second.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids)).toEqual({ seq: stored.seq, isDuplicate: true });
 		}, 30000);
 
-		it('refuses an idempotent publish whose keys span slots alone, and sends the others', async () => {
+		it('keeps producer braces on the topic master and confirms retried entries once', async () => {
 			const [m] = masters;
+			const ids = { producerId: 'p{elsewhere}', requestId: 'braced' };
+			const first = await replay.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids);
+			expect(first.isDuplicate).toBe(false);
+			expect(await replay.publishIdempotent(platform, m.topic, 'created', { n: 1 }, ids))
+				.toEqual({ seq: first.seq, isDuplicate: true });
+		});
+
+		it('refuses an idempotent publish whose keys span slots alone, and sends the others', async ({ onTestFinished }) => {
+			const [m, other] = masters;
+			// A brace in a producer name is a supported case. Deliberately
+			// misroute one dedup key through the client to exercise the guard.
+			const misrouted = createReplay({
+				...client, key: (key) => client.key(key.startsWith('replay:idmp:misrouted:') ? 'bad:{' + other.topic + '}' : key)
+			}, { ...storage, durability: 'replicated', minReplicas: 1, replicationTimeoutMs: TIMEOUT_MS });
+			onTestFinished(() => misrouted.destroy());
 			const [bad, good] = await Promise.allSettled([
-				replay.publishIdempotent(platform, m.topic, 'created', { n: 1 }, { producerId: 'p{elsewhere}', requestId: 'cross' }),
-				replay.publishIdempotent(platform, m.topic, 'created', { n: 2 }, { producerId: 'p', requestId: 'same' })
+				misrouted.publishIdempotent(platform, m.topic, 'created', { n: 1 }, { producerId: 'misrouted', requestId: 'cross' }),
+				misrouted.publishIdempotent(platform, m.topic, 'created', { n: 2 }, { producerId: 'p', requestId: 'same' })
 			]);
 			expect(bad.status).toBe('rejected');
 			expect(bad.reason.message).toContain('CROSSSLOT');
