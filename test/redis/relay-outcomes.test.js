@@ -7,9 +7,9 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
-for (const [name, factory, prefix, method, expiryClockReads] of [
-	['standard', createPubSubBus, 'pubsub', 'publish', 3],
-	['sharded', createShardedBus, 'sharded_pubsub', 'spublish', 0]
+for (const [name, factory, prefix, method] of [
+	['standard', createPubSubBus, 'pubsub', 'publish'],
+	['sharded', createShardedBus, 'sharded_pubsub', 'spublish']
 ]) describe(`${name} relay outcomes`, () => {
 	let client, source, metrics, bus, clock, diagnostics;
 	beforeEach(() => {
@@ -122,6 +122,6 @@ for (const [name, factory, prefix, method, expiryClockReads] of [
 		wrapped.publish('a', 'event', 1); await flush();
 		// Expiry stamps the entry and drain turn, then checks the age before
 		// dispatch. Timing the Redis call would read the clock twice more.
-		expect(monotonic).toHaveBeenCalledTimes(expiryClockReads);
+		expect(monotonic).toHaveBeenCalledTimes(3);
 	});
 });
