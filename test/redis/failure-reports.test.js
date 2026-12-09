@@ -2599,7 +2599,9 @@ describe('a command Redis refuses inside a batch is a failed command', () => {
 			await client.redis.hset(client.key('presence:{room}'), 'u1', '{}');
 			const del = client.redis.del.bind(client.redis);
 			client.redis.del = async () => { throw readonly(); };
-			expect(await presence.purgeUser(null, 'u1')).toBe(0);
+			await expect(presence.purgeUser(null, 'u1')).rejects.toMatchObject({
+				code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0
+			});
 			client.redis.del = del;
 			expect(await presence.purgeUser(null, 'u1')).toBe(1);
 		} finally {
