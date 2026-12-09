@@ -1080,19 +1080,27 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return { bytes: Buffer.from(value.slice(1)), inclusive: value[0] === '[' };
 			}
 			const lower = bound(min), upper = bound(max);
+			let offset = 0, count = -1;
+			if (limit.length) {
+				if (limit.length !== 3 || String(limit[0]).toUpperCase() !== 'LIMIT') throw new Error('ERR syntax error');
+				offset = Number(limit[1]);
+				count = Number(limit[2]);
+				if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(count)) throw new Error('ERR value is not an integer or out of range');
+			}
 			const result = [];
-			for (const { member } of sortedSets.get(key) ?? []) {
+			if (offset < 0 || count === 0) return result;
+			const members = sortedSets.get(key) ?? [];
+			for (let n = 0; n < members.length; n++) {
+				const member = members[reverse ? members.length - n - 1 : n].member;
 				const bytes = Buffer.from(String(member));
 				const lo = lower === '-' ? 1 : lower === '+' ? -1 : bytes.compare(lower.bytes);
 				const hi = upper === '+' ? -1 : upper === '-' ? 1 : bytes.compare(upper.bytes);
-				if ((lo > 0 || (lo === 0 && lower.inclusive)) && (hi < 0 || (hi === 0 && upper.inclusive))) result.push(String(member));
+				if (lo < 0 || (lo === 0 && !lower.inclusive) || hi > 0 || (hi === 0 && !upper.inclusive)) continue;
+				if (offset > 0) { offset--; continue; }
+				result.push(String(member));
+				if (result.length === count) break;
 			}
-			if (reverse) result.reverse();
-			if (!limit.length) return result;
-			if (limit.length !== 3 || String(limit[0]).toUpperCase() !== 'LIMIT') throw new Error('ERR syntax error');
-			const offset = Number(limit[1]), count = Number(limit[2]);
-			if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(count)) throw new Error('ERR value is not an integer or out of range');
-			return offset < 0 ? [] : result.slice(offset, count < 0 ? undefined : offset + count);
+			return result;
 		}
 
 		function luaServer() {

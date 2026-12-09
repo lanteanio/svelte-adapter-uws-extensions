@@ -242,6 +242,19 @@ describe('PEXPIRE with a timeout that is not in the future', () => {
 });
 
 describe('multi-pair ZADD and Lua 5.1 unpack stack cap', () => {
+	it('applies lexicographic offsets and limits in the requested traversal direction', async () => {
+		const r = mockRedisClient('').redis;
+		await r.zadd('z', 0, 'd', 0, 'a', 0, 'b', 0, 'c');
+		expect(await r.zrangebylex('z', '(a', '[d', 'LIMIT', 1, 1)).toEqual(['c']);
+		expect(await r.zrevrangebylex('z', '[d', '(a', 'LIMIT', 1, -1)).toEqual(['c', 'b']);
+		expect(await r.zrevrangebylex('z', '+', '-', 'LIMIT', 0, 1)).toEqual(['d']);
+		expect(await r.zrangebylex('z', '-', '+', 'LIMIT', 0, 0)).toEqual([]);
+		expect(await r.zrangebylex('z', '-', '+', 'LIMIT', -1, 2)).toEqual([]);
+		expect(await r.zlexcount('z', '(a', '(d')).toBe(2);
+		await expect(r.zrangebylex('z', '-', '+', 'LIMIT', 1)).rejects.toThrow(/syntax error/);
+		await expect(r.zrangebylex('z', '-', '+', 'LIMIT', 1.5, 1)).rejects.toThrow(/integer/);
+	});
+
 	it('handles multi-pair ZADD with NX/XX, duplicate updates, odd args, and atomic score validation', async () => {
 		const r = mockRedisClient('').redis;
 		expect(await r.zadd('z', 1, 'a', 2, 'b', 3, 'a')).toBe(2);
