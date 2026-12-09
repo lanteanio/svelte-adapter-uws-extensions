@@ -1,4 +1,4 @@
-import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
+import { clearImmediateTimer, clearTimer, monotonicNow, setImmediateTimer, setTimer } from '../shared/runtime.js';
 
 const MAX_ENTRIES = 8192;
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -66,7 +66,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (head === entries.length) return;
 		if (flight) { scheduleExpiry(); return; }
 		if (maxPendingMs > 0 && !metrics) drainScheduledAt = monotonicNow();
-		timer = setTimer(drain, 0);
+		timer = setImmediateTimer(drain);
 		timer?.unref?.();
 	}
 	function stopExpiry() {
@@ -164,7 +164,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		state,
 		drainNow() {
 			if (flight || timer === null) return;
-			clearTimer(timer);
+			clearImmediateTimer(timer);
 			drain();
 		},
 		push(msg, count, channel, topics) {
@@ -236,13 +236,13 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			if (normalizationHead > index) normalizationHead = Math.max(index, normalizationHead - n);
 			if (head === entries.length) {
 				entries.length = 0; head = 0; normalizationHead = 0;
-				if (timer !== null) { clearTimer(timer); timer = null; }
+				if (timer !== null) { clearImmediateTimer(timer); timer = null; }
 				stopExpiry();
 			}
 			if (retained === 0) warned = false;
 		},
 		clear() {
-			if (timer !== null) { clearTimer(timer); timer = null; }
+			if (timer !== null) { clearImmediateTimer(timer); timer = null; }
 			stopExpiry();
 			let messages = 0;
 			for (let i = head; i < entries.length; i++) messages += entries[i].count;

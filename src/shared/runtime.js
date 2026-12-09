@@ -59,6 +59,7 @@ const defaultEnv = Object.freeze({
 		setImmediate: (cb, ...a) => setImmediate(cb, ...a),
 		clear: (h) => clearTimeout(h),
 		clearInterval: (h) => clearInterval(h),
+		clearImmediate: (h) => clearImmediate(h),
 		queueMicrotask: (cb) => queueMicrotask(cb)
 	}),
 	tz: undefined // effective timezone for cron evaluation; undefined = real local TZ
@@ -79,6 +80,7 @@ export const randomBytes = (n) => current.rng.bytes(n);
 export const setTimer = (cb, ms, ...a) => current.timers.set(cb, ms, ...a);
 export const setIntervalTimer = (cb, ms, ...a) => current.timers.setInterval(cb, ms, ...a);
 export const setImmediateTimer = (cb, ...a) => current.timers.setImmediate(cb, ...a);
+export const clearImmediateTimer = (h) => current.timers.clearImmediate(h);
 export const clearTimer = (h) => current.timers.clear(h);
 export const clearIntervalTimer = (h) => current.timers.clearInterval(h);
 export const microtask = (cb) => current.timers.queueMicrotask(cb);
