@@ -1073,7 +1073,10 @@ describe('a refused credential option names the kind of value, never the value',
 	it('every factory option declared as a credential is one of the options pinned above', () => {
 		const declared = [];
 		for (const file of sourceFiles()) {
-			const ast = parseSource(readFileSync(file, 'utf8'));
+			const source = readFileSync(file, 'utf8');
+			// A credential() identifier is literal text or contains a Unicode escape.
+			if (!source.includes('credential') && !source.includes('\\u')) continue;
+			const ast = parseSource(source);
 			walkAst(ast, (node) => {
 				if (node.type !== 'CallExpression' || node.callee.name !== 'defineOptions') return;
 				const schema = node.arguments[1];
