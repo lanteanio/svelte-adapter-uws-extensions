@@ -78,7 +78,11 @@ it('runs startup work under the configured ACL identity on both package connecti
 	try {
 		await admin.redis.ping();
 		owner = typeof admin.redis.nodes === 'function' ? admin.redis.nodes('master')[0] : admin.redis;
-		await owner.acl('SETUSER', username, 'reset', 'on', '>' + password, '+ping', '+acl|whoami', '+quit');
+		// Redis 6 handles QUIT outside its ACL command table. Later versions
+		// expose it there and require the grant for graceful client teardown.
+		const [quitCommand] = await owner.call('COMMAND', 'INFO', 'QUIT');
+		const teardown = quitCommand ? ['+quit'] : [];
+		await owner.acl('SETUSER', username, 'reset', 'on', '>' + password, '+ping', '+acl|whoami', ...teardown);
 		client = createRedisClient({
 			url: 'redis://' + owner.options.host + ':' + owner.options.port, autoShutdown: false,
 			options: { username, password, lazyConnect: true, enableReadyCheck: false, disableClientInfo: true }
