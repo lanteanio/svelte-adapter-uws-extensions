@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { clusterClient } from '../helpers/cluster-client.js';
+import { importSlotKeys, finishSlotMigration, slotOwner } from '../helpers/cluster-reshard.js';
 import { execMultiSlot, keySlot } from '../../../src/shared/cluster.js';
 import { evalCachedName } from '../../../src/shared/eval-cached.js';
 import { scanAndUnlink } from '../../../src/shared/redis-scan.js';
@@ -29,23 +30,39 @@ it('writes bounded owner pipelines across all masters with index-aligned results
 	} finally { redis.pipeline = pipeline; }
 });
 
-it('repairs a partially moved pipeline without executing successful writes twice', async () => {
-	let left, right;
-	for (let i = 0; i < 100; i++) {
+it('repairs a partially moved pipeline without replaying successful writes or moving unrelated slots', async ({ onTestFinished }) => {
+	const control = clusterClient();
+	onTestFinished(() => control.quit());
+	const topology = await control.cluster('SLOTS');
+	const masters = new Map(await Promise.all(control.nodes('master').map(async node => [await node.cluster('MYID'), node])));
+	const left = prefix + 'move:0';
+	const source = slotOwner(topology, keySlot(left));
+	const destination = [...masters.keys()].find(id => id !== source);
+	let right;
+	for (let i = 1; i < 100; i++) {
 		const key = prefix + 'move:' + i;
-		if (!left) left = key;
-		else if (redis.slots[keySlot(left)][0] !== redis.slots[keySlot(key)][0]) { right = key; break; }
+		if (keySlot(key) !== keySlot(left) && slotOwner(topology, keySlot(key)) === source) { right = key; break; }
 	}
 	expect(right).toBeTypeOf('string');
-	await redis.del(left); await redis.del(right);
-	// Simulate a stale local topology after resharding. The real server returns
-	// MOVED for one write while the other succeeds on this pipeline's owner.
-	redis.slots[keySlot(right)] = redis.slots[keySlot(left)];
-	redis._groupsBySlot[keySlot(right)] = redis._groupsBySlot[keySlot(left)];
-	const script = 'return redis.call("INCR", KEYS[1])';
-	expect(await execMultiSlot(redis, [['eval', script, 1, left], ['eval', script, 1, right]])).toEqual([[null, 1], [null, 1]]);
-	expect(await redis.get(left)).toBe('1');
-	expect(await redis.get(right)).toBe('1');
+	const slot = keySlot(right);
+	await redis.del(left);
+	await redis.set(right, '0');
+	const previous = redis.slots.map(owners => owners[0]);
+	// Only the control client moves the slot. The writer still routes both
+	// commands to the original master, which applies one and refuses the other.
+	expect(await importSlotKeys(masters, slot, source, destination)).toBeGreaterThan(0);
+	await finishSlotMigration(masters, slot, source, destination);
+	try {
+		const script = 'return redis.call("INCR", KEYS[1])';
+		expect(await execMultiSlot(redis, [['eval', script, 1, left], ['eval', script, 1, right]])).toEqual([[null, 1], [null, 1]]);
+		expect(await masters.get(source).get(left)).toBe('1');
+		expect(await masters.get(destination).get(right)).toBe('1');
+		expect(redis.slots.every((owners, i) => i === slot || owners[0] === previous[i])).toBe(true);
+	} finally {
+		await importSlotKeys(masters, slot, destination, source);
+		await finishSlotMigration(masters, slot, destination, source);
+		await new Promise((resolve, reject) => redis.refreshSlotsCache(err => err ? reject(err) : resolve()));
+	}
 });
 
 
@@ -58,8 +75,6 @@ it('routes cached scripts in bounded owner pipelines', async () => {
 });
 
 it('completes healthy owner work while another master is paused', async () => {
-	// Refresh after the preceding stale-topology test.
-	await new Promise(resolve => redis.refreshSlotsCache(resolve));
 	let slowKey, fastKey;
 	for (let i = 0; i < 100; i++) {
 		const key = prefix + '{fair' + i + '}';

@@ -73,6 +73,55 @@ export async function clusterTopology(redis) {
 }
 
 const executionQueues = new WeakMap();
+const redirectGuards = new WeakMap();
+
+// ioredis shares one address array across a contiguous range in its slot
+// cache. Its direct MOVED handler edits that array in place, including when
+// the driver itself retries a refused pipeline entry. Give just the moved
+// slot a private copy immediately before the native handler edits it.
+function guardSlotRedirects(redis) {
+	const active = redirectGuards.get(redis);
+	if (active) { active.users++; return active.release; }
+	const original = redis.handleError;
+	if (typeof original !== 'function' || typeof redis.refreshSlotsCache !== 'function' ||
+		!Array.isArray(redis.slots) || !Array.isArray(redis._groupsBySlot)) return;
+	const own = Object.getOwnPropertyDescriptor(redis, 'handleError');
+	if (own ? !own.writable : !Object.isExtensible(redis)) return;
+
+	const state = { users: 1, release };
+	function release() {
+		if (--state.users !== 0) return;
+		redirectGuards.delete(redis);
+		if (redis.handleError !== guarded) return;
+		if (own) Object.defineProperty(redis, 'handleError', own);
+		else delete redis.handleError;
+	}
+	function guarded(error, ttl, handlers) {
+		if (state.users && typeof error?.message === 'string' && error.message.startsWith('MOVED ') &&
+			typeof handlers?.moved === 'function' && Object.getOwnPropertyDescriptor(handlers, 'moved')?.writable) {
+			const cluster = this;
+			const moved = handlers.moved;
+			// A configured retry delay binds this callback for later, possibly
+			// after another topology refresh. Preserve its arguments and receiver.
+			handlers.moved = function (slot, ...args) {
+				const index = Number(slot);
+				if (Number.isInteger(index) && index >= 0 && index < 16384) {
+					const owners = cluster.slots[index];
+					if (Array.isArray(owners)) cluster.slots[index] = owners.slice();
+				}
+				return moved.call(this, slot, ...args);
+			};
+			try { return original.call(this, error, ttl, handlers); }
+			finally { handlers.moved = moved; }
+		}
+		return original.call(this, error, ttl, handlers);
+	}
+	Object.defineProperty(redis, 'handleError', own ? { ...own, value: guarded } : {
+		value: guarded, configurable: true, writable: true
+	});
+	redirectGuards.set(redis, state);
+	return state.release;
+}
 
 // Leave half the client budget available when one Cluster allocation stalls.
 const MAX_NODE_BATCHES = Math.max(1, Math.floor(MAX_REDIS_INFLIGHT_BATCHES / 2));
@@ -406,7 +455,7 @@ async function pipelineBatch(redis, commands, batch, clustered, results, individ
  * @param {Array<[string, ...any]>} commands
  * @returns {Promise<Array<[Error | null, any]>>}
  */
-export function execMultiSlotNow(redis, commands) {
+export async function execMultiSlotNow(redis, commands) {
 	if (commands.length === 0) return Promise.resolve([]);
 	const clustered = isCluster(redis);
 	const results = new Array(commands.length);
@@ -423,14 +472,18 @@ export function execMultiSlotNow(redis, commands) {
 		try { results[index] = [null, await redis[method](...args)]; }
 		catch (error) { results[index] = [error, undefined]; }
 	}
-	const writes = [];
-	for (const [group, indexes] of groups) {
-		if (group === ROUTED_COMMANDS) { for (const index of indexes) writes.push(individual(index)); continue; }
-		for (let offset = 0; offset < indexes.length; offset += MAX_REDIS_PIPELINE_COMMANDS) {
-			writes.push(pipelineBatch(redis, commands, indexes.slice(offset, offset + MAX_REDIS_PIPELINE_COMMANDS), clustered, results, individual));
+	const release = clustered && guardSlotRedirects(redis);
+	try {
+		const writes = [];
+		for (const [group, indexes] of groups) {
+			if (group === ROUTED_COMMANDS) { for (const index of indexes) writes.push(individual(index)); continue; }
+			for (let offset = 0; offset < indexes.length; offset += MAX_REDIS_PIPELINE_COMMANDS) {
+				writes.push(pipelineBatch(redis, commands, indexes.slice(offset, offset + MAX_REDIS_PIPELINE_COMMANDS), clustered, results, individual));
+			}
 		}
-	}
-	return Promise.all(writes).then(() => results);
+		await Promise.all(writes);
+		return results;
+	} finally { if (release) release(); }
 }
 
 // Entries without `indexes` cover every command in order.
@@ -483,10 +536,13 @@ async function execGroups(redis, commands, entries, clustered, currentCommand = 
 	}
 	// Workers pull at most one batch each, so one large call never enqueues an
 	// unbounded number of promises ahead of unrelated calls sharing the client.
-	const settled = await Promise.allSettled(Array.from({ length: Math.min(MAX_REDIS_INFLIGHT_BATCHES, commands.length) }, worker));
-	const failed = settled.find(result => result.status === 'rejected');
-	if (failed) throw failed.reason;
-	return results;
+	const release = clustered && guardSlotRedirects(redis);
+	try {
+		const settled = await Promise.allSettled(Array.from({ length: Math.min(MAX_REDIS_INFLIGHT_BATCHES, commands.length) }, worker));
+		const failed = settled.find(result => result.status === 'rejected');
+		if (failed) throw failed.reason;
+		return results;
+	} finally { if (release) release(); }
 }
 
 /**

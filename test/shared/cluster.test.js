@@ -141,6 +141,58 @@ it('groups cluster pipelines by current owner and retries only explicit routing 
 	expect(retried).toEqual(['c']);
 });
 
+it('isolates a deferred driver MOVED for concurrent callers and restores the original error handler', async () => {
+	const shared = ['old', 'replica'];
+	const slots = [];
+	slots[keySlot('a')] = slots[keySlot('b')] = shared;
+	const pending = [];
+	const handler = function (error, marker, handlers) {
+		expect(this).toBe(redis);
+		if (error.message.startsWith('MOVED ')) return handlers.moved.bind(null, keySlot('a'), marker);
+		return handlers.ask(keySlot('a'), marker);
+	};
+	const redis = Object.assign(Object.create({ handleError: handler }), {
+		nodes: () => [], slots, _groupsBySlot: [], refreshSlotsCache() {},
+		pipeline() { return { get() {}, exec() { return new Promise(resolve => pending.push(resolve)); } }; }
+	});
+	const one = execMultiSlot(redis, [['get', 'a']]);
+	const two = execMultiSlotNow(redis, [['get', 'b']]);
+	const guarded = redis.handleError;
+	expect(guarded).not.toBe(handler);
+
+	const handlers = {
+		moved(slot, owner) { expect(this).toBe(null); redis.slots[slot][0] = owner; return 'moved'; },
+		ask() { expect(this).toBe(handlers); return 'ask'; }
+	};
+	const originalMoved = handlers.moved;
+	const deferred = redis.handleError(new Error('MOVED 1 target'), 'new', handlers);
+	expect(handlers.moved).toBe(originalMoved);
+	expect(redis.handleError(new Error('ASK 1 target'), 'new', handlers)).toBe('ask');
+	expect(slots[keySlot('a')]).toBe(shared);
+	pending[0]([[null, 'a']]);
+	await one;
+	expect(redis.handleError).toBe(guarded);
+	const refreshed = ['old', 'new replica'];
+	slots[keySlot('a')] = slots[keySlot('b')] = refreshed;
+	expect(deferred()).toBe('moved');
+	expect(slots[keySlot('a')]).toEqual(['new', 'new replica']);
+	expect(slots[keySlot('b')]).toBe(refreshed);
+	expect(refreshed).toEqual(['old', 'new replica']);
+	pending[1]([[null, 'b']]);
+	await two;
+	expect(redis.handleError).toBe(handler);
+	expect(Object.hasOwn(redis, 'handleError')).toBe(false);
+
+	const three = execMultiSlot(redis, [['get', 'a']]);
+	const replacement = () => 'caller replacement';
+	redis.handleError = replacement;
+	const disconnected = new Error('Connection closed');
+	pending[2]([[disconnected]]);
+	expect(await three).toEqual([[disconnected]]);
+	expect(pending).toHaveLength(3);
+	expect(redis.handleError).toBe(replacement);
+});
+
 it('groups by the node list ioredis rewrites in place after a MOVED reply', async () => {
 	// One node list shared by every slot of a range, as ioredis assigns them.
 	const rangeA = ['nodeA:6379', 'replicaA:6379'], rangeB = ['nodeB:6379', 'replicaB:6379'];
