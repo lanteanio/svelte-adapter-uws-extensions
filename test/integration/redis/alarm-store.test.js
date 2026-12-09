@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { isCluster } from '../../../src/shared/cluster.js';
 import { createAlarmStore } from '../../../src/redis/alarm-store.js';
 import { alarmGenerationContract } from '../../helpers/alarm-generation-contract.js';
 import { alarmExecutionContract } from '../../helpers/alarm-execution-contract.js';
@@ -88,6 +89,41 @@ describe('redis ordered alarm generations (integration)', { retry: 0 }, () => {
 		expect(await storeB.get(topic)).toMatchObject({ topic, generation });
 		expect(await clientA.redis.exists(key('clear-lock'), key('clear-reserved'), key('clear-committed'))).toBe(0);
 	});
+	it('keeps live schedules and retryable executions when a required write permission is denied', async () => {
+		const redis = clientA.redis;
+		const nodes = isCluster(redis) ? redis.nodes('all') : [redis];
+		const username = 'alarm-clear-acl-test', password = 'isolated-integration-only';
+		const grants = (...args) => Promise.all(nodes.map(node => node.acl('SETUSER', username, ...args)));
+		let restricted;
+		try {
+			const schedule = await storeA.nextGeneration('schedule');
+			await storeA.set('schedule', 10, { id: 'keep' }, schedule);
+			const retry = await storeA.nextGeneration('retry');
+			await storeA.set('retry', 5, null, retry);
+			await storeA.claim('retry', retry);
+			await grants('reset', 'on', '>' + password, '~*', '+@all', '-hincrby');
+			restricted = isCluster(redis)
+				? redis.duplicate([], { lazyConnect: true, redisOptions: { ...redis.options.redisOptions, username, password } })
+				: redis.duplicate({ lazyConnect: true, username, password });
+			await restricted.connect();
+			const store = createAlarmStore({ ...clientA, redis: restricted });
+			await expect(store.nextGeneration('new')).rejects.toThrow();
+			expect(await storeA.nextGeneration('new')).toBe('1');
+			for (const denied of ['rename', 'persist']) {
+				await grants('+@all', '-' + denied);
+				await expect(store.clear()).rejects.toThrow();
+				expect(await storeA.get('schedule')).toMatchObject({ generation: schedule, meta: { id: 'keep' } });
+				expect(await storeA.getExecution('retry', retry)).toMatchObject({ generation: retry, attempt: 1 });
+				const key = name => clientA.key('alarm:{alarms}:' + name);
+				expect(await redis.exists(key('clear-reserved'), key('clear-committed'), key('clear-lock'))).toBe(0);
+			}
+			expect(await storeA.requeue('retry', retry, 1, { at: 20, allowAbandoned: true })).toBe(true);
+		} finally {
+			restricted?.disconnect();
+			await Promise.all(nodes.map(node => node.acl('DELUSER', username)));
+		}
+	});
+
 	it('orders execution ids by topic bytes even when topics contain NUL', async () => {
 		const accented = 'a' + String.fromCharCode(0xe9);
 		for (const topic of ['ab', 'a\0b', 'a', 'a\0', accented]) {

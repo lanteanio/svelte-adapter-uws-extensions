@@ -171,16 +171,35 @@ if operation == 'clear-page' or operation == 'clear-commit' then
   end
   local keep = redis.call('EXISTS', KEYS[11]) == 1
   if keep ~= (redis.call('EXISTS', KEYS[12]) == 1) then corrupt() end
-  if keep and redis.acl_check_cmd then
-    if not redis.acl_check_cmd('RENAME', KEYS[11], KEYS[3]) or not redis.acl_check_cmd('RENAME', KEYS[12], KEYS[4])
-      or not redis.acl_check_cmd('PERSIST', KEYS[11]) or not redis.acl_check_cmd('PERSIST', KEYS[12]) then
+  if redis.acl_check_cmd then
+    if not redis.acl_check_cmd('UNLINK', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[10]) then
+      fail('redis alarm store: clear requires UNLINK on the alarm namespace')
+    end
+    if keep and (not redis.acl_check_cmd('RENAME', KEYS[11], KEYS[3]) or not redis.acl_check_cmd('RENAME', KEYS[12], KEYS[4])
+      or not redis.acl_check_cmd('PERSIST', KEYS[3]) or not redis.acl_check_cmd('PERSIST', KEYS[4])) then
       fail('redis alarm store: clear requires RENAME and PERSIST on retained authority')
     end
+  else
+    -- Pre-7 Redis enforces command ACLs inside scripts without offering
+    -- acl_check_cmd. All declared keys share its single read/write ACL grant.
+    -- Probe RENAME on the same staging key and PERSIST on its renewable TTL.
+    -- UNLINK of our lease proves that command before publishing any floors.
+    if keep then
+      redis.call('RENAME', KEYS[11], KEYS[11])
+      redis.call('PEXPIRE', KEYS[11], 60000)
+      redis.call('PERSIST', KEYS[11])
+      redis.call('PEXPIRE', KEYS[11], 60000)
+    end
+    redis.call('UNLINK', KEYS[10])
   end
   if #updates > 0 then redis.call('HSET', KEYS[9], unpack(updates)) end
-  if keep then redis.call('PERSIST', KEYS[11]); redis.call('PERSIST', KEYS[12]) end
   redis.call('UNLINK', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[10])
-  if keep then redis.call('RENAME', KEYS[11], KEYS[3]); redis.call('RENAME', KEYS[12], KEYS[4]) end
+  if keep then
+    redis.call('RENAME', KEYS[11], KEYS[3])
+    redis.call('RENAME', KEYS[12], KEYS[4])
+    redis.call('PERSIST', KEYS[3])
+    redis.call('PERSIST', KEYS[4])
+  end
   return 1
 end
 if owner then return {'@alarm-clear-busy'} end
@@ -261,11 +280,20 @@ if operation == 'next' then
     local retired = floor(bucket(row.topic))
     -- HINCRBY returns a lossy Lua number. Use Redis' exact integer addition,
     -- checking the permission before creating either authority field.
-    if redis.acl_check_cmd and not redis.acl_check_cmd('HINCRBY', KEYS[3], row.topic, 1) then
-      fail('redis alarm store: reservation requires HINCRBY')
+    if redis.acl_check_cmd then
+      if not redis.acl_check_cmd('HINCRBY', KEYS[3], row.topic, 1)
+        or not redis.acl_check_cmd('HSET', KEYS[4], row.topic, retired)
+        or (retired ~= '0' and not redis.acl_check_cmd('HSET', KEYS[3], row.topic, retired)) then
+        fail('redis alarm store: reservation requires HINCRBY and HSET on its authority')
+      end
+      redis.call('HSET', KEYS[4], row.topic, retired)
+      if retired ~= '0' then redis.call('HSET', KEYS[3], row.topic, retired) end
+    else
+      -- Both fresh fields are absent. One command permission covers every
+      -- write, so denied HINCRBY cannot strand a committed-only authority.
+      redis.call('HINCRBY', KEYS[4], row.topic, retired)
+      if retired ~= '0' then redis.call('HINCRBY', KEYS[3], row.topic, retired) end
     end
-    redis.call('HSET', KEYS[4], row.topic, retired)
-    if retired ~= '0' then redis.call('HSET', KEYS[3], row.topic, retired) end
   end
   redis.call('HINCRBY', KEYS[3], row.topic, 1)
   return redis.call('HGET', KEYS[3], row.topic)
