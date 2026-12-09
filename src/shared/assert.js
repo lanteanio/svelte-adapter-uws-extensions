@@ -138,15 +138,32 @@ function recordViolation(category, severity) {
  *   for the structured log entry. PII keys are stripped via
  *   `stripInternal` before logging.
  */
+function safeStripInternal(context) {
+	if (!context) return undefined;
+	try {
+		return stripInternal(context);
+	} catch {
+		return { contextRedactionFailed: true };
+	}
+}
+
+function safeTestPayload(body) {
+	try {
+		return JSON.stringify(body);
+	} catch {
+		return JSON.stringify({ category: body.category, severity: body.severity, contextSerializationFailed: true });
+	}
+}
+
 export function assert(cond, category, context) {
 	if (cond) return;
 	recordViolation(category, 'soft');
-	const safeContext = context ? stripInternal(context) : undefined;
-	const payload = JSON.stringify(safeContext === undefined
-		? { category }
-		: { category, context: safeContext });
+	const safeContext = safeStripInternal(context);
 	console.error(assertionDiagnostic('warn', category, safeContext));
 	if (isTestMode()) {
+		const payload = safeTestPayload(safeContext === undefined
+			? { category }
+			: { category, context: safeContext });
 		throw new Error('extensions assertion failed: ' + category + ' ' + payload);
 	}
 	// Production: counter + log only. Throwing here could corrupt state
@@ -170,12 +187,12 @@ export function assert(cond, category, context) {
 export function fatal(cond, category, context) {
 	if (cond) return;
 	recordViolation(category, 'fatal');
-	const safeContext = context ? stripInternal(context) : undefined;
-	const payload = JSON.stringify(safeContext === undefined
-		? { category, severity: 'fatal' }
-		: { category, context: safeContext, severity: 'fatal' });
+	const safeContext = safeStripInternal(context);
 	console.error(assertionDiagnostic('fatal', category, safeContext));
 	if (isTestMode()) {
+		const payload = safeTestPayload(safeContext === undefined
+			? { category, severity: 'fatal' }
+			: { category, context: safeContext, severity: 'fatal' });
 		throw new Error('extensions fatal: ' + category + ' ' + payload);
 	}
 	// Production: defer the termination so the current callback frame completes
@@ -219,7 +236,7 @@ export function resetFatalSink() {
 export function devAssert(cond, message, context) {
 	if (isProd()) return;
 	if (cond) return;
-	const safeContext = context ? stripInternal(context) : undefined;
+	const safeContext = safeStripInternal(context);
 	console.error(assertionDiagnostic('error', 'development.assertion', safeContext, message));
 	const err = new Error('extensions devAssert: ' + message);
 	// @ts-ignore augment with context for the caller

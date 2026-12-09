@@ -74,16 +74,215 @@ describe('circuit breaker', () => {
 			breaker.destroy();
 		});
 
-		it('caps the per-key state map, evicting the oldest non-default key', () => {
-			const breaker = createCircuitBreaker({ failureThreshold: 1 });
-			breaker.failure(undefined, 'k0'); // k0 is the oldest non-default key, now broken
+		it('keeps reads read-only and evicts healthy non-default keys before broken ones at MAX_BREAKER_KEYS', () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 2 });
+			breaker.failure(undefined, 'k0');
+			breaker.failure(undefined, 'k0'); // k0 is broken
 			expect(breaker.stateOf('k0')).toBe('broken');
-			// Touch enough fresh keys to exceed MAX_BREAKER_KEYS (10000); the oldest
-			// non-default key (k0) is evicted and recreates healthy on next access, so
-			// the map cannot grow without bound from a keyed caller.
-			for (let i = 1; i <= 10001; i++) breaker.stateOf('k' + i);
+
+			// Read-only lookups and healthy guards across > MAX_BREAKER_KEYS keys
+			// must not allocate slots or evict broken keys.
+			for (let i = 1; i <= MAX_BREAKER_KEYS + 50; i++) {
+				expect(breaker.stateOf('read-' + i)).toBe('healthy');
+				expect(breaker.failuresOf('read-' + i)).toBe(0);
+				breaker.guard('read-' + i);
+			}
+			expect(breaker.stateOf('k0')).toBe('broken');
+
+			// Fill the remaining slots with partially-failed (still healthy) keys,
+			// then add one more: a healthy key is evicted while broken 'k0' survives.
+			for (let i = 1; i < MAX_BREAKER_KEYS; i++) breaker.failure(undefined, 'h-' + i);
+			breaker.failure(undefined, 'h-overflow');
+			expect(breaker.stateOf('k0')).toBe('broken');
+			expect(breaker.failuresOf('h-1')).toBe(0);
+			breaker.destroy();
+		});
+
+		it('caps the per-key map when all entries are broken by evicting the oldest non-default key', () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+			breaker.failure(undefined, 'k0');
+			expect(breaker.stateOf('k0')).toBe('broken');
+			for (let i = 1; i <= MAX_BREAKER_KEYS; i++) breaker.failure(undefined, 'b-' + i);
 			expect(breaker.stateOf('k0')).toBe('healthy');
 			breaker.destroy();
+		});
+
+		it('passes the partition key as the third argument to onStateChange and subscribe listeners', () => {
+			const seenOnChange = [];
+			const seenSub = [];
+			const breaker = createCircuitBreaker({
+				failureThreshold: 1,
+				onStateChange: (from, to, key) => seenOnChange.push([from, to, key])
+			});
+			breaker.subscribe((from, to, key) => seenSub.push([from, to, key]));
+			breaker.failure();
+			breaker.failure(undefined, 'tenant-a');
+			breaker.reset('tenant-a');
+			breaker.reset();
+			const expected = [
+				['healthy', 'broken', ''],
+				['healthy', 'broken', 'tenant-a'],
+				['broken', 'healthy', 'tenant-a'],
+				['broken', 'healthy', '']
+			];
+			expect(seenOnChange).toEqual(expected);
+			expect(seenSub).toEqual(expected);
+			breaker.destroy();
+		});
+
+		it('re-opens a hung probe after probeTimeout and schedules the next probe window', async () => {
+			vi.useFakeTimers();
+			try {
+				const transitions = [];
+				const breaker = createCircuitBreaker({
+					failureThreshold: 1,
+					resetTimeout: 50,
+					probeTimeout: 40,
+					onStateChange: (from, to, key) => transitions.push([from, to, key])
+				});
+				breaker.failure(undefined, 't1');
+				await vi.advanceTimersByTimeAsync(50);
+				expect(breaker.stateOf('t1')).toBe('probing');
+
+				const staleRelease = breaker.guard('t1');
+				expect(() => breaker.guard('t1')).toThrow(CircuitBrokenError);
+
+				// Probe hangs past probeTimeout -> circuit re-opens.
+				await vi.advanceTimersByTimeAsync(40);
+				expect(breaker.stateOf('t1')).toBe('broken');
+				expect(() => breaker.guard('t1')).toThrow(CircuitBrokenError);
+
+				// Late release from the hung probe must not leak budget into the next window.
+				staleRelease();
+				await vi.advanceTimersByTimeAsync(50);
+				expect(breaker.stateOf('t1')).toBe('probing');
+				const release2 = breaker.guard('t1');
+				expect(() => breaker.guard('t1')).toThrow(CircuitBrokenError);
+
+				// Releasing cancels the probe timeout so the circuit stays probing until verdict.
+				release2();
+				await vi.advanceTimersByTimeAsync(100);
+				expect(breaker.stateOf('t1')).toBe('probing');
+				breaker.success('t1');
+				expect(breaker.stateOf('t1')).toBe('healthy');
+				expect(transitions).toEqual([
+					['healthy', 'broken', 't1'],
+					['broken', 'probing', 't1'],
+					['probing', 'broken', 't1'],
+					['broken', 'probing', 't1'],
+					['probing', 'healthy', 't1']
+				]);
+				breaker.destroy();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('validates probeTimeout', () => {
+			expect(() => createCircuitBreaker({ probeTimeout: -1 })).toThrow('non-negative number');
+			expect(() => createCircuitBreaker({ probeTimeout: NaN })).toThrow('non-negative number');
+			expect(() => createCircuitBreaker({ probeTimeout: '50' })).toThrow('non-negative number');
+		});
+
+		it('destroy() clears listeners and prevents post-destroy failures from arming timers', async () => {
+			vi.useFakeTimers();
+			try {
+				const events = [];
+				const breaker = createCircuitBreaker({
+					failureThreshold: 1,
+					resetTimeout: 50,
+					probeTimeout: 50,
+					onStateChange: (from, to) => events.push([from, to])
+				});
+				breaker.subscribe((from, to) => events.push(['sub', from, to]));
+				breaker.destroy();
+
+				const unsub = breaker.subscribe((from, to) => events.push(['post', from, to]));
+				unsub();
+				breaker.failure(new Error('late'));
+				expect(events).toEqual([]);
+				expect(vi.getTimerCount()).toBe(0);
+				await vi.advanceTimersByTimeAsync(200);
+				expect(breaker.state).toBe('broken');
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('does not arm a reset timer when an onStateChange listener resets the breaker during transition to broken', async () => {
+			vi.useFakeTimers();
+			try {
+				let breaker;
+				breaker = createCircuitBreaker({
+					failureThreshold: 1,
+					resetTimeout: 50,
+					onStateChange: (_from, to, key) => {
+						if (to === 'broken') breaker.reset(key);
+					}
+				});
+				breaker.failure();
+				expect(breaker.state).toBe('healthy');
+				expect(vi.getTimerCount()).toBe(0);
+				await vi.advanceTimersByTimeAsync(200);
+				expect(breaker.state).toBe('healthy');
+
+				breaker.failure(undefined, 'tenant-r');
+				expect(breaker.stateOf('tenant-r')).toBe('healthy');
+				expect(vi.getTimerCount()).toBe(0);
+				await vi.advanceTimersByTimeAsync(200);
+				expect(breaker.stateOf('tenant-r')).toBe('healthy');
+				breaker.destroy();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('clears sibling probe timers on probeConcurrency > 1 timeout, success, destroy, and eviction', async () => {
+			vi.useFakeTimers();
+			try {
+				const b1 = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, probeConcurrency: 2, probeTimeout: 40 });
+				b1.failure();
+				await vi.advanceTimersByTimeAsync(50);
+				const r1 = b1.guard();
+				await vi.advanceTimersByTimeAsync(20);
+				const r2 = b1.guard();
+				expect(vi.getTimerCount()).toBe(2);
+				// First probe times out at t=40 -> re-opens circuit and clears second probe's timer.
+				await vi.advanceTimersByTimeAsync(20);
+				expect(b1.state).toBe('broken');
+				expect(vi.getTimerCount()).toBe(1); // only resetTimer remains
+				r1();
+				r2();
+				await vi.advanceTimersByTimeAsync(50);
+				expect(b1.state).toBe('probing');
+				b1.guard();
+				b1.guard();
+				expect(vi.getTimerCount()).toBe(2);
+				b1.success();
+				expect(b1.state).toBe('healthy');
+				expect(vi.getTimerCount()).toBe(0);
+				b1.destroy();
+
+				const b2 = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, probeTimeout: 40 });
+				b2.failure(undefined, 'in-flight');
+				await vi.advanceTimersByTimeAsync(50);
+				b2.guard('in-flight');
+				expect(vi.getTimerCount()).toBe(1);
+				b2.destroy();
+				expect(vi.getTimerCount()).toBe(0);
+
+				const b3 = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, probeTimeout: 40 });
+				b3.failure(undefined, 'victim');
+				await vi.advanceTimersByTimeAsync(50);
+				b3.guard('victim');
+				expect(vi.getTimerCount()).toBe(1);
+				for (let i = 0; i < MAX_BREAKER_KEYS; i++) b3.failure(undefined, 'fill-' + i);
+				expect(b3.stateOf('victim')).toBe('healthy');
+				b3.destroy();
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 
@@ -1235,9 +1434,9 @@ describe('cancelled breaker admissions', () => {
 			const staleRelease = breaker.guard('victim');
 			expect(() => breaker.guard('victim')).toThrow(CircuitBrokenError);
 
-			// Fill the map with other keys to evict the oldest keyed entry ('victim').
+			// Fill the map with other broken keys to evict the oldest keyed entry ('victim').
 			for (let i = 0; i < MAX_BREAKER_KEYS; i++) {
-				breaker.stateOf('evict:' + i);
+				breaker.failure(new Error('evict'), 'evict:' + i);
 			}
 			expect(breaker.stateOf('victim')).toBe('healthy');
 

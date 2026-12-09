@@ -21,7 +21,9 @@ it('exposes healthy idle state, keyed transitions and timer recovery without ide
 	expect(metrics.serialize()).toContain('circuit_breaker_states{state="probing"} 1');
 	breaker.success('private-user-123');
 	output = metrics.serialize();
-	expect(output).toContain('circuit_breaker_states{state="healthy"} 2');
+	expect(output).toContain('circuit_breaker_states{state="healthy"} 1');
+	expect(output).toContain('circuit_breaker_states{state="broken"} 0');
+	expect(output).toContain('circuit_breaker_states{state="probing"} 0');
 	expect(output).toContain('circuit_breaker_transitions_total{from="probing",to="healthy"} 1');
 	stop(); breaker.destroy();
 });
@@ -44,11 +46,13 @@ it('deduplicates repeated bindings and removes only the final reference', () => 
 });
 
 it('scrapes current partitions after state eviction rather than accumulating stale states', () => {
-	const metrics = createMetrics(), breaker = createCircuitBreaker();
+	const metrics = createMetrics(), breaker = createCircuitBreaker({ failureThreshold: 2 });
 	const stop = wireBreakerMetrics(breaker, metrics);
-	for (let i = 0; i < 10010; i++) breaker.stateOf('private-' + i);
+	for (let i = 0; i < 10010; i++) breaker.stateOf('read-' + i);
+	expect(metrics.serialize()).toContain('circuit_breaker_states{state="healthy"} 1');
+	for (let i = 0; i < 10010; i++) breaker.failure(undefined, 'private-' + i);
 	const output = metrics.serialize();
-	expect(output).toContain('circuit_breaker_states{state="healthy"} 10000');
+	expect(output).toContain('circuit_breaker_states{state="healthy"} 10001');
 	expect(output).not.toContain('private-');
 	stop(); breaker.destroy();
 });

@@ -66,6 +66,38 @@ describe('resume topic bound', () => {
 		expect(replayed.sort()).toEqual(['room:1', 'room:2']);
 	});
 
+	it('bounds concurrent replay calls and settles per topic so one failure keeps other watermarks', async () => {
+		let inFlight = 0;
+		let peak = 0;
+		const hook = createResumeHook({
+			currentEpochs: async (topics) => new Map(topics.map((t) => [t, 1])),
+			replay: async (_ws, topic) => {
+				inFlight++;
+				if (inFlight > peak) peak = inFlight;
+				try {
+					await new Promise((r) => setTimeout(r, 2));
+					if (topic === 'room:10') throw new Error('storage timeout');
+					return 42;
+				} finally {
+					inFlight--;
+				}
+			}
+		});
+		const lastSeenSeqs = {};
+		for (let i = 0; i < 64; i++) lastSeenSeqs['room:' + i] = 1;
+
+		const watermarks = await hook(mockWs({ id: 'u' }), {
+			lastSeenSeqs,
+			platform: mockPlatform()
+		});
+		expect(peak).toBeGreaterThan(1);
+		expect(peak).toBeLessThanOrEqual(16);
+		expect(watermarks['room:0']).toBe(42);
+		expect(watermarks['room:63']).toBe(42);
+		expect(watermarks['room:10']).toBeUndefined();
+		expect(Object.keys(watermarks)).toHaveLength(63);
+	});
+
 	describe('truncation report', () => {
 		function overflowing() {
 			const lastSeenSeqs = {};

@@ -363,5 +363,60 @@ describe('shared/assert', () => {
 		it('resetFatalSink restores the default sink', () => {
 			expect(() => resetFatalSink()).not.toThrow();
 		});
+
+		it('does not crash production assert or fatal when context contains BigInt or a throwing getter', async () => {
+			const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const exit = vi.fn();
+			setFatalSink({ exit });
+			const originalVitest = process.env.VITEST;
+			const originalNodeEnv = process.env.NODE_ENV;
+			const throwingContext = Object.defineProperty({}, 'boom', {
+				enumerable: true,
+				get() { throw new Error('getter exploded'); }
+			});
+			try {
+				delete process.env.VITEST;
+				process.env.NODE_ENV = 'production';
+				expect(() => assert(false, 'prod.bigint', { id: 123n })).not.toThrow();
+				expect(() => assert(false, 'prod.getter', throwingContext)).not.toThrow();
+				expect(() => fatal(false, 'prod.fatal.bigint', { id: 456n })).not.toThrow();
+				expect(() => fatal(false, 'prod.fatal.getter', throwingContext)).not.toThrow();
+				expect(getAssertionCounters().get('prod.bigint')).toBe(1);
+				expect(getAssertionCounters().get('prod.getter')).toBe(1);
+				expect(getAssertionCounters().get('prod.fatal.bigint')).toBe(1);
+				expect(getAssertionCounters().get('prod.fatal.getter')).toBe(1);
+				expect(errSpy).toHaveBeenCalledTimes(4);
+				await Promise.resolve();
+				expect(exit).toHaveBeenCalledTimes(2);
+			} finally {
+				resetFatalSink();
+				if (originalVitest === undefined) delete process.env.VITEST;
+				else process.env.VITEST = originalVitest;
+				if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+				else process.env.NODE_ENV = originalNodeEnv;
+				errSpy.mockRestore();
+			}
+		});
+
+		it('handles BigInt and throwing getters cleanly in test mode', () => {
+			const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const throwingContext = Object.defineProperty({}, 'boom', {
+				enumerable: true,
+				get() { throw new Error('getter exploded'); }
+			});
+			try {
+				expect(() => assert(false, 'test.bigint', { id: 99n })).toThrow(/extensions assertion failed: test\.bigint/);
+				expect(() => assert(false, 'test.getter', throwingContext)).toThrow(/extensions assertion failed: test\.getter/);
+				expect(() => fatal(false, 'test.fatal.bigint', { id: 99n })).toThrow(/extensions fatal: test\.fatal\.bigint/);
+				expect(() => fatal(false, 'test.fatal.getter', throwingContext)).toThrow(/extensions fatal: test\.fatal\.getter/);
+				let devErr = null;
+				try { devAssert(false, 'dev.getter', throwingContext); } catch (e) { devErr = e; }
+				expect(devErr).toBeInstanceOf(Error);
+				expect(devErr.message).toBe('extensions devAssert: dev.getter');
+				expect(devErr.context).toEqual({ contextRedactionFailed: true });
+			} finally {
+				errSpy.mockRestore();
+			}
+		});
 	});
 });

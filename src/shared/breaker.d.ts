@@ -13,8 +13,13 @@ export interface CircuitBreakerOptions {
 	 * the circuit, any failure re-opens it. @default 1
 	 */
 	probeConcurrency?: number;
+	/**
+	 * Optional ceiling in milliseconds for an admitted half-open probe before
+	 * re-opening the circuit (`0` disables automatic timeout). @default 0
+	 */
+	probeTimeout?: number;
 	/** Called on state transitions. */
-	onStateChange?: (from: string, to: string) => void;
+	onStateChange?: (from: string, to: string, key: string) => void;
 }
 
 export interface CircuitBreaker {
@@ -54,8 +59,8 @@ export interface CircuitBreaker {
 	 * Listener errors are swallowed so one bad listener cannot break
 	 * the others.
 	 */
-	subscribe(handler: (from: string, to: string) => void): () => void;
-	/** Clear internal timers. */
+	subscribe(handler: (from: string, to: string, key: string) => void): () => void;
+	/** Clear internal timers and registered listeners. */
 	destroy(): void;
 }
 

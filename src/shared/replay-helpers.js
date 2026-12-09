@@ -32,6 +32,7 @@ export function incompleteReplayErasure(removed) {
 
 /** In-flight authorization checks per resume frame. */
 const RESUME_AUTH_CONCURRENCY = 32;
+const RESUME_REPLAY_CONCURRENCY = 16;
 
 /**
  * How often one resume hook may report topic-set truncation. Any socket can
@@ -254,12 +255,13 @@ export function parseReplayOptions(prefix, options) {
  * Resume is the reconnect-storm hot path, so the store round-trips are
  * batched: every needed epoch read goes through ONE `currentEpochs` call
  * (one pipeline/query round trip instead of one per topic), and the
- * per-topic gap-fills run CONCURRENTLY (a client resuming N topics pays one
- * replay latency, not the sum). Each topic's own frame order is preserved
- * by its replay call, and topics are independent per-topic channels, so
- * cross-topic interleaving on the socket is free. A gap-fill rejection
- * propagates (Promise.all - the sibling fills still run to completion with
- * their rejections observed).
+ * per-topic gap-fills run through a bounded worker pool (at most
+ * `RESUME_REPLAY_CONCURRENCY` concurrent `replay()` calls) so large topic
+ * sets cannot exhaust client in-flight limits. Each topic's own frame order
+ * is preserved by its replay call, and topics settle independently: a
+ * failing topic is omitted from `covered` so the adapter falls back to its
+ * conservative pre-window floor for that topic while sibling topics keep
+ * their watermarks.
  *
  * Covered watermark: resolves `{ [topic]: highestSeqCovered }` for every topic
  * it gap-filled, where the value is the seq the store's `replay()` reported
@@ -367,8 +369,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			}
 		}
 		const have = epochTopics.length > 0 ? await currentEpochs(epochTopics) : null;
-		const fills = [];
-		const fillTopics = [];
+		const pendingFills = [];
 		for (const [topic, sinceSeq] of authorized) {
 			// Normalize wire-supplied sinceSeq. Reject non-integers (fractional,
 			// NaN, Infinity, non-number) by falling through to 0 (resume from
@@ -386,18 +387,29 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			// The presented epoch goes along, so the store checks it again in the
 			// same read as the entries: a reset between the compare above and that
 			// read answers truncated rather than the new numbering.
-			fills.push(replay(ws, topic, seq, ctx.platform, ctx.reqId, want === null ? undefined : want, RESUME_PREAUTHORIZED));
-			fillTopics.push(topic);
+			pendingFills.push({ topic, seq, want: want === null ? undefined : want });
 		}
-		const results = await Promise.all(fills);
 		// Prototype-free so a hostile topic name (e.g. __proto__) still lands
 		// as an own property instead of being silently swallowed by the
 		// Object.prototype setter, which would drop that topic's watermark.
 		/** @type {Record<string, number>} */
 		const covered = Object.create(null);
-		for (let i = 0; i < results.length; i++) {
-			if (typeof results[i] === 'number') covered[fillTopics[i]] = /** @type {number} */ (results[i]);
+		let nextFill = 0;
+		async function replayWorker() {
+			while (nextFill < pendingFills.length) {
+				const item = pendingFills[nextFill++];
+				try {
+					const wm = await replay(ws, item.topic, item.seq, ctx.platform, ctx.reqId, item.want, RESUME_PREAUTHORIZED);
+					if (typeof wm === 'number') covered[item.topic] = wm;
+				} catch {
+					// Per-topic settlement: one failing topic must not discard
+					// watermarks already collected for sibling topics.
+				}
+			}
 		}
+		const replayWorkers = [];
+		for (let i = 0; i < Math.min(RESUME_REPLAY_CONCURRENCY, pendingFills.length); i++) replayWorkers.push(replayWorker());
+		await Promise.all(replayWorkers);
 		return covered;
 	};
 }
