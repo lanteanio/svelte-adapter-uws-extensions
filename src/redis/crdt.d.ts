@@ -3,8 +3,8 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 
 export interface CrdtClusterOptions {
 	/**
-	 * Per-topic persist-lease TTL (ms). The lease holder is the sole snapshot
-	 * writer for a topic; set it above the document's `debounceWait` so the
+	 * Per-topic persist-lease TTL (ms). A store can outlive this lease.
+	 * Set it above the document's `debounceWait` so the
 	 * holder keeps renewing across scheduled stores and the lease only rotates
 	 * when the holder goes quiet or dies. Default 6000 (suits the 2s document
 	 * debounce default). A newly acquired lease waits up to a third of it for
@@ -72,8 +72,8 @@ export interface CrdtPersistLease {
  * The cluster coordinator for conflict-free documents. Pure transport: it
  * relays applied updates so every instance's replica converges, answers
  * cold-join sync requests, resyncs the replicas after the relay lost traffic,
- * and gates snapshot persistence to one writer per topic. The replica itself lives in the adapter and is owned by the realtime
- * layer.
+ * and coordinates snapshot writers with a per-topic lease. The realtime layer
+ * owns the adapter replica.
  */
 export interface CrdtCluster {
 	/** This instance's relay identity (stable for the coordinator's life). */
@@ -87,7 +87,7 @@ export interface CrdtCluster {
 	/** Answer a peer's sync request with the updates it lacks (targeted at one instance). */
 	sendSyncReply(declKey: string, topic: string, bytes: Uint8Array | number[], toInstance: string): void;
 	/**
-	 * Try to become (or stay) the sole snapshot writer for a topic. Resolves
+	 * Acquire or renew the topic's snapshot lease. Resolves
 	 * true when this instance holds the per-topic persist lease and may write;
 	 * false when another instance holds it (skip). A newly acquired lease, and
 	 * one renewed while a resync of the topic runs, first waits for a sync

@@ -3,8 +3,8 @@ import type { CircuitBreaker } from '../shared/breaker.js';
 
 export interface SmoothClusterOptions {
 	/**
-	 * Per-topic ownership-lease TTL (ms). The lease holder is the sole tick
-	 * authority for a topic; the realtime layer renews it (`renewOwner`) at most
+	 * Per-topic ownership-lease TTL (ms). An in-flight tick can outlive the
+	 * lease. The realtime layer renews it (`renewOwner`) at most
 	 * every three seconds or a third of the granted duration while it holds live
 	 * entities, so the lease only rotates when the holder goes quiet or dies.
 	 * A grant guarantees the caller 98% of this; the rest absorbs clock rate

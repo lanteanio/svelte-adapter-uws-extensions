@@ -8,8 +8,7 @@
  * between instances so every instance's replica converges, answers a
  * cold-joining instance's sync request with whatever a live peer holds beyond
  * the persisted snapshot, repairs the replicas after the relay lost traffic,
- * and gates snapshot persistence to one writer per topic so concurrent
- * instances never clobber each other's stores.
+ * and coordinates snapshot writers with a per-topic lease.
  *
  * The model, and why it is correct:
  *
@@ -50,11 +49,10 @@
  *     that requester again on recovery. A receiver that has to drop an envelope
  *     arriving in parts (its reassembly buffer is full, or the parts stopped
  *     arriving) resyncs that topic too.
- *   - **One writer per topic.** Snapshot persistence is gated by a per-topic
- *     lease (`acquirePersist`): the lease holder is the sole persister for that
- *     topic, so two instances can never write divergent snapshots to the same
- *     key. The lease rotates when the holder's last local subscriber leaves or
- *     it dies.
+ *   - **Snapshot writes use a cooperative lease.** After `acquirePersist`
+ *     grants the lease, a slow external store can outlive it and replace
+ *     a successor's snapshot. A live peer that retains missing edits can
+ *     supply them during sync.
  *   - **Sync before the first write.** A replica only holds what reached it,
  *     so a freshly acquired lease (or one renewed while a resync for the topic
  *     is running) waits for a sync round - bounded to a third of the lease TTL
@@ -302,7 +300,7 @@ function positive(v, fallback) {
 /**
  * @typedef {Object} CrdtClusterOptions
  * @property {number} [persistLeaseMs=6000] - Per-topic persist-lease TTL. The
- *   lease holder is the sole snapshot writer for a topic; the TTL should
+ *   lease coordinates snapshot writers for a topic. The TTL should
  *   exceed the document's `debounceWait` so the holder keeps renewing across
  *   scheduled stores and the lease only rotates when the holder goes quiet or
  *   dies. Default 6s suits the 2s document debounce default. A freshly
@@ -1471,7 +1469,7 @@ export function createCrdtCluster(client, options = {}) {
 		: null;
 
 	/**
-	 * Try to become (or stay) the sole snapshot writer for a topic. A newly
+	 * Acquire or renew the topic's snapshot lease. A newly
 	 * acquired lease stays pending as fresh through rejected barriers and
 	 * boolean `acquirePersist` calls; the first successful result with
 	 * `consume` reports it and clears it. An ordinary renewal or a contender
@@ -1591,7 +1589,7 @@ export function createCrdtCluster(client, options = {}) {
 		},
 
 		/**
-		 * Try to become (or stay) the sole snapshot writer for a topic. Returns
+		 * Acquire or renew the topic's snapshot lease. Returns
 		 * true when this instance holds the per-topic persist lease and may
 		 * write; false when another instance holds it (skip - that instance
 		 * persists). Uses the same convergence and error barrier as

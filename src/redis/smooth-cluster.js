@@ -18,9 +18,10 @@
  *     and converge by relaying opaque bytes (`redis/crdt`). The smooth
  *     authority is the opposite: `apply(state, command, ctx)` is a
  *     single-writer, order-dependent, NON-idempotent step (it reseeds its RNG
- *     per command id and fires one-shot events). So exactly ONE instance owns
- *     a topic's tick; the others forward their clients' commands to it and
- *     relay its output back.
+ *     per command id and fires one-shot events). Peers forward commands to
+ *     the lease holder. A tick can outlive its lease, so application side
+ *     effects can overlap a successor. Redis checks the epoch on relayed
+ *     output and snapshot writes.
  *   - **Ownership is an epoch-numbered lease.** Each tenure of a topic gets an
  *     epoch, a canonical decimal string minted atomically with the lease and
  *     strictly greater than every earlier epoch of that topic. The minting
@@ -269,7 +270,7 @@ function positive(v, fallback) {
 /**
  * @typedef {Object} SmoothClusterOptions
  * @property {number} [leaseMs=10000] - Per-topic ownership-lease TTL. The lease
- *   holder is the sole tick authority for a topic; the realtime layer renews it
+ *   holder ticks the topic. The realtime layer renews the lease
  *   (via `renewOwner`) at most every three seconds or a third of the granted
  *   duration while it holds live entities, so the lease only rotates when the
  *   holder goes quiet or dies. A grant guarantees the caller 98% of this; the
