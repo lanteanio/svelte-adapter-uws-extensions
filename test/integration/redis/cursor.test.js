@@ -32,7 +32,8 @@ function wait(ms) {
 async function waitFor(fn, timeoutMs = 2000) {
 	const start = Date.now();
 	while (Date.now() - start < timeoutMs) {
-		if (await fn()) return;
+		const result = await fn();
+		if (result) return result;
 		await wait(10);
 	}
 	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
@@ -364,20 +365,15 @@ describeIntegration('redis cursor (integration)', () => {
 
 			// Wait for the cross-instance join to identify alice and the
 			// position update to land on B.
-			await waitFor(() => platformB.published.some(
+			const joinOnB = await waitFor(() => platformB.published.find(
 				(p) => p.event === 'join' && p.data && p.data.user && p.data.user.id === 'alice'
 			));
-
-			const joinOnB = platformB.published.find(
-				(p) => p.event === 'join' && p.data && p.data.user && p.data.user.id === 'alice'
-			);
 			expect(joinOnB.topic).toBe('__cursor:canvas');
 			expect(joinOnB.options).toEqual({ relay: false, compress: false, seq: false });
 
-			const updateOnB = platformB.published.find(
+			const updateOnB = await waitFor(() => platformB.published.find(
 				(p) => p.event === 'update' && p.data && p.data.key === joinOnB.data.key
-			);
-			expect(updateOnB).toBeDefined();
+			));
 			expect(updateOnB.topic).toBe('__cursor:canvas');
 			expect(updateOnB.data.data).toEqual({ x: 42, y: 7 });
 			expect(updateOnB.options).toEqual({ relay: false, compress: false, seq: false });
@@ -470,26 +466,18 @@ describeIntegration('redis cursor (integration)', () => {
 			// ws's own topic set rather than platform.subscribed.
 			expect(wsB.isSubscribed('__cursor:canvas')).toBe(true);
 
-			// Ensure B's Redis subscriber is live before A publishes.
-			trackerB.update(wsB, 'canvas', { x: 0 }, platformB);
-			await wait(100);
 			platformB.reset();
 
 			trackerA.update(wsA, 'canvas', { x: 42 }, platformA);
 
-			await waitFor(() => platformB.published.some(
+			const joinOnB = await waitFor(() => platformB.published.find(
 				(p) => p.event === 'join' && p.data?.user?.id === 'alice'
 			));
-
-			const joinOnB = platformB.published.find(
-				(p) => p.event === 'join' && p.data?.user?.id === 'alice'
-			);
 			expect(joinOnB.topic).toBe('__cursor:canvas');
 
-			const updateOnB = platformB.published.find(
+			const updateOnB = await waitFor(() => platformB.published.find(
 				(p) => p.event === 'update' && p.data?.key === joinOnB.data.key
-			);
-			expect(updateOnB).toBeDefined();
+			));
 			expect(updateOnB.data.data).toEqual({ x: 42 });
 		});
 
