@@ -49,6 +49,7 @@ import { monotonicNow } from '../shared/runtime.js';
  * @typedef {Object} JobQueueOptions
  * @property {string} [table='svti_jobs']
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
+ * @property {number} [maxAttempts=10] - Claims allowed for each newly enqueued job. Exhausted rows remain available for inspection in PostgreSQL.
  * @property {number} [maxPayloadBytes=262144] - Maximum UTF-8 bytes of one JSON payload.
  * @property {number} [visibilityTimeout=30000] - Default ms a claim is held before another worker can re-claim
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
@@ -74,6 +75,7 @@ const validateOptions = defineOptions({
 	autoMigrate: option.boolean,
 	visibilityTimeout: option.known,
 	maxPayloadBytes: option.known,
+	maxAttempts: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -95,6 +97,10 @@ export function createJobQueue(client, options = {}) {
 		throw new Error('postgres jobs: visibilityTimeout must be a positive number (ms)');
 	}
 
+	const maxAttempts = options.maxAttempts ?? 10;
+	if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 2147483647) {
+		throw new RangeError('postgres jobs: maxAttempts must be a positive PostgreSQL integer');
+	}
 	const maxPayloadBytes = options.maxPayloadBytes ?? MAX_STORE_PAYLOAD_BYTES;
 	if (!Number.isSafeInteger(maxPayloadBytes) || maxPayloadBytes < 1) {
 		throw new RangeError('postgres jobs: maxPayloadBytes must be a positive safe integer');
@@ -115,7 +121,7 @@ export function createJobQueue(client, options = {}) {
 		`SELECT count(*)::integer AS queued,
 		        extract(epoch from min(created_at)) * 1000 AS oldest,
 		        extract(epoch from clock_timestamp()) * 1000 AS observed
-		   FROM ${table} WHERE claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp())`,
+		   FROM ${table} WHERE attempts < max_attempts AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp()))`,
 		ensureTable, background) : null;
 	const measurements = background ? createJobMeasurements(background) : null;
 
@@ -301,24 +307,25 @@ export function createJobQueue(client, options = {}) {
 				await ensureTable();
 				if (traceContext === null) {
 					return client.query({
-						name: 'jobs_enqueue_' + table,
-						text: `INSERT INTO ${table} (queue, payload, request_id)
-						            VALUES ($1, $2, $3)
+						name: 'jobs_add_limit_' + table,
+						text: `INSERT INTO ${table} (queue, payload, request_id, max_attempts)
+						            VALUES ($1, $2, $3, $4)
 						        RETURNING svti_jobs_id AS id`,
-						values: [queue, encodedPayload, requestId]
+						values: [queue, encodedPayload, requestId, maxAttempts]
 					});
 				}
 				return client.query({
-					name: 'jobs_enqueue_trace_' + table,
-					text: `INSERT INTO ${table} (queue, payload, request_id, traceparent, tracestate)
-					            VALUES ($1, $2, $3, $4, $5)
+					name: 'jobs_add_trace_limit_' + table,
+					text: `INSERT INTO ${table} (queue, payload, request_id, traceparent, tracestate, max_attempts)
+					            VALUES ($1, $2, $3, $4, $5, $6)
 					        RETURNING svti_jobs_id AS id`,
 					values: [
 						queue,
 						encodedPayload,
 						requestId,
 						traceContext.traceparent,
-						traceContext.tracestate ?? null
+						traceContext.tracestate ?? null,
+						maxAttempts
 					]
 				});
 			});
@@ -366,10 +373,10 @@ export function createJobQueue(client, options = {}) {
 				// read the partial visibility index instead of every live lease
 				// of the queue.
 				return client.query({
-					name: 'jobs_claim_token_' + table,
+					name: 'jobs_claim_limit_' + table,
 					text: `WITH claimed AS (
 						SELECT svti_jobs_id FROM ${table}
-						 WHERE queue = $1
+						 WHERE queue = $1 AND attempts < max_attempts
 						   AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < now()))
 						 ORDER BY svti_jobs_id
 						   FOR UPDATE SKIP LOCKED
@@ -444,19 +451,19 @@ export function createJobQueue(client, options = {}) {
 				await ensureTable();
 				if (queue !== undefined) {
 					return client.query({
-						name: 'jobs_pending_q_' + table,
+						name: 'jobs_ready_q_' + table,
 						text: `SELECT COUNT(*)::int AS pending_count
 						          FROM ${table}
 						         WHERE queue = $1
-						           AND claimed_at IS NULL`,
+						           AND claimed_at IS NULL AND attempts < max_attempts`,
 						values: [queue]
 					});
 				}
 				return client.query({
-					name: 'jobs_pending_all_' + table,
+					name: 'jobs_ready_all_' + table,
 					text: `SELECT COUNT(*)::int AS pending_count
 					          FROM ${table}
-					         WHERE claimed_at IS NULL`
+					         WHERE claimed_at IS NULL AND attempts < max_attempts`
 				});
 			});
 			return res.rows[0].pending_count;

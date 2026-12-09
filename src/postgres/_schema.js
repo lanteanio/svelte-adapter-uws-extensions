@@ -159,6 +159,17 @@ END` };
 			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${ownership.name}`
 		]);
 		schema.checkpoints[3] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+		// Rows from older producers retain their original retry range. New rows
+		// store the producer's ceiling so every worker makes the same decision.
+		const limit = integer('max_attempts', '2147483647');
+		const retryIndex = index('retry', ['queue', primary], 'attempts < max_attempts');
+		main.columns = [...main.columns, limit];
+		main.indexes = [...main.indexes, retryIndex];
+		versions.push([
+			`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(limit)}`,
+			indexSql(table, retryIndex)
+		]);
+		schema.checkpoints[4] = schema.tables;
 	}
 	if (store === 'tasks') {
 		const pending = index('pending_created', ['created_at'], "status = 'pending'");

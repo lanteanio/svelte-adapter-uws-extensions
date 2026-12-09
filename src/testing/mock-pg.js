@@ -1052,8 +1052,9 @@ export function mockPgClient(options = {}) {
 				queue: values[0],
 				payload: typeof values[1] === 'string' ? JSON.parse(values[1]) : values[1],
 				request_id: values[2] ?? null,
-				traceparent: values[3] ?? null,
-				tracestate: values[4] ?? null,
+				traceparent: sql.includes('traceparent') ? values[3] ?? null : null,
+				tracestate: sql.includes('tracestate') ? values[4] ?? null : null,
+				max_attempts: sql.includes('max_attempts') ? values.at(-1) : 2147483647,
 				claimed_at: null,
 				claimed_until: null,
 				claim_token: null,
@@ -1073,7 +1074,7 @@ export function mockPgClient(options = {}) {
 			const ts = now();
 			const candidates = [];
 			for (const row of jobRows.values()) {
-				if (row.queue !== queue) continue;
+				if (row.queue !== queue || (sql.includes('attempts < max_attempts') && row.attempts >= row.max_attempts)) continue;
 				if (!(row.claimed_at === null || (row.claimed_until !== null && row.claimed_until < ts))) continue;
 				if (isRowLockedByOther('job', row.id, connId)) continue;
 				candidates.push(row);
@@ -1152,7 +1153,7 @@ export function mockPgClient(options = {}) {
 			const timestamp = now();
 			const pending = sql.includes("status = 'pending'")
 				? [...taskRows.values()].filter(row => row.status === 'pending')
-				: [...jobRows.values()].filter(row => row.claimed_at === null || row.claimed_until <= timestamp);
+				: [...jobRows.values()].filter(row => (row.claimed_at === null || row.claimed_until <= timestamp) && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts));
 			const oldest = pending.length ? Math.min(...pending.map(row => Number(row.created_at))) : null;
 			const snapshot = { queued: pending.length, oldest, observed: timestamp };
 			if (sql.includes('input_bytes')) snapshot.input_bytes = pending.reduce((total, row) => total + pendingBytes(row), 0);
@@ -1169,7 +1170,7 @@ export function mockPgClient(options = {}) {
 			const queue = values[0];
 			let count = 0;
 			for (const row of jobRows.values()) {
-				if (row.queue === queue && row.claimed_at === null) count++;
+				if (row.queue === queue && row.claimed_at === null && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
 			}
 			return { rows: [{ pending_count: count }], rowCount: 1 };
 		}
@@ -1178,7 +1179,7 @@ export function mockPgClient(options = {}) {
 		if (sql.includes('pending_count') && sql.includes('claimed_at IS NULL')) {
 			let count = 0;
 			for (const row of jobRows.values()) {
-				if (row.claimed_at === null) count++;
+				if (row.claimed_at === null && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
 			}
 			return { rows: [{ pending_count: count }], rowCount: 1 };
 		}

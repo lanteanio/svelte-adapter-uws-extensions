@@ -61,7 +61,7 @@ describe('PostgreSQL schema contracts', () => {
 
 	it('serializes independent cold starts without duplicate ledger entries', async () => {
 		await Promise.all(Array.from({ length: 4 }, () => migrate(client, { store: 'jobs' })));
-		expect((await client.query('SELECT count(*)::int AS count FROM svti_schema_migrations')).rows[0].count).toBe(3);
+		expect((await client.query('SELECT count(*)::int AS count FROM svti_schema_migrations')).rows[0].count).toBe(postgresMigrations({ store: 'jobs' }).length);
 		await validateSchema(client, { store: 'jobs' });
 	});
 	it('supports the longest permitted table names without truncated generated identifiers', async () => {
@@ -195,7 +195,7 @@ describe('PostgreSQL schema contracts', () => {
 	it.each(['checksum', 'future'])('refuses incompatible %s ledger records before applying SQL', async mode => {
 		await migrate(client, { store: 'jobs' });
 		if (mode === 'checksum') await client.query("UPDATE svti_schema_migrations SET checksum = 'incorrect' WHERE version = 1");
-		else await client.query("INSERT INTO svti_schema_migrations (table_name, store, version, checksum) VALUES ('svti_jobs', 'jobs', 4, 'future')");
+		else await client.query("INSERT INTO svti_schema_migrations (table_name, store, version, checksum) VALUES ('svti_jobs', 'jobs', 999, 'future')");
 		await expect(migrate(client, { store: 'jobs' })).rejects.toThrow('incompatible ledger');
 		await expect(validateSchema(client, { store: 'jobs' })).rejects.toThrow('incompatible ledger');
 		await expect(createJobQueue(client, { autoMigrate: false }).ready()).rejects.toThrow('incompatible ledger');

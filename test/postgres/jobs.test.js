@@ -70,6 +70,17 @@ describe('postgres job queue', () => {
 			expect((await bounded.claim('q')).map(job => job.payload)).toEqual(['é']);
 		});
 
+		it('enforces the producer attempt ceiling across workers and excludes exhausted rows from pending', async () => {
+			const producer = createJobQueue(client, { maxAttempts: 1 });
+			await producer.enqueue('work', 'first');
+			await queue.enqueue('work', 'next');
+			const [poison] = await queue.claim('work', { batchSize: 1 });
+			await queue.fail(poison);
+			expect(await queue.pending('work')).toBe(1);
+			expect(await queue.pending()).toBe(1);
+			expect((await producer.claim('work')).map(row => row.payload)).toEqual(['next']);
+		});
+
 		it('handles null payload', async () => {
 			await queue.enqueue('ping', null);
 			const claimed = await queue.claim('ping');

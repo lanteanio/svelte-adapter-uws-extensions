@@ -19,6 +19,8 @@ export interface JobQueueOptions {
 	visibilityTimeout?: number;
 	/** Maximum UTF-8 bytes of one JSON payload. @default 262144 */
 	maxPayloadBytes?: number;
+	/** Maximum claims per newly enqueued row. Exhausted rows stay in PostgreSQL. @default 10 */
+	maxAttempts?: number;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */

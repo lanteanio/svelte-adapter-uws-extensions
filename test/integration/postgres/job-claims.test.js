@@ -25,6 +25,18 @@ describe('PostgreSQL job claim fencing', () => {
 	}
 	async function read(id) { return readOn(client, id); }
 
+	it('keeps an expired last attempt for inspection and lets another worker pass it', async () => {
+		const producer = createJobQueue(client, { table: TABLE, maxAttempts: 1 });
+		const consumer = create();
+		try {
+			const id = await producer.enqueue('work', 'exhausted');
+			const [last] = await consumer.claim('work');
+			await expire(last.id);
+			await consumer.enqueue('work', 'next');
+			expect((await consumer.claim('work')).map(job => job.payload)).toEqual(['next']);
+			expect(await read(id)).toMatchObject({ payload: 'exhausted', attempts: 1 });
+		} finally { producer.destroy(); }
+	});
 	it.each(['complete', 'fail', 'extend'])('changes zero current-owner rows for stale %s', async method => {
 		const jobs = create();
 		await jobs.enqueue('work', { kept: true });
