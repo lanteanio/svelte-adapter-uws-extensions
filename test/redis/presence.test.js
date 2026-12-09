@@ -16,6 +16,7 @@ import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/break
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createMetrics } from '../../src/prometheus/index.js';
+import { createForgetStore } from '../../src/shared/forget-store.js';
 
 function diffsOf(platform) {
 	return platform.published.filter((p) => p.event === 'diff');
@@ -2609,5 +2610,128 @@ describe('redis presence - client presence-update message frame', () => {
 		presence.hooks.message(ws, { data: { type: 'presence-update', topic: 'room' }, platform });
 		expect(spy).not.toHaveBeenCalled();
 		spy.mockRestore();
+	});
+});
+
+describe('redis presence purgeUser failures', () => {
+	const cleanup = [];
+	afterEach(() => {
+		while (cleanup.length) cleanup.pop().destroy();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it('throws ERASURE_INCOMPLETE with redacted cause when SCAN fails', async () => {
+		const client = mockRedisClient('purge-scan:');
+		const platform = mockPlatform();
+		const breaker = createCircuitBreaker({ failureThreshold: 2 });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		cleanup.push(tracker, breaker);
+
+		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);
+		const commandErr = Object.assign(new Error('READONLY'), {
+			command: { name: 'scan', args: ['0', 'MATCH', 'secret-user-key'] }
+		});
+		const scanSpy = vi.spyOn(client.redis, 'scan').mockRejectedValueOnce(commandErr);
+
+		const err = await tracker.purgeUser(null, 'u1').catch((e) => e);
+		expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+		expect(err.cause.command).toEqual({ name: 'scan' });
+		expect(err.cause.command).not.toHaveProperty('args');
+		expect(breaker.failures).toBe(1);
+
+		scanSpy.mockRestore();
+		expect(await tracker.purgeUser(null, 'u1')).toBe(1);
+		expect(await tracker.list('room')).toEqual([]);
+	});
+
+	it('throws ERASURE_INCOMPLETE without touching Redis when the circuit breaker is open', async () => {
+		const client = mockRedisClient('purge-open:');
+		const platform = mockPlatform();
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		cleanup.push(tracker, breaker);
+
+		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);
+		breaker.failure(new Error('offline'));
+		expect(breaker.state).toBe('broken');
+
+		const scanSpy = vi.spyOn(client.redis, 'scan');
+		const err = await tracker.purgeUser(null, 'u1').catch((e) => e);
+		expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+		expect(err.cause?.code).toBe('CIRCUIT_BROKEN');
+		expect(scanSpy).not.toHaveBeenCalled();
+
+		breaker.reset();
+		expect(await tracker.purgeUser(null, 'u1')).toBe(1);
+	});
+
+	it('reports confirmed removals on partial delete failure and surfaces them to createForgetStore', async () => {
+		const client = mockRedisClient('purge-partial:');
+		const platform = mockPlatform();
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		cleanup.push(tracker);
+
+		await tracker.join(mockWs({ id: 'u1' }), 'room-a', platform);
+		await tracker.join(mockWs({ id: 'u1' }), 'room-b', platform);
+
+		const origPipeline = client.redis.pipeline.bind(client.redis);
+		let pipeCalls = 0;
+		const pipeSpy = vi.spyOn(client.redis, 'pipeline').mockImplementation(() => {
+			pipeCalls++;
+			if (pipeCalls === 2) {
+				const refused = Object.assign(new Error('ERR write failed'), {
+					command: { name: 'del', args: ['secret-room-key'] }
+				});
+				const chain = {
+					del() { return chain; },
+					hdel() { return chain; },
+					async exec() { return [[refused, null], [null, 0], [null, 0], [null, 0]]; }
+				};
+				return chain;
+			}
+			return origPipeline();
+		});
+
+		const store = createForgetStore({ presence: tracker });
+		const err = await store.purgeUser(null, 'u1').catch((e) => e);
+		expect(err).toMatchObject({
+			code: 'ERASURE_INCOMPLETE',
+			partialCounts: { presence: 1 },
+			failedStores: ['presence']
+		});
+		expect(err.failures[0]).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
+		expect(err.failures[0].cause.command).toEqual({ name: 'del' });
+
+		pipeSpy.mockRestore();
+		expect(await store.purgeUser(null, 'u1')).toEqual({ presence: 1 });
+	});
+
+	it('closes a probing breaker on success and re-breaks it on failure', async () => {
+		vi.useFakeTimers();
+		const client = mockRedisClient('purge-probe:');
+		const platform = mockPlatform();
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		cleanup.push(tracker, breaker);
+
+		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);
+		breaker.failure(new Error('offline'));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(breaker.state).toBe('probing');
+
+		const scanSpy = vi.spyOn(client.redis, 'scan').mockRejectedValueOnce(new Error('still down'));
+		await expect(tracker.purgeUser(null, 'u1')).rejects.toMatchObject({
+			code: 'ERASURE_INCOMPLETE',
+			erasureIncomplete: true,
+			removed: 0
+		});
+		expect(breaker.state).toBe('broken');
+		scanSpy.mockRestore();
+
+		await vi.advanceTimersByTimeAsync(10);
+		expect(breaker.state).toBe('probing');
+		expect(await tracker.purgeUser(null, 'u1')).toBe(1);
+		expect(breaker.state).toBe('healthy');
 	});
 });

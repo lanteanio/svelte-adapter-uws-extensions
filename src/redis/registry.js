@@ -2080,12 +2080,14 @@ export function createConnectionRegistry(client, options) {
 		 * admin erasure must remove a user this instance does not own - NOT the
 		 * ownership-gated close path), clears this instance's in-memory maps, and
 		 * broadcasts a `forget` event so every other replica drops the user from
-		 * its own cluster index. With `identify` the registry keys by raw userId
+		 * its own cluster index. Rejects with `ERASURE_INCOMPLETE` when the
+		 * circuit breaker refuses the erasure or Redis cannot confirm removal.
+		 * With `identify` the registry keys by raw userId
 		 * with no tenant segment (globally-unique userIds), so `tenantId` is
 		 * accepted for the uniform store contract but does not scope the
 		 * registry. With `identifyIdentity` the purge addresses exactly
-		 * `(tenantId, userId)` and rejects as incomplete when the row cannot be
-		 * deleted or a legacy `conns:` row for that raw user id still exists.
+		 * `(tenantId, userId)` and also rejects as incomplete when a legacy
+		 * `conns:` row for that raw user id still exists.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} durable rows removed (0 or 1)
@@ -2094,18 +2096,29 @@ export function createConnectionRegistry(client, options) {
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			if (qualified) return purgeIdentityUser(purgeIdentity(tenantId, userId, 'registry: purgeUser'));
 			applyForgetEvent(userId);
-			let n = 0;
-			if (tryGuardBreaker()) {
+			let removed = 0;
+			let failure = null;
+			try {
+				guardBreaker(breaker);
+			} catch (err) {
+				failure = err;
+			}
+			if (!failure) {
 				try {
-					const removed = await redis.del(userKey(userId));
-					n = typeof removed === 'number' && removed > 0 ? removed : 0;
+					const deleted = await redis.del(userKey(userId));
+					removed = Number(deleted) > 0 ? 1 : 0;
 					breaker?.success();
 				} catch (err) {
+					failure = err;
 					breaker?.failure(err);
 				}
 			}
-			await publishEvent({ type: 'forget', userId, instanceId }, userId);
-			return n;
+			if (!failure) {
+				await publishEvent({ type: 'forget', userId, instanceId }, userId);
+				return removed;
+			}
+			const error = operationError('ERASURE_INCOMPLETE', 'registry: purgeUser could not confirm the routing row was removed');
+			throw Object.assign(error, { cause: withoutCommandData(failure), erasureIncomplete: true, removed });
 		},
 		hooks: {
 			async open(ws, ctx) {

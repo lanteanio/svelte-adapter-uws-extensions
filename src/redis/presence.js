@@ -48,7 +48,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence
  */
 
-import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import {
 	randomBytes,
@@ -68,7 +68,7 @@ import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS } from '../shared/caps.js';
-import { WsClosedError } from '../shared/errors.js';
+import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
@@ -1918,28 +1918,38 @@ export function createPresence(client, options = {}) {
 			const leasePrefix = client.key('presence:grace:{');
 			const pendingPrefix = client.key('presence:pending:{');
 			const suffix = '}:' + presenceKey;
+			const incompleteErasure = (removed, cause) => Object.assign(
+				operationError('ERASURE_INCOMPLETE', 'redis presence: purgeUser could not confirm complete erasure'),
+				{ cause: withoutCommandData(cause), erasureIncomplete: true, removed }
+			);
 			let keys;
 			try {
-				const pendingKeys = await scanKeys(redis, pendingPrefix + '*}');
-				keys = await scanKeys(redis, prefix + '*' + suffix);
-				const leaseScanKeys = await scanKeys(redis, leasePrefix + '*' + suffix);
-				const seen = new Set(keys);
-				for (const lk of leaseScanKeys) {
-					if (!lk.startsWith(leasePrefix) || !lk.endsWith(suffix)) continue;
-					const topic = lk.slice(leasePrefix.length, lk.length - suffix.length);
-					if (!topicInTenant(tenantId, topic)) continue;
-					const member = userHashKey(topic, presenceKey);
-					if (!seen.has(member)) { seen.add(member); keys.push(member); }
-				}
-				for (const pending of pendingKeys) {
-					if (!pending.startsWith(pendingPrefix) || !pending.endsWith('}')) continue;
-					const topic = pending.slice(pendingPrefix.length, -1);
-					if (!topicInTenant(tenantId, topic) || !(await redis.hget(pending, presenceKey))) continue;
-					const member = userHashKey(topic, presenceKey);
-					if (!seen.has(member)) { seen.add(member); keys.push(member); }
-				}
-			} catch { return 0; }
+				keys = await withBreaker(b, async () => {
+					const pendingKeys = await scanKeys(redis, pendingPrefix + '*}');
+					const scanned = await scanKeys(redis, prefix + '*' + suffix);
+					const leaseScanKeys = await scanKeys(redis, leasePrefix + '*' + suffix);
+					const seen = new Set(scanned);
+					for (const lk of leaseScanKeys) {
+						if (!lk.startsWith(leasePrefix) || !lk.endsWith(suffix)) continue;
+						const topic = lk.slice(leasePrefix.length, lk.length - suffix.length);
+						if (!topicInTenant(tenantId, topic)) continue;
+						const member = userHashKey(topic, presenceKey);
+						if (!seen.has(member)) { seen.add(member); scanned.push(member); }
+					}
+					for (const pending of pendingKeys) {
+						if (!pending.startsWith(pendingPrefix) || !pending.endsWith('}')) continue;
+						const topic = pending.slice(pendingPrefix.length, -1);
+						if (!topicInTenant(tenantId, topic) || !(await redis.hget(pending, presenceKey))) continue;
+						const member = userHashKey(topic, presenceKey);
+						if (!seen.has(member)) { seen.add(member); scanned.push(member); }
+					}
+					return scanned;
+				});
+			} catch (err) {
+				throw incompleteErasure(0, err);
+			}
 			let n = 0;
+			let firstFailure = null;
 			for (const k of keys) {
 				if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
 				const topic = k.slice(prefix.length, k.length - suffix.length);
@@ -1947,16 +1957,18 @@ export function createPresence(client, options = {}) {
 				try {
 					// A refused DEL or HDEL resolves as a per-command error; the user's
 					// data is still there, so the topic is not counted as erased.
-					const err = firstCommandError(await execMultiSlot(redis, [
-						['del', userHashKey(topic, presenceKey)],
-						['del', leaseHashKey(topic, presenceKey)],
-						['hdel', topicHashKey(topic), presenceKey],
-						['hdel', pendingHashKey(topic), presenceKey]
-					]));
-					if (err) throw err;
-					b?.success();
+					await withBreaker(b, async () => {
+						const err = firstCommandError(await execMultiSlot(redis, [
+							['del', userHashKey(topic, presenceKey)],
+							['del', leaseHashKey(topic, presenceKey)],
+							['hdel', topicHashKey(topic), presenceKey],
+							['hdel', pendingHashKey(topic), presenceKey]
+						]));
+						if (err) throw err;
+					});
 				} catch (err) {
-					b?.failure(err);
+					if (firstFailure === null) firstFailure = err;
+					if (err?.code === 'CIRCUIT_BROKEN') break;
 					continue;
 				}
 				// Drop local-instance state for the user on this topic, a held
@@ -1976,6 +1988,7 @@ export function createPresence(client, options = {}) {
 				try { await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null }); } catch { /* leave broadcast best-effort */ }
 				n++;
 			}
+			if (firstFailure !== null) throw incompleteErasure(n, firstFailure);
 			return n;
 		},
 

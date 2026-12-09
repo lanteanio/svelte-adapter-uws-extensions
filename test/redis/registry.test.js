@@ -2474,4 +2474,112 @@ describe('redis connection registry', () => {
 			}
 		});
 	});
+
+	describe('purgeUser failure handling in default identify mode', () => {
+		afterEach(() => {
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+		});
+
+		it('throws ERASURE_INCOMPLETE with redacted cause when redis.del fails', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 2 });
+			const r = createConnectionRegistry(client, {
+				identify: (ws) => ws.getUserData()?.userId,
+				attributes: (ws) => ({ role: ws.getUserData()?.role || 'member' }),
+				heartbeat: 60000,
+				ttl: 90,
+				breaker
+			});
+			try {
+				const ws = wsWithSession({ userId: 'u-1', role: 'admin' }, 's-1');
+				await r.hooks.open(ws, { platform });
+
+				const delErr = Object.assign(new Error('READONLY'), {
+					command: { name: 'del', args: [client.key('conns:u-1')] }
+				});
+				const delSpy = vi.spyOn(client.redis, 'del').mockRejectedValueOnce(delErr);
+
+				const err = await r.purgeUser(null, 'u-1').catch((e) => e);
+				expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+				expect(err.cause.command).toEqual({ name: 'del' });
+				expect(err.cause.command).not.toHaveProperty('args');
+				expect(breaker.failures).toBe(1);
+				expect(await client.redis.exists(client.key('conns:u-1'))).toBe(1);
+
+				delSpy.mockRestore();
+				expect(await r.purgeUser(null, 'u-1')).toBe(1);
+				expect(await client.redis.exists(client.key('conns:u-1'))).toBe(0);
+			} finally {
+				await r.destroy();
+				breaker.destroy();
+			}
+		});
+
+		it('throws ERASURE_INCOMPLETE without hitting Redis when the circuit breaker is open', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const r = createConnectionRegistry(client, {
+				identify: (ws) => ws.getUserData()?.userId,
+				heartbeat: 60000,
+				ttl: 90,
+				breaker
+			});
+			try {
+				const ws = wsWithSession({ userId: 'u-1' }, 's-1');
+				await r.hooks.open(ws, { platform });
+				expect(r.size()).toBe(1);
+
+				breaker.failure(new Error('offline'));
+				expect(breaker.state).toBe('broken');
+
+				const delSpy = vi.spyOn(client.redis, 'del');
+				const evalSpy = vi.spyOn(client.redis, 'eval');
+				const err = await r.purgeUser(null, 'u-1').catch((e) => e);
+				expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+				expect(err.cause?.code).toBe('CIRCUIT_BROKEN');
+				expect(delSpy).not.toHaveBeenCalled();
+				expect(evalSpy).not.toHaveBeenCalled();
+				expect(r.size()).toBe(0);
+				expect(await client.redis.exists(client.key('conns:u-1'))).toBe(1);
+			} finally {
+				await r.destroy();
+				breaker.destroy();
+			}
+		});
+
+		it('transitions a probing breaker on failure and on subsequent success', async () => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+			const r = createConnectionRegistry(client, {
+				identify: (ws) => ws.getUserData()?.userId,
+				heartbeat: 60000,
+				ttl: 90,
+				breaker
+			});
+			try {
+				const ws = wsWithSession({ userId: 'u-1' }, 's-1');
+				await r.hooks.open(ws, { platform });
+
+				breaker.failure(new Error('offline'));
+				await vi.advanceTimersByTimeAsync(10);
+				expect(breaker.state).toBe('probing');
+
+				const delSpy = vi.spyOn(client.redis, 'del').mockRejectedValueOnce(new Error('still down'));
+				await expect(r.purgeUser(null, 'u-1')).rejects.toMatchObject({
+					code: 'ERASURE_INCOMPLETE',
+					erasureIncomplete: true,
+					removed: 0
+				});
+				expect(breaker.state).toBe('broken');
+				delSpy.mockRestore();
+
+				await vi.advanceTimersByTimeAsync(10);
+				expect(breaker.state).toBe('probing');
+				expect(await r.purgeUser(null, 'u-1')).toBe(1);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				await r.destroy();
+				breaker.destroy();
+			}
+		});
+	});
 });

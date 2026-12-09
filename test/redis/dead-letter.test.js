@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createDeadLetter } from '../../src/redis/dead-letter.js';
 import { createMetrics } from '../../src/prometheus/index.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { createForgetStore } from '../../src/shared/forget-store.js';
 import { setRuntimeEnv, resetRuntimeEnv, monotonicNow } from '../../src/shared/runtime.js';
 
 const rec = (over = {}) => ({
@@ -623,6 +625,191 @@ describe('redis dead-letter traceContext persistence', () => {
 			expect((await store.get(first)).traceContext).toEqual(valid);
 		} finally {
 			store.destroy();
+		}
+	});
+});
+
+describe('redis dead-letter purgeUser failure handling and chunking', () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it('throws ERASURE_INCOMPLETE with confirmed removals when forgetUserId throws without tripping the breaker', async () => {
+		const client = mockRedisClient('dlq-extractor:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		let rejectPoison = true;
+		const store = createDeadLetter(client, {
+			breaker,
+			forgetUserId(record) {
+				if (rejectPoison && record.data?.poison) throw new Error('extractor failed');
+				return record.data?.author || null;
+			}
+		});
+		try {
+			await store.add(rec({ data: { author: 'u1', n: 1 }, failedAt: 10 }));
+			await store.add(rec({ data: { author: 'u1', poison: true }, failedAt: 20 }));
+			await store.add(rec({ data: { author: 'u1', n: 2 }, failedAt: 30 }));
+			await store.add(rec({ data: { author: 'u2', n: 3 }, failedAt: 40 }));
+
+			const forget = createForgetStore({ dlq: store });
+			const err = await forget.purgeUser(null, 'u1').catch((e) => e);
+			expect(err).toMatchObject({
+				code: 'ERASURE_INCOMPLETE',
+				partialCounts: { dlq: 2 },
+				failedStores: ['dlq']
+			});
+			expect(err.failures[0]).toMatchObject({
+				code: 'ERASURE_INCOMPLETE',
+				erasureIncomplete: true,
+				removed: 2
+			});
+			expect(breaker.state).toBe('healthy');
+			expect(breaker.failures).toBe(0);
+			expect(await store.count()).toBe(2);
+
+			rejectPoison = false;
+			expect(await forget.purgeUser(null, 'u1')).toEqual({ dlq: 1 });
+			expect(await store.count()).toBe(1);
+		} finally {
+			store.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('throws ERASURE_INCOMPLETE when a stored record cannot be decoded', async () => {
+		const client = mockRedisClient('dlq-corrupt:');
+		const store = createDeadLetter(client, {
+			forgetUserId: (record) => record.data?.author || null
+		});
+		try {
+			await store.add(rec({ data: { author: 'u1' }, failedAt: 10 }));
+			await client.redis.hset(client.key('dlq:recs:{dlq}'), '999', '{not-valid-json');
+
+			await expect(store.purgeUser(null, 'u1')).rejects.toMatchObject({
+				code: 'ERASURE_INCOMPLETE',
+				erasureIncomplete: true,
+				removed: 1
+			});
+			expect(await store.count()).toBe(0);
+		} finally {
+			store.destroy();
+		}
+	});
+
+	it('chunks DROP_SCRIPT calls to at most 512 ids per eval call', async () => {
+		const client = mockRedisClient('dlq-chunk:');
+		const store = createDeadLetter(client, {
+			max: 1500,
+			forgetUserId: (record) => record.data?.author || null
+		});
+		try {
+			const total = 1100;
+			for (let i = 0; i < total; i++) {
+				await store.add(rec({ data: { author: 'u1', n: i }, failedAt: 100 + i }));
+			}
+			expect(await store.count()).toBe(total);
+
+			const batchSizes = [];
+			const origEval = client.redis.eval.bind(client.redis);
+			vi.spyOn(client.redis, 'eval').mockImplementation((script, numKeys, ...args) => {
+				if (String(script).includes('DLQ_DROP')) {
+					// args layout: [...keys (numKeys), ttlMs, ...ids]
+					batchSizes.push(args.length - numKeys - 1);
+				}
+				return origEval(script, numKeys, ...args);
+			});
+
+			expect(await store.purgeUser(null, 'u1')).toBe(total);
+			expect(batchSizes).toEqual([512, 512, 76]);
+			expect(await store.count()).toBe(0);
+		} finally {
+			store.destroy();
+		}
+	});
+
+	it('tracks confirmed removals across chunks when a later DROP_SCRIPT chunk fails', async () => {
+		const client = mockRedisClient('dlq-chunk-fail:');
+		const store = createDeadLetter(client, {
+			max: 1000,
+			forgetUserId: (record) => record.data?.author || null
+		});
+		try {
+			const total = 600;
+			for (let i = 0; i < total; i++) {
+				await store.add(rec({ data: { author: 'u1', n: i }, failedAt: 100 + i }));
+			}
+
+			const origEval = client.redis.eval.bind(client.redis);
+			let dropCalls = 0;
+			const evalSpy = vi.spyOn(client.redis, 'eval').mockImplementation((script, numKeys, ...args) => {
+				if (String(script).includes('DLQ_DROP')) {
+					dropCalls++;
+					if (dropCalls === 2) {
+						return Promise.reject(Object.assign(new Error('READONLY'), {
+							command: { name: 'evalsha', args: ['sha', String(numKeys), 'secret-arg'] }
+						}));
+					}
+				}
+				return origEval(script, numKeys, ...args);
+			});
+
+			const err = await store.purgeUser(null, 'u1').catch((e) => e);
+			expect(err).toMatchObject({
+				code: 'ERASURE_INCOMPLETE',
+				erasureIncomplete: true,
+				removed: 512
+			});
+			expect(err.cause.command).toEqual({ name: 'evalsha' });
+			expect(err.cause.command).not.toHaveProperty('args');
+			expect(await store.count()).toBe(88);
+
+			evalSpy.mockRestore();
+			expect(await store.purgeUser(null, 'u1')).toBe(88);
+			expect(await store.count()).toBe(0);
+		} finally {
+			store.destroy();
+		}
+	});
+
+	it('throws ERASURE_INCOMPLETE on open breaker and on tombstone or hgetall Redis errors', async () => {
+		const client = mockRedisClient('dlq-breaker:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const store = createDeadLetter(client, {
+			breaker,
+			forgetUserId: (record) => record.data?.author || null
+		});
+		try {
+			await store.add(rec({ data: { author: 'u1' }, failedAt: 10 }));
+
+			breaker.failure(new Error('offline'));
+			const evalSpy = vi.spyOn(client.redis, 'eval');
+			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+			const openErr = await store.purgeUser(null, 'u1').catch((e) => e);
+			expect(openErr).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+			expect(openErr.cause?.code).toBe('CIRCUIT_BROKEN');
+			expect(evalSpy).not.toHaveBeenCalled();
+			expect(hgetallSpy).not.toHaveBeenCalled();
+
+			evalSpy.mockRestore();
+			hgetallSpy.mockRestore();
+			breaker.reset();
+
+			const readErr = Object.assign(new Error('CONNECTION_LOST'), {
+				command: { name: 'hgetall', args: ['secret-dlq-key'] }
+			});
+			const failRead = vi.spyOn(client.redis, 'hgetall').mockRejectedValueOnce(readErr);
+			const err = await store.purgeUser(null, 'u1').catch((e) => e);
+			expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
+			expect(err.cause.command).toEqual({ name: 'hgetall' });
+			expect(err.cause.command).not.toHaveProperty('args');
+			expect(breaker.state).toBe('broken');
+
+			failRead.mockRestore();
+			breaker.reset();
+			expect(await store.purgeUser(null, 'u1')).toBe(1);
+		} finally {
+			store.destroy();
+			breaker.destroy();
 		}
 	});
 });

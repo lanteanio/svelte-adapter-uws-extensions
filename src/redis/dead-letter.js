@@ -72,7 +72,8 @@
  * @module svelte-adapter-uws-extensions/redis/dead-letter
  */
 
-import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
+import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
+import { operationError } from '../shared/errors.js';
 import { createHash } from 'node:crypto';
 import { PAGE_INDEX, PAGE_STATE, BACKFILL_PAGE, PRUNE_PAGES, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
 import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
@@ -97,6 +98,16 @@ const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
 
 // Members examined per round trip while ready() builds the page index.
 const PREPARE_BATCH = 100;
+
+// Maximum record ids dropped per DROP_SCRIPT call during purgeUser.
+const PURGE_DROP_BATCH = 512;
+
+function incompleteDeadLetterErasure(removed, cause) {
+	const error = operationError('ERASURE_INCOMPLETE', 'redis dead-letter: purgeUser could not confirm complete erasure');
+	const props = { erasureIncomplete: true, removed };
+	if (cause !== undefined) props.cause = withoutCommandData(cause);
+	return Object.assign(error, props);
+}
 
 // KEYS: seq, recs, order, tenant, tenant-order, tenant-size, tenant-rank,
 // capture (identity -> id), capture-owner (id -> identity), bytes (id -> the
@@ -733,9 +744,10 @@ export function createDeadLetter(client, options = {}) {
 		/**
 		 * Right-to-erasure (`live.forget`): drop every DLQ record belonging to a
 		 * user. Scans the bounded single-slot collection, maps each record through
-		 * `forgetUserId`, and removes the matches from every structure in one
-		 * script (the keys share the {dlq} slot). A no-op without a `forgetUserId`
-		 * extractor.
+		 * `forgetUserId`, and removes the matches from every structure in bounded
+		 * batches (the keys share the {dlq} slot). Rejects with
+		 * `ERASURE_INCOMPLETE` when any record cannot be inspected or removed.
+		 * A no-op without a `forgetUserId` extractor.
 		 * @param {string | null} tenantId
 		 * @param {string} userId
 		 * @returns {Promise<number>} records removed
@@ -749,34 +761,56 @@ export function createDeadLetter(client, options = {}) {
 				throw new TypeError('redis dead-letter: purgeUser tenant id must be null or a string without "/" or "~"');
 			}
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
-			return withBreaker(b, async () => {
-				// Tombstone FIRST (server clock): a delivery already in flight when
-				// this purge runs is captured by add() only AFTER this scan returns,
-				// so record the purge time so that late add() drops it. Written even
-				// with zero matching records - the in-flight delivery may fail moments
-				// later. PX bounds it to recent erasures (a delivery outliving the
-				// window is the documented residual, sized by `forgetTombstoneMs`).
-				// Server clock (TIME), never the caller's, so add()'s server-clock
-				// comparison is skew-immune.
-				const fence = tombstoneKey(tenantId || null, userId);
-				await evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation', forgetTombstoneMs, randomUuid());
-
-				const all = await redis.hgetall(recsKey);
-				if (!all) return 0;
-				const ids = [];
-				for (const id of Object.keys(all)) {
-					const rec = parseRecord(id, all[id]);
-					if (!rec) continue;
-					// Same tenant rule as the sibling legs of this purge: a record
-					// whose topic is outside the scope belongs to another tenant.
-					if (!topicInTenant(tenantId, rec.topic)) continue;
-					let uid;
-					try { uid = forgetUserId(rec); } catch { continue; }
-					if (uid === userId) ids.push(id);
+			// Tombstone FIRST (server clock): a delivery already in flight when
+			// this purge runs is captured by add() only AFTER this scan returns,
+			// so record the purge time so that late add() drops it. Written even
+			// with zero matching records - the in-flight delivery may fail moments
+			// later. PX bounds it to recent erasures (a delivery outliving the
+			// window is the documented residual, sized by `forgetTombstoneMs`).
+			// Server clock (TIME), never the caller's, so add()'s server-clock
+			// comparison is skew-immune.
+			const fence = tombstoneKey(tenantId || null, userId);
+			let all;
+			try {
+				all = await withBreaker(b, async () => {
+					await evalCached(redis, FENCE_CLOCK, 2, fence, fence + ':generation', forgetTombstoneMs, randomUuid());
+					return redis.hgetall(recsKey);
+				});
+			} catch (err) {
+				throw incompleteDeadLetterErasure(0, err);
+			}
+			if (!all) return 0;
+			const ids = [];
+			let incomplete = false;
+			let firstFailure;
+			for (const id of Object.keys(all)) {
+				const rec = parseRecord(id, all[id]);
+				if (!rec) { incomplete = true; continue; }
+				// Same tenant rule as the sibling legs of this purge: a record
+				// whose topic is outside the scope belongs to another tenant.
+				if (!topicInTenant(tenantId, rec.topic)) continue;
+				let uid;
+				try { uid = forgetUserId(rec); } catch (err) {
+					incomplete = true;
+					if (firstFailure === undefined) firstFailure = err;
+					continue;
 				}
-				if (ids.length === 0) return 0;
-				return Number(await evalCached(redis, DROP_SCRIPT, keys.length, ...keys, ttlMs, ...ids));
-			});
+				if (uid === userId) ids.push(id);
+			}
+			let removed = 0;
+			for (let offset = 0; offset < ids.length; offset += PURGE_DROP_BATCH) {
+				const batch = ids.slice(offset, offset + PURGE_DROP_BATCH);
+				try {
+					const deleted = Number(await drop(batch));
+					if (Number.isFinite(deleted) && deleted > 0) removed += deleted;
+				} catch (err) {
+					incomplete = true;
+					if (firstFailure === undefined) firstFailure = err;
+					if (err?.code === 'CIRCUIT_BROKEN') break;
+				}
+			}
+			if (incomplete) throw incompleteDeadLetterErasure(removed, firstFailure);
+			return removed;
 		},
 
 		async clear() {
