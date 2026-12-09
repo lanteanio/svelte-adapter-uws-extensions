@@ -22,6 +22,14 @@ const settle = async () => {
 	for (let i = 0; i < 5; i++) await Promise.resolve();
 };
 
+// Drive Redis' mock clock, lease accounting and the relay timers together.
+async function withLeaseClock(run) {
+	vi.useFakeTimers();
+	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+	try { await run(); }
+	finally { resetRuntimeEnv(); vi.useRealTimers(); }
+}
+
 /** A recording handler set for one coordinator. */
 function recorder() {
 	const updates = [];
@@ -959,13 +967,13 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		hold.release();
 	});
 
-	it('refuses the first write of a fresh lease whose sync request Redis has not confirmed', async () => {
+	it('refuses the first write of a fresh lease whose sync request Redis has not confirmed', () => withLeaseClock(async () => {
 		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 		const a = instance({}, quiet);
 		const b = instance({}, quiet);
 		await a.join(TOPIC);
 		await b.join(TOPIC);
-		await settle();
+		await vi.advanceTimersByTimeAsync(0);
 		const publish = client.redis.publish;
 		const held = [];
 		client.redis.publish = function (channel, message) {
@@ -974,20 +982,25 @@ describe('createCrdtCluster repair after a lost relay', () => {
 			}
 			return publish.call(this, channel, message);
 		};
-		await expect(a.crdt.acquirePersist(TOPIC)).rejects.toMatchObject({ code: 'CRDT_RELAY_PENDING' });
+		const refuseUnconfirmed = async () => {
+			const refusal = expect(a.crdt.acquirePersist(TOPIC)).rejects.toMatchObject({ code: 'CRDT_RELAY_PENDING' });
+			await vi.advanceTimersByTimeAsync(200); // a third of the 600 ms lease
+			await refusal;
+		};
+		await refuseUnconfirmed();
 		expect(held).toHaveLength(1);
 		// Renewing the lease it now holds does not skip the sync either.
-		await expect(a.crdt.acquirePersist(TOPIC)).rejects.toMatchObject({ code: 'CRDT_RELAY_PENDING' });
+		await refuseUnconfirmed();
 		expect(held).toHaveLength(2);
 		client.redis.publish = publish;
 		for (const send of held.splice(0)) send();
-		await settle();
+		await vi.advanceTimersByTimeAsync(0);
 		// The first two attempts acquired the lease but rejected their barrier,
 		// so this renewal is still the first successful result: the caller must
 		// merge the stored snapshot now, not skip that step as an ordinary renew.
 		expect(await a.crdt.acquirePersistDetailed(TOPIC)).toEqual({ acquired: true, fresh: true });
 		expect(await a.crdt.acquirePersistDetailed(TOPIC)).toEqual({ acquired: true, fresh: false });
-	});
+	}));
 });
 
 describe('createCrdtCluster relay retry', () => {
@@ -1979,7 +1992,7 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 		}
 	});
 
-	it('computes state digests for Uint8Array and Buffer without copying via Uint8Array.from', async () => {
+	it('computes state digests for Uint8Array and Buffer without copying via Uint8Array.from', () => withLeaseClock(async () => {
 		const client = mockRedisClient('crdtdigest:');
 		const a = createCrdtCluster(client, { persistLeaseMs: 900 });
 		const b = createCrdtCluster(client, { persistLeaseMs: 900 });
@@ -1995,13 +2008,15 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			onSyncRequest: (declKey, topic, sv, from) => b.sendSyncReply(declKey, topic, stateB, from)
 		});
 		try {
-			await settle();
+			await vi.advanceTimersByTimeAsync(0);
 			a.relayUpdate('dk1', 'doc:dig', stateA);
-			await settle();
+			await vi.advanceTimersByTimeAsync(0);
 			const spy = vi.spyOn(Uint8Array, 'from');
 			try {
 				// Fresh lease triggers a resync round with digest comparison on both peers.
-				expect(await a.acquirePersist('doc:dig')).toBe(true);
+				const acquired = a.acquirePersist('doc:dig');
+				await vi.advanceTimersByTimeAsync(0);
+				expect(await acquired).toBe(true);
 				expect(spy).not.toHaveBeenCalled();
 			} finally {
 				spy.mockRestore();
@@ -2012,7 +2027,7 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			a.destroy();
 			b.destroy();
 		}
-	});
+	}));
 
 	it('pipelines multi-part PUBLISH calls on standalone clients and handles per-part pipeline errors', async () => {
 		const client = mockRedisClient('crdtpipe:');
