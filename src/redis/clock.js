@@ -389,28 +389,35 @@ export function createClusterClock(client, options = {}) {
 		return redisSkew;
 	}
 
+	let stopPromise = null;
+	function startSample() {
+		if (stopped || inFlight !== null) return;
+		const p = sample().catch(() => {}).finally(() => {
+			if (inFlight === p) inFlight = null;
+		});
+		inFlight = p;
+	}
+
 	if (options.immediate !== false) {
 		// The automatic startup drift check: the gauge, warn/trip callbacks and
 		// tripped() are live within one Redis round-trip of construction.
-		inFlight = sample().catch(() => {});
-	} else {
-		inFlight = Promise.resolve();
+		startSample();
 	}
 
-	timer = setIntervalTimer(() => {
-		// Chain so a slow round never overlaps itself.
-		inFlight = inFlight.then(sample).catch(() => {});
-	}, intervalMs);
+	timer = setIntervalTimer(startSample, intervalMs);
 	if (timer.unref) timer.unref();
 
-	async function stop() {
-		if (stopped) return;
+	function stop() {
+		if (stopPromise) return stopPromise;
 		stopped = true;
 		if (timer) {
 			clearIntervalTimer(timer);
 			timer = null;
 		}
-		try { await inFlight; } catch { /* swallow */ }
+		stopPromise = (async () => {
+			try { await inFlight; } catch { /* swallow */ }
+		})();
+		return stopPromise;
 	}
 
 	return {

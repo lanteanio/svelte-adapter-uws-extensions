@@ -181,6 +181,7 @@ export function createTopicBroadcast(client, options = {}) {
 	/** @type {any} */
 	let heartbeatTimer = null;
 	let destroyed = false;
+	let destroyPromise = null;
 
 	/**
 	 * In-flight outbound broadcasts: ref -> { collected, remaining, finish }.
@@ -443,9 +444,11 @@ export function createTopicBroadcast(client, options = {}) {
 		},
 
 		/** Tear down the subscriber + heartbeat and drop this instance's presence. Idempotent. */
-		async destroy() {
-			if (destroyed) return;
+		destroy() {
+			if (destroyPromise) return destroyPromise;
 			destroyed = true;
+			let finishDestroy;
+			destroyPromise = new Promise((resolve) => { finishDestroy = resolve; });
 			for (const cancel of [...waitingPublishes]) cancel();
 			for (const slot of pending.values()) slot.finish();
 			pending.clear();
@@ -453,14 +456,21 @@ export function createTopicBroadcast(client, options = {}) {
 				clearIntervalTimer(heartbeatTimer);
 				heartbeatTimer = null;
 			}
-			try { await redis.zrem(presenceKey, instanceId); } catch { /* best-effort: TTL evicts us anyway */ }
-			handler = null;
-			if (subscriber) {
-				const s = subscriber;
-				subscriber = null;
-				subscriberReady = null;
-				try { await s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
-			}
+			(async () => {
+				try {
+					try { await redis.zrem(presenceKey, instanceId); } catch { /* best-effort: TTL evicts us anyway */ }
+					handler = null;
+					if (subscriber) {
+						const s = subscriber;
+						subscriber = null;
+						subscriberReady = null;
+						try { await s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
+					}
+				} finally {
+					finishDestroy();
+				}
+			})();
+			return destroyPromise;
 		}
 	};
 }

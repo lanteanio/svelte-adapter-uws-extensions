@@ -33,7 +33,7 @@
  */
 
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
-import { randomBytes, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -154,10 +154,13 @@ export function createLeader(client, options = {}) {
 	const mRenewalFailures = m?.counter('leader_renewal_failures_total', 'Renewal calls that threw or returned 0 by key class', ['key_class']);
 
 	let _isLeader = false;
+	let leaseDeadline = 0;
 	let stopped = false;
+	let stopPromise = null;
 	let timer = null;
 	let inFlight = null;
-	const stopDashboard = registerClusterHealth('leader', () => ({ backend: 'redis', isLeader: _isLeader }));
+	const isLeader = () => !stopped && _isLeader && monotonicNow() < leaseDeadline;
+	const stopDashboard = registerClusterHealth('leader', () => ({ backend: 'redis', isLeader: isLeader() }));
 
 	function reportError(err, operation) {
 		mRenewalFailures?.inc({ key_class: keyClass });
@@ -169,47 +172,83 @@ export function createLeader(client, options = {}) {
 
 	async function tick() {
 		if (stopped) return;
+		if (_isLeader && monotonicNow() >= leaseDeadline) {
+			_isLeader = false;
+			leaseDeadline = 0;
+			mLost?.inc({ key_class: keyClass });
+		}
 		// Captured before the await: a failure clears _isLeader, and the report
 		// names the step that failed, not the state after it.
 		const operation = _isLeader ? 'renew' : 'acquire';
+		const sentAt = monotonicNow();
 		try {
 			if (_isLeader) {
 				const r = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs);
 				breaker?.success();
+				const deadline = sentAt + leaseMs;
 				if (Number(r) === 1) {
-					mRenewals?.inc({ key_class: keyClass });
+					if (stopped) {
+						// Clean stop raced with an in-flight renew that succeeded on Redis:
+						// keep _isLeader true (with isLeader() false via !stopped) so stop()
+						// releases the freshly extended lease without emitting leader_lost_total.
+						leaseDeadline = 0;
+					} else if (monotonicNow() < deadline) {
+						leaseDeadline = deadline;
+						mRenewals?.inc({ key_class: keyClass });
+					} else {
+						// Reply arrived after the monotonic lease deadline had elapsed.
+						_isLeader = false;
+						leaseDeadline = 0;
+						mLost?.inc({ key_class: keyClass });
+					}
 				} else {
 					// Lease vanished or was taken over by another worker.
 					_isLeader = false;
-					mLost?.inc({ key_class: keyClass });
+					leaseDeadline = 0;
+					if (!stopped) mLost?.inc({ key_class: keyClass });
 				}
 			} else {
 				const r = await redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
 				breaker?.success();
+				const deadline = sentAt + leaseMs;
 				if (r === 'OK') {
-					_isLeader = true;
-					mAcquired?.inc({ key_class: keyClass });
+					if (stopped) {
+						// Clean stop raced with an in-flight acquire that succeeded on Redis:
+						// mark _isLeader so stop() runs LEASE_RELEASE_SCRIPT instead of
+						// orphaning the lease for leaseMs. isLeader() stays false via !stopped.
+						_isLeader = true;
+						leaseDeadline = 0;
+					} else if (monotonicNow() < deadline) {
+						_isLeader = true;
+						leaseDeadline = deadline;
+						mAcquired?.inc({ key_class: keyClass });
+					}
 				}
 			}
 		} catch (err) {
 			breaker?.failure(err);
 			if (_isLeader) {
 				_isLeader = false;
-				mLost?.inc({ key_class: keyClass });
+				leaseDeadline = 0;
+				if (!stopped) mLost?.inc({ key_class: keyClass });
 			}
 			reportError(err, operation);
 		}
 	}
 
-	// Fire the first attempt immediately so leadership can be claimed
-	// within one Redis round-trip of construction. Errors are caught
-	// inside tick(); the unhandled-rejection guard here is belt-and-suspenders.
-	inFlight = tick().catch(() => {});
+	function startTick() {
+		if (stopped || inFlight !== null) return;
+		const p = tick().catch(() => {}).finally(() => {
+			if (inFlight === p) inFlight = null;
+		});
+		inFlight = p;
+	}
 
-	timer = setIntervalTimer(() => {
-		// Chain so a slow tick never overlaps itself.
-		inFlight = inFlight.then(tick).catch(() => {});
-	}, renewMs);
+	// Fire the first attempt immediately so leadership can be claimed
+	// within one Redis round-trip of construction.
+	startTick();
+
+	timer = setIntervalTimer(startTick, renewMs);
 	if (timer.unref) timer.unref();
 
 	async function currentLeader() {
@@ -227,35 +266,40 @@ export function createLeader(client, options = {}) {
 		}
 	}
 
-	async function stop() {
-		if (stopped) return;
+	function stop() {
+		if (stopPromise) return stopPromise;
 		stopped = true;
+		leaseDeadline = 0;
 		stopDashboard();
 		if (timer) {
 			clearIntervalTimer(timer);
 			timer = null;
 		}
-		// Wait for any in-flight tick so we don't race with our own
-		// renewal landing right as we try to release.
-		try { await inFlight; } catch { /* swallow */ }
+		stopPromise = (async () => {
+			// Wait for any in-flight tick so we don't race with our own
+			// renewal landing right as we try to release.
+			try { await inFlight; } catch { /* swallow */ }
 
-		if (_isLeader) {
-			try {
-				await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, instanceId);
-				breaker?.success();
-			} catch (err) {
-				// Best-effort: a release failure leaves the key in place
-				// until its TTL elapses. The compare-and-delete shape means
-				// we never accidentally release someone else's lease.
-				breaker?.failure(err);
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
+			if (_isLeader) {
+				try {
+					await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, instanceId);
+					breaker?.success();
+				} catch (err) {
+					// Best-effort: a release failure leaves the key in place
+					// until its TTL elapses. The compare-and-delete shape means
+					// we never accidentally release someone else's lease.
+					breaker?.failure(err);
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
+				}
+				_isLeader = false;
+				leaseDeadline = 0;
 			}
-			_isLeader = false;
-		}
+		})();
+		return stopPromise;
 	}
 
 	return {
-		isLeader: () => _isLeader,
+		isLeader,
 		currentLeader,
 		stop,
 		instanceId,

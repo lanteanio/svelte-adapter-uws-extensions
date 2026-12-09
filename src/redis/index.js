@@ -528,33 +528,44 @@ export function createRedisClient(options = {}) {
 
 	/** @type {boolean} */
 	let shuttingDown = false;
+	/** @type {Promise<void> | null} */
+	let quitPromise = null;
 	const stopDashboard = registerClusterHealth('redis', () => ({
 		backend: 'redis', connection: redisConnectionState(redis), duplicates: duplicates.size
 	}));
 
-	async function quit() {
-		if (shuttingDown) return;
+	function quit() {
+		if (quitPromise) return quitPromise;
 		shuttingDown = true;
+		let finishQuit;
+		quitPromise = new Promise((resolve) => { finishQuit = resolve; });
 		stopDashboard();
 		// A client released by a development reload must not keep its listener.
 		if (typeof process !== 'undefined') process.removeListener('sveltekit:shutdown', quit);
-		const all = [redis, ...duplicates];
-		await Promise.allSettled(all.map(async (connection) => {
-			// A connection without a ready socket cannot drain through QUIT.
-			// Terminal shutdown cancels its next attempt and rejects its queue.
-			if (connection.status !== 'ready') {
-				closeConnection(connection);
-				return;
+		(async () => {
+			try {
+				const all = [redis, ...duplicates];
+				await Promise.allSettled(all.map(async (connection) => {
+					// A connection without a ready socket cannot drain through QUIT.
+					// Terminal shutdown cancels its next attempt and rejects its queue.
+					if (connection.status !== 'ready') {
+						closeConnection(connection);
+						return;
+					}
+					// The socket can close after this check but before QUIT is written.
+					// Never reconnect just to replay the work ahead of a queued QUIT.
+					const stopRetry = () => closeConnection(connection);
+					connection.once('reconnecting', stopRetry);
+					try { await connection.quit(); }
+					catch { closeConnection(connection); }
+					finally { connection.removeListener('reconnecting', stopRetry); }
+				}));
+				duplicates.clear();
+			} finally {
+				finishQuit();
 			}
-			// The socket can close after this check but before QUIT is written.
-			// Never reconnect just to replay the work ahead of a queued QUIT.
-			const stopRetry = () => closeConnection(connection);
-			connection.once('reconnecting', stopRetry);
-			try { await connection.quit(); }
-			catch { closeConnection(connection); }
-			finally { connection.removeListener('reconnecting', stopRetry); }
-		}));
-		duplicates.clear();
+		})();
+		return quitPromise;
 	}
 
 	if (autoShutdown && typeof process !== 'undefined') {

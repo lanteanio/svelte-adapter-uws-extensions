@@ -81,9 +81,15 @@ describe('createRedisClient', () => {
 		client.redis.quit.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
 		const duplicate = vi.spyOn(client.redis, 'duplicate');
 		const quitting = client.quit();
+		let secondDone = false;
+		const second = client.quit().then(() => { secondDone = true; });
 		expect(() => client.duplicate()).toThrow(/shut down/);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(secondDone).toBe(false);
 		finish();
-		await quitting;
+		await Promise.all([quitting, second]);
+		expect(secondDone).toBe(true);
 		expect(() => client.duplicate()).toThrow(/shut down/);
 		expect(duplicate).not.toHaveBeenCalled();
 	});

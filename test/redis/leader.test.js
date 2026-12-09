@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createLeader } from '../../src/redis/leader.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -382,6 +383,196 @@ describe('redis leader', () => {
 
 			const out = m.serialize();
 			expect(out).toMatch(/leader_acquired_total\{key_class="cron"\} 1/);
+		});
+	});
+
+	describe('monotonic lease deadline, bounded ticks, and concurrent stop', () => {
+		afterEach(() => {
+			resetRuntimeEnv();
+			vi.useRealTimers();
+		});
+
+		it('isLeader() flips false synchronously once the monotonic lease deadline elapses', async () => {
+			let mono = 1000;
+			setRuntimeEnv({ clock: { monotonic: () => mono } });
+			const l = track(createLeader(client, { leaseMs: 300, renewMs: 100 }));
+			await waitFor(() => l.isLeader());
+			expect(l.isLeader()).toBe(true);
+
+			// Simulate a GC pause / event-loop stall past leaseMs without any timer firing.
+			mono += 300;
+			expect(l.isLeader()).toBe(false);
+		});
+
+		it('rejects a late acquire or renew reply that arrives after the monotonic lease deadline', async () => {
+			let mono = 1000;
+			setRuntimeEnv({ clock: { monotonic: () => mono } });
+
+			let resolveSet;
+			const origSet = client.redis.set.bind(client.redis);
+			client.redis.set = (...args) => new Promise((resolve) => {
+				resolveSet = () => resolve(origSet(...args));
+			});
+
+			const l = track(createLeader(client, { leaseMs: 300, renewMs: 100 }));
+			// Slow RTT past leaseMs before Redis reply returns.
+			mono += 350;
+			resolveSet();
+			await sleep(20);
+			expect(l.isLeader()).toBe(false);
+
+			// Now allow normal acquire, then stall renewal past leaseMs.
+			client.redis.set = origSet;
+			await l.stop();
+			vi.useFakeTimers();
+			mono = 5000;
+			let resolveRenew;
+			const origEval = client.redis.eval.bind(client.redis);
+			client.redis.eval = (...args) => new Promise((resolve) => {
+				resolveRenew = () => resolve(origEval(...args));
+			});
+			try {
+				const m = createMetrics();
+				const l2 = track(createLeader(client, { key: 'renew-late', leaseMs: 300, renewMs: 100, metrics: m }));
+				for (let i = 0; i < 6; i++) await Promise.resolve();
+				expect(l2.isLeader()).toBe(true);
+
+				// Start renewal tick, stall past leaseMs, then resolve with 1.
+				vi.advanceTimersByTime(100);
+				for (let i = 0; i < 4; i++) await Promise.resolve();
+				expect(typeof resolveRenew).toBe('function');
+				mono += 350;
+				resolveRenew();
+				for (let i = 0; i < 6; i++) await Promise.resolve();
+				expect(l2.isLeader()).toBe(false);
+				expect(m.serialize()).toMatch(/leader_lost_total\{key_class="all"\} 1/);
+			} finally {
+				client.redis.eval = origEval;
+			}
+		});
+
+		it('drops overlapping interval ticks during a Redis stall without a burst storm on recovery', async () => {
+			vi.useFakeTimers();
+			let setCalls = 0;
+			let resolveFirst;
+			const origSet = client.redis.set.bind(client.redis);
+			client.redis.set = (...args) => {
+				setCalls++;
+				if (setCalls === 1) {
+					return new Promise((resolve) => { resolveFirst = () => resolve(origSet(...args)); });
+				}
+				return origSet(...args);
+			};
+
+			const l = track(createLeader(client, { leaseMs: 300, renewMs: 50 }));
+			expect(setCalls).toBe(1);
+			// Advance through 20 missed intervals while the first tick is stalled.
+			vi.advanceTimersByTime(1000);
+			expect(setCalls).toBe(1);
+
+			// Unblock the first tick: no queued backlog of ticks should burst immediately.
+			resolveFirst();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(setCalls).toBe(1);
+			await l.stop();
+		});
+
+		it('concurrent stop() calls share the same teardown promise', async () => {
+			const l = createLeader(client, { leaseMs: 600, renewMs: 60 });
+			await waitFor(() => l.isLeader());
+
+			let resolveRelease;
+			const origEval = client.redis.eval.bind(client.redis);
+			client.redis.eval = (...args) => new Promise((resolve) => {
+				resolveRelease = () => resolve(origEval(...args));
+			});
+
+			let secondDone = false;
+			const p1 = l.stop();
+			const rawP2 = l.stop();
+			expect(rawP2).toBe(p1);
+			const p2 = rawP2.then(() => { secondDone = true; });
+			await sleep(20);
+			// Second caller must NOT resolve before release finishes.
+			expect(secondDone).toBe(false);
+			expect(l.isLeader()).toBe(false);
+
+			resolveRelease();
+			await Promise.all([p1, p2]);
+			expect(secondDone).toBe(true);
+		});
+
+		it('stop() during an in-flight acquire or renew releases the Redis key and does not emit leader_lost_total', async () => {
+			// Case 1: stop() while initial SET NX PX is in-flight.
+			let resolveAcquire;
+			const origSet = client.redis.set.bind(client.redis);
+			client.redis.set = (...args) => new Promise((resolve) => {
+				resolveAcquire = () => resolve(origSet(...args));
+			});
+			const m1 = createMetrics();
+			const l1 = createLeader(client, { key: 'stop-acq', leaseMs: 600, renewMs: 100, metrics: m1 });
+			const stop1 = l1.stop();
+			expect(l1.isLeader()).toBe(false);
+			resolveAcquire();
+			await stop1;
+			expect(await client.redis.get('app:stop-acq')).toBeNull();
+			expect(m1.serialize()).not.toMatch(/leader_lost_total\{/);
+
+			// Case 2: stop() while renewal LEASE_RENEW_SCRIPT is in-flight.
+			client.redis.set = origSet;
+			vi.useFakeTimers();
+			const m2 = createMetrics();
+			const l2 = createLeader(client, { key: 'stop-ren', leaseMs: 600, renewMs: 100, metrics: m2 });
+			for (let i = 0; i < 6; i++) await Promise.resolve();
+			expect(l2.isLeader()).toBe(true);
+
+			let resolveRenew;
+			const origEval = client.redis.eval.bind(client.redis);
+			let intercepted = false;
+			client.redis.eval = (...args) => {
+				if (!intercepted) {
+					intercepted = true;
+					return new Promise((resolve) => { resolveRenew = () => resolve(origEval(...args)); });
+				}
+				return origEval(...args);
+			};
+			try {
+				vi.advanceTimersByTime(100);
+				for (let i = 0; i < 4; i++) await Promise.resolve();
+				const stop2 = l2.stop();
+				expect(l2.isLeader()).toBe(false);
+				resolveRenew();
+				await stop2;
+				expect(await client.redis.get('app:stop-ren')).toBeNull();
+				expect(m2.serialize()).not.toMatch(/leader_lost_total\{/);
+			} finally {
+				client.redis.eval = origEval;
+			}
+		});
+
+		it('post-stall tick drops stale leadership, emits leader_lost_total, and immediately attempts fresh acquire', async () => {
+			vi.useFakeTimers();
+			let mono = 1000;
+			setRuntimeEnv({ clock: { monotonic: () => mono } });
+			const m = createMetrics();
+			const l = track(createLeader(client, { key: 'post-stall', leaseMs: 300, renewMs: 100, metrics: m }));
+			for (let i = 0; i < 6; i++) await Promise.resolve();
+			expect(l.isLeader()).toBe(true);
+
+			// Expire the lease in Redis and advance monotonic clock past leaseDeadline.
+			await client.redis.del('app:post-stall');
+			mono += 500;
+			expect(l.isLeader()).toBe(false);
+
+			// Next tick should record the loss and immediately re-acquire in the same tick.
+			vi.advanceTimersByTime(100);
+			for (let i = 0; i < 8; i++) await Promise.resolve();
+			expect(l.isLeader()).toBe(true);
+			const out = m.serialize();
+			expect(out).toMatch(/leader_lost_total\{key_class="all"\} 1/);
+			expect(out).toMatch(/leader_acquired_total\{key_class="all"\} 2/);
 		});
 	});
 });

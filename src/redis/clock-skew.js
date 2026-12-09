@@ -281,29 +281,36 @@ export function createClockSkewSampler(client, options = {}) {
 		}
 	}
 
+	let stopPromise = null;
+	function startSample() {
+		if (stopped || inFlight !== null) return;
+		const p = sample().catch(() => {}).finally(() => {
+			if (inFlight === p) inFlight = null;
+		});
+		inFlight = p;
+	}
+
 	if (options.immediate !== false) {
 		// Fire the first sample immediately so the gauge is populated within one
 		// Redis round-trip of construction. Errors are caught inside sample().
-		inFlight = sample().catch(() => {});
-	} else {
-		inFlight = Promise.resolve();
+		startSample();
 	}
 
-	timer = setIntervalTimer(() => {
-		// Chain so a slow sample never overlaps itself.
-		inFlight = inFlight.then(sample).catch(() => {});
-	}, intervalMs);
+	timer = setIntervalTimer(startSample, intervalMs);
 	if (timer.unref) timer.unref();
 
-	async function stop() {
-		if (stopped) return;
+	function stop() {
+		if (stopPromise) return stopPromise;
 		stopped = true;
 		stopDashboard();
 		if (timer) {
 			clearIntervalTimer(timer);
 			timer = null;
 		}
-		try { await inFlight; } catch { /* swallow */ }
+		stopPromise = (async () => {
+			try { await inFlight; } catch { /* swallow */ }
+		})();
+		return stopPromise;
 	}
 
 	return {
