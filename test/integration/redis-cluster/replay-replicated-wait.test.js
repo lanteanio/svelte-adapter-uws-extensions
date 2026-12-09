@@ -12,7 +12,7 @@
  * master is confirmed.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { clusterClient } from '../helpers/cluster-client.js';
+import { clusterClient, migrateSlotKeys } from '../helpers/cluster-client.js';
 import { createReplay, ReplicationTimeoutError } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { scanAndUnlink } from '../../../src/shared/redis-scan.js';
@@ -315,7 +315,7 @@ describe.each([
 				const keys = await src.node.cluster('GETKEYSINSLOT', slot, 1000);
 				expect(keys.length).toBeGreaterThan(0);
 				// Every key of the topic has moved: the source answers ASK.
-				await src.node.migrate(target.host, target.port, '', 0, 5000, 'REPLACE', 'KEYS', ...keys);
+				await migrateSlotKeys(src.node, dst.node, target, keys);
 				before = await waitCalls(dst.node);
 				published = await replay.publish(platform, src.topic, 'created', { asked: true }).then(() => 'confirmed', (err) => err);
 				await replay.publish(platform, callerTopic, 'created', 'after', { seq: 17 });

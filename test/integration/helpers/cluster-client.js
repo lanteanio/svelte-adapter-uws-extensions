@@ -46,3 +46,17 @@ export function clusterClient(overrides = {}) {
 		...overrides
 	});
 }
+
+// MIGRATE connects from the source server, using its cluster transport. A
+// plaintext control client sees the target's plaintext port in CLUSTER SLOTS
+// even when node-to-node connections use the target's TLS listener.
+export async function migrateSlotKeys(source, destination, address, keys) {
+	const [, tlsCluster] = await source.config('GET', 'tls-cluster');
+	let port = address.port;
+	if (tlsCluster === 'yes') {
+		const [, tlsPort] = await destination.config('GET', 'tls-port');
+		port = Number(tlsPort);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Missing TLS port for cluster migration');
+	}
+	return source.migrate(address.host, port, '', 0, 5000, 'REPLACE', 'KEYS', ...keys);
+}

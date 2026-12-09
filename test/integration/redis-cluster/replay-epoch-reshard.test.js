@@ -14,7 +14,7 @@
  * Mirrors the CLUSTER SETSLOT migration drive in sharded-pubsub-reshard.test.js.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { clusterClient } from '../helpers/cluster-client.js';
+import { clusterClient, migrateSlotKeys } from '../helpers/cluster-client.js';
 import { createReplay } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -115,7 +115,7 @@ describe('replay epoch across a topic slot migration (cluster)', () => {
 		// MIGRATE the keys node-to-node (COPY off = move; REPLACE so a re-run is
 		// idempotent). All keys share the slot via the topic hash tag, so one
 		// multi-key MIGRATE moves them together.
-		await src.migrate(dst.host, dst.port, '', 0, 5000, 'REPLACE', 'KEYS', ...keys);
+		await migrateSlotKeys(src, tgt, dst, keys);
 		for (const [, node] of mastersById) {
 			await node.cluster('SETSLOT', slot, 'NODE', toId).catch(() => {});
 		}
