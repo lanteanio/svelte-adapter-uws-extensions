@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
 import { support, pkg } from './check-ci-support.js';
+import { runNpm } from './verify-candidate.js';
 
 export function clientSpecs(profile, table, manifest, published = {}) {
 	if (!['floor', 'latest'].includes(profile)) throw new Error('Expected floor or latest client profile');
@@ -19,7 +19,7 @@ export function clientSpecs(profile, table, manifest, published = {}) {
 }
 
 function npm(args) {
-	const result = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, { encoding: 'utf8', windowsHide: true });
+	const result = runNpm(args, fileURLToPath(new URL('../', import.meta.url)));
 	if (result.error || result.status !== 0) throw result.error ?? new Error(result.stderr || result.stdout || 'npm failed');
 	return result.stdout;
 }
