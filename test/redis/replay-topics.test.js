@@ -19,7 +19,7 @@ const BACKENDS = [
 let clock;
 beforeEach(() => {
 	clock = 1_700_000_000_000;
-	setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock } });
+	setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock } });
 });
 afterEach(() => {
 	resetRuntimeEnv();
@@ -105,14 +105,14 @@ for (const backend of BACKENDS) {
 		}
 
 		it('draws an opaque epoch from the runtime RNG, not from time or a count', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock }, rng: { u32: () => 41 } });
+			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 41 } });
 			const replay = create({ maxTopics: 10 });
 			await publishAt(replay, 1000, 'a');
 			expect(await replay.currentEpoch('a')).toBe(42);
 		});
 
 		it('a recreated topic never takes the epoch still stored for it', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock }, rng: { u32: () => 41 } });
+			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 41 } });
 			const replay = create({ maxTopics: 10 });
 			await publishAt(replay, 1000, 'a');
 			expect(await replay.currentEpoch('a')).toBe(42);
@@ -125,7 +125,7 @@ for (const backend of BACKENDS) {
 		});
 
 		it('wraps a drawn epoch within 1 .. 2^32 - 1', async () => {
-			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock }, rng: { u32: () => 4294967295 } });
+			setRuntimeEnv({ clock: { now: () => clock, wallEpoch: () => clock, monotonic: () => clock }, rng: { u32: () => 4294967295 } });
 			const replay = create({ maxTopics: 10 });
 			await publishAt(replay, 1000, 'a');
 			expect(await replay.currentEpoch('a')).toBe(1);

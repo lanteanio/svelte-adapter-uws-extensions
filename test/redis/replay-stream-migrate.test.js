@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createReplay, migrateReplayToStream } from '../../src/redis/replay.js';
@@ -186,6 +186,51 @@ describe('migrateReplayToStream (sorted-set -> stream)', () => {
 			const st = createReplay(client, { storage: 'stream' });
 			expect((await st.since('chat', 0)).map((m) => m.seq)).toEqual([1, 2]);
 		});
+	});
+
+	it('sets the conservative caller floor before the first batch when a later source page is corrupt', async () => {
+		const source = client.key('replay:buf:{floor}'), floor = client.key('replay:vacant:{floor}');
+		const seq = client.key('replay:seq:{floor}');
+		for (let n = 1; n <= 300; n++) await client.redis.zadd(source, n, JSON.stringify({ seq: n, event: 'change', data: n }));
+		await client.redis.zadd(source, 301, 'incomplete');
+		await client.redis.set(seq, '500');
+		await client.redis.set(floor, 'f:20');
+		const original = client.redis.pipeline.bind(client.redis);
+		const observed = [];
+		const spy = vi.spyOn(client.redis, 'pipeline').mockImplementation(() => {
+			const batch = original();
+			return new Proxy(batch, { get(target, key) {
+				if (key !== 'exec') return target[key];
+				return async () => { observed.push(await client.redis.get(floor)); return target.exec(); };
+			} });
+		});
+		try {
+			const result = await migrateReplayToStream(client, { topics: ['floor'], size: 50 });
+			expect(result.migrated).toEqual([{ topic: 'floor', entries: 300, highWaterSeq: 300 }]);
+			expect(observed).toEqual(['f:500', 'f:500']);
+		} finally { spy.mockRestore(); }
+	});
+
+	it('reports a partial pipeline and repairs the topic on an explicit forced rerun', async () => {
+		const source = client.key('replay:buf:{partial}');
+		for (let seq = 1; seq <= 300; seq++) await client.redis.zadd(source, seq, JSON.stringify({ seq, event: 'change', data: seq }));
+		const original = client.redis.pipeline.bind(client.redis);
+		let batches = 0;
+		const spy = vi.spyOn(client.redis, 'pipeline').mockImplementation(() => {
+			const pipeline = original();
+			if (++batches === 2) return new Proxy(pipeline, {
+				get: (target, key) => key === 'exec' ? async () => [] : target[key]
+			});
+			return pipeline;
+		});
+		try {
+			const partial = await migrateReplayToStream(client, { topics: ['partial'], size: 1000 });
+			expect(partial.migrated).toEqual([]);
+			expect(partial.skipped[0]).toMatchObject({ topic: 'partial', reason: 'error' });
+			expect(await client.redis.xlen(client.key('replay:streambuf:{partial}'))).toBe(256);
+		} finally { spy.mockRestore(); }
+		const recovered = await migrateReplayToStream(client, { topics: ['partial'], size: 1000, force: true });
+		expect(recovered.migrated).toEqual([{ topic: 'partial', entries: 300, highWaterSeq: 300 }]);
 	});
 
 	describe('multi-topic SCAN discovery', () => {

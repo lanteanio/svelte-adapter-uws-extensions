@@ -92,6 +92,11 @@ export async function scanEach(redis, pattern, onKeys) {
 	}
 }
 
+function withoutScanPrefix(key, prefix) {
+	if (!key.startsWith(prefix)) throw new Error('Redis scan returned a key outside the node prefix');
+	return key.slice(prefix.length);
+}
+
 async function unlinkBatch(node, keys, cluster) {
 	if (!cluster) {
 		await node.unlink(...keys);
@@ -139,10 +144,7 @@ export async function scanAndUnlink(redis, pattern) {
 		const nodePrefix = node.options?.keyPrefix || '';
 		await scanNodeBatches(node, escapeScanLiteral(outer) + pattern, async (keys) => {
 			if (nodePrefix) {
-				keys = keys.map(key => {
-					if (!key.startsWith(nodePrefix)) throw new Error('Redis scan returned a key outside the node prefix');
-					return key.slice(nodePrefix.length);
-				});
+				keys = keys.map(key => withoutScanPrefix(key, nodePrefix));
 			}
 			await unlinkBatch(node, keys, cluster);
 		});
@@ -170,16 +172,21 @@ export async function scanAndUnlink(redis, pattern) {
  */
 export async function scanUnlinkExcept(redis, pattern, keep, onKept) {
 	const cluster = isCluster(redis);
+	const outer = redis.options?.keyPrefix || '';
+	const physicalPattern = escapeScanLiteral(outer) + pattern;
 	// Pass 1: act on every kept key across the whole keyspace first.
 	for (const node of await initialTargets(redis)) {
-		await scanNodeBatches(node, pattern, async (keys) => {
-			for (const key of keys) if (keep(key)) await onKept(node, key);
+		await scanNodeBatches(node, physicalPattern, async (keys) => {
+			for (const key of keys) {
+				if (keep(withoutScanPrefix(key, outer))) await onKept(node, withoutScanPrefix(key, node.options?.keyPrefix || ''));
+			}
 		});
 	}
 	// Pass 2: unlink everything except the kept keys (same batching as scanAndUnlink).
 	for (const node of scanTargets(redis)) {
-		await scanNodeBatches(node, pattern, async (keys) => {
-			const drop = keys.filter((key) => !keep(key));
+		await scanNodeBatches(node, physicalPattern, async (keys) => {
+			const drop = keys.filter(key => !keep(withoutScanPrefix(key, outer)))
+				.map(key => withoutScanPrefix(key, node.options?.keyPrefix || ''));
 			if (drop.length === 0) return;
 			await unlinkBatch(node, drop, cluster);
 		});

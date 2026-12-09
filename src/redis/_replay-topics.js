@@ -39,7 +39,7 @@
 
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot } from '../shared/cluster.js';
-import { scanNodes } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanNodes } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
@@ -460,9 +460,10 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	const redis = client.redis;
 	const seedKey = client.key('replay:seed:{replay-topics}');
 	const registryKey = client.key('replay:topics:{replay-topics}');
-	const seqPrefix = client.key('replay:seq:{');
-	const epochPrefix = client.key('replay:epoch:{');
-	const statePrefix = client.key('replay:vacant:{');
+	const driverPrefix = redis.options?.keyPrefix || '';
+	const seqPrefix = driverPrefix + client.key('replay:seq:{');
+	const epochPrefix = driverPrefix + client.key('replay:epoch:{');
+	const statePrefix = driverPrefix + client.key('replay:vacant:{');
 
 	const keys = {
 		seq: (topic) => client.key('replay:seq:{' + topic + '}'),
@@ -495,7 +496,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	async function runSeed() {
 		const token = randomUuid();
 		if (Number(await evalCached(redis, SEED_LEASE_SCRIPT, 1, seedKey, token, SEED_LEASE_MS)) !== 1) return;
-		const pattern = client.key('replay:*');
+		const pattern = escapeScanLiteral(driverPrefix + client.key('replay:')) + '*';
 		const nodes = scanNodes(redis);
 		for (let index = 0; index < nodes.length; index++) {
 			const node = nodes[index];

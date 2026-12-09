@@ -32,19 +32,19 @@ import { createStreamReplay } from './replay-stream.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
+import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
 import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
 import { decodeSortedSetMember, replayHasHole, replayGap } from '../shared/replay-envelope.js';
-import { topicInTenant } from '../shared/tenant-topic.js';
+import { eraseReplayUser } from './_replay-maintenance.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
@@ -263,14 +263,6 @@ export function createReplay(client, options = {}) {
 
 	function bufKey(topic) {
 		return client.key('replay:buf:{' + clusterTag(topic, tagRequired) + '}');
-	}
-
-	// Recover a topic from its `replay:buf:{<topic>}` key for the erasure scan,
-	// where the loop holds the key rather than the topic (the key is the topic's
-	// canonical home now that the envelope no longer stores it).
-	const bufPrefix = client.key('replay:buf:{');
-	function topicFromBufKey(key) {
-		return key.startsWith(bufPrefix) && key.endsWith('}') ? key.slice(bufPrefix.length, key.length - 1) : '';
 	}
 
 	// Per-topic seq-space epoch. Wrapped in the SAME hash tag as seq:/buf:
@@ -578,7 +570,7 @@ export function createReplay(client, options = {}) {
 			// the clear mismatches on resume and rehydrates.
 			await withBreaker(b, () => scanUnlinkExcept(
 				redis,
-				client.key('replay:*'),
+				escapeScanLiteral(client.key('replay:')) + '*',
 				(k) => k === topics.seedKey,
 				async () => {}
 			));
@@ -607,38 +599,8 @@ export function createReplay(client, options = {}) {
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed
 		 */
-		async purgeUser(tenantId, userId) {
-			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
-			let keys;
-			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); throw incompleteReplayErasure(0); }
-			let n = 0;
-			let incomplete = false;
-			for (const bk of keys) {
-				const topic = topicFromBufKey(bk);
-				// Same tenant rule as the room-owner and presence-roster legs of
-				// the same purge. Without it one tenant's erasure reached every
-				// other tenant's buffered events for the same user id.
-				if (!topicInTenant(tenantId, topic)) continue;
-				let members;
-				try { members = await redis.zrange(bk, 0, -1); } catch { incomplete = true; inputDropped('read_failed', 'erase'); continue; }
-				const toRemove = [];
-				for (const member of members) {
-					const decoded = decodeSortedSetMember(member, topic);
-					if (decoded === null) { incomplete = true; inputDropped('corrupt_entry', 'erase'); continue; }
-					let uid;
-					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { incomplete = true; inputDropped('extractor_failed', 'erase'); continue; }
-					if (uid === userId) toRemove.push(member);
-				}
-				if (toRemove.length > 0) {
-					try {
-						for (let offset = 0; offset < toRemove.length; offset += 256) {
-							n += await eraseReplayMembers(redis, bk, vacantKey(topic), 'zset', toRemove.slice(offset, offset + 256));
-						}
-					} catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
-				}
-			}
-			if (incomplete) throw incompleteReplayErasure(n);
-			return n;
+		purgeUser(tenantId, userId) {
+			return eraseReplayUser(client, tenantId, userId, forgetUserId, inputDropped, vacantKey, false, decodeSortedSetMember);
 		},
 
 		/**

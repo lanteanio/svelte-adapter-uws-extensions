@@ -23,7 +23,8 @@
  */
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { scanKeys } from '../shared/redis-scan.js';
+import { REPLAY_PAGE, eachReplayTopic } from './_replay-maintenance.js';
+import { firstCommandError } from '../shared/cluster.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -100,98 +101,81 @@ export async function migrateReplayToStream(client, options = {}) {
 	const migrated = [];
 	const skipped = [];
 
-	// 1. Enumerate the topics to migrate. An explicit list is used verbatim;
-	//    otherwise discover every sorted-set buffer key and strip the literal
-	//    `replay:buf:{` prefix and trailing `}` to recover each topic. (A SCAN
-	//    failure here is fatal - we cannot know what to migrate; a single
-	//    topic's later failure is isolated below.)
-	let topicList;
-	if (topics !== undefined) {
-		topicList = topics;
-	} else {
-		const matchPrefix = client.key(SRC_BUF_PREFIX);
-		const keys = await scanKeys(redis, matchPrefix + '*}');
-		topicList = [];
-		for (const k of keys) {
-			if (k.startsWith(matchPrefix) && k.endsWith('}')) {
-				topicList.push(k.slice(matchPrefix.length, -1));
+	// Producers must be paused. Rank pages preserve equal-score source order,
+	// including corrupt or duplicated sequence values in historical buffers.
+	async function readSource(source, count, onPage, report) {
+		let entries = 0, highWaterSeq = 0, trimFloor = 0;
+		for (let start = 0; start < count; start += REPLAY_PAGE) {
+			const members = await redis.zrange(source, start, Math.min(start + REPLAY_PAGE, count) - 1);
+			if (members.length !== Math.min(REPLAY_PAGE, count - start)) throw new Error('replay migration source changed during scan');
+			const page = [];
+			for (let index = 0; index < members.length; index++) {
+				let value;
+				try { value = JSON.parse(members[index]); } catch { /* reported below */ }
+				if (!value || !Number.isInteger(value.seq) || value.seq < 1 || typeof value.event !== 'string') {
+					if (report) inputDropped('corrupt_entry', 'migration');
+					continue;
+				}
+				if (value.seq <= highWaterSeq) {
+					if (report) inputDropped('non_monotonic', 'migration');
+					continue;
+				}
+				entries++;
+				highWaterSeq = value.seq;
+				if (start + index === count - size - 1) trimFloor = value.seq;
+				if (onPage) page.push(value);
 			}
+			if (page.length) await onPage(page);
 		}
+		return { entries, highWaterSeq, trimFloor };
 	}
 
-	for (const topic of topicList) {
+	async function convert(topic) {
 		try {
-			const dstKey = dstBufKey(client, topic);
-
-			// 2. Guard the target. A non-empty target means the topic was already
-			//    migrated; skip unless forced (then UNLINK and re-migrate).
-			const existing = await redis.xlen(dstKey);
-			if (existing > 0) {
-				if (!force) {
-					skipped.push({ topic, reason: 'target-exists' });
-					continue;
-				}
-				if (!dryRun) await redis.unlink(dstKey);
+			const source = srcBufKey(client, topic), target = dstBufKey(client, topic);
+			const existing = await redis.xlen(target);
+			if (existing > 0 && !force) { skipped.push({ topic, reason: 'target-exists' }); return; }
+			const count = await redis.zcard(source);
+			const floorKey = client.key('replay:vacant:{' + topic + '}');
+			const state = dryRun ? null : await redis.get(floorKey);
+			const oldFloor = state?.startsWith('f:') ? Number(state.slice(2)) : null;
+			// A forced replacement and exact MAXLEN trims may discard history.
+			// Establish the caller-numbered floor before either can write. A
+			// bounded second pass avoids retaining the topic's payloads in RAM.
+			let summary;
+			if (oldFloor !== null) {
+				summary = await readSource(source, count, null, true);
+				const removed = summary.entries === count ? summary.trimFloor : Number(await redis.get(client.key('replay:seq:{' + topic + '}')));
+				if (removed > oldFloor) await redis.set(floorKey, 'f:' + removed, 'XX', 'KEEPTTL');
 			}
-
-			// 3. Read the source in ascending score (== ascending seq == oldest
-			//    first), parse each member, and skip any that are corrupt or carry
-			//    a non-increasing seq (an explicit `<seq>-0` XADD requires strictly
-			//    increasing IDs - the ascending read guarantees it for well-formed
-			//    data, and the guard makes a degenerate duplicate a skip, not a
-			//    throw that would abort the topic).
-			const members = await redis.zrange(srcBufKey(client, topic), 0, -1);
-			const entries = [];
-			let highWaterSeq = 0;
-			for (const member of members) {
-				let parsed;
-				try {
-					parsed = JSON.parse(member);
-				} catch {
-					inputDropped('corrupt_entry', 'migration');
-					continue;
-				}
-				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('corrupt_entry', 'migration'); continue; }
-				const seq = parsed.seq;
-				if (!Number.isInteger(seq) || seq < 1 || typeof parsed.event !== 'string') { inputDropped('corrupt_entry', 'migration'); continue; }
-				if (seq <= highWaterSeq) { inputDropped('non_monotonic', 'migration'); continue; }
-				highWaterSeq = seq;
-				// Re-stringify data so the stream's `data` field matches the
-				// JSON.stringify(data ?? null) the backend's own publish writes.
-				entries.push({ seq, event: parsed.event, data: JSON.stringify(parsed.data ?? null) });
-			}
-
-			// 4. Write to the stream, preserving the seq as the `<seq>-0` ID, in the
-			//    current compact format (no per-entry topic field). MAXLEN ~ keeps
-			//    the newest `size`. Skipped entirely on a dry run.
-			if (!dryRun) {
-				// Writers are paused for this conversion. The floor is shared by
-				// both formats. Raise it before target writes can remove history.
-				const floorKey = client.key('replay:vacant:{' + topic + '}');
-				const state = await redis.get(floorKey);
-				const oldFloor = state?.startsWith('f:') ? Number(state.slice(2)) : null;
-				if (oldFloor !== null) {
-					const removed = entries.length !== members.length
-						? Number(await redis.get(client.key('replay:seq:{' + topic + '}')))
-						: entries.length > size ? entries[entries.length - size - 1].seq : 0;
-					if (removed > oldFloor) await redis.set(floorKey, 'f:' + removed, 'XX', 'KEEPTTL');
-				}
-				for (const e of entries) {
-					await redis.xadd(
-						dstKey, 'MAXLEN', oldFloor === null ? '~' : '=', size, e.seq + '-0',
-						'event', e.event, 'data', e.data
-					);
-				}
-			}
-
-			migrated.push({ topic, entries: entries.length, highWaterSeq });
-		} catch (err) {
-			// Isolate a single topic's failure so the rest of the batch still runs;
-			// the operator re-runs the errored topic with `force` to repair any
-			// partial target left behind.
-			skipped.push({ topic, reason: 'error', error: String(err?.message ?? err) });
+			if (existing > 0 && !dryRun) await redis.unlink(target);
+			const write = async page => {
+				const pipeline = redis.pipeline();
+				for (const entry of page) pipeline.xadd(target, 'MAXLEN', oldFloor === null ? '~' : '=', size, entry.seq + '-0',
+					'event', entry.event, 'data', JSON.stringify(entry.data ?? null));
+				const results = await pipeline.exec();
+				if (!results || results.length !== page.length) throw new Error('missing replay migration pipeline replies');
+				const error = firstCommandError(results);
+				if (error) throw error;
+				if (results.some((reply, index) => reply?.[1] !== page[index].seq + '-0')) throw new Error('incomplete replay migration pipeline');
+			};
+			const { entries, highWaterSeq } = await readSource(source, count, dryRun ? null : write, !summary);
+			migrated.push({ topic, entries, highWaterSeq });
+		} catch (error) {
+			skipped.push({ topic, reason: 'error', error: String(error?.message ?? error) });
 		}
 	}
-
+	if (topics) {
+		for (const topic of topics) await convert(topic);
+	} else {
+		// SCAN may repeat a key during a dictionary resize. A forced
+		// migration must not rebuild the same target a second time.
+		const seen = new Set();
+		await eachReplayTopic(client, SRC_BUF_PREFIX, async topic => {
+			if (seen.has(topic)) return;
+			seen.add(topic);
+			await convert(topic);
+		});
+	}
 	return { migrated, skipped };
 }

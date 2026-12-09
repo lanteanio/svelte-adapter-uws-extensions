@@ -21,19 +21,19 @@
 
 import { needsClusterTag, clusterTag, keySlot } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { scanUnlinkExcept, scanKeys } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook, incompleteReplayErasure } from '../shared/replay-helpers.js';
+import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, eraseReplayMembers } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
 import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { createLruMap } from '../shared/lru-map.js';
-import { topicInTenant } from '../shared/tenant-topic.js';
+import { eraseReplayUser } from './_replay-maintenance.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
 import { decodeStreamFields, replayHasHole, replayGap } from '../shared/replay-envelope.js';
@@ -774,7 +774,7 @@ export function createStreamReplay(client, options = {}) {
 			// the clear mismatches on resume and rehydrates.
 			await withBreaker(b, () => scanUnlinkExcept(
 				redis,
-				client.key('replay:*'),
+				escapeScanLiteral(client.key('replay:')) + '*',
 				(k) => k === topics.seedKey,
 				async () => {}
 			));
@@ -799,41 +799,9 @@ export function createStreamReplay(client, options = {}) {
 		 * @param {string} userId
 		 * @returns {Promise<number>} buffered events removed
 		 */
-		async purgeUser(tenantId, userId) {
-			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
-			const prefix = client.key('replay:streambuf:{');
-			let keys;
-			try { keys = await scanKeys(redis, bufKey('*')); } catch { inputDropped('scan_failed', 'erase'); throw incompleteReplayErasure(0); }
-			let n = 0;
-			let incomplete = false;
-			for (const bk of keys) {
-				const topic = bk.startsWith(prefix) && bk.endsWith('}') ? bk.slice(prefix.length, bk.length - 1) : '';
-				// Same tenant rule as the sorted-set backend and both dead-letter
-				// stores. Without it, a deployment on the STREAMS backend still
-				// had the cross-tenant erasure the sibling stores just closed -
-				// which is worse than never fixing it, because the contract now
-				// says it is fixed.
-				if (!topicInTenant(tenantId, topic)) continue;
-				let entries;
-				try { entries = await redis.xrange(bk, '-', '+'); } catch { incomplete = true; inputDropped('read_failed', 'erase'); continue; }
-				const toDel = [];
-				for (const [id, flat] of entries) {
-					const decoded = decodeStreamFields(fieldsToObject(flat), seqFromId(id), topic);
-					if (decoded === null) { incomplete = true; inputDropped('corrupt_entry', 'erase'); continue; }
-					let uid;
-					try { uid = forgetUserId({ topic: decoded.topic, event: decoded.event, data: decoded.data }); } catch { incomplete = true; inputDropped('extractor_failed', 'erase'); continue; }
-					if (uid === userId) toDel.push(id);
-				}
-				if (toDel.length > 0) {
-					try {
-						for (let offset = 0; offset < toDel.length; offset += 256) {
-							n += await eraseReplayMembers(redis, bk, vacantKey(topic), 'stream', toDel.slice(offset, offset + 256));
-						}
-					} catch { incomplete = true; inputDropped('delete_failed', 'erase'); }
-				}
-			}
-			if (incomplete) throw incompleteReplayErasure(n);
-			return n;
+		purgeUser(tenantId, userId) {
+			return eraseReplayUser(client, tenantId, userId, forgetUserId, inputDropped, vacantKey, true,
+				([id, fields], topic) => decodeStreamFields(fieldsToObject(fields), seqFromId(id), topic));
 		},
 
 		/**

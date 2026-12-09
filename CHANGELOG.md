@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Redis replay erasure and stream migration read histories in pages of 256. Migration pipelines ordered stream writes and preserves caller-numbered floors across trims.
+
 ### Breaking Changes
 
 - PostgreSQL job queues limit each encoded payload to 256 KiB by default. Configure `maxPayloadBytes` to change the limit. Serialization and size errors leave the database circuit breaker healthy. New jobs also persist their claim ceiling (10 by default, configurable with `maxAttempts`). Workers retain exhausted rows for inspection and continue to the next eligible job.

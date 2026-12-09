@@ -52,6 +52,40 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 		return ss;
 	}
 
+	it('pages prefixed replay migration and owner erasure across trimmed caller-numbered history', async () => {
+		const scoped = createBackendClient({ keyPrefix: 'bounded[*]:', options: { keyPrefix: 'replay-driver?:' } });
+		const topic = '@t/acme/large', tag = '{' + topic + '}';
+		const source = scoped.key('replay:buf:' + tag), target = scoped.key('replay:streambuf:' + tag);
+		const floor = scoped.key('replay:vacant:' + tag), sequence = scoped.key('replay:seq:' + tag);
+		const keys = [source, target, floor, sequence];
+		try {
+			const members = [];
+			for (let seq = 1; seq <= 720; seq++) members.push(seq, JSON.stringify({ seq, event: 'change', data: { user: seq % 2 ? 'keep' : 'erase' } }));
+			await scoped.redis.zadd(source, ...members);
+			await scoped.redis.set(sequence, '720');
+			await scoped.redis.set(floor, 'f:0');
+			const result = await migrateReplayToStream(scoped, { size: 530 });
+			expect(result).toEqual({ migrated: [{ topic, entries: 720, highWaterSeq: 720 }], skipped: [] });
+			expect(await scoped.redis.get(floor)).toBe('f:190');
+			expect(await scoped.redis.xlen(target)).toBe(530);
+			for (const [storage, expected] of [['stream', 265], ['sortedset', 360]]) {
+				const options = { forgetUserId: entry => entry.data.user };
+				if (storage === 'stream') options.storage = 'stream';
+				const replay = createReplay(scoped, options);
+				expect(await replay.purgeUser('acme', 'erase')).toBe(expected);
+				expect(await replay.purgeUser('acme', 'erase')).toBe(0);
+			}
+			expect(await scoped.redis.get(floor)).toBe('f:720');
+			expect(await scoped.redis.zcard(source)).toBe(360);
+			expect(await scoped.redis.xlen(target)).toBe(265);
+			await createReplay(scoped).clear();
+			expect(await scoped.redis.exists(source, target, floor, sequence)).toBe(0);
+		} finally {
+			await scoped.redis.del(...keys);
+			await scoped.quit();
+		}
+	});
+
 	describe('cross-encoding round-trip', () => {
 		it('a migrated stream returns the identical since() result as the sorted set', async () => {
 			const ss = await seedSortedSet('chat', 5);
