@@ -7,8 +7,9 @@ accepts changes and there is no promised response time.
 
 ## Clone to a working demonstration
 
-Install Node 22 or newer, Git, and Docker with Compose v2. Start Docker before
-running a storage backend lane. The NTP lane uses loopback UDP. A fresh clone needs one dependency installation:
+Use the Node version in `.nvmrc` for the contributor toolchain. Install Git and
+Docker with Compose v2. Start Docker before running a storage backend lane. The
+NTP lane uses loopback UDP. From a fresh clone, run the following commands.
 
 ```sh
 git clone --branch dev --single-branch https://github.com/lanteanio/svelte-adapter-uws-extensions.git
@@ -99,14 +100,17 @@ Hosted jobs: `dependencies`, `external-links`, `support`, `backend`, `ntp`, `pac
 | `npm run verify:valkey-cluster` | `test:integration:valkey-cluster`, `test:integration:valkey-cluster-mirror` | Hosted |
 <!-- verification-inventory:end -->
 
-Hosted coverage means the checked-in workflow invokes that command, directly or
-through an aggregate. It does not assert branch protection or that an unpushed
-commit has run on GitHub. Lanes marked local are not hosted. The `Verify` workflow
-runs the static/unit/smoke gate on Linux with Node 22; the `Integration` workflow
-runs each backend tier in its own job on the Node floor and on Node 24, and records
-the Node version and server image digests in the job summary. Cross-repository
-lanes remain contributor-run requirements for changes selected by the map, and a
-backend change still runs its lanes locally before review.
+Hosted coverage means a checked-in workflow invokes the command, directly or
+through an aggregate. Contributors run the local lanes selected by the map,
+including the applicable backend and cross-repository checks before review.
+
+On pushes and pull requests, `Verify` runs the static, unit and smoke checks on
+the pinned Node version and the latest patch of every supported Node major.
+`Integration` runs every service line with locked clients on the pinned Node
+version. Scheduled and manual runs cover every supported Node major and service
+line with locked, minimum and latest client versions. Each backend job records
+the runtime, installed clients and image digests. The exact versions and onboarding
+floor are listed in the [CI support matrix](./docs/ci-support.md).
 
 Plan for seconds for static checks, roughly 1-3 minutes for the unit suite, and
 10-60 seconds for smoke after the image is cached. Standalone backend suites
