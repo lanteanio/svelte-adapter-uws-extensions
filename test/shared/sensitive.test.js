@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { redactConnectionUrl, stripInternal } from '../../src/shared/sensitive.js';
+import { describe, it, expect, vi } from 'vitest';
+import { redactConnectionUrl, stripInternal, createSensitiveWarner, SENSITIVE_STRIP_RE, SENSITIVE_WARN_RE } from '../../src/shared/sensitive.js';
 
 describe('shared/sensitive: redactConnectionUrl', () => {
 	it('replaces the password segment with *** for redis URLs', () => {
@@ -215,6 +215,53 @@ describe('shared/sensitive: redactConnectionUrl', () => {
 		expect(redactConnectionUrl('a redis://:s1@[::1]:6379 b redis://:s2@[::2]:6380'))
 			.toBe('a redis://:***@[::1]:6379 b redis://:***@[::2]:6380');
 	});
+
+	it('redacts `sslpassword=` query parameter (case-insensitive and percent-encoded)', () => {
+		expect(redactConnectionUrl('postgres://host/db?sslmode=require&sslpassword=tls-secret&application_name=app'))
+			.toBe('postgres://host/db?sslmode=require&sslpassword=***&application_name=app');
+		expect(redactConnectionUrl('postgres://host/db?SSLPASSWORD=tls-secret'))
+			.toBe('postgres://host/db?SSLPASSWORD=***');
+		expect(redactConnectionUrl('postgres://host/db?%73slpassword=tls-secret&x=1'))
+			.toBe('postgres://host/db?%73slpassword=***&x=1');
+		expect(redactConnectionUrl('/run/pg.sock?sslpassword=tls-secret&db=app'))
+			.toBe('/run/pg.sock?sslpassword=***&db=app');
+		expect(redactConnectionUrl('postgres://host/db?sslpasswordfile=/etc/pg/pass'))
+			.toBe('postgres://host/db?sslpasswordfile=/etc/pg/pass');
+	});
+
+	it('caps JSON unwrapping recursion depth while still redacting credentials', () => {
+		const parseSpy = vi.spyOn(JSON, 'parse');
+		try {
+			// Depth 3 unwrapping decodes cleanly.
+			let nested3 = 'redis://user:s3cret@host:6379';
+			for (let i = 0; i < 3; i++) nested3 = JSON.stringify({ dsn: nested3 });
+			const out3 = redactConnectionUrl(nested3);
+			expect(out3).not.toContain('s3cret');
+			expect(out3).toContain('***');
+
+			// Deeply nested JSON (12 layers) stops unwrapping at the depth cap
+			// rather than calling JSON.parse for every layer.
+			parseSpy.mockClear();
+			let deep = 'redis://user:deepsecret@host:6379';
+			for (let i = 0; i < 12; i++) deep = JSON.stringify(deep);
+			const outDeep = redactConnectionUrl(deep);
+			expect(outDeep).not.toContain('deepsecret');
+			expect(outDeep).toContain('***');
+			expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
+			expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(10);
+
+			// Alternating Lua framing and JSON cannot reset or bypass the depth cap.
+			parseSpy.mockClear();
+			let alternating = 'redis://user:altsecret@host:6379';
+			for (let i = 0; i < 12; i++) alternating = JSON.stringify('ERR @mylib:1: ' + alternating);
+			const outAlt = redactConnectionUrl(alternating);
+			expect(outAlt).not.toContain('altsecret');
+			expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
+			expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(14);
+		} finally {
+			parseSpy.mockRestore();
+		}
+	});
 });
 
 describe('shared/sensitive: stripInternal still works (regression check)', () => {
@@ -283,5 +330,132 @@ describe('shared/sensitive: stripInternal still works (regression check)', () =>
 		expect(serialized).not.toContain('imgdata');
 		expect(serialized).not.toContain('will-be-stripped');
 		expect(serialized).toContain('[bytes: 7]');
+	});
+
+	it('strips passwd, passphrase, api_key, private_key, and access_key variants', () => {
+		const input = {
+			id: 'u1',
+			userKey: 'keep-me',
+			primaryKey: 'keep-me-too',
+			passwd: 's1',
+			dbPasswd: 's2',
+			passphrase: 's3',
+			tlsPassphrase: 's4',
+			api_key: 's5',
+			apiKey: 's6',
+			apikey: 's7',
+			'x-api-key': 's8',
+			private_key: 's9',
+			privateKey: 's10',
+			privatekey: 's11',
+			'private-key': 's12',
+			access_key: 's13',
+			accessKey: 's14',
+			accesskey: 's15',
+			'access-key': 's16'
+		};
+		expect(stripInternal(input)).toEqual({
+			id: 'u1',
+			userKey: 'keep-me',
+			primaryKey: 'keep-me-too'
+		});
+		expect(SENSITIVE_STRIP_RE.test('passwd')).toBe(true);
+		expect(SENSITIVE_STRIP_RE.test('passphrase')).toBe(true);
+		expect(SENSITIVE_WARN_RE.test('passwd')).toBe(true);
+		expect(SENSITIVE_WARN_RE.test('passphrase')).toBe(true);
+	});
+});
+
+describe('shared/sensitive: createSensitiveWarner bounds and binary guards', () => {
+	it('skips binary views (1 MB Buffer, Uint8Array, DataView, ArrayBuffer) without enumerating indices', () => {
+		const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const warn = createSensitiveWarner('test/binary');
+			const bigBuf = Buffer.alloc(1024 * 1024);
+			const t0 = process.hrtime.bigint();
+			warn(bigBuf);
+			warn({
+				buf: bigBuf,
+				u8: new Uint8Array(1024 * 1024),
+				dv: new DataView(new ArrayBuffer(1024)),
+				ab: new ArrayBuffer(1024)
+			});
+			const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+			expect(spy).not.toHaveBeenCalled();
+			expect(elapsedMs).toBeLessThan(100);
+
+			// Sibling sensitive keys next to a 1 MB Buffer are still detected.
+			warn({ buf: bigBuf, apiToken: 'secret' });
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(spy.mock.calls[0][0]).toContain('apiToken');
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it('enforces a node budget on wide objects and shared-subtree DAGs', () => {
+		const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const warn = createSensitiveWarner('test/budget');
+
+			// Wide object with getters: scanning must stop once the node budget is spent.
+			let getterCalls = 0;
+			const wide = {};
+			for (let i = 0; i < 5000; i++) {
+				Object.defineProperty(wide, 'field' + i, {
+					enumerable: true,
+					get() {
+						getterCalls++;
+						return i;
+					}
+				});
+			}
+			warn(wide);
+			expect(getterCalls).toBeGreaterThan(0);
+			expect(getterCalls).toBeLessThanOrEqual(1000);
+			expect(spy).not.toHaveBeenCalled();
+
+			// Shared-subtree DAG at depth 2 (500 * 500 = 250,000 leaves without a budget).
+			const leaf = {};
+			for (let i = 0; i < 500; i++) leaf['k' + i] = i;
+			const dag = Array.from({ length: 500 }, () => leaf);
+			const t0 = process.hrtime.bigint();
+			warn(dag);
+			const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+			expect(elapsedMs).toBeLessThan(100);
+			expect(spy).not.toHaveBeenCalled();
+
+			// Array of binary views and depth-3 arrays must also honor the node budget.
+			let bufReads = 0;
+			const bufArr = new Array(5000);
+			const smallBuf = Buffer.alloc(1);
+			for (let i = 0; i < 5000; i++) {
+				Object.defineProperty(bufArr, i, {
+					enumerable: true,
+					get() { bufReads++; return smallBuf; }
+				});
+			}
+			warn(bufArr);
+			expect(bufReads).toBeGreaterThan(0);
+			expect(bufReads).toBeLessThanOrEqual(1000);
+
+			let depth3Reads = 0;
+			const depth3Arr = new Array(5000);
+			for (let i = 0; i < 5000; i++) {
+				Object.defineProperty(depth3Arr, i, {
+					enumerable: true,
+					get() { depth3Reads++; return {}; }
+				});
+			}
+			warn({ a: { b: { c: depth3Arr } } });
+			expect(depth3Reads).toBe(0);
+
+			// Hitting the budget on a clean object must not latch `warned` for later calls.
+			warn({ passphrase: 'secret' });
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(spy.mock.calls[0][0]).toContain('passphrase');
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });

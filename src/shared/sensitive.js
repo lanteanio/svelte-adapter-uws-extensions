@@ -3,14 +3,14 @@
  * substring "key" because legitimate id-like fields often contain it.
  * Used by stripInternal() to redact userData before it leaves the process.
  */
-export const SENSITIVE_STRIP_RE = /token|secret|password|auth|session|cookie|jwt|credential/i;
+export const SENSITIVE_STRIP_RE = /token|secret|password|passwd|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|auth|session|cookie|jwt|credential/i;
 
 /**
  * Same as STRIP, plus "key". Used only for warnings; legitimate id-like
  * fields often contain "key" so we tell the developer instead of silently
  * dropping the field.
  */
-export const SENSITIVE_WARN_RE = /token|secret|password|key|auth|session|cookie|jwt|credential/i;
+export const SENSITIVE_WARN_RE = /token|secret|password|passwd|passphrase|key|auth|session|cookie|jwt|credential/i;
 
 /**
  * Recursively strip internal/sensitive keys from a user-supplied object.
@@ -173,10 +173,12 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
 	return result;
 }
 
+const REDACT_MAX_JSON_DEPTH = 4;
+
 /**
  * Redact the password segment of a connection URL so the URL is safe to
  * embed in log lines and error messages. Substitutes the userinfo password
- * with `***` and any `password=` / `pass=` / `pwd=` query-string value
+ * with `***` and any `password=` / `pass=` / `pwd=` / `sslpassword=` query-string value
  * with `***`. Other URL bytes (scheme, user, host, port, path, fragment,
  * non-password query params) pass through unchanged where boundaries are
  * unambiguous. Query passwords can consume trailing free text because drivers
@@ -193,33 +195,34 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
  * - **IPv6 hosts** (`redis://:secret@[::1]:6379`). Host brackets are
  *   preserved, while raw brackets in userinfo remain credential bytes.
  * - **Query-string passwords** (`postgres://host/db?password=hunter2`).
- *   pg accepts `password` as a connection parameter; redaction is
- *   case-insensitive and matches `password` / `pass` / `pwd`.
+ *   pg accepts `password` and `sslpassword` as connection parameters; redaction is
+ *   case-insensitive and matches `password` / `pass` / `pwd` / `sslpassword`.
  * - **Every URL in the string, not just the first.** Callers pass whole
  *   error messages and whole stack traces, which routinely carry the DSN
  *   more than once; redacting only the first occurrence leaks the rest.
  *   The scan does not stop at whitespace: a userinfo password runs to the
  *   last `@` before the next `/`, `?` or `#`, and a query password to the
  *   next `&` or `#` or the end of the string. JSON containers are decoded
- *   per string so unrelated fields and formatting are retained.
+ *   per string (up to a bounded nesting depth) so unrelated fields and formatting are retained.
  *
  * @param {unknown} url
  * @param {PropertyKey} [propertyName] The field carrying this text, when known.
  * @param {boolean} [insideLuaReport] Prevent nested integration frames from recursing.
  * @param {boolean} [rawOnly] Skip escaped-slash decoding (used by Lua JSON header verification).
+ * @param {number} [jsonDepth] Current JSON unwrapping depth.
  * @returns {string}
  */
-export function redactConnectionUrl(url, propertyName, insideLuaReport = false, rawOnly = false) {
+export function redactConnectionUrl(url, propertyName, insideLuaReport = false, rawOnly = false, jsonDepth = 0) {
 	if (typeof url !== 'string' || url.length === 0) return String(url);
 	// Decode valid JSON strings before looking for schemes, including schemes
 	// whose slashes are escaped. Preserve all other fields and formatting.
-	if (/^\s*[\[{\"]/.test(url)) {
+	if (jsonDepth < REDACT_MAX_JSON_DEPTH && /^\s*[\[{\"]/.test(url)) {
 		try {
 			JSON.parse(url);
 			let property;
 			return url.replace(/("(?:[^"\\]|\\.)*")(\s*:)?/g, (token, quoted, colon) => {
 				const value = JSON.parse(quoted);
-				const safe = redactConnectionUrl(value, colon ? undefined : property);
+				const safe = redactConnectionUrl(value, colon ? undefined : property, false, rawOnly, jsonDepth + 1);
 				property = colon ? value : undefined;
 				return safe === value ? token : JSON.stringify(safe) + (colon ?? '');
 			});
@@ -237,7 +240,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 		if (prefix) {
 			const head = prefix[1];
 			const rest = url.slice(head.length);
-			const safeRest = redactConnectionUrl(rest, undefined, true);
+			const safeRest = redactConnectionUrl(rest, undefined, true, rawOnly, jsonDepth);
 			if (canStripLuaHeader(head, rest, head.includes('Error compiling '), false, safeRest)) {
 				return head + safeRest;
 			}
@@ -248,8 +251,8 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 				const detail = frame[2];
 				const trailer = frame[3];
 				const tail = url.slice(frame[0].length);
-				const safeDetail = redactConnectionUrl(detail, undefined, true);
-				const safeTail = tail.length > 0 ? redactConnectionUrl(tail, undefined, true) : '';
+				const safeDetail = redactConnectionUrl(detail, undefined, true, rawOnly, jsonDepth);
+				const safeTail = tail.length > 0 ? redactConnectionUrl(tail, undefined, true, rawOnly, jsonDepth) : '';
 				if (canStripLuaHeader(head, detail, false, true, safeDetail) && canSplitLuaTrailer(head, detail, trailer, tail, safeTail, safeDetail)) {
 					return head + safeDetail + trailer + safeTail;
 				}
@@ -259,7 +262,7 @@ export function redactConnectionUrl(url, propertyName, insideLuaReport = false, 
 			if (fnPrefix) {
 				const head = fnPrefix[1];
 				const rest = url.slice(head.length);
-				const safeRest = redactConnectionUrl(rest, undefined, true);
+				const safeRest = redactConnectionUrl(rest, undefined, true, rawOnly, jsonDepth);
 				if (canStripLuaHeader(head, rest, false, false, safeRest)) {
 					return head + safeRest;
 				}
@@ -1013,31 +1016,44 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 
 /** @param {string} key */
 function isPasswordParameter(key) {
-	try { return /^(?:password|pass|pwd)$/i.test(decodeURIComponent(key.replace(/\+/g, ' '))); }
+	try { return /^(?:password|pass|pwd|sslpassword)$/i.test(decodeURIComponent(key.replace(/\+/g, ' '))); }
 	catch { return false; }
 }
 
+const WARN_MAX_NODES = 1000;
+
 /**
  * Create a one-shot warner for sensitive userData keys. The returned
- * function recursively scans up to depth 3, calls console.warn on the
- * first match it finds, and latches so subsequent calls are no-ops.
+ * function recursively scans up to depth 3 (within a bounded node budget,
+ * skipping binary views), calls console.warn on the first match it finds,
+ * and latches so subsequent calls are no-ops.
  *
  * @param {string} prefix - Module label, e.g. "redis/cursor".
  */
 export function createSensitiveWarner(prefix) {
 	let warned = false;
-	function warn(data, depth) {
+	function scan(data, depth, budget) {
 		if (warned || !data || typeof data !== 'object') return;
-		if (depth === undefined) depth = 0;
-		if (depth > 3) return;
+		if (ArrayBuffer.isView(data) || data instanceof ArrayBuffer) return;
+		if (depth > 3 || budget.n >= WARN_MAX_NODES) return;
+		budget.n++;
 		if (Array.isArray(data)) {
+			if (depth >= 3) return;
 			for (let i = 0; i < data.length; i++) {
-				warn(data[i], depth + 1);
-				if (warned) return;
+				if (budget.n >= WARN_MAX_NODES) return;
+				budget.n++;
+				const item = data[i];
+				if (item && typeof item === 'object') {
+					scan(item, depth + 1, budget);
+					if (warned) return;
+				}
 			}
 			return;
 		}
-		for (const k of Object.keys(data)) {
+		for (const k in data) {
+			if (!Object.hasOwn(data, k)) continue;
+			if (budget.n >= WARN_MAX_NODES) return;
+			budget.n++;
 			if (SENSITIVE_WARN_RE.test(k)) {
 				console.warn(
 					`[extensions] [${prefix}] userData key "${k}" looks sensitive; ` +
@@ -1047,11 +1063,18 @@ export function createSensitiveWarner(prefix) {
 				warned = true;
 				return;
 			}
-			if (typeof data[k] === 'object' && data[k] !== null) {
-				warn(data[k], depth + 1);
-				if (warned) return;
+			if (depth < 3) {
+				const v = data[k];
+				if (typeof v === 'object' && v !== null) {
+					scan(v, depth + 1, budget);
+					if (warned) return;
+				}
 			}
 		}
+	}
+	function warn(data, depth) {
+		if (warned || !data || typeof data !== 'object') return;
+		scan(data, depth === undefined ? 0 : depth, { n: 0 });
 	}
 	return warn;
 }

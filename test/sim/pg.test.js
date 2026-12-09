@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { runPgSim, replayPgSim } from '../../src/sim.js';
 
 const ticksOn = (result, instance, topic = 'room', event = 'tick') =>
@@ -119,5 +119,84 @@ describe('runPgSim - cross-instance convergence invariant', () => {
 		const r = await runPgSim({ instances: 2, clients: 0, topics: ['room'], plugins: ['replay'], seed: 'pg-seq-clean', scenario: replayScenario });
 		expect(r.invariantViolations.filter((v) => v.category === 'redis.replay.seq-regression')).toEqual([]);
 		expect((await replayPgSim(r)).reproduced).toBe(true);
+	});
+});
+
+describe('runPgSim - teardown on scenario throw', () => {
+	for (const instances of [1, 3]) {
+		it(`tears down plugins, bridges, and servers when scenario() throws (${instances} instance${instances === 1 ? '' : 's'})`, async () => {
+			const destroyReplaySpies = [];
+			const closeServerSpies = [];
+			let sharedClient = null;
+			const scenarioError = new Error(`boom-pg-${instances}`);
+
+			await expect(runPgSim({
+				instances,
+				clients: 0,
+				topics: ['room'],
+				plugins: ['replay'],
+				channel: 'sim_changes',
+				seed: `pg-throw-${instances}`,
+				scenario: async (api) => {
+					sharedClient = api.client;
+					expect(sharedClient._getChannelListeners().get('sim_changes').size).toBe(instances);
+					for (let i = 0; i < instances; i++) {
+						const inst = api.instance(i);
+						destroyReplaySpies.push(vi.spyOn(inst.replay, 'destroy'));
+						closeServerSpies.push(vi.spyOn(inst.server, 'close'));
+						inst.connect();
+					}
+					await api.advance();
+					throw scenarioError;
+				}
+			})).rejects.toBe(scenarioError);
+
+			expect(destroyReplaySpies).toHaveLength(instances);
+			expect(closeServerSpies).toHaveLength(instances);
+			for (const spy of destroyReplaySpies) expect(spy).toHaveBeenCalledTimes(1);
+			for (const spy of closeServerSpies) expect(spy).toHaveBeenCalledTimes(1);
+			expect(sharedClient._getChannelListeners().get('sim_changes')?.size ?? 0).toBe(0);
+
+			// Runtime seams were reset cleanly so a subsequent run succeeds.
+			const followUp = await runPgSim({ instances: 2, clients: 1, topics: ['room'], seed: `pg-after-throw-${instances}` });
+			expect(followUp.invariantViolations).toEqual([]);
+		});
+	}
+
+	it('preserves the original scenario error when teardown throws', async () => {
+		const scenarioError = new Error('original-pg-scenario-error');
+		const secondClose = [];
+
+		await expect(runPgSim({
+			instances: 2,
+			clients: 0,
+			topics: ['room'],
+			plugins: ['replay'],
+			seed: 'pg-teardown-throw',
+			scenario: async (api) => {
+				vi.spyOn(api.instance(0).replay, 'destroy').mockImplementation(() => {
+					throw new Error('secondary-replay-error');
+				});
+				vi.spyOn(api.instance(0).server, 'close').mockRejectedValue(new Error('secondary-close-error'));
+				secondClose.push(vi.spyOn(api.instance(1).server, 'close'));
+				throw scenarioError;
+			}
+		})).rejects.toBe(scenarioError);
+
+		expect(secondClose[0]).toHaveBeenCalledTimes(1);
+	});
+
+	it('cleans up partial construction and resets seams when setup throws', async () => {
+		await expect(runPgSim({
+			instances: 2,
+			plugins: ['replay'],
+			pluginOptions: {
+				replay: { size: -1 }
+			},
+			seed: 'pg-partial-setup'
+		})).rejects.toThrow();
+
+		const followUp = await runPgSim({ instances: 2, clients: 1, topics: ['room'], seed: 'pg-after-partial' });
+		expect(followUp.invariantViolations).toEqual([]);
 	});
 });

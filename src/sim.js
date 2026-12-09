@@ -84,17 +84,23 @@ function resetBothSeams() {
 function buildRedisInstance(client, names, opts, userHandler) {
 	const plugins = {};
 	const handler = Object.assign({}, userHandler);
-	if (names.includes('replay')) {
-		plugins.replay = createRedisReplay(client, opts.replay || { size: 1000 });
-		handler.resume = plugins.replay.resumeHook();
-	}
-	if (names.includes('presence')) {
-		plugins.presence = createRedisPresence(client, opts.presence || { key: 'id', select: (ud) => ud, heartbeat: 60000, ttl: 180 });
-		const ph = plugins.presence.hooks;
-		if (ph.subscribe) handler.subscribe = ph.subscribe;
-		if (ph.unsubscribe) handler.unsubscribe = ph.unsubscribe;
-		if (ph.close) handler.close = ph.close;
-		if (ph.message) handler.message = ph.message;
+	try {
+		if (names.includes('replay')) {
+			plugins.replay = createRedisReplay(client, opts.replay || { size: 1000 });
+			handler.resume = plugins.replay.resumeHook();
+		}
+		if (names.includes('presence')) {
+			plugins.presence = createRedisPresence(client, opts.presence || { key: 'id', select: (ud) => ud, heartbeat: 60000, ttl: 180 });
+			const ph = plugins.presence.hooks;
+			if (ph.subscribe) handler.subscribe = ph.subscribe;
+			if (ph.unsubscribe) handler.unsubscribe = ph.unsubscribe;
+			if (ph.close) handler.close = ph.close;
+			if (ph.message) handler.message = ph.message;
+		}
+	} catch (err) {
+		try { plugins.presence && plugins.presence.destroy && plugins.presence.destroy(); } catch { /* best effort */ }
+		try { plugins.replay && plugins.replay.destroy && plugins.replay.destroy(); } catch { /* best effort */ }
+		throw err;
 	}
 	return { plugins, handler };
 }
@@ -343,14 +349,28 @@ export async function runRedisSim(config = {}) {
 	const scheduler = createScheduler({ startEpoch, tz: config.tz });
 	const relayFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':relay'), faults: config.relayFaults || {} });
 
+	/** @type {Array<{ id: number, app: any, server: any, bus: any, wrapped: any, plugins: any, clients: any[] }>} */
+	const instancesArr = [];
+	let tornDown = false;
+	async function teardown() {
+		if (tornDown) return;
+		tornDown = true;
+		for (const inst of instancesArr) {
+			try { inst.plugins?.presence?.destroy?.(); } catch { /* best effort */ }
+			try { inst.plugins?.replay?.destroy?.(); } catch { /* best effort */ }
+			try { if (inst.bus) await inst.bus.deactivate(); } catch { /* best effort */ }
+		}
+		for (const inst of instancesArr) {
+			try { if (inst.server) await inst.server.close(); } catch { /* best effort */ }
+		}
+	}
+
 	try {
 		// Inside the try so a mid-install throw (e.g. between the two seam installs)
 		// is still torn down by the finally - the adapter seam is a worker-global,
 		// and a half-install would freeze the clock/RNG for every later test.
 		installBothSeams(scheduler, dispatchRng, storeRng);
 		const sharedClient = mockRedisClient('', { faultEngine: relayFaultEngine });
-		/** @type {Array<{ id: number, app: any, server: any, bus: any, wrapped: any, plugins: any, clients: any[] }>} */
-		const instancesArr = [];
 		/** @type {Array<{ instanceId: number, facade: any, subTopics: Set<string> }>} */
 		const allClients = [];
 		let totalSteps = 0;
@@ -360,8 +380,12 @@ export async function runRedisSim(config = {}) {
 			const wsFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':ws:' + i), faults: config.faults || {} });
 			const app = createInMemoryApp({ scheduler, faultEngine: wsFaultEngine });
 			const uws = createInMemoryUwsHelpers(app);
+			const inst = { id: i, app, server: null, bus: null, wrapped: null, plugins: {}, clients: [] };
+			instancesArr.push(inst);
 			const { plugins, handler } = buildRedisInstance(sharedClient, pluginNames, config.pluginOptions || {}, config.handler || {});
+			inst.plugins = plugins;
 			const server = await createTestServer({ handler, __app: app, __uws: uws });
+			inst.server = server;
 			// Route the subscribe-ack epoch + replay-discovery through the replay
 			// tracker so a resume that presents a matching epoch gap-fills (rather
 			// than unconditionally cold-rehydrating), mirroring a real deployment.
@@ -371,9 +395,10 @@ export async function runRedisSim(config = {}) {
 			}
 			const platform = server.platform;
 			const bus = createPubSubBus(sharedClient, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT });
+			inst.bus = bus;
 			const wrapped = bus.wrap(platform);
+			inst.wrapped = wrapped;
 			await bus.activate(platform);
-			instancesArr.push({ id: i, app, server, bus, wrapped, plugins, clients: [] });
 		}
 
 		/** @type {Array<{ category: string, context: any }>} */
@@ -420,6 +445,7 @@ export async function runRedisSim(config = {}) {
 		// so the earliest interleaving that breaks it is the one recorded.
 		function checkInvariants() {
 			for (const inst of instancesArr) {
+				if (!inst.server) continue;
 				recordViolation(checkSubscriptionBookkeeping(instanceInvariantSnapshot(inst.server)));
 			}
 			observeClock(scheduler.now());
@@ -505,12 +531,7 @@ export async function runRedisSim(config = {}) {
 			faults: config.faults, relayFaults: config.relayFaults
 		});
 
-		for (const inst of instancesArr) {
-			try { inst.plugins.presence && inst.plugins.presence.destroy && inst.plugins.presence.destroy(); } catch { /* best effort */ }
-			try { inst.plugins.replay && inst.plugins.replay.destroy && inst.plugins.replay.destroy(); } catch { /* best effort */ }
-			try { await inst.bus.deactivate(); } catch { /* best effort */ }
-		}
-		for (const inst of instancesArr) { try { await inst.server.close(); } catch { /* best effort */ } }
+		await teardown();
 		totalSteps += await scheduler.run({ maxSteps, onStep: checkInvariants });
 
 		return {
@@ -532,7 +553,11 @@ export async function runRedisSim(config = {}) {
 			_seedConfig: config
 		};
 	} finally {
-		resetBothSeams();
+		try {
+			await teardown();
+		} finally {
+			resetBothSeams();
+		}
 	}
 }
 
@@ -603,14 +628,27 @@ export async function runPgSim(config = {}) {
 	const scheduler = createScheduler({ startEpoch, tz: config.tz });
 	const relayFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':relay'), faults: config.relayFaults || {} });
 
+	/** @type {Array<{ id: number, app: any, server: any, bridge: any, platform: any, plugins: any, clients: any[] }>} */
+	const instancesArr = [];
+	let tornDown = false;
+	async function teardown() {
+		if (tornDown) return;
+		tornDown = true;
+		for (const inst of instancesArr) {
+			try { inst.plugins?.replay?.destroy?.(); } catch { /* best effort */ }
+			try { if (inst.bridge) await inst.bridge.deactivate(); } catch { /* best effort */ }
+		}
+		for (const inst of instancesArr) {
+			try { if (inst.server) await inst.server.close(); } catch { /* best effort */ }
+		}
+	}
+
 	try {
 		// Inside the try so a mid-install throw (e.g. between the two seam installs)
 		// is still torn down by the finally - the adapter seam is a worker-global,
 		// and a half-install would freeze the clock/RNG for every later test.
 		installBothSeams(scheduler, dispatchRng, storeRng);
 		const sharedClient = mockPgClient({ faultEngine: relayFaultEngine });
-		/** @type {Array<{ id: number, app: any, server: any, bridge: any, platform: any, plugins: any, clients: any[] }>} */
-		const instancesArr = [];
 		/** @type {Array<{ instanceId: number, facade: any, subTopics: Set<string> }>} */
 		const allClients = [];
 		let totalSteps = 0;
@@ -621,6 +659,8 @@ export async function runPgSim(config = {}) {
 			const app = createInMemoryApp({ scheduler, faultEngine: wsFaultEngine });
 			const uws = createInMemoryUwsHelpers(app);
 			const plugins = {};
+			const inst = { id: i, app, server: null, bridge: null, platform: null, plugins, clients: [] };
+			instancesArr.push(inst);
 			const handler = Object.assign({}, config.handler || {});
 			if (pluginNames.includes('replay')) {
 				// cleanupInterval:0 disables the periodic trim timer; the durable ring
@@ -630,14 +670,16 @@ export async function runPgSim(config = {}) {
 				handler.resume = plugins.replay.resumeHook();
 			}
 			const server = await createTestServer({ handler, __app: app, __uws: uws });
+			inst.server = server;
 			if (plugins.replay) {
 				server.platform.replay = plugins.replay;
 				server.platform.topicEpoch = (t) => plugins.replay.cachedEpoch(t);
 			}
 			const platform = server.platform;
+			inst.platform = platform;
 			const bridge = createNotifyBridge(sharedClient, { channel, multiListener: 'all', autoReconnect: false, platformContract: TEST_PLATFORM_CONTRACT });
+			inst.bridge = bridge;
 			await bridge.activate(platform);
-			instancesArr.push({ id: i, app, server, bridge, platform, plugins, clients: [] });
 		}
 
 		/** @type {Array<{ category: string, context: any }>} */
@@ -681,6 +723,7 @@ export async function runPgSim(config = {}) {
 		// so the earliest interleaving that breaks it is the one recorded.
 		function checkInvariants() {
 			for (const inst of instancesArr) {
+				if (!inst.server) continue;
 				recordViolation(checkSubscriptionBookkeeping(instanceInvariantSnapshot(inst.server)));
 			}
 			observeClock(scheduler.now());
@@ -769,11 +812,7 @@ export async function runPgSim(config = {}) {
 			faults: config.faults, relayFaults: config.relayFaults
 		});
 
-		for (const inst of instancesArr) {
-			try { inst.plugins.replay && inst.plugins.replay.destroy && inst.plugins.replay.destroy(); } catch { /* best effort */ }
-			try { await inst.bridge.deactivate(); } catch { /* best effort */ }
-		}
-		for (const inst of instancesArr) { try { await inst.server.close(); } catch { /* best effort */ } }
+		await teardown();
 		totalSteps += await scheduler.run({ maxSteps, onStep: checkInvariants });
 
 		return {
@@ -795,7 +834,11 @@ export async function runPgSim(config = {}) {
 			_seedConfig: config
 		};
 	} finally {
-		resetBothSeams();
+		try {
+			await teardown();
+		} finally {
+			resetBothSeams();
+		}
 	}
 }
 

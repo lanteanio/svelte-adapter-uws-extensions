@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { runRedisSim, replayRedisSim } from '../../src/sim.js';
 
 // Decoded data frames a client received for a topic+event.
@@ -188,5 +188,106 @@ describe('runRedisSim - cross-instance convergence invariant', () => {
 		const r = await runRedisSim({ instances: 2, clients: 0, topics: ['room'], plugins: ['replay'], seed: 'seq-clean', scenario: replayScenario });
 		expect(r.invariantViolations.filter((v) => v.category === 'redis.replay.seq-regression')).toEqual([]);
 		expect((await replayRedisSim(r)).reproduced).toBe(true);
+	});
+});
+
+describe('runRedisSim - teardown on scenario throw', () => {
+	for (const instances of [1, 3]) {
+		it(`tears down plugins, buses, and servers when scenario() throws (${instances} instance${instances === 1 ? '' : 's'})`, async () => {
+			const destroyPresenceSpies = [];
+			const scenarioError = new Error(`boom-redis-${instances}`);
+
+			await expect(runRedisSim({
+				instances,
+				clients: 0,
+				topics: ['room'],
+				plugins: ['replay', 'presence'],
+				pluginOptions: {
+					presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttl: 180 }
+				},
+				handler: {
+					upgrade: ({ headers }) => ({ id: headers['x-id'] || 'u1' })
+				},
+				seed: `redis-throw-${instances}`,
+				scenario: async (api) => {
+					for (let i = 0; i < instances; i++) {
+						const inst = api.instance(i);
+						destroyPresenceSpies.push(vi.spyOn(inst.presence, 'destroy'));
+						inst.connect({ headers: { 'x-id': 'user-' + i } });
+					}
+					await api.advance();
+					throw scenarioError;
+				}
+			})).rejects.toBe(scenarioError);
+
+			expect(destroyPresenceSpies).toHaveLength(instances);
+			for (const spy of destroyPresenceSpies) expect(spy).toHaveBeenCalledTimes(1);
+
+			// Also verify server.close() fires close hooks on connected sockets when scenario() throws.
+			const closedIds = [];
+			const closeError = new Error(`boom-redis-close-${instances}`);
+			await expect(runRedisSim({
+				instances,
+				clients: 0,
+				topics: ['room'],
+				handler: {
+					upgrade: ({ headers }) => ({ id: headers['x-id'] || 'u1' }),
+					close: (ws) => { closedIds.push(ws.getUserData().id); }
+				},
+				seed: `redis-throw-close-${instances}`,
+				scenario: async (api) => {
+					for (let i = 0; i < instances; i++) {
+						api.instance(i).connect({ headers: { 'x-id': 'user-' + i } });
+					}
+					await api.advance();
+					throw closeError;
+				}
+			})).rejects.toBe(closeError);
+
+			expect(closedIds.sort()).toEqual(Array.from({ length: instances }, (_, i) => 'user-' + i));
+
+			// Runtime seams were reset cleanly so a subsequent run succeeds.
+			const followUp = await runRedisSim({ instances: 2, clients: 1, topics: ['room'], seed: `redis-after-throw-${instances}` });
+			expect(followUp.invariantViolations).toEqual([]);
+		});
+	}
+
+	it('preserves the original scenario error when plugin teardown also throws', async () => {
+		const scenarioError = new Error('original-redis-scenario-error');
+		const secondDestroy = [];
+
+		await expect(runRedisSim({
+			instances: 2,
+			clients: 0,
+			topics: ['room'],
+			plugins: ['presence'],
+			pluginOptions: {
+				presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttl: 180 }
+			},
+			seed: 'redis-teardown-throw',
+			scenario: async (api) => {
+				vi.spyOn(api.instance(0).presence, 'destroy').mockImplementation(() => {
+					throw new Error('secondary-teardown-error');
+				});
+				secondDestroy.push(vi.spyOn(api.instance(1).presence, 'destroy'));
+				throw scenarioError;
+			}
+		})).rejects.toBe(scenarioError);
+
+		expect(secondDestroy[0]).toHaveBeenCalledTimes(1);
+	});
+
+	it('cleans up partial construction and resets seams when setup throws', async () => {
+		await expect(runRedisSim({
+			instances: 2,
+			plugins: ['replay', 'presence'],
+			pluginOptions: {
+				presence: { ttl: -1 }
+			},
+			seed: 'redis-partial-setup'
+		})).rejects.toThrow();
+
+		const followUp = await runRedisSim({ instances: 2, clients: 1, topics: ['room'], seed: 'redis-after-partial' });
+		expect(followUp.invariantViolations).toEqual([]);
 	});
 });

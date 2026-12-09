@@ -90,7 +90,7 @@ describe('createDegradationPolicy', () => {
 			}
 		});
 
-		it.each(['', 'not a key', 'orders/create', 'caf\u00e9', 'x'.repeat(129), 5])('rejects invalid ' + field + ' message key %j', (messageKey) => {
+		it.each(['', 'not a key', 'orders/create', 'caf\u00e9', 'x'.repeat(129), 5, '__proto__', 'constructor', 'prototype'])('rejects invalid ' + field + ' message key %j', (messageKey) => {
 			expect(() => createDegradationPolicy({ [field]: { messageKey } })).toThrow(/messageKey/);
 			expect(() => resolve(createDegradationPolicy({ [field]: () => ({ messageKey }) }))).toThrow(/messageKey/);
 		});
@@ -102,6 +102,9 @@ describe('createDegradationPolicy', () => {
 			new Date(),
 			Object.fromEntries(Array.from({ length: 65 }, (_, i) => ['key' + i, i])),
 			{ 'not a key': 'value' },
+			JSON.parse('{"__proto__":"safe"}'),
+			{ constructor: false },
+			{ prototype: null },
 			{ nested: {} },
 			{ missing: undefined },
 			{ count: Infinity },
@@ -119,17 +122,16 @@ describe('createDegradationPolicy', () => {
 			expect(() => resolve(createDegradationPolicy({ [field]: () => ({ messageParams }) }))).toThrow(/messageParams/);
 		});
 
-		it('accepts parameter bounds and special keys without prototype mutation for ' + field, () => {
+		it('accepts parameter bounds without prototype mutation for ' + field, () => {
 			const entries = Object.fromEntries(Array.from({ length: 64 }, (_, i) => ['key' + i, i]));
 			const serializedLimit = { a: 'x'.repeat(1024), b: 'x'.repeat(1024), c: 'x'.repeat(1024), d: 'x'.repeat(995) };
-			const special = JSON.parse('{"__proto__":"safe","constructor":false,"toString":null}');
+			const special = JSON.parse('{"toString":null,"valueOf":"safe"}');
 			const multiByteLimit = { reason: '\u00e9'.repeat(512) };
 			for (const messageParams of [entries, serializedLimit, multiByteLimit, special, Object.create(null)]) {
 				expect(Buffer.byteLength(JSON.stringify(messageParams), 'utf8')).toBeLessThanOrEqual(4096);
 				const result = resolve(createDegradationPolicy({ [field]: { messageKey: 'x'.repeat(128), messageParams } }));
 				expect(result[field].messageParams).toBe(messageParams);
 			}
-			expect(Object.hasOwn(special, '__proto__')).toBe(true);
 			expect({}.polluted).toBeUndefined();
 		});
 	}
