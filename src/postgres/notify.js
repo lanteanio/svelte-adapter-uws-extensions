@@ -295,6 +295,7 @@ export function createNotifyBridge(client, options) {
 				// single worker stamps its counter, a multi-worker adapter
 				// (which refuses that counter) gets seq: false.
 				const publishOpts = advisory ? LOCAL_DEFAULT : EXTERNAL_DELIVERY;
+				const method = advisory ? 'publish' : platformCaps.receive;
 				// With a tracing provider, delivery is a consumer operation parented
 				// on the notification's validated context, so a bus relaying this
 				// publish carries the operation onward. Without one, nothing reads a
@@ -302,11 +303,11 @@ export function createNotifyBridge(client, options) {
 				if (activeTracing) {
 					const hasExplicitTrace = Object.prototype.hasOwnProperty.call(result, 'traceContext');
 					const incomingTrace = normalizeTraceContext(hasExplicitTrace ? result.traceContext : result);
-					const deliver = () => activePlatform.publish(result.topic, result.event, result.data, publishOpts);
+					const deliver = () => activePlatform[method](result.topic, result.event, result.data, publishOpts);
 					if (incomingTrace === null) withTraceContext(activePlatform, null, deliver);
 					else runTraceOperation(activePlatform, 'postgres.notify.receive', 'consumer', incomingTrace, POSTGRES_TRACE_ATTRIBUTES, deliver);
 				} else {
-					activePlatform.publish(result.topic, result.event, result.data, publishOpts);
+					activePlatform[method](result.topic, result.event, result.data, publishOpts);
 				}
 			} else if (!result && isDefaultParser) {
 				mParseErrors?.inc(channelLabels);

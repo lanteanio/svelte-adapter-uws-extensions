@@ -500,7 +500,7 @@ export function createPubSubBus(client, options = {}) {
 			// it, as the wire branch below falls back to JSON. Unsequenced, like the
 			// coalesced send it stands in for.
 			if (!receiving.coalesced) {
-				platform.publish(parsed.topic, parsed.event, parsed.data, UNSEQUENCED_DELIVERY);
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, UNSEQUENCED_DELIVERY);
 				return;
 			}
 			const fullKey = parsed.topic + '\0' + (parsed.coalesceKey == null ? '' : parsed.coalesceKey);
@@ -528,12 +528,13 @@ export function createPubSubBus(client, options = {}) {
 			if (!admitInboundRefetch(parsed.topic, parsed.event, parsed.data)) return;
 			mReceived?.inc();
 			const codec = wireCodecs.codecs.get(parsed.capability);
-			if (codec && receiving.publishWire) {
+			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
-				platform.publishWire(parsed.topic, parsed.event, parsed.data, codec,
-					receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined));
+				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined);
+				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
+				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
-				platform.publish(parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true));
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true));
 			}
 			return;
 		}
@@ -561,7 +562,7 @@ export function createPubSubBus(client, options = {}) {
 				platform.publishBatched(local, parsed.compress === true ? { compress: true } : undefined);
 			} else {
 				for (let i = 0; i < local.length; i++) {
-					platform.publish(local[i].topic, local[i].event, local[i].data, { ...local[i].options, compress: parsed.compress === true });
+					platform[receiving.receive](local[i].topic, local[i].event, local[i].data, { ...local[i].options, compress: parsed.compress === true });
 				}
 			}
 		} else {
@@ -581,7 +582,7 @@ export function createPubSubBus(client, options = {}) {
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
 			// choice (carried as `s`) so this node's subscribers stagger AND dedup
 			// against the origin's seq space; `relay: false` stops the re-relay.
-			platform.publish(parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress));
+			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress));
 		}
 	}
 
@@ -1110,6 +1111,7 @@ export function createPubSubBus(client, options = {}) {
 			// topicEpoch its replay tracker) when called.
 			const wrapped = {
 				get processId() { return platform.processId; },
+				deliverReceived: receiving.receive === 'deliverReceived' ? platform.deliverReceived?.bind(platform) : undefined,
 				publish(topic, event, data, options) {
 					if (options && options.relay === false) return platform.publish(topic, event, data, options);
 					// The bus is this publish's fan-out to every other worker and

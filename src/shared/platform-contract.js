@@ -44,6 +44,7 @@ export function resolvePlatformContract(input, label, required = []) {
 		}
 	}
 	return {
+		receive: hasWorkerFunction('deliverReceived') ? 'deliverReceived' : 'publish',
 		publishWire: hasWorkerFunction('publishWire'),
 		batch: hasWorkerFunction('publishBatched'),
 		coalesced: hasWorkerFunction('forEachSubscriber') && hasWorkerFunction('sendCoalesced'),

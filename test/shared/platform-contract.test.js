@@ -97,6 +97,26 @@ describe('platform capability activation contracts', () => {
 		expect(published[0][0]).toBe('chat');
 	});
 
+	it('delivers remote messages through the declared receive method', async () => {
+		const redis = mockRedisClient('pc-received:');
+		const fn = { kind: 'function', context: 'worker' };
+		const platformContract = definePlatformContract({
+			schemaVersion: 1, adapter: 'external-receiver',
+			members: { publish: fn, deliverReceived: fn }
+		});
+		const worker = { publish: vi.fn(), deliverReceived: vi.fn() };
+		const bus = createPubSubBus(redis, { platformContract, systemChannel: false });
+		cleanups.push(() => bus.deactivate());
+		await bus.activate(worker);
+		await redis.redis.publish('uws:pubsub', JSON.stringify({
+			instanceId: 'peer', topic: 'chat', event: 'msg', data: 1, s: 7
+		}));
+		await vi.waitFor(() => expect(worker.deliverReceived).toHaveBeenCalledWith(
+			'chat', 'msg', 1, expect.objectContaining({ seq: 7 })
+		));
+		expect(worker.publish).not.toHaveBeenCalled();
+	});
+
 	it('treats platformContract: null as the default production contract', async () => {
 		const client = mockRedisClient('pc-null:');
 		const platform = mockPlatform();
