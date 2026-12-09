@@ -50,12 +50,16 @@ describe('integration tier coverage', () => {
 
 describe('backend images', () => {
 	const digest = /@sha256:[0-9a-f]{64}$/;
+	// Compose resolves YAML merge keys before evaluating each service.
+	function composeServices(file) {
+		return parse(read('test/integration/' + file), { merge: true }).services;
+	}
 
 	it('pins every Compose service image by digest', () => {
 		const files = readdirSync(new URL('integration/', import.meta.url)).filter((name) => /^docker-compose.*\.yml$/.test(name));
 		expect(files.length).toBeGreaterThanOrEqual(5);
 		for (const file of files) {
-			const services = parse(read('test/integration/' + file)).services;
+			const services = composeServices(file);
 			for (const [name, service] of Object.entries(services)) {
 				// An override variable may stand in front of the default; the
 				// default itself must still be pinned.
@@ -66,9 +70,9 @@ describe('backend images', () => {
 	});
 
 	it('pins the smoke Redis image to the integration Redis image', () => {
-		const override = parse(read('test/integration/docker-compose.yml')).services.redis.image;
+		const override = composeServices('docker-compose.yml').redis.image;
 		const redis = /^\$\{[A-Z_]+:-(.+)\}$/.exec(override)?.[1] ?? override;
 		expect(read('scripts/smoke.js')).toContain("'" + redis + "'");
-		expect(parse(read('test/integration/docker-compose.cluster.yml')).services['redis-node-0'].image).toBe(override);
+		expect(composeServices('docker-compose.cluster.yml')['redis-node-0'].image).toBe(override);
 	});
 });
