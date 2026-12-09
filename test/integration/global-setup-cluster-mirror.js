@@ -13,5 +13,5 @@ export { composeDown } from './global-setup-cluster.js';
 
 export default async function setup() {
 	process.env.INTEGRATION_BACKEND = 'cluster';
-	return clusterSetup();
+	return clusterSetup({ largeRelayBuffers: true });
 }

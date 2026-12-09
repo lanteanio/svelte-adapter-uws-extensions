@@ -1,0 +1,15 @@
+# The mirror sends 9 MiB TLS Cluster frames and an 8,192-message burst.
+# Redis can drop a Cluster link when a nonblocking TLS write exhausts its socket
+# buffer. Give this CI workload room in each node's own network namespace.
+x-relay-node: &relay-node
+  sysctls:
+    net.ipv4.tcp_wmem: "4096 16777216 33554432"
+    net.ipv4.tcp_rmem: "4096 16777216 33554432"
+
+services:
+  redis-node-0: *relay-node
+  redis-node-1: *relay-node
+  redis-node-2: *relay-node
+  redis-node-3: *relay-node
+  redis-node-4: *relay-node
+  redis-node-5: *relay-node

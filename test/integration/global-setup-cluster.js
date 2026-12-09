@@ -132,7 +132,7 @@ export function composeDown() {
 	compose(['down', '-v']);
 }
 
-export default async function setup() {
+export default async function setup({ largeRelayBuffers = false } = {}) {
 	// Vitest globalSetup runs in a separate context; tests read these via
 	// process.env. Tests should use `clusterClient()` from helpers/ which
 	// reads INTEGRATION_REDIS_CLUSTER_NODES + INTEGRATION_REDIS_CLUSTER_NAT_MAP.
@@ -143,7 +143,8 @@ export default async function setup() {
 
 	console.log(`[integration-cluster] starting docker compose stack (project=${PROJECT_NAME})...`);
 	try {
-		compose(['up', '-d', '--wait']);
+		const extraFiles = largeRelayBuffers ? ['-f', path.join(__dirname, 'docker-compose.cluster-relay.yml')] : [];
+		compose([...extraFiles, 'up', '-d', '--wait']);
 		console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
 		await waitForClusterReady();
 	} catch (error) {

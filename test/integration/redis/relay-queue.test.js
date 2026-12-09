@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { pubsubServers } from '../helpers/named-pubsub.js';
 import { supportedBus } from '../helpers/capabilities.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { backendMode, createBackendClient } from '../helpers/backend.js';
@@ -9,23 +11,57 @@ import { mockPlatform } from '../../helpers/mock-platform.js';
 
 afterEach(resetRuntimeEnv);
 
+// A Cluster PUBLISH reply covers the publisher's node. Finish the large-frame
+// case on every destination before the next case sends an independent burst.
+async function observeLargeFrame(nodes, channel, sharded) {
+	expect(nodes).toHaveLength(6);
+	let destinations = nodes;
+	if (sharded) {
+		const [slots, slot] = await Promise.all([nodes[0].cluster('SLOTS'), nodes[0].cluster('KEYSLOT', channel)]);
+		const range = slots.find(([first, last]) => first <= slot && slot <= last);
+		const memberIds = range.slice(2).map(member => member[2]);
+		const ids = await Promise.all(nodes.map(node => node.cluster('MYID')));
+		destinations = nodes.filter((_, i) => memberIds.includes(ids[i]));
+		expect(destinations).toHaveLength(2); // the owner and its replica
+	}
+	const received = new Map(destinations.map(node => [node.options.port, []]));
+	await Promise.all(destinations.map(async node => {
+		node.on(sharded ? 'smessageBuffer' : 'messageBuffer', (_, frame) => {
+			received.get(node.options.port).push(createHash('sha256').update(frame).digest('hex'));
+		});
+		if (sharded) await node.ssubscribe(channel);
+		else await node.subscribe(channel);
+	}));
+	return async () => {
+		await vi.waitFor(() => {
+			for (const [port, frames] of received) expect(frames, 'Redis node ' + port).toHaveLength(1);
+		}, { timeout: 10000 });
+		expect(new Set([...received.values()].flat()).size).toBe(1);
+	};
+}
+
 for (const [name, factory] of [['standard', createPubSubBus], ['sharded', createShardedBus]].filter(supportedBus)) {
 	it.each(['publish', 'publishBatched'])(`${name} delivers one large configured envelope remotely via %s`, async (method) => {
 		const sender = createBackendClient(), receiver = createBackendClient();
 		const channel = 'inttest-large-relay:' + name + ':' + method;
-		const options = { channel, channelPrefix: channel + ':', maxEnvelopeBytes: 16 * 1024 * 1024 };
+		const sharded = name === 'sharded';
+		const options = { ...(sharded ? { channelPrefix: channel + ':' } : { channel }), maxEnvelopeBytes: 16 * 1024 * 1024 };
 		const source = mockPlatform(), remote = mockPlatform();
 		const bus = factory(sender, options), peer = factory(receiver, options);
+		const nodes = backendMode() === 'cluster' ? pubsubServers(sender) : [];
 		try {
 			await bus.activate(source); await peer.activate(remote);
-			if (name === 'sharded') await peer.follow('room');
+			if (sharded) await peer.follow('room');
+			const checkDestinations = nodes.length ? await observeLargeFrame(nodes, sharded ? channel + ':room' : channel, sharded) : null;
 			const data = 'x'.repeat(9 * 1024 * 1024), wrapped = bus.wrap(source);
 			if (method === 'publish') wrapped.publish('room', 'event', data);
 			else wrapped.publishBatched([{ topic: 'room', event: 'event', data }]);
 			expect(source.published).toHaveLength(1);
 			await vi.waitFor(() => expect(remote.published).toHaveLength(1), { timeout: 10000 });
 			expect(remote.published[0]).toMatchObject({ topic: 'room', event: 'event', data });
+			await checkDestinations?.();
 		} finally {
+			for (const node of nodes) node.disconnect();
 			await bus.deactivate(); await peer.deactivate();
 			await sender.quit(); await receiver.quit();
 		}
