@@ -29,6 +29,8 @@ export interface AggregateErasureToken {
  * or with the Redis error.
  */
 export interface RedisAggregateGenerationStore {
+	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
+	destroy(): void;
 	readonly namespace: string;
 	/** Durably allocate the next erasure identity: the last sequence plus one, starting at 1, never reused. Refuses at 2^128-1. */
 	issueErasure(): Promise<AggregateErasureToken>;

@@ -342,6 +342,7 @@ export function createReplay(client, options = {}) {
 	let warnedStorageFallback = false;
 
 	const tracker = {
+		destroy() { writer?.destroy(); },
 		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);

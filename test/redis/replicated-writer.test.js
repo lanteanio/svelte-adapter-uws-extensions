@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { keySlot } from '../../src/shared/cluster.js';
@@ -27,6 +28,59 @@ function routedWriter(exec, maxRedirections = 3) {
 const replies = (batch) => [...batch.map(() => [null, 1]), [null, 1]];
 
 describe('replicated writer admission across cluster owners', () => {
+	it('detaches from the shared client and settles a write whose pipeline is still waiting', async () => {
+		const started = Promise.withResolvers(), held = Promise.withResolvers();
+		const node = Object.assign(new EventEmitter(), {
+			status: 'ready',
+			disconnect: vi.fn(),
+			pipeline: () => ({ eval() {}, wait() {}, exec() { started.resolve(); return held.promise; } })
+		});
+		const duplicate = vi.fn(() => node);
+		const redis = Object.assign(new EventEmitter(), { nodes: () => [], duplicate });
+		const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
+		const run = () => writer.run(undefined, 'return 1', ['one'], [], () => true);
+		const pending = run();
+		await started.promise;
+		expect(redis.listenerCount('end')).toBe(1);
+		writer.destroy();
+		await expect(pending).rejects.toThrow('destroyed');
+		held.resolve([[null, 1], [null, 1]]);
+		expect(redis.listenerCount('end')).toBe(0);
+		expect(node.disconnect).toHaveBeenCalledOnce();
+		node.emit('error', new Error('socket closed'));
+		await expect(run()).rejects.toThrow('destroyed');
+		expect(duplicate).toHaveBeenCalledOnce();
+	});
+
+	it('bounds redirected sockets and releases every remaining target at teardown', async () => {
+		const targets = [];
+		let port = 7000;
+		const template = {
+			duplicate() {
+				const target = Object.assign(new EventEmitter(), {
+					status: 'ready',
+					disconnect: vi.fn(),
+					pipeline: () => ({ asking() {}, eval() {}, evalsha() {}, wait() {}, exec: async () => [[null, 'OK'], [null, 1], [null, 1]] })
+				});
+				targets.push(target);
+				return target;
+			}
+		};
+		const owner = Object.assign(new EventEmitter(), {
+			status: 'ready', nodes: () => [template], disconnect() {},
+			pipeline: () => ({ eval() {}, evalsha() {}, wait() {}, exec: async () => [[new Error('ASK 0 [::1]:' + port)], [null, 0]] })
+		});
+		const redis = Object.assign(new EventEmitter(), { nodes: () => [], duplicate: () => owner });
+		const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
+		for (; port < 7040; port++) {
+			await writer.run(undefined, 'return 1', ['one'], [], () => true);
+		}
+		expect(targets).toHaveLength(40);
+		expect(targets.filter(node => !node.disconnect.mock.calls.length)).toHaveLength(32);
+		writer.destroy();
+		for (const target of targets) expect(target.disconnect).toHaveBeenCalledOnce();
+	});
+
 	it('leaves other owners available and counts pending writes across the store', async () => {
 		const gate = Promise.withResolvers();
 		let blocking = true;

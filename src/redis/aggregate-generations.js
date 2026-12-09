@@ -281,6 +281,7 @@ export function createAggregateGenerationStore(client, options) {
 	}
 
 	return {
+		destroy() { writer?.destroy(); },
 		/** The store namespace every token carries. */
 		namespace,
 

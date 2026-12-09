@@ -47,7 +47,7 @@ import {
 	encodeEscapedKey,
 	assertAdminKeyGiven,
 	validateBanDuration,
-	writeBan
+	clearBan, writeBan
 } from './_ratelimit-key.js';
 import { createFloorBuckets } from './_ratelimit-floor.js';
 
@@ -731,7 +731,7 @@ export function createCompositeRateLimit(client, options) {
 			}
 			assertAdminKeyGiven('redis composite ratelimit', 'unban', key);
 			const bk = adminDimBucketKey(tenantId, dimName, key, 'unban');
-			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', '0'));
+			await clearBan(redis, b, bk);
 		},
 
 		/**

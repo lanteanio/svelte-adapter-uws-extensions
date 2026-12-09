@@ -777,7 +777,7 @@ This pairs with the durable task runner (`postgres/tasks`): a task that publishe
 
 #### Replicated durability
 
-For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](docs/replay-durability.md)). If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
+For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](docs/replay-durability.md)). Call `replay.destroy()` to close the buffer's replication sockets during teardown. If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
 
 ```js
 import { createReplay, ReplicationTimeoutError } from 'svelte-adapter-uws-extensions/redis/replay';
@@ -4239,7 +4239,7 @@ export async function upgrade({ remoteAddress, platform }) {
 }
 ```
 
-For deployments without Redis, `createLocalUpgradeBucket` is a pure in-process bucket with the same posture-keyed budgets, a hard map-size cap (default `100000` IPs) and LRU eviction, so the bucket map itself cannot become a memory-exhaustion vector under a spoofed-IP flood.
+For deployments without Redis, `createLocalUpgradeBucket` is a pure in-process bucket with the same posture-keyed budgets, a hard map-size cap (default `100000` IPs) and LRU eviction among IPs with tokens left, so the bucket map itself cannot become a memory-exhaustion vector under a spoofed-IP flood. When only spent or banned entries remain, new IPs are refused until an expired slot is found.
 
 ```js
 import { createLocalUpgradeBucket } from 'svelte-adapter-uws-extensions/redis/upgrade-bucket';

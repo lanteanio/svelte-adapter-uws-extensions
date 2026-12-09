@@ -31,7 +31,7 @@ export interface UpgradeBucketOptions {
 }
 
 export interface LocalUpgradeBucketOptions extends UpgradeBucketOptions {
-	/** Hard ceiling on the IP map before LRU eviction. @default 100000 */
+	/** Hard ceiling on the IP map. Eviction protects bans and spent windows; new IPs can be refused at capacity. @default 100000 */
 	maxEntries?: number;
 }
 

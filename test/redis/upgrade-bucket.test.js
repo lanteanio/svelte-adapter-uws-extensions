@@ -340,6 +340,27 @@ describe('createLocalUpgradeBucket', () => {
 		expect(await bucket.admit('ip')).toBe(true);
 	});
 
+	it('clamps a running window immediately when posture tightens', async () => {
+		const bucket = createLocalUpgradeBucket({ perMinute: 60, siege: { perMinute: 2 } });
+		expect(await bucket.admit('one')).toBe(true);
+		expect(await bucket.admit('one', 'siege')).toBe(true);
+		expect(await bucket.admit('one', 'siege')).toBe(true);
+		expect(await bucket.admit('one')).toBe(false);
+	});
+
+	it('preserves active bans and exhausted windows under capacity pressure', async () => {
+		const start = Date.now();
+		vi.spyOn(Date, 'now').mockReturnValue(start);
+		const bucket = createLocalUpgradeBucket({ perMinute: 1, blockDuration: 120000, maxEntries: 2 });
+		expect(await bucket.admit('blocked')).toBe(true);
+		expect(await bucket.admit('blocked')).toBe(false);
+		expect(await bucket.admit('spent')).toBe(true);
+		expect(await bucket.admit('new')).toBe(false);
+		Date.now.mockReturnValue(start + 61000);
+		expect(await bucket.admit('new')).toBe(true);
+		expect(await bucket.admit('blocked')).toBe(false);
+	});
+
 	it('caps the map size and evicts the least-recently-used IP', async () => {
 		const bucket = createLocalUpgradeBucket({ perMinute: 5, maxEntries: 2 });
 

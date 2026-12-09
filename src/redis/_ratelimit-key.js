@@ -96,6 +96,18 @@ export function validateBanDuration(duration, defaultDuration, surface) {
 	return duration === undefined ? defaultDuration : /** @type {number} */ (duration);
 }
 
+const UNBAN_SCRIPT = `
+if redis.call('exists', KEYS[1]) == 1 then
+  return redis.call('hset', KEYS[1], 'bannedUntil', 0)
+end
+return 0
+`;
+
+/** Preserve the allowance and expiry of an existing bucket. */
+export function clearBan(redis, breaker, key) {
+	return withBreaker(breaker, () => evalCached(redis, UNBAN_SCRIPT, 1, key));
+}
+
 /** Set a ban using the same Redis clock reading for validation and storage. */
 export async function writeBan(redis, breaker, key, duration, points, interval, surface, refill = 'window') {
 	if (Math.ceil(duration + 60000) > Number.MAX_SAFE_INTEGER) {

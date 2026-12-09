@@ -233,6 +233,8 @@ export type ResumeHook = (
 ) => Promise<Record<string, number> | undefined>;
 
 export interface RedisReplayBuffer {
+	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
+	destroy(): void;
 	/**
 	 * Publish a message through the buffer. Stores it in Redis with a
 	 * sequence number, then calls platform.publish() as normal. Under

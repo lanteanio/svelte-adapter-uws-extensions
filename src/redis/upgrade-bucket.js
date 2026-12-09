@@ -283,40 +283,67 @@ export function createLocalUpgradeBucket(options) {
 	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
 	const mEvicted = m?.counter('upgrade_bucket_evicted_total', 'IP entries evicted from the local bucket by the size cap');
 
-	// Insertion-ordered Map doubles as the LRU recency list: re-touching an IP
-	// deletes and re-inserts it, so the oldest live key is always the Map's first
-	// entry. The cap evicts from the front when a NEW IP would exceed it.
-	/** @type {Map<string, { tokens: number, resetAt: number, bannedUntil: number }>} */
+	// Only buckets with spare tokens take part in ordinary LRU eviction.
 	const entries = new Map();
+	const protectedEntries = new Map();
+	// The sentinel's next link points to the least recently used entry.
+	const ring = {};
+	ring.next = ring.prev = ring;
 
-	function evictIfNeeded() {
-		while (entries.size >= maxEntries) {
-			const oldest = entries.keys().next().value;
-			if (oldest === undefined) break;
-			entries.delete(oldest);
-			mEvicted?.inc();
-		}
+	function unlink(e) {
+		e.prev.next = e.next;
+		e.next.prev = e.prev;
+		e.prev = e.next = null;
 	}
 
-	function touch(key) {
-		const existing = entries.get(key);
-		if (existing) {
-			// Move to the most-recently-used end.
-			entries.delete(key);
-			entries.set(key, existing);
-			return existing;
+	function touchAvailable(e) {
+		if (ring.prev === e) return;
+		if (e.next) unlink(e);
+		e.prev = ring.prev;
+		e.next = ring;
+		ring.prev.next = e;
+		ring.prev = e;
+	}
+
+	function makeRoom() {
+		if (entries.size < maxEntries) return true;
+		const oldest = ring.next;
+		if (oldest !== ring) {
+			unlink(oldest);
+			entries.delete(oldest.key);
+			mEvicted?.inc();
+			return true;
 		}
-		evictIfNeeded();
-		const fresh = { tokens: 0, resetAt: 0, bannedUntil: 0 };
-		entries.set(key, fresh);
-		return fresh;
+		// Expiries are lazy. Rotate each still-protected entry to the back
+		// so repeated admissions make progress with bounded work per call.
+		const wall = now(), mono = monotonicNow();
+		const probes = Math.min(16, protectedEntries.size);
+		for (let i = 0; i < probes; i++) {
+			const [key, entry] = protectedEntries.entries().next().value;
+			protectedEntries.delete(key);
+			if (entry.resetAt <= wall && entry.bannedUntil <= mono) {
+				entries.delete(key);
+				mEvicted?.inc();
+				return true;
+			}
+			protectedEntries.set(key, entry);
+		}
+		return false;
 	}
 
 	return {
 		async admit(ip, posture) {
 			const key = String(ip == null ? 'unknown' : ip);
 			const budget = resolve(posture);
-			const e = touch(key);
+			let e = entries.get(key);
+			if (!e) {
+				if (!makeRoom()) {
+					mRejected?.inc();
+					return false;
+				}
+				e = { key, tokens: 0, resetAt: 0, bannedUntil: 0, prev: null, next: null };
+				entries.set(key, e);
+			}
 
 			// A ban is timed on the monotonic clock so a sub-second
 			// blockDuration holds for its full length, and it outlasts a
@@ -333,12 +360,19 @@ export function createLocalUpgradeBucket(options) {
 			const nowTs = now();
 			// Lazily initialize / refill on a fresh interval.
 			if (e.resetAt === 0 || e.resetAt <= nowTs) {
+				protectedEntries.delete(key);
 				e.tokens = budget.perMinute;
 				e.resetAt = nowTs + MINUTE_MS;
+			} else if (e.tokens > budget.perMinute) {
+				e.tokens = budget.perMinute;
 			}
 
 			if (e.tokens >= 1) {
 				e.tokens -= 1;
+				if (e.tokens === 0) {
+					if (e.next) unlink(e);
+					protectedEntries.set(key, e);
+				} else touchAvailable(e);
 				mAdmitted?.inc();
 				return true;
 			}
@@ -351,11 +385,17 @@ export function createLocalUpgradeBucket(options) {
 		},
 
 		async reset(ip) {
-			entries.delete(String(ip == null ? 'unknown' : ip));
+			const key = String(ip == null ? 'unknown' : ip);
+			const e = entries.get(key);
+			if (e?.next) unlink(e);
+			entries.delete(key);
+			protectedEntries.delete(key);
 		},
 
 		async clear() {
 			entries.clear();
+			ring.next = ring.prev = ring;
+			protectedEntries.clear();
 		}
 	};
 }

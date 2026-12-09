@@ -6,6 +6,8 @@
 
 `createAggregateGenerationStore` keeps one generation per aggregate topic in Redis or PostgreSQL, read and advanced by every worker, and implements the `AggregateGenerationStore` contract in svelte-realtime's `docs/aggregate-generations.md`.
 
+Call `aggregateGenerations.destroy()` when retiring a Redis store to close its owned replication connections. The shared Redis client stays available to other stores.
+
 ## Setup
 
 ```js

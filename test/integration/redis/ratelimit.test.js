@@ -330,6 +330,9 @@ describe('redis ratelimit (integration)', () => {
 			const redisKey = ip => client.key(composite ? 'v1:ratelimitc:{t:}:ip\0' + ip : prefix + JSON.stringify([null, ip]));
 			const name = ip => composite ? ['ip', ip] : [ip];
 
+			await limiter.unban(...name(fresh));
+			expect(await client.redis.pttl(redisKey(fresh))).toBe(-2);
+
 			await expect(limiter.consume(spentWs)).resolves.toMatchObject({ allowed: true });
 			expect(await client.redis.pttl(redisKey(spent))).toBeGreaterThan(interval - 1000);
 			await limiter.ban(...name(spent), 1000);
@@ -571,6 +574,19 @@ return {1, 0, 0}
 				client.redis.eval(CONSUME_SCRIPT, 1, key, 5, 1000, 1, 'forever')
 			).rejects.toThrow(/CONSUME/);
 		});
+	});
+
+	it.each(['window', 'sliding'])('%s keeps the expiry of a spent bucket on a plain denial', async refill => {
+		const limiter = createRateLimit(client, { points: 1, interval: 60000, refill, keyBy: 'ip' });
+		const ws = fakeWs({ ip: 'spent' });
+		expect((await limiter.consume(ws)).allowed).toBe(true);
+		const prefix = refill === 'sliding' ? 'v2:ratelimits:' : 'v2:ratelimit:';
+		const key = client.key(prefix + JSON.stringify([null, 'spent']));
+		expect(await client.redis.pexpire(key, 20000)).toBe(1);
+		expect((await limiter.consume(ws)).allowed).toBe(false);
+		const ttl = await client.redis.pttl(key);
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(20000);
 	});
 
 	describe('peek (read-only) on the wire', () => {

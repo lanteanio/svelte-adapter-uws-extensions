@@ -47,6 +47,8 @@ const MAX_WRITES_PER_PIPELINE = MAX_REDIS_PIPELINE_COMMANDS - 1;
 
 // One owner may retain two full batches. The store-wide budget remains in
 // force while requests are in a pipeline, waiting to send, or redirected.
+const MAX_ASK_CONNECTIONS = 32;
+const ignoreClosedError = () => {};
 const MAX_WRITES_PER_OWNER = 2 * MAX_WRITES_PER_PIPELINE;
 const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
 export const REPLICATION_CAPACITY = 'REDIS_REPLICATION_CAPACITY';
@@ -154,9 +156,11 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	/** @type {any} */
 	let own = null;
+	let destroyed = false;
 	let connectionFailing = false;
 	/** @type {Map<string, any>} host:port -> connection for ASK redirects to that node */
 	const askConnections = new Map();
+	const askInFlight = new Map();
 
 	// One report per failure streak; without a listener ioredis prints its
 	// own unindexed line with the connection error unredacted.
@@ -167,9 +171,22 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		onConnectionError(error);
 	}
 
+	function connectionReady() {
+		connectionFailing = false;
+	}
+
+	function releaseConnection(conn) {
+		conn.removeListener?.('error', reportConnectionError);
+		conn.removeListener?.('ready', connectionReady);
+		// A late socket error after teardown must have a listener without
+		// retaining the writer through its old connection callbacks.
+		if (conn.listenerCount?.('error') === 0) conn.on('error', ignoreClosedError);
+		if (conn.status !== 'end') closeConnection(conn);
+	}
+
 	function closeAskConnections() {
 		for (const conn of askConnections.values()) {
-			if (conn.status !== 'end') closeConnection(conn);
+			releaseConnection(conn);
 		}
 		askConnections.clear();
 	}
@@ -185,22 +202,27 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				if (node === conn) { askConnections.delete(address); break; }
 			}
 		}
-		if (conn.status !== 'end') closeConnection(conn);
+		releaseConnection(conn);
 	}
 
 	// A Cluster's node connections take their options from its `redisOptions`,
 	// which a duplicate made through the client wrapper inherits unchanged, so
 	// the writer duplicates the Cluster itself with node options of its own and
 	// closes that connection when the client it came from ends.
-	if (onCluster && typeof shared.once === 'function') {
-		shared.once('end', () => {
-			const conn = own;
-			if (conn !== null && conn.status !== 'end') conn.disconnect();
-			closeAskConnections();
-		});
+	function closeOwned() {
+		const conn = own;
+		own = null;
+		closeAskConnections();
+		if (conn) releaseConnection(conn);
+	}
+	if (onCluster) shared.once?.('end', closeOwned);
+
+	function stoppedError() {
+		return new ConnectionError('redis', 'replicated writer is destroyed');
 	}
 
 	function connection() {
+		if (destroyed) throw stoppedError();
 		if (own === null || own.status === 'end') {
 			let conn;
 			if (onCluster) {
@@ -221,7 +243,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			// A client the application built may open the duplicate itself.
 			keepCommandDataOutOfErrors(conn);
 			conn.on('error', reportConnectionError);
-			conn.on('ready', () => { connectionFailing = false; });
+			conn.on('ready', connectionReady);
 			own = conn;
 		}
 		return own;
@@ -235,7 +257,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	/** @type {Set<string>} */
 	const sent = new Set();
 
-	/** @type {Map<string, { busy: boolean, retained: number, queue: PendingWrite[] }>} */
+	/** @type {Map<string, { busy: boolean, retained: number, queue: PendingWrite[], active: PendingWrite[] | null }>} */
 	const groups = new Map();
 	let outstanding = 0, retainedBytes = 0;
 
@@ -262,6 +284,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	 * @param {boolean} [first] - queue ahead of the writes waiting already
 	 */
 	function enqueue(write, first = false) {
+		if (destroyed) { write.reject(stoppedError()); return; }
 		let id;
 		try {
 			id = write.ask !== null ? 'ask:' + write.ask : groupOf(connection(), write.keys[0]);
@@ -271,7 +294,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		}
 		let group = groups.get(id);
 		if (!group) {
-			group = { busy: false, retained: 0, queue: [] };
+			group = { busy: false, retained: 0, queue: [], active: null };
 			groups.set(id, group);
 		}
 		if (group !== write.owner) {
@@ -295,16 +318,19 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 
 	/**
 	 * @param {string} id
-	 * @param {{ busy: boolean, retained: number, queue: PendingWrite[] }} group
+	 * @param {{ busy: boolean, retained: number, queue: PendingWrite[], active: PendingWrite[] | null }} group
 	 */
 	async function drain(id, group) {
 		try {
 			while (group.queue.length > 0) {
 				const batch = id.startsWith('ask:') ? group.queue.splice(0, 1) : group.queue.splice(0, MAX_WRITES_PER_PIPELINE);
+				group.active = batch;
 				try {
 					await flush(batch);
 				} catch (err) {
 					for (const write of batch) write.reject(err);
+				} finally {
+					group.active = null;
 				}
 			}
 		} finally {
@@ -328,18 +354,33 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		const natMap = conn.options?.natMap;
 		const mapped = typeof natMap === 'function' ? natMap(address) : (natMap && typeof natMap === 'object' ? natMap[address] : null);
 		const split = address.lastIndexOf(':');
-		const host = mapped ? mapped.host : address.slice(0, split);
+		let host = mapped ? mapped.host : address.slice(0, split);
+		if (typeof host === 'string' && host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
 		const port = Number(mapped ? mapped.port : address.slice(split + 1));
-		if (!host || !Number.isInteger(port)) return null;
+		if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
 		const key = host + ':' + port;
 		let node = askConnections.get(key);
 		if (node === undefined || node.status === 'end') {
+			if (node) releaseConnection(node);
 			const template = typeof conn.nodes === 'function' ? conn.nodes('master')[0] : undefined;
 			if (!template || typeof template.duplicate !== 'function') return null;
+			// Redirects can outlive a slot migration. Bound idle sockets without
+			// disconnecting a pipeline awaiting its replication reply.
+			if (node === undefined && askConnections.size >= MAX_ASK_CONNECTIONS) {
+				let freed = false;
+				for (const [address, idle] of askConnections) {
+					if (askInFlight.has(idle)) continue;
+					askConnections.delete(address);
+					releaseConnection(idle);
+					freed = true;
+					break;
+				}
+				if (!freed) throw capacityError();
+			}
 			node = template.duplicate({ host, port, keyPrefix: '' });
 			keepCommandDataOutOfErrors(node);
 			node.on('error', reportConnectionError);
-			node.on('ready', () => { connectionFailing = false; });
+			node.on('ready', connectionReady);
 			askConnections.set(key, node);
 		}
 		return { node, prefix: clusterPrefix(conn) };
@@ -354,6 +395,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		let results;
 		let conn;
 		let transport;
+		let askNode;
 		try {
 			conn = connection();
 			transport = conn;
@@ -371,7 +413,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					enqueue(batch[0], true);
 					return;
 				}
-				transport = target.node;
+				transport = askNode = target.node;
+				askInFlight.set(askNode, (askInFlight.get(askNode) ?? 0) + 1);
 				pipe = transport.pipeline();
 				pipe.asking();
 				prefix = target.prefix;
@@ -401,6 +444,12 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 			for (const write of batch) write.reject(err);
 			return;
+		} finally {
+			if (askNode) {
+				const remaining = askInFlight.get(askNode) - 1;
+				if (remaining) askInFlight.set(askNode, remaining);
+				else askInFlight.delete(askNode);
+			}
 		}
 		const waitReply = results[batch.length];
 		const waitError = waitReply ? waitReply[0] : new Error('the pipeline returned no WAIT reply');
@@ -442,6 +491,20 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 	}
 
 	return {
+		destroy() {
+			if (destroyed) return;
+			destroyed = true;
+			if (onCluster) shared.removeListener?.('end', closeOwned);
+			const err = stoppedError();
+			for (const group of groups.values()) {
+				for (const write of group.queue) write.reject(err);
+				group.queue.length = 0;
+				if (group.active) for (const write of group.active) write.reject(err);
+			}
+			groups.clear();
+			closeOwned();
+		},
+
 		/**
 		 * Run one store script with a WAIT behind it, and report it to the
 		 * breaker once: a script that did not answer, or a WAIT that failed
@@ -457,6 +520,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		 * @returns {Promise<ReplicatedOutcome>}
 		 */
 		async run(b, script, keys, args, wrote) {
+			if (destroyed) throw stoppedError();
 			const cancelProbe = guardBreaker(b);
 			const bytes = argumentBytes(keys) + argumentBytes(args);
 			// Preserve an individually valid large write on an idle store, but it
@@ -484,7 +548,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					enqueue(write);
 				});
 			} catch (err) {
-				if (err?.code === REPLICATION_CAPACITY) cancelProbe();
+				if (destroyed || err?.code === REPLICATION_CAPACITY) cancelProbe();
 				else b?.failure(err);
 				throw withoutCommandData(err);
 			} finally {

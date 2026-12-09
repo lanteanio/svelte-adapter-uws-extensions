@@ -79,6 +79,21 @@ describe('redis webhook controls (integration)', () => {
 			expect(await here.tokensFor('10.0.0.9:443')).toBe(2);
 		});
 
+		it('keeps the original refill anchor and expiry when a destination is denied', async () => {
+			const gate = createWebhookAdmission(client, { capacity: 1, refillPerSec: STILL });
+			expect(await gate.take('a')).toBe(true);
+			const state = await client.redis.hgetall(tokensKey());
+			await client.redis.pexpire(tokensKey(), 20000);
+			await client.redis.pexpire(fullKey(), 20000);
+			expect(await gate.take('a')).toBe(false);
+			expect(await client.redis.hgetall(tokensKey())).toEqual(state);
+			for (const key of [tokensKey(), fullKey()]) {
+				const ttl = await client.redis.pttl(key);
+				expect(ttl).toBeGreaterThan(0);
+				expect(ttl).toBeLessThanOrEqual(20000);
+			}
+		});
+
 		it('refills on the server clock', async () => {
 			// One token per 100 ms.
 			const gate = createWebhookAdmission(client, { capacity: 1, refillPerSec: 10 });
@@ -90,6 +105,7 @@ describe('redis webhook controls (integration)', () => {
 		it('takes a fractional capacity and a fractional refill rate through the script', async () => {
 			const half = createWebhookAdmission(client, { capacity: 0.5, refillPerSec: 0.25 });
 			expect(await half.take('a')).toBe(false);
+			expect(await client.redis.exists(tokensKey())).toBe(0);
 			expect(await half.tokensFor('a')).toBe(0.5);
 			await half.reset();
 			const gate = createWebhookAdmission(client, { capacity: 2.5, refillPerSec: 0 });

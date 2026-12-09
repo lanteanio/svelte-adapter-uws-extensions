@@ -249,16 +249,18 @@ describe('createAggregateGenerationStore', () => {
 			// node it names runs the script.
 			const cluster = clusterClient(5000);
 			const opened = [];
-			let target;
+			let target, owner;
 			const duplicate = cluster.redis.duplicate.bind(cluster.redis);
 			cluster.redis.duplicate = () => {
-				const conn = duplicate();
+				const conn = owner = duplicate();
+				conn.disconnect = vi.fn();
 				conn.wait = async () => 1;
-				conn.eval = vi.fn().mockRejectedValue(new Error('ASK 1234 10.0.0.9:6379'));
+				conn.eval = vi.fn().mockRejectedValue(new Error('ASK 1234 [2001:db8::9]:6379'));
 				conn.nodes = () => [{
 					duplicate: (options) => {
 						opened.push(options);
 						target = duplicate();
+						target.disconnect = vi.fn();
 						target.wait = vi.fn(async () => 1);
 						return target;
 					}
@@ -267,8 +269,13 @@ describe('createAggregateGenerationStore', () => {
 			};
 			const durable = createAggregateGenerationStore(cluster, { namespace: 'ns', durability: 'replicated' });
 			expect((await durable.issueErasure()).sequence).toBe('1');
-			expect(opened).toEqual([{ host: '10.0.0.9', port: 6379, keyPrefix: '' }]);
+			expect(opened).toEqual([{ host: '2001:db8::9', port: 6379, keyPrefix: '' }]);
 			expect(target.wait).toHaveBeenCalledOnce();
+			durable.destroy();
+			durable.destroy();
+			expect(target.disconnect).toHaveBeenCalledOnce();
+			expect(owner.disconnect).toHaveBeenCalledOnce();
+			await expect(durable.issueErasure()).rejects.toThrow('destroyed');
 		});
 	});
 

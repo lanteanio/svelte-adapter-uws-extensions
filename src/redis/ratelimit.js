@@ -34,7 +34,7 @@ import {
 	customKeyPrincipal,
 	assertAdminKeyGiven,
 	validateBanDuration,
-	writeBan
+	clearBan, writeBan
 } from './_ratelimit-key.js';
 import { createFloorBuckets } from './_ratelimit-floor.js';
 
@@ -778,7 +778,7 @@ export function createRateLimit(client, options) {
 			}
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'unban', key);
 			const bk = adminBucketKey(key, tenantId, 'unban');
-			await withBreaker(b, () => redis.hset(bk, 'bannedUntil', 0));
+			await clearBan(redis, b, bk);
 		},
 
 		// With no argument, clear this budget/refill mode across all scopes.

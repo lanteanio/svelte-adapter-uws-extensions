@@ -452,6 +452,7 @@ export function createStreamReplay(client, options = {}) {
 	let warnedStorageFallback = false;
 
 	const tracker = {
+		destroy() { writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
 			if (!opts || typeof opts !== 'object') {
 				throw new Error('redis stream replay: publishIdempotent requires { producerId, requestId } options');

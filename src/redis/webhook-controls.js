@@ -129,6 +129,7 @@ if raw then
 end
 
 if tokens == nil or ts == nil then
+  if capacity < 1 then return 0 end
   -- A destination with no bucket needs a slot. At the cap it takes the slot
   -- of a destination whose bucket has refilled to full, and is refused when
   -- every tracked destination is still spending. The '' slot is the caller's
@@ -158,11 +159,8 @@ if tokens > capacity then
   tokens = capacity
 end
 
-local allowed = 0
-if tokens >= 1 then
-  tokens = tokens - 1
-  allowed = 1
-end
+if tokens < 1 then return 0 end
+tokens = tokens - 1
 
 redis.call('HSET', tokensKey, destination, string.format('%.17g', tokens) .. ' ' .. string.format('%.17g', ts))
 if tokens >= capacity then
@@ -179,7 +177,7 @@ else
   redis.call('PERSIST', tokensKey)
   redis.call('PERSIST', fullKey)
 end
-return allowed
+return 1
 `;
 
 // Read-only: the tokens a destination holds now, as a decimal string so a

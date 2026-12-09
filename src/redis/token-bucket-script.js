@@ -66,6 +66,9 @@ local points = tonumber(vals[1])
 local resetAt = tonumber(vals[2])
 local bannedUntil = tonumber(vals[3])
 
+local storedPoints = points
+local storedResetAt = resetAt
+
 -- Initialize if missing
 if points == nil then
   points = maxPoints
@@ -109,9 +112,11 @@ if blockDuration > 0 then
   return {0, 0, blockDuration}
 end
 
-redis.call('hset', key, 'points', points, 'resetAt', resetAt, 'bannedUntil', bannedUntil)
-local ttlMs = interval + 60000
-redis.call('pexpire', key, math.ceil(ttlMs))
+-- Preserve a mid-window clamp when posture later relaxes. An unchanged
+-- denial neither mutates the hash nor extends its lifetime.
+if storedResetAt == resetAt and storedPoints ~= points then
+  redis.call('hset', key, 'points', points)
+end
 return {0, math.max(0, points), resetAt - now}
 `;
 
@@ -230,9 +235,8 @@ elseif elapsed >= interval then
   windowStart = winStartNow
 end
 
-if curr > maxPoints then
-  curr = maxPoints
-end
+local clamped = curr > maxPoints
+if clamped then curr = maxPoints end
 
 local into = now - windowStart
 local prevWeight = (interval - into) / interval
@@ -257,8 +261,9 @@ if blockDuration > 0 then
   return {0, 0, blockDuration}
 end
 
-redis.call('hset', key, 'curr', curr, 'prev', prev, 'windowStart', windowStart, 'bannedUntil', bannedUntil)
-redis.call('pexpire', key, math.ceil(interval * 2 + 60000))
+if clamped then
+  redis.call('hset', key, 'curr', curr, 'prev', prev, 'windowStart', windowStart, 'bannedUntil', bannedUntil)
+end
 local remaining = maxPoints - weighted
 if remaining < 0 then remaining = 0 end
 return {0, math.floor(remaining), resetMs}
