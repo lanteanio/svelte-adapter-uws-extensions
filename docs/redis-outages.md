@@ -279,9 +279,18 @@ receives a copy of the same class, and the original error otherwise.
 
 ## Gap notices after lost pub/sub delivery
 
-Both buses also raise the adapter's reserved `__realtime.gap` event (section
-4.1 of its PROTOCOL.md) on each application topic whose subscribers may have
-missed frames. The notice is an ordinary envelope on the topic itself,
+Redis Cluster can acknowledge a standard `PUBLISH` while a link between two
+cluster nodes is down. Subscribers on the far node can miss messages even
+when their own Redis connection stays open. Neither application sees a
+connection failure in that case, so the bus emits no gap notice for it. If
+clients must recover every change, persist it in a replay store and validate
+their offsets. Clients that only need current state can refresh a snapshot
+from the authoritative source.
+[Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics)
+
+Both buses raise the adapter's reserved `__realtime.gap` event (section
+4.1 of its PROTOCOL.md) when they detect a possible loss through the paths
+described below. The notice is an ordinary envelope on the topic itself,
 `{ topic, event: '__realtime.gap', data: { source, reason }, j }`, without a
 `seq`. A svelte-realtime stream on that topic drops its resume offsets and
 loads its state again on its own, at a random moment inside the `j` window; a
