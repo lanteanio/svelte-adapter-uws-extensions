@@ -351,7 +351,7 @@ describe('cursor erasure notifications', () => {
 		// Field is replaced by a newer activation for the same user; retrying the old receipt retires it.
 		await client.redis.hset(room, 'same-field', value('mover', 2));
 		const erase = (expected, activation) => client.redis.eval(ERASE_SCRIPT, 1, room, 'same-field', marker,
-			prior.subject, expected, JSON.stringify(prior), 'mover', '0', String(Date.now()), 60, client.key('cursor:events'),
+			prior.subject, expected, JSON.stringify(prior), 'mover', '0', 60, client.key('cursor:events'),
 			JSON.stringify({ payload: { key: 'same-field' } }), 'retry-nonce', activation);
 		expect(await erase(value('mover', 2), '1')).toBe(0);
 		expect(await client.redis.hget(room, marker)).toBeNull();
@@ -408,7 +408,7 @@ describe('cursor erasure notifications', () => {
 		// Direct ERASE_SCRIPT call with receipt.activation > activation also fails closed.
 		const parsedReceipt2 = JSON.parse(receipt2);
 		expect(await client.redis.eval(ERASE_SCRIPT, 1, room, field, marker,
-			parsedReceipt2.subject, '', receipt2, 'mover', '1', String(Date.now()), 60,
+			parsedReceipt2.subject, '', receipt2, 'mover', '1', 60,
 			client.key('cursor:events'), JSON.stringify({ payload: { key: field } }), 'retry-old', '1')).toBe(-1);
 		expect(await client.redis.hget(room, marker)).toBe(receipt2);
 	});

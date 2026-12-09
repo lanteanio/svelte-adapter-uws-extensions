@@ -1,5 +1,5 @@
 import { ERASE_FIELD } from './erase.js';
-import { wallEpoch, monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
+import { monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
 import { EVENTS } from './events.js';
 
 /** Merge persisted cursors with live relay changes and this worker's movers. */
@@ -100,9 +100,9 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		}
 		return accepted;
 	}
-	function merge(topic, all, platform) {
+	function merge(topic, all, platform, now) {
 		const result = new Map();
-		const cutoff = wallEpoch() - ttlMs;
+		const cutoff = now - ttlMs;
 		for (const [key, value] of Object.entries(all)) {
 			if (key.startsWith(instanceId + ':') || key.startsWith(ERASE_FIELD)) continue;
 			try {

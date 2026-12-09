@@ -2252,7 +2252,7 @@ describe('redis groups', () => {
 			}
 			await client.redis.hset(key, ...hsetArgs);
 
-			const removed = await evalCached(client.redis, CLEANUP_SCRIPT, 1, key, Date.now(), 120_000);
+			const removed = await evalCached(client.redis, CLEANUP_SCRIPT, 1, key, 120_000);
 			expect(removed).toBe(8500);
 			expect(await client.redis.hlen(key)).toBe(0);
 		});

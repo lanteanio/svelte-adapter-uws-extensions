@@ -1,20 +1,32 @@
+// Read the clock of the primary owning the script's declared key.
+export const REDIS_NOW = `local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)`;
+export const READ_REDIS_NOW = REDIS_NOW + '\nreturn now';
+
+// Stamp serialized object fields without re-encoding nested JSON in Lua
+// (Redis cjson cannot round-trip empty arrays).
+export const STAMP_JSON = `local function stamp(raw)
+  local sep = raw == '{}' and '' or ','
+  return string.sub(raw, 1, -2) .. sep .. '"ts":' .. string.format('%.0f', now) .. '}'
+end`;
+
 /**
  * Lua script for server-side stale field cleanup.
  * Runs HGETALL + timestamp check + batch HDEL entirely on Redis,
  * avoiding transferring the full hash to the client.
  *
  * KEYS[1] = hash key
- * ARGV[1] = now (ms)
- * ARGV[2] = ttlMs
+ * ARGV[1] = ttlMs
  *
  * Returns number of removed fields.
  */
 export const CLEANUP_SCRIPT = `-- CLEANUP_STALE
 local key = KEYS[1]
-local now = tonumber(ARGV[1])
-local ttlMs = tonumber(ARGV[2])
-if now == nil or ttlMs == nil then
-  return redis.error_reply('CLEANUP: now/ttlMs must be numeric')
+pcall(redis.replicate_commands)
+${REDIS_NOW}
+local ttlMs = tonumber(ARGV[1])
+if ttlMs == nil then
+  return redis.error_reply('CLEANUP: ttlMs must be numeric')
 end
 local all = redis.call('hgetall', key)
 local stale = {}

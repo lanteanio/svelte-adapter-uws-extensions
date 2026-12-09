@@ -15,9 +15,9 @@
 
 import Redis from 'ioredis';
 import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
-import { randomUuid, microtask, wallEpoch, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
+import { randomUuid, microtask, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
-import { CLEANUP_SCRIPT } from '../../shared/scripts.js';
+import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
 import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey } from './erase.js';
@@ -159,6 +159,14 @@ export function createRedisIo({
 		retryRecoveryLater();
 	}
 
+	function rosterCommands(topics) {
+		const time = evalCachedName(redis, READ_REDIS_NOW);
+		return topics.flatMap(topic => {
+			const key = hashKey(topic);
+			return [['hgetall', key], [time, 1, key]];
+		});
+	}
+
 	function catchUp() {
 		if (recoveryRunning) return recoveryRunning;
 		if (!recoveryNeeded || !relayOnline || disposed || !activePlatform) return Promise.resolve();
@@ -166,7 +174,7 @@ export function createRedisIo({
 		const topicList = [...new Set([...activeTopics, ...watchedTopics()])];
 		if (topicList.length === 0) { recoveryNeeded = false; return Promise.resolve(); }
 		const run = (async () => {
-			const commands = topicList.map((topic) => ['hgetall', hashKey(topic)]);
+			const commands = rosterCommands(topicList);
 			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
 			let results;
 			try {
@@ -182,7 +190,7 @@ export function createRedisIo({
 			}
 			for (let i = 0; i < topicList.length; i++) {
 				const topic = topicList[i];
-				const cursors = mergeRoster(topic, results[i][1], activePlatform);
+				const cursors = mergeRoster(topic, results[2 * i][1], activePlatform, results[2 * i + 1][1]);
 				recoverTopic(topic, cursors, activePlatform);
 			}
 			recoveryNeeded = localRefreshNeeded;
@@ -199,7 +207,7 @@ export function createRedisIo({
 		if (topicList.length === 0) return true;
 		if (disposed || !relayOnline || !activePlatform) return false;
 		const generation = recoveryGeneration;
-		const commands = topicList.map(topic => ['hgetall', hashKey(topic)]);
+		const commands = rosterCommands(topicList);
 		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
 		let results;
 		try {
@@ -209,7 +217,7 @@ export function createRedisIo({
 			b?.success();
 		} catch (error) { inputDropped('redis_failure', 'catch_up'); b?.failure(error); return false; }
 		if (disposed || generation !== recoveryGeneration || !relayOnline) return false;
-		for (let i = 0; i < topicList.length; i++) mergeRoster(topicList[i], results[i][1], activePlatform);
+		for (let i = 0; i < topicList.length; i++) mergeRoster(topicList[i], results[2 * i][1], activePlatform, results[2 * i + 1][1]);
 		return true;
 	}
 
@@ -344,7 +352,7 @@ export function createRedisIo({
 	const sweepTopics = coalescedByOwner(redis, {
 		key: hashKey,
 		commands(topic, out) {
-			if (activeTopics.has(topic)) out.push([evalCachedName(redis, CLEANUP_SCRIPT), 1, hashKey(topic), wallEpoch(), cursorTtlMs]);
+			if (activeTopics.has(topic)) out.push([evalCachedName(redis, CLEANUP_SCRIPT), 1, hashKey(topic), cursorTtlMs]);
 		},
 		onComplete(sweep) {
 			// A sweep that skipped a busy owner does not end a failure streak.
@@ -404,10 +412,6 @@ export function createRedisIo({
 			const key = hashKey(topic);
 			if (writing.has(key)) return;
 			redisPending.delete(topic);
-			// One exact wall-clock stamp per write: the readers on every instance
-			// judge liveness against it, and a pending value is current until
-			// it is written.
-			const ts = wallEpoch();
 			const stateKey = erasureStateKey(key);
 			const firstField = stateKey ? 6 : 5;
 			const command = stateKey
@@ -416,7 +420,7 @@ export function createRedisIo({
 			const activations = activationOf ? [] : null;
 			for (const [field, entry] of entries) {
 				try {
-					command.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, ts }));
+					command.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation }));
 					activations?.push(entry.activation);
 				}
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
@@ -471,7 +475,7 @@ export function createRedisIo({
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			let value;
-			try { value = JSON.stringify({ user, data, activation, ts: wallEpoch() }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
+			try { value = JSON.stringify({ user, data, activation }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 			try {
 				const hash = hashKey(topic), stateKey = erasureStateKey(hash);
 				const keys = stateKey ? [2, hash, stateKey] : [1, hash];
@@ -678,7 +682,7 @@ export function createRedisIo({
 			const keys = stateKey ? [2, hash, stateKey] : [1, hash];
 			const reply = await evalCached(redis, ERASE_SCRIPT, ...keys,
 				key, ERASE_FIELD + key, subject, selected.observed ?? '', selected.receipt ?? '',
-				userId, selected.local ? '1' : '0', String(wallEpoch()), cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
+				userId, selected.local ? '1' : '0', cursorTtl, channel, message, eraseId, String(selected.activation ?? ''));
 			const result = Array.isArray(reply) ? Number(reply[0]) : Number(reply);
 			finishErasure(eraseId, result === 1, Array.isArray(reply) ? reply[1] : undefined);
 			b?.success();

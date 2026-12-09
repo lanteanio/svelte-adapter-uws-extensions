@@ -51,6 +51,8 @@ import {
 	setTimer,
 	clearTimer,
 } from '../shared/runtime.js';
+import { evalCached } from '../shared/eval-cached.js';
+import { READ_REDIS_NOW } from '../shared/scripts.js';
 import { scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
@@ -1120,7 +1122,7 @@ export function createCursor(client, options = {}) {
 	 * Read a topic's persisted cursor hash as stored, through the breaker.
 	 * Rethrows the breaker's open-circuit throw and any Redis rejection.
 	 * @param {string} topic
-	 * @returns {Promise<Record<string, string>>}
+	 * @returns {Promise<{ all: Record<string, string>, now: number }>}
 	 */
 	function readPersisted(topic) {
 		let pending = pendingReads.get(topic);
@@ -1134,9 +1136,10 @@ export function createCursor(client, options = {}) {
 	async function read(topic) {
 		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
-			const all = await redis.hgetall(hashKey(topic));
+			const key = hashKey(topic);
+			const [all, now] = await Promise.all([redis.hgetall(key), evalCached(redis, READ_REDIS_NOW, 1, key)]);
 			b?.success();
-			return all;
+			return { all, now };
 		} catch (err) {
 			inputDropped('redis_failure', 'snapshot_read');
 			b?.failure(err);
@@ -1246,9 +1249,9 @@ export function createCursor(client, options = {}) {
 		// goes to it as stored.
 		let cursors;
 		try {
-			const all = await readPersisted(topic);
+			const { all, now } = await readPersisted(topic);
 			if (!snapshotCurrent(ws, request)) return;
-			cursors = roster.merge(topic, all, platform);
+			cursors = roster.merge(topic, all, platform, now);
 		} catch {
 			return;
 		}
@@ -1693,16 +1696,15 @@ export function createCursor(client, options = {}) {
 		},
 
 		async list(topic) {
-			const all = await readPersisted(topic);
+			const { all, now } = await readPersisted(topic);
 			const result = [];
-			const nowTs = wallEpoch();
 			const ttlMs = cursorTtl * 1000;
 			for (const key of Object.keys(all)) {
 				if (key.startsWith(ERASE_FIELD)) continue;
 				try {
 					const parsed = JSON.parse(all[key]);
 					if (!parsed || !Number.isFinite(parsed.ts) || !parsed.ts) { inputDropped('corrupt_entry', 'snapshot_read'); continue; }
-					if ((nowTs - parsed.ts) > ttlMs) continue;
+					if ((now - parsed.ts) > ttlMs) continue;
 					result.push({ key, user: parsed.user, data: parsed.data });
 				} catch { inputDropped('corrupt_entry', 'snapshot_read'); }
 			}

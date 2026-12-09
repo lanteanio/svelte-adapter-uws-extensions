@@ -105,6 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis group membership and cursor snapshots use the clock of their Redis primary to decide peer expiry across workers.
+
 - CRDT persistence confirms Redis lease ownership after a fresh lease requires peer synchronization and refuses a reply received past the lease deadline.
 - Capability cookie verification performs a single dummy signature check per configured key when a header contains only malformed candidates.
 - Redis function libraries restore missing installations for subsequent calls. NTP reads support IPv6, alarm retries preserve JSON metadata, and erasure job cancellation retirement yields between bounded Lua calls. The Redis erasure job store accepts an optional maintenance breaker.

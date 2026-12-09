@@ -7,6 +7,7 @@
  * heartbeat/CLEANUP_SCRIPT pair also run against real Redis here. The mock
  * suite at test/redis/groups.test.js stays as-is; this file is additive.
  */
+import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createGroup } from '../../../src/redis/groups.js';
@@ -56,6 +57,19 @@ describeIntegration('redis groups (integration)', () => {
 	}
 
 	describe('JOIN_SCRIPT atomicity', () => {
+		it('judges membership on Redis time across skewed workers', async () => {
+			const a = makeGroup('skewed', { memberTtl: 5 });
+			const b = makeGroup('skewed', { memberTtl: 5 });
+			try {
+				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() - 600000 } });
+				expect(await a.join(mockWs(), platform)).toBe(true);
+				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() + 600000 } });
+				expect(await b.count()).toBe(1);
+				expect(await b.join(mockWs(), platform)).toBe(true);
+				expect(platform.sent.filter(frame => frame.event === 'members').at(-1).data).toHaveLength(2);
+			} finally { resetRuntimeEnv(); }
+		});
+
 		it('write a member field and return the live members list', async () => {
 			const group = makeGroup('lobby', { maxMembers: 5 });
 			const ws = mockWs();

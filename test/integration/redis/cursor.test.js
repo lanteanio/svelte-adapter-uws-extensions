@@ -15,6 +15,7 @@
  * - Cross-instance pub/sub relay over the wire (one cursor instance's
  *   broadcast reaches another's subscriber).
  */
+import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys, isClusterBackend, countBackendKeys } from '../helpers/backend.js';
@@ -552,6 +553,18 @@ describeIntegration('redis cursor (integration)', () => {
 	});
 
 	describe('list() filters stale entries by ts vs ttl', () => {
+		it('reads a live cursor written by a worker with a different wall clock', async () => {
+			const a = track(createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttl: 5 }));
+			const b = track(createCursor(client, { ttl: 5 }));
+			try {
+				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() - 600000 } });
+				a.update(mockWs({ id: 'mover' }), 'canvas', { x: 1 }, platform);
+				await waitFor(async () => await client.redis.hlen(client.key('cursor:{canvas}')) === 1);
+				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() + 600000 } });
+				expect((await b.list('canvas')).map(entry => entry.data)).toEqual([{ x: 1 }]);
+			} finally { resetRuntimeEnv(); }
+		});
+
 		it('skips an entry whose ts is older than the configured ttl window', async () => {
 			// snapshotIntervalMs: 0 forces inline HSET so the hash entry is
 			// present synchronously and we can overwrite its `ts` before
