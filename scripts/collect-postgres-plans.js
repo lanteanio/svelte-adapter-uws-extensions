@@ -100,7 +100,7 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 			}
 		}
 	};
-	const observed = { ...client, query(input, values) { record(input, values); return client.query(input, values); }, async connect() { const tx = await client.connect(); return { query(input, values) { record(input, values); return tx.query(input, values); }, release: error => tx.release(error), on: (...args) => tx.on(...args), removeListener: (...args) => tx.removeListener(...args) }; } };
+	const observed = { ...client, query(input, values) { record(input, values); return client.query(input, values); }, async connect(options) { const tx = await client.connect(options); return { query(input, values) { record(input, values); return tx.query(input, values); }, release: error => tx.release(error), on: (...args) => tx.on(...args), removeListener: (...args) => tx.removeListener(...args) }; } };
 	const capture = async (name, action) => { checkTime(); label = name; try {
 		return await action();
 	}
@@ -121,18 +121,26 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		}
 		await client.query('CREATE SCHEMA ' + schema);
 		created = true;
+		// Each initializer takes the shared migration lock on a dedicated checkout.
+		// Start the next store after release so the two-connection probe pool also
+		// has capacity for setup queries and cleanup on a DDL failure.
 		const replay = createReplay(observed, { table: 'plan_replay', size: rows + 100, ttl: 60, cleanupInterval: 0, maxTopics: 1000 });
 		stores.push(replay);
+		await replay.seq('initial');
 		const jobs = createJobQueue(observed, { table: 'plan_jobs' });
+		await jobs.pending();
 		const tasks = createTaskRunner(observed, { table: 'plan_tasks', dispatchInterval: 0, recoveryInterval: 0, cleanupInterval: 0 });
 		stores.push(tasks);
+		await tasks.ready();
 		const idem = createIdempotencyStore(observed, { table: 'plan_idempotency', cleanupInterval: 0 });
 		stores.push(idem);
+		await idem.ready();
 		const alarms = createAlarmStore(observed, { table: 'plan_alarms' });
 		stores.push(alarms);
+		await alarms.ready();
 		const dlq = createDeadLetter(observed, { table: 'plan_dead_letter', max: rows + 100, ttlMs: 3600000, cleanupInterval: 0, forgetUserId: record => record.data?.user });
 		stores.push(dlq);
-		await Promise.all([tasks.ready(), idem.ready(), alarms.ready(), replay.seq('initial'), jobs.pending(), dlq.count()]);
+		await dlq.count();
 		await seed(client, rows);
 		const platform = { publish: () => true, publishBatch: () => true, checkSubscribe: () => null, send: () => {} };
 		await capture('replay.publish', () => replay.publish(platform, 'hot', 'event', { value: 1 }));
