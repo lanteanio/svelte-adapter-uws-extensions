@@ -27,6 +27,15 @@ export interface PgClientOptions {
 	maxInFlight?: number;
 	/** Optional bounded-label admission, duration, timeout and driver waiter metrics. */
 	metrics?: MetricsRegistry;
+	/**
+	 * Send named prepared statements to PostgreSQL. Set to `false` when routing
+	 * through a transaction-pooling proxy that does not support protocol-level
+	 * prepared statements (such as PgBouncer < 1.23, PgBouncer with
+	 * `max_prepared_statements = 0`, or AWS RDS Proxy) to omit `name` from
+	 * query config objects on `query()`, `connect()`, and `createClient()`.
+	 * @default true
+	 */
+	preparedStatements?: boolean;
 }
 
 export interface PgOperationOptions {
@@ -41,6 +50,8 @@ export interface PgClient {
 	check(options?: { timeoutMs?: number }): Promise<{ serverVersionNum: number }>;
 	/** The underlying pg Pool. */
 	readonly pool: Pool;
+	/** Whether named prepared statements are sent to PostgreSQL. */
+	readonly preparedStatements: boolean;
 	/** Run a query. */
 	query(text: string | QueryConfig, values?: any[], options?: PgOperationOptions): Promise<QueryResult>;
 	/**

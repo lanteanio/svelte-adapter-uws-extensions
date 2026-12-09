@@ -10,12 +10,13 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
 import { registerPgLifecycle } from './_client-lifecycle.js';
-import { createPoolOperations } from './_pool-operations.js';
+import { createPoolOperations, stripPreparedName } from './_pool-operations.js';
 import { ConnectionError } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { credential, defineOptions, option } from '../shared/options.js';
+import { POOLER_INDICATOR, detectTransactionPooler } from './migrations.js';
 export { migrate, validateSchema, postgresMigrations, postgresReadiness } from './migrations.js';
 
 const { Pool, Client } = pg;
@@ -28,11 +29,13 @@ const { Pool, Client } = pg;
  * @property {import('pg').PoolConfig} [options] - Extra pg Pool options. Owned defaults: 10s checkout, 30s query and statement deadlines; each accepts 0 to disable. Does not reconfigure an external pool; still configures standalone createClient() sessions when connectionString is supplied.
  * @property {number} [maxInFlight] - Maximum unsettled query/connect operations (100 owned, 0 external). 0 disables admission bounds.
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics] - Optional pool admission, waiter and duration metrics.
+ * @property {boolean} [preparedStatements=true] - Send named prepared statements to PostgreSQL. Set to false for transaction-pooling proxies (PgBouncer < 1.23, max_prepared_statements = 0, AWS RDS Proxy) to omit `name` from query config objects.
  */
 
 /**
  * @typedef {Object} PgClient
  * @property {import('pg').Pool} pool - The underlying pg Pool
+ * @property {boolean} preparedStatements - Whether named prepared statements are sent to PostgreSQL
  * @property {(text: string | import('pg').QueryConfig, values?: any[], options?: { signal?: AbortSignal }) => Promise<import('pg').QueryResult>} query - Run a query
  * @property {() => Promise<void>} end - Stop registered notification bridges, close owned standalone sessions, then close the pool, and remove the `sveltekit:shutdown` listener. When the pool was provided externally, the pool and its sessions stay open (the caller owns the lifecycle).
  */
@@ -49,7 +52,8 @@ const validateOptions = defineOptions({
 	autoShutdown: option.boolean,
 	options: credential(option.object),
 	maxInFlight: option.known,
-	metrics: option.collaborator
+	metrics: option.collaborator,
+	preparedStatements: option.boolean
 });
 
 /**
@@ -103,6 +107,7 @@ export function createPgClient(opts) {
 	// no auto-shutdown (the caller drives the lifecycle), but the option is
 	// still honored if explicitly set.
 	const autoShutdown = opts.autoShutdown !== undefined ? opts.autoShutdown !== false : ownedPool;
+	const preparedStatements = opts.preparedStatements !== false;
 
 	let pool;
 	if (ownedPool) {
@@ -125,7 +130,7 @@ export function createPgClient(opts) {
 		pool = externalPool;
 	}
 
-	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, redactError);
+	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, redactError, preparedStatements);
 
 	let ended = false;
 	let ending = null;
@@ -179,6 +184,7 @@ export function createPgClient(opts) {
 
 	const api = {
 		pool,
+		preparedStatements,
 
 		query: operations.query,
 
@@ -201,7 +207,7 @@ export function createPgClient(opts) {
 		async connect(options) {
 			const client = await operations.connect(options);
 			try {
-				return wrapClientQuery(client);
+				return wrapClientQuery(client, preparedStatements, true);
 			} catch (err) {
 				// The connection is already checked out. A caller-supplied
 				// pool can hand back a frozen, sealed or proxied client that
@@ -252,29 +258,42 @@ export function createPgClient(opts) {
 				const out = rawConnect(...args);
 				return out && typeof out.catch === 'function' ? out.catch(redactAndRethrow) : out;
 			};
-			return wrapClientQuery(client);
+			return wrapClientQuery(client, preparedStatements, false);
 		},
 
 		end
 	};
+	const poolerIndicator = detectTransactionPooler(opts.connectionString, poolOptions)
+		?? detectTransactionPooler(pool.options?.connectionString, pool.options);
+	if (poolerIndicator) {
+		Object.defineProperty(api, POOLER_INDICATOR, { value: poolerIndicator, enumerable: false, configurable: false });
+	}
 	if (ownedPool) registerPgLifecycle(api, lifecycle);
 	return api;
 }
 
-/** Marks a client whose `query` this module has already wrapped. */
+/** Marks a client whose `query` this module has already wrapped, holding its active mode. */
 const QUERY_WRAPPED = Symbol.for('svti.pg.queryWrapped');
 
 /**
- * Fallback marker for a client that refuses the symbol (sealed or
+ * Fallback state map for a client that refuses the symbol (sealed or
  * non-extensible). The symbol stays primary because it is the only marker
- * that survives a duplicated module instance; this set only has to stop the
- * same instance from stacking wrappers on the same client.
+ * that survives a duplicated module instance; this map stops the same
+ * instance from stacking wrappers on a sealed client while letting checkout
+ * mode updates reach it.
  */
-const localWrapped = new WeakSet();
+const localWrapped = new WeakMap();
 
 /**
- * Wrap `client.query` so its rejections are redacted, exactly once per
- * client object.
+ * Tracks wrapped `client.release` functions so mock pools that reuse one
+ * `release` function across checkouts never stack wrappers, and double-release
+ * from an older checkout cannot clobber a newer checkout's mode.
+ */
+const wrappedReleases = new WeakMap();
+
+/**
+ * Wrap `client.query` so its rejections are redacted and, when configured,
+ * prepared-statement names are stripped, exactly once per client object.
  *
  * The once-only guard is load-bearing, not tidiness: `pg-pool` hands back
  * the SAME client object on every acquire and `release()` does not restore
@@ -283,6 +302,11 @@ const localWrapped = new WeakSet();
  * throws `RangeError: Maximum call stack size exceeded` - measured at
  * roughly 8,350 transactions on one pooled connection.
  *
+ * For pooled checkouts with `preparedStatements: false`, `client.release` is
+ * wrapped to reset `stripPrepared = false` before handing the connection back
+ * to the pool so subsequent `pool.query()` or `preparedStatements: true`
+ * checkouts on a shared external pool keep their prepared statement names.
+ *
  * All three pg call shapes are preserved: the callback form returns
  * `undefined` and must still invoke its callback, a submittable (pg-cursor,
  * pg-query-stream) is returned as-is, and only the promise form is
@@ -290,35 +314,73 @@ const localWrapped = new WeakSet();
  *
  * @template T
  * @param {T} client
+ * @param {boolean} [preparedStatements=true]
+ * @param {boolean} [pooled=false]
  * @returns {T}
  */
-function wrapClientQuery(client) {
-	if (!client || client[QUERY_WRAPPED] || localWrapped.has(client)) return client;
-	if (typeof client.query !== 'function') return client;
-	const rawQuery = client.query.bind(client);
-	// Swapped FIRST, and deliberately unguarded. A FROZEN client throws here;
-	// connect() then releases the checkout and rethrows, because redaction is
-	// genuinely impossible for that client and failing loudly beats handing
-	// back a handle that leaks the DSN on every error.
-	client.query = (...args) => {
-		const last = args[args.length - 1];
-		if (typeof last === 'function') {
-			args[args.length - 1] = (err, res) => last(err ? redactError(err) : err, res);
-			return rawQuery(...args);
+function wrapClientQuery(client, preparedStatements = true, pooled = false) {
+	if (!client) return client;
+	let state = client[QUERY_WRAPPED] ?? localWrapped.get(client);
+	if (!state) {
+		if (typeof client.query !== 'function') return client;
+		state = { stripPrepared: false, checkoutToken: 0, activeToken: 0 };
+		const rawQuery = client.query.bind(client);
+		// Swapped FIRST, and deliberately unguarded. A FROZEN client throws here;
+		// connect() then releases the checkout and rethrows, because redaction is
+		// genuinely impossible for that client and failing loudly beats handing
+		// back a handle that leaks the DSN on every error.
+		client.query = (...args) => {
+			if (state.stripPrepared && args.length > 0) {
+				args[0] = stripPreparedName(args[0]);
+			}
+			const last = args[args.length - 1];
+			if (typeof last === 'function') {
+				args[args.length - 1] = (err, res) => last(err ? redactError(err) : err, res);
+				return rawQuery(...args);
+			}
+			const out = rawQuery(...args);
+			return out && typeof out.catch === 'function' ? out.catch(redactAndRethrow) : out;
+		};
+		// Marked only after the swap succeeded, and never at the cost of a throw.
+		// A SEALED (or otherwise non-extensible) client accepts the swap above
+		// but refuses a NEW property here - so marking first, or letting this
+		// escape, failed every connect() on such a pool over a bookkeeping flag,
+		// on a client that had just been wrapped successfully.
+		try {
+			Object.defineProperty(client, QUERY_WRAPPED, { value: state, enumerable: false, configurable: true });
+		} catch {
+			localWrapped.set(client, state);
 		}
-		const out = rawQuery(...args);
-		return out && typeof out.catch === 'function' ? out.catch(redactAndRethrow) : out;
-	};
-	// Marked only after the swap succeeded, and never at the cost of a throw.
-	// A SEALED (or otherwise non-extensible) client accepts the swap above
-	// but refuses a NEW property here - so marking first, or letting this
-	// escape, failed every connect() on such a pool over a bookkeeping flag,
-	// on a client that had just been wrapped successfully.
-	try {
-		Object.defineProperty(client, QUERY_WRAPPED, { value: true, enumerable: false, configurable: true });
-	} catch {
-		localWrapped.add(client);
 	}
+	if (typeof state !== 'object') return client;
+	state.stripPrepared = false;
+	let token = state.activeToken;
+	if (pooled) {
+		token = (state.checkoutToken = (state.checkoutToken ?? 0) + 1);
+		state.activeToken = token;
+	}
+	if (!preparedStatements && pooled && typeof client.release === 'function') {
+		const existingRelease = wrappedReleases.get(client.release);
+		if (existingRelease) {
+			existingRelease.token = token;
+		} else {
+			const rawRelease = client.release;
+			const entry = { token };
+			const wrappedRelease = function (...args) {
+				// Reset before rawRelease: pg-pool synchronously pulses its waiter
+				// queue inside release, so a queued pool.query() or connect() must
+				// see stripPrepared=false immediately.
+				if (entry.token !== 0 && entry.token === state.activeToken) {
+					entry.token = 0;
+					state.stripPrepared = false;
+				}
+				return rawRelease.apply(this, args);
+			};
+			wrappedReleases.set(wrappedRelease, entry);
+			client.release = wrappedRelease;
+		}
+	}
+	state.stripPrepared = !preparedStatements;
 	return client;
 }
 

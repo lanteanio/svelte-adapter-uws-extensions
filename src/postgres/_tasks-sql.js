@@ -186,7 +186,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		// so every bare parameter is cast to its column's type.
 		const typed = expressions.map((expression, i) => (/^\$\d+$/.test(expression) ? `${expression}::${COLUMN_TYPES[columns[i]]}` : expression));
 		return {
-			name: name + (fenced ? 'fenced_' : '') + table,
+			name: name + (fenced ? 'f_' : '') + table,
 			text: `INSERT INTO ${table} (${columns.join(', ')})
 			       SELECT ${typed.join(', ')}
 			         ${fenced ? `FROM (SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(values.length + 1)})) AS fence` : ''}
@@ -668,7 +668,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			else { tenants.push(scope); ords.push(index + 1); }
 		});
 		const res = await client.query({
-			name: 'tasks_claim_registered_' + table,
+			name: 'tasks_claim_reg_' + table,
 			text: `WITH candidates AS (
 			         SELECT c.svti_tasks_id, c.created_at, s.ord
 			           FROM unnest($4::text[], $6::int[]) AS s(tenant_id, ord)
@@ -713,7 +713,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 
 	async function reclaimStuck(limit, registeredNames) {
 		const res = await client.query({
-			name: 'tasks_reclaim_registered_' + table,
+			name: 'tasks_reclaim_reg_' + table,
 			text: `WITH claimed AS (
 			         SELECT svti_tasks_id FROM ${table}
 			          WHERE status = 'running' AND fence_expires_at < now()
@@ -784,7 +784,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 
 	async function deleteIdentityRows(tx, identity, untenanted) {
 		const res = await tx.query({
-			name: (untenanted ? 'tasks_delete_untenanted_' : 'tasks_delete_identity_') + table,
+			name: (untenanted ? 'tasks_del_unten_' : 'tasks_del_ident_') + table,
 			text: `WITH removed AS (
 			         DELETE FROM ${table}
 			          WHERE identity_version = 1 AND ${untenanted ? 'tenant_id IS NULL' : 'tenant_id = $2'} AND user_id = $1

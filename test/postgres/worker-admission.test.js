@@ -109,7 +109,7 @@ it('reserves before SQL so concurrent sweeps and inline callers cannot consume t
 	const query = client.query.bind(client); let release, entered;
 	const held = new Promise(resolve => { entered = resolve; });
 	client.query = async (...args) => {
-		if (args[0]?.name?.startsWith('tasks_claim_registered_')) { entered(); await new Promise(resolve => { release = resolve; }); }
+		if (args[0]?.name?.startsWith('tasks_claim_reg_')) { entered(); await new Promise(resolve => { release = resolve; }); }
 		return query(...args);
 	};
 	const dispatch = ticks.get(1000)(); await held;
@@ -202,7 +202,7 @@ it('releases sweep reservations after a failed claim without touching pending ro
 	const id = await runner.enqueue('work', { input: 1 });
 	const query = client.query.bind(client); let fail = true;
 	client.query = (...args) => {
-		if (fail && args[0]?.name?.startsWith('tasks_claim_registered_')) { fail = false; return Promise.reject(new Error('claim unavailable')); }
+		if (fail && args[0]?.name?.startsWith('tasks_claim_reg_')) { fail = false; return Promise.reject(new Error('claim unavailable')); }
 		return query(...args);
 	};
 	await ticks.get(1000)();
@@ -248,7 +248,7 @@ it('keeps a thread reserved across a held durable SQL claim while a direct calle
 	const query = client.query.bind(client); let release, entered;
 	const held = new Promise(resolve => { entered = resolve; });
 	client.query = async (...args) => {
-		if (args[0]?.name?.startsWith('tasks_claim_registered_')) { entered(); await new Promise(resolve => { release = resolve; }); }
+		if (args[0]?.name?.startsWith('tasks_claim_reg_')) { entered(); await new Promise(resolve => { release = resolve; }); }
 		return query(...args);
 	};
 	const dispatch = ticks.get(1000)(); await held;
@@ -284,7 +284,7 @@ it.each(['empty', 'error'])('releases a held sweep thread after an %s claim so q
 	const query = client.query.bind(client); let release, entered;
 	const held = new Promise(resolve => { entered = resolve; });
 	client.query = async (...args) => {
-		if (args[0]?.name?.startsWith('tasks_claim_registered_')) {
+		if (args[0]?.name?.startsWith('tasks_claim_reg_')) {
 			entered(); await new Promise(resolve => { release = resolve; });
 			if (outcome === 'error') throw new Error('claim unavailable');
 			return { rows: [], rowCount: 0 };
@@ -308,7 +308,7 @@ it('invalidates a held thread reservation when destroyed before the claim return
 	const query = client.query.bind(client); let release, entered;
 	const held = new Promise(resolve => { entered = resolve; });
 	client.query = async (...args) => {
-		if (args[0]?.name?.startsWith('tasks_claim_registered_')) { entered(); await new Promise(resolve => { release = resolve; }); }
+		if (args[0]?.name?.startsWith('tasks_claim_reg_')) { entered(); await new Promise(resolve => { release = resolve; }); }
 		return query(...args);
 	};
 	const dispatch = ticks.get(1000)(); await held;

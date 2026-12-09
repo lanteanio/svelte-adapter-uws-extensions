@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
-import { migrate, postgresMigrations, postgresReadiness, validateSchema } from '../../src/postgres/index.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPgClient, migrate, postgresMigrations, postgresReadiness, validateSchema } from '../../src/postgres/index.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
+import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
 import { mockPgClient } from '../../src/testing/mock-pg.js';
 import { topicTenantScopeSql } from '../../src/shared/tenant-topic.js';
+
+afterEach(() => {
+	setOperationalEventSink(null);
+});
 
 describe('PostgreSQL migration contracts', () => {
 	it('keeps published migration checksums immutable', () => {
@@ -302,5 +307,196 @@ describe('PostgreSQL migration contracts', () => {
 		await expect(migrate(client, { store: 'replay' })).rejects.toThrow('postgres schema: incompatible default for svti_replay_seq.epoch');
 		// Version 1 would have created the event table first.
 		expect((await client.query('SELECT to_regclass($1) IS NOT NULL AS present', ['svti_replay'])).rows).toEqual([{ present: false }]);
+	});
+
+	it('explicitly unlocks the advisory lock before releasing on success and on post-lock failure', async () => {
+		// Success path: record ordering of lock, unlock, and release(true)
+		const events = [];
+		const base = mockPgClient();
+		const origConnect = base.connect.bind(base);
+		base.connect = async (...args) => {
+			const conn = await origConnect(...args);
+			const origQuery = conn.query.bind(conn);
+			const origRelease = conn.release.bind(conn);
+			conn.query = async (input, values) => {
+				const text = typeof input === 'string' ? input : input.text;
+				if (text.includes('pg_try_advisory_lock')) events.push('lock');
+				if (text.includes('pg_advisory_unlock')) events.push('unlock');
+				return origQuery(input, values);
+			};
+			conn.release = (destroy) => {
+				events.push(`release:${destroy}`);
+				return origRelease(destroy);
+			};
+			return conn;
+		};
+		await migrate(base, { store: 'jobs' });
+		expect(events).toEqual(['lock', 'unlock', 'release:true']);
+
+		// Failure after lock acquired: still unlocks before release(true), original error wins even if unlock fails
+		const failEvents = [];
+		const ddlError = new Error('DDL syntax failure');
+		const release = vi.fn((destroy) => failEvents.push(`release:${destroy}`));
+		const failingClient = {
+			connect: async () => ({
+				query: async (input) => {
+					const text = typeof input === 'string' ? input : input.text;
+					if (text.includes('set_config')) return { rows: [] };
+					if (text.includes('pg_try_advisory_lock')) {
+						failEvents.push('lock');
+						return { rows: [{ acquired: true }] };
+					}
+					if (text.includes('pg_advisory_unlock')) {
+						failEvents.push('unlock');
+						throw new Error('unlock transport error');
+					}
+					throw ddlError;
+				},
+				release
+			})
+		};
+		await expect(migrate(failingClient, { store: 'jobs' })).rejects.toBe(ddlError);
+		expect(failEvents).toEqual(['lock', 'unlock', 'release:true']);
+		expect(release).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
+	it.each([
+		['port 6432', { connectionString: 'postgres://admin:supersecretpw@db.internal:6432/app' }, 'port 6432'],
+		['pgbouncer=true', { connectionString: 'postgres://admin:supersecretpw@db.internal:5432/app?pgbouncer=true' }, 'pgbouncer=true'],
+		['Supabase pooler host', { connectionString: 'postgres://admin:supersecretpw@aws-0-us-east-1.pooler.supabase.com:5432/postgres' }, 'Supabase pooler endpoint'],
+		['port 6543', { connectionString: 'postgres://admin:supersecretpw@db.internal:6543/postgres' }, 'port 6543'],
+		['Neon pooler host', { connectionString: 'postgres://admin:supersecretpw@ep-autumn-pond-123456-pooler.us-east-2.aws.neon.tech/neondb' }, 'Neon pooler endpoint'],
+		['preparedStatements: false', { preparedStatements: false }, 'preparedStatements: false'],
+		['pool options port 6432', { options: { port: 6432, host: 'db.internal' } }, 'port 6432'],
+		['pool options Neon host', { options: { host: 'ep-test-pooler.us-east-1.aws.neon.tech', port: 5432 } }, 'Neon pooler endpoint']
+	])('warns once per client without leaking credentials when migrating via %s', async (_label, clientOpts, expectedIndicator) => {
+		const records = [];
+		setOperationalEventSink((record) => records.push(record));
+
+		const mock = mockPgClient();
+		const externalPool = {
+			options: clientOpts.options ?? (clientOpts.connectionString ? { connectionString: clientOpts.connectionString } : undefined),
+			query: mock.query.bind(mock),
+			connect: mock.connect.bind(mock),
+			end: async () => {},
+			on: () => {}
+		};
+		const pg = createPgClient({
+			pool: externalPool,
+			...(clientOpts.connectionString ? { connectionString: clientOpts.connectionString } : {}),
+			...(clientOpts.options ? { options: clientOpts.options } : {}),
+			...(clientOpts.preparedStatements !== undefined ? { preparedStatements: clientOpts.preparedStatements } : {})
+		});
+
+		await migrate(pg, { store: 'jobs' });
+		await migrate(pg, { store: 'replay' });
+
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({
+			component: 'runtime.postgres.migrations',
+			event: 'postgres.migrations.transaction-pooler',
+			severity: 'warn',
+			attributes: { indicator: expectedIndicator, store: 'jobs' }
+		});
+		const serialized = JSON.stringify(records[0]);
+		expect(serialized).not.toContain('supersecretpw');
+		expect(serialized).not.toContain('db.internal');
+		expect(serialized).not.toContain('aws-0-us-east-1');
+		expect(serialized).not.toContain('ep-autumn-pond');
+		expect(serialized).not.toContain('ep-test-pooler');
+	});
+
+	it('does not call pg_advisory_unlock when the advisory lock was never acquired (55P03)', async () => {
+		const queries = [];
+		const release = vi.fn();
+		const client = {
+			connect: async () => ({
+				query: async (input) => {
+					const text = typeof input === 'string' ? input : input.text;
+					queries.push(text);
+					if (text.includes('pg_try_advisory_lock')) return { rows: [{ acquired: false }] };
+					return { rows: [] };
+				},
+				release
+			})
+		};
+		await expect(migrate(client, { store: 'jobs', lockTimeoutMs: 15 })).rejects.toMatchObject({ code: '55P03' });
+		expect(queries.some((sql) => sql.includes('pg_advisory_unlock'))).toBe(false);
+		expect(release).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
+	it('still resolves and releases(true) when DDL succeeds and best-effort pg_advisory_unlock rejects', async () => {
+		const base = mockPgClient();
+		const releaseCalls = [];
+		const origConnect = base.connect.bind(base);
+		base.connect = async (...args) => {
+			const conn = await origConnect(...args);
+			const origQuery = conn.query.bind(conn);
+			const origRelease = conn.release.bind(conn);
+			conn.query = async (input, values) => {
+				const text = typeof input === 'string' ? input : input.text;
+				if (text.includes('pg_advisory_unlock')) throw new Error('unlock transport error');
+				return origQuery(input, values);
+			};
+			conn.release = (destroy) => {
+				releaseCalls.push(destroy);
+				return origRelease(destroy);
+			};
+			return conn;
+		};
+		await expect(migrate(base, { store: 'jobs' })).resolves.toBeUndefined();
+		expect(releaseCalls).toEqual([true]);
+	});
+
+	it.each([
+		['direct URL with 6432 password', 'postgres://admin:6432@db.internal:5432/app'],
+		['malformed URL with @bar:6432 in password', 'postgres://admin:p#foo@bar:6432@db.internal:5432/app'],
+		['malformed URL with ?pgbouncer=true in password', 'postgres://admin:p?pgbouncer=true@db.internal:5432/app'],
+		['libpq string with foo@bar:6432 in password', 'host=db.internal port=5432 user=admin password=foo@bar:6432 dbname=app'],
+		['libpq string with pooler text in quoted password', "host=db.internal port=5432 password='x-pooler.y port=6432' dbname=app"]
+	])('does not emit a transaction-pooler warning for %s', async (_label, connectionString) => {
+		const records = [];
+		setOperationalEventSink((record) => records.push(record));
+		const mock = mockPgClient();
+		const externalPool = {
+			options: { connectionString },
+			query: mock.query.bind(mock),
+			connect: mock.connect.bind(mock),
+			end: async () => {},
+			on: () => {}
+		};
+		const pg = createPgClient({ pool: externalPool, connectionString });
+		await migrate(pg, { store: 'jobs' });
+		expect(records).toEqual([]);
+	});
+
+	it.each([
+		['libpq single-quoted port 6432', "host=db.internal port='6432' user=admin password=supersecretpw dbname=app", 'port 6432'],
+		['libpq Neon pooler host', "host='ep-1-pooler.us-east-2.aws.neon.tech' port=5432 password=supersecretpw", 'Neon pooler endpoint'],
+		['malformed URL with real port 6432 after unencoded ? in password', 'postgres://admin:p?x=1@db.internal:6432/app', 'port 6432'],
+		['malformed URL with Neon host and email in query', 'postgres://admin:p[1@ep-1-pooler.neon.tech:5432/db?application_name=ops@example.com', 'Neon pooler endpoint']
+	])('detects transaction pooling in %s without leaking credentials', async (_label, connectionString, expectedIndicator) => {
+		const records = [];
+		setOperationalEventSink((record) => records.push(record));
+		const mock = mockPgClient();
+		const rawPool = {
+			options: { connectionString },
+			query: mock.query.bind(mock),
+			connect: mock.connect.bind(mock),
+			end: async () => {},
+			on: () => {}
+		};
+		// Pass raw pool directly (checks client.options fallback when not wrapped by createPgClient)
+		await migrate(rawPool, { store: 'jobs' });
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({
+			event: 'postgres.migrations.transaction-pooler',
+			severity: 'warn',
+			attributes: { indicator: expectedIndicator, store: 'jobs' }
+		});
+		const serialized = JSON.stringify(records[0]);
+		expect(serialized).not.toContain('supersecretpw');
+		expect(serialized).not.toContain('db.internal');
+		expect(serialized).not.toContain('ep-1-pooler');
 	});
 });

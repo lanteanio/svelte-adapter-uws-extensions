@@ -44,6 +44,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	CAPABILITY_COOKIE_METRICS: 'EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS',
 	POSTGRES_POOL_IDLE_CLIENT: 'EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT',
 	POSTGRES_TRANSACTION_CLIENT: 'EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT',
+	POSTGRES_MIGRATIONS_TRANSACTION_POOLER: 'EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER',
 	POSTGRES_NOTIFY_PAYLOAD_NEAR_LIMIT: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT',
 	POSTGRES_NOTIFY_PARSE: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE',
 	POSTGRES_TASKS_STATE_LISTENER: 'EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER',
@@ -329,6 +330,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'pg.Pool opens a fresh connection on the next checkout. The failed operation is not retried by this package.',
 		nextAction: 'The error attribute often says only that the connection terminated; the reason is in the Postgres log. Retry the failed operation if it is safe to, and after a drop during COMMIT check first whether it took effect.',
 		sources: ['src/shared/pg-tx.js'], anchor: 'extensions-err-postgres-transaction-client'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_MIGRATIONS_TRANSACTION_POOLER,
+		event: 'postgres.migrations.transaction-pooler', component: 'runtime.postgres.migrations', severity: 'warn',
+		problemPrefix: 'Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.',
+		cause: 'migrate() or autoMigrate was called with a client whose connection settings indicate a transaction-pooling proxy (such as port 6432 or 6543, pgbouncer=true, a Supabase or Neon pooler host, or preparedStatements: false). The indicator attribute names the signal detected without exposing credentials or hostnames.',
+		consequence: 'A transaction-pooling proxy can return the backend connection between statements, stranding the session advisory lock on one backend while DDL runs unlocked on another and causing later migrate() calls to fail with lock timeout 55P03.',
+		automaticRecovery: 'None; this is a deployment topology issue. migrate() attempts an explicit pg_advisory_unlock before discarding the connection, but a transaction pooler can route that unlock to a different backend.',
+		nextAction: 'Run migrate() once during deployment through a direct or session-pooled PostgreSQL connection, and set autoMigrate: false on runtime stores that connect through a transaction pooler.',
+		sources: ['src/postgres/migrations.js'], anchor: 'extensions-err-postgres-migrations-transaction-pooler'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_PAYLOAD_NEAR_LIMIT,

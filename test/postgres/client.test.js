@@ -7,7 +7,16 @@ vi.mock('pg', () => {
 		this.end = vi.fn(() => Promise.resolve());
 		this.on = vi.fn();
 	});
-	return { default: { Pool: MockPool } };
+	const MockClient = vi.fn(function () {
+		this.connect = vi.fn(() => Promise.resolve());
+		this.query = vi.fn(() => Promise.resolve({ rows: [], rowCount: 0 }));
+		this._rawQuery = this.query;
+		this.end = vi.fn(() => Promise.resolve());
+		this.on = vi.fn();
+		this.once = vi.fn();
+		this.removeListener = vi.fn();
+	});
+	return { default: { Pool: MockPool, Client: MockClient } };
 });
 
 const { createPgClient } = await import('../../src/postgres/index.js');
@@ -144,5 +153,23 @@ describe('createPgClient', () => {
 			name: 'Error', code: 'ECONNRESET', message: '[object Object]'
 		});
 		errSpy.mockRestore();
+	});
+
+	it('strips prepared statement names on standalone createClient() connections when preparedStatements is false', async () => {
+		const pgClient = createPgClient({
+			connectionString: 'postgres://localhost/test',
+			autoShutdown: false,
+			preparedStatements: false
+		});
+		expect(pgClient.preparedStatements).toBe(false);
+		const standalone = pgClient.createClient();
+		const cfg = Object.freeze({ name: 'standalone_stmt', text: 'SELECT $1', values: [7] });
+		await standalone.query(cfg);
+		expect(standalone._rawQuery).toHaveBeenCalledTimes(1);
+		const passed = standalone._rawQuery.mock.calls[0][0];
+		expect(passed).toEqual({ text: 'SELECT $1', values: [7] });
+		expect('name' in passed).toBe(false);
+		expect(cfg.name).toBe('standalone_stmt');
+		await pgClient.end();
 	});
 });

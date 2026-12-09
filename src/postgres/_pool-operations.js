@@ -6,7 +6,24 @@ import { monotonicNow } from '../shared/runtime.js';
 const poolCollectors = new WeakMap();
 const durationBuckets = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
 
-export function createPoolOperations(pool, maxInFlight, metrics, redactError) {
+/**
+ * Shallow-clone a pg query config object without its prepared-statement `name`.
+ * Strings, nullish inputs, submittables (pg-cursor, pg-query-stream), and
+ * configs without `name` are returned untouched without mutating the input.
+ *
+ * @template T
+ * @param {T} queryConfig
+ * @returns {T}
+ */
+export function stripPreparedName(queryConfig) {
+	if (!queryConfig || typeof queryConfig !== 'object' || typeof queryConfig.submit === 'function' || !('name' in queryConfig)) {
+		return queryConfig;
+	}
+	const { name: _drop, ...rest } = queryConfig;
+	return /** @type {T} */ (rest);
+}
+
+export function createPoolOperations(pool, maxInFlight, metrics, redactError, preparedStatements = true) {
 	let inFlight = 0;
 	const active = metrics?.gauge('postgres_operations_in_flight', 'Unsettled PostgreSQL wrapper operations', ['operation']);
 	const duration = metrics?.histogram('postgres_operation_duration_seconds', 'PostgreSQL wrapper operation duration in seconds', ['operation', 'result'], durationBuckets);
@@ -87,19 +104,20 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError) {
 
 	return {
 		query(text, values, options) {
+			const input = preparedStatements ? text : stripPreparedName(text);
 			if (!metrics && options?.signal === undefined) {
 				// pg-pool throws synchronously when it cannot build a client,
 				// for one when the parser refuses the connection string.
 				if (!maxInFlight) {
-					try { return pool.query(text, values).catch(rethrow); }
+					try { return pool.query(input, values).catch(rethrow); }
 					catch (error) { return Promise.reject(redactError(error)); }
 				}
 				if (inFlight >= maxInFlight) return Promise.reject(capacityError('query'));
 				inFlight++;
-				try { return pool.query(text, values).then(settled, failed); }
+				try { return pool.query(input, values).then(settled, failed); }
 				catch (error) { inFlight--; return Promise.reject(redactError(error)); }
 			}
-			return run('query', text, values, options?.signal);
+			return run('query', input, values, options?.signal);
 		},
 		connect(options) {
 			if (!maxInFlight && !metrics && options?.signal === undefined) {

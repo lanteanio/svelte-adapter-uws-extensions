@@ -270,7 +270,7 @@ export function createAlarmStore(client, options = {}) {
 			// range walks the byte-order index; generations sort per topic.
 			const order = `ORDER BY topic COLLATE "C", generation::text COLLATE "C"`;
 			const result = await run(() => client.query(after ? {
-				name: 'alarm_executions_after_' + table,
+				name: 'alarm_exec_after_' + table,
 				text: `SELECT ${EXECUTION_FIELDS} FROM ${executions}
 				       WHERE topic COLLATE "C" >= $1::text AND (topic COLLATE "C" > $1::text OR generation::text COLLATE "C" > $2::text)
 				       ${order} LIMIT $3`,

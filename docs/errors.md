@@ -8,7 +8,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and this document's route.
-- 92 diagnostic events. Each is one canonical line
+- 93 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -44,6 +44,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS](#extensions-err-capability-cookie-metrics) | `capability-cookie.metrics-instrument.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.capability-cookie event=capability-cookie.metrics-instrument.failed severity=error] The capability-cookie metrics instrument threw; further instrument failures are not reported.` |
 | [EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT](#extensions-err-postgres-pool-idle-client) | `postgres.pool.idle-client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.pool.idle-client.failed severity=error] An idle Postgres pool client reported an error.` |
 | [EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT](#extensions-err-postgres-transaction-client) | `postgres.transaction.client.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.transaction.client.failed severity=error] A Postgres connection checked out for a transaction reported an error.` |
+| [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler) | `postgres.migrations.transaction-pooler` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit) | `postgres.notify.payload-near-limit` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.payload-near-limit severity=warn] A Postgres NOTIFY payload is approaching the 8000-byte transport limit.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse) | `postgres.notify.parse.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.parse.failed severity=warn] The application-owned Postgres NOTIFY parser, or the publish of its result, threw.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener) | `postgres.tasks.state-listener.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.state-listener.failed severity=warn] The task state-change listener failed; task execution continues.` |
@@ -140,7 +141,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 92 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 93 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -150,6 +151,7 @@ Indexed events:
 - `capability-cookie.metrics-instrument.failed` - [EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS](#extensions-err-capability-cookie-metrics)
 - `postgres.pool.idle-client.failed` - [EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT](#extensions-err-postgres-pool-idle-client)
 - `postgres.transaction.client.failed` - [EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT](#extensions-err-postgres-transaction-client)
+- `postgres.migrations.transaction-pooler` - [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler)
 - `postgres.notify.payload-near-limit` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit)
 - `postgres.notify.parse.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse)
 - `postgres.tasks.state-listener.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener)
@@ -439,6 +441,18 @@ the stable ID tag on the line):
 - **Next action:** The error attribute often says only that the connection terminated; the reason is in the Postgres log. Retry the failed operation if it is safe to, and after a drop during COMMIT check first whether it took effect.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-transaction-client`
 - **Runtime sources:** [src/shared/pg-tx.js](../src/shared/pg-tx.js)
+
+<a id="extensions-err-postgres-migrations-transaction-pooler"></a>
+## `EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER`
+
+- **Code/event:** `postgres.migrations.transaction-pooler`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.`
+- **Cause:** migrate() or autoMigrate was called with a client whose connection settings indicate a transaction-pooling proxy (such as port 6432 or 6543, pgbouncer=true, a Supabase or Neon pooler host, or preparedStatements: false). The indicator attribute names the signal detected without exposing credentials or hostnames.
+- **Consequence:** A transaction-pooling proxy can return the backend connection between statements, stranding the session advisory lock on one backend while DDL runs unlocked on another and causing later migrate() calls to fail with lock timeout 55P03.
+- **Automatic recovery:** None; this is a deployment topology issue. migrate() attempts an explicit pg_advisory_unlock before discarding the connection, but a transaction pooler can route that unlock to a different backend.
+- **Next action:** Run migrate() once during deployment through a direct or session-pooled PostgreSQL connection, and set autoMigrate: false on runtime stores that connect through a transaction pooler.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-migrations-transaction-pooler`
+- **Runtime sources:** [src/postgres/migrations.js](../src/postgres/migrations.js)
 
 <a id="extensions-err-postgres-notify-payload-near-limit"></a>
 ## `EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT`

@@ -3,9 +3,164 @@ import { schemaFor } from './_schema.js';
 import { schemaExpression } from './_schema-expression.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { defineOptions, option } from '../shared/options.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+
+export const POOLER_INDICATOR = Symbol.for('svti.pg.poolerIndicator');
+
+function indicatorForHostPort(host, port) {
+	const numericPort = typeof port === 'number'
+		? port
+		: typeof port === 'string' && /^\d+$/.test(port) ? Number(port) : NaN;
+	if (numericPort === 6432) return 'port 6432';
+	if (numericPort === 6543) return 'port 6543';
+	if (typeof host === 'string' && host.length > 0) {
+		const lower = host.toLowerCase();
+		if (lower.endsWith('.pooler.supabase.com')) return 'Supabase pooler endpoint';
+		if (lower.includes('-pooler.')) return 'Neon pooler endpoint';
+	}
+	return null;
+}
+
+function parseLibpqPairs(input) {
+	const pairs = new Map();
+	let i = 0;
+	const len = input.length;
+	while (i < len) {
+		while (i < len && /\s/.test(input[i])) i++;
+		if (i >= len) break;
+		const keyStart = i;
+		while (i < len && input[i] !== '=' && !/\s/.test(input[i])) i++;
+		const key = input.slice(keyStart, i).toLowerCase();
+		while (i < len && /\s/.test(input[i])) i++;
+		if (i >= len || input[i] !== '=') {
+			while (i < len && !/\s/.test(input[i])) i++;
+			continue;
+		}
+		i++;
+		while (i < len && /\s/.test(input[i])) i++;
+		let value = '';
+		if (i < len && input[i] === "'") {
+			i++;
+			while (i < len && input[i] !== "'") {
+				if (input[i] === '\\' && i + 1 < len) i++;
+				value += input[i++];
+			}
+			if (i < len && input[i] === "'") i++;
+		} else {
+			const valStart = i;
+			while (i < len && !/\s/.test(input[i])) i++;
+			value = input.slice(valStart, i);
+		}
+		if (key) pairs.set(key, value);
+	}
+	return pairs;
+}
+
+function detectMalformedUrlPooler(connectionString, schemeIndex) {
+	const afterScheme = connectionString.slice(schemeIndex + 3);
+	let beforeQuery = afterScheme;
+	let query = '';
+	const pathQuery = /\/[^?#\s]*\?([^#]*)$/.exec(afterScheme);
+	if (pathQuery) {
+		const qIndex = afterScheme.indexOf('?', pathQuery.index);
+		beforeQuery = afterScheme.slice(0, qIndex);
+		query = pathQuery[1];
+	} else {
+		const lastAt = afterScheme.lastIndexOf('@');
+		const qIndex = afterScheme.indexOf('?', lastAt + 1);
+		if (qIndex !== -1) {
+			beforeQuery = afterScheme.slice(0, qIndex);
+			query = afterScheme.slice(qIndex + 1).split('#')[0];
+		}
+	}
+	if (query) {
+		for (const part of query.split('&')) {
+			const eq = part.indexOf('=');
+			if (eq === -1) continue;
+			const key = part.slice(0, eq).toLowerCase();
+			const value = part.slice(eq + 1).toLowerCase();
+			if (key === 'pgbouncer' && value === 'true') return 'pgbouncer=true';
+		}
+	}
+	// Strip userinfo up to the last '@' before the path so credentials containing
+	// '@', ':', '?', '#', or '-pooler.' never trigger a false positive.
+	const lastAt = beforeQuery.lastIndexOf('@');
+	const afterUserInfo = lastAt === -1 ? beforeQuery : beforeQuery.slice(lastAt + 1);
+	const slashIndex = afterUserInfo.indexOf('/');
+	const hostPort = (slashIndex === -1 ? afterUserInfo : afterUserInfo.slice(0, slashIndex)).split('#')[0];
+	if (hostPort.startsWith('[')) {
+		const match = /^\[([^\]]+)\](?::(\d+))?$/.exec(hostPort);
+		return match ? indicatorForHostPort(match[1], match[2]) : null;
+	}
+	const colonIndex = hostPort.lastIndexOf(':');
+	if (colonIndex !== -1 && hostPort.indexOf(':') === colonIndex) {
+		return indicatorForHostPort(hostPort.slice(0, colonIndex), hostPort.slice(colonIndex + 1));
+	}
+	return indicatorForHostPort(hostPort, null);
+}
+
+/**
+ * Inspect connection parameters for indicators of a transaction-pooling proxy
+ * (PgBouncer, Supabase transaction pooler, Neon pooler). Returns a static,
+ * credential-free indicator label or null.
+ *
+ * @param {unknown} connectionString
+ * @param {unknown} [options]
+ * @returns {string | null}
+ */
+export function detectTransactionPooler(connectionString, options) {
+	if (typeof connectionString === 'string' && connectionString.length > 0) {
+		const schemeIndex = connectionString.indexOf('://');
+		if (schemeIndex !== -1) {
+			try {
+				const parsed = new URL(connectionString);
+				for (const [key, value] of parsed.searchParams) {
+					if (key.toLowerCase() === 'pgbouncer' && value.toLowerCase() === 'true') {
+						return 'pgbouncer=true';
+					}
+				}
+				const fromUrl = indicatorForHostPort(parsed.hostname, parsed.port);
+				if (fromUrl) return fromUrl;
+			} catch {
+				const fromMalformed = detectMalformedUrlPooler(connectionString, schemeIndex);
+				if (fromMalformed) return fromMalformed;
+			}
+		} else {
+			// Parse libpq key=value tokens so password values are never inspected.
+			const pairs = parseLibpqPairs(connectionString);
+			if (pairs.get('pgbouncer')?.toLowerCase() === 'true') return 'pgbouncer=true';
+			const hosts = (pairs.get('host') ?? '').split(',');
+			const ports = (pairs.get('port') ?? '').split(',');
+			for (const port of ports) {
+				const match = indicatorForHostPort(null, port.trim());
+				if (match) return match;
+			}
+			for (const host of hosts) {
+				const match = indicatorForHostPort(host.trim(), null);
+				if (match) return match;
+			}
+		}
+	}
+	if (options && typeof options === 'object') {
+		return indicatorForHostPort(options.host, options.port);
+	}
+	return null;
+}
+
+function detectClientTransactionPooler(client) {
+	if (!client || typeof client !== 'object') return null;
+	if (typeof client[POOLER_INDICATOR] === 'string') return client[POOLER_INDICATOR];
+	const poolOpts = client.pool?.options ?? client.options;
+	const fromPool = detectTransactionPooler(poolOpts?.connectionString, poolOpts);
+	if (fromPool) return fromPool;
+	if (client.preparedStatements === false) return 'preparedStatements: false';
+	return null;
+}
 
 const LEDGER = 'svti_schema_migrations';
 const LOCK = "hashtextextended(current_database() || ':' || current_schema() || ':svti_schema_migrations', 0)";
+const warnedPoolerClients = new WeakSet();
 // Migration DDL failures that retrying under the same bounds would repeat
 // after the same full-table work: a statement deadline, or a lock deadline
 // hit by a concurrent index build after the build itself finished (it then
@@ -50,6 +205,13 @@ export async function migrate(client, options) {
 	for (const [name, value] of [['statementTimeoutMs', statementTimeoutMs], ['lockTimeoutMs', lockTimeoutMs]]) {
 		if (!Number.isSafeInteger(value) || value <= 0 || value > 2147482647) throw new TypeError(`postgres migrations: ${name} must be an integer between 1 and 2147482647`);
 	}
+	const poolerIndicator = detectClientTransactionPooler(client);
+	if (poolerIndicator && !warnedPoolerClients.has(client)) {
+		warnedPoolerClients.add(client);
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_MIGRATIONS_TRANSACTION_POOLER, {
+			attributes: { indicator: poolerIndicator, store: schema.store }
+		});
+	}
 	const connection = await client.connect({ signal: AbortSignal.timeout(10000) });
 	let disconnected = null;
 	const onError = error => { disconnected = error; };
@@ -70,13 +232,17 @@ export async function migrate(client, options) {
 		}
 		throw error;
 	});
+	let lockAcquired = false;
 	try {
 		await query("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)", [String(lockTimeoutMs), String(statementTimeoutMs)]);
 		const lockDeadline = monotonicNow() + lockTimeoutMs;
 		while (true) {
 			const remaining = Math.max(1, Math.ceil(lockDeadline - monotonicNow()));
 			const lock = await query(`SELECT pg_try_advisory_lock(${LOCK}) AS acquired`, undefined, Math.min(remaining, statementTimeoutMs + 1000));
-			if (lock.rows[0]?.acquired) break;
+			if (lock.rows[0]?.acquired) {
+				lockAcquired = true;
+				break;
+			}
 			if (monotonicNow() >= lockDeadline) {
 				const error = new Error('postgres migrations: advisory lock deadline exceeded');
 				error.code = '55P03'; throw error;
@@ -125,6 +291,13 @@ export async function migrate(client, options) {
 		}
 		await validateCatalog({ query }, schema);
 	} finally {
+		if (lockAcquired && !disconnected) {
+			try {
+				await connection.query({ text: `SELECT pg_advisory_unlock(${LOCK})`, query_timeout: 5000 });
+			} catch {
+				// Best-effort unlock before discarding the connection.
+			}
+		}
 		// Discard this checkout, including its timeout settings and session lock,
 		// on success or any failure. No session state can leak to runtime queries.
 		connection.release(true);
