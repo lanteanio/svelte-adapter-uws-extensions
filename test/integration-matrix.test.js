@@ -60,10 +60,12 @@ describe('backend images', () => {
 		expect(files.length).toBeGreaterThanOrEqual(5);
 		for (const file of files) {
 			const services = composeServices(file);
+			const base = file === 'docker-compose.cluster-relay.yml' ? composeServices('docker-compose.cluster.yml') : {};
 			for (const [name, service] of Object.entries(services)) {
 				// An override variable may stand in front of the default; the
 				// default itself must still be pinned.
-				const image = /^\$\{[A-Z_]+:-(.+)\}$/.exec(service.image)?.[1] ?? service.image;
+				const configured = service.image ?? base[name]?.image;
+				const image = /^\$\{[A-Z_]+:-(.+)\}$/.exec(configured)?.[1] ?? configured;
 				expect(image, file + ' ' + name).toMatch(digest);
 			}
 		}
