@@ -197,7 +197,7 @@ describe.skipIf(!leadReplay.features?.callerSeq)('caller sequence parity with th
 			return null;
 		}
 		try {
-			expect(leadReplay.features).toEqual({ callerSeq: true });
+			expect(leadReplay.features).toEqual({ callerSeq: true, publishOutcome: true });
 			for (const entry of [redisReplay, pgReplay]) {
 				expect(entry.features).toEqual(leadReplay.features);
 				expect(Object.isFrozen(entry.features)).toBe(true);

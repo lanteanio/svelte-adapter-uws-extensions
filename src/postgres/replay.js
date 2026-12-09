@@ -53,6 +53,7 @@ import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
+import { replayPublishMethods, reportedFanout, storageOutcome, rejectedStatement } from '../shared/replay-outcome.js';
 export { features } from '../shared/replay-sequence.js';
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
@@ -612,10 +613,11 @@ export function createReplay(client, options = {}) {
 				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
 				values: [topics, cutoffs, epochs]
 			});
-		} catch {
+		} catch (error) {
 			// Non-fatal: the next successful publish re-trims with a
 			// higher cutoff. With cleanupInterval: 0, persistent trim
 			// failures cause unbounded growth.
+			return { error };
 		}
 	}
 
@@ -634,8 +636,9 @@ export function createReplay(client, options = {}) {
 				    WHERE topic = $1 AND EXISTS (SELECT 1 FROM removed)`,
 				values: [topic, maxSize]
 			});
-		} catch {
+		} catch (error) {
 			// A later publish or cleanup retries the count-based trim.
+			return { error };
 		}
 	}
 
@@ -651,8 +654,9 @@ export function createReplay(client, options = {}) {
 			});
 			for (const row of res.rows) epochCache.delete(row.topic);
 			if (res.rows.length > 0) mEvictions?.inc(res.rows.length);
-		} catch {
+		} catch (error) {
 			// Non-fatal; see above.
+			return { error };
 		}
 	}
 
@@ -673,7 +677,7 @@ export function createReplay(client, options = {}) {
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
-		async publish(platform, topic, event, data, options) {
+		...replayPublishMethods(async (platform, topic, event, data, options, detailed) => {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);
 			// Serialize and size-check before the storage try-block. Caller-input
@@ -684,6 +688,7 @@ export function createReplay(client, options = {}) {
 				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
 			}
 			let res;
+			let submitted = false;
 			try {
 				res = await withBreaker(b, async () => {
 					await ensureTable();
@@ -691,6 +696,7 @@ export function createReplay(client, options = {}) {
 					// stamps its last use; only a new topic reaches the INSERT,
 					// so the drawn epoch ($5) is stored only when a seq space starts.
 					// ON CONFLICT covers a concurrent first publish of the topic.
+					submitted = true;
 					return publishQuery({
 						name: 'replay_publish_' + table,
 						text: `WITH bumped AS (
@@ -722,15 +728,22 @@ export function createReplay(client, options = {}) {
 					});
 				});
 			} catch (err) {
+				if (detailed) {
+					const rejected = !submitted || rejectedStatement(err);
+					if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
+				}
 				if (localFanoutOnStorageFailure) {
 					mStorageFallbacks?.inc(topicLabels(mt(topic)));
 					warnStorageFallbackOnce(platform, err);
+					if (detailed) return reportedFanout(platform, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 					return platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			if (detailed && !res?.rows?.[0]) return storageOutcome(new Error('Missing PostgreSQL replay publish acknowledgement'), false);
 			if (res.rows[0].refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], given);
-			const seq = parseInt(res.rows[0].seq, 10);
+			const seq = detailed ? Number(res.rows[0].seq) : parseInt(res.rows[0].seq, 10);
+			if (detailed && (!Number.isSafeInteger(seq) || seq < 1)) return storageOutcome(new Error('Invalid PostgreSQL replay publish acknowledgement'), false);
 			// Cache the epoch the CTE returned so cachedEpoch is fresh for the
 			// synchronous ack carrier without a follow-up read. A new topic takes
 			// the next generation; an existing one carries its epoch forward.
@@ -744,19 +757,22 @@ export function createReplay(client, options = {}) {
 			// like the degraded local-fanout fallback above, goes out with seq: false:
 			// a local counter value in this topic's seq space could move a client's
 			// watermark past rows the table still holds.
+			const delivery = Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, res.rows[0].epoch) : UNSEQUENCED_PUBLISH;
+			let result, eviction, trim;
 			try {
-				return Number.isInteger(seq) && seq >= 1
-					? platform.publish(topic, event, data, numberedReplayOptions(seq, res.rows[0].epoch))
-					: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
+				result = detailed ? await reportedFanout(platform, topic, event, data, delivery, seq) : platform.publish(topic, event, data, delivery);
 			} finally {
-				if (res.rows[0].created === true) await enforceMaxTopics();
-				if (given !== undefined) {
-					await trimCallerTopic(topic);
-				} else if (seq > maxSize) {
-					await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
-				}
+				if (res.rows[0].created === true) eviction = await enforceMaxTopics();
+				if (given !== undefined) trim = await trimCallerTopic(topic);
+				else if (seq > maxSize) trim = await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
 			}
-		},
+			if (detailed && (trim || eviction)) {
+				const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
+				const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Replay fan-out or retention failed');
+				return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq, error };
+			}
+			return result;
+		}),
 
 		async publishBatch(platform, messages) {
 			if (!Array.isArray(messages)) {

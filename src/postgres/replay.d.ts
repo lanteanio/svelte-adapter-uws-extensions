@@ -1,3 +1,5 @@
+import type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
+export type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
 import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 import type { Platform } from 'svelte-adapter-uws';
 import type { PgClient } from './index.js';
@@ -5,7 +7,7 @@ import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
 /** Sequence authorities supported by this replay entry. */
-export declare const features: Readonly<{ callerSeq: true }>;
+export declare const features: Readonly<{ callerSeq: true; publishOutcome: true }>;
 export interface ReplayPublishOptions {
 	/** A positive safe integer or bigint no larger than 9007199254740991n. Omit to use the store counter. */
 	seq?: number | bigint;
@@ -170,6 +172,8 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
 	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<boolean>;
+	/** Report storage, retention and live delivery independently. Caller-input refusals still reject. */
+	publishOutcome(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<ReplayPublishOutcome>;
 
 	/**
 	 * Publish a burst of messages (one or more topics) through the buffer in a

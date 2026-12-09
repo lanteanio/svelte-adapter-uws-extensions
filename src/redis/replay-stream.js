@@ -28,6 +28,7 @@ import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, creat
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
 import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
+import { replayPublishMethods, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -211,7 +212,7 @@ return {0, seq, epochText}
  * restarted numbering. A stale stream left in the slot is dropped first; its
  * top id would otherwise refuse the restarted ids.
  */
-const PUBLISH_SCRIPT = `
+const WRITE_EVENT = `
 pcall(redis.replicate_commands)
 local seqKey = KEYS[1]
 local bufKey = KEYS[2]
@@ -261,7 +262,8 @@ else
   redis.call('xadd', bufKey, 'MAXLEN', '=', maxSize, id, 'v', '1', 'event', event, 'data', data)
 end
 
-local serverTime = redis.call('time')
+`;
+const RETAIN_EVENT = `local serverTime = redis.call('time')
 redis.call('set', usedKey, tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000))
 if ttl > 0 then
   redis.call('expire', seqKey, ttl)
@@ -272,6 +274,17 @@ if ttl > 0 then
 end
 
 return {seqNum, redis.call('get', epochKey) or '0'}
+`;
+const PUBLISH_SCRIPT = WRITE_EVENT + RETAIN_EVENT;
+const REPORT_PUBLISH_SCRIPT = WRITE_EVENT + `
+local function maintain()
+${RETAIN_EVENT}
+end
+local ok, result = pcall(maintain)
+if ok then return result end
+-- The append already completed inside this atomic script. No live frame has
+-- been sent. Preserve this distinction even when a retention command fails.
+return {seqNum, '0', 'retention', tostring(result)}
 `;
 
 function fieldsToObject(arr) {
@@ -560,7 +573,7 @@ export function createStreamReplay(client, options = {}) {
 			return { seq, isDuplicate: false };
 		},
 
-		async publish(platform, topic, event, data, options) {
+		...replayPublishMethods(async (platform, topic, event, data, options, detailed) => {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);
 			const seqArg = given === undefined ? '' : String(given);
@@ -584,6 +597,8 @@ export function createStreamReplay(client, options = {}) {
 			}
 
 			let seq;
+			let reserving = false;
+			const script = detailed ? REPORT_PUBLISH_SCRIPT : PUBLISH_SCRIPT;
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
@@ -592,27 +607,34 @@ export function createStreamReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq);
+					replication = await writer.run(b, script, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq);
 					seq = replication.reply;
 					if (seq === -1) {
+						reserving = true;
 						await topics.reserve(topic);
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq);
+						reserving = false;
+						replication = await writer.run(b, script, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq);
 						seq = replication.reply;
 					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0, seqArg)
+						evalCached(redis, script, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0, seqArg)
 					);
 					if (seq === -1) {
+						reserving = true;
 						await topics.reserve(topic);
+						reserving = false;
 						const epoch = topics.drawEpoch();
 						seq = await withBreaker(b, () =>
-							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch, seqArg)
+							evalCached(redis, script, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch, seqArg)
 						);
 					}
 				}
 			} catch (err) {
-				if (err?.code === REPLICATION_CAPACITY) throw err;
+				if (detailed) {
+					const rejected = reserving || err?.code === 'CIRCUIT_BROKEN' || err?.code === REPLICATION_CAPACITY;
+					if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
+				} else if (err?.code === REPLICATION_CAPACITY) throw err;
 				if (localFanoutOnStorageFailure) {
 					mStorageFallbacks?.inc({ topic: mt(topic) });
 					if (!warnedStorageFallback) {
@@ -624,10 +646,12 @@ export function createStreamReplay(client, options = {}) {
 							attributes: platform?.requestId ? { requestId: platform.requestId } : null
 						});
 					}
+					if (detailed) return reportedFanout(platform, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 					return platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			const retentionError = detailed && Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
 			if (epoch != null) epochCache.set(topic, Number(epoch));
@@ -636,15 +660,23 @@ export function createStreamReplay(client, options = {}) {
 			// The WAIT behind the write that stored the entry; its failure is
 			// thrown as it is, outside the storage fallback above (see the
 			// sorted-set replay).
-			if (replication !== null) writer.confirm(replication, mReplications, mReplicationTimeouts);
+			if (replication !== null) {
+				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
+				catch (error) {
+					if (!detailed) throw error;
+					return { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error };
+				}
+			}
+			if (retentionError) return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
 
 			// Thread the authoritative stream seq onto the live frame; a frame without
 			// one, like the degraded local-fanout fallback above, goes out with
 			// seq: false (see the sorted-set replay for why).
-			return Number.isInteger(seq) && seq >= 1
-				? platform.publish(topic, event, data, numberedReplayOptions(seq, epoch))
-				: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
-		},
+			const delivery = Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, epoch) : UNSEQUENCED_PUBLISH;
+			if (!detailed) return platform.publish(topic, event, data, delivery);
+			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false);
+			return reportedFanout(platform, topic, event, data, delivery, seq);
+		}),
 
 		async seq(topic) {
 			const val = await withBreaker(b, () => readStamped(topic, 'get', seqKey(topic)));
