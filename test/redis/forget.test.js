@@ -407,10 +407,12 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect((await raw.hgetall('p:__live-room-owner:room1')).o).toBe('u2');
 	});
 
-	it('returns the empty legacy shape for an invalid userId even with redis configured', async () => {
+	it('returns an empty erasure envelope for an empty userId with Redis configured', async () => {
 		await seedOwnerRoom('room1', { o: 'u1', q: 1, 'j:u1': 1, 'n:u1': 1 });
 		const store = createForgetStore({}, { redis });
-		expect(await store.purgeUser(null, '')).toEqual({});
+		expect(await store.purgeUser(null, '')).toEqual({
+			rowsAffected: {}, ownerSuccessions: [], presenceTopics: [], cursorTopics: []
+		});
 		expect((await redis.hgetall('__live-room-owner:room1')).o).toBe('u1');
 	});
 });
