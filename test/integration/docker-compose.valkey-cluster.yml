@@ -6,9 +6,8 @@
 # test client build a natMap translating each node's docker-internal IP back to
 # its host port (clients can't follow MOVED to internal bridge IPs otherwise).
 #
-# Valkey 9.0+ is required to survive the whole mirror suite (the presence
-# HEXPIRE activation gate). The default image is digest-pinned;
-# INTEGRATION_VALKEY_IMAGE qualifies another Valkey release.
+# The matrix sets INTEGRATION_VALKEY_IMAGE to a pinned release and
+# INTEGRATION_SERVER_LINE to select the applicable feature tests.
 
 services:
   valkey-node-0:

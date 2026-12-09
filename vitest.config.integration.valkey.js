@@ -4,13 +4,11 @@ import { defineConfig, configDefaults } from 'vitest/config';
 // (test/integration/redis/**) against a real Valkey server via
 // global-setup-valkey.js. Same suites, swapped backend - the DRY mirror of
 // the cluster-mirror tier. The Postgres suite is independent of the
-// Redis/Valkey choice, so it is not re-run here. Requires Valkey 9.0+ to
-// survive the whole suite (the presence HEXPIRE activation gate).
+// Redis/Valkey choice. Field-TTL tests run on Valkey 9.0 and newer.
 export default defineConfig({
 	test: {
 		include: ['test/integration/redis/**/*.test.js'],
-		// keyslot-parity is cluster-only (compares against CLUSTER KEYSLOT); scope it
-		// out of the standalone Valkey tier (not skip it) so this suite is zero-skip.
+		// The cluster tier compares the hash function with CLUSTER KEYSLOT.
 		exclude: [...configDefaults.exclude, 'test/integration/redis-cluster/**', 'test/integration/redis/keyslot-parity.test.js'],
 		globalSetup: ['./test/integration/global-setup-valkey.js'],
 		fileParallelism: false,

@@ -397,10 +397,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			await r.publishIdempotent(platform, 'chat', 'created', { id: 1 }, {
 				producerId: 'p1', requestId: 'r1'
 			});
-			// Redis 7.4+ / Valkey 9.0+ - the integration floor, proven by the
-			// presence HEXPIRE activation gate running in this same tier - carries
-			// the TTL on the requestId FIELD so an abandoned dedup entry self-expires
-			// individually instead of the whole hash's TTL sliding forever.
+			// Redis 7.4+ and Valkey 9.0+ expire each requestId field independently.
 			const idmpKey = client.key('replay:idmp:p1:{chat}');
 			const [fieldTtlMs] = await client.redis.hpttl(idmpKey, 'FIELDS', 1, 'r1');
 			expect(fieldTtlMs).toBeGreaterThan(0);

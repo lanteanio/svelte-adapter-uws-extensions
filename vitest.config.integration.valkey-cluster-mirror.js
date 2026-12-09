@@ -7,7 +7,7 @@ const report = process.env.INTEGRATION_CLUSTER_MIRROR_REPORT;
 // the cluster backend (INTEGRATION_BACKEND=cluster, set by the global-setup).
 // The Valkey analogue of vitest.config.integration.cluster-mirror.js - it
 // completes the backend matrix (Redis solo, Valkey solo, Redis cluster, Valkey
-// cluster). Requires Valkey 9.0+ to survive the whole suite (presence HEXPIRE).
+// cluster). Field-TTL tests run on Valkey 9.0 and newer.
 export default defineConfig({
 	test: {
 		include: ['test/integration/redis/**/*.test.js'],
