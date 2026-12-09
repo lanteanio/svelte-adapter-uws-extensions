@@ -60,8 +60,10 @@ it('the smoke asserts shared cursor delivery and removal through the public trac
 });
 
 it('a missing Docker executable fails the default smoke without claiming real coverage', () => {
+	const env = { ...process.env, PATH: '', Path: '' };
+	delete env.SMOKE_REDIS_URL;
 	const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/smoke.js', import.meta.url))], {
-		encoding: 'utf8', timeout: 10_000, env: { ...process.env, PATH: '', Path: '' }
+		encoding: 'utf8', timeout: 10_000, env
 	});
 	expect(result.status).toBe(1);
 	expect(result.stdout).toContain('PASS mock Redis');
