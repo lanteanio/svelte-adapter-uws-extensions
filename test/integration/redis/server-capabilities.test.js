@@ -36,7 +36,7 @@ it.runIf(!hashFieldTtl)('refuses distributed presence before writing any presenc
 
 it.runIf(!shardedPubsub)('refuses sharded pubsub and function libraries below their server floor', async () => {
 	const bus = createShardedBus(client);
-	try { await expect(bus.activate(mockPlatform())).rejects.toThrow(/requires Redis 7 or newer/); }
+	try { await expect(bus.activate(mockPlatform())).rejects.toMatchObject({ code: 'SHARDED_REDIS_VERSION_UNSUPPORTED', message: expect.stringMatching(/requires Redis 7 or newer/) }); }
 	finally { await bus.deactivate(); }
 	const library = createFunctionLibrary(client, "#!lua name=capability_test\nredis.register_function('capability_echo', function() return 1 end)");
 	await expect(library.load()).rejects.toThrow(/requires Redis 7 or newer/);

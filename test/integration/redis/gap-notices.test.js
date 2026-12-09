@@ -10,6 +10,7 @@
  * delivery must work again afterwards.
  */
 import { afterEach, expect, it } from 'vitest';
+import { supportedBus } from '../helpers/capabilities.js';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -26,7 +27,7 @@ afterEach(async () => {
 for (const [name, factory, source] of [
 	['pub/sub', createPubSubBus, 'redis-pubsub'],
 	['sharded', createShardedBus, 'redis-sharded-pubsub']
-]) {
+].filter(supportedBus)) {
 	it(`${name} bus gives a subscribed client the gap notice after its subscriber connection was killed`, async () => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');

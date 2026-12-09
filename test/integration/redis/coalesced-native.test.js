@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
@@ -67,7 +68,7 @@ function framesFor(client, topic, event) {
 	return client.frames.filter(frame => frame.topic === topic && frame.event === event);
 }
 
-for (const mode of ['classic', 'sharded']) describe(`${mode} coalesced relay over Redis and native WebSockets`, () => {
+for (const mode of (shardedPubsub ? ['classic', 'sharded'] : ['classic'])) describe(`${mode} coalesced relay over Redis and native WebSockets`, () => {
 	it('returns true, avoids local delivery, and delivers only the latest value after receiver backpressure drains', async () => {
 		const identity = randomUUID();
 		const topic = 'coalesced-' + identity;

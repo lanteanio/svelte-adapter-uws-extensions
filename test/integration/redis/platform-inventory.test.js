@@ -3,13 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { PLATFORM_MEMBERS, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { createBackendClient } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { PROVIDED_ANYWAY } from '../../helpers/wrap-surface.js';
 
 describe('published Platform capabilities through native Redis wrappers', () => {
-	it.each(['classic', 'sharded'])('preserves native %s capabilities and remote delivery', async kind => {
+	it.each(shardedPubsub ? ['classic', 'sharded'] : ['classic'])('preserves native %s capabilities and remote delivery', async kind => {
 		const client = createBackendClient({ keyPrefix: 'inttest-platform-inventory:' });
 		const channel = 'platform_' + randomUUID();
 		const topic = 'application';

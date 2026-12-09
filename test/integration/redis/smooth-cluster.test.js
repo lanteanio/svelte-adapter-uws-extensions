@@ -13,6 +13,7 @@
  * test/redis/smooth-cluster.test.js stays the exhaustive behavior surface.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { shardedPubsub } from '../helpers/capabilities.js';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createSmoothCluster } from '../../../src/redis/smooth-cluster.js';
 
@@ -109,7 +110,17 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		});
 	}
 
-	it.each([undefined, 'publish'])('routes room and inbox frames in fence order with shard mode %s', async (shardedRooms) => {
+	it.runIf(!shardedPubsub)('refuses ownership when the server cannot subscribe to a sharded room', async () => {
+		const room = '__smooth:unsupported-shard';
+		for (const shardedRooms of ['receive', 'publish']) {
+			const coordinator = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms }));
+			coordinator.onMessage({});
+			await expect(coordinator.acquireOwner(room)).rejects.toThrow(/unknown command .*ssubscribe/i);
+			expect(await coordinator.currentOwner(room)).toBeNull();
+		}
+	});
+
+	it.each(shardedPubsub ? [undefined, 'publish'] : [undefined])('routes room and inbox frames in fence order with shard mode %s', async (shardedRooms) => {
 		const room = '__smooth:routed';
 		const a = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms }));
 		const b = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms: shardedRooms && 'receive' }));
