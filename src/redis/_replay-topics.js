@@ -43,7 +43,7 @@ import { scanNodes } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
-import { now, randomUuid, randomU32, setTimer, clearTimer } from '../shared/runtime.js';
+import { monotonicNow, randomUuid, randomU32, setTimer, clearTimer } from '../shared/runtime.js';
 import { describeValue } from '../shared/options.js';
 
 /** Registry entries checked per eviction round. */
@@ -486,8 +486,8 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	let seedTriedAt = -Infinity;
 	function kickSeed() {
 		if (seedRun) return seedRun;
-		if (now() - seedTriedAt < SEED_RETRY_MS) return Promise.resolve();
-		seedTriedAt = now();
+		if (monotonicNow() - seedTriedAt < SEED_RETRY_MS) return Promise.resolve();
+		seedTriedAt = monotonicNow();
 		seedRun = withBreaker(b, runSeed).catch(() => {}).finally(() => { seedRun = null; });
 		return seedRun;
 	}
@@ -613,7 +613,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 * @returns {boolean}
 	 */
 	function readStampDue(topic) {
-		const at = now();
+		const at = monotonicNow();
 		const last = readStamps.get(topic);
 		if (last !== undefined && at - last < REPLAY_READ_USE_INTERVAL_MS) return false;
 		readStamps.set(topic, at);

@@ -334,14 +334,12 @@ describe('createLocalUpgradeBucket', () => {
 	});
 
 	it('holds a sub-second ban for its full length, across a refill', async () => {
-		// Exact time and a cached now() that lags it, refreshing every 1010 ms.
-		// The minute window runs on the cached clock: it refills once that
-		// reaches 60000 ms, at the refresh at 60600 ms.
+		// The last request of the first window bans this IP past the refill.
 		const clock = installSteppedClock({ captureIntervals: false });
 		const bucket = createLocalUpgradeBucket({ perMinute: 1, blockDuration: 500 });
 		expect(await bucket.admit('ip')).toBe(true);
-		clock.advance(60200);
-		expect(await bucket.admit('ip')).toBe(false); // banned until 60700
+		clock.advance(59900);
+		expect(await bucket.admit('ip')).toBe(false); // banned until 60400
 		clock.advance(400);
 		expect(await bucket.admit('ip')).toBe(false); // refilled, still banned
 		clock.advance(99);

@@ -36,7 +36,7 @@ import { needsClusterTag } from '../shared/cluster.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
-import { wallEpoch, randomBytes } from '../shared/runtime.js';
+import { monotonicNow, randomBytes } from '../shared/runtime.js';
 import { createEmergencyScaleReader, createEmergencyScaleOps } from './emergency-scale.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -481,7 +481,7 @@ export function createCompositeRateLimit(client, options) {
 	const floorBuckets = floorOpt === true ? new Map(dimList.map((d) => [d.name, createFloorBuckets(FLOOR_MAX_ENTRIES)])) : null;
 	let warnedStorageFloor = false;
 	function consumeFloorComposite(keys, cost) {
-		const nowMs = wallEpoch();
+		const nowMs = monotonicNow();
 		const scale = emergencyScale.current();
 		const states = [];
 		let tripped = 0;
@@ -541,7 +541,7 @@ export function createCompositeRateLimit(client, options) {
 	// store outage, computed on a rolled snapshot WITHOUT mutating, creating, or
 	// banning any in-process bucket.
 	function peekFloorComposite(keys, cost) {
-		const nowMs = wallEpoch();
+		const nowMs = monotonicNow();
 		const scale = emergencyScale.current();
 		const states = [];
 		let tripped = 0;

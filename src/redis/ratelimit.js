@@ -16,7 +16,7 @@ import { scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
-import { wallEpoch, randomBytes } from '../shared/runtime.js';
+import { monotonicNow, randomBytes } from '../shared/runtime.js';
 import {
 	CONSUME_SCRIPT,
 	PEEK_SCRIPT,
@@ -79,7 +79,7 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 	}
 	return {
 		consume(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			let entry = buckets.get(key);
 			if (entry === undefined) {
@@ -110,7 +110,7 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 			return { allowed: false, remaining: Math.max(0, entry.points), resetMs: entry.resetAt - nowMs };
 		},
 		peek(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			const stored = buckets.get(key);
 			let points, resetAt, bannedUntil;
@@ -142,7 +142,7 @@ function createWindowFloor(maxPoints, interval, blockDuration, getScale) {
 /**
  * In-process sliding-window-counter floor mirroring SLIDING_SCRIPT. Same
  * effective-budget math and window roll as the Lua, evaluated on the exact
- * wall-clock seam.
+ * monotonic clock.
  *
  * @param {number} maxPoints
  * @param {number} interval
@@ -158,7 +158,7 @@ function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
 	}
 	return {
 		consume(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			const stored = buckets.get(key);
 			let curr, prev, windowStart, bannedUntil;
@@ -200,7 +200,7 @@ function createSlidingFloor(maxPoints, interval, blockDuration, getScale) {
 			return { allowed: false, remaining: Math.max(0, Math.floor(effMax - weighted)), resetMs };
 		},
 		peek(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			const stored = buckets.get(key);
 			let curr, prev, windowStart, bannedUntil;
@@ -255,7 +255,7 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 	}
 	return {
 		consume(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			const emission = interval / effMax;
 			const burst = interval;
@@ -288,7 +288,7 @@ function createGcraFloor(maxPoints, interval, blockDuration, getScale) {
 			return { allowed: false, remaining: Math.max(0, Math.floor((nowMs - (tatEff - burst)) / emission)), resetMs: Math.ceil(allowAt - nowMs) };
 		},
 		peek(key, cost) {
-			const nowMs = wallEpoch();
+			const nowMs = monotonicNow();
 			const effMax = effMaxNow();
 			const emission = interval / effMax;
 			const burst = interval;

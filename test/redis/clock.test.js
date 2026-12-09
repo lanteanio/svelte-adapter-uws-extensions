@@ -21,8 +21,8 @@ function timeReplyFor(epochMs) {
 
 // Pin the local wall clock through the runtime seam, so every source skew is
 // exactly (localMs - sourceMs). Returns a repin function for clamp tests.
-function pinLocalClock(localMs) {
-	setRuntimeEnv({ clock: { wallEpoch: () => localMs } }, { force: true });
+function pinLocalClock(localMs, elapsedMs = localMs) {
+	setRuntimeEnv({ clock: { wallEpoch: () => localMs, monotonic: () => elapsedMs } }, { force: true });
 }
 
 // An NTP source pinned to a fixed epoch (or throwing when handed an Error).
@@ -277,9 +277,11 @@ describe('cluster clock - leader stamping', () => {
 		await clock.stop();
 		expect(clock.stamp()).toBe(LOCAL_MS + 200); // fresh cache
 
-		// The cached offset outlives its freshness bound: fall back.
-		pinLocalClock(LOCAL_MS + 5_000);
-		expect(clock.stamp()).toBe(LOCAL_MS + 5_000 - 300);
+		// Moving the wall clock forward does not expire a fresh offset.
+		pinLocalClock(LOCAL_MS + 5_000, LOCAL_MS + 100);
+		expect(clock.stamp()).toBe(LOCAL_MS + 5_000 + 200);
+		pinLocalClock(LOCAL_MS + 6_000, LOCAL_MS + 1_001);
+		expect(clock.stamp()).toBe(LOCAL_MS + 6_000 - 300);
 	});
 
 	it('without a leader option stamp() equals consistent()', async () => {

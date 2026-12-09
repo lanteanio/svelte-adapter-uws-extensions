@@ -399,19 +399,19 @@ export function createPresence(client, options = {}) {
 				// never reads as a network event. Hold timing runs on the
 				// wall clock (the operator-facing axis the hold window is
 				// specified in), not the tick-latency monotonic read.
-				const nowWall = wallEpoch();
+				const heldNow = monotonicNow();
 				if (!spActive
 					&& total >= selfPreservation.minPopulation
 					&& fresh.length / total >= selfPreservation.threshold) {
 					spActive = true;
-					spSince = nowWall;
+					spSince = wallEpoch();
 					mSelfPreserveActivations?.inc();
 					try { selfPreservation.onChange?.(true, { held: fresh.length, total }); } catch { /* app hook must not break the tick */ }
 				}
 				if (spActive) {
-					for (const ws of fresh) spHeld.set(ws, nowWall);
+					for (const ws of fresh) spHeld.set(ws, heldNow);
 					for (const [ws, heldAt] of spHeld) {
-						if (nowWall - heldAt >= selfPreservation.holdMaxMs) {
+						if (heldNow - heldAt >= selfPreservation.holdMaxMs) {
 							// The hold window elapsed with no reconnect visible
 							// to us: this one really left. Evict for real without retiring peer holds.
 							spHeld.delete(ws);

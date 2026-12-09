@@ -50,7 +50,8 @@
  * @module svelte-adapter-uws-extensions/redis/topic-broadcast
  */
 
-import { randomBytes, wallEpoch, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -58,11 +59,29 @@ import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { defineOptions, interval, option } from '../shared/options.js';
+import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option } from '../shared/options.js';
 
 /** Relay message kinds (the `k` field on every envelope). */
 const KIND_REQUEST = 'treq';
 const KIND_REPLY = 'trep';
+
+// Each operation reads TIME from the master that owns the presence set.
+const SERVER_NOW = `
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+`;
+const REFRESH_PRESENCE = `
+pcall(redis.replicate_commands)
+${SERVER_NOW}
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]))
+if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[2]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 1
+`;
+const READ_PRESENCE = SERVER_NOW + "return redis.call('ZRANGEBYSCORE', KEYS[1], now - tonumber(ARGV[1]), '+inf')";
+const validateTimeout = interval({ min: 0, exclusiveMin: true });
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_HEARTBEAT_MS = 10000;
@@ -147,7 +166,7 @@ export function createTopicBroadcast(client, options = {}) {
 	// Hash-tagged so ZADD / ZRANGEBYSCORE stay on one slot on a Cluster client.
 	const presenceKey = client.key(keyPrefix + '{topic-broadcast}:instances');
 	const heartbeatMs = positive(options.heartbeat, DEFAULT_HEARTBEAT_MS);
-	const presenceTtlMs = positive(options.presenceTtlMs, heartbeatMs * PRESENCE_TTL_MULT);
+	const presenceTtlMs = Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(positive(options.presenceTtlMs, heartbeatMs * PRESENCE_TTL_MULT)));
 	const defaultTimeoutMs = positive(options.requestTimeoutMs, DEFAULT_TIMEOUT_MS);
 	// `allowSystemTopics` is deliberate here, unlike the data-plane buses.
 	// requestTopic is a SERVER-initiated fan-out and the framework's own
@@ -185,7 +204,7 @@ export function createTopicBroadcast(client, options = {}) {
 
 	/**
 	 * In-flight outbound broadcasts: ref -> { collected, remaining, finish }.
-	 * @type {Map<string, { collected: any[], remaining: Set<string>, finish: () => void }>}
+	 * @type {Map<string, { collected: any[], remaining: Set<string>, received: Set<string>, solePeer: boolean, finish: () => void }>}
 	 */
 	const pending = new Map();
 	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
@@ -232,16 +251,11 @@ export function createTopicBroadcast(client, options = {}) {
 	}
 
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
-	// Scores are exact wall-clock stamps compared across instances. The cached
-	// now() lags by up to about a second, which a short heartbeat or TTL cannot
-	// absorb.
 	async function refreshPresence() {
 		if (destroyed) return;
 		try { guardBreaker(b); } catch { return; }
 		try {
-			await redis.zadd(presenceKey, wallEpoch(), instanceId);
-			// Inclusive cutoff (1ms of TTL slack is immaterial against a multi-second window).
-			await redis.zremrangebyscore(presenceKey, '-inf', wallEpoch() - presenceTtlMs);
+			await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, presenceTtlMs);
 			b?.success();
 		} catch (err) {
 			b?.failure(err);
@@ -257,9 +271,9 @@ export function createTopicBroadcast(client, options = {}) {
 	 * @returns {Promise<string[]>}
 	 */
 	async function liveInstances() {
-		const cutoff = wallEpoch() - presenceTtlMs;
+		try { guardBreaker(b); } catch { return []; }
 		try {
-			const members = await redis.zrangebyscore(presenceKey, cutoff, '+inf');
+			const members = await evalCached(redis, READ_PRESENCE, 1, presenceKey, presenceTtlMs);
 			b?.success();
 			return Array.isArray(members) ? members : [];
 		} catch (err) {
@@ -306,7 +320,7 @@ export function createTopicBroadcast(client, options = {}) {
 		let replies = [];
 		if (handler) {
 			try {
-				const r = await handler(topic, event, data, { timeoutMs: positive(ms, defaultTimeoutMs) });
+				const r = await handler(topic, event, data, { timeoutMs: Math.min(MAX_TIMER_INTERVAL_MS, positive(ms, defaultTimeoutMs)) });
 				if (Array.isArray(r)) replies = r;
 			} catch {
 				// A failed local serve contributes nothing; it never breaks the
@@ -325,12 +339,11 @@ export function createTopicBroadcast(client, options = {}) {
 		if (typeof ref !== 'string') return;
 		if (to !== instanceId) return; // targeted: only the origin collects
 		const slot = pending.get(ref);
-		if (!slot) return; // already settled (timed out) or unknown ref
-		if (Array.isArray(replies)) {
-			for (const item of replies) slot.collected.push(item);
-		}
+		if (!slot || typeof from !== 'string' || !Array.isArray(replies) || slot.received.has(from)) return;
+		slot.received.add(from);
+		for (const item of replies) slot.collected.push(item);
 		mReplies?.inc();
-		if (typeof from === 'string') slot.remaining.delete(from);
+		slot.remaining.delete(from);
 		// Early-complete only when we had a known peer set to drain. In sole-peer
 		// grace mode the grace timer owns completion (remaining started empty, so a
 		// size check would finish on the first straggler and drop later ones).
@@ -383,6 +396,7 @@ export function createTopicBroadcast(client, options = {}) {
 				);
 			}
 			const timeoutMs = positive(opts && opts.timeoutMs, defaultTimeoutMs);
+			validateTimeout('topic-broadcast: timeoutMs', timeoutMs);
 			const ref = randomBytes(12).toString('hex');
 			const request = { i: instanceId, k: KIND_REQUEST, ref, t: topic, e: event, d: data, ms: timeoutMs };
 			const encodedRequest = JSON.stringify(request);
@@ -435,7 +449,7 @@ export function createTopicBroadcast(client, options = {}) {
 			// In sole-peer (grace) mode completion is the grace timer alone: with no
 			// known peer count to drain, an early straggler reply must not finish the
 			// collector, so a second straggler within the window is still gathered.
-			pending.set(ref, { collected, remaining, solePeer, finish: () => finish('complete') });
+			pending.set(ref, { collected, remaining, received: new Set(), solePeer, finish: () => finish('complete') });
 			publish(request, encodedRequest);
 
 			await done;

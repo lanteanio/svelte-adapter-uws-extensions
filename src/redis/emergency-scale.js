@@ -28,7 +28,7 @@
  */
 
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { monotonicNow } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 
 // A namespace no limiter bucket key can produce: principal buckets live under
@@ -120,12 +120,12 @@ export function createEmergencyScaleReader(client, opts) {
 	const legacyKey = client.key(LEGACY_EMERGENCY_KEY);
 	const redis = client.redis;
 	let scale = 1;
-	let lastFetch = 0;
+	let lastFetch = -Infinity;
 	let inflight = false;
 	return {
 		_key: key,
 		current() {
-			const now = wallEpoch();
+			const now = monotonicNow();
 			if (!inflight && now - lastFetch >= refreshMs) {
 				inflight = true;
 				lastFetch = now;

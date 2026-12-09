@@ -30,7 +30,7 @@ import { CONSUME_SCRIPT } from './token-bucket-script.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
-import { now, monotonicNow } from '../shared/runtime.js';
+import { monotonicNow } from '../shared/runtime.js';
 import { createEmergencyScaleReader } from './emergency-scale.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -316,12 +316,12 @@ export function createLocalUpgradeBucket(options) {
 		}
 		// Expiries are lazy. Rotate each still-protected entry to the back
 		// so repeated admissions make progress with bounded work per call.
-		const wall = now(), mono = monotonicNow();
+		const mono = monotonicNow();
 		const probes = Math.min(16, protectedEntries.size);
 		for (let i = 0; i < probes; i++) {
 			const [key, entry] = protectedEntries.entries().next().value;
 			protectedEntries.delete(key);
-			if (entry.resetAt <= wall && entry.bannedUntil <= mono) {
+			if (entry.resetAt <= mono && entry.bannedUntil <= mono) {
 				entries.delete(key);
 				mEvicted?.inc();
 				return true;
@@ -345,19 +345,16 @@ export function createLocalUpgradeBucket(options) {
 				entries.set(key, e);
 			}
 
-			// A ban is timed on the monotonic clock so a sub-second
-			// blockDuration holds for its full length, and it outlasts a
-			// refill, as in the Redis bucket. The minute window tolerates the
-			// cached clock, so an unbanned admit reads only that.
+			// A ban can outlast the refill window. Both measure local elapsed time.
+			const nowTs = monotonicNow();
 			if (e.bannedUntil !== 0) {
-				if (e.bannedUntil > monotonicNow()) {
+				if (e.bannedUntil > nowTs) {
 					mRejected?.inc();
 					return false;
 				}
 				e.bannedUntil = 0;
 			}
 
-			const nowTs = now();
 			// Lazily initialize / refill on a fresh interval.
 			if (e.resetAt === 0 || e.resetAt <= nowTs) {
 				protectedEntries.delete(key);
@@ -378,7 +375,7 @@ export function createLocalUpgradeBucket(options) {
 			}
 
 			if (budget.blockDuration > 0) {
-				e.bannedUntil = monotonicNow() + budget.blockDuration;
+				e.bannedUntil = nowTs + budget.blockDuration;
 			}
 			mRejected?.inc();
 			return false;

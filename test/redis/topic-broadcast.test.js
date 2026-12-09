@@ -71,6 +71,27 @@ describe('redis topic-broadcast coordinator', () => {
 		expect(replies).toEqual(['o', 'r-late']); // remote NOT dropped despite absent presence
 	});
 
+	it('collects only the first reply from a responder during the discovery window', async () => {
+		const origin = make();
+		const peer = make();
+		origin.onRequest(serve([]));
+		peer.onRequest(serve(['remote']));
+		await flush();
+		const key = client.key('{topic-broadcast}:instances');
+		expect(await client.redis.pttl(key)).toBeGreaterThan(0);
+		await client.redis.zrem(key, peer.instanceId);
+		const publish = client.redis.publish.bind(client.redis);
+		client.redis.publish = async (channel, payload) => {
+			if (JSON.parse(payload).k === 'trep') await publish(channel, payload);
+			return publish(channel, payload);
+		};
+		expect(await origin.broadcast('room', 'ping')).toEqual(['remote']);
+	});
+
+	it('refuses a per-call timeout above the supported timer ceiling', async () => {
+		await expect(make().broadcast('room', 'ping', null, { timeoutMs: 2 ** 31 })).rejects.toThrow();
+	});
+
 	it('early-completes once every live instance answers (does not wait out the timeout)', async () => {
 		const origin = make();
 		const remote = make();

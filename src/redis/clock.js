@@ -46,7 +46,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock
  */
 
-import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { monotonicNow, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -377,7 +377,7 @@ export function createClusterClock(client, options = {}) {
 					if (raw != null) {
 						const parsed = JSON.parse(raw);
 						if (parsed && typeof parsed.o === 'number' && Number.isFinite(parsed.o)) {
-							leaderOffset = { o: parsed.o, atMs: wallEpoch() };
+							leaderOffset = { o: parsed.o, atMs: monotonicNow() };
 						}
 					}
 				}
@@ -426,7 +426,7 @@ export function createClusterClock(client, options = {}) {
 		stamp() {
 			if (leader) {
 				if (leader.isLeader()) return clampStamp(fusedRaw());
-				if (leaderOffset !== null && wallEpoch() - leaderOffset.atMs <= leaderTtlMs) {
+				if (leaderOffset !== null && monotonicNow() - leaderOffset.atMs <= leaderTtlMs) {
 					return clampStamp(consistentRaw() + leaderOffset.o);
 				}
 			}
