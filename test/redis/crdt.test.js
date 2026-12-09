@@ -1965,7 +1965,12 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 		const a = createCrdtCluster(client, { maxEnvelopeBytes: 1000 });
 		const b = createCrdtCluster(client, { maxEnvelopeBytes: 1000 });
 		const rb = recorder();
-		b.onMessage(rb.handlers);
+		const update = Promise.withResolvers(), reply = Promise.withResolvers();
+		b.onMessage({
+			...rb.handlers,
+			onUpdate(...args) { rb.handlers.onUpdate(...args); update.resolve(); },
+			onSyncReply(...args) { rb.handlers.onSyncReply(...args); reply.resolve(); }
+		});
 		a.onMessage({});
 		try {
 			await settle();
@@ -1975,11 +1980,13 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			try {
 				a.relayUpdate('dk1', 'doc:big', payload);
 				a.sendSyncReply('dk1', 'doc:big', payload, b.instanceId);
-				await settle();
+				// Resolve directly from delivery; an unrelated Vitest reporting timer also uses Array.from.
+				await Promise.all([update.promise, reply.promise]);
 				expect(spy).not.toHaveBeenCalled();
 			} finally {
 				spy.mockRestore();
 			}
+			await settle();
 			expect(rb.updates).toHaveLength(1);
 			expect(rb.updates[0].bytes).toBeInstanceOf(Uint8Array);
 			expect(rb.updates[0].bytes).toEqual(payload);
