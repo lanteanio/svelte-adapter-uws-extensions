@@ -12,7 +12,7 @@ it.each([false, true])('returns and relays the selected generation (old receipt 
 		const prior = JSON.stringify({ subject: 'subject', activation: '1', state: 'deleted', nonce: 'old', ts: '100' });
 		await client.redis.hset(key, field, value, ERASE_FIELD + field, prior);
 		const erase = (expected, activation) => client.redis.eval(ERASE_SCRIPT, 1, key, field, ERASE_FIELD + field,
-			'subject', expected, prior, 'user', '1', '200', 60, 'cursor:events', JSON.stringify({ payload: { key: field } }), 'new', activation);
+			'subject', expected, prior, 'user', '1', 60, 'cursor:events', JSON.stringify({ payload: { key: field } }), 'new', activation);
 		expect(await erase(value, '1')).toBe(0);
 		expect(await client.redis.hget(key, field)).toBe(value);
 		expect(await client.redis.hget(key, ERASE_FIELD + field)).toBeNull();
@@ -30,7 +30,7 @@ it.each([false, true])('returns and relays the selected generation (old receipt 
 
 		// A retry for an older activation never deletes a live newer-activation incomplete receipt.
 		expect(await client.redis.eval(ERASE_SCRIPT, 1, key, field, ERASE_FIELD + field,
-			'subject', '', incomplete, 'user', '1', '260', 60, 'cursor:events',
+			'subject', '', incomplete, 'user', '1', 60, 'cursor:events',
 			JSON.stringify({ payload: { key: field } }), 'old-retry', '2')).toBe(-1);
 		expect(await client.redis.hget(key, ERASE_FIELD + field)).toBe(incomplete);
 	} finally { await peer.quit(); await client.quit(); }
