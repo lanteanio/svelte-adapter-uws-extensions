@@ -158,8 +158,8 @@ export function createScheduler({
 	// compressing here would cost ~1-2.5 CPU cores per topic at high subscriber
 	// counts. REMOVE stays on the JSON publishBatched path - mass-disconnect OOM
 	// safety has no binary batch equivalent, and a {key} frame saves nothing binary.
-	function emitJoin(topic, key, user, platform, activation) {
-		const payload = { key, user };
+	function emitJoin(topic, key, user, platform, activation, renew) {
+		const payload = renew ? { key, user, renew: true } : { key, user };
 		emit('__cursor:' + topic, EVENTS.JOIN, payload, platform);
 		relay(topic, EVENTS.JOIN, payload, activation);
 	}

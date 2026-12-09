@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
+import { createRenewals } from '../../src/redis/cursor/renewals.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -44,10 +45,141 @@ describe('cursor relay recovery', () => {
 		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 		setRuntimeEnv({ clock: { now: () => Date.now(), monotonic: () => Date.now() } });
 	}
-	const peer = (client, event, payload) => client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'board', event, payload }));
+	const peer = (client, event, payload, activation = undefined) => client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'board', event, payload, activation }));
 	const peerRow = () => JSON.stringify({ user: { id: 'peer' }, data: { x: 7 }, ts: Date.now() });
 	const removedPeer = platform => platform.published.some(frame => frame.event === 'remove' && frame.data.key === 'peer:1');
 
+	it('renews stationary local movers in bounded frames until their close hook runs', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ snapshotIntervalMs: 0 });
+		const publish = vi.spyOn(client.redis, 'publish');
+		const sockets = Array.from({ length: 129 }, (_, n) => mockWs({ id: String(n) }));
+		for (const ws of sockets) cursor.update(ws, 'board', { x: 1 }, platform);
+		await flush();
+		await vi.advanceTimersByTimeAsync(30_000);
+		const rosters = platform.published.filter(frame => frame.event === 'roster');
+		expect(rosters.map(frame => frame.data.length)).toEqual([64, 64, 1]);
+		const members = rosters.flatMap(frame => frame.data);
+		expect(new Set(members.map(member => member.key)).size).toBe(129);
+		expect(members[0]).toEqual({ key: expect.any(String), user: { id: '0' } });
+		const relayed = publish.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(frame => frame.event === 'roster');
+		expect(relayed.map(frame => frame.payload)).toEqual(rosters.map(frame => frame.data));
+		expect(relayed.flatMap(frame => frame.activation)).toEqual(sockets.map((_, n) => n + 1));
+		await cursor.hooks.close(sockets[0], { platform });
+		platform.reset();
+		await vi.advanceTimersByTimeAsync(90_000);
+		const later = platform.published.filter(frame => frame.event === 'roster').flatMap(frame => frame.data);
+		expect(later).toHaveLength(128 * 3);
+		expect(later.some(member => member.key === members[0].key)).toBe(false);
+	});
+
+	it('preserves legacy membership for a projection too large to renew in its UTF-8 room', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ maxEnvelopeBytes: 500, select: user => ({ id: user.id }), snapshotIntervalMs: 0 });
+		const topic = '界'.repeat(90), largeId = 'x'.repeat(170);
+		const publish = vi.spyOn(client.redis, 'publish');
+		cursor.update(mockWs({ id: largeId }), topic, { x: 1 }, platform);
+		cursor.update(mockWs({ id: 'small' }), topic, { x: 2 }, platform);
+		const joins = platform.published.filter(frame => frame.event === 'join').map(frame => frame.data);
+		expect(joins[0]).not.toHaveProperty('renew');
+		expect(joins[1].renew).toBe(true);
+		await flush();
+		const rows = Object.values(await client.redis.hgetall(client.key('cursor:{' + topic + '}'))).map(JSON.parse);
+		expect(rows.find(row => row.user.id === largeId)).not.toHaveProperty('renew');
+		expect(rows.find(row => row.user.id === 'small').renew).toBe(true);
+		await cursor.attach(mockWs({ id: 'watcher' }), topic, platform);
+		expect(platform.sent.filter(frame => frame.event === 'catalog').at(-1).data).toEqual(joins);
+		await vi.advanceTimersByTimeAsync(30_000);
+		const expectedMembers = [{ key: joins[1].key, user: { id: 'small' } }];
+		expect(platform.published.filter(frame => frame.event === 'roster').map(frame => frame.data)).toEqual([expectedMembers]);
+		const messages = publish.mock.calls.map(([, raw]) => raw).filter(raw => JSON.parse(raw).event === 'roster');
+		expect(messages).toHaveLength(1);
+		expect(Buffer.byteLength(messages[0])).toBeLessThanOrEqual(500);
+		expect(JSON.parse(messages[0]).payload).toEqual(expectedMembers);
+	});
+
+	it.each(['removed', 'replaced', 'reactivated'])('rechecks the next member %s between size-limited frame slices', async change => {
+		virtualClock();
+		const room = new Map(), topics = new Map([['room', room]]), frames = [];
+		const renewals = createRenewals(topics, (_topic, members, generations) => frames.push([members, generations]), 64 * 1024, 'owner');
+		const user = 'x'.repeat(9000);
+		expect(renewals.fits('room', 'too-large', 'x'.repeat(16_384), 1)).toBe(false);
+		for (let n = 0; n < 12; n++) room.set(String(n), { user, activation: n + 1, renew: true });
+		try {
+			renewals.start();
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(frames.flatMap(([members]) => members.map(member => member.key))).toEqual(Array.from({ length: 8 }, (_, n) => String(n)));
+			if (change === 'removed') room.delete('8');
+			if (change === 'replaced') room.set('8', { user, activation: 100, renew: true });
+			if (change === 'reactivated') room.get('8').activation = 100;
+			await vi.advanceTimersByTimeAsync(2);
+			expect(frames.flatMap(([members]) => members.map(member => member.key))).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', '9', '10', '11']);
+			await vi.advanceTimersByTimeAsync(30_002);
+			const renewed = frames.flatMap(([members, generations]) => members.map((member, n) => [member.key, generations[n]])).filter(([key]) => key === '8');
+			expect(renewed).toEqual(change === 'removed' ? [] : [['8', 100]]);
+		} finally { renewals.stop(); }
+	});
+
+	it('keeps renewed membership independent of expired positions and rejects outdated join and roster generations', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ ttl: 3 });
+		const watcher = mockWs({ id: 'watcher' });
+		await cursor.attach(watcher, 'board', platform);
+		const member = { key: 'peer:1', user: { id: 'live' } };
+		await peer(client, 'join', { ...member, renew: true }, 2);
+		await peer(client, 'update', { key: member.key, data: { x: 5 } });
+		await vi.advanceTimersByTimeAsync(2000);
+		await peer(client, 'roster', [member], [2]);
+		await vi.advanceTimersByTimeAsync(25_000);
+		platform.reset();
+		await cursor.snapshot(watcher, 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'catalog').at(-1).data).toEqual([{ ...member, renew: true }]);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([]);
+		platform.reset();
+		await peer(client, 'join', { ...member, user: 'stale' }, 1);
+		await peer(client, 'roster', [member], [1]);
+		expect(platform.published.filter(f => f.event === 'join' || f.event === 'roster')).toEqual([]);
+		await peer(client, 'remove', { key: member.key }, 2);
+		await peer(client, 'roster', [member], [2]);
+		await peer(client, 'join', { ...member, renew: true }, 2);
+		expect(platform.published.filter(f => f.event === 'join' || f.event === 'roster')).toEqual([]);
+		await peer(client, 'roster', [member], [3]);
+		expect(platform.published.filter(f => f.event === 'roster').map(f => f.data)).toEqual([[member]]);
+	});
+
+	it('takes positions only from the current activation when the hash and live renewal are out of order', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup();
+		const watcher = mockWs({ id: 'watcher' });
+		await cursor.attach(watcher, 'board', platform);
+		const member = { key: 'peer:1', user: { id: 'live' } };
+		await peer(client, 'roster', [member], [2]);
+		const save = (activation, name) => client.redis.hset(client.key('cursor:{board}'), member.key, JSON.stringify({
+			user: { id: name }, data: { x: activation }, ts: Date.now(), activation, renew: true
+		}));
+		await save(1, 'old');
+		await cursor.snapshot(watcher, 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'catalog').at(-1).data).toEqual([{ ...member, renew: true }]);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([]);
+		platform.reset();
+		await save(3, 'new');
+		await cursor.snapshot(watcher, 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'catalog').at(-1).data).toEqual([{ key: member.key, user: { id: 'new' }, renew: true }]);
+		expect(platform.sent.filter(f => f.event === 'bulk').flatMap(f => f.data)).toEqual([{ key: member.key, data: { x: 3 } }]);
+	});
+
+	it('expires a renewable member after three missed renewals even with a long position TTL', async () => {
+		virtualClock();
+		const { cursor, client, platform } = setup({ ttl: 300 });
+		const watcher = mockWs({ id: 'watcher' });
+		await cursor.attach(watcher, 'board', platform);
+		const member = { key: 'peer:1', user: { id: 'live' } };
+		await peer(client, 'join', { ...member, renew: true }, 2);
+		await client.redis.hset(client.key('cursor:{board}'), member.key, JSON.stringify({ ...member, ts: Date.now(), activation: 2, data: { x: 1 }, renew: true }));
+		await vi.advanceTimersByTimeAsync(90_001);
+		await cursor.snapshot(watcher, 'board', platform);
+		expect(platform.sent.filter(f => f.event === 'catalog').flatMap(f => f.data)).toEqual([]);
+	});
 	it('removes a peer whose departure was lost during the relay gap and excludes it from later snapshots', async () => {
 		virtualClock();
 		const { cursor, client, platform, pause, reconnect } = setup({ snapshotIntervalMs: 20 });
@@ -215,7 +347,7 @@ describe('cursor relay recovery', () => {
 		await flush();
 		await vi.advanceTimersByTimeAsync(21);
 		const rows = Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value));
-		expect(rows).toEqual([{ user: { id: 'local' }, data: { x: 2 }, activation: 1, ts: expect.any(Number) }]);
+		expect(rows).toEqual([{ user: { id: 'local' }, data: { x: 2 }, activation: 1, renew: true, ts: expect.any(Number) }]);
 		expect(publishes.mock.calls.map(([, value]) => JSON.parse(value)).some(frame => frame.event === 'join' && frame.payload.user.id === 'local')).toBe(true);
 	});
 

@@ -63,8 +63,25 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-/** Cursor keys carry a random per-instance prefix on the Redis side. */
-const unkey = (v) => JSON.parse(JSON.stringify(v ?? null).replace(/"[0-9a-f]{16}:/g, '"'));
+// Cursor keys identify connections but their spelling is implementation-specific.
+// Normalize only protocol keys, preserving user projections and position data.
+function cursorKeyAliases() {
+	const aliases = new Map();
+	const entry = item => {
+		if (!item || typeof item.key !== 'string') return item;
+		if (!aliases.has(item.key)) aliases.set(item.key, String(aliases.size + 1));
+		return { ...item, key: aliases.get(item.key) };
+	};
+	return data => Array.isArray(data) ? data.map(entry) : entry(data ?? null);
+}
+
+it('aliases distinct cursor keys consistently across events and preserves application keys', () => {
+	const alias = cursorKeyAliases();
+	const user = { key: 'original-user-key' }, data = { key: 'original-position-key' };
+	expect(alias([{ key: 'first', user }, { key: 'second', data }])).toEqual([{ key: '1', user }, { key: '2', data }]);
+	expect(alias({ key: 'second', user, data })).toEqual({ key: '2', user, data });
+	expect(alias({ key: 'first' })).toEqual({ key: '1' });
+});
 
 /** A client that negotiated the cursor short-id dictionary. */
 const dictionaryClient = {
@@ -77,7 +94,7 @@ const dictionaryClient = {
  * wire frame (encoded through the codec's per-connection state, as the
  * adapter does).
  */
-function recordingPlatform() {
+function recordingPlatform(normalize = value => value) {
 	const platform = mockPlatform();
 	const start = Date.now();
 	for (const list of [platform.published, platform.sent, platform.sentCoalesced]) {
@@ -90,7 +107,7 @@ function recordingPlatform() {
 	const encode = (codec, event, data) => {
 		if (!codec) return;
 		if (!states.has(codec)) states.set(codec, codec.state?.onAttach?.(dictionaryClient) ?? undefined);
-		const bytes = codec.encode(event, unkey(data), states.get(codec));
+		const bytes = codec.encode(event, normalize(data), states.get(codec));
 		platform.encoded.push(bytes == null ? null : Buffer.from(bytes).toString('hex'));
 	};
 	platform.registerWireCodec = () => {};
@@ -264,7 +281,8 @@ const cursorSides = {
 async function cursorUpdates(side, options, { topic = 'room', moves = [{ x: 1, y: 2 }], gap = 0, sockets = 1, checkpoints = [0, 1, 15, 17, 100] } = {}) {
 	const c = side.make(options);
 	created.push(c);
-	const platform = recordingPlatform();
+	const normalize = cursorKeyAliases();
+	const platform = recordingPlatform(normalize);
 	const wss = Array.from({ length: sockets }, (_, i) => mockWs({ id: 'u' + i, name: 'n' + i }));
 	let outcome = 'ok';
 	for (const ws of wss) {
@@ -282,9 +300,9 @@ async function cursorUpdates(side, options, { topic = 'room', moves = [{ x: 1, y
 		seen.push([platform.published.length, platform.sent.length, platform.sentCoalesced.length]);
 	}
 	const frames = [
-		...platform.published.map((p) => ['publish', p.at, p.topic.length, p.event, sorted(unkey(p.data))]),
-		...platform.sent.map((p) => ['send', p.at, p.event, sorted(unkey(p.data))]),
-		...platform.sentCoalesced.map((p) => ['coalesced', p.at, p.event, sorted(unkey(p.data))])
+		...platform.published.map((p) => ['publish', p.at, p.topic.length, p.event, sorted(normalize(p.data))]),
+		...platform.sent.map((p) => ['send', p.at, p.event, sorted(normalize(p.data))]),
+		...platform.sentCoalesced.map((p) => ['coalesced', p.at, p.event, sorted(normalize(p.data))])
 	];
 	return { outcome, seen, codecs: [...new Set(platform.codecs)].sort(), encoded: platform.encoded, frames };
 }

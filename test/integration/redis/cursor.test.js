@@ -78,6 +78,35 @@ describeIntegration('redis cursor (integration)', () => {
 		return t;
 	}
 
+	it('renews stationary movers across workers and omits the closed member from subsequent renewals', async () => {
+		// Advance this tracker's 30 s timer while leaving Redis, sockets and their timeouts on real time.
+		setRuntimeEnv({ timers: { set: (fn, delay, ...args) => setTimeout(fn, delay === 30_000 ? 25 : delay, ...args) } });
+		const options = { throttle: 0, topicThrottle: 0, ttl: 45 };
+		const observer = track(createCursor(client, options)), mover = track(createCursor(client, options));
+		const observerPlatform = mockPlatform();
+		const a = mockWs({ id: 'alice' }), b = mockWs({ id: 'bob' });
+		try {
+			await observer.attach(mockWs({ id: 'watcher' }), 'board', observerPlatform);
+			mover.update(a, 'board', { x: 1 }, platform);
+			mover.update(b, 'board', { x: 2 }, platform);
+			const joins = platform.published.filter(f => f.event === 'join').map(f => f.data);
+			expect(joins.every(member => member.renew === true)).toBe(true);
+			const users = joins.map(({ key, user }) => ({ key, user }));
+			const frames = () => observerPlatform.published.filter(f => f.event === 'roster').map(f => f.data);
+			await waitFor(() => frames().some(batch => batch.length === 2));
+			expect(frames().find(batch => batch.length === 2)).toEqual(users);
+			await mover.hooks.close(a, { platform });
+			await waitFor(() => observerPlatform.published.some(f => f.event === 'remove' && f.data.key === users[0].key));
+			observerPlatform.reset();
+			await waitFor(() => frames().length >= 2);
+			for (const batch of frames()) expect(batch).toEqual([users[1]]);
+		} finally {
+			mover.destroy();
+			observer.destroy();
+			resetRuntimeEnv();
+		}
+	});
+
 	it('keeps a fresh cursor after a delayed single-topic removal on the same connection', async () => {
 		const options = { throttle: 0, topicThrottle: 40, snapshotIntervalMs: 20, binary: false };
 		const mover = track(createCursor(client, options)), observer = track(createCursor(client, options));

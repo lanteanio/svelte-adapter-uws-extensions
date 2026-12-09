@@ -1,3 +1,4 @@
+import { ROSTER_LIFETIME } from './renewals.js';
 import { ERASE_FIELD } from './erase.js';
 import { monotonicNow, setTimer, clearTimer } from '../../shared/runtime.js';
 import { EVENTS } from './events.js';
@@ -11,6 +12,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 	let confirming = false;
 	let disposed = false;
 	let version = 0;
+	let connectionEpoch = 0;
 
 	function confirmLater(minDelay = 1) {
 		if (disposed || confirming || confirmationTimer !== null || provisional.size === 0) return;
@@ -34,18 +36,22 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 	// would drop a cursor that moved a few ms earlier.
 	const ttlMs = cursorTtl * 1000;
 	let timer = null;
+	function fresh(entry, current) {
+		if (entry.removed && entry.activation) return entry.ts >= current - Math.max(ttlMs, ROSTER_LIFETIME);
+		return entry.renew ? entry.confirmedAt >= current - ROSTER_LIFETIME : entry.ts >= current - ttlMs;
+	}
 	function prune() {
 		timer = null;
-		const cutoff = monotonicNow() - ttlMs;
+		const current = monotonicNow();
 		for (const [topic, entries] of live) {
-			for (const [key, entry] of entries) if (entry.ts < cutoff) entries.delete(key);
+			for (const [key, entry] of entries) if (!fresh(entry, current)) entries.delete(key);
 			if (entries.size === 0) live.delete(topic);
 		}
 		if (live.size) arm();
 	}
 	function arm() {
 		if (timer !== null) return;
-		timer = setTimer(prune, ttlMs);
+		timer = setTimer(prune, Math.min(ttlMs, ROSTER_LIFETIME));
 		timer?.unref?.();
 	}
 	function recordOne(item, event, entries, ts, activation) {
@@ -58,12 +64,16 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (Number.isSafeInteger(activation) && activation > 0) entry.activation = activation;
 			delete entry.user;
 			delete entry.data;
-		} else if (event === EVENTS.JOIN) {
+		} else if (event === EVENTS.JOIN || event === EVENTS.ROSTER) {
 			const joined = Number.isSafeInteger(activation) && activation > 0 ? activation : undefined;
-			if (entry.withdrawn && joined && entry.activation >= joined) return false;
+			if (joined && (entry.activation > joined || (entry.withdrawn && entry.activation === joined))) return false;
+			if (joined && entry.activation && joined !== entry.activation) delete entry.data;
+			entry.confirmedAt = ts;
+			entry.confirmationEpoch = connectionEpoch;
 			entry.withdrawn = false;
 			entry.removed = false;
 			entry.user = item.user;
+			entry.renew = event === EVENTS.ROSTER || item.renew === true;
 			entry.activation = joined;
 		} else {
 			// A move can arrive after a different worker has erased this key.
@@ -71,19 +81,30 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			if (entry.withdrawn) return false;
 			entry.removed = false;
 			entry.data = item.data;
+			entry.dataAt = ts;
 		}
 		entry.ts = ts;
 		entry.version = ++version;
 		return true;
 	}
 	function record(topic, event, payload, activation = undefined) {
-		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE) return payload;
+		if (event !== EVENTS.JOIN && event !== EVENTS.UPDATE && event !== EVENTS.BULK && event !== EVENTS.REMOVE && event !== EVENTS.ROSTER) return payload;
+		if (event === EVENTS.ROSTER && (!Array.isArray(payload) || payload.length > 64 || !Array.isArray(activation) || payload.length !== activation.length)) return [];
 		if (event === EVENTS.BULK && !Array.isArray(payload)) return [];
 		let entries = live.get(topic);
 		if (!entries) live.set(topic, entries = new Map());
 		const ts = monotonicNow();
 
 		arm();
+		if (event === EVENTS.ROSTER) {
+			const renewed = [];
+			for (let i = 0; i < payload.length; i++) {
+				const item = payload[i], generation = activation[i];
+				if (!item || typeof item.key !== 'string' || !Number.isSafeInteger(generation) || generation <= 0) continue;
+				if (recordOne(item, EVENTS.ROSTER, entries, ts, generation)) renewed.push(item);
+			}
+			return renewed;
+		}
 		if (event !== EVENTS.BULK) return recordOne(payload, event, entries, ts, activation) ? payload : null;
 
 		// Keep the incoming array on the common path. A mixed batch still
@@ -108,16 +129,20 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 			try {
 				const entry = JSON.parse(value);
 				if (!entry || !Number.isFinite(entry.ts) || !entry.ts) { inputDropped('corrupt_entry', 'snapshot_read'); continue; }
-				if (entry.ts >= cutoff) result.set(key, { key, user: entry.user, data: entry.data });
+				const renew = entry.renew === true;
+				if (entry.ts >= (renew ? now - ROSTER_LIFETIME : cutoff)) {
+					result.set(key, { key, user: entry.user, data: entry.ts >= cutoff ? entry.data : undefined, renew, activation: entry.activation });
+				}
 			} catch { inputDropped('corrupt_entry', 'snapshot_read'); }
 		}
 		let candidates = provisional.get(topic);
 		const current = monotonicNow();
 		const liveCutoff = current - ttlMs;
 		for (const [key, entry] of live.get(topic) || []) {
-			if (entry.ts < liveCutoff) continue;
+			if (!fresh(entry, current)) continue;
+			if (result.get(key)?.activation > entry.activation) { candidates?.delete(key); continue; }
 			if (entry.removed) { result.delete(key); candidates?.delete(key); continue; }
-			if (result.has(key)) candidates?.delete(key);
+			if (result.has(key) || (entry.renew && entry.confirmationEpoch === connectionEpoch)) candidates?.delete(key);
 			else if ('user' in entry) {
 				if (!candidates) provisional.set(topic, candidates = new Map());
 				const candidate = candidates.get(key);
@@ -133,8 +158,9 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 				if (!candidate || candidate.version !== entry.version) candidates.set(key, { version: entry.version, deadline: current + confirmationMs });
 			}
 			const merged = { ...result.get(key), key };
-			if ('user' in entry) merged.user = entry.user;
-			if ('data' in entry) merged.data = entry.data;
+			if (entry.activation > merged.activation) delete merged.data;
+			if ('user' in entry) { merged.user = entry.user; merged.renew = entry.renew; }
+			if ('data' in entry && entry.dataAt >= liveCutoff) merged.data = entry.data;
 			if ('user' in merged) result.set(key, merged);
 		}
 		// An overlay may expire while its confirming read is in flight.
@@ -142,7 +168,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		if (candidates) {
 			for (const [key, candidate] of candidates) {
 				const entry = live.get(topic)?.get(key);
-				if (entry && entry.ts >= liveCutoff) continue;
+				if (entry && fresh(entry, current)) continue;
 				if (!result.has(key) && candidate.deadline <= current) removeMissing(topic, key, platform);
 				candidates.delete(key);
 			}
@@ -150,7 +176,7 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		}
 		confirmLater();
 		for (const [key, entry] of topics.get(topic) || []) {
-			result.set(key, { key, user: entry.user, data: entry.data });
+			result.set(key, { key, user: entry.user, data: entry.data, renew: entry.renew });
 		}
 		return [...result.values()];
 	}
@@ -163,10 +189,10 @@ export function createRoster({ topics, instanceId, cursorTtl, snapshotIntervalMs
 		timer = null;
 	}
 	function visitKnown(visit) {
-		const cutoff = monotonicNow() - ttlMs;
+		const current = monotonicNow();
 		for (const [topic, entries] of live) for (const [key, entry] of entries) {
-			if (!entry.removed && entry.ts >= cutoff && 'user' in entry) visit(topic, key, entry.user, entry.activation);
+			if (!entry.removed && fresh(entry, current) && 'user' in entry) visit(topic, key, entry.user, entry.activation);
 		}
 	}
-	return { record, merge, visitKnown, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };
+	return { record, merge, visitKnown, invalidateConfirmations() { connectionEpoch++; }, activationOf: (topic, field) => live.get(topic)?.get(field)?.activation, drop(topic) { live.delete(topic); provisional.delete(topic); }, clear, dispose() { disposed = true; clear(); } };
 }

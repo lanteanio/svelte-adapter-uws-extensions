@@ -2,6 +2,7 @@
 export const EVENTS = Object.freeze({
 	CATALOG: 'catalog',
 	JOIN: 'join',
+	ROSTER: 'roster',
 	UPDATE: 'update',
 	REMOVE: 'remove',
 	BULK: 'bulk',

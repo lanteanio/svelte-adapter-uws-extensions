@@ -139,11 +139,15 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 		const hash = await client.redis.hgetall(client.key('cursor:{board}'));
 		expect(Object.keys(hash)).toHaveLength(1);
 
-		// With no further move it expires one TTL after its write.
+		// The position expires one TTL after its write. A connected, stationary
+		// member stays in the catalog on the independent roster renewal clock.
+		const positions = () => platformB.sent.filter(f => f.event === 'bulk').flatMap(f => f.data.map(entry => entry.data));
 		clock.advance(970);
 		expect(await catalogOf(b, watcher, platformB)).toEqual([{ id: 'mover' }]);
+		expect(positions()).toEqual([{ x: 1 }]);
 		clock.advance(1);
-		expect(await catalogOf(b, watcher, platformB)).toEqual([]);
+		expect(await catalogOf(b, watcher, platformB)).toEqual([{ id: 'mover' }]);
+		expect(positions()).toEqual([]);
 	});
 	it('stamps a direct write with the time it was made when snapshotIntervalMs is 0', async () => {
 		const client = mockRedisClient();

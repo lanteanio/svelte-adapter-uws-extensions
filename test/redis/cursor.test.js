@@ -750,7 +750,8 @@ describe('redis cursor', () => {
 			expect(join.topic).toBe('__cursor:canvas');
 			expect(join.data).toEqual({
 				key: expect.any(String),
-				user: { id: '1', name: 'Alice' }
+				user: { id: '1', name: 'Alice' },
+				renew: true
 			});
 			expect(update.topic).toBe('__cursor:canvas');
 			expect(update.data).toEqual({
@@ -1406,7 +1407,7 @@ describe('redis cursor', () => {
 			c.destroy();
 		});
 
-		it('encodes only the default identity into the binary join and catalog frames', async () => {
+		it('keeps the default identity private in renewable JSON join and catalog frames', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const moverPlatform = wirePlatform();
 			c.update(mockWs({
@@ -1425,7 +1426,9 @@ describe('redis cursor', () => {
 			const catalog = snapshotPlatform.sentWire.find((entry) => entry.event === 'catalog');
 			c.destroy();
 			expect(catalog.data[0].user).toEqual(expected);
-			expect(catalog.wire.encode('catalog', catalog.data)).toBeInstanceOf(Uint8Array);
+			expect(catalog.data[0].renew).toBe(true);
+			expect(join.wire.encode('join', join.data)).toBeNull();
+			expect(catalog.wire.encode('catalog', catalog.data)).toBeNull();
 		});
 
 		it('the routed cursor codec encodes update frames to compact binary bytes (not just a capability label)', () => {

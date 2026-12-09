@@ -13,6 +13,7 @@
  * @module svelte-adapter-uws-extensions/redis/cursor/redis-io
  */
 
+import { ROSTER_FRAME_BYTES } from './renewals.js';
 import Redis from 'ioredis';
 import { MAX_CURSOR_RELAY_SLOT_CACHE_TOPICS, MAX_REDIS_QUEUED_COMMANDS } from '../../shared/caps.js';
 import { randomUuid, microtask, setIntervalTimer, clearIntervalTimer, setTimer, clearTimer } from '../../shared/runtime.js';
@@ -59,7 +60,7 @@ const SUBSCRIBE_RETRY_MAX_MS = 30000;
  *   client: import('../index.js').RedisClient, redis: import('ioredis').Redis,
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
- *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, activationOf?: Function, erasureApplies: Function,
+ *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, invalidateConfirmations?: Function, activationOf?: Function, erasureApplies: Function,
  *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
@@ -75,7 +76,9 @@ export function createRedisIo({
 	snapshotIntervalMs,
 	activeTopics,
 	mergeRoster,
+	invalidateConfirmations,
 	activationOf,
+	localEntry,
 	restoreLocal,
 	watchedTopics,
 	recoverTopic,
@@ -259,6 +262,7 @@ export function createRedisIo({
 		const sub = openSubscriber(client, 'cursor');
 		subscriber = sub;
 		sub.on(SUBSCRIBER_RESTORING, () => {
+			invalidateConfirmations?.();
 			relayOnline = false;
 			recoveryNeeded = true;
 			recoveryGeneration++;
@@ -285,6 +289,7 @@ export function createRedisIo({
 					return;
 				}
 				if (!validator.acceptEnvelope(parsed.topic, parsed.event)) { inputDropped('invalid_envelope', 'relay_receive'); return; }
+				if (parsed.event === EVENTS.ROSTER && Buffer.byteLength(message) > ROSTER_FRAME_BYTES) { inputDropped('invalid_raw', 'relay_receive'); return; }
 				if (!activePlatform) return;
 				onMessage(parsed, activePlatform);
 			} catch {
@@ -420,7 +425,7 @@ export function createRedisIo({
 			const activations = activationOf ? [] : null;
 			for (const [field, entry] of entries) {
 				try {
-					command.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation }));
+					command.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, renew: entry.renew }));
 					activations?.push(entry.activation);
 				}
 				catch { inputDropped('serialization_failed', 'snapshot_write'); }
@@ -469,13 +474,15 @@ export function createRedisIo({
 	}
 
 	function queueSnapshot(topic, key, user, data) {
-		const activation = activationOf?.(topic, key);
+		const entry = localEntry?.(topic, key);
+		const activation = localEntry ? (entry?.removing ? undefined : entry?.activation) : activationOf?.(topic, key);
+		const renew = entry?.renew || undefined;
 		if (activationOf && activation === undefined) return;
 		if (snapshotIntervalMs === 0) {
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			let value;
-			try { value = JSON.stringify({ user, data, activation }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
+			try { value = JSON.stringify({ user, data, activation, renew }); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 			try {
 				const hash = hashKey(topic), stateKey = erasureStateKey(hash);
 				const keys = stateKey ? [2, hash, stateKey] : [1, hash];
@@ -493,7 +500,7 @@ export function createRedisIo({
 			topicPending = new Map();
 			redisPending.set(topic, topicPending);
 		}
-		topicPending.set(key, { user, data, activation });
+		topicPending.set(key, { user, data, activation, renew });
 	}
 
 	function hashKey(topic) {

@@ -64,6 +64,7 @@ import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
 import { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { ERASE_FIELD } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
+import { createRenewals } from './cursor/renewals.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
 import { exceedsDepth, MAX_PROJECTION_DEPTH } from '../shared/sensitive-names.js';
 import { resolveCursorOptions } from './cursor/options.js';
@@ -542,7 +543,7 @@ export function createCursor(client, options = {}) {
 	 * Per-topic local cursor state. Drives the per-(ws,topic) throttle and the
 	 * post-disconnect timer cleanup. The Redis snapshot is the cross-replica
 	 * source of truth; this map is the local-replica cache.
-	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
+	 * @type {Map<string, Map<string, { user: any, data: any, lastBroadcast: number, activation: number, renew: boolean, timer: any, memberships: Set<string>, platform: any, lastSentPos?: { x: number, y: number }, settleTimer?: any, removing?: boolean }>>}
 	 */
 	const topics = new Map();
 
@@ -563,7 +564,7 @@ export function createCursor(client, options = {}) {
 			flush?.dirty.delete(key);
 			dropKeyPending(topic, key);
 			if (!entries.size) {
-				topics.delete(topic);
+				dropLocalTopic(topic);
 				activeTopics.delete(topic);
 				if (!hasLocalInterest(topic)) { topicFlush.delete(topic); dirtyTopics.delete(topic); }
 			}
@@ -707,7 +708,7 @@ export function createCursor(client, options = {}) {
 		if (entry?.timer) clearTimer(entry.timer);
 		if (entry?.settleTimer) clearTimer(entry.settleTimer);
 		entries?.delete(field);
-		if (entries?.size === 0) { topics.delete(topic); activeTopics.delete(topic); }
+		if (entries?.size === 0) { dropLocalTopic(topic); activeTopics.delete(topic); }
 		state?.topics.delete(topic);
 		roster.record(topic, EVENTS.REMOVE, { key: field }, Number(activation));
 	}
@@ -734,6 +735,7 @@ export function createCursor(client, options = {}) {
 		}
 		if (!hasLocalInterest(parsed.topic, platform)) return;
 		const payload = roster.record(parsed.topic, parsed.event, parsed.payload, parsed.activation);
+		if (parsed.event === EVENTS.ROSTER && !payload.length) return;
 		// Receiver-side coalescing for high-frequency cursor-position
 		// events. UPDATE / BULK enqueue into the local topic's
 		// inboundDirty map so the NEXT local flush emits one combined
@@ -780,16 +782,18 @@ export function createCursor(client, options = {}) {
 		cursorTtl,
 		snapshotIntervalMs,
 		activeTopics,
+		localEntry: (topic, field) => topics.get(topic)?.get(field),
 		activationOf(topic, field) {
 			const entry = topics.get(topic)?.get(field);
 			return entry?.removing ? undefined : entry?.activation;
 		},
 		mergeRoster: roster.merge,
+		invalidateConfirmations: roster.invalidateConfirmations,
 		restoreLocal(platform) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
 				if (entry.removing) continue;
 				queueSnapshot(topic, key, entry.user, entry.data);
-				emitJoin(topic, key, entry.user, platform, entry.activation);
+				emitJoin(topic, key, entry.user, platform, entry.activation, entry.renew);
 			}
 			redisIo.flushSnapshot();
 		},
@@ -797,8 +801,8 @@ export function createCursor(client, options = {}) {
 		recoverTopic(topic, cursors, platform) {
 			// A close or a collected watcher may have released the room during the Redis read.
 			if (!hasLocalInterest(topic, platform)) { roster.drop(topic); return; }
-			const catalog = cursors.map(({ key, user }) => ({ key, user }));
-			const positions = cursors.map(({ key, data }) => ({ key, data }));
+			const catalog = cursors.map(catalogEntry);
+			const positions = cursors.filter(c => c.data !== undefined).map(({ key, data }) => ({ key, data }));
 			const members = topicMembers.get(topic);
 			if (members) {
 				for (const watcher of members) {
@@ -849,6 +853,15 @@ export function createCursor(client, options = {}) {
 		resetPending,
 		dispose
 	} = redisIo;
+
+	const renewals = createRenewals(topics, (topic, users, generations, platform) => {
+		try { relay(topic, EVENTS.ROSTER, users, generations); } catch { /* the next sweep retries */ }
+		try { emit('__cursor:' + topic, EVENTS.ROSTER, users, platform); } catch { /* the next sweep retries */ }
+	}, validator.maxBytes, instanceId);
+	function dropLocalTopic(topic) {
+		topics.delete(topic);
+		if (!topics.size) renewals.stop();
+	}
 
 	const scheduler = createScheduler({
 		emit,
@@ -1229,9 +1242,13 @@ export function createCursor(client, options = {}) {
 			return;
 		}
 		if (cursors.length === 0) return;
-		const catalog = cursors.map((c) => ({ key: c.key, user: c.user }));
-		const positions = cursors.map((c) => ({ key: c.key, data: c.data }));
+		const catalog = cursors.map(catalogEntry);
+		const positions = cursors.filter(c => c.data !== undefined).map(({ key, data }) => ({ key, data }));
 		sendRoster(ws, topic, catalog, positions, platform, () => snapshotCurrent(ws, request));
+	}
+
+	function catalogEntry({ key, user, renew }) {
+		return renew ? { key, user, renew: true } : { key, user };
 	}
 
 	function sendRoster(ws, topic, catalog, positions, platform, canSend) {
@@ -1332,6 +1349,7 @@ export function createCursor(client, options = {}) {
 				}
 				topicMap = new Map();
 				topics.set(topic, topicMap);
+				renewals.start();
 			}
 
 			let entry = topicMap.get(state.key);
@@ -1339,13 +1357,14 @@ export function createCursor(client, options = {}) {
 			const nowTs = monotonicNow();
 			const rejoining = entry && nowTs - entry.lastBroadcast >= cursorTtl * 1000;
 			if (!entry) {
-				entry = { user: state.user, data, activation: ++nextActivation, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
+				entry = { user: state.user, data, activation: ++nextActivation, renew: false, lastBroadcast: 0, timer: null, memberships: state.topics, platform };
 				topicMap.set(state.key, entry);
 				cancelRemove(topic, state.key);
 			} else if (rejoining) {
 				entry.activation = ++nextActivation;
 				cancelRemove(topic, state.key);
 			}
+			if (isFirstOnTopic || rejoining) entry.renew = renewals.fits(topic, state.key, state.user, entry.activation);
 			if (isFirstOnTopic) {
 				// Tell the mover which roster key is its own BEFORE the join
 				// broadcast announces that key to everyone (the mover included),
@@ -1359,7 +1378,7 @@ export function createCursor(client, options = {}) {
 				// once-per-(ws, topic) gate, the same one that gates the join.
 				emitTo(ws, '__cursor:' + topic, EVENTS.YOU, { key: state.key }, platform);
 			}
-			if (isFirstOnTopic || rejoining) emitJoin(topic, state.key, state.user, platform, entry.activation);
+			if (isFirstOnTopic || rejoining) emitJoin(topic, state.key, state.user, platform, entry.activation, entry.renew);
 
 			// Jitter filter: drop a sub-threshold wobble before it reaches the
 			// flush scheduler (and before any cross-instance relay). Measured
@@ -1502,7 +1521,7 @@ export function createCursor(client, options = {}) {
 				topicMap.delete(state.key);
 				state.topics.delete(topic);
 				if (topicMap.size === 0) {
-					topics.delete(topic);
+					dropLocalTopic(topic);
 					activeTopics.delete(topic);
 					if (!hasLocalInterest(topic)) {
 						topicFlush.delete(topic);
@@ -1543,7 +1562,7 @@ export function createCursor(client, options = {}) {
 					queueRemove(t, state.key, platform);
 					topicMap.delete(state.key);
 					if (topicMap.size === 0) {
-						topics.delete(t);
+						dropLocalTopic(t);
 						activeTopics.delete(t);
 						if (!hasLocalInterest(t)) {
 							topicFlush.delete(t);
@@ -1804,6 +1823,7 @@ export function createCursor(client, options = {}) {
 					if (entry.settleTimer) clearTimer(entry.settleTimer);
 				}
 			}
+			renewals.stop();
 			roster.clear();
 			resetScheduler();
 			clearRemoveBuffer();
@@ -1827,6 +1847,7 @@ export function createCursor(client, options = {}) {
 					if (entry.settleTimer) clearTimer(entry.settleTimer);
 				}
 			}
+			renewals.stop();
 			roster.dispose();
 			clearWatchers();
 			resetScheduler();
