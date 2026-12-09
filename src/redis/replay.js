@@ -177,8 +177,8 @@ end
 
 return {seqNum, redis.call('get', epochKey) or '0'}
 `;
-const PUBLISH_SCRIPT = WRITE_EVENT + RETAIN_EVENT;
-const REPORT_PUBLISH_SCRIPT = WRITE_EVENT + `
+const PUBLISH_SCRIPT = `${WRITE_EVENT}${RETAIN_EVENT}`;
+const REPORT_PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
 ${RETAIN_EVENT}
 end
