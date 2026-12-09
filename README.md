@@ -454,7 +454,7 @@ The mitigation rides the `degraded` event; svelte-realtime (`>= 0.6.0-next.47`) 
 
 ## Sharded pub/sub bus
 
-`createPubSubBus` uses one channel for every message, so in a Redis Cluster every node receives every publish via the cluster bus. For deployments with many fine-grained topics where each subscriber only cares about a small subset (chat with millions of rooms, per-document collaboration, per-user feeds), most of that fan-out is wasted bandwidth.
+`createPubSubBus` uses one channel for every message. Redis Cluster forwards each publish to the other nodes over the cluster bus. With many fine-grained topics such as chat rooms or per-user feeds, most nodes spend bandwidth on messages their subscribers do not need. An interrupted cluster link can also cause [delivery gaps](./docs/redis-outages.md#gap-notices-after-lost-pubsub-delivery).
 
 `createShardedBus` (`svelte-adapter-uws-extensions/redis/sharded-pubsub`) is the SPUBLISH/SSUBSCRIBE variant: per-topic channels, dynamic subscription via `follow(topic)` / `unfollow(topic)`, no wildcards. In Redis Cluster, messages stay on the shard that owns each channel rather than fanning out to every node. Pass the adapter's subscription context to the sharded bus hooks so they follow the original wire topic after a prefix gate rewrite.
 
