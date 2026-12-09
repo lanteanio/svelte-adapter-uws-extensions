@@ -129,7 +129,7 @@ export const NODE_FLOOR_STATEMENTS = [
 	{ file: 'docs/getting-started.md', pattern: /Use Node (\d+) or newer/g, value: 'major' },
 	{ file: 'docs/getting-started.md', pattern: /minimum CI route uses Node (\d+\.\d+\.\d+) /g, value: 'minimum' },
 	{ file: 'CONTRIBUTING.md', pattern: /Install Node (\d+) or newer/g, value: 'major' },
-	{ file: 'CONTRIBUTING.md', pattern: /smoke gate on Linux with Node (\d+);/g, value: 'major' },
+	{ file: 'CONTRIBUTING.md', pattern: /Onboarding runs preflight and\s+smoke on Node (\d+\.\d+\.\d+)\./g, value: 'minimum' },
 	{ file: 'CONTRIBUTING.md', pattern: /supported runtime minimum\s+remains Node (\d+)\./g, value: 'major' },
 	{ file: '.github/workflows/verify.yml', pattern: /onboarding:[\s\S]*?node-version: '(\d+\.\d+\.\d+)'/g, value: 'minimum' },
 	{ file: '.github/workflows/docs-links.yml', pattern: /node-version: '(\d+)'/g, value: 'major' }

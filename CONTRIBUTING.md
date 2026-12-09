@@ -7,7 +7,8 @@ accepts changes and there is no promised response time.
 
 ## Clone to a working demonstration
 
-Use the Node version in `.nvmrc` for the contributor toolchain. Install Git and
+Install Node 22 or newer to run the package. For the contributor toolchain,
+use the version in `.nvmrc`. Install Git and
 Docker with Compose v2. Start Docker before running a storage backend lane. The
 NTP lane uses loopback UDP. From a fresh clone, run the following commands.
 
@@ -109,8 +110,8 @@ the pinned Node version and the latest patch of every supported Node major.
 `Integration` runs every service line with locked clients on the pinned Node
 version. Scheduled and manual runs cover every supported Node major and service
 line with locked, minimum and latest client versions. Each backend job records
-the runtime, installed clients and image digests. The exact versions and onboarding
-floor are listed in the [CI support matrix](./docs/ci-support.md).
+the runtime, installed clients and image digests. Onboarding runs preflight and
+smoke on Node 22.0.0. See the [CI support matrix](./docs/ci-support.md) for all tested versions.
 
 Plan for seconds for static checks, roughly 1-3 minutes for the unit suite, and
 10-60 seconds for smoke after the image is cached. Standalone backend suites
