@@ -143,8 +143,16 @@ export function createWorkerPool(workerOption, taskName, { metrics, maxPayloadBy
 		inFlight.set(job.id, job);
 		mActive?.inc(1);
 		try {
-			worker.postMessage({ type: 'run', id: job.id, input: job.ctx.input,
-				idempotencyKey: job.ctx.idempotencyKey, fence: job.ctx.fence, attempt: job.ctx.attempt });
+			worker.postMessage({
+				type: 'run',
+				id: job.id,
+				input: job.ctx.input,
+				idempotencyKey: job.ctx.idempotencyKey,
+				requestId: job.ctx.requestId ?? null,
+				traceContext: job.ctx.traceContext ?? null,
+				fence: job.ctx.fence,
+				attempt: job.ctx.attempt
+			});
 		} catch (error) {
 			inFlight.delete(job.id);
 			mActive?.inc(-1);

@@ -49,9 +49,11 @@ import {
 	randomUuid,
 	monotonicNow,
 	setTimer,
+	clearTimer,
 	setIntervalTimer,
 	clearIntervalTimer
 } from '../shared/runtime.js';
+import { operationError } from '../shared/errors.js';
 import {
 	TaskInFlightError,
 	UnknownTaskError,
@@ -174,6 +176,7 @@ class AbandonedTaskAttempt {
  */
 
 const NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_DEDUP_TTL_MS = 24 * 3600 * 1000;
 const MAX_DEDUP_TTL_MS = 30 * 24 * 3600 * 1000;
 // Rounds of insert-or-read before enqueueOnce gives up. A round repeats only
@@ -226,8 +229,37 @@ function defaultBackoff(attempt) {
 	return Math.min(1000 * 2 ** (attempt - 1), 60000);
 }
 
-function delay(ms) {
-	return new Promise((resolve) => setTimer(resolve, ms));
+function delay(ms, ...signals) {
+	return new Promise((resolve, reject) => {
+		for (const signal of signals) {
+			if (signal?.aborted) {
+				reject(signal.reason ?? operationError('OPERATION_ABORTED', 'aborted'));
+				return;
+			}
+		}
+		let settled = false;
+		let timer;
+		const cleanup = () => {
+			if (timer !== undefined) {
+				clearTimer(timer);
+				timer = undefined;
+			}
+			for (const signal of signals) signal?.removeEventListener('abort', onAbort);
+		};
+		const onAbort = (event) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(event.target.reason ?? operationError('OPERATION_ABORTED', 'aborted'));
+		};
+		for (const signal of signals) signal?.addEventListener('abort', onAbort, { once: true });
+		timer = setTimer(() => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve();
+		}, ms);
+	});
 }
 
 const validateOptions = defineOptions({
@@ -455,6 +487,7 @@ export function createTaskRunner(client, options = {}) {
 	let dispatchTimer = null;
 	let dispatchRunning = false;
 	let destroyed = false;
+	const destroyController = new AbortController();
 
 	// Gates `cause` on BOTH surfaces that re-serve a handler error: the
 	// persisted row and the state-change event. A cause routinely carries
@@ -493,12 +526,9 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	async function executeAttempt(name, input, idempotencyKey, taskId, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, leaseStarted) {
-		const reg = handlers.get(name);
-		if (!reg) throw new UnknownTaskError(name);
-
+	function startAttemptLease(name, taskId, fence, leaseStarted) {
 		const controller = new AbortController();
-		let heartbeatLost = false;
+		let lost = false;
 		const heartbeat = startTaskHeartbeat({
 			interval: heartbeatInterval,
 			ttlMs: fenceTtl * 1000,
@@ -511,16 +541,39 @@ export function createTaskRunner(client, options = {}) {
 				return sql.heartbeatFence(taskId, fence, remaining());
 			},
 			onLost() {
-				heartbeatLost = true;
+				lost = true;
 				mFenceLost?.inc({ name });
 				controller.abort(new Error('fence lost'));
 			}
 		});
+		return {
+			controller,
+			heartbeat,
+			isLost() { return lost || !heartbeat.valid(); },
+			stop() {
+				heartbeat.stop();
+				if (!controller.signal.aborted) controller.abort();
+			}
+		};
+	}
+
+	async function executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease) {
+		const reg = handlers.get(name);
+		if (!reg) throw new UnknownTaskError(name);
+
+		const attemptController = new AbortController();
+		const forwardAbort = () => {
+			if (!attemptController.signal.aborted) {
+				attemptController.abort(lease.controller.signal.reason);
+			}
+		};
+		if (lease.controller.signal.aborted) forwardAbort();
+		else lease.controller.signal.addEventListener('abort', forwardAbort, { once: true });
 
 		let metricsStarted;
 		let metricsResult = 'error';
 		try {
-			if (!heartbeat.valid()) throw controller.signal.reason;
+			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsStarted = background?.start();
 			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => reg.executor({
 					input,
@@ -528,23 +581,23 @@ export function createTaskRunner(client, options = {}) {
 					requestId: requestId ?? null,
 					traceContext: currentTraceContext,
 					fence,
-					signal: controller.signal,
+					signal: attemptController.signal,
 					attempt
 				}, workerPermit)
 			);
-			if (fenceProvider) await heartbeat.finish();
-			if (heartbeatLost || !heartbeat.valid()) throw controller.signal.reason;
+			if (fenceProvider) await lease.heartbeat.finish();
+			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsResult = 'ok';
 			return result;
 		} catch (error) {
 			// Preserve the caller's original error, but do not fail or rearm a row
 			// after ownership confidence was lost. Recovery owns its next attempt.
-			if (heartbeatLost || !heartbeat.valid()) throw new AbandonedTaskAttempt(error);
+			if (lease.isLost()) throw new AbandonedTaskAttempt(error);
 			throw error;
 		} finally {
 			background?.finish(metricsStarted, metricsResult);
-			heartbeat.stop();
-			if (!controller.signal.aborted) controller.abort();
+			lease.controller.signal.removeEventListener('abort', forwardAbort);
+			if (!attemptController.signal.aborted) attemptController.abort();
 		}
 	}
 
@@ -586,7 +639,7 @@ export function createTaskRunner(client, options = {}) {
 				throw new TaskFenceLostError(taskId, name, row ? row.status : 'missing');
 			}
 			const remaining = awaitTimeout > 0 ? Math.max(1, awaitTimeout - (monotonicNow() - start)) : awaitPollInterval;
-			await delay(Math.min(awaitPollInterval, remaining));
+			await delay(Math.min(awaitPollInterval, remaining), destroyController.signal);
 		}
 	}
 
@@ -665,106 +718,147 @@ export function createTaskRunner(client, options = {}) {
 
 				mRunStart?.inc({ name });
 
+				const lease = startAttemptLease(name, taskId, fence, leaseStarted);
 				try {
-					result = await executeAttempt(name, input, idempotencyKey, taskId, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, leaseStarted);
-				} catch (err) {
-					if (err instanceof AbandonedTaskAttempt) {
-						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
-						if (canonical) return canonical.result;
-						throw err.error;
-					}
-					handlerError = err;
-				}
-
-				if (handlerError === undefined) {
-					// A result past the payload cap is a TERMINAL outcome, not a
-					// crash. The encode happens inside commitRow's parameter list,
-					// so letting it throw from there escapes this function with the
-					// row still `running` under a live fence: the recovery sweep
-					// reclaims the expired fence and re-runs the handler, which
-					// produces the same oversized result, forever. Retrying cannot
-					// help - the result is deterministic - so the row is failed
-					// outright rather than routed through the retry ladder.
-					let encodeError;
-					let encodedResult;
 					try {
-						encodedResult = encodeTaskPayload(result === undefined ? null : result, 'result', maxPayloadBytes);
+						result = await executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease);
 					} catch (err) {
-						encodeError = err;
+						if (err instanceof AbandonedTaskAttempt) {
+							lease.stop();
+							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
+							if (canonical) return canonical.result;
+							throw err.error;
+						}
+						handlerError = err;
 					}
-					if (encodeError !== undefined) {
-						const encodedError = encodeTaskError(encodeError, serializeErrorCause, maxPayloadBytes);
-						const failed = await sql.failRow(taskId, fence, encodeError, encodedError);
+
+					if (handlerError === undefined) {
+						lease.stop();
+						// A result past the payload cap is a TERMINAL outcome, not a
+						// crash. The encode happens inside commitRow's parameter list,
+						// so letting it throw from there escapes this function with the
+						// row still `running` under a live fence: the recovery sweep
+						// reclaims the expired fence and re-runs the handler, which
+						// produces the same oversized result, forever. Retrying cannot
+						// help - the result is deterministic - so the row is failed
+						// outright rather than routed through the retry ladder.
+						let encodeError;
+						let encodedResult;
+						try {
+							encodedResult = encodeTaskPayload(result === undefined ? null : result, 'result', maxPayloadBytes);
+						} catch (err) {
+							encodeError = err;
+						}
+						if (encodeError !== undefined) {
+							const encodedError = encodeTaskError(encodeError, serializeErrorCause, maxPayloadBytes);
+							const failed = await sql.failRow(taskId, fence, encodeError, encodedError);
+							if (fenceProvider) {
+								try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
+							}
+							if (!failed) {
+								// Fence lost before we could record it; the winning
+								// worker owns the canonical outcome.
+								const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+								if (canonical) return canonical.result;
+								throw encodeError;
+							}
+							if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
+							mRunFail?.inc({ name });
+							throw encodeError;
+						}
+						const committed = await sql.commitRow(taskId, fence, encodedResult);
+						if (committed && fenceProvider) {
+							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
+						}
+						if (!committed) {
+							// Our fence was lost; another worker took over. The canonical
+							// outcome is whatever that worker commits - never the result we
+							// just produced (it may differ from the durable row, and via the
+							// idempotency store it would be cached).
+							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+							if (canonical) return canonical.result;
+							// Background caller only (poll === false): the row is still
+							// running under the new fence and this result is discarded, so
+							// there is nothing more to do. No state-change fires here - the
+							// canonical writer fires on its commit.
+							return result;
+						}
+						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'committed', attempt, requestId: requestId ?? null, traceContext, result });
+						mRunCommit?.inc({ name });
+						return result;
+					}
+
+					lastError = handlerError;
+
+					const retry = reg.retry;
+					const canRetry =
+						retry &&
+						attempt < retry.maxAttempts &&
+						(typeof retry.on !== 'function' || retry.on(handlerError) !== false);
+
+					if (!canRetry) {
+						lease.stop();
+						const encodedError = encodeTaskError(handlerError, serializeErrorCause, maxPayloadBytes);
+						const failed = await sql.failRow(taskId, fence, handlerError, encodedError);
 						if (fenceProvider) {
 							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 						}
 						if (!failed) {
-							// Fence lost before we could record it; the winning
-							// worker owns the canonical outcome.
+							// Our fence was lost before we could record the failure; another
+							// worker owns the row and its canonical outcome may even be a
+							// success. Report that, never our stale local error.
 							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
 							if (canonical) return canonical.result;
-							throw encodeError;
+							// Background caller only: outcome not yet terminal; discarded.
+							return result;
 						}
+						if (retry && attempt >= retry.maxAttempts) background?.exhausted();
 						if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
 						mRunFail?.inc({ name });
-						throw encodeError;
+						throw handlerError;
 					}
-					const committed = await sql.commitRow(taskId, fence, encodedResult);
-					if (committed && fenceProvider) {
-						try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
+
+					if (destroyed) {
+						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
 					}
-					if (!committed) {
-						// Our fence was lost; another worker took over. The canonical
-						// outcome is whatever that worker commits - never the result we
-						// just produced (it may differ from the durable row, and via the
-						// idempotency store it would be cached).
-						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+					mRetry?.inc({ name });
+					const backoff = retry.backoff || defaultBackoff;
+					const ms = backoff(attempt, handlerError);
+					if (destroyed) {
+						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
+					}
+					if (ms > 0) {
+						try {
+							await delay(ms, lease.controller.signal, destroyController.signal);
+						} catch {
+							// Woke early from fence loss or destroy; classified below.
+						}
+					}
+					if (destroyed) {
+						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
+					}
+					if (fenceProvider && !lease.isLost()) {
+						const stopOnDestroy = () => lease.stop();
+						destroyController.signal.addEventListener('abort', stopOnDestroy, { once: true });
+						try {
+							await lease.heartbeat.finish();
+						} finally {
+							destroyController.signal.removeEventListener('abort', stopOnDestroy);
+						}
+					}
+					if (destroyed) {
+						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
+					}
+					if (lease.isLost()) {
+						lease.stop();
+						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
 						if (canonical) return canonical.result;
-						// Background caller only (poll === false): the row is still
-						// running under the new fence and this result is discarded, so
-						// there is nothing more to do. No state-change fires here - the
-						// canonical writer fires on its commit.
-						return result;
+						throw handlerError;
 					}
-					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'committed', attempt, requestId: requestId ?? null, traceContext, result });
-					mRunCommit?.inc({ name });
-					return result;
+					attempt += 1;
+				} finally {
+					lease.stop();
 				}
-
-				lastError = handlerError;
-
-				const retry = reg.retry;
-				const canRetry =
-					retry &&
-					attempt < retry.maxAttempts &&
-					(typeof retry.on !== 'function' || retry.on(handlerError) !== false);
-
-				if (!canRetry) {
-					const encodedError = encodeTaskError(handlerError, serializeErrorCause, maxPayloadBytes);
-					const failed = await sql.failRow(taskId, fence, handlerError, encodedError);
-					if (fenceProvider) {
-						try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
-					}
-					if (!failed) {
-						// Our fence was lost before we could record the failure; another
-						// worker owns the row and its canonical outcome may even be a
-						// success. Report that, never our stale local error.
-						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
-						if (canonical) return canonical.result;
-						// Background caller only: outcome not yet terminal; discarded.
-						return result;
-					}
-					if (retry && attempt >= retry.maxAttempts) background?.exhausted();
-					if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
-					mRunFail?.inc({ name });
-					throw handlerError;
-				}
-
-				mRetry?.inc({ name });
-				const backoff = retry.backoff || defaultBackoff;
-				const ms = backoff(attempt, handlerError);
-				if (ms > 0) await delay(ms);
-				attempt += 1;
 			}
 		} finally { workerPermit?.release(); }
 	}
@@ -1058,16 +1152,28 @@ export function createTaskRunner(client, options = {}) {
 				// idempotencyKey across different tasks lands in
 				// different slots.
 				const cacheKey = 'task:' + name + ':' + idempotencyKey;
-				const slot = await idempotency.acquire(cacheKey);
+				const acquireMeta = stamp.userId !== null
+					? { user: stamp.userId, tenant: stamp.tenantId }
+					: undefined;
+				const slot = acquireMeta !== undefined
+					? await idempotency.acquire(cacheKey, undefined, acquireMeta)
+					: await idempotency.acquire(cacheKey);
 				if (slot.acquired) {
+					let result;
 					try {
-						const result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp);
-						await slot.commit(result);
-						return result;
+						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp);
 					} catch (err) {
-						await slot.abort();
+						try {
+							await slot.abort();
+						} catch {
+							// Best-effort: never mask the original task failure.
+						}
 						throw err;
 					}
+					// The task has already durably committed; never abort the slot if
+					// caching the result fails, or a retry would re-run side effects.
+					await slot.commit(result);
+					return result;
 				}
 				if (slot.pending) {
 					throw new TaskInFlightError(idempotencyKey);
@@ -1205,6 +1311,9 @@ export function createTaskRunner(client, options = {}) {
 			if (typeof taskId !== 'string' || taskId.length === 0) {
 				throw new Error('postgres tasks: taskId must be a non-empty string');
 			}
+			if (!UUID_PATTERN.test(taskId)) {
+				throw new Error('postgres tasks: taskId must be a valid UUID');
+			}
 			const pollInterval = awaitOptions.pollInterval !== undefined ? awaitOptions.pollInterval : awaitPollInterval;
 			const timeout = awaitOptions.timeout !== undefined ? awaitOptions.timeout : awaitTimeout;
 			if (!Number.isInteger(pollInterval) || pollInterval < 1) {
@@ -1218,7 +1327,7 @@ export function createTaskRunner(client, options = {}) {
 			const start = monotonicNow();
 
 			while (true) {
-				const row = await sql.readRow(taskId);
+				const row = await withBreaker(b, () => sql.readRow(taskId));
 				if (!row) {
 					const error = new Error(`postgres tasks: task "${taskId}" not found`);
 					error.code = 'TASK_NOT_FOUND';
@@ -1234,7 +1343,7 @@ export function createTaskRunner(client, options = {}) {
 				}
 
 				const remainingTimeout = timeout > 0 ? Math.max(1, timeout - (monotonicNow() - start)) : pollInterval;
-				await delay(Math.min(pollInterval, remainingTimeout));
+				await delay(Math.min(pollInterval, remainingTimeout), destroyController.signal);
 			}
 		},
 
@@ -1347,6 +1456,9 @@ export function createTaskRunner(client, options = {}) {
 
 		destroy() {
 			destroyed = true;
+			if (!destroyController.signal.aborted) {
+				destroyController.abort(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed'));
+			}
 			if (recoveryTimer) {
 				clearIntervalTimer(recoveryTimer);
 				recoveryTimer = null;

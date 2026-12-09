@@ -217,10 +217,11 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	}
 
 	async function rearmAttempt(taskId, priorFence, nextFence, attempt) {
-		// Fence-guarded: only rotate the fence if this worker still holds the row
-		// (fence = priorFence). A worker whose fence was taken over mid-handler
-		// matches zero rows here, so its retry cannot re-steal the row back from
-		// the successor. Returns false on a lost fence.
+		// Fence- and status-guarded: only rotate the fence if this worker still
+		// holds the row (fence = priorFence) and the row is still running. A
+		// worker whose fence was taken over mid-handler, or whose row already
+		// reached a terminal state, matches zero rows here so its retry cannot
+		// mutate or re-steal the row. Returns false on a lost fence.
 		const res = await client.query({
 			name: 'tasks_rearm_' + table,
 			text: `UPDATE ${table}
@@ -228,7 +229,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              fence_expires_at = now() + ($4 || ' seconds')::interval,
 			              attempts = $5,
 			              updated_at = now()
-			        WHERE svti_tasks_id = $1 AND fence = $2`,
+			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, priorFence, nextFence, fenceTtl, attempt]
 		});
 		return res.rowCount > 0;

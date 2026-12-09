@@ -75,6 +75,8 @@ parentPort.on('message', async (msg) => {
 			const result = await handler({
 				input: msg.input,
 				idempotencyKey: msg.idempotencyKey,
+				requestId: msg.requestId ?? null,
+				traceContext: msg.traceContext ?? null,
 				fence: msg.fence,
 				signal: controller.signal,
 				attempt: msg.attempt

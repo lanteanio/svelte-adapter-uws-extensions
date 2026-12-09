@@ -682,6 +682,7 @@ export function mockPgClient(options = {}) {
 			sql.startsWith('UPDATE') &&
 			sql.includes('fence_expires_at = now() +') &&
 			sql.includes('WHERE svti_tasks_id = $1 AND fence = $2 AND status = \'running\'') &&
+			!sql.includes('SET fence = $3') &&
 			!sql.includes("status = 'committed'") &&
 			!sql.includes("status = 'failed'")
 		) {
@@ -735,9 +736,10 @@ export function mockPgClient(options = {}) {
 			return { rows: [], rowCount: 0 };
 		}
 
-		// Task rearm: fence-guarded fence rotation for retries. Only rotates if
-		// this worker still holds the row (row.fence === priorFence), so a
-		// taken-over worker's retry cannot re-steal the row from its successor.
+		// Task rearm: fence- and status-guarded fence rotation for retries. Only
+		// rotates if this worker still holds the row (row.fence === priorFence)
+		// and the row is still running, so a taken-over or already-terminal row
+		// cannot be mutated by a stale retry.
 		if (
 			sql.startsWith('UPDATE') &&
 			sql.includes('SET fence = $3') &&
@@ -748,8 +750,9 @@ export function mockPgClient(options = {}) {
 			const nextFence = values[2];
 			const ttlSec = Number(values[3]);
 			const attempts = Number(values[4]);
+			const requireRunning = sql.includes("status = 'running'");
 			const row = taskRows.get(taskId);
-			if (row && row.fence === priorFence) {
+			if (row && row.fence === priorFence && (!requireRunning || row.status === 'running')) {
 				row.fence = nextFence;
 				row.fence_expires_at = now() + ttlSec * 1000;
 				row.attempts = attempts;
