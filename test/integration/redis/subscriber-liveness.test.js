@@ -17,8 +17,8 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
+import { setOperationalEventSink } from '../../../src/shared/diagnostic.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
-import { captureRegistered } from '../../helpers/diagnostic-line.js';
 
 function wait(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -41,7 +41,7 @@ describe('subscriber connections whose server stops answering (integration)', ()
 	let admin;
 	/** @type {Array<() => Promise<unknown>>} */
 	const cleanups = [];
-	let sink = null;
+	let stopSink;
 	const unhandled = vi.fn();
 	/** @type {Array<{ cb: () => unknown, cleared: boolean }>} */
 	let intervals = [];
@@ -64,18 +64,10 @@ describe('subscriber connections whose server stops answering (integration)', ()
 		.filter((line) => / sub=[1-9]/.test(line))
 		.map((line) => /^id=(\d+)/.exec(line)?.[1]);
 
-	/** Hold every command on `server` for PAUSE_MS; the test waits it out before the next one. */
-	async function pause(server) {
-		await server.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'ALL');
-		// Answered once the pause is over.
-		cleanups.unshift(() => server.ping());
-		return Date.now() + PAUSE_MS;
-	}
 	/** One PING round of every subscriber, as its 30 second interval would run it. */
 	const pingRound = () => {
 		for (const t of intervals) if (!t.cleared) t.cb();
 	};
-	const silences = () => sink.records.filter((r) => r.event === 'redis.subscriber.silent');
 
 	beforeAll(async () => {
 		admin = createBackendClient({ keyPrefix: 'inttest-live:' });
@@ -89,12 +81,10 @@ describe('subscriber connections whose server stops answering (integration)', ()
 			setInterval: (cb, ms) => { const t = { cb, ms, cleared: false, unref() {} }; intervals.push(t); return t; },
 			clearInterval: (t) => { if (t) t.cleared = true; }
 		} });
-		sink = captureRegistered();
 	});
 
 	afterEach(async () => {
-		sink?.stop();
-		sink = null;
+		stopSink?.();
 		while (cleanups.length > 0) await cleanups.shift()().catch(() => {});
 		resetRuntimeEnv();
 	});
@@ -105,6 +95,14 @@ describe('subscriber connections whose server stops answering (integration)', ()
 	});
 
 	it('pub/sub bus: a subscriber whose server stops answering is reported and delivers again', async () => {
+		const firstSilence = Promise.withResolvers();
+		const silences = [];
+		stopSink = setOperationalEventSink((record) => {
+			if (record.event === 'redis.subscriber.silent') {
+				silences.push(record);
+				firstSilence.resolve(record);
+			}
+		});
 		const channel = 'inttest-live:pubsub:' + Date.now();
 		// Exercise the PING watchdog after the shorter command deadline, without
 		// the independent socket deadline closing the connection first.
@@ -117,25 +115,25 @@ describe('subscriber connections whose server stops answering (integration)', ()
 		const holder = await serverWith((server) => numsub(server, channel));
 		const [before] = await subscriberIds(holder);
 		expect(before).toBeDefined();
-		// A standalone server holds this publish until the pause ends, up to
-		// PAUSE_MS minus the PING timeout on the server's clock, which can run
-		// slow against the host's: the default 5 second command deadline is too
-		// close to that. Connected before the pause, which would hold its
-		// handshake too.
-		let publisher;
-		if (isClusterBackend()) {
-			publisher = admin.redis.nodes('master').find((n) => n !== holder);
-		} else {
-			const patient = createBackendClient({ keyPrefix: 'inttest-live:', options: { commandTimeout: PAUSE_MS + 10000, socketTimeout: undefined } });
-			cleanups.push(() => patient.quit());
-			await patient.redis.ping();
-			publisher = patient.redis;
-		}
+		// A real PING on a second connection is the end of the silence. It
+		// must be connected before PAUSE, which would also hold its handshake.
+		const patient = holder.duplicate({ lazyConnect: true, commandTimeout: PAUSE_MS + 10000, socketTimeout: undefined });
+		cleanups.push(() => patient.quit().catch(() => patient.disconnect()));
+		await patient.connect();
+		const publisher = isClusterBackend() ? admin.redis.nodes('master').find((n) => n !== holder) : patient;
 
-		const pausedUntil = await pause(holder);
+		await holder.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'ALL');
+		let resumed = false;
+		const serverAnswered = patient.ping().then(() => { resumed = true; });
+		cleanups.unshift(() => serverAnswered);
 		pingRound();
-		await waitFor(() => silences().length > 0, 12000);
-		expect(silences()[0].attributes).toEqual({ owner: 'pubsub', timeoutMs: 10000 });
+		// The production timer gives the socket a turn to report pending data.
+		// A polling deadline can expire before that turn when the worker stalls.
+		const silence = await Promise.race([
+			firstSilence.promise,
+			serverAnswered.then(() => { throw new Error('the paused server answered before the subscriber reported silence'); })
+		]);
+		expect(silence.attributes).toEqual({ owner: 'pubsub', timeoutMs: 10000 });
 
 		// On a cluster another node takes the channel while the paused one still
 		// holds every command; a standalone server delivers again once it answers.
@@ -145,12 +143,12 @@ describe('subscriber connections whose server stops answering (integration)', ()
 			return platform.published.some((p) => p.event === 'back');
 		}, PAUSE_MS + 5000);
 		if (isClusterBackend()) {
-			expect(Date.now()).toBeLessThan(pausedUntil);
+			expect(resumed).toBe(false);
 		} else {
 			// Delivered by a new connection: the silent one was closed, not waited out.
 			expect(await subscriberIds(holder)).not.toContain(before);
 		}
-		expect(silences()).toHaveLength(1);
+		expect(silences).toHaveLength(1);
 		expect(unhandled).not.toHaveBeenCalled();
 	}, 45000);
 });
