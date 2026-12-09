@@ -412,6 +412,7 @@ export function createReplay(client, options = {}) {
 			}
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
+			if (epoch != null) epochCache.set(topic, Number(epoch));
 			mPublishes?.inc(topicLabels(mt(topic)));
 
 			// The WAIT behind the write that stored the entry; its failure is

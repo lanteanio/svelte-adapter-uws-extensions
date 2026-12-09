@@ -134,14 +134,14 @@ if cached and live then
     -- seq may index an unrelated entry in the restarted numbering.
     if curEpoch == 0 then
       if confirm then redis.call('incrby', seqKey, 0) end
-      return {1, tonumber(cached)}
+      return {1, tonumber(cached), epochText}
     end
   else
     local cachedEpoch = tonumber(string.sub(cached, 1, sep - 1))
     local cachedSeq = tonumber(string.sub(cached, sep + 1))
     if cachedEpoch == curEpoch then
       if confirm then redis.call('incrby', seqKey, 0) end
-      return {1, cachedSeq}
+      return {1, cachedSeq, epochText}
     end
   end
 end
@@ -537,6 +537,7 @@ export function createStreamReplay(client, options = {}) {
 			if (result[0] === 'mode') publishedSeq(result, undefined);
 			const isDuplicate = Number(result[0]) === 1;
 			const seq = Number(result[1]);
+			if (result[2] != null) epochCache.set(topic, Number(result[2]));
 
 			// Counted as the store answered, before the confirmation, as publish()
 			// counts: an entry stored without enough replicas is still stored.
@@ -629,6 +630,7 @@ export function createStreamReplay(client, options = {}) {
 			}
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
+			if (epoch != null) epochCache.set(topic, Number(epoch));
 			mPublishes?.inc({ topic: mt(topic) });
 
 			// The WAIT behind the write that stored the entry; its failure is

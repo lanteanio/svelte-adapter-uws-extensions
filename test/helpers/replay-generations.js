@@ -15,6 +15,10 @@ export function interceptReplayRead(client, around) {
 export function replayGenerationCases(fixture) {
 	it('publishes the allocated sequence and generation together across a topic reset', async () => {
 		const { replay, platform } = fixture();
+		const cold = 'live-generation-first-write';
+		expect(replay.cachedEpoch(cold)).toBe(0);
+		await replay.publish(platform, cold, 'change', 0);
+		expect(replay.cachedEpoch(cold)).toBe(platform.published.at(-1).options.epoch);
 		const topic = 'live-generation-reset';
 		for (let generation = 0; generation < 2; generation++) {
 			const vacant = await replay.currentEpoch(topic);

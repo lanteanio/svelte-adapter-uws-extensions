@@ -629,7 +629,7 @@ export const actions = {
 };
 ```
 
-The live frame carries the buffer's seq, so a resuming client gap-fills against the same numbers on every instance. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` sends while storage is down, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
+The buffer publishes the sequence and generation from the same durable write. Clients that advertise `seq.epoch:1` receive both on numbered live frames, including the first frame after a topic reset. Older clients receive the sequence alone. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` sends while storage is down, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
 
 ```js
 // In +page.server.js
