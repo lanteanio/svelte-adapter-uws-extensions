@@ -58,6 +58,16 @@ afterEach(async () => {
 afterAll(async () => { await client.end(); });
 
 describe('bounded PostgreSQL dead-letter retention', () => {
+	it('skips the cleanup transaction for captures within their retention limits', async () => {
+		const metrics = createMetrics();
+		const dlq = store(client, { max: 2, cleanupInterval: 0, metrics });
+		await dlq.add(record());
+		await dlq.add(record());
+		expect(metrics.serialize()).not.toContain('postgres_cleanup_runs_total{result=');
+		await dlq.add(record());
+		expect(await physicalCount()).toBe(2);
+		expect(metrics.serialize()).toContain('postgres_cleanup_runs_total{result="complete",store="dead-letter"} 1');
+	});
 	it('limits write cleanup to 1000 rows and idle passes restore the cap without TTL', async () => {
 		const ticks = timers();
 		const dlq = store(client, { max: 2 });
@@ -178,7 +188,10 @@ describe('bounded PostgreSQL dead-letter retention', () => {
 				};
 			}
 		};
-		const dlq = store(connection, { max: 2, cleanupInterval: 0 });
+		const dlq = store(connection, { max: 2, cleanupInterval: 0, forgetUserId: () => null });
+		await dlq.ready();
+		// An expired tombstone starts a pass even before the size cap fills.
+		await client.query(`INSERT INTO ${table}_purges (scope, user_id, purged_at) VALUES ('tenant', 'old', 1)`);
 		const leading = dlq.add(record());
 		try {
 			await reached;

@@ -292,9 +292,20 @@ export function createDeadLetter(client, options = {}) {
 	// Set when ready() found drift but could not take the lock in time; the
 	// next cleanup pass rebuilds first, retrying with the pass backoff.
 	let repairPending = false;
+	// Constant-shape reads of the existing scope counts and expiry indexes
+	// avoid a housekeeping transaction when the committed capture fits.
+	const retentionNeeded = `SELECT coalesce(sum(records), 0) > $1::bigint
+		${ttlMs > 0 ? `OR EXISTS (SELECT 1 FROM ${table} WHERE failed_at <= (extract(epoch from now()) * 1000)::bigint - ${ttlMs})` : ''}
+		${forgetUserId ? `OR EXISTS (SELECT 1 FROM ${purgeTable} WHERE purged_at < (extract(epoch from now()) * 1000)::bigint - ${FORGET_TOMBSTONE_MS})` : ''}
+		AS needed FROM ${scopeTable}`;
 	let ttlFirst = true;
 	const cleanup = scheduleCleanup({
 		client, table, kind: 'dead-letter', interval: cleanupInterval, metrics: m, coalesce: true,
+		async neededAfterWrite() {
+			if (repairPending) return true;
+			try { return (await client.query(retentionNeeded, [max])).rows[0]?.needed !== false; }
+			catch { return true; } // Let the maintenance pass report backend failures.
+		},
 		ready: ensureTable, healthy: () => !b || b.isHealthy,
 		success: () => b?.success(),
 		// A pass deletes rows whose triggers update shared per-scope count rows,

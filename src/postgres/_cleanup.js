@@ -108,7 +108,7 @@ export async function runCleanupPass(client, table, work, stopped = () => false,
 }
 
 // `committed(detail)` receives what `work` returned, once its pass committed.
-export function scheduleCleanup({ client, table, kind, interval, metrics, ready, healthy, success, failure, work, committed, isolation, coalesce = false }) {
+export function scheduleCleanup({ client, table, kind, interval, metrics, ready, healthy, success, failure, work, committed, isolation, coalesce = false, neededAfterWrite }) {
 	if (!Number.isInteger(interval) || interval < 0 || interval > 2147483647) {
 		throw new Error('postgres cleanup: cleanupInterval must be an integer between 0 and 2147483647');
 	}
@@ -131,7 +131,7 @@ export function scheduleCleanup({ client, table, kind, interval, metrics, ready,
 		retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
 		return delay;
 	}
-	async function run(trailing = false) {
+	async function run(trailing = false, afterWrite = true) {
 		if (stopped) return;
 		if (running) {
 			if (coalesce) trailingRequested = true;
@@ -152,6 +152,7 @@ export function scheduleCleanup({ client, table, kind, interval, metrics, ready,
 			if (healthy && !healthy()) return;
 			await ready();
 			if (stopped) return;
+			if (afterWrite && neededAfterWrite && !(await neededAfterWrite())) return;
 			const result = await runCleanupPass(client, table, work, () => stopped, isolation);
 			runs?.inc({ store: kind, result: result.result });
 			if (result.rows) removed?.inc({ store: kind }, result.rows);
@@ -181,7 +182,7 @@ export function scheduleCleanup({ client, table, kind, interval, metrics, ready,
 		}
 	}
 	async function tick() {
-		const outcome = await run();
+		const outcome = await run(false, false);
 		schedule(outcome?.result === 'budget' ? Math.min(interval, 100) : interval);
 	}
 	schedule();
