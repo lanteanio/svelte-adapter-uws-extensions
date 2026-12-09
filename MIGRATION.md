@@ -95,7 +95,7 @@ companion formed by appending `:erase` to its full key. For example,
 fence and have no companion. The companion contains `0` when no receipts were
 present at initialization and `1` when receipt checks are required. It expires
 after the cursor TTL. Snapshots do not refresh that TTL; a missing companion
-causes the next snapshot to rediscover retained receipts atomically.
+makes snapshots check the receipts for the fields they write.
 
 **Do not run one-key erasure writers and companion-based snapshot writers
 concurrently. A rolling deployment or rollback that mixes them is not
@@ -107,7 +107,7 @@ A partial check for other movers or other receipts does not close this gap.
 For an upgrade, stop and disconnect every cursor worker running an erasure
 script without the companion `SET` before starting any worker with the
 companion-based snapshot script. Start the new workers only after the old
-writers have stopped. Initialization recognizes receipts already retained in
+writers have stopped. The snapshot script checks retained receipts in
 existing hashes, so no data rewrite is needed once the old writers are gone.
 
 For a rollback, stop and disconnect every companion-based snapshot and erasure
@@ -122,8 +122,7 @@ verify that every companion has expired.** Stop the one-key writers first, and
 finish this barrier before starting any new snapshot worker. An old erasure can
 leave a retained receipt beside an existing quiet `0`; stopping the old writer
 does not change that companion. The old script cannot update state whose key it
-does not know. Initialization rediscovers the receipt only when the companion
-is absent.
+does not know. Removing that companion restores per-field receipt checks.
 
 For deletion, use `SCAN ... MATCH '<keyPrefix>cursor:*:erase'` on a standalone
 database or on every Redis/Valkey Cluster master, and delete only the matching
@@ -137,15 +136,14 @@ with `+unlink` is an equivalent deletion choice.
 To use expiry instead, wait at least the configured cursor TTL after the last
 companion write, then verify with `SCAN` on the standalone database or every
 Cluster master that no `<keyPrefix>cursor:*:erase` key remains. Do not rely on
-elapsed time alone. Once deletion or expiry is verified, the first new snapshot
-uses `HSCAN` on the cursor hash, finds receipts retained by old erasures, writes
-companion state `1`, and refuses delayed positions at or below their erased
-activations.
+elapsed time alone. Once deletion or expiry is verified, new snapshots check receipt fields with bounded
+`HMGET` calls and refuse delayed positions at or below their erased activations.
 
 The new snapshot path issues `GET` on the companion and, when it is missing,
-`HSCAN` on the cursor hash followed by `SET ... EX <cursor TTL>` on the
-companion. Erasure issues `SET ... EX <cursor TTL>` with value `1`. Grant
-`+get`, `+set`, and `+hscan` to the Redis or Valkey user in addition to the
+`EXISTS` on the cursor hash. An absent hash allows the script to set companion
+state `0` with `SET ... EX <cursor TTL>`. For an existing hash it checks the
+receipt of each field in the write with `HMGET`. Erasure sets state `1` for the
+same TTL. Grant `+get`, `+set`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
 existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
 both keys. An ACL that lists exact cursor keys must also grant the companion
 `<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is
