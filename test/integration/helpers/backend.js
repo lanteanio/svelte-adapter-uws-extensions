@@ -51,6 +51,8 @@ export async function resetBackendKeys(client, pattern) {
 	let lastErr;
 	for (let attempt = 0; attempt < 5; attempt++) {
 		try {
+			// A newly constructed Cluster has no master list until discovery.
+			if (isCluster(client.redis) && client.redis.status !== 'ready') await client.redis.ping();
 			await scanAndUnlink(client.redis, target);
 			return;
 		} catch (err) {

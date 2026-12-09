@@ -273,8 +273,8 @@ describe('redis smooth cluster coordinator (integration)', () => {
 			}
 			return sent;
 		};
-		const a = track(createSmoothCluster(offline, { leaseMs: 300 }));
-		const b = track(createSmoothCluster(client, { leaseMs: 300 }));
+		const a = track(createSmoothCluster(offline, { leaseMs: 10_000 }));
+		const b = track(createSmoothCluster(client, { leaseMs: 10_000 }));
 		const ra = recorder(a);
 		const rb = recorder(b);
 		await warmup(a, b, ra, rb);
@@ -286,13 +286,24 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		expect(fencedReplies).toEqual([1]);
 
 		// A loses its command connection while its tenure is live and queues output.
-		offline.redis.disconnect(true);
-		a.relayBroadcast(T, 'update', { key: 'k', data: 'queued' }, undefined, 1, first.epoch);
+		const reconnect = Promise.withResolvers();
+		const connect = offline.redis.connect.bind(offline.redis);
+		offline.redis.connect = async (...args) => { await reconnect.promise; return connect(...args); };
+		try {
+			offline.redis.disconnect(true);
+			a.relayBroadcast(T, 'update', { key: 'k', data: 'queued' }, undefined, 1, first.epoch);
+			await waitFor(() => offline.redis.offlineQueue.length > 0);
 
-		// The tenure lapses and B takes over before A reconnects.
-		await waitForExpiry('smooth:lease:{' + T + '}');
-		const second = await b.acquireOwner(T);
-		expect(second).not.toBeNull();
+			// Expire the original lease on its server after the write is queued.
+			expect(await client.redis.pexpire(leaseKey, 1)).toBe(1);
+			await waitForExpiry('smooth:lease:{' + T + '}');
+			const second = await b.acquireOwner(T);
+			expect(second).not.toBeNull();
+			expect(second.epoch).not.toBe(first.epoch);
+		} finally {
+			offline.redis.connect = connect;
+			reconnect.resolve();
+		}
 
 		// A reconnects and its queued script runs: Redis refuses it at execution.
 		await waitFor(() => fencedReplies.length === 2, 10_000);
