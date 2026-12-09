@@ -26,12 +26,12 @@ function wait(ms) {
 }
 
 async function waitFor(fn, timeoutMs = 2000) {
-	const start = Date.now();
-	while (Date.now() - start < timeoutMs) {
-		if (await fn()) return;
-		await wait(10);
+	const deadline = Date.now() + timeoutMs;
+	while (!(await fn())) {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+		await wait(Math.min(10, remaining));
 	}
-	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
 /**
@@ -170,11 +170,12 @@ describe('redis crdt cluster coordinator (integration)', () => {
 
 	it('persists a lone holder\'s state too large for the relay once it counted every subscriber', async () => {
 		// Just over what parts can carry: 48 MiB of base64 holds 37748736 bytes.
-		const big = new Array(38000000).fill(7);
+		const big = new Uint8Array(38000000).fill(7);
 		const errors = [];
-		const a = track(createCrdtCluster(client, { persistLeaseMs: 900, onError: (err) => errors.push(err) }));
+		const name = 'crdt-lone-' + randomUUID();
+		const a = track(createCrdtCluster(namedDuplicates(client, name), { persistLeaseMs: 900, onError: (err) => errors.push(err) }));
 		a.onMessage({ onSyncRequest: (declKey, topic, sv, from) => a.sendSyncReply(declKey, topic, big, from) });
-		await wait(150);
+		await waitFor(async () => (await namedPubsubClients(servers, name)).length === 1, 10000);
 		a.relayUpdate('dk1', 'doc:lonebig', big);
 		// Subscribers of earlier tests may still be closing; until they are
 		// gone the round waits for them and the write is refused.
@@ -202,15 +203,32 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			return inst;
 		}
 
+		async function joinReplicas(a, b) {
+			const channel = client.key('crdt:events');
+			const receiver = b.subscribers[0];
+			let joined = false;
+			const onMessage = (name, message) => {
+				if (name !== channel) return;
+				const frame = JSON.parse(message);
+				if (frame.t === topic && frame.k === 'srep' && frame.i === a.crdt.instanceId && frame.to === b.crdt.instanceId) joined = true;
+			};
+			receiver.on('message', onMessage);
+			try {
+				await Promise.all([a, b].map(replica => replica.subscribers[0].subscribe(channel)));
+				await a.join(topic);
+				await b.join(topic);
+				// B received A's targeted reply, so both replicas can exchange traffic.
+				await waitFor(() => joined, 10000);
+			} finally { receiver.off('message', onMessage); }
+		}
+
 		it('delivers an edit the open breaker refused once it closes, so the persister stores both edits', async () => {
 			const backend = createBackend();
 			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 			// a stores nothing during the test, so b is the sole persister.
 			const a = doc(backend, { breaker }, { debounceWait: 60000, debounceMaxWait: 60000 });
 			const b = doc(backend);
-			await a.join(topic);
-			await b.join(topic);
-			await wait(150);
+			await joinReplicas(a, b);
 			expect(await b.crdt.acquirePersist(topic)).toBe(true);
 
 			breaker.failure(new Error('redis down'));
@@ -232,27 +250,17 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const a = doc(backend, {}, quiet);
 			const b = doc(backend, {}, quiet);
 			const channel = client.key('crdt:events');
-			const seen = [];
-			for (const replica of [a, b]) {
-				const subscriber = replica.subscribers[0];
-				subscriber.on('message', (name, message) => {
-					if (name !== channel) return;
-					const frame = JSON.parse(message);
-					if (frame.t === topic) seen.push({ receiver: replica, frame });
-				});
-				await subscriber.subscribe(channel);
-			}
-			await a.join(topic);
-			await b.join(topic);
-			// Finish b's cold join before creating the gap, so only lease
-			// acquisition can supply the missing update.
-			await waitFor(() => seen.some(({ receiver, frame }) =>
-				receiver === b && frame.k === 'srep' && frame.to === b.crdt.instanceId));
+			await joinReplicas(a, b);
 			const sub = b.subscribers[0];
+			let published = false;
+			a.subscribers[0].on('message', (name, message) => {
+				if (name !== channel) return;
+				const frame = JSON.parse(message);
+				if (frame.t === topic && frame.k === 'u' && frame.i === a.crdt.instanceId) published = true;
+			});
 			await sub.unsubscribe(channel);
 			a.edit(topic, 'u1', 1);
-			await waitFor(() => seen.some(({ receiver, frame }) =>
-				receiver === a && frame.k === 'u' && frame.i === a.crdt.instanceId));
+			await waitFor(() => published);
 			await sub.subscribe(channel);
 			expect(b.items(topic)).toEqual({}); // b missed u1
 			expect(await b.crdt.acquirePersist(topic)).toBe(true); // fresh lease
@@ -283,10 +291,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 				await observer.connect();
 				await observer.subscribe(channel);
 				const subscribers = [a.subscribers[0], b.subscribers[0]];
-				await Promise.all(subscribers.map(sub => sub.subscribe(channel)));
-				await a.join(topic);
-				await b.join(topic);
-				await waitFor(() => frames.some(frame => frame.k === 'srep' && frame.to === b.crdt.instanceId));
+				await joinReplicas(a, b);
 
 				// Establish a real gap before either connection can recover. A fast
 				// reconnect after CLIENT KILL could otherwise deliver both live edits.
@@ -320,11 +325,11 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 			const a = doc(backend, {}, quiet);
 			const b = doc(backend, {}, quiet);
-			await a.join(topic);
-			await b.join(topic);
-			await wait(150);
-			a.edit(topic, 'big', 'x'.repeat(50000));
-			await waitFor(() => 'big' in b.items(topic));
+			await joinReplicas(a, b);
+			const value = 'x'.repeat(50000);
+			a.edit(topic, 'big', value);
+			expect(a.items(topic).big).toBe(value);
+			await waitFor(() => b.items(topic).big === value, 10000);
 			const publish = client.redis.publish;
 			const sent = [];
 			client.redis.publish = function (channel, message) {
@@ -351,9 +356,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
 			const a = doc(backend, { breaker, maxEnvelopeBytes: 8000 }, quiet);
 			const b = doc(backend, { maxEnvelopeBytes: 8000 }, quiet);
-			await a.join(topic);
-			await b.join(topic);
-			await wait(150);
+			await joinReplicas(a, b);
 			a.edit(topic, 'big', 'y'.repeat(4000));
 			b.edit(topic, 'big2', 'z'.repeat(4000));
 			await waitFor(() => 'big' in b.items(topic) && 'big2' in a.items(topic));
