@@ -204,10 +204,10 @@ describe('durable background metrics', () => {
 
 	it('samples shared queue depth at most once per interval under continuous successful writes', async () => {
 		const client = mockPgClient(), metrics = createMetrics();
-		const createClient = client.createClient.bind(client);
+		const connect = client.connect.bind(client);
 		let samples = 0;
-		client.createClient = (...args) => {
-			const owner = createClient(...args);
+		client.connect = async (...args) => {
+			const owner = await connect(...args);
 			const query = owner.query.bind(owner);
 			owner.query = (input, ...rest) => {
 				if (input?.text?.includes('AS queued')) samples++;
@@ -393,15 +393,15 @@ describe('durable background metrics', () => {
 
 	it('backs off repeat PostgreSQL depth query failures, reports once and resets after recovery', async () => {
 		const client = mockPgClient(), registry = createMetrics();
-		const createClient = client.createClient;
+		const connect = client.connect.bind(client);
 		const text = 'SELECT queue_sample';
 		let unavailable = false;
 		const reads = vi.fn(() => {
 			if (unavailable) throw Object.assign(new Error('private database text'), { code: '42703' });
 			return { rows: [{ queued: 3, oldest: clock - 500, observed: clock }] };
 		});
-		vi.spyOn(client, 'createClient').mockImplementation(() => {
-			const connection = createClient();
+		vi.spyOn(client, 'connect').mockImplementation(async () => {
+			const connection = await connect();
 			const query = connection.query.bind(connection);
 			connection.query = async (input, ...args) => input?.text === text ? reads() : query(input, ...args);
 			return connection;
@@ -448,10 +448,10 @@ describe('durable background metrics', () => {
 	it('zeros gauges on destruction and ignores a late sampler response', async () => {
 		const client = mockPgClient();
 		const m = createMetrics();
-		const createClient = client.createClient;
+		const connect = client.connect.bind(client);
 		let finishSample;
-		vi.spyOn(client, 'createClient').mockImplementation(() => {
-			const connection = createClient();
+		vi.spyOn(client, 'connect').mockImplementation(async () => {
+			const connection = await connect();
 			const query = connection.query.bind(connection);
 			connection.query = (input, values) => {
 				if (typeof input === 'object' && input.text.includes('AS queued')) return new Promise(resolve => { finishSample = resolve; });

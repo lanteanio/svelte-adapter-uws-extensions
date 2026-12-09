@@ -255,7 +255,7 @@ describe('PostgreSQL schema contracts', () => {
 		const runtime = connect({ max: 1, options: `-c search_path=${schema}` });
 		try {
 			await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO schema_contracts_runtime`);
-			await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.svti_jobs TO schema_contracts_runtime`);
+			await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.svti_jobs, ${schema}.svti_jobs_sampler TO schema_contracts_runtime`);
 			await admin.query(`GRANT SELECT ON ${schema}.svti_schema_migrations TO schema_contracts_runtime`);
 			await admin.query(`GRANT USAGE ON SEQUENCE ${schema}.svti_jobs_svti_jobs_id_seq TO schema_contracts_runtime`);
 			await runtime.query('SET ROLE schema_contracts_runtime');

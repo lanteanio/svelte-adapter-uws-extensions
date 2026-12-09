@@ -365,9 +365,10 @@ export function createDeadLetter(client, options = {}) {
 		try {
 			background = createBackgroundMetrics(m, 'dlq', false);
 			backgroundQueue = samplePgBackgroundQueue(client, table,
-				`SELECT count(*)::integer AS queued, min(failed_at) AS oldest,
-				        extract(epoch from clock_timestamp()) * 1000 AS observed
-				   FROM ${table} WHERE ${liveRows}`, ensureTable, background);
+				`SELECT (SELECT coalesce(sum(records), 0) FROM ${scopeTable})
+				        ${ttlMs > 0 ? `- (SELECT count(*) FROM ${table} WHERE NOT (${liveRows}))` : ''} AS queued,
+				        (SELECT min(failed_at) FROM ${table} WHERE ${liveRows}) AS oldest,
+				        extract(epoch from clock_timestamp()) * 1000 AS observed`, ensureTable, background);
 		} catch (error) {
 			cleanup.stop();
 			throw error;

@@ -390,6 +390,21 @@ END` };
 		versions.push(traceColumns.map(column => `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(column)}`));
 		schema.checkpoints[7] = schema.tables;
 	}
+	if (['jobs', 'tasks', 'dead-letter'].includes(store)) {
+		const lease = { name: table + '_sampler', columns: [integer('slot', null), ['owner', 'uuid', true], timestamp('expires_at', true)],
+			primary: ['slot'], indexes: [], checks: [], privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] };
+		const statements = [`CREATE TABLE IF NOT EXISTS ${lease.name} (slot integer PRIMARY KEY, owner uuid NOT NULL, expires_at timestamptz NOT NULL)`];
+		if (store === 'jobs') {
+			const age = index('sample_ready', ['created_at'], 'claimed_at IS NULL AND attempts < max_attempts');
+			const expired = index('sample_expired', ['claimed_until', 'created_at'], 'claimed_at IS NOT NULL AND attempts < max_attempts');
+			// Checkpoints refer to the relation objects for their own versions.
+			schema.tables = schema.tables.map(relation => relation === main ? { ...main, indexes: [...main.indexes, age, expired] } : relation);
+			statements.push(indexSql(table, age), indexSql(table, expired));
+		}
+		schema.tables = [...schema.tables, lease];
+		versions.push(statements);
+		schema.checkpoints[versions.length] = schema.tables;
+	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;
 		const checksum = createHash('sha256').update(JSON.stringify({ store, version, statements })).digest('hex');

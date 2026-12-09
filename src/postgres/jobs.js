@@ -121,7 +121,11 @@ export function createJobQueue(client, options = {}) {
 		`SELECT count(*)::integer AS queued,
 		        extract(epoch from min(created_at)) * 1000 AS oldest,
 		        extract(epoch from clock_timestamp()) * 1000 AS observed
-		   FROM ${table} WHERE attempts < max_attempts AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp()))`,
+		   FROM (
+		        SELECT created_at FROM ${table} WHERE attempts < max_attempts AND claimed_at IS NULL
+		        UNION ALL
+		        SELECT created_at FROM ${table} WHERE attempts < max_attempts AND claimed_at IS NOT NULL AND claimed_until < statement_timestamp()
+		   ) ready_jobs`,
 		ensureTable, background) : null;
 	const measurements = background ? createJobMeasurements(background) : null;
 

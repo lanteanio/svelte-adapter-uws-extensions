@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
+import { createMetrics } from '../../../src/prometheus/index.js';
 import { createJobQueue } from '../../../src/postgres/jobs.js';
 import { createNotifyBridge } from '../../../src/postgres/notify.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -26,10 +27,14 @@ for (const mode of ['session', 'transaction']) {
 		const owner = createJobQueue(deployment, { table });
 		await owner.ready();
 		const runtime = create(url(), { statement_timeout: 0, query_timeout: 2000 });
-		const jobs = createJobQueue(runtime, { table, autoMigrate: false });
+		const metrics = createMetrics();
+		const poolOnly = createPgClient({ pool: runtime.pool });
+		const jobs = createJobQueue(poolOnly, { table, autoMigrate: false, metrics });
 		await jobs.ready();
 		expect((await runtime.query('SHOW statement_timeout')).rows[0].statement_timeout).toBe('125ms');
 		await expect(jobs.enqueue('work', { mode })).resolves.toBeDefined();
+		await expect.poll(() => metrics.serialize(), { timeout: 8000 }).toContain('svelte_realtime_background_queued{kind="job"} 1');
+		jobs.destroy();
 		await expect(runtime.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: '57014' });
 		await expect(runtime.query('SELECT 1')).resolves.toHaveProperty('rowCount', 1);
 		const standalone = runtime.createClient();

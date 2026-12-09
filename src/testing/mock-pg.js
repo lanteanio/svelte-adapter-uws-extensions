@@ -144,6 +144,7 @@ export function mockPgClient(options = {}) {
 
 	/** @type {Map<number, {id: number, queue: string, payload: any, request_id: string|null, traceparent: string|null, tracestate: string|null, claimed_at: number|null, claimed_until: number|null, attempts: number, created_at: Date}>} */
 	const jobRows = new Map();
+	const samplerLeases = new Map();
 	let jobNextId = 1;
 
 	// ----- Advisory locks (session-scoped, like Postgres pg_advisory_lock).
@@ -272,6 +273,20 @@ export function mockPgClient(options = {}) {
 		}
 		if (!values) values = [];
 		let sql = textOrObj.trim().replace(/\s+/g, ' ');
+		const leaseWrite = /^INSERT INTO (\w+_sampler) AS lease /.exec(sql);
+		if (leaseWrite) {
+			const [owner, ttl] = values;
+			const old = samplerLeases.get(leaseWrite[1]);
+			if (old && old.owner !== owner && old.expires > now()) return { rows: [], rowCount: 0 };
+			samplerLeases.set(leaseWrite[1], { owner, expires: now() + ttl });
+			return { rows: [{ slot: 1 }], rowCount: 1 };
+		}
+		const leaseDelete = /^DELETE FROM (\w+_sampler) WHERE slot = 1 AND owner/.exec(sql);
+		if (leaseDelete) {
+			const held = samplerLeases.get(leaseDelete[1])?.owner === values[0];
+			if (held) samplerLeases.delete(leaseDelete[1]);
+			return { rows: [], rowCount: Number(held) };
+		}
 		// A replay read that also stamps its topic's last use: apply the stamp
 		// (only to a row not used within the interval) and dispatch the read.
 		const stamp = /^WITH stamp AS \( UPDATE \w+ SET last_used_at = now\(\) WHERE topic = \$1 AND last_used_at < now\(\) - interval '1 millisecond' \* (\d+) RETURNING 1 \) /.exec(sql);

@@ -104,76 +104,19 @@ function sampleQueue(background, backend, onSnapshot) {
 	};
 }
 
-/** Sample PostgreSQL through one confirmed, session-stable advisory owner. */
+// Renew a database-clock lease instead of holding a connection between samples.
+// A sampler that dies loses eligibility after LEASE_MS. A late reply cannot
+// extend the previous owner's local gauge beyond its original grant.
 export function samplePgBackgroundQueue(client, table, text, ready, background, onSnapshot = undefined) {
-	let entry = null;
-	let closing = null;
-	// A timeout can end the observer's wait while its PostgreSQL pool checkout
-	// is still pending. Keep ownership of that checkout until it actually
-	// settles, and release a late socket without issuing a stale probe.
-	let announcing = null;
-	function announce(current, channel, nonce) {
-		announcing = (async () => {
-			const sender = await client.connect();
-			let failure;
-			try {
-				if (entry === current && !current.failed) await sender.query({
-					text: 'SELECT pg_notify($1, $2)', values: [channel, nonce], query_timeout: DEADLINE_MS
-				});
-			} catch (error) {
-				failure = error;
-				throw error;
-			} finally { sender.release(failure); }
-		})().finally(() => { announcing = null; });
-		return announcing;
-	}
-	function close() {
-		if (closing) return closing;
-		const current = entry;
-		entry = null;
-		if (!current) return Promise.resolve();
-		current.fail();
-		closing = Promise.resolve().then(() => current.connection.end()).catch(() => {}).finally(() => {
-			current.connection.removeListener?.('error', current.fail);
-			current.connection.removeListener?.('end', current.fail);
-			closing = null;
-		});
-		return closing;
-	}
-	function wait(current, promise) {
-		return Promise.race([promise, current.ended]);
-	}
-
-	async function confirm(current) {
-		const connection = current.connection;
-		const channel = 'svti_bg_probe_' + randomUuid().replace(/-/g, '');
-		const nonce = randomUuid();
-		let received;
-		const arrival = new Promise((resolve) => { received = resolve; });
-		const onNotification = (message) => {
-			if (message.channel === channel && message.payload === nonce) received();
-		};
-		connection.on('notification', onNotification);
-		const controller = new AbortController();
-		const cancelled = new Promise((resolve, reject) => {
-			controller.signal.addEventListener('abort', () => reject(new Error('background queue session probe timed out')), { once: true });
-		});
-		cancelled.catch(() => {});
-		const deadline = setTimer(() => controller.abort(), DEADLINE_MS);
-		deadline?.unref?.();
+	const token = randomUuid();
+	const leases = table + '_sampler';
+	let owns = false;
+	async function close() {
+		if (!owns) return;
+		owns = false;
 		try {
-			await wait(current, connection.query({ text: `LISTEN "${channel}"`, query_timeout: DEADLINE_MS }));
-			// A query on the listening connection cannot establish session
-			// stability through a transaction-pooling proxy. Send while idle.
-			await wait(current, announce(current, channel, nonce));
-			await wait(current, Promise.race([arrival, cancelled]));
-			if (current.failed || entry !== current) throw new Error('background queue owner ended');
-			await wait(current, connection.query({ text: `UNLISTEN "${channel}"`, query_timeout: DEADLINE_MS }));
-		} finally {
-			clearTimer(deadline);
-			controller.abort();
-			connection.removeListener('notification', onNotification);
-		}
+			await client.query({ text: `DELETE FROM ${leases} WHERE slot = 1 AND owner = $1::uuid`, values: [token], query_timeout: DEADLINE_MS });
+		} catch { /* The lease also expires if the connection has already closed. */ }
 	}
 
 	let stop = () => Promise.resolve();
@@ -189,45 +132,32 @@ export function samplePgBackgroundQueue(client, table, text, ready, background, 
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_BACKGROUND_QUEUE_SAMPLE, { error, redact: true });
 			},
 			async read(lost, valid) {
-				if (closing) await closing;
-				if (announcing && !entry) return null;
 				await ready();
 				if (!valid()) return null;
-				if (!entry) {
-					const connection = client.createClient();
-					let rejectEnded;
-					const ended = new Promise((resolve, reject) => { rejectEnded = reject; });
-					ended.catch(() => {});
-					const current = { connection, ended, failed: false, owner: false, fail: null };
-					current.fail = () => {
-						if (current.failed) return;
-						current.failed = true;
-						rejectEnded(new Error('background queue owner ended'));
-						lost();
-					};
-					connection.on('error', current.fail);
-					connection.on('end', current.fail);
-					entry = current;
-					await wait(current, connection.connect());
-					if (!valid() || current.failed) throw new Error('background queue owner ended');
-					await confirm(current);
+				const connection = await client.connect();
+				let error;
+				try {
+					if (!valid()) return null;
+					const started = monotonicNow();
+					const election = await connection.query({
+						text: `INSERT INTO ${leases} AS lease (slot, owner, expires_at)
+						       VALUES (1, $1::uuid, statement_timestamp() + $2 * interval '1 millisecond')
+						       ON CONFLICT (slot) DO UPDATE SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
+						       WHERE lease.owner = EXCLUDED.owner OR lease.expires_at <= statement_timestamp()
+						       RETURNING slot`,
+						values: [token, LEASE_MS], query_timeout: DEADLINE_MS
+					});
+					owns = election.rowCount === 1;
+					if (!owns || !valid()) return null;
+					const { rows } = await connection.query({ text, query_timeout: DEADLINE_MS });
+					return rows[0] ? { ...rows[0], validUntil: started + LEASE_MS } : null;
+				} catch (cause) {
+					error = cause;
+					throw cause;
+				} finally {
+					connection.release(error);
+					if (!valid()) await close();
 				}
-				const current = entry;
-				if (!current || current.failed || !valid()) throw new Error('background queue owner ended');
-				if (!current.owner) {
-					const result = await wait(current, current.connection.query({
-						text: 'SELECT pg_try_advisory_lock(1937134698, $1::regclass::oid::integer) AS acquired',
-						values: [table], query_timeout: DEADLINE_MS
-					}));
-					if (entry !== current || current.failed) throw new Error('background queue owner ended');
-					current.owner = result.rows[0]?.acquired === true;
-					if (!current.owner) return null;
-				}
-				// The lock is session-scoped and non-reentrant here: it is acquired
-				// once, never once per scrape, and closing releases it completely.
-				const result = await wait(current, current.connection.query({ text, query_timeout: DEADLINE_MS }));
-				if (entry !== current || current.failed) throw new Error('background queue owner ended');
-				return result.rows[0] ?? null;
 			}
 		}, onSnapshot);
 	} catch (error) {

@@ -24,7 +24,7 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds claim ownership to jobs as version 3 without changing earlier versions', () => {
 		const versions = postgresMigrations({ store: 'jobs' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
 		expect(versions[2].statements).toEqual([
 			'ALTER TABLE svti_jobs ADD COLUMN IF NOT EXISTS claim_token UUID',
 			'DO $migration$ BEGIN LOCK TABLE svti_jobs IN ACCESS EXCLUSIVE MODE; UPDATE svti_jobs SET claim_token = gen_random_uuid() WHERE claimed_at IS NOT NULL AND claim_token IS NULL; BEGIN ALTER TABLE svti_jobs ADD CONSTRAINT chk_svti_jobs_claim_token CHECK ((claimed_at IS NULL AND claim_token IS NULL) OR (claimed_at IS NOT NULL AND claim_token IS NOT NULL)) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END; END $migration$',
@@ -54,7 +54,7 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds bounded dead-letter erasure fences as version 3', () => {
 		const versions = postgresMigrations({ store: 'dead-letter' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 		expect(versions[6].statements).toEqual([
 			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS traceparent TEXT',
 			'ALTER TABLE svti_dead_letter ADD COLUMN IF NOT EXISTS tracestate TEXT'
@@ -133,7 +133,7 @@ describe('PostgreSQL migration contracts', () => {
 		const copy = postgresMigrations({ store: 'jobs' });
 		copy[0].statements.length = 0;
 		expect(postgresMigrations({ store: 'jobs' })).toEqual(original);
-		expect(original.map(entry => entry.version)).toEqual([1, 2, 3, 4]);
+		expect(original.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
 		expect(original.every(entry => /^[0-9a-f]{64}$/.test(entry.checksum))).toBe(true);
 	});
 	it('uses one initialization flight and exposes a retryable failure', async () => {
