@@ -12,7 +12,7 @@ import { getRuntimeEnv, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shar
 let admin, deployment, runtime, schema, owner, role;
 const stores = [];
 const definitions = ['replay', 'jobs', 'tasks', 'idempotency', 'alarm-store', 'dead-letter'];
-const tables = ['svti_replay', 'svti_replay_seq', 'svti_jobs', 'svti_tasks', 'svti_tasks_receipts', 'svti_tasks_pending', 'svti_idempotency', 'svti_alarms', 'svti_dead_letter', 'svti_dead_letter_purges', 'svti_dead_letter_scopes', 'svti_dead_letter_pages'];
+const tables = ['svti_replay', 'svti_replay_seq', 'svti_jobs', 'svti_tasks', 'svti_tasks_receipts', 'svti_tasks_pending', 'svti_idempotency', 'svti_alarms', 'svti_dead_letter', 'svti_dead_letter_purges', 'svti_dead_letter_scopes', 'svti_dead_letter_pages', 'svti_alarms_generations', 'svti_alarms_executions', 'svti_alarms_counts', 'svti_jobs_sampler', 'svti_tasks_sampler', 'svti_dead_letter_sampler'];
 const connect = (name, options = {}) => {
 	const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
 	if (name) { url.username = name; url.password = 'schema-role-fixture'; }
@@ -28,8 +28,7 @@ beforeEach(async () => {
 	for (const store of definitions) await migrate(deployment, { store });
 	await deployment.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
 	await deployment.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(', ')} TO ${role}`);
-	await deployment.query(`GRANT SELECT, INSERT, UPDATE ON svti_alarms_generations TO ${role}`);
-	await deployment.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON svti_alarms_executions TO ${role}`);
+	await deployment.query(`GRANT SELECT, INSERT, UPDATE ON svti_alarms_floors TO ${role}`);
 	await deployment.query(`GRANT SELECT ON svti_schema_migrations TO ${role}`);
 	await deployment.query(`GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${schema} TO ${role}`);
 	runtime = connect(role, { options: `-c search_path=${schema}` });
