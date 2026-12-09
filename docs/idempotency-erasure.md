@@ -94,6 +94,12 @@ Primary keys keep their existing locations. Committed values now have the
 `__idem_result_v2__:` prefix followed by a JSON owner/result envelope. New
 per-user indexes use `byuser:v2\0<tenant>\0<user>` after the configured store
 prefix; their fields are owner tokens, with internal state and expiry metadata.
+When an owner is removed, the store checks a physical field count and inspects
+at most 32 fields to confirm an empty index. A larger index, or one whose
+command grants prevent checking, retains its aggregate expiry after the last
+unarmed owner is acknowledged. This protects live ownership records on servers
+that reclaim expired fields lazily.
+
 The two NUL delimiters keep this namespace disjoint from the legacy one-NUL
 index layout. The existing reserved `byuser:` caller-key rule still applies.
 

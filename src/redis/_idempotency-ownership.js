@@ -22,19 +22,17 @@ if ((not metadata[1] or not metadata[2]) and redis.call('EXISTS', key) ~= 0)
   or not expires or expires < 0 or expires > 9007199254740991 or expires ~= math.floor(expires) then
   return redis.error_reply('invalid idempotency ownership metadata')
 end
--- Only two metadata fields exist. A bounded sample of distinct live fields
--- also excludes passively expired owners, which HLEN can still count.
+-- A physical count at most two proves that only metadata remains. HLEN
+-- can include passively expired entries. Inspect a small hash exactly;
+-- otherwise preserve its existing aggregate deadline. Valkey HRANDFIELD
+-- can return a short sample even when an unsampled live owner remains.
 local function hasOwner()
-  local fields = redis.pcall('HRANDFIELD', key, 3)
-  if not fields.err then return #fields > 2 end
-  -- Redis versions without HRANDFIELD also lack hash field expiry. A
-  -- command ACL can hide HRANDFIELD on newer servers, so check live fields
-  -- with the previously supported command in that case.
-  if string.find(string.lower(fields.err), 'unknown', 1, true) then
-    local count = redis.pcall('HLEN', key)
-    if type(count) == 'number' then return count > 2 end
-  end
-  return #redis.call('HKEYS', key) > 2
+  local count = redis.pcall('HLEN', key)
+  if type(count) ~= 'number' then return true end
+  if count <= 2 then return false end
+  if count > 32 then return true end
+  local fields = redis.pcall('HKEYS', key)
+  return fields.err ~= nil or #fields > 2
 end
 local function expireIndex(arming)
   if not arming and unarmed == 0 and not hasOwner() then

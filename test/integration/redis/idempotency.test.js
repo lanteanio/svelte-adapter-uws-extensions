@@ -239,6 +239,29 @@ describe('redis idempotency (integration)', () => {
 	});
 
 	describe.skipIf(!hashFieldTtl)('byuser index field TTL', () => {
+		it('keeps a second live owner discoverable among expired hash fields after an abort', async () => {
+			const store = createIdempotencyStore(client);
+			const meta = { user: 'sparse' };
+			const keep = await store.acquire('keep', 60, meta);
+			await keep.commit({ kept: true });
+			const discard = await store.acquire('discard', 60, meta);
+			const index = client.key('idem:byuser:v2\0\0sparse');
+			await client.redis.eval(`for batch=1,16 do
+				local fields = {}
+				for offset=1,128 do
+					local field = 'expired:' .. batch .. ':' .. offset
+					redis.call('HSET', KEYS[1], field, 'aold')
+					fields[#fields+1] = field
+				end
+				redis.call('HPEXPIRE', KEYS[1], 1, 'FIELDS', #fields, unpack(fields))
+			end return 1`, 1, index);
+			await waitRedisMs(client, 10);
+			await discard.abort();
+			expect((await store.acquire('keep')).result).toEqual({ kept: true });
+			expect(await store.purgeUser(null, 'sparse')).toBe(1);
+			expect(await client.redis.get(client.key('idem:keep'))).toBeNull();
+		});
+
 		// Proves the HPEXPIRE call shape against the real server (the mock
 		// cannot catch an argument-order mistake the server would reject).
 		// The Valkey tiers re-run this on a real Valkey 9.0+.
