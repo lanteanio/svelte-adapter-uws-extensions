@@ -61,6 +61,7 @@ import { scanKeys } from './redis-scan.js';
 import { evalCached } from './eval-cached.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { topicInTenant, TENANT_TOPIC_NS } from './tenant-topic.js';
+import { isTenantId, MAX_TENANT_ID_LEN } from './forget-identity.js';
 import { defineOptions, describeValue, option } from './options.js';
 
 // The realtime layer's cluster key shapes (room-owner.js / presence.js /
@@ -106,7 +107,7 @@ const OWNER_FORGET_EVICT_SCRIPT =
 	"  if string.sub(f, 1, 2) == 'j:' then\n" +
 	"    local cand = string.sub(f, 3)\n" +
 	"    local s = tonumber(all[i + 1])\n" +
-	"    if bestSeq == nil or s < bestSeq or (s == bestSeq and cand < best) then\n" +
+	"    if s ~= nil and s > -math.huge and s < math.huge and (bestSeq == nil or s < bestSeq or (s == bestSeq and cand < best)) then\n" +
 	"      best = cand\n" +
 	"      bestSeq = s\n" +
 	"    end\n" +
@@ -141,8 +142,6 @@ const OWNER_FORGET_EVICT_SCRIPT =
 //
 // `_` is safe here only because `tenantTopicSql` uses `left(topic, ...)` rather
 // than LIKE, where `_` is a single-character wildcard; see tenant-topic.js.
-const VALID_TENANT_ID = /^[a-zA-Z0-9_.:-]+$/;
-const MAX_TENANT_ID_LEN = 64;
 function validateTenantId(tenantId) {
 	// A missing tenant is refused rather than read as the untenanted scope: a
 	// qualified store would otherwise erase only the null-tenant identity and
@@ -161,7 +160,7 @@ function validateTenantId(tenantId) {
 			typeof tenantId + '. Stringify it at the call site, using the same representation the data was written under.'
 		);
 	}
-	if (!VALID_TENANT_ID.test(tenantId) || tenantId.length > MAX_TENANT_ID_LEN) {
+	if (!isTenantId(tenantId)) {
 		throw new Error(
 			'forget-store: tenant id must be a non-empty string of [a-zA-Z0-9_.:-], at most ' +
 			MAX_TENANT_ID_LEN + ' chars (a "/" would let one tenant\'s scope reach another\'s); got ' + describeValue(tenantId)
@@ -382,7 +381,11 @@ export function createForgetStore(stores, options) {
 
 	return {
 		async purgeUser(tenantId, userId, cascade) {
-			if (typeof userId !== 'string' || userId.length === 0) return {};
+			if (typeof userId !== 'string' || userId.length === 0) {
+				return redis
+					? { rowsAffected: {}, ownerSuccessions: [], presenceTopics: [], cursorTopics: [] }
+					: {};
+			}
 			tenantId = validateTenantId(tenantId);
 			const jobNames = entries.map(([name]) => name);
 			const jobs = entries.map(([name, s]) => {

@@ -194,7 +194,7 @@ function receiptScope(name, query, label) {
 		throw new TypeError(`postgres tasks: ${label} requires an options object with tenantId and idempotencyKey`);
 	}
 	if (!Object.hasOwn(query, 'tenantId') || !isTenantId(query.tenantId)) {
-		throw new TypeError(`postgres tasks: ${label} tenantId must be null (the untenanted scope) or 1-64 characters of [a-zA-Z0-9_-]`);
+		throw new TypeError(`postgres tasks: ${label} tenantId must be null (the untenanted scope) or 1-64 characters of [a-zA-Z0-9_.:-]`);
 	}
 	const key = query.idempotencyKey;
 	if (typeof key !== 'string' || key.length === 0) {

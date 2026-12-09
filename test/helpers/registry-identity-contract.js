@@ -65,7 +65,7 @@ export function registryIdentityContract(getClient) {
 
 		it('rejects bare string and malformed targets', async () => {
 			const registry = make();
-			for (const target of ['42', { userId: '42' }, { tenantId: 'a.b', userId: '42' }, { tenantId: 'ta', userId: '' }, null]) {
+			for (const target of ['42', { userId: '42' }, { tenantId: 'a/b', userId: '42' }, { tenantId: 'ta', userId: '' }, null]) {
 				await expect(registry.lookup(target), JSON.stringify(target)).rejects.toThrow(TypeError);
 				await expect(registry.send(target, 'topic', 'event'), JSON.stringify(target)).rejects.toThrow(TypeError);
 				await expect(registry.sendCoalesced(target, { key: 'k', topic: 't', event: 'e' })).rejects.toThrow(TypeError);
@@ -76,7 +76,7 @@ export function registryIdentityContract(getClient) {
 		it('registers nothing for a throwing or malformed extractor and closes without throwing', async () => {
 			const platform = mockPlatform();
 			const registry = make({ identifyIdentity: (ws) => { const v = ws.getUserData().identity; if (v === 'throw') throw new Error('no'); return v; } });
-			for (const identity of ['throw', 'bare', { userId: 'u' }, { tenantId: 'a:b', userId: 'u' }]) {
+			for (const identity of ['throw', 'bare', { userId: 'u' }, { tenantId: 'a/b', userId: 'u' }]) {
 				const ws = socket(identity, 's-x');
 				await registry.hooks.open(ws, { platform });
 				await expect(registry.hooks.close(ws, { platform })).resolves.toBeUndefined();
@@ -202,8 +202,10 @@ export function registryIdentityContract(getClient) {
 			const registry = make();
 			const store = createForgetStore({ registry });
 			await registry.hooks.open(socket({ tenantId: 'ta', userId: '42' }, 's-a'), { platform });
-			await expect(registry.purgeUser('a.b', '42')).rejects.toThrow(TypeError);
-			await expect(store.purgeUser('a.b', '42')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+			await expect(registry.purgeUser('a/b', '42')).rejects.toThrow(TypeError);
+			await expect(store.purgeUser('a/b', '42')).rejects.toThrow(/tenant id/);
+			await expect(registry.purgeUser('a.b', '42')).resolves.toBe(0);
+			await expect(store.purgeUser('a.b', '42')).resolves.toEqual({ registry: 0 });
 			await expect(registry.purgeUser(undefined, '42')).rejects.toThrow(/tenantId/);
 			await expect(store.purgeUser(undefined, '42')).rejects.toThrow(/tenant id is required/);
 			expect(await store.purgeUser('ta', '42')).toEqual({ registry: 1 });

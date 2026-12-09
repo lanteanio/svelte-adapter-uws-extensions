@@ -60,6 +60,55 @@ describe('forget-store tenant scoping', () => {
 		const res = await forget.purgeUser(null, 'user-1');
 		expect(res.rowsAffected.roomOwners).toBe(1);
 	});
+
+	it('skips corrupt non-numeric and non-finite join sequence entries in OWNER_FORGET_EVICT_SCRIPT without crashing mid-mutation', async () => {
+		const client = mockRedisClient('');
+		const redis = client.redis;
+		await redis.hset(
+			'__live-room-owner:@t/acme.com/room1',
+			'o', 'user-1',
+			'j:user-1', '1',
+			'n:user-1', '1',
+			'j:aaa-neg-inf', '-1e309',
+			'j:aaa-pos-inf', '1e309',
+			'j:aaa-nan', 'NaN',
+			'j:corrupt', 'not-a-number',
+			'j:user-2', '5',
+			'n:user-2', '1'
+		);
+		await redis.hset(
+			'__live-room-owner:@t/acme.com/room2',
+			'o', 'user-1',
+			'j:user-1', '1',
+			'n:user-1', '1',
+			'j:corrupt-only', 'NaN',
+			'j:inf-only', '-1e309'
+		);
+		const forget = createForgetStore([], { redis });
+		const res = await forget.purgeUser('acme.com', 'user-1');
+		expect(res.rowsAffected.roomOwners).toBe(2);
+		expect((await redis.hgetall('__live-room-owner:@t/acme.com/room1')).o).toBe('user-2');
+		expect((await redis.hgetall('__live-room-owner:@t/acme.com/room2')).o).toBeUndefined();
+		expect(res.ownerSuccessions).toEqual(expect.arrayContaining([
+			expect.objectContaining({ topic: '@t/acme.com/room1', owner: 'user-2', reason: 'succeeded' }),
+			expect.objectContaining({ topic: '@t/acme.com/room2', owner: null, reason: 'vacated' })
+		]));
+	});
+
+	it('returns the full empty envelope for empty or non-string userId when redis is configured', async () => {
+		const redis = mockRedisClient('').redis;
+		const withRedis = createForgetStore([], { redis });
+		const withoutRedis = createForgetStore([]);
+		for (const empty of ['', null, undefined, 123]) {
+			expect(await withRedis.purgeUser('acme.com', empty)).toEqual({
+				rowsAffected: {},
+				ownerSuccessions: [],
+				presenceTopics: [],
+				cursorTopics: []
+			});
+			expect(await withoutRedis.purgeUser('acme.com', empty)).toEqual({});
+		}
+	});
 });
 
 describe('forget-store purge fan-out', () => {

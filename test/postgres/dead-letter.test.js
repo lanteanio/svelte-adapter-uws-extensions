@@ -1210,7 +1210,11 @@ describe('postgres dead-letter erasure fences', () => {
 		await store.purgeUser(null, 'u1');
 		clockMs += 1;
 		expect(await store.add(fencedRecord())).not.toBeNull();
-		await expect(store.purgeUser('bad/tenant', 'u1')).rejects.toThrow(TypeError);
+		await expect(store.purgeUser('acme.com', 'u1')).resolves.toBe(0);
+		await expect(store.purgeUser('acme:eu', 'u1')).resolves.toBe(0);
+		for (const bad of ['', undefined, 7, 'bad/tenant', 'bad~tenant', 'a b', 'x'.repeat(65)]) {
+			await expect(store.purgeUser(bad, 'u1')).rejects.toThrow(TypeError);
+		}
 	});
 
 	it('expires and prunes tombstones after ten minutes with bounded write-time cleanup', async () => {

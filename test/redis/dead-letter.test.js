@@ -345,17 +345,19 @@ describe('redis dead-letter forget tombstone (right-to-erasure completeness)', (
 		expect(await s.count()).toBe(0);
 	});
 
-	it('purgeUser refuses a tenant id its tombstone key cannot carry', async () => {
+	it('purgeUser refuses a tenant id outside the shared erasure grammar', async () => {
 		const s = createDeadLetter(client, { forgetUserId: byAuthor });
 		await s.add(drec({ topic: '@t/a/b/orders' }));
-		for (const tenantId of ['a/b', '~', 'a~b', 7]) {
+		for (const tenantId of ['', undefined, 'a/b', '~', 'a~b', 'a b', 'x'.repeat(65), 7]) {
 			await expect(s.purgeUser(tenantId, 'u1')).rejects.toThrow(TypeError);
 		}
 		// Nothing was written or removed by the refused calls.
 		expect(await s.count()).toBe(1);
-		for (const scope of ['a/b', '~', 'a~b', '7', 7]) {
+		for (const scope of ['', null, 'a/b', '~', 'a~b', '7', 7]) {
 			expect(await client.redis.exists(client.key('dlq:tombstone:v2:{dlq}:' + JSON.stringify([scope, 'u1'])))).toBe(0);
 		}
+		expect(await s.purgeUser('acme.com', 'u1')).toBe(0);
+		expect(await s.purgeUser('acme:eu', 'u1')).toBe(0);
 		expect(await s.purgeUser('a', 'u1')).toBe(1);
 		expect(await createDeadLetter(client).purgeUser('a/b', 'u1').catch((e) => e)).toBeInstanceOf(TypeError);
 	});

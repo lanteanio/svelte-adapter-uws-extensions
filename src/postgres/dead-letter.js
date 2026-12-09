@@ -82,6 +82,7 @@ import { withBreaker, pgFailure } from './_breaker.js';
 import { createStoreSchema } from './migrations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { TENANT_TOPIC_NS, tenantTopicSql, topicTenantScope } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
@@ -703,8 +704,8 @@ export function createDeadLetter(client, options = {}) {
 		 * @returns {Promise<number>} records removed
 		 */
 		async purgeUser(tenantId, userId) {
-			if (tenantId != null && tenantId !== '' && (typeof tenantId !== 'string' || /[/~]/.test(tenantId))) {
-				throw new TypeError('postgres dead-letter: purgeUser tenant id must be null or a string without "/" or "~"');
+			if (!isTenantId(tenantId)) {
+				throw new TypeError('postgres dead-letter: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
 			}
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			const scope = tenantTopicSql(tenantId, 2);

@@ -89,7 +89,8 @@ export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	/**
 	 * Right-to-erasure: delete every record stamped with a user's id in the
 	 * tenant scope (needs `forgetUserId`), and fence captures of deliveries
-	 * already in flight. Throws `TypeError` for a tenant id containing `/` or `~`.
+	 * already in flight. Throws `TypeError` unless `tenantId` is `null` or 1-64
+	 * characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	clear(): Promise<void>;

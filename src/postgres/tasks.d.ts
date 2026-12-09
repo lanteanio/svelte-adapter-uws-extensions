@@ -193,7 +193,7 @@ export interface TaskRunnerOptions {
 	/**
 	 * Tenant-qualified alternative to `forgetUserId`; configuring both throws.
 	 * Returns the exact `{ tenantId, userId }` that owns a task (`tenantId` is
-	 * server-trusted: 1 to 64 characters of `[a-zA-Z0-9_-]`, or `null` for the
+	 * server-trusted: 1 to 64 characters of `[a-zA-Z0-9_.:-]`, or `null` for the
 	 * untenanted scope), or `null` / `undefined` for an unattributed task.
 	 * Extracted once before the row is inserted and stored as
 	 * `identity_version = 1` with `tenant_id` and `user_id`; retries, recovery

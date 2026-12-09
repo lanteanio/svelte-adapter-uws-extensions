@@ -160,7 +160,7 @@ export function sessionIdentityContract(getClient) {
 			const bad = [
 				() => { throw new Error('no owner'); },
 				() => ({ userId: 'u' }),
-				() => ({ tenantId: 'a.b', userId: 'u' }),
+				() => ({ tenantId: 'a/b', userId: 'u' }),
 				() => ({ tenantId: 't', userId: '' }),
 				() => 'u'
 			];
@@ -242,8 +242,10 @@ export function sessionIdentityContract(getClient) {
 			const store = createForgetStore({ sessions: s });
 			await s.set('a', owner('ta', '42'));
 			await s.set('b', owner('tb', '42'));
-			await expect(s.purgeUser('a.b', '42')).rejects.toThrow(TypeError);
-			await expect(store.purgeUser('a.b', '42')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+			await expect(s.purgeUser('a/b', '42')).rejects.toThrow(TypeError);
+			await expect(store.purgeUser('a/b', '42')).rejects.toThrow(/tenant id/);
+			await expect(s.purgeUser('a.b', '42')).resolves.toBe(0);
+			await expect(store.purgeUser('a.b', '42')).resolves.toEqual({ sessions: 0 });
 			await expect(s.purgeUser(undefined, '42')).rejects.toThrow(/tenantId/);
 			await expect(store.purgeUser(undefined, '42')).rejects.toThrow(/tenant id is required/);
 			expect(await s.get('a')).not.toBeNull();

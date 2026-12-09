@@ -46,7 +46,7 @@ describe('postgres tasks tenant-qualified identity', () => {
 	});
 
 	it('writes no row when the extractor throws or returns a malformed identity', async () => {
-		for (const extractor of [() => { throw new Error('no owner'); }, () => ({ userId: 'u' }), () => ({ tenantId: 'a.b', userId: 'u' }), () => ({ tenantId: 't', userId: '' }), () => 'u']) {
+		for (const extractor of [() => { throw new Error('no owner'); }, () => ({ userId: 'u' }), () => ({ tenantId: 'a/b', userId: 'u' }), () => ({ tenantId: 't', userId: '' }), () => 'u']) {
 			const client = mockPgClient();
 			const r = runner(client, { forgetIdentity: extractor });
 			r.register('job', async () => 'ok');
@@ -79,8 +79,10 @@ describe('postgres tasks tenant-qualified identity', () => {
 		const store = createForgetStore({ tasks: r });
 		await r.enqueue('job', { input: owner('ta', '42') });
 		await r.enqueue('job', { input: owner('tb', '42') });
-		await expect(r.purgeUser('a.b', '42')).rejects.toThrow(TypeError);
-		await expect(store.purgeUser('a.b', '42')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
+		await expect(r.purgeUser('a/b', '42')).rejects.toThrow(TypeError);
+		await expect(store.purgeUser('a/b', '42')).rejects.toThrow(/tenant id/);
+		await expect(r.purgeUser('acme.com', '42')).resolves.toBe(0);
+		await expect(store.purgeUser('acme:eu', '42')).resolves.toEqual({ tasks: 0 });
 		await expect(r.purgeUser(undefined, '42')).rejects.toThrow(/tenantId/);
 		await expect(store.purgeUser(undefined, '42')).rejects.toThrow(/tenant id is required/);
 		expect(client._getTaskRows().size).toBe(2);

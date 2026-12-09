@@ -9,15 +9,15 @@ import {
 } from '../../src/shared/forget-identity.js';
 
 describe('tenant-qualified erasure identity', () => {
-	it('accepts realtime tenant ids and the null tenant', () => {
-		for (const tenantId of [null, 'a', 'A-z_09', 'x'.repeat(64)]) {
+	it('accepts shared erasure tenant ids and the null tenant', () => {
+		for (const tenantId of [null, 'a', 'A-z_09', 'acme.com', 'acme:eu', 'x'.repeat(64)]) {
 			expect(readIdentity({ tenantId, userId: 'u' }, 'test')).toEqual({ tenantId, userId: 'u' });
 			expect(purgeIdentity(tenantId, 'u', 'test')).toEqual({ tenantId, userId: 'u' });
 		}
 	});
 
-	it('refuses tenant ids outside the realtime grammar', () => {
-		for (const tenantId of ['', 'x'.repeat(65), 'a.b', 'a:b', 'a/b', 'a b', '\u00e4', 1, false, {}]) {
+	it('refuses tenant ids outside the shared erasure grammar', () => {
+		for (const tenantId of ['', 'x'.repeat(65), 'a/b', 'a~b', 'a b', '\u00e4', 1, false, {}]) {
 			expect(() => readIdentity({ tenantId, userId: 'u' }, 'test'), String(tenantId)).toThrow(TypeError);
 			expect(() => purgeIdentity(tenantId, 'u', 'test'), String(tenantId)).toThrow(TypeError);
 		}
@@ -66,7 +66,7 @@ describe('tenant-qualified erasure identity', () => {
 
 	it('decodes only canonical keys of valid identities', () => {
 		const b64 = (text) => Buffer.from(text).toString('base64url');
-		for (const key of ['', 'conns', b64('["t"]'), b64('["t","u",1]'), b64('["a.b","u"]'), b64('[null,""]'), b64('{"tenantId":"t"}'), b64('[ "t","u"]'), b64('["t","u"]') + '=', 'not base64!']) {
+		for (const key of ['', 'conns', b64('["t"]'), b64('["t","u",1]'), b64('["a/b","u"]'), b64('[null,""]'), b64('{"tenantId":"t"}'), b64('[ "t","u"]'), b64('["t","u"]') + '=', 'not base64!']) {
 			expect(identityFromKey(key), key).toBeNull();
 		}
 		expect(tupleIdentity(['t', 'u'])).toEqual({ tenantId: 't', userId: 'u' });

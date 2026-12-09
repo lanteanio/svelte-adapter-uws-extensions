@@ -3,7 +3,7 @@
  * no topic: Redis sessions, the Redis connection registry and Postgres tasks.
  *
  * An identity is `{ tenantId, userId }`. `tenantId` is server-trusted and uses
- * svelte-realtime's tenant id rule (1-64 of `[a-zA-Z0-9_-]`), or is exactly
+ * the shared erasure tenant-id rule (1-64 of `[a-zA-Z0-9_.:-]`), or is exactly
  * `null` for the untenanted scope; null never means every tenant. `userId` is
  * a non-empty string kept exactly as given. The canonical encoding is
  * `JSON.stringify([tenantId, userId])`, which keeps null distinct from every
@@ -15,14 +15,15 @@
 
 import { operationError } from './errors.js';
 
-const TENANT_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+export const TENANT_ID_RE = /^[a-zA-Z0-9_.:-]{1,64}$/;
+export const MAX_TENANT_ID_LEN = 64;
 
 /**
  * @param {unknown} tenantId
  * @returns {tenantId is string | null}
  */
 export function isTenantId(tenantId) {
-	return tenantId === null || (typeof tenantId === 'string' && TENANT_ID.test(tenantId));
+	return tenantId === null || (typeof tenantId === 'string' && TENANT_ID_RE.test(tenantId));
 }
 
 /**
@@ -40,7 +41,7 @@ export function readIdentity(value, label) {
 	}
 	const identity = /** @type {Record<string, unknown>} */ (value);
 	if (!Object.hasOwn(identity, 'tenantId') || !isTenantId(identity.tenantId)) {
-		throw new TypeError(`${label}: tenantId must be null or 1-64 characters of [a-zA-Z0-9_-]`);
+		throw new TypeError(`${label}: tenantId must be null or 1-64 characters of [a-zA-Z0-9_.:-]`);
 	}
 	if (typeof identity.userId !== 'string' || identity.userId.length === 0) {
 		throw new TypeError(`${label}: userId must be a non-empty string`);
@@ -57,7 +58,7 @@ export function readIdentity(value, label) {
  */
 export function purgeIdentity(tenantId, userId, label) {
 	if (!isTenantId(tenantId)) {
-		throw new TypeError(`${label}: tenantId must be null (the untenanted scope) or 1-64 characters of [a-zA-Z0-9_-]`);
+		throw new TypeError(`${label}: tenantId must be null (the untenanted scope) or 1-64 characters of [a-zA-Z0-9_.:-]`);
 	}
 	return { tenantId, userId };
 }

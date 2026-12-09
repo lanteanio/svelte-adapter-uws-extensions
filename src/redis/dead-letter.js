@@ -83,6 +83,7 @@ import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { sampleRedisBackgroundQueue } from '../shared/background-queue.js';
 import { TENANT_TOPIC_NS, topicInTenant, topicTenantScope } from '../shared/tenant-topic.js';
+import { isTenantId } from '../shared/forget-identity.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -753,12 +754,8 @@ export function createDeadLetter(client, options = {}) {
 		 * @returns {Promise<number>} records removed
 		 */
 		async purgeUser(tenantId, userId) {
-			// A tenant scope ends at the first `/` of an `@t/<tenant>/` topic, so a
-			// tenant id holding `/` names no topic and its tombstone would never be
-			// looked up. `~` stays refused with it: other stores name the
-			// untenanted scope `~`.
-			if (tenantId != null && tenantId !== '' && (typeof tenantId !== 'string' || /[/~]/.test(tenantId))) {
-				throw new TypeError('redis dead-letter: purgeUser tenant id must be null or a string without "/" or "~"');
+			if (!isTenantId(tenantId)) {
+				throw new TypeError('redis dead-letter: purgeUser tenant id must be null or 1-64 characters of [a-zA-Z0-9_.:-]');
 			}
 			if (!forgetUserId || typeof userId !== 'string' || userId.length === 0) return 0;
 			// Tombstone FIRST (server clock): a delivery already in flight when
@@ -769,7 +766,7 @@ export function createDeadLetter(client, options = {}) {
 			// window is the documented residual, sized by `forgetTombstoneMs`).
 			// Server clock (TIME), never the caller's, so add()'s server-clock
 			// comparison is skew-immune.
-			const fence = tombstoneKey(tenantId || null, userId);
+			const fence = tombstoneKey(tenantId, userId);
 			let all;
 			try {
 				all = await withBreaker(b, async () => {

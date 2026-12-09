@@ -80,7 +80,10 @@ export interface RedisDeadLetterStore {
 	list(filter?: { topic?: string; limit?: number }): Promise<DeadLetterRecord[]>;
 	/** Topic counts are own properties of a null-prototype record, including prototype-named topics. */
 	summary(): Promise<{ total: number; byTopic: Record<string, number>; oldest: number | null; newest: number | null }>;
-	/** Right-to-erasure: drop every record belonging to a user (needs `forgetUserId`). */
+	/**
+	 * Right-to-erasure: drop every record belonging to a user (needs `forgetUserId`).
+	 * Throws `TypeError` unless `tenantId` is `null` or 1-64 characters of `[a-zA-Z0-9_.:-]`.
+	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
 	clear(): Promise<void>;
 	/** Release the shared depth/age sampler owned by this store. */

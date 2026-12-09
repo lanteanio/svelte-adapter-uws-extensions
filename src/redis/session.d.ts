@@ -121,7 +121,7 @@ export interface DistributedSessionOptions<T = unknown> {
 	 * Tenant-qualified alternative to `forgetUserId`; configuring both throws.
 	 * Receives the same application data and returns the exact
 	 * `{ tenantId, userId }` owning it (`tenantId` is server-trusted: 1 to 64
-	 * characters of `[a-zA-Z0-9_-]`, or `null` for the untenanted scope), or
+	 * characters of `[a-zA-Z0-9_.:-]`, or `null` for the untenanted scope), or
 	 * `null` / `undefined` for an unattributed session, which is stored
 	 * without an index entry and is not reachable by `purgeUser`.
 	 *
