@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
@@ -20,8 +21,8 @@ beforeEach(async () => {
 });
 afterEach(async () => { for (const r of registries) await r.destroy(); resetRuntimeEnv(); });
 afterAll(async () => { await client.quit(); });
-function registry(options = {}) {
-	const r = createConnectionRegistry(client, { identify: ws => ws.getUserData().userId, heartbeat: 100, ...options });
+function registry(options = {}, backend = client) {
+	const r = createConnectionRegistry(backend, { identify: ws => ws.getUserData().userId, heartbeat: 100, ...options });
 	registries.push(r);
 	return r;
 }
@@ -116,30 +117,50 @@ it('reports a refused repair command and retries after the backend row becomes u
 });
 
 it('announces a row restored after a peer close from the script, so peers route sendTo to the surviving socket', async () => {
-	const attributes = () => ({ role: 'reader' });
-	const a = registry({ attributes }), b = registry({ attributes }), peer = registry({ attributes });
-	const wa = socket('a'), wb = socket('b'), pa = mockPlatform();
-	await a.hooks.open(wa, { platform: pa });
-	await b.hooks.open(wb, { platform: mockPlatform() });
-	await peer.hooks.open(mockWs({}), { platform: mockPlatform() });
-	const sub = client.duplicate();
+	const keyPrefix = 'restored-owner:' + randomUUID() + ':';
+	const options = { attributes: () => ({ role: 'reader' }), keyPrefix };
+	const a = registry(options), b = registry(options);
+	const wa = socket('a'), wb = socket('b'), pa = mockPlatform(), pb = mockPlatform();
+	// Observe the routing peer's own subscriber. A write reply on the row's
+	// owner can arrive before another Cluster node forwards that event.
 	const messages = [];
-	try {
-		await sub.subscribe(client.key('__registry-events'));
-		sub.on('message', (_channel, message) => messages.push(message));
-		await b.hooks.close(wb);
-		await restored(peer, 'a');
-		await expect.poll(() => messages.some(m => JSON.parse(m).type === 'open')).toBe(true);
-		expect(messages.filter(m => JSON.parse(m).type === 'open')).toEqual([
-			JSON.stringify({ type: 'open', userId: 'user', instanceId: a.instanceId, attrs: { role: 'reader' } })
-		]);
-		await expect.poll(async () => {
-			await peer.sendTo({ role: 'reader' }, 'room', 'ping', 1);
-			return pa.sent.some(f => f.ws === wa && f.event === 'ping');
-		}).toBe(true);
-	} finally {
-		await sub.quit();
+	const observed = Object.create(client);
+	observed.duplicate = (...args) => {
+		const sub = client.duplicate(...args);
+		sub.on('message', (channel, raw) => {
+			if (channel === client.key(keyPrefix + '__registry-events')) messages.push(raw);
+		});
+		return sub;
+	};
+	const peer = registry(options, observed);
+	const open = owner => JSON.stringify({ type: 'open', userId: 'user', instanceId: owner.instanceId, attrs: { role: 'reader' } });
+	const close = owner => JSON.stringify({ type: 'close', userId: 'user', instanceId: owner.instanceId });
+	const expected = [];
+	async function observe(...events) {
+		expected.push(...events);
+		await expect.poll(() => messages).toEqual(expected);
 	}
+	async function sendOnce(event, platform, ws) {
+		expect(await peer.sendTo({ role: 'reader' }, 'room', event, 1)).toBe(1);
+		await expect.poll(() => platform.sent.some(frame => frame.ws === ws && frame.event === event)).toBe(true);
+	}
+	await peer.hooks.open(mockWs({}), { platform: mockPlatform() });
+	await a.hooks.open(wa, { platform: pa });
+	await observe(open(a));
+	await sendOnce('initial', pa, wa);
+	await b.hooks.open(wb, { platform: pb });
+	await observe(open(b));
+	await sendOnce('replacement', pb, wb);
+	await b.hooks.close(wb);
+	await restored(peer, 'a');
+	await observe(close(b), open(a));
+	await sendOnce('restored', pa, wa);
+	await a.hooks.close(wa);
+	await observe(close(a));
+	expect(await peer.lookup('user')).toBeNull();
+	expect(await peer.sendTo({ role: 'reader' }, 'room', 'closed', 1)).toBe(0);
+	expect(pa.sent.map(frame => frame.event)).toEqual(['initial', 'restored']);
+	expect(pb.sent.map(frame => frame.event)).toEqual(['replacement']);
 });
 
 it.skipIf(!isClusterBackend())('announces every event for a user through the node that owns the user row', async () => {
