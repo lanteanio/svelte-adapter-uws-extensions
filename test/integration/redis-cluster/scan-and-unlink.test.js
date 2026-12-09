@@ -54,6 +54,16 @@ describe('scanAndUnlink (cluster)', () => {
 		await scanAndUnlink(cluster, 'cluster-scan-test:*');
 	});
 
+	it.each([true, false])('clears immediately on a new client (lazyConnect %s)', async lazyConnect => {
+		const key = 'cluster-scan-test:startup';
+		await cluster.set(key, 'present');
+		const fresh = clusterClient({ lazyConnect });
+		try {
+			await scanAndUnlink(fresh, 'cluster-scan-test:*');
+			expect(await cluster.exists(key)).toBe(0);
+		} finally { fresh.disconnect(); }
+	});
+
 	it('removes 100 distinct keys with default (no-hashtag) naming - keys spread across all masters', async () => {
 		// 100 keys with no hashtag means slot = CRC16(key) % 16384, which
 		// naturally distributes across all three masters' slot ranges.
@@ -86,6 +96,16 @@ describe('scanAndUnlink (cluster)', () => {
 			totalAfter += await ownKeys(m);
 		}
 		expect(totalAfter).toBe(0);
+	});
+
+	it.each([true, false])('clears immediately on a new client (lazyConnect %s)', async lazyConnect => {
+		const key = 'cluster-scan-test:startup';
+		await cluster.set(key, 'present');
+		const fresh = clusterClient({ lazyConnect });
+		try {
+			await scanAndUnlink(fresh, 'cluster-scan-test:*');
+			expect(await cluster.exists(key)).toBe(0);
+		} finally { fresh.disconnect(); }
 	});
 
 	it('removes 100 hash-tagged keys (all keys in one slot) without falling back to a single-node scan', async () => {

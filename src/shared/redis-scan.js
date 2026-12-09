@@ -40,6 +40,15 @@ function scanTargets(redis) {
 	return nodes;
 }
 
+// A newly created ioredis Cluster can have no master connections until its
+// first slot discovery. Use its normal command queue and connection policy.
+async function initialTargets(redis) {
+	if (isCluster(redis) && ['wait', 'connecting', 'connect'].includes(redis.status) && !redis.nodes('master').length) {
+		await redis.ping();
+	}
+	return scanTargets(redis);
+}
+
 /**
  * The nodes a keyspace scan must cover, for a caller that drives the SCAN
  * cursor itself (to resume it later, for example). See scanTargets.
@@ -78,7 +87,7 @@ export async function scanKeys(redis, pattern) {
  * @returns {Promise<void>}
  */
 export async function scanEach(redis, pattern, onKeys) {
-	for (const node of scanTargets(redis)) {
+	for (const node of await initialTargets(redis)) {
 		await scanNodeBatches(node, pattern, onKeys);
 	}
 }
@@ -124,7 +133,7 @@ async function unlinkBatch(node, keys, cluster) {
 export async function scanAndUnlink(redis, pattern) {
 	const cluster = isCluster(redis);
 	const outer = redis.options?.keyPrefix || '';
-	for (const node of scanTargets(redis)) {
+	for (const node of await initialTargets(redis)) {
 		// SCAN returns physical keys. UNLINK applies the node connection's
 		// keyPrefix itself, which can differ from the Cluster router's prefix.
 		const nodePrefix = node.options?.keyPrefix || '';
@@ -162,7 +171,7 @@ export async function scanAndUnlink(redis, pattern) {
 export async function scanUnlinkExcept(redis, pattern, keep, onKept) {
 	const cluster = isCluster(redis);
 	// Pass 1: act on every kept key across the whole keyspace first.
-	for (const node of scanTargets(redis)) {
+	for (const node of await initialTargets(redis)) {
 		await scanNodeBatches(node, pattern, async (keys) => {
 			for (const key of keys) if (keep(key)) await onKept(node, key);
 		});
