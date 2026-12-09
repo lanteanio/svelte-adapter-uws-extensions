@@ -65,7 +65,7 @@ describe('createCrdtCluster relay', () => {
 	it('relays an applied update to the OTHER instance and echo-suppresses its own', async () => {
 		a.relayUpdate('dk1', 'board:1', [1, 2, 3]);
 		await settle();
-		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: [1, 2, 3] }]);
+		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array([1, 2, 3]) }]);
 		expect(ra.updates).toEqual([]); // sender does not receive its own relay
 	});
 
@@ -73,13 +73,13 @@ describe('createCrdtCluster relay', () => {
 		// B cold-joins: broadcasts a sync request carrying its state vector.
 		b.requestSync('dk1', 'board:1', [7]);
 		await settle();
-		expect(ra.syncRequests).toEqual([{ declKey: 'dk1', topic: 'board:1', sv: [7], from: b.instanceId }]);
+		expect(ra.syncRequests).toEqual([{ declKey: 'dk1', topic: 'board:1', sv: new Uint8Array([7]), from: b.instanceId }]);
 		expect(rb.syncRequests).toEqual([]); // requester does not answer itself
 
 		// A replies with the missing structs, targeted at B.
 		a.sendSyncReply('dk1', 'board:1', [9, 9], b.instanceId);
 		await settle();
-		expect(rb.syncReplies).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: [9, 9] }]);
+		expect(rb.syncReplies).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array([9, 9]) }]);
 		expect(ra.syncReplies).toEqual([]); // not addressed to A
 	});
 
@@ -299,7 +299,7 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		}
 		expect(await all[1].crdt.acquirePersist(TOPIC)).toBe(true); // fresh lease
 		expect(sent.map((env) => env.k).sort()).toEqual(['srep', 'srep', 'sreq']);
-		expect(sent.filter((env) => Array.isArray(env.b) && env.b.length > 0)).toEqual([]);
+		expect(sent.filter((env) => (typeof env.b === 'string' || Array.isArray(env.b)) && env.b.length > 0)).toEqual([]);
 		expect(applied).toBe(0);
 	});
 
@@ -363,7 +363,9 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		for (const holder of holders) expect(holder.items(TOPIC)).toEqual({ a: 1, b: 2, c: 3 });
 		const updates = sends.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(env => env.k === 'u');
 		expect(updates).toHaveLength(1);
-		expect(itemsOf(updates[0].b)).toEqual({ a: 1, b: 2, c: 3 });
+		expect(updates[0].v).toBe(2);
+		expect(typeof updates[0].b).toBe('string');
+		expect(itemsOf(Buffer.from(updates[0].b, 'base64'))).toEqual({ a: 1, b: 2, c: 3 });
 		expect(backend.writes).toEqual([]);
 	});
 
@@ -757,8 +759,8 @@ describe('createCrdtCluster repair after a lost relay', () => {
 	it('repairs a replica whose full state exceeds maxEnvelopeBytes', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
-		const a = instance({ breaker, maxEnvelopeBytes: 20000 }, quiet);
-		const b = instance({ maxEnvelopeBytes: 20000 }, quiet);
+		const a = instance({ breaker, maxEnvelopeBytes: 8000 }, quiet);
+		const b = instance({ maxEnvelopeBytes: 8000 }, quiet);
 		await a.join(TOPIC);
 		await b.join(TOPIC);
 		await settle();
@@ -959,7 +961,7 @@ describe('createCrdtCluster relay retry', () => {
 			await settle();
 			expect(received).toEqual([]);
 			await new Promise((r) => setTimeout(r, 1300));
-			expect(received).toEqual([[7, 7]]);
+			expect(received).toEqual([new Uint8Array([7, 7])]);
 		} finally {
 			a.destroy();
 			b.destroy();
@@ -1095,7 +1097,7 @@ describe('createCrdtCluster envelopes over maxEnvelopeBytes', () => {
 			const bytes = bytesOf(3000);
 			a.relayUpdate('dk1', 'board:1', bytes);
 			await settle();
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array(bytes) }]);
 			expect(sizes.length).toBeGreaterThan(1);
 			for (const size of sizes) expect(size).toBeLessThanOrEqual(2000);
 		} finally {
@@ -1122,7 +1124,7 @@ describe('createCrdtCluster envelopes over maxEnvelopeBytes', () => {
 			client.redis.publish = publish;
 			expect(captured.length).toBeGreaterThan(2);
 			for (const [channel, message] of captured.reverse()) await client.redis.publish(channel, message);
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array(bytes) }]);
 		} finally {
 			a.destroy();
 			b.destroy();
@@ -1149,7 +1151,7 @@ describe('createCrdtCluster envelopes over maxEnvelopeBytes', () => {
 			expect(rb.updates).toEqual([]);
 			await client.redis.publish(channel, part(0, { e: { k: 'u' } }, 'p2'));
 			await client.redis.publish(channel, part(1, {}, 'p2'));
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: [1, 2, 3, 4, 5, 6] }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array([1, 2, 3, 4, 5, 6]) }]);
 		} finally {
 			vi.useRealTimers();
 			b.destroy();
@@ -1182,7 +1184,7 @@ describe('createCrdtCluster topics the relay cannot carry', () => {
 			await settle();
 			breaker.reset();
 			await settle();
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: [9, 9] }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: new Uint8Array([9, 9]) }]);
 			expect(errors.length).toBeGreaterThan(0);
 			expect(errors.every((err) => err.code === 'RELAY_ENVELOPE_TOO_LARGE')).toBe(true);
 		} finally {
@@ -1553,7 +1555,7 @@ describe('createCrdtCluster documents past the relay limit', () => {
 		const client = mockRedisClient('crdtbigsv:');
 		const backend = createBackend();
 		const quiet = { debounceWait: 600000, debounceMaxWait: 600000 };
-		const opts = { maxEnvelopeBytes: 2000, persistLeaseMs: 600 };
+		const opts = { maxEnvelopeBytes: 1200, persistLeaseMs: 600 };
 		const errors = [];
 		const a = createDocInstance(client, backend, opts, quiet);
 		const c = createDocInstance(client, backend, { ...opts, onError: (err) => errors.push(err) }, quiet);
@@ -1637,7 +1639,7 @@ describe('createCrdtCluster documents past the relay limit', () => {
 			a.relayUpdate('dk1', 'doc:' + 'h'.repeat(300), bytes);
 			a.relayUpdate('dk1', 'doc:ok', bytes);
 			await settle();
-			expect(stringify.mock.calls.filter(([value]) => value && value.b === bytes)).toEqual([]);
+			expect(stringify.mock.calls.filter(([value]) => value && typeof value === 'object' && 'b' in value)).toEqual([]);
 		} finally {
 			stringify.mockRestore();
 			a.destroy();
@@ -1695,7 +1697,7 @@ describe('createCrdtCluster reassembly capacity', () => {
 			await client.redis.publish(channel, part('peerB', 'mid', 'doc:mid', 18, 20, 'A'.repeat(64 * 1024 * 1024 - 67 * MB)));
 			await client.redis.publish(channel, part('peerC', 's1', 'doc:small', 0, 2, small.slice(0, 2)));
 			await client.redis.publish(channel, part('peerC', 's1', 'doc:small', 1, 2, small.slice(2)));
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: [4, 5, 6] }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: new Uint8Array([4, 5, 6]) }]);
 			// peerA held the most over its share; its envelope is gone, so b asks again.
 			expect([...(await resynced(requests))]).toEqual(['doc:big']);
 		} finally {
@@ -1763,9 +1765,396 @@ describe('createCrdtCluster reassembly capacity', () => {
 			for (let k = 0; k < 256; k++) await client.redis.publish(channel, part('peerA', 'a' + k, 'doc:other', 0, 2, 'AAAA'));
 			await client.redis.publish(channel, part('peerB', 's1', 'doc:small', 0, 2, small.slice(0, 2)));
 			await client.redis.publish(channel, part('peerB', 's1', 'doc:small', 1, 2, small.slice(2)));
-			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: [4, 5, 6] }]);
+			expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'doc:small', bytes: new Uint8Array([4, 5, 6]) }]);
 		} finally {
 			b.destroy();
+		}
+	});
+});
+
+describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and lightweight sweep', () => {
+	it('encodes v2 envelopes with base64 payloads and delivers Uint8Array views', async () => {
+		const client = mockRedisClient('crdtv2:');
+		const a = createCrdtCluster(client);
+		const b = createCrdtCluster(client);
+		const ra = recorder();
+		const rb = recorder();
+		a.onMessage(ra.handlers);
+		b.onMessage(rb.handlers);
+		const raw = [];
+		const publish = client.redis.publish;
+		client.redis.publish = function (channel, message) {
+			raw.push(message);
+			return publish.call(this, channel, message);
+		};
+		try {
+			await settle();
+			// Subarray with non-zero byteOffset proves encodeBase64 slices the exact view.
+			const backing = new Uint8Array([99, 10, 20, 30, 40, 88]);
+			const slice = backing.subarray(1, 5);
+			a.relayUpdate('dk1', 'doc:v2', slice);
+			b.requestSync('dk1', 'doc:v2', new Uint8Array([7, 8, 9]));
+			a.sendSyncReply('dk1', 'doc:v2', new Uint8Array([200, 201, 202]), b.instanceId);
+			await settle();
+
+			const parsed = raw.map((m) => JSON.parse(m));
+			expect(parsed).toHaveLength(3);
+			expect(parsed[0]).toMatchObject({ v: 2, k: 'u', b: Buffer.from([10, 20, 30, 40]).toString('base64') });
+			expect(parsed[1]).toMatchObject({ v: 2, k: 'sreq', sv: Buffer.from([7, 8, 9]).toString('base64') });
+			expect(parsed[2]).toMatchObject({ v: 2, k: 'srep', b: Buffer.from([200, 201, 202]).toString('base64') });
+
+			expect(rb.updates[0].bytes).toBeInstanceOf(Uint8Array);
+			expect(rb.updates[0].bytes).toEqual(new Uint8Array([10, 20, 30, 40]));
+			expect(ra.syncRequests[0].sv).toBeInstanceOf(Uint8Array);
+			expect(ra.syncRequests[0].sv).toEqual(new Uint8Array([7, 8, 9]));
+			expect(rb.syncReplies[0].bytes).toBeInstanceOf(Uint8Array);
+			expect(rb.syncReplies[0].bytes).toEqual(new Uint8Array([200, 201, 202]));
+
+			// Verify wire compactness compared to JSON number arrays.
+			const payload = new Uint8Array(4096);
+			for (let i = 0; i < payload.length; i++) payload[i] = (i * 13 + 128) & 0xff;
+			raw.length = 0;
+			a.relayUpdate('dk1', 'doc:size', payload);
+			await settle();
+			const v2Size = Buffer.byteLength(raw[0]);
+			const v1Size = Buffer.byteLength(JSON.stringify({ i: a.instanceId, k: 'u', d: 'dk1', t: 'doc:size', b: Array.from(payload) }));
+			expect(v2Size).toBeLessThan(v1Size * 0.45);
+		} finally {
+			client.redis.publish = publish;
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('decodes legacy v1 array envelopes and rejects malformed v1 and v2 payloads cleanly', async () => {
+		const client = mockRedisClient('crdtcompat:');
+		const b = createCrdtCluster(client);
+		const rb = recorder();
+		b.onMessage(rb.handlers);
+		const channel = client.key('crdt:events');
+		try {
+			await settle();
+			// Legacy v1 update (no version field and explicit v: 1)
+			await client.redis.publish(channel, JSON.stringify({ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [1, 2, 3] }));
+			await client.redis.publish(channel, JSON.stringify({ v: 1, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [4, 5] }));
+			// Legacy v1 sync request and reply
+			await client.redis.publish(channel, JSON.stringify({ i: 'peer1', k: 'sreq', d: 'dk1', t: 'doc:1', v: [9, 10] }));
+			await client.redis.publish(channel, JSON.stringify({ i: 'peer1', k: 'srep', d: 'dk1', t: 'doc:1', b: [11, 12], to: b.instanceId }));
+
+			expect(rb.updates).toEqual([
+				{ declKey: 'dk1', topic: 'doc:1', bytes: new Uint8Array([1, 2, 3]) },
+				{ declKey: 'dk1', topic: 'doc:1', bytes: new Uint8Array([4, 5]) }
+			]);
+			expect(rb.syncRequests).toEqual([
+				{ declKey: 'dk1', topic: 'doc:1', sv: new Uint8Array([9, 10]), from: 'peer1' }
+			]);
+			expect(rb.syncReplies).toEqual([
+				{ declKey: 'dk1', topic: 'doc:1', bytes: new Uint8Array([11, 12]) }
+			]);
+
+			rb.updates.length = 0;
+			rb.syncRequests.length = 0;
+			rb.syncReplies.length = 0;
+
+			// Malformed v2 base64 and type mismatches
+			const malformed = [
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'not!valid' },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'abc' },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: '====' },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'a===' },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'ab=c' },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [1, 2, 3] },
+				{ v: 2, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 123 },
+				{ v: 2, i: 'peer1', k: 'srep', d: 'dk1', t: 'doc:1', b: 'bad!b64=', to: b.instanceId },
+				{ v: 2, i: 'peer1', k: 'sreq', d: 'dk1', t: 'doc:1', sv: 'bad!' },
+				{ v: 2, i: 'peer1', k: 'sreq', d: 'dk1', t: 'doc:1', sv: [1] },
+				// Malformed v1 arrays
+				{ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [-1] },
+				{ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [256] },
+				{ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: [1.5] },
+				{ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: ['a'] },
+				{ i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'AQID' },
+				{ i: 'peer1', k: 'sreq', d: 'dk1', t: 'doc:1', v: [999] },
+				{ i: 'peer1', k: 'srep', d: 'dk1', t: 'doc:1', b: [null], to: b.instanceId },
+				// Unknown envelope version (single-part and multi-part)
+				{ v: 99, i: 'peer1', k: 'u', d: 'dk1', t: 'doc:1', b: 'AQID' },
+				{ v: 99, i: 'peer1', k: 'sreq', d: 'dk1', t: 'doc:1', sv: 'AQID' },
+				{ v: 99, i: 'peer1', k: 'part', d: 'dk1', t: 'doc:1', p: 'badv1', n: 0, of: 1, x: 'AQID', e: { v: 99, k: 'u' } },
+				{ v: 2, i: 'peer1', k: 'part', d: 'dk1', t: 'doc:1', p: 'badv2', n: 0, of: 1, x: 'AQID', e: { v: 99, k: 'u' } },
+				{ v: 99, i: 'peer1', k: 'part', d: 'dk1', t: 'doc:1', p: 'badv3', n: 0, of: 1, x: 'AQID', e: { k: 'u' } },
+				// Malformed multi-part base64
+				{ v: 2, i: 'peer1', k: 'part', d: 'dk1', t: 'doc:1', p: 'badpart', n: 0, of: 1, x: '!!!!', e: { v: 2, k: 'u' } }
+			];
+			for (const env of malformed) await client.redis.publish(channel, JSON.stringify(env));
+			expect(rb.updates).toEqual([]);
+			expect(rb.syncRequests).toEqual([]);
+			expect(rb.syncReplies).toEqual([]);
+		} finally {
+			b.destroy();
+		}
+	});
+
+	it('reassembles multi-part envelopes directly into Uint8Array without calling Array.from', async () => {
+		const client = mockRedisClient('crdtnoarrayfrom:');
+		const a = createCrdtCluster(client, { maxEnvelopeBytes: 1000 });
+		const b = createCrdtCluster(client, { maxEnvelopeBytes: 1000 });
+		const rb = recorder();
+		b.onMessage(rb.handlers);
+		a.onMessage({});
+		try {
+			await settle();
+			const payload = new Uint8Array(2400);
+			for (let i = 0; i < payload.length; i++) payload[i] = (i * 17) & 0xff;
+			const spy = vi.spyOn(Array, 'from');
+			try {
+				a.relayUpdate('dk1', 'doc:big', payload);
+				a.sendSyncReply('dk1', 'doc:big', payload, b.instanceId);
+				await settle();
+				expect(spy).not.toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
+			}
+			expect(rb.updates).toHaveLength(1);
+			expect(rb.updates[0].bytes).toBeInstanceOf(Uint8Array);
+			expect(rb.updates[0].bytes).toEqual(payload);
+			expect(rb.syncReplies).toHaveLength(1);
+			expect(rb.syncReplies[0].bytes).toBeInstanceOf(Uint8Array);
+			expect(rb.syncReplies[0].bytes).toEqual(payload);
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('computes state digests for Uint8Array and Buffer without copying via Uint8Array.from', async () => {
+		const client = mockRedisClient('crdtdigest:');
+		const a = createCrdtCluster(client, { persistLeaseMs: 900 });
+		const b = createCrdtCluster(client, { persistLeaseMs: 900 });
+		const backingA = new Uint8Array([0, 11, 22, 33, 44, 255]);
+		const stateA = backingA.subarray(1, 5); // non-zero byteOffset view
+		const stateB = Buffer.from([11, 22, 33, 44]); // identical content, Buffer instance
+		const replies = [];
+		a.onMessage({
+			onSyncRequest: (declKey, topic, sv, from) => a.sendSyncReply(declKey, topic, stateA, from),
+			onSyncReply: (declKey, topic, bytes) => replies.push(bytes)
+		});
+		b.onMessage({
+			onSyncRequest: (declKey, topic, sv, from) => b.sendSyncReply(declKey, topic, stateB, from)
+		});
+		try {
+			await settle();
+			a.relayUpdate('dk1', 'doc:dig', stateA);
+			await settle();
+			const spy = vi.spyOn(Uint8Array, 'from');
+			try {
+				// Fresh lease triggers a resync round with digest comparison on both peers.
+				expect(await a.acquirePersist('doc:dig')).toBe(true);
+				expect(spy).not.toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
+			}
+			// Digests matched so b sent an empty reply and onSyncReply was not invoked.
+			expect(replies).toEqual([]);
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('pipelines multi-part PUBLISH calls on standalone clients and handles per-part pipeline errors', async () => {
+		const client = mockRedisClient('crdtpipe:');
+		const a = createCrdtCluster(client, { maxEnvelopeBytes: 1000, persistLeaseMs: 600 });
+		const b = createCrdtCluster(client, { maxEnvelopeBytes: 1000, persistLeaseMs: 600 });
+		const rb = recorder();
+		b.onMessage(rb.handlers);
+		const payload = new Uint8Array(2400);
+		for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+		a.onMessage({
+			onSyncRequest: (declKey, topic, sv, from) => {
+				if (from.startsWith('local:')) a.sendSyncReply(declKey, topic, payload, from);
+			}
+		});
+		const pipeSpy = vi.spyOn(client.redis, 'pipeline');
+		try {
+			await settle();
+			// Single-part update skips pipeline creation.
+			a.relayUpdate('dk1', 'doc:small', new Uint8Array([1, 2, 3]));
+			await settle();
+			expect(pipeSpy).toHaveBeenCalledTimes(0);
+
+			// Multi-part update uses exactly one pipeline batch.
+			a.relayUpdate('dk1', 'doc:multi', payload);
+			await settle();
+			expect(pipeSpy).toHaveBeenCalledTimes(1);
+			expect(rb.updates.find((u) => u.topic === 'doc:multi')?.bytes).toEqual(payload);
+
+			// A per-part error inside pipe.exec() marks the topic unrelayed and records a breaker failure.
+			pipeSpy.mockRestore();
+			const origPipeline = client.redis.pipeline.bind(client.redis);
+			const failSpy = vi.spyOn(client.redis, 'pipeline').mockImplementationOnce(() => {
+				const inner = origPipeline();
+				const wrapped = {
+					publish(ch, msg) { inner.publish(ch, msg); return wrapped; },
+					async exec() {
+						const results = await inner.exec();
+						results[results.length - 1] = [new Error('part publish failed'), null];
+						return results;
+					}
+				};
+				return wrapped;
+			});
+			const breaker = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000 });
+			const c = createCrdtCluster(client, { maxEnvelopeBytes: 1000, persistLeaseMs: 600, breaker });
+			try {
+				c.onMessage({ onSyncRequest: (declKey, topic, sv, from) => { if (from.startsWith('local:')) c.sendSyncReply(declKey, topic, payload, from); } });
+				await settle();
+				c.relayUpdate('dk1', 'doc:fail', payload);
+				await settle();
+				expect(breaker.failures).toBe(1);
+			} finally {
+				failSpy.mockRestore();
+				c.destroy();
+			}
+		} finally {
+			pipeSpy.mockRestore();
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('pipelines multi-part PUBLISH on Cluster-shaped clients including slot-routed resync pushes', async () => {
+		const client = mockRedisClient('crdtclusterpipe:');
+		const sentCommands = [];
+		const pipelines = [];
+		const origPublish = client.redis.publish.bind(client.redis);
+		// Model a Cluster client: exposes nodes(), sendCommand(), and pipeline() with sendCommand().
+		client.redis.nodes = () => [];
+		client.redis.sendCommand = (cmd) => {
+			sentCommands.push(cmd);
+			return origPublish(cmd.args[0], cmd.args[1]);
+		};
+		client.redis.pipeline = () => {
+			const ops = [];
+			const pipe = {
+				publish(ch, msg) { ops.push({ kind: 'publish', ch, msg }); return pipe; },
+				sendCommand(cmd) { ops.push({ kind: 'sendCommand', cmd }); return pipe; },
+				async exec() {
+					pipelines.push(ops);
+					const results = [];
+					for (const op of ops) {
+						if (op.kind === 'publish') results.push([null, await origPublish(op.ch, op.msg)]);
+						else results.push([null, await origPublish(op.cmd.args[0], op.cmd.args[1])]);
+					}
+					return results;
+				}
+			};
+			return pipe;
+		};
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		const a = createCrdtCluster(client, { maxEnvelopeBytes: 1000, persistLeaseMs: 600, breaker });
+		const b = createCrdtCluster(client, { maxEnvelopeBytes: 1000, persistLeaseMs: 600 });
+		const rb = recorder();
+		const payload = new Uint8Array(2400);
+		for (let i = 0; i < payload.length; i++) payload[i] = (i * 5) & 0xff;
+		a.onMessage({
+			onSyncRequest: (declKey, topic, sv, from) => {
+				if (from.startsWith('local:')) a.sendSyncReply(declKey, topic, payload, from);
+			}
+		});
+		b.onMessage(rb.handlers);
+		try {
+			await settle();
+			// Direct multi-part update (slot === undefined): pipelined publish().
+			a.relayUpdate('dk1', 'doc:c1', payload);
+			await settle();
+			expect(pipelines).toHaveLength(1);
+			expect(pipelines[0].length).toBeGreaterThan(2);
+			expect(pipelines[0].every((op) => op.kind === 'publish')).toBe(true);
+			expect(rb.updates[0].bytes).toEqual(payload);
+
+			// Slot-routed resync push after breaker recovery: pipelined TopicPublish with uniform slot/key.
+			pipelines.length = 0;
+			sentCommands.length = 0;
+			rb.updates.length = 0;
+			breaker.failure(new Error('down'));
+			a.relayUpdate('dk1', 'doc:c2', payload);
+			await settle();
+			breaker.reset();
+			await settle();
+			expect(pipelines).toHaveLength(1);
+			expect(pipelines[0].length).toBeGreaterThan(2);
+			expect(pipelines[0].every((op) => op.kind === 'sendCommand')).toBe(true);
+			const slots = new Set(pipelines[0].map((op) => op.cmd.getSlot()));
+			const keys = new Set(pipelines[0].map((op) => op.cmd.getKeys().join(',')));
+			expect(slots.size).toBe(1);
+			expect(keys.size).toBe(1);
+			// The resync request used the exact same slot as the pipelined state push.
+			expect(sentCommands).toHaveLength(1);
+			expect(slots.has(sentCommands[0].getSlot())).toBe(true);
+			expect(rb.updates[0].bytes).toEqual(payload);
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('uses hasTopic during sweep without calling full readState and forgets unloaded topics', async () => {
+		const client = mockRedisClient('crdtsweepfast:');
+		const subscribers = [];
+		const recording = Object.create(client);
+		recording.duplicate = (...args) => {
+			const sub = client.duplicate(...args);
+			subscribers.push(sub);
+			return sub;
+		};
+		const a = createCrdtCluster(recording);
+		const held = new Set();
+		for (let i = 0; i < 500; i++) held.add('doc:' + i);
+		let hasChecks = 0;
+		let fullReads = 0;
+		a.onMessage({
+			hasTopic: (declKey, topic) => {
+				hasChecks++;
+				if (topic === 'doc:throw') throw new Error('boom');
+				return held.has(topic);
+			},
+			onSyncRequest: (declKey, topic, sv, from) => {
+				if (from.startsWith('local:')) fullReads++;
+				if (held.has(topic)) a.sendSyncReply(declKey, topic, new Uint8Array([1]), from);
+			}
+		});
+		try {
+			await settle();
+			const empty = new Uint8Array(0);
+			for (let i = 0; i < 1024; i++) a.requestSync('dk1', 'doc:' + i, empty);
+			a.requestSync('dk1', 'doc:throw', empty); // pushes known.size past 1024
+			await new Promise((r) => setImmediate(r));
+			expect(hasChecks).toBeGreaterThan(0);
+			expect(hasChecks).toBeLessThanOrEqual(64);
+			expect(fullReads).toBe(0);
+			for (let turn = 0; turn < 40 && hasChecks < 1025; turn++) await new Promise((r) => setImmediate(r));
+			expect(hasChecks).toBe(1025);
+			expect(fullReads).toBe(0);
+
+			// Resyncing after subscriber restore only touches the 500 still-held topics.
+			const resyncTopics = new Set();
+			const publish = client.redis.publish;
+			client.redis.publish = function (ch, msg) {
+				const env = JSON.parse(msg);
+				if (env.k === 'sreq' && env.a === 1) resyncTopics.add(env.t);
+				return publish.call(this, ch, msg);
+			};
+			try {
+				subscribers[0]._listeners.get(SUBSCRIBER_RESTORED)();
+				await settle();
+				expect(resyncTopics.has('doc:0')).toBe(true);
+				expect(resyncTopics.has('doc:600')).toBe(false);
+				expect(resyncTopics.has('doc:throw')).toBe(false);
+			} finally {
+				client.redis.publish = publish;
+			}
+		} finally {
+			a.destroy();
 		}
 	});
 });

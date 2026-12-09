@@ -115,7 +115,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 
 		a.relayUpdate('dk1', 'board:1', [1, 2, 3, 4]);
 		await waitFor(() => rb.updates.length > 0);
-		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: [1, 2, 3, 4] }]);
+		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array([1, 2, 3, 4]) }]);
 		expect(ra.updates).toEqual([]); // sender echo-suppressed
 	});
 
@@ -132,12 +132,12 @@ describe('redis crdt cluster coordinator (integration)', () => {
 		// B cold-joins board:9.
 		b.requestSync('dk1', 'board:9', [5]);
 		await waitFor(() => ra.syncRequests.length > 0);
-		expect(ra.syncRequests[0]).toMatchObject({ declKey: 'dk1', topic: 'board:9', sv: [5], from: b.instanceId });
+		expect(ra.syncRequests[0]).toMatchObject({ declKey: 'dk1', topic: 'board:9', sv: new Uint8Array([5]), from: b.instanceId });
 
 		// A answers, targeted at B.
 		a.sendSyncReply('dk1', 'board:9', [42, 7], b.instanceId);
 		await waitFor(() => rb.syncReplies.length > 0);
-		expect(rb.syncReplies[0]).toEqual({ declKey: 'dk1', topic: 'board:9', bytes: [42, 7] });
+		expect(rb.syncReplies[0]).toEqual({ declKey: 'dk1', topic: 'board:9', bytes: new Uint8Array([42, 7]) });
 		expect(ra.syncReplies).toEqual([]); // not addressed to A
 	});
 
@@ -289,15 +289,15 @@ describe('redis crdt cluster coordinator (integration)', () => {
 				client.redis.publish = publish;
 			}
 			expect(sent.some((env) => env.k === 'sreq')).toBe(true);
-			expect(sent.filter((env) => Array.isArray(env.b) && env.b.length > 0)).toEqual([]);
+			expect(sent.filter((env) => (typeof env.b === 'string' || Array.isArray(env.b)) && env.b.length > 0)).toEqual([]);
 		});
 
 		it('repairs a document whose full state exceeds maxEnvelopeBytes', async () => {
 			const backend = createBackend();
 			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 			const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
-			const a = doc(backend, { breaker, maxEnvelopeBytes: 20000 }, quiet);
-			const b = doc(backend, { maxEnvelopeBytes: 20000 }, quiet);
+			const a = doc(backend, { breaker, maxEnvelopeBytes: 8000 }, quiet);
+			const b = doc(backend, { maxEnvelopeBytes: 8000 }, quiet);
 			await a.join(TOPIC);
 			await b.join(TOPIC);
 			await wait(150);

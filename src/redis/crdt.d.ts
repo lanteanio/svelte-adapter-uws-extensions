@@ -36,16 +36,24 @@ export interface CrdtClusterOptions {
 /** Inbound relay handlers the realtime layer registers via `onMessage`. */
 export interface CrdtClusterHandlers {
 	/** A peer applied an update: apply it to the local replica and fan it out. */
-	onUpdate?: (declKey: string, topic: string, bytes: number[]) => void;
+	onUpdate?: (declKey: string, topic: string, bytes: Uint8Array) => void;
 	/**
 	 * A peer cold-joined or is resyncing: if this instance holds the topic,
 	 * reply with the updates it lacks. The coordinator also calls it to read
 	 * the local replica's full state (an empty state vector, a local
 	 * `fromInstance`), so the reply must be sent synchronously.
 	 */
-	onSyncRequest?: (declKey: string, topic: string, stateVector: number[], fromInstance: string) => void;
+	onSyncRequest?: (declKey: string, topic: string, stateVector: Uint8Array, fromInstance: string) => void;
 	/** A peer answered this instance's sync request: apply the catch-up diff and fan it out. */
-	onSyncReply?: (declKey: string, topic: string, bytes: number[]) => void;
+	onSyncReply?: (declKey: string, topic: string, bytes: Uint8Array) => void;
+	/**
+	 * Lightweight check for whether this instance currently holds a loaded
+	 * replica for `(declKey, topic)`. Used by background sweeps so the
+	 * coordinator does not need to encode full document state via
+	 * `onSyncRequest` solely to test liveness. When omitted, the coordinator
+	 * falls back to probing `onSyncRequest`.
+	 */
+	hasTopic?: (declKey: string, topic: string) => boolean;
 }
 
 export interface CrdtPersistLease {
@@ -73,11 +81,11 @@ export interface CrdtCluster {
 	/** Register the inbound handlers and start the relay subscriber (once). */
 	onMessage(handlers: CrdtClusterHandlers): void;
 	/** Relay one applied update to peers so their replicas converge. */
-	relayUpdate(declKey: string, topic: string, bytes: number[]): void;
+	relayUpdate(declKey: string, topic: string, bytes: Uint8Array | number[]): void;
 	/** Broadcast a cold-join sync request carrying this replica's state vector. */
-	requestSync(declKey: string, topic: string, stateVector: number[]): void;
+	requestSync(declKey: string, topic: string, stateVector: Uint8Array | number[]): void;
 	/** Answer a peer's sync request with the updates it lacks (targeted at one instance). */
-	sendSyncReply(declKey: string, topic: string, bytes: number[], toInstance: string): void;
+	sendSyncReply(declKey: string, topic: string, bytes: Uint8Array | number[], toInstance: string): void;
 	/**
 	 * Try to become (or stay) the sole snapshot writer for a topic. Resolves
 	 * true when this instance holds the per-topic persist lease and may write;

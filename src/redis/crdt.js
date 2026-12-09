@@ -120,6 +120,12 @@ import { isCluster, keySlot } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
 
+/** Relay wire envelope version for base64 binary payloads. */
+const ENVELOPE_VERSION = 2;
+/** Shared empty byte view for empty diffs, replies, and state vectors. */
+const EMPTY_BYTES = new Uint8Array(0);
+const BASE64_INVALID_CHAR = /[^A-Za-z0-9+/]/;
+
 /** Relay message kinds (the `k` field on every envelope). */
 const KIND_UPDATE = 'u';
 const KIND_SYNC_REQUEST = 'sreq';
@@ -130,11 +136,13 @@ const KIND_PART = 'part';
 // Route a resync request and its state push through the same Cluster master.
 // The command remains an ordinary global-channel PUBLISH.
 class TopicPublish extends Redis.Command {
-	constructor(channel, message, slot) {
+	constructor(channel, message, slot, slotKey) {
 		super('publish', [channel, message]);
 		this.slot = slot;
+		this.slotKey = slotKey;
 	}
 	getSlot() { return this.slot; }
+	getKeys() { return this.slotKey === undefined ? [] : [this.slotKey]; }
 }
 
 // Bounds on the envelopes being reassembled from parts: base64 characters
@@ -167,13 +175,114 @@ const RESYNC_CONCURRENCY = 8;
 // The topics remembered for a resync are swept for ones no longer held once
 // the set grows past this, then past twice its size after the last sweep.
 const KNOWN_SWEEP_MIN = 1024;
-// Replica reads one sweep step makes before yielding the event loop; each
-// read encodes a document's full state.
+// Topic checks one sweep step makes before yielding the event loop; when
+// `hasTopic` is omitted, each check encodes a document's full state.
 const SWEEP_SLICE = 64;
+
+/** Whether `value` is a supported binary payload (Uint8Array/Buffer or byte array). */
+function isBytesLike(value) {
+	return value instanceof Uint8Array || Array.isArray(value);
+}
+
+/** Encode a Uint8Array (zero-copy view) or byte array to standard base64. */
+function encodeBase64(bytes) {
+	if (Buffer.isBuffer(bytes)) return bytes.toString('base64');
+	if (bytes instanceof Uint8Array) {
+		return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+	}
+	return Buffer.from(bytes).toString('base64');
+}
+
+/**
+ * Decode a standard padded base64 string into a Uint8Array (zero-copy view
+ * over the decoded Buffer), or null when malformed.
+ * @param {string} str
+ * @returns {Uint8Array | null}
+ */
+function decodeBase64(str) {
+	const len = str.length;
+	if (len === 0) return EMPTY_BYTES;
+	if ((len & 3) !== 0) return null;
+	let end = len;
+	if (str.charCodeAt(end - 1) === 61) {
+		end--;
+		if (str.charCodeAt(end - 1) === 61) end--;
+	}
+	const body = end === len ? str : str.slice(0, end);
+	if (BASE64_INVALID_CHAR.test(body)) return null;
+	const buf = Buffer.from(str, 'base64');
+	return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+/**
+ * Decode a legacy v1 JSON byte array into a Uint8Array, or null when any
+ * element is not an integer in 0..255.
+ * @param {unknown} arr
+ * @returns {Uint8Array | null}
+ */
+function decodeByteArray(arr) {
+	if (!Array.isArray(arr)) return null;
+	if (arr.length === 0) return EMPTY_BYTES;
+	const out = new Uint8Array(arr.length);
+	for (let i = 0; i < arr.length; i++) {
+		const b = arr[i];
+		if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) return null;
+		out[i] = b;
+	}
+	return out;
+}
+
+/**
+ * Decode the `b` payload of an inbound update or sync reply: accepts an
+ * already-decoded Uint8Array (from multi-part assembly), a v2 base64 string,
+ * or a legacy v1 byte array. Returns null when malformed.
+ * @param {any} parsed
+ * @returns {Uint8Array | null}
+ */
+function decodeEnvelopeBytes(parsed) {
+	if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== ENVELOPE_VERSION) return null;
+	if (parsed.b instanceof Uint8Array) return parsed.b;
+	if (parsed.v === ENVELOPE_VERSION) {
+		return typeof parsed.b === 'string' ? decodeBase64(parsed.b) : null;
+	}
+	return decodeByteArray(parsed.b);
+}
+
+/**
+ * Decode the state vector of an inbound sync request: accepts a v2 base64 `sv`
+ * string (or internal Uint8Array), or a legacy v1 `v` byte array. Returns null
+ * when malformed.
+ * @param {any} parsed
+ * @returns {Uint8Array | null}
+ */
+function decodeSyncVector(parsed) {
+	if (parsed.v === ENVELOPE_VERSION) {
+		if (parsed.sv === undefined) return EMPTY_BYTES;
+		if (parsed.sv instanceof Uint8Array) return parsed.sv;
+		return typeof parsed.sv === 'string' ? decodeBase64(parsed.sv) : null;
+	}
+	if (Array.isArray(parsed.v)) return decodeByteArray(parsed.v);
+	if (parsed.v === undefined) return EMPTY_BYTES;
+	if (parsed.v === 1) {
+		if (parsed.sv === undefined) return EMPTY_BYTES;
+		return decodeByteArray(parsed.sv);
+	}
+	return null;
+}
 
 /** Digest of a replica's full state, so a peer holding the same state can say so without sending it. */
 function digestOf(bytes) {
-	return createHash('sha256').update(Uint8Array.from(bytes)).digest('base64');
+	let view;
+	if (bytes instanceof Uint8Array) {
+		view = bytes;
+	} else if (bytes instanceof ArrayBuffer) {
+		view = new Uint8Array(bytes);
+	} else if (ArrayBuffer.isView(bytes)) {
+		view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	} else {
+		view = Uint8Array.from(bytes);
+	}
+	return createHash('sha256').update(view).digest('base64');
 }
 
 /**
@@ -258,8 +367,8 @@ export function createCrdtCluster(client, options = {}) {
 	});
 	const b = options.breaker;
 
-	/** @type {{ onUpdate: Function | null, onSyncRequest: Function | null, onSyncReply: Function | null }} */
-	let handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null };
+	/** @type {{ onUpdate: Function | null, onSyncRequest: Function | null, onSyncReply: Function | null, hasTopic: Function | null }} */
+	let handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null, hasTopic: null };
 	let wired = false;
 	/** @type {any} */
 	let subscriber = null;
@@ -299,9 +408,9 @@ export function createCrdtCluster(client, options = {}) {
 	const reported = new Set();
 	/** @type {Map<string, number>} topics with a cold-join request awaiting replies -> until when */
 	const joining = new Map();
-	/** @type {Map<string, Map<string, { declKey: string, v: any[], c: string | undefined }>>} topic -> requester -> a sync reply the relay lost */
+	/** @type {Map<string, Map<string, { declKey: string, v: Uint8Array | number[], c: string | undefined }>>} topic -> requester -> a sync reply the relay lost */
 	const owed = new Map();
-	/** @type {WeakMap<object, any[]>} sync reply envelope -> the state vector it answered */
+	/** @type {WeakMap<object, Uint8Array | number[]>} sync reply envelope -> the state vector it answered */
 	const replyVectors = new WeakMap();
 	/** @type {Set<string>} topics waiting for a resync round */
 	const queue = new Set();
@@ -328,7 +437,7 @@ export function createCrdtCluster(client, options = {}) {
 	let breakerRefusals = 0;
 	/** @type {{ declKey: string, topic: string, bytes: any } | null} */
 	let capture = null;
-	/** @type {{ declKey: string, topic: string, to: string, c: string | undefined, v: any[], replied: boolean } | null} */
+	/** @type {{ declKey: string, topic: string, to: string, c: string | undefined, v: Uint8Array | number[], replied: boolean } | null} */
 	let answering = null;
 
 	/** Remember a topic this instance holds, so a recovery can resync it. */
@@ -342,6 +451,22 @@ export function createCrdtCluster(client, options = {}) {
 			sweeping = known.entries();
 			setImmediateTimer(sweep);
 		}
+	}
+
+	/**
+	 * Lightweight check for whether this instance currently holds the topic.
+	 * Uses the host's `hasTopic` hook when provided to avoid encoding full
+	 * document state merely to test liveness; falls back to `readState`.
+	 */
+	function isTopicHeld(declKey, topic) {
+		if (handlers.hasTopic) {
+			try {
+				return Boolean(handlers.hasTopic(declKey, topic));
+			} catch {
+				return false;
+			}
+		}
+		return readState(declKey, topic) !== null;
 	}
 
 	/**
@@ -361,7 +486,7 @@ export function createCrdtCluster(client, options = {}) {
 			const [topic, declKey] = next.value;
 			if (rounds.has(topic) || unrelayed.has(topic) || stale.has(topic) || queue.has(topic)) continue;
 			reads++;
-			if (readState(declKey, topic) === null) forget(topic);
+			if (!isTopicHeld(declKey, topic)) forget(topic);
 		}
 		setImmediateTimer(sweep);
 	}
@@ -369,7 +494,7 @@ export function createCrdtCluster(client, options = {}) {
 	/**
 	 * Read the local replica's full state through the realtime handler (see the
 	 * module comment), or null when this instance does not hold the topic.
-	 * @returns {any[] | null}
+	 * @returns {Uint8Array | number[] | null}
 	 */
 	function readState(declKey, topic) {
 		const h = handlers.onSyncRequest;
@@ -378,13 +503,13 @@ export function createCrdtCluster(client, options = {}) {
 		const slot = { declKey, topic, bytes: null };
 		capture = slot;
 		try {
-			h(declKey, topic, [], localReplyTo);
+			h(declKey, topic, EMPTY_BYTES, localReplyTo);
 		} catch {
 			/* a handler that throws holds nothing readable */
 		} finally {
 			capture = prev;
 		}
-		return Array.isArray(slot.bytes) ? slot.bytes : null;
+		return isBytesLike(slot.bytes) ? slot.bytes : null;
 	}
 
 	/** Drop everything remembered about a topic this instance no longer holds. */
@@ -425,12 +550,12 @@ export function createCrdtCluster(client, options = {}) {
 			return;
 		}
 		lastRelayError = err;
-		if (obj.k === KIND_SYNC_REPLY && typeof obj.to === 'string' && Array.isArray(obj.b) && obj.b.length > 0) {
-			publish({ i: instanceId, k: KIND_SYNC_REPLY, d: obj.d, t: topic, b: [], to: obj.to, c: obj.c, o: 1 });
+		if (obj.k === KIND_SYNC_REPLY && typeof obj.to === 'string' && isBytesLike(obj.b) && obj.b.length > 0) {
+			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: obj.d, t: topic, b: EMPTY_BYTES, to: obj.to, c: obj.c, o: 1 });
 		}
 		if (typeof topic !== 'string' || !known.has(topic)) { report(err); return; }
 		if (obj.k === KIND_UPDATE) {
-			if (Array.isArray(obj.b) && obj.b.length > 0) unrelayed.set(topic, ++marks);
+			if (isBytesLike(obj.b) && obj.b.length > 0) unrelayed.set(topic, ++marks);
 			unpushable.set(topic, err);
 			reportOnce(topic, err);
 			return;
@@ -470,13 +595,13 @@ export function createCrdtCluster(client, options = {}) {
 		const topic = obj.t;
 		if (typeof topic === 'string' && known.has(topic)) {
 			if (obj.k === KIND_SYNC_REQUEST) stale.add(topic);
-			else if (obj.k === KIND_UPDATE && Array.isArray(obj.b) && obj.b.length > 0) unrelayed.set(topic, ++marks);
-			else if (obj.k === KIND_SYNC_REPLY && Array.isArray(obj.b) && obj.b.length > 0 && typeof obj.to === 'string') {
+			else if (obj.k === KIND_UPDATE && isBytesLike(obj.b) && obj.b.length > 0) unrelayed.set(topic, ++marks);
+			else if (obj.k === KIND_SYNC_REPLY && isBytesLike(obj.b) && obj.b.length > 0 && typeof obj.to === 'string') {
 				// The requester lacks this instance's state, but no local
 				// edit is at risk: answer it again once the relay recovers.
 				let peers = owed.get(topic);
 				if (!peers) owed.set(topic, peers = new Map());
-				peers.set(obj.to, { declKey: obj.d, v: replyVectors.get(obj) ?? [], c: obj.c });
+				peers.set(obj.to, { declKey: obj.d, v: replyVectors.get(obj) ?? EMPTY_BYTES, c: obj.c });
 			}
 		}
 		scheduleRetry();
@@ -485,6 +610,45 @@ export function createCrdtCluster(client, options = {}) {
 	/** Hand a failure to the host's onError, which must not break the relay. */
 	function report(err) {
 		if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
+	}
+
+	/** Execute a pipelined multi-part PUBLISH batch and return the first part's receiver count. */
+	function execPipeline(pipe, expected) {
+		return Promise.resolve(pipe.exec()).then((results) => {
+			if (!Array.isArray(results) || results.length !== expected) {
+				throw new Error('crdt: pipeline publish returned an unexpected result');
+			}
+			for (let i = 0; i < results.length; i++) {
+				const entry = results[i];
+				if (!Array.isArray(entry)) throw new Error('crdt: pipeline publish returned a malformed reply');
+				if (entry[0] != null) throw entry[0];
+			}
+			return Number(results[0][1]);
+		});
+	}
+
+	/** Send one message directly or pipeline a multi-part batch in one round trip. */
+	function sendMessages(msgs, slot, slotKey) {
+		if (msgs.length === 1) {
+			const pending = slot === undefined
+				? redis.publish(channel, msgs[0])
+				: redis.sendCommand(new TopicPublish(channel, msgs[0], slot, slotKey));
+			return Promise.resolve(pending).then((count) => Number(count));
+		}
+		if (typeof redis.pipeline === 'function') {
+			const pipe = redis.pipeline();
+			if (slot === undefined) {
+				for (let i = 0; i < msgs.length; i++) pipe.publish(channel, msgs[i]);
+				return execPipeline(pipe, msgs.length);
+			}
+			if (typeof pipe.sendCommand === 'function') {
+				for (let i = 0; i < msgs.length; i++) pipe.sendCommand(new TopicPublish(channel, msgs[i], slot, slotKey));
+				return execPipeline(pipe, msgs.length);
+			}
+		}
+		return Promise.all(msgs.map((msg) => slot === undefined
+			? redis.publish(channel, msg)
+			: redis.sendCommand(new TopicPublish(channel, msg, slot, slotKey)))).then((counts) => Number(counts[0]));
 	}
 
 	/**
@@ -498,9 +662,10 @@ export function createCrdtCluster(client, options = {}) {
 	 * @param {{ reached: boolean, err: unknown } | null} [verdict]
 	 * @param {string[] | null} [encoded]
 	 * @param {number} [slot]
+	 * @param {string} [slotKey]
 	 * @returns {Promise<number | null>}
 	 */
-	function publish(obj, verdict = null, encoded = undefined, slot = undefined) {
+	function publish(obj, verdict = null, encoded = undefined, slot = undefined, slotKey = undefined) {
 		if (destroyed) return Promise.resolve(null);
 		const msgs = encoded === undefined ? encode(obj) : encoded;
 		if (msgs === null) {
@@ -526,9 +691,7 @@ export function createCrdtCluster(client, options = {}) {
 			settled = true;
 			let pending;
 			try {
-				pending = Promise.all(msgs.map((msg) => slot === undefined
-					? redis.publish(channel, msg)
-					: redis.sendCommand(new TopicPublish(channel, msg, slot))));
+				pending = sendMessages(msgs, slot, slotKey);
 			}
 			catch (err) {
 				if (verdict) { if (verdict.err === null) verdict.err = err; }
@@ -536,10 +699,10 @@ export function createCrdtCluster(client, options = {}) {
 				relayLost(obj, err);
 				return Promise.resolve(null);
 			}
-			return pending.then((counts) => {
+			return pending.then((count) => {
 				if (verdict) verdict.reached = true;
 				else b?.success();
-				return Number(counts[0]);
+				return count;
 			}, (err) => {
 				if (verdict) { if (verdict.err === null) verdict.err = err; }
 				else b?.failure(err);
@@ -577,26 +740,40 @@ export function createCrdtCluster(client, options = {}) {
 	}
 
 	/**
-	 * Serialize an envelope into the messages that carry it: itself when it
-	 * fits `maxEnvelopeBytes`, else parts whose base64 slices of its bytes
-	 * rebuild it on the receiver (coordinators without parts ignore them).
-	 * Null when even parts cannot carry it.
+	 * Serialize an envelope into the messages that carry it: itself with
+	 * base64-encoded binary payloads when it fits `maxEnvelopeBytes`, else
+	 * parts whose base64 slices rebuild it on the receiver. Null when even
+	 * parts cannot carry it.
 	 * @returns {string[] | null}
 	 */
 	function encode(obj) {
-		const bytes = Array.isArray(obj.b) ? obj.b.length : -1;
-		// Each byte takes at least two characters of a JSON array, so a
-		// large state is never serialized whole only to be found too big.
-		if (bytes < 0 || bytes * 2 < validator.maxBytes) {
+		if (obj.k === KIND_SYNC_REQUEST) {
+			const sv = isBytesLike(obj.sv) ? obj.sv : EMPTY_BYTES;
+			const svChars = Math.ceil(sv.length / 3) * 4;
+			if (svChars >= validator.maxBytes) return null;
+			const msg = JSON.stringify({ ...obj, sv: encodeBase64(sv) });
+			return Buffer.byteLength(msg) <= validator.maxBytes ? [msg] : null;
+		}
+		const bytes = isBytesLike(obj.b) ? obj.b.length : -1;
+		if (bytes < 0) {
 			const msg = JSON.stringify(obj);
-			if (Buffer.byteLength(msg) <= validator.maxBytes) return [msg];
-			if (bytes < 0) return null;
+			return Buffer.byteLength(msg) <= validator.maxBytes ? [msg] : null;
 		}
 		const chars = Math.ceil(bytes / 3) * 4;
 		if (chars > PART_SENDER_MAX_CHARS) return null;
+		/** @type {string | null} */
+		let data = null;
+		// Base64 expands bytes by 4/3, so a payload whose encoded length
+		// already meets maxEnvelopeBytes skips whole-envelope serialization.
+		if (chars < validator.maxBytes) {
+			data = encodeBase64(obj.b);
+			const msg = JSON.stringify({ ...obj, b: data });
+			if (Buffer.byteLength(msg) <= validator.maxBytes) return [msg];
+		}
+		if (chars === 0) return null;
 		const { i, d, t, b: _bytes, ...rest } = obj;
 		/** @type {any} */
-		const head = { i, k: KIND_PART, d, t, p: randomBytes(6).toString('hex') };
+		const head = { v: ENVELOPE_VERSION, i, k: KIND_PART, d, t, p: randomBytes(6).toString('hex') };
 		// A receiver drops the parts of a reply addressed to someone else.
 		if (typeof obj.to === 'string') head.to = obj.to;
 		const overhead = Buffer.byteLength(JSON.stringify({ ...head, n: 1e9, of: 1e9, e: rest, x: '' }));
@@ -604,7 +781,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (room < 1) return null;
 		const of = Math.ceil(chars / room);
 		if (!partsFit(Math.min(room, chars), of)) return null;
-		const data = Buffer.from(Uint8Array.from(obj.b)).toString('base64');
+		if (data === null) data = encodeBase64(obj.b);
 		const out = [];
 		for (let n = 0; n < of; n++) {
 			/** @type {any} */
@@ -708,6 +885,7 @@ export function createCrdtCluster(client, options = {}) {
 	 * may arrive in any order (a Redis Cluster routes each PUBLISH on its own).
 	 */
 	function assemble(parsed) {
+		if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== ENVELOPE_VERSION) return null;
 		const { i: from, p: id, n, of, x, d, t } = parsed;
 		if (typeof from !== 'string' || typeof id !== 'string' || typeof x !== 'string') return null;
 		if (!Number.isInteger(of) || of < 1 || !Number.isInteger(n) || n < 0 || n >= of) return null;
@@ -738,7 +916,11 @@ export function createCrdtCluster(client, options = {}) {
 		if (over > 0 && !makeRoom('chars', from, over, x.length)) { dropAssembly(key, true); return null; }
 		if (n === 0) {
 			const e = parsed.e;
-			if (!e || typeof e !== 'object' || Array.isArray(e) || e.k === KIND_PART) { dropAssembly(key); return null; }
+			if (!e || typeof e !== 'object' || Array.isArray(e) || e.k === KIND_PART
+				|| (e.v !== undefined && e.v !== 1 && e.v !== ENVELOPE_VERSION)) {
+				dropAssembly(key);
+				return null;
+			}
 			a.e = e;
 		}
 		a.parts.set(n, x);
@@ -749,7 +931,12 @@ export function createCrdtCluster(client, options = {}) {
 		dropAssembly(key);
 		let data = '';
 		for (let k = 0; k < a.of; k++) data += a.parts.get(k);
-		return { ...a.e, i: from, d: a.d, t: a.t, b: Array.from(Buffer.from(data, 'base64')) };
+		const bytes = decodeBase64(data);
+		if (bytes === null) {
+			partsLost(key, a.t);
+			return null;
+		}
+		return { ...a.e, i: from, d: a.d, t: a.t, b: bytes };
 	}
 
 	/** The rejection while a topic's local edits have not reached the peers, or its replica has not synced with them. */
@@ -817,19 +1004,24 @@ export function createCrdtCluster(client, options = {}) {
 			const whole = assemble(parsed);
 			if (whole) receive(whole);
 		} else if (kind === KIND_UPDATE) {
-			if (handlers.onUpdate && Array.isArray(parsed.b)) handlers.onUpdate(declKey, topic, parsed.b);
+			if (handlers.onUpdate) {
+				const bytes = decodeEnvelopeBytes(parsed);
+				if (bytes !== null) handlers.onUpdate(declKey, topic, bytes);
+			}
 		} else if (kind === KIND_SYNC_REQUEST) {
 			answerSyncRequest(parsed, declKey, topic);
 		} else if (kind === KIND_SYNC_REPLY) {
 			// Targeted: only the requester applies a reply addressed to it.
-			if (parsed.to !== instanceId || !Array.isArray(parsed.b)) return;
+			if (parsed.to !== instanceId) return;
+			const bytes = decodeEnvelopeBytes(parsed);
+			if (bytes === null) return;
 			const replyRound = typeof parsed.c === 'string' ? Number(parsed.c) : 0;
-			const alreadyPushed = parsed.b.length > 0 && Number.isSafeInteger(replyRound) && replyRound > 0
+			const alreadyPushed = bytes.length > 0 && Number.isSafeInteger(replyRound) && replyRound > 0
 				&& rounds.get(topic)?.id !== parsed.c && declKey === known.get(topic)
 				&& !oversize.has(topic) && pushedRounds.get(topic)?.confirmed >= replyRound;
 			const beforeMerge = alreadyPushed ? readState(declKey, topic) : null;
 			const beforeDigest = beforeMerge === null ? null : digestOf(beforeMerge);
-			if (parsed.b.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, parsed.b);
+			if (bytes.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, bytes);
 			if (declKey === known.get(topic)) {
 				const round = rounds.get(topic);
 				const running = round !== undefined && !round.done;
@@ -837,21 +1029,21 @@ export function createCrdtCluster(client, options = {}) {
 				if (parsed.o === 1 && (answersRound || (parsed.c === undefined && joinPending(topic)))) {
 					// A peer whose state differs could not send it.
 					cannotSync(topic, operationError('RELAY_ENVELOPE_TOO_LARGE', 'crdt: a peer holding a different state of the document could not send it, as it is too large for the relay even in parts'));
-				} else if (parsed.b.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
+				} else if (bytes.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
 					// A peer holding a different state cannot be given this one.
 					cannotSync(topic, round.unpushable);
 				} else if (answersRound && typeof parsed.i === 'string' && !round.replied.has(parsed.i) && round.peerDigest !== null) {
 					// An empty reply describes a matching replica or an absent one.
 					// Keep just the common peer digest, or null once peers differ.
-					const digest = parsed.b.length > 0 ? digestOf(parsed.b) : round.digest;
+					const digest = bytes.length > 0 ? digestOf(bytes) : round.digest;
 					round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
-				} else if (parsed.b.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
+				} else if (bytes.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
 					// Before a full-state push, a late reply can reveal a peer
 					// that missed local edits. After a push, retry only when the
 					// reply adds edits that other peers may still lack.
 					const merged = readState(declKey, topic);
 					const digest = merged === null ? null : digestOf(merged);
-					if (digest !== null && digest !== (beforeDigest ?? digestOf(parsed.b))) {
+					if (digest !== null && digest !== (beforeDigest ?? digestOf(bytes))) {
 						unrelayed.set(topic, ++marks);
 						scheduleRetry();
 					}
@@ -904,12 +1096,13 @@ export function createCrdtCluster(client, options = {}) {
 	/** Answer a peer's sync request through the realtime handler. */
 	function answerSyncRequest(parsed, declKey, topic) {
 		const from = parsed.i;
-		const v = Array.isArray(parsed.v) ? parsed.v : [];
+		const v = decodeSyncVector(parsed);
+		if (v === null) return;
 		const ctx = { declKey, topic, to: from, c: typeof parsed.c === 'string' ? parsed.c : undefined, v, replied: false };
 		if (typeof parsed.h === 'string' && typeof from === 'string') {
 			// A resync request carries the digest of the requester's full
 			// state: a replica holding exactly that state answers empty.
-			const full = readState(declKey, topic);
+			const full = (!handlers.hasTopic || isTopicHeld(declKey, topic)) ? readState(declKey, topic) : null;
 			if (full !== null && full.length > 0 && digestOf(full) !== parsed.h) {
 				ctx.replied = true;
 				sendReply(declKey, topic, full, from, ctx.c, v);
@@ -925,14 +1118,14 @@ export function createCrdtCluster(client, options = {}) {
 		}
 		// A resync round counts its answers, so a peer holding nothing says so.
 		if (parsed.a === 1 && !ctx.replied && typeof from === 'string') {
-			publish({ i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: [], to: from, c: ctx.c });
+			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: EMPTY_BYTES, to: from, c: ctx.c });
 		}
 	}
 
 	/** Publish a sync reply targeted at one requester. */
 	function sendReply(declKey, topic, bytes, to, c, v) {
 		/** @type {any} */
-		const env = { i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: bytes, to };
+		const env = { v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: bytes, to };
 		if (c !== undefined) env.c = c;
 		if (v !== undefined) replyVectors.set(env, v);
 		publish(env);
@@ -1049,7 +1242,7 @@ export function createCrdtCluster(client, options = {}) {
 		// A marked round already pushed its initial state. Only another
 		// peer's contribution can make a further broadcast necessary.
 		if (digest === round.peerDigest || (round.mark !== undefined && digest === round.digest)) return;
-		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }, null, undefined, round.slot).then((count) => {
+		publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }, null, undefined, round.slot, round.slotKey).then((count) => {
 			if (count !== null && (!countsReceivers || (round.receivers !== null && count >= round.receivers))) confirmRoundPush(round);
 		});
 	}
@@ -1093,7 +1286,7 @@ export function createCrdtCluster(client, options = {}) {
 			scheduleRetry();
 			return REFUSED;
 		}
-		const full = readState(declKey, topic);
+		const full = (!handlers.hasTopic || isTopicHeld(declKey, topic)) ? readState(declKey, topic) : null;
 		stale.delete(topic);
 		if (full === null) {
 			release();
@@ -1120,18 +1313,20 @@ export function createCrdtCluster(client, options = {}) {
 		if (round.timer && round.timer.unref) round.timer.unref();
 		const verdict = { reached: false, err: /** @type {unknown} */ (null), cancels };
 		unpushable.delete(topic);
-		const update = mark === undefined ? null : { i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full };
+		const update = mark === undefined ? null : { v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full };
 		const encoded = update === null ? null : encode(update);
-		const slot = routeRounds && encoded !== null
-			? keySlot((redis.options?.keyPrefix ?? '') + client.key('crdt:persist:' + topic))
+		const slotKey = routeRounds && encoded !== null
+			? (redis.options?.keyPrefix ?? '') + client.key('crdt:persist:' + topic)
 			: undefined;
+		const slot = slotKey === undefined ? undefined : keySlot(slotKey);
 		round.slot = slot;
+		round.slotKey = slotKey;
 		// A state the relay cannot carry must be recorded before choosing
 		// the peer count for the request.
 		let pushed = update !== null && encoded === null ? publish(update, verdict, null) : Promise.resolve(0);
 		round.unpushable = unpushable.get(topic) ?? null;
 		if (round.unpushable !== null) unrelayed.set(topic, /** @type {number} */ (mark));
-		const request = { i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: [], c: round.id, a: 1, h: round.digest };
+		const request = { v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, sv: EMPTY_BYTES, c: round.id, a: 1, h: round.digest };
 		// A round whose state cannot be pushed needs every peer's answer. On
 		// a Redis Cluster the subscribers are counted before the request and
 		// after it, and the larger count is waited for; with no first count the
@@ -1139,7 +1334,7 @@ export function createCrdtCluster(client, options = {}) {
 		const counting = !countsReceivers && round.unpushable !== null;
 		const before = counting ? countSubscribers() : null;
 		const asked = before === null
-			? publish(request, verdict, undefined, slot)
+			? publish(request, verdict, undefined, slot, slotKey)
 			: before.then((count) => (count === null || round.done ? null : publish(request, verdict).then(async (n) => {
 				if (n === null) return null;
 				const after = await countSubscribers();
@@ -1149,7 +1344,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (update !== null && encoded !== null) {
 			// Publish the request first so a peer already receiving it is
 			// subscribed before the ensuing state push on the same connection.
-			pushed = publish(update, verdict, encoded, slot).then((p) => {
+			pushed = publish(update, verdict, encoded, slot, slotKey).then((p) => {
 				if (p !== null && unrelayed.get(topic) === mark) unrelayed.delete(topic);
 				return p;
 			});
@@ -1230,7 +1425,7 @@ export function createCrdtCluster(client, options = {}) {
 				peers.delete(to);
 				if (peers.size === 0) owed.delete(topic);
 				const before = breakerRefusals;
-				answerSyncRequest({ i: to, v: req.v, c: req.c }, req.declKey, topic);
+				answerSyncRequest({ v: ENVELOPE_VERSION, i: to, sv: req.v, c: req.c }, req.declKey, topic);
 				if (breakerRefusals !== before) return; // refused again: re-owed, retried later
 			}
 		}
@@ -1343,13 +1538,16 @@ export function createCrdtCluster(client, options = {}) {
 		 *     sendSyncReply. The coordinator also asks it locally to read the
 		 *     replica's state, so it must reply synchronously.
 		 *   - onSyncReply(declKey, topic, bytes): apply a peer's catch-up diff locally + fan out.
-		 * @param {{ onUpdate?: Function, onSyncRequest?: Function, onSyncReply?: Function }} h
+		 *   - hasTopic(declKey, topic): optional lightweight check for whether a topic
+		 *     is currently loaded locally, used by background sweeps to avoid full state encodes.
+		 * @param {{ onUpdate?: Function, onSyncRequest?: Function, onSyncReply?: Function, hasTopic?: Function }} h
 		 */
 		onMessage(h) {
 			handlers = {
 				onUpdate: typeof h.onUpdate === 'function' ? h.onUpdate : null,
 				onSyncRequest: typeof h.onSyncRequest === 'function' ? h.onSyncRequest : null,
-				onSyncReply: typeof h.onSyncReply === 'function' ? h.onSyncReply : null
+				onSyncReply: typeof h.onSyncReply === 'function' ? h.onSyncReply : null,
+				hasTopic: typeof h.hasTopic === 'function' ? h.hasTopic : null
 			};
 			wired = true;
 			ensureSubscriber();
@@ -1358,7 +1556,7 @@ export function createCrdtCluster(client, options = {}) {
 		/** Relay one applied update to peers so their replicas converge. */
 		relayUpdate(declKey, topic, bytes) {
 			remember(declKey, topic);
-			publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: bytes });
+			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: bytes });
 		},
 
 		/** Broadcast a cold-join sync request carrying this replica's state vector. */
@@ -1367,7 +1565,7 @@ export function createCrdtCluster(client, options = {}) {
 			remember(declKey, topic);
 			ensureSubscriber(); // so the targeted reply finds a live subscriber
 			joining.set(topic, monotonicNow() + persistLeaseMs);
-			publish({ i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: sv });
+			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, sv });
 		},
 
 		/** Answer a peer's sync request with the updates it lacks (targeted). */
@@ -1415,7 +1613,7 @@ export function createCrdtCluster(client, options = {}) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
-			handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null };
+			handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null, hasTopic: null };
 			if (unsubscribeBreaker) unsubscribeBreaker();
 			if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; }
 			for (const cancel of [...waitingPublishes]) cancel();
