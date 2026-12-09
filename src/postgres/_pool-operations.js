@@ -4,6 +4,19 @@ import { monotonicNow } from '../shared/runtime.js';
 // Registry facades may return the same gauges. Each gauge owns its collector;
 // scrape each pool once without retaining otherwise unreachable pools.
 const poolCollectors = new WeakMap();
+function labelsForOperation(operation) {
+	return {
+		active: Object.freeze({ operation }),
+		aborted: Object.freeze({ operation, reason: 'aborted' }),
+		capacity: Object.freeze({ operation, reason: 'capacity' }),
+		ok: Object.freeze({ operation, result: 'ok' }),
+		error: Object.freeze({ operation, result: 'error' }),
+		timeout: Object.freeze({ operation, result: 'timeout' })
+	};
+}
+const operationLabels = { query: labelsForOperation('query'), connect: labelsForOperation('connect') };
+const idleLabels = Object.freeze({ state: 'idle' });
+const activeLabels = Object.freeze({ state: 'active' });
 const durationBuckets = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
 
 /**
@@ -32,7 +45,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	if (metrics) registerPoolMetrics(metrics, pool);
 
 	function capacityError(operation) {
-		rejected?.inc({ operation, reason: 'capacity' });
+		rejected?.inc(operationLabels[operation].capacity);
 		const error = new ConnectionError('postgres', 'maximum outstanding pool operations reached');
 		error.code = 'PG_CAPACITY_EXCEEDED';
 		return error;
@@ -48,7 +61,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			return Promise.reject(new TypeError('signal must be an AbortSignal'));
 		}
 		if (signal?.aborted) {
-			rejected?.inc({ operation, reason: 'aborted' });
+			rejected?.inc(operationLabels[operation].aborted);
 			return Promise.reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 		}
 		if (maxInFlight && inFlight >= maxInFlight) return Promise.reject(capacityError(operation));
@@ -62,7 +75,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			}
 		}
 		const started = duration ? monotonicNow() : 0;
-		active?.inc({ operation });
+		active?.inc(operationLabels[operation].active);
 		let abandoned = false;
 		let finished = false;
 		let onAbort;
@@ -70,17 +83,17 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			finished = true;
 			if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ } }
 			inFlight--;
-			active?.dec({ operation });
+			active?.dec(operationLabels[operation].active);
 			const timeout = isTimeout(error);
-			if (timeout) timeouts?.inc({ operation });
-			duration?.observe({ operation, result: timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok' }, Math.max(0, monotonicNow() - started) / 1000);
+			if (timeout) timeouts?.inc(operationLabels[operation].active);
+			duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000);
 		}
 		return new Promise((resolve, reject) => {
 			onAbort = signal ? () => {
 				if (finished || abandoned) return;
 				abandoned = true;
 				try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ }
-				rejected?.inc({ operation, reason: 'aborted' });
+				rejected?.inc(operationLabels[operation].aborted);
 				reject(signal.reason === undefined ? new DOMException('PostgreSQL operation aborted', 'AbortError') : signal.reason);
 			} : undefined;
 			try { if (onAbort) signal.addEventListener('abort', onAbort, { once: true }); }
@@ -186,8 +199,8 @@ function createPoolCollector(gauge, kind) {
 			}
 		}
 		if (kind === 'connections') {
-			gauge.set({ state: 'idle' }, idle);
-			gauge.set({ state: 'active' }, count);
+			gauge.set(idleLabels, idle);
+			gauge.set(activeLabels, count);
 		} else gauge.set(count);
 	});
 	return { pools, finalizer };

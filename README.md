@@ -3259,7 +3259,7 @@ On a standalone uWebSockets.js server you hold the raw `app`, so mount the bundl
 app.get('/metrics', metrics.handler);
 ```
 
-Or use `metrics.serialize()` to get the raw text and serve it however you like.
+Or use `metrics.serialize()` to get the raw text and serve it however you like. If a gauge's synchronous `collect()` callback throws, the scrape omits that gauge and includes the other metrics. The next scrape retries the callback.
 
 **Recommended deployment shape:** mount the metrics endpoint behind a network barrier whenever possible - a private scrape-only port, an internal load balancer, or a sidecar scrape target. The default `metrics.handler` does no auth; the assumption is that your scraper is the only thing that can reach the listener.
 
@@ -3375,7 +3375,7 @@ Requires `svelte-adapter-uws >= 0.5.0-next.4`: the `topPublishers` field on the 
 | `ws_connection_messages_out` | histogram | | Messages sent per connection at close |
 | `ws_connection_bytes_in` | histogram | | Bytes received per connection at close |
 | `ws_connection_bytes_out` | histogram | | Bytes sent per connection at close |
-| `ws_connection_close_total` | counter | `code` | Connections closed by close code |
+| `ws_connection_close_total` | counter | `code` | Connections closed by close code (codes 3000-4999 share the label `app`) |
 
 **Presence**
 

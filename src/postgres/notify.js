@@ -203,6 +203,7 @@ export function createNotifyBridge(client, options) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	const channelLabels = m && Object.freeze({ channel });
 	const mReceived = m?.counter('notify_received_total', 'Notifications received', ['channel']);
 	const mParseErrors = m?.counter('notify_parse_errors_total', 'Notification parse failures', ['channel']);
 	const mReconnects = m?.counter('notify_reconnects_total', 'Connection reconnect attempts');
@@ -255,7 +256,7 @@ export function createNotifyBridge(client, options) {
 
 	function onNotification(msg) {
 		if (msg.channel !== channel) return;
-		mReceived?.inc({ channel });
+		mReceived?.inc(channelLabels);
 		// Postgres caps a NOTIFY payload at 8000 bytes, not characters. A
 		// UTF-16 unit is at most three UTF-8 bytes, so a payload of 2500 units
 		// or fewer cannot be near the cap and skips the byte count.
@@ -273,7 +274,7 @@ export function createNotifyBridge(client, options) {
 		// against an actor with `pg_notify` privilege injecting a giant
 		// envelope across the cluster.
 		if (!validator.acceptRaw(msg.payload ?? '')) {
-			mParseErrors?.inc({ channel });
+			mParseErrors?.inc(channelLabels);
 			return;
 		}
 		let parsed = false;
@@ -282,7 +283,7 @@ export function createNotifyBridge(client, options) {
 			parsed = true;
 			if (result && activePlatform) {
 				if (result.event === GAP_EVENT || !validator.acceptEnvelope(result.topic, result.event)) {
-					mParseErrors?.inc({ channel });
+					mParseErrors?.inc(channelLabels);
 					return;
 				}
 				gaps.observe(result.topic);
@@ -308,10 +309,10 @@ export function createNotifyBridge(client, options) {
 					activePlatform.publish(result.topic, result.event, result.data, publishOpts);
 				}
 			} else if (!result && isDefaultParser) {
-				mParseErrors?.inc({ channel });
+				mParseErrors?.inc(channelLabels);
 			}
 		} catch (err) {
-			mParseErrors?.inc({ channel });
+			mParseErrors?.inc(channelLabels);
 			if (!isDefaultParser) {
 				// A parser error can quote the payload (JSON.parse prints an excerpt
 				// of its input), so only its name and code are reported.

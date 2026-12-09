@@ -61,11 +61,7 @@ const DEFAULT_MAX_SERIES = 10_000;
  * Serialize a label set into a stable string key for Map lookups.
  * Labels are sorted to ensure {a="1",b="2"} and {b="2",a="1"} hit the same entry.
  */
-function labelKey(labels) {
-	if (!labels) return '';
-	const keys = Object.keys(labels);
-	if (keys.length === 0) return '';
-	keys.sort();
+function labelKey(labels, keys) {
 	let out = '';
 	for (let i = 0; i < keys.length; i++) {
 		if (i > 0) out += ',';
@@ -95,8 +91,10 @@ function validateLabels(labels, labelNames, metricName) {
 			throw new Error(`unexpected label "${keys[i]}" for metric "${metricName}" (expected: ${labelNames.join(', ')})`);
 		}
 	}
+	// Every enumerated key is declared. Matching counts prove the entire set.
+	if (keys.length === labelNames.length) return;
 	for (let i = 0; i < labelNames.length; i++) {
-		if (!(labelNames[i] in labels)) {
+		if (!Object.hasOwn(labels, labelNames[i]) || !keys.includes(labelNames[i])) {
 			throw new Error(`missing required label "${labelNames[i]}" for metric "${metricName}"`);
 		}
 	}
@@ -109,7 +107,7 @@ function seriesKey(metric, labels) {
 	const cached = metric.frozenKeys?.get(labels);
 	if (cached !== undefined) return cached;
 	validateLabels(labels, metric.labelNames, metric.name);
-	const key = labelKey(labels);
+	const key = labelKey(labels, metric.labelNames);
 	if (labels && typeof labels === 'object' && !types.isProxy(labels) && Object.isFrozen(labels) &&
 		metric.labelNames.every(name => {
 			const d = Object.getOwnPropertyDescriptor(labels, name);
@@ -164,7 +162,7 @@ class Counter {
 		validateMaxSeries(maxSeries, name);
 		this.name = name;
 		this.help = help;
-		this.labelNames = labelNames ? [...labelNames] : [];
+		this.labelNames = labelNames ? [...labelNames].sort() : [];
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
 		/**
@@ -188,14 +186,11 @@ class Counter {
 		if (val < 0) throw new Error('counter value must not be negative');
 		const key = labels === undefined && this.labelNames.length === 0 ? '' : seriesKey(this, labels);
 		const existing = this.samples.get(key);
-		if (!existing && this.samples.size >= this.maxSeries) {
+		if (existing === undefined && this.samples.size >= this.maxSeries) {
 			recordSeriesDrop(this);
 			return;
 		}
-		this.samples.set(key, {
-			labels: labels || null,
-			value: (existing?.value || 0) + val
-		});
+		this.samples.set(key, (existing ?? 0) + val);
 	}
 
 	serialize() {
@@ -203,7 +198,7 @@ class Counter {
 		out += '# TYPE ' + this.name + ' counter\n';
 		for (const [key, sample] of this.samples) {
 			const lbl = key ? '{' + key + '}' : '';
-			out += this.name + lbl + ' ' + formatValue(sample.value) + '\n';
+			out += this.name + lbl + ' ' + formatValue(sample) + '\n';
 		}
 		return out;
 	}
@@ -231,7 +226,7 @@ class Gauge {
 		validateMaxSeries(maxSeries, name);
 		this.name = name;
 		this.help = help;
-		this.labelNames = labelNames ? [...labelNames] : [];
+		this.labelNames = labelNames ? [...labelNames].sort() : [];
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
 		this.collectFn = null;
@@ -250,7 +245,7 @@ class Gauge {
 			recordSeriesDrop(this);
 			return;
 		}
-		this.samples.set(key, { labels: labels || null, value: n });
+		this.samples.set(key, n);
 	}
 
 	inc(labels, n) {
@@ -265,8 +260,8 @@ class Gauge {
 			recordSeriesDrop(this);
 			return;
 		}
-		const current = this.samples.get(key)?.value || 0;
-		this.samples.set(key, { labels: labels || null, value: current + val });
+		const current = this.samples.get(key) ?? 0;
+		this.samples.set(key, current + val);
 	}
 
 	dec(labels, n) {
@@ -281,8 +276,8 @@ class Gauge {
 			recordSeriesDrop(this);
 			return;
 		}
-		const current = this.samples.get(key)?.value || 0;
-		this.samples.set(key, { labels: labels || null, value: current - val });
+		const current = this.samples.get(key) ?? 0;
+		this.samples.set(key, current - val);
 	}
 
 	collect(fn) {
@@ -297,13 +292,19 @@ class Gauge {
 	serialize() {
 		if (this.collectFn) {
 			this.samples.clear();
-			this.collectFn();
+			try {
+				this.collectFn();
+			} catch {
+				// A partial gauge would report an incomplete snapshot as current.
+				this.samples.clear();
+				return '';
+			}
 		}
 		let out = '# HELP ' + this.name + ' ' + escapeHelp(this.help) + '\n';
 		out += '# TYPE ' + this.name + ' gauge\n';
 		for (const [key, sample] of this.samples) {
 			const lbl = key ? '{' + key + '}' : '';
-			out += this.name + lbl + ' ' + formatValue(sample.value) + '\n';
+			out += this.name + lbl + ' ' + formatValue(sample) + '\n';
 		}
 		return out;
 	}
@@ -347,7 +348,7 @@ class Histogram {
 		}
 		this.name = name;
 		this.help = help;
-		this.labelNames = labelNames ? [...labelNames] : [];
+		this.labelNames = labelNames ? [...labelNames].sort() : [];
 		this.maxSeries = maxSeries;
 		const rawBuckets = buckets || DEFAULT_BUCKETS;
 		if (!Array.isArray(rawBuckets)) {
@@ -369,6 +370,7 @@ class Histogram {
 		}
 		this.maxBuckets = maxBuckets;
 		this.buckets = [...new Set(rawBuckets)].sort((a, b) => a - b);
+		this.bucketLabels = this.buckets.map(formatValue);
 		// Histograms are non-negative by default (Prometheus convention).
 		// Negative observations corrupt `_sum` and break histogram bucket
 		// monotonicity (`rate()` queries return wrong values), so reject
@@ -398,7 +400,6 @@ class Histogram {
 				return;
 			}
 			state = {
-				labels: labels || null,
 				counts: new Array(this.buckets.length).fill(0),
 				sum: 0,
 				count: 0
@@ -417,7 +418,7 @@ class Histogram {
 		out += '# TYPE ' + this.name + ' histogram\n';
 		for (const [baseLabels, state] of this.samples) {
 			for (let i = 0; i < this.buckets.length; i++) {
-				const le = formatValue(this.buckets[i]);
+				const le = this.bucketLabels[i];
 				const lbl = baseLabels
 					? '{' + baseLabels + ',le="' + le + '"}'
 					: '{le="' + le + '"}';
@@ -641,8 +642,8 @@ export function createMetrics(options = {}) {
 	// registered set), surfacing at the first emit in production instead of at
 	// startup. Mirrors the existing different-type throw.
 	function assertSameLabelNames(existing, requested, fullName) {
-		const a = existing.labelNames && existing.labelNames.length ? [...existing.labelNames].sort() : [];
-		const b = requested && requested.length ? [...requested].sort() : [];
+		const a = existing.labelNames;
+		const b = requested;
 		let same = a.length === b.length;
 		for (let i = 0; same && i < a.length; i++) same = a[i] === b[i];
 		if (!same) {
@@ -737,10 +738,15 @@ export function createMetrics(options = {}) {
 		return out;
 	}
 
-	function handler(res, req) {
+	function writeMetrics(res) {
 		res.writeStatus('200 OK');
 		res.writeHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
 		res.end(serialize());
+	}
+
+	function handler(res, req) {
+		if (typeof res.cork === 'function') res.cork(() => writeMetrics(res));
+		else writeMetrics(res);
 	}
 
 	/**
@@ -804,9 +810,7 @@ export function createMetrics(options = {}) {
 
 			res.cork(() => {
 				if (allowed) {
-					res.writeStatus('200 OK');
-					res.writeHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
-					res.end(serialize());
+					writeMetrics(res);
 				} else {
 					res.writeStatus('401 Unauthorized');
 					res.writeHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -839,6 +843,7 @@ export function createMetrics(options = {}) {
  *   - Messages: silent reconnect (1) -> chatty game (100k).
  *   - Bytes: keepalive only (1KB) -> bulk transfer (256MB).
  */
+const appCloseLabels = Object.freeze({ code: 'app' });
 const DEFAULT_DURATION_BUCKETS = [1, 10, 60, 300, 1800, 3600, 14400, 86400];
 const DEFAULT_MESSAGE_BUCKETS = [1, 10, 100, 1000, 10000, 100000];
 const DEFAULT_BYTE_BUCKETS = [1024, 65536, 1048576, 16777216, 268435456];
@@ -1034,7 +1039,7 @@ export function connectionMetricsHook(metrics, userClose) {
 				bytesOutHist.observe(ctx.bytesOut);
 			}
 			if (ctx.code !== undefined && ctx.code !== null) {
-				closeCounter.inc({ code: String(ctx.code) });
+				closeCounter.inc(ctx.code >= 3000 && ctx.code <= 4999 ? appCloseLabels : { code: String(ctx.code) });
 			}
 		}
 		if (userClose) await userClose(ws, ctx);

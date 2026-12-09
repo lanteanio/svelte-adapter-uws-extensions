@@ -25,6 +25,7 @@
  * @module svelte-adapter-uws-extensions/redis/replay
  */
 
+import { singleLabel } from '../shared/metric-labels.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { createStreamReplay } from './replay-stream.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
@@ -231,6 +232,7 @@ export function createReplay(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	const topicLabels = m && singleLabel('topic');
 	const mt = m?.mapTopic || (() => 'all');
 	const mPublishes = m?.counter('replay_publishes_total', 'Messages published to replay buffer', ['topic']);
 	const mEvictions = m?.counter('replay_topic_evictions_total', 'Topics evicted past maxTopics with their replay history');
@@ -323,7 +325,7 @@ export function createReplay(client, options = {}) {
 		const result = [];
 		for (let i = 0; i < raw.length; i++) {
 			const decoded = decodeSortedSetMember(raw[i], topic);
-			if (decoded === null) { mCorruptions?.inc({ topic: mt(topic) }); inputDropped('corrupt_entry', 'decode'); continue; }
+			if (decoded === null) { mCorruptions?.inc(topicLabels(mt(topic))); inputDropped('corrupt_entry', 'decode'); continue; }
 			result.push(decoded);
 		}
 		return result;
@@ -399,7 +401,7 @@ export function createReplay(client, options = {}) {
 			} catch (err) {
 				if (err?.code === REPLICATION_CAPACITY) throw err;
 				if (localFanoutOnStorageFailure) {
-					mStorageFallbacks?.inc({ topic: mt(topic) });
+					mStorageFallbacks?.inc(topicLabels(mt(topic)));
 					if (!warnedStorageFallback) {
 						warnedStorageFallback = true;
 						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK, {
@@ -414,7 +416,7 @@ export function createReplay(client, options = {}) {
 				throw new ReplayStorageError('publish', err);
 			}
 			seq = publishedSeq(seq, given);
-			mPublishes?.inc({ topic: mt(topic) });
+			mPublishes?.inc(topicLabels(mt(topic)));
 
 			// The WAIT behind the write that stored the entry; its failure is
 			// thrown as it is, outside the storage fallback above, because the
@@ -517,7 +519,7 @@ export function createReplay(client, options = {}) {
 				// The cursor belongs to a sequence that restarted since it was
 				// read: replaying the new one from its offset would splice a
 				// foreign history onto the client's view, so report the gap.
-				mTruncations?.inc({ topic: mt(topic) });
+				mTruncations?.inc(topicLabels(mt(topic)));
 				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
 				return undefined;
 			}
@@ -528,7 +530,7 @@ export function createReplay(client, options = {}) {
 				? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
 				: replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
-				mTruncations?.inc({ topic: mt(topic) });
+				mTruncations?.inc(topicLabels(mt(topic)));
 				platform.send(ws, replayTopic, 'truncated', null);
 			}
 
@@ -541,7 +543,7 @@ export function createReplay(client, options = {}) {
 					data: msg.data
 				});
 			}
-			if (missed.length > 0) mReplayed?.inc({ topic: mt(topic) }, missed.length);
+			if (missed.length > 0) mReplayed?.inc(topicLabels(mt(topic)), missed.length);
 			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 			// Covered watermark for the adapter's recovery barrier: the highest seq
 			// this gap-fill actually delivered (ZRANGEBYSCORE is ascending, so the

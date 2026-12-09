@@ -1,6 +1,10 @@
 import { breakerStates } from '../shared/breaker-observation.js';
 
 const states = ['healthy', 'broken', 'probing'];
+const stateLabels = new Map(states.map(state => [state, Object.freeze({ state })]));
+const transitionLabels = new Map(states.map(from => [
+	from, new Map(states.map(to => [to, Object.freeze({ from, to })]))
+]));
 const stateRegistrations = new WeakMap();
 const transitionRegistrations = new WeakMap();
 
@@ -19,12 +23,12 @@ export function wireBreakerMetrics(breaker, metrics) {
 	if (!transitionBindings) {
 		transitionBindings = new WeakMap();
 		transitionRegistrations.set(transitions, transitionBindings);
-		for (const from of states) for (const to of states) if (from !== to) transitions.inc({ from, to }, 0);
+		for (const from of states) for (const to of states) if (from !== to) transitions.inc(transitionLabels.get(from).get(to), 0);
 	}
 	let transitionBinding = transitionBindings.get(breaker);
 	if (!transitionBinding) {
 		const unsubscribe = breaker.subscribe((from, to) => {
-			if (from !== to && states.includes(from) && states.includes(to)) transitions.inc({ from, to });
+			if (from !== to && states.includes(from) && states.includes(to)) transitions.inc(transitionLabels.get(from).get(to));
 		});
 		transitionBinding = { unsubscribe, count: 0 };
 		transitionBindings.set(breaker, transitionBinding);
@@ -70,7 +74,7 @@ function createStateCollector(gauge) {
 				for (const entry of partitions.values()) counts[entry.state]++;
 			} else if (states.includes(breaker.state)) counts[breaker.state]++;
 		}
-		for (const state of states) gauge.set({ state }, counts[state]);
+		for (const state of states) gauge.set(stateLabels.get(state), counts[state]);
 	});
 	return { refs, finalizer, bindings: new WeakMap() };
 }

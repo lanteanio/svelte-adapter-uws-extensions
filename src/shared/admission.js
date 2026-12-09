@@ -170,6 +170,12 @@ export function createAdmissionControl(options) {
 
 	const mAccepted = metrics?.counter('admission_accepted_total', 'Admissions accepted', ['class']);
 	const mRejected = metrics?.counter('admission_rejected_total', 'Admissions rejected', ['class', 'reason']);
+	const classLabels = metrics && new Map(classNames.map(name => [name, Object.freeze({ class: name })]));
+	const rejectLabels = metrics && new Map(classNames.map(name => [
+		name, new Map([...PRESSURE_REASONS, 'CLUSTER_TOP_PUBLISHER', 'CLOCK_TRIPPED'].map(reason => [
+			reason, Object.freeze({ class: name, reason })
+		]))
+	]));
 	const clusterRateOf = needsAggregator ? admissionRateReader(aggregator) : null;
 
 	return {
@@ -206,10 +212,10 @@ export function createAdmissionControl(options) {
 				if (blocked) blockReason = 'CLOCK_TRIPPED';
 			}
 			if (blocked) {
-				mRejected?.inc({ class: className, reason: blockReason });
+				mRejected?.inc(rejectLabels.get(className).get(blockReason) ?? { class: className, reason: blockReason });
 				return false;
 			}
-			mAccepted?.inc({ class: className });
+			mAccepted?.inc(classLabels.get(className));
 			return true;
 		}
 	};

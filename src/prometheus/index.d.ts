@@ -50,7 +50,7 @@ export interface Gauge {
 	/** Decrement the gauge. */
 	dec(labels?: Record<string, string>, n?: number): void;
 	dec(n?: number): void;
-	/** Register a callback that runs at serialize time to set gauge values. */
+	/** Collect values at scrape time. A synchronous exception omits this gauge for one scrape. */
 	collect(fn: () => void): void;
 }
 

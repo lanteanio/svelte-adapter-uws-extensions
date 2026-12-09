@@ -27,6 +27,7 @@
  * @module svelte-adapter-uws-extensions/postgres/jobs
  */
 
+import { singleLabel } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
@@ -93,6 +94,7 @@ export function createJobQueue(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	const queueLabels = m && singleLabel('queue');
 	if (m) assertPgOpen(client);
 	const mEnqueued = m?.counter('jobs_enqueued_total', 'Jobs enqueued', ['queue']);
 	const mClaimed = m?.counter('jobs_claimed_total', 'Jobs claimed (rows returned by claim)', ['queue']);
@@ -316,7 +318,7 @@ export function createJobQueue(client, options = {}) {
 				? await insert(null)
 				: await runTraceOperation(opts.platform, 'postgres.jobs.enqueue', 'producer',
 					explicit ?? liveTraceContext(opts.platform), POSTGRES_TRACE_ATTRIBUTES, insert);
-			mEnqueued?.inc({ queue });
+			mEnqueued?.inc(queueLabels(queue));
 			return res.rows[0].id;
 		},
 
@@ -374,7 +376,7 @@ export function createJobQueue(client, options = {}) {
 				});
 			});
 			measurements?.claim(res.rows, queue, metricsSubmitted, visibilityTimeoutMs);
-			if (res.rows.length > 0) mClaimed?.inc({ queue }, res.rows.length);
+			if (res.rows.length > 0) mClaimed?.inc(queueLabels(queue), res.rows.length);
 			// The stored context is handed back for the worker to continue; a
 			// consumer operation belongs around the worker's processing of the
 			// job, not around building this record.
@@ -397,7 +399,7 @@ export function createJobQueue(client, options = {}) {
 			const pending = acknowledge('complete', claims);
 			const res = await (measurements ? measurements.observe(observation, pending, 'ok') : pending);
 			if (mCompleted) {
-				for (const row of res.rows) mCompleted.inc({ queue: row.queue });
+				for (const row of res.rows) mCompleted.inc(queueLabels(row.queue));
 			}
 			return res.rowCount;
 		},
@@ -409,7 +411,7 @@ export function createJobQueue(client, options = {}) {
 			const pending = acknowledge('fail', claims);
 			const res = await (measurements ? measurements.observe(observation, pending, 'error') : pending);
 			if (mFailed) {
-				for (const row of res.rows) mFailed.inc({ queue: row.queue });
+				for (const row of res.rows) mFailed.inc(queueLabels(row.queue));
 			}
 			return res.rowCount;
 		},

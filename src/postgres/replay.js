@@ -38,6 +38,7 @@
  * @module svelte-adapter-uws-extensions/postgres/replay
  */
 
+import { singleLabel } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, MAX_STORE_PAYLOAD_BYTES, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
@@ -216,6 +217,7 @@ export function createReplay(client, options = {}) {
 
 	const b = options.breaker;
 	const m = options.metrics;
+	const topicLabels = m && singleLabel('topic');
 	const mt = m?.mapTopic || (() => 'all');
 	const mPublishes = m?.counter('replay_publishes_total', 'Messages published to replay buffer', ['topic']);
 	const mEvictions = m?.counter('replay_topic_evictions_total', 'Topics evicted past maxTopics with their replay history');
@@ -721,7 +723,7 @@ export function createReplay(client, options = {}) {
 				});
 			} catch (err) {
 				if (localFanoutOnStorageFailure) {
-					mStorageFallbacks?.inc({ topic: mt(topic) });
+					mStorageFallbacks?.inc(topicLabels(mt(topic)));
 					warnStorageFallbackOnce(platform, err);
 					return platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 				}
@@ -733,7 +735,7 @@ export function createReplay(client, options = {}) {
 			// synchronous ack carrier without a follow-up read. A new topic takes
 			// the next generation; an existing one carries its epoch forward.
 			if (res.rows[0].epoch != null) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
-			mPublishes?.inc({ topic: mt(topic) });
+			mPublishes?.inc(topicLabels(mt(topic)));
 			if (res.rows[0].created === true) await enforceMaxTopics();
 
 			if (given !== undefined) {
@@ -841,7 +843,7 @@ export function createReplay(client, options = {}) {
 				});
 			} catch (err) {
 				if (localFanoutOnStorageFailure) {
-					for (const topic of topics) mStorageFallbacks?.inc({ topic: mt(topic) });
+					for (const topic of topics) mStorageFallbacks?.inc(topicLabels(mt(topic)));
 					warnStorageFallbackOnce(platform, err);
 					// Degraded local fan-out: no authoritative seq, so seq: false
 					// (as on the single path's fallback).
@@ -884,7 +886,7 @@ export function createReplay(client, options = {}) {
 				const topic = topics[i];
 				const seq = nextSeq.get(topic);
 				nextSeq.set(topic, seq + 1);
-				mPublishes?.inc({ topic: mt(topic) });
+				mPublishes?.inc(topicLabels(mt(topic)));
 				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? { seq } : UNSEQUENCED_PUBLISH };
 			}
 
@@ -1015,7 +1017,7 @@ export function createReplay(client, options = {}) {
 			}
 			if (read.stale) {
 				b?.success();
-				mTruncations?.inc({ topic: mt(topic) });
+				mTruncations?.inc(topicLabels(mt(topic)));
 				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
 				return undefined;
 			}
@@ -1026,7 +1028,7 @@ export function createReplay(client, options = {}) {
 			// delete) or a missing tail truncates. Position 0 is owed seq 1.
 			const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
 			if (truncated) {
-				mTruncations?.inc({ topic: mt(topic) });
+				mTruncations?.inc(topicLabels(mt(topic)));
 				platform.send(ws, replayTopic, 'truncated', null);
 			}
 			b?.success();
@@ -1040,7 +1042,7 @@ export function createReplay(client, options = {}) {
 					data: msg.data
 				});
 			}
-			if (missed.length > 0) mReplayed?.inc({ topic: mt(topic) }, missed.length);
+			if (missed.length > 0) mReplayed?.inc(topicLabels(mt(topic)), missed.length);
 			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 			// Covered watermark for the adapter's recovery barrier: the highest seq
 			// this gap-fill actually delivered (ORDER BY seq ASC, so the last row is

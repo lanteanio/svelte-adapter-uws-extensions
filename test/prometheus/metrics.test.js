@@ -580,6 +580,50 @@ describe('prometheus metrics', () => {
 		});
 	});
 
+	it('retries failed gauge collectors and ends a corked scrape without partial samples', () => {
+		const registry = createMetrics();
+		const queue = registry.gauge('queue_depth', 'Queue depth');
+		let fail = true;
+		queue.collect(() => {
+			queue.set(17);
+			if (fail) throw new Error('queue unavailable');
+		});
+		registry.counter('attempts_total', 'Attempts').inc();
+		let corked = false;
+		let body;
+		const response = {
+			cork(fn) { corked = true; fn(); corked = false; },
+			writeStatus() { expect(corked).toBe(true); },
+			writeHeader() { expect(corked).toBe(true); },
+			end(text) { expect(corked).toBe(true); body = text; }
+		};
+		registry.handler(response, {});
+		expect(body).toContain('attempts_total 1');
+		expect(body).not.toContain('queue_depth');
+		fail = false;
+		expect(registry.serialize()).toContain('queue_depth 17');
+	});
+
+	it('rejects inherited and non-enumerable required labels for all instruments', () => {
+		const registry = createMetrics();
+		const counter = registry.counter('writes', 'Writes', ['kind']);
+		const gauge = registry.gauge('depth', 'Depth', ['kind']);
+		const histogram = registry.histogram('latency', 'Latency', ['kind']);
+		for (const labels of [Object.create({ kind: 'hidden' }), Object.defineProperty({}, 'kind', { value: 'hidden' })]) {
+			expect(() => counter.inc(labels)).toThrow('missing required label');
+			expect(() => gauge.set(labels, 1)).toThrow('missing required label');
+			expect(() => histogram.observe(labels, 1)).toThrow('missing required label');
+		}
+	});
+
+	it('updates a zero-valued series at its cardinality limit', () => {
+		const registry = createMetrics({ maxSeries: 1 });
+		const count = registry.counter('count', 'Count', ['kind']);
+		count.inc({ kind: 'job' }, 0);
+		count.inc({ kind: 'job' });
+		expect(registry.serialize()).toContain('count{kind="job"} 1');
+	});
+
 	describe('handler', () => {
 		it('writes prometheus content type and body', () => {
 			const m = createMetrics();
@@ -1562,6 +1606,16 @@ describe('prometheus metrics', () => {
 			expect(out).toContain('ws_connection_messages_out_sum 5');
 		});
 
+		it('shares the application close series across the registered and private code ranges', async () => {
+			const registry = createMetrics();
+			const close = connectionMetricsHook(registry);
+			for (const code of [1000, 3000, 3999, 4000, 4999]) await close({}, { code });
+			const out = registry.serialize();
+			expect(out).toContain('ws_connection_close_total{code="1000"} 1');
+			expect(out).toContain('ws_connection_close_total{code="app"} 4');
+			expect(out.match(/^ws_connection_close_total\{/gm)).toHaveLength(2);
+		});
+
 		it('composes with a user-supplied close hook (called after metrics)', async () => {
 			const m = createMetrics();
 			const order = [];
@@ -1574,7 +1628,7 @@ describe('prometheus metrics', () => {
 			});
 
 			expect(order).toEqual([['user', 4001]]);
-			expect(m.serialize()).toContain('ws_connection_close_total{code="4001"} 1');
+			expect(m.serialize()).toContain('ws_connection_close_total{code="app"} 1');
 		});
 
 		it('does not throw if ctx is undefined', async () => {

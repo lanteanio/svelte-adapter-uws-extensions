@@ -358,6 +358,8 @@ export function capabilityCookie(options) {
 	const maxAge = BigInt(Math.floor(ttlSeconds));
 
 	const m = options.metrics;
+	const missingLabels = Object.freeze({ reason: 'missing' });
+	const invalidLabels = Object.freeze({ reason: 'invalid' });
 	const rawMisses = m?.counter(
 		'capability_cookie_misses_total',
 		'Capability cookie verifications that failed (missing while required, or presented but invalid)',
@@ -472,7 +474,7 @@ export function capabilityCookie(options) {
 				// (typically under elevated/siege posture). Optional otherwise, so a
 				// quiet site never locks out a first-time visitor - and no metric
 				// either, or every first visit would count as a miss.
-				if (required) mMisses?.inc({ reason: 'missing' });
+				if (required) mMisses?.inc(missingLabels);
 				return !required;
 			}
 			// A presented cookie that fails to verify is a signal in every
@@ -483,7 +485,7 @@ export function capabilityCookie(options) {
 			for (let i = 0; i < values.length; i++) {
 				if (decode(values[i]) !== null) return true;
 			}
-			mMisses?.inc({ reason: 'invalid' });
+			mMisses?.inc(invalidLabels);
 			return false;
 		}
 	};

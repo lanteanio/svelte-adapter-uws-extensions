@@ -462,8 +462,9 @@ export function createTaskRunner(client, options = {}) {
 	const mRecovered = m?.counter('tasks_recovered_total', 'Tasks reclaimed by recovery sweep', ['name']);
 	const mDispatched = m?.counter('tasks_dispatched_total', 'Pending tasks claimed by dispatch sweep', ['name']);
 	const mCapacityRejected = m?.counter('tasks_enqueue_capacity_rejections_total', 'Task submissions refused by pending capacity', ['limit']);
+	const capacityLabels = m && new Map(Object.keys(DEFAULT_TASK_CAPACITY).map(limit => [limit, Object.freeze({ limit })]));
 	function rejectCapacity(limit) {
-		mCapacityRejected?.inc({ limit });
+		mCapacityRejected?.inc(capacityLabels.get(limit) ?? { limit });
 		background?.rejected();
 		throw new TaskEnqueueCapacityError(limit);
 	}
@@ -483,6 +484,9 @@ export function createTaskRunner(client, options = {}) {
 
 	/** @type {Map<string, TaskRegistration>} */
 	const handlers = new Map();
+	function taskLabels(name) {
+		return handlers.get(name)?.labels ?? { name };
+	}
 	let recoveryTimer = null;
 	let recoveryRunning = false;
 	let dispatchTimer = null;
@@ -543,7 +547,7 @@ export function createTaskRunner(client, options = {}) {
 			},
 			onLost() {
 				lost = true;
-				mFenceLost?.inc({ name });
+				mFenceLost?.inc(taskLabels(name));
 				controller.abort(new Error('fence lost'));
 			}
 		});
@@ -624,11 +628,11 @@ export function createTaskRunner(client, options = {}) {
 				throw error;
 			}
 			if (row && row.status === 'committed') {
-				mRunCommit?.inc({ name });
+				mRunCommit?.inc(taskLabels(name));
 				return { result: row.result };
 			}
 			if (row && row.status === 'failed') {
-				mRunFail?.inc({ name });
+				mRunFail?.inc(taskLabels(name));
 				throw deserialiseError(row.error);
 			}
 			// A confidence lapse leaves our own running row for recovery. Only a
@@ -717,7 +721,7 @@ export function createTaskRunner(client, options = {}) {
 					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'running', attempt, requestId: requestId ?? null, traceContext });
 				}
 
-				mRunStart?.inc({ name });
+				mRunStart?.inc(taskLabels(name));
 
 				const lease = startAttemptLease(name, taskId, fence, leaseStarted);
 				try {
@@ -764,7 +768,7 @@ export function createTaskRunner(client, options = {}) {
 								throw encodeError;
 							}
 							if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
-							mRunFail?.inc({ name });
+							mRunFail?.inc(taskLabels(name));
 							throw encodeError;
 						}
 						const committed = await sql.commitRow(taskId, fence, encodedResult);
@@ -785,7 +789,7 @@ export function createTaskRunner(client, options = {}) {
 							return result;
 						}
 						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'committed', attempt, requestId: requestId ?? null, traceContext, result });
-						mRunCommit?.inc({ name });
+						mRunCommit?.inc(taskLabels(name));
 						return result;
 					}
 
@@ -815,14 +819,14 @@ export function createTaskRunner(client, options = {}) {
 						}
 						if (retry && attempt >= retry.maxAttempts) background?.exhausted();
 						if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
-						mRunFail?.inc({ name });
+						mRunFail?.inc(taskLabels(name));
 						throw handlerError;
 					}
 
 					if (destroyed) {
 						throw operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed');
 					}
-					mRetry?.inc({ name });
+					mRetry?.inc(taskLabels(name));
 					const backoff = retry.backoff || defaultBackoff;
 					const ms = backoff(attempt, handlerError);
 					if (destroyed) {
@@ -938,7 +942,7 @@ export function createTaskRunner(client, options = {}) {
 					requestId: row.request_id ?? null,
 					traceContext
 				});
-				mRecovered?.inc({ name: row.name });
+				mRecovered?.inc(taskLabels(row.name));
 				// Run in the background; do not await all reclaimed rows
 				// serially or one slow handler stalls the sweep.
 				runRegisteredTask(
@@ -984,7 +988,7 @@ export function createTaskRunner(client, options = {}) {
 					requestId: row.request_id ?? null,
 					traceContext
 				});
-				mDispatched?.inc({ name: row.name });
+				mDispatched?.inc(taskLabels(row.name));
 				runRegisteredTask(
 					row.name,
 					row.input,
@@ -1114,7 +1118,7 @@ export function createTaskRunner(client, options = {}) {
 				executor = (ctx) => handler(ctx);
 			}
 
-			handlers.set(name, { executor, retry, pool });
+			handlers.set(name, { executor, retry, pool, labels: m && Object.freeze({ name }) });
 		},
 
 		async run(name, runOptions = {}) {
@@ -1239,7 +1243,7 @@ export function createTaskRunner(client, options = {}) {
 				requestId: requestId ?? null,
 				traceContext
 			});
-			mEnqueued?.inc({ name });
+			mEnqueued?.inc(taskLabels(name));
 			return taskId;
 		},
 
@@ -1266,7 +1270,7 @@ export function createTaskRunner(client, options = {}) {
 
 			const inserted = (receipt) => {
 				fireStateChange({ taskId: receipt.taskId, name, oldStatus: null, newStatus: 'pending', attempt: 0, requestId: requestId ?? null, traceContext });
-				mEnqueued?.inc({ name });
+				mEnqueued?.inc(taskLabels(name));
 				return receipt;
 			};
 			for (let round = 0; round < RECEIPT_ROUNDS; round++) {
