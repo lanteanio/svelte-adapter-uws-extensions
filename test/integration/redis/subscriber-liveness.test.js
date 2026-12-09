@@ -13,6 +13,8 @@
  * The PING rounds run on demand through the runtime seam; the 10 second
  * timeout is real.
  */
+import { randomUUID } from 'node:crypto';
+import { namedDuplicates, namedPubsubClients, pubsubServers } from '../helpers/named-pubsub.js';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
@@ -38,7 +40,7 @@ async function waitFor(fn, timeoutMs = 5000) {
 const PAUSE_MS = 14000;
 
 describe('subscriber connections whose server stops answering (integration)', () => {
-	let admin;
+	let admin, servers;
 	/** @type {Array<() => Promise<unknown>>} */
 	const cleanups = [];
 	let stopSink;
@@ -46,32 +48,14 @@ describe('subscriber connections whose server stops answering (integration)', ()
 	/** @type {Array<{ cb: () => unknown, cleared: boolean }>} */
 	let intervals = [];
 
-	/** The server connections: every node of a Cluster, or the one server. */
-	const servers = () => (isClusterBackend() ? admin.redis.nodes('all') : [admin.redis]);
-	/** The one server connection for which `count(server)` is positive. */
-	async function serverWith(count) {
-		const found = [];
-		for (const server of servers()) {
-			if ((await count(server)) > 0) found.push(server);
-		}
-		expect(found).toHaveLength(1);
-		return found[0];
-	}
-	const numsub = async (server, channel) => Number((await server.call('PUBSUB', 'NUMSUB', channel))[1]);
-	/** Ids of the server's connections holding a channel. */
-	const subscriberIds = async (server) => String(await server.call('CLIENT', 'LIST', 'TYPE', 'pubsub'))
-		.split('\n')
-		.filter((line) => / sub=[1-9]/.test(line))
-		.map((line) => /^id=(\d+)/.exec(line)?.[1]);
-
 	/** One PING round of every subscriber, as its 30 second interval would run it. */
 	const pingRound = () => {
 		for (const t of intervals) if (!t.cleared) t.cb();
 	};
 
-	beforeAll(async () => {
+	beforeAll(() => {
 		admin = createBackendClient({ keyPrefix: 'inttest-live:' });
-		if (isClusterBackend()) await admin.redis.ping();
+		servers = pubsubServers(admin);
 		process.on('unhandledRejection', unhandled);
 	});
 
@@ -91,6 +75,7 @@ describe('subscriber connections whose server stops answering (integration)', ()
 
 	afterAll(async () => {
 		process.off('unhandledRejection', unhandled);
+		for (const server of servers ?? []) if (server !== admin?.redis) server.disconnect();
 		await admin.quit();
 	});
 
@@ -103,24 +88,35 @@ describe('subscriber connections whose server stops answering (integration)', ()
 				firstSilence.resolve(record);
 			}
 		});
-		const channel = 'inttest-live:pubsub:' + Date.now();
+		const channel = 'inttest-live:pubsub:' + randomUUID();
+		const unrelatedChannel = channel + ':other';
+		const otherServer = servers[0];
+		const other = otherServer.duplicate({ lazyConnect: true });
+		cleanups.push(() => other.quit().catch(() => other.disconnect()));
+		await other.connect();
+		const otherId = await other.call('CLIENT', 'ID');
+		const messages = [];
+		other.on('message', (name, value) => { if (name === unrelatedChannel) messages.push(value); });
+		await other.subscribe(unrelatedChannel);
+		await otherServer.publish(unrelatedChannel, 'before');
+		await waitFor(() => messages.includes('before'));
 		// Exercise the PING watchdog after the shorter command deadline, without
 		// the independent socket deadline closing the connection first.
 		const client = createBackendClient({ keyPrefix: 'inttest-live:', options: { socketTimeout: undefined } });
 		cleanups.push(() => client.quit());
 		const platform = mockPlatform();
-		const bus = createPubSubBus(client, { channel });
+		const bus = createPubSubBus(namedDuplicates(client, channel), { channel });
 		cleanups.push(() => bus.deactivate());
 		await bus.activate(platform);
-		const holder = await serverWith((server) => numsub(server, channel));
-		const [before] = await subscriberIds(holder);
-		expect(before).toBeDefined();
+		const initial = await namedPubsubClients(servers, channel);
+		expect(initial).toHaveLength(1);
+		const [{ server: holder, id: before }] = initial;
 		// A real PING on a second connection is the end of the silence. It
 		// must be connected before PAUSE, which would also hold its handshake.
 		const patient = holder.duplicate({ lazyConnect: true, commandTimeout: PAUSE_MS + 10000, socketTimeout: undefined });
 		cleanups.push(() => patient.quit().catch(() => patient.disconnect()));
 		await patient.connect();
-		const publisher = isClusterBackend() ? admin.redis.nodes('master').find((n) => n !== holder) : patient;
+		const publisher = isClusterBackend() ? servers.find(server => server !== holder) : patient;
 
 		await holder.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'ALL');
 		let resumed = false;
@@ -143,11 +139,19 @@ describe('subscriber connections whose server stops answering (integration)', ()
 			return platform.published.some((p) => p.event === 'back');
 		}, PAUSE_MS + 5000);
 		if (isClusterBackend()) {
+			const replacements = await namedPubsubClients(servers.filter(server => server !== holder), channel);
+			expect(replacements).toHaveLength(1);
 			expect(resumed).toBe(false);
 		} else {
-			// Delivered by a new connection: the silent one was closed, not waited out.
-			expect(await subscriberIds(holder)).not.toContain(before);
+			const replacements = await namedPubsubClients([holder], channel);
+			expect(replacements).toHaveLength(1);
+			expect(replacements[0].id).not.toBe(before);
 		}
+		await serverAnswered;
+		await otherServer.publish(unrelatedChannel, 'after');
+		await waitFor(() => messages.includes('after'));
+		await other.unsubscribe(unrelatedChannel);
+		expect(await other.call('CLIENT', 'ID')).toBe(otherId);
 		expect(silences).toHaveLength(1);
 		expect(unhandled).not.toHaveBeenCalled();
 	}, 45000);
