@@ -260,13 +260,13 @@ describe('redis dead-letter (integration)', () => {
 	});
 
 	it('hides records past ttlMs from reads before any later add evicts them', async () => {
-		const dlq = createDeadLetter(client, { ttlMs: 400 });
-		const id = await dlq.add(rec({ topic: 'old', failedAt: await redisNowMs(client) }));
-		await waitRedisMs(client, 250);
-		// The second add re-arms the key backstop, so only the read cutoff
-		// hides the first record once it is past ttlMs.
-		const fresh = await dlq.add(rec({ topic: 'fresh', failedAt: await redisNowMs(client) }));
-		await waitRedisMs(client, 250);
+		const writer = createDeadLetter(client, { ttlMs: 600_000 });
+		const dlq = createDeadLetter(client, { ttlMs: 60_000 });
+		const now = await redisNowMs(client);
+		const id = await writer.add(rec({ topic: 'old', failedAt: now - 120_000 }));
+		const fresh = await writer.add(rec({ topic: 'fresh', failedAt: now }));
+		// Both records remain stored. Only the reader's cutoff hides the old one.
+		expect(await writer.count()).toBe(2);
 		expect(await dlq.get(id)).toBeNull();
 		expect(await dlq.get(fresh)).not.toBeNull();
 		expect(await dlq.count()).toBe(1);
