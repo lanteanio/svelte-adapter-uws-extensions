@@ -630,6 +630,14 @@ describe('redis replay (stream backend)', () => {
 				.rejects.toThrow('producerId must be a non-empty string');
 		});
 
+		it('rejects invalid names and non-JSON data before reserving the request ID', async () => {
+			const ids = { producerId: 'p1', requestId: 'r1' };
+			await expect(r.publishIdempotent(platform, 'chat', {}, 'ok', ids)).rejects.toThrow('topic and event must be strings');
+			await expect(r.publishIdempotent(platform, 'chat', 'msg', Symbol(), ids)).rejects.toMatchObject({ name: 'ReplaySerializationError' });
+			expect(platform.published).toHaveLength(0);
+			expect(await r.publishIdempotent(platform, 'chat', 'msg', 'ok', ids)).toEqual({ seq: 1, isDuplicate: false });
+		});
+
 		it('rejects missing requestId', async () => {
 			await expect(r.publishIdempotent(platform, 'chat', 'msg', { id: 1 }, { producerId: 'p1' }))
 				.rejects.toThrow('requestId must be a non-empty string');

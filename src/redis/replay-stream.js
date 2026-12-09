@@ -454,6 +454,7 @@ export function createStreamReplay(client, options = {}) {
 	const tracker = {
 		destroy() { writer?.destroy(); },
 		async publishIdempotent(platform, topic, event, data, opts) {
+			assertPublishNames(topic, event);
 			if (!opts || typeof opts !== 'object') {
 				throw new Error('redis stream replay: publishIdempotent requires { producerId, requestId } options');
 			}
@@ -481,6 +482,7 @@ export function createStreamReplay(client, options = {}) {
 			let payload;
 			try {
 				payload = JSON.stringify(data ?? null);
+				if (payload === undefined) throw new TypeError(`replay: data has no JSON representation (${typeof data})`);
 			} catch (err) {
 				throw new ReplaySerializationError('publishIdempotent', err);
 			}
