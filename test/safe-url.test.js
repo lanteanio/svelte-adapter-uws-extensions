@@ -1,19 +1,13 @@
-// Smoke test for the safe-url re-export. The public entry
-// (svelte-adapter-uws-extensions/safe-url) single-sources the SSRF logic from
-// the adapter via a NAMED runtime re-export in src/shared/safe-url.js; the .d.ts
-// re-exports the whole surface via `export *`, so a symbol missing from the
-// runtime named list type-checks but resolves to `undefined` at runtime. This
-// proves every symbol - including the address-level classifiers - is actually
-// callable through the extensions entry.
-
 import { describe, it, expect } from 'vitest';
-import { isSafeUrl, checkUrl, checkUrlResolved, classifyAddress, isAddressSafe } from '../src/shared/safe-url.js';
+import * as upstream from 'svelte-adapter-uws/safe-url';
+import * as entry from 'svelte-adapter-uws-extensions/safe-url';
+
+const { classifyAddress, isAddressSafe } = entry;
 
 describe('svelte-adapter-uws-extensions/safe-url re-export', () => {
-	it('re-exports every symbol as a callable function (not undefined)', () => {
-		for (const fn of [isSafeUrl, checkUrl, checkUrlResolved, classifyAddress, isAddressSafe]) {
-			expect(typeof fn).toBe('function');
-		}
+	it('exposes every named export from the installed adapter through the package entry', () => {
+		expect(Object.keys(entry).sort()).toEqual(Object.keys(upstream).sort());
+		for (const name of Object.keys(upstream)) expect(entry[name]).toBe(upstream[name]);
 	});
 
 	it('classifyAddress flags blocked ranges and passes a real public IP', () => {
