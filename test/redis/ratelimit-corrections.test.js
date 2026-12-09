@@ -69,7 +69,7 @@ it('tracks the first expiring ban through unordered deadlines and re-bans', () =
 });
 
 it.each(['window', 'sliding', 'gcra', 'composite'])('preserves active %s floor bans under churn', async (refill) => {
-	setRuntimeEnv({ clock: { wallEpoch: () => 1_800_000_000_000 } });
+	setRuntimeEnv({ clock: { monotonic: () => 1000, wallEpoch: () => 1_800_000_000_000 } });
 	vi.spyOn(console, 'warn').mockImplementation(() => {});
 	const breaker = { guard() { throw new Error('test store unavailable'); } };
 	const client = mockRedisClient();

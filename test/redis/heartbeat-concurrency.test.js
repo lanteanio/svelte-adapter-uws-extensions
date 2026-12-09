@@ -260,7 +260,7 @@ it.each([['presence', false], ['registry', false], ['presence', true], ['registr
 		const commands = [];
 		return new Proxy(pipe, { get(target, key) {
 			if (key === 'exec') return () => {
-				if (!commands.every(command => command[0] === 'expire' || command[0] === 'hpexpire' || isCachedCommand(client.redis, command[0]))) return pipe.exec();
+				if (!commands.every(command => command[0] === 'expire' || command[0] === 'hpexpire' || (kind === 'registry' && isCachedCommand(client.redis, command[0])))) return pipe.exec();
 				if (commands.some(command => command[isCachedCommand(client.redis, command[0]) ? 2 : 1].includes('slow'))) {
 					slow++;
 					return new Promise(resolve => pending.push(async () => resolve(await pipe.exec())));

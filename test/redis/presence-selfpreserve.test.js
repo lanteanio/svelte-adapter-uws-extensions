@@ -11,6 +11,8 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { createPresence } from '../../src/redis/presence.js';
 
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
+
 function leavesOf(platform) {
 	const out = [];
 	for (const p of platform.published) {
@@ -29,6 +31,7 @@ describe('presence self-preservation guard', () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		setRuntimeEnv({ clock: { monotonic: () => performance.now() } });
 		client = mockRedisClient('test:');
 		platform = mockPlatform();
 		presence = null;
@@ -36,6 +39,7 @@ describe('presence self-preservation guard', () => {
 
 	afterEach(() => {
 		presence?.destroy();
+		resetRuntimeEnv();
 		vi.useRealTimers();
 	});
 

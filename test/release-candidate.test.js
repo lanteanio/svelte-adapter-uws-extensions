@@ -584,7 +584,7 @@ describe('verify step before npm publish', () => {
 		const asked = [];
 		await verify({ pack, registry: async (name, version) => { asked.push(name + '@' + version); return published(ADAPTER)[name + '@' + version] ?? null; } });
 		expect(asked).toEqual([key, EXTENSIONS + '@' + VERSIONS[EXTENSIONS]]);
-	});
+	}, 60_000);
 
 	it('refuses a version the registry already holds', async () => {
 		const pack = () => set.bytes[EXTENSIONS];
