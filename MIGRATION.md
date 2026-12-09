@@ -266,7 +266,7 @@ ensure they resolve to the same lifetime, and ensure any `maxEntries` passed
 from shared configuration is a positive integer.
 
 <!-- compatibility-migration-floor:start -->
-### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.97`
+### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.98`
 <!-- compatibility-migration-floor:end -->
 
 **Symptom.** `npm ERR! ERESOLVE unable to resolve dependency tree` (or a peer
@@ -285,7 +285,7 @@ sequence authority contract for explicit `null` and `bigint` choices, keeping
 local and relayed publications consistent.
 
 <!-- compatibility-migration-action:start -->
-**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.97` or later in the same
+**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.98` or later in the same
 upgrade. The ecosystem packages move together (see the version table in the
 README).
 <!-- compatibility-migration-action:end -->
