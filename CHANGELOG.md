@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- **The adapter peer floor is raised to `svelte-adapter-uws >= 0.6.0-next.98`.** Its platform contract adds `deliverReceived` and `setMetrics`, and this release relies on its replay authorization, subscription lifecycle, commit receipts and replay generation tokens. Upgrade both packages together.
+
 - Redis alarm stores compact settled generation authority into durable bucket floors. Stop older alarm writers before upgrading and include the floors in backups. Administrative clear prepares bounded pages and retains retryable executions. See [alarm rollout and recovery](docs/alarm-generations.md#redis-rollout-and-recovery).
 
 - PostgreSQL job queues limit each encoded payload to 256 KiB by default. Configure `maxPayloadBytes` to change the limit. Serialization and size errors leave the database circuit breaker healthy. New jobs also persist their claim ceiling (10 by default, configurable with `maxAttempts`). Workers retain exhausted rows for inspection and continue to the next eligible job.
