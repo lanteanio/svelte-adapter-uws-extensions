@@ -58,6 +58,12 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 		await alarms.claim('private-retry', retryGeneration);
 		await alarms.fail('private-retry', retryGeneration, 1, { errorClass: 'handler', failedAt: 2 });
 		await alarms.requeue('private-retry', retryGeneration, 1, { at: Date.now() + 60000 });
+		const older = await alarms.nextGeneration('retired-with-execution');
+		await alarms.set('retired-with-execution', 1, null, older);
+		await alarms.claim('retired-with-execution', older);
+		const latest = await alarms.nextGeneration('retired-with-execution');
+		await alarms.set('retired-with-execution', 1, null, latest);
+		await alarms.delete('retired-with-execution', latest);
 		const dump = execFileSync('docker', ['exec', container, 'pg_dump', '-U', 'test', '-d', 'recovery_source', '-Fc'], { windowsHide: true, timeout: 30000 });
 		execFileSync('docker', ['exec', '-i', container, 'pg_restore', '-U', 'test', '-d', 'recovery_restored', '--exit-on-error', '--no-owner', '--no-acl'], { input: dump, windowsHide: true, timeout: 30000 });
 		const readerUrl = new URL(connection('recovery_restored'));
@@ -119,6 +125,19 @@ it('restores a real PostgreSQL archive and detects partial replay and sequence r
 				expect(await restoredJobs.renew({ id: 'opaque-job', runId: 'owner', leaseMs: 1000 })).toBe('cancelled');
 				expect((await restoredJobs.get({ id: 'opaque-job' })).userIdHash).toBeNull();
 			} finally { restoredJobs.destroy(); }
+			expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'retired_watermarks', ok: true });
+			expect(report.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_counts', ok: true });
+			await restored.query('ALTER TABLE svti_alarms_executions DISABLE TRIGGER svti_alarms_count_insert');
+			expect((await runVerification(config, { postgres: reader })).postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_triggers', ok: false });
+			await restored.query('ALTER TABLE svti_alarms_executions ENABLE TRIGGER svti_alarms_count_insert');
+			await restored.query('UPDATE svti_alarms_counts SET records = records + 1');
+			expect((await runVerification(config, { postgres: reader })).postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_counts', ok: false });
+			await restored.query('UPDATE svti_alarms_counts SET records = records - 1');
+			const { rows: [floor] } = await restored.query("DELETE FROM svti_alarms_floors WHERE bucket=get_byte(decode(md5('retired-with-execution'),'hex'),0) RETURNING bucket, watermark");
+			const missingFloor = await runVerification(config, { postgres: reader });
+			expect(missingFloor.postgres.checks).toContainEqual({ scope: 'alarms', name: 'retired_watermarks', ok: false });
+			expect(missingFloor.postgres.checks).toContainEqual({ scope: 'alarms', name: 'execution_authority', ok: false });
+			await restored.query('INSERT INTO svti_alarms_floors(bucket,watermark) VALUES($1,$2)', [floor.bucket, floor.watermark]);
 			const restoredAlarms = createAlarmStore(restored, { autoMigrate: false });
 			expect(await restoredAlarms.get('private-deleted')).toBeNull();
 			expect(await restoredAlarms.nextGeneration('private-deleted')).toBe((BigInt(pendingGeneration) + 1n).toString());

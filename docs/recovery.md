@@ -90,6 +90,8 @@ must be lowercase SQL identifiers. Replay requires both event and sequence table
 dead letters require `dead-letter`, `dead-letter-erasure` and `dead-letter-tenants` together; tasks
 require `tasks`, `task-receipts` and `task-pending` together; alarms
 require the `alarms`, `alarm-generations` and `alarm-executions` tables together.
+The verifier derives the execution counts and retired generation floor table names
+from the alarm table, or accepts explicit `alarm-counts` and `alarm-floors` names.
 Aggregate reset generations require `aggregate-generations` and `aggregate-marks` together on PostgreSQL, and the `aggregate-generations` family on Redis.
 Redis keyPrefix is the client prefix. The optional prefixes map replaces each
 family's store-level prefix, including empty strings.

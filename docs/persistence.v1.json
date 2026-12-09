@@ -107,7 +107,8 @@
 				"claimed_until": "timestamp with time zone",
 				"claim_token": "uuid",
 				"attempts": "integer",
-				"created_at": "timestamp with time zone"
+				"created_at": "timestamp with time zone",
+				"max_attempts": "integer"
 			},
 			"indexColumns": [
 				[
@@ -342,6 +343,36 @@
 				[
 					"topic",
 					"generation"
+				]
+			],
+			"restoreGroup": "postgres-alarms"
+		},
+		{
+			"id": "alarm-counts",
+			"table": "svti_alarms_counts",
+			"columns": {
+				"scope": "text",
+				"shard": "integer",
+				"records": "bigint"
+			},
+			"indexColumns": [
+				[
+					"scope",
+					"shard"
+				]
+			],
+			"restoreGroup": "postgres-alarms"
+		},
+		{
+			"id": "alarm-floors",
+			"table": "svti_alarms_floors",
+			"columns": {
+				"bucket": "integer",
+				"watermark": "bigint"
+			},
+			"indexColumns": [
+				[
+					"bucket"
 				]
 			],
 			"restoreGroup": "postgres-alarms"

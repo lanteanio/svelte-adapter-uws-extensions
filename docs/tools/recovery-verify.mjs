@@ -36,8 +36,12 @@ export function validateConfig(config) {
 	const selected = { timeoutMs: bound(config.timeoutMs, 60000, 3600000) };
 	if (config.postgres) {
 		keysOnly(config.postgres, ['stores']);
-		const stores = config.postgres.stores;
+		let stores = config.postgres.stores;
 		if (!stores || Array.isArray(stores) || !Object.keys(stores).length) fail('invalid_configuration');
+		if (typeof stores.alarms === 'string') {
+			// Existing v1 scope files name the schedule, generations and executions.
+			stores = { 'alarm-counts': stores.alarms + '_counts', 'alarm-floors': stores.alarms + '_floors', ...stores };
+		}
 		selected.postgres = Object.entries(stores).map(([id, table]) => {
 			const spec = manifest.postgres.find(item => item.id === id);
 			if (!spec || typeof table !== 'string' || !/^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?$/.test(table)) fail('invalid_configuration');
@@ -47,7 +51,7 @@ export function validateConfig(config) {
 		if (Boolean(stores['aggregate-generations']) !== Boolean(stores['aggregate-marks'])) fail('incomplete_restore_group');
 		if (Boolean(stores.tasks) !== Boolean(stores['task-receipts']) || Boolean(stores.tasks) !== Boolean(stores['task-pending'])) fail('incomplete_restore_group');
 		if (new Set(['dead-letter', 'dead-letter-erasure', 'dead-letter-tenants'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
-		if (new Set(['alarms', 'alarm-generations', 'alarm-executions'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
+		if (new Set(['alarms', 'alarm-generations', 'alarm-executions', 'alarm-counts', 'alarm-floors'].map(id => Boolean(stores[id]))).size !== 1) fail('incomplete_restore_group');
 		if (new Set(Object.values(stores)).size !== Object.keys(stores).length) fail('overlapping_tables');
 	}
 	if (config.redis) {
@@ -170,14 +174,35 @@ export async function verifyPostgres(client, specs, remaining = () => {}) {
 			const broken = (await query('SELECT EXISTS(SELECT 1 FROM ' + authority + ' WHERE reserved IS NULL OR committed IS NULL OR reserved<0 OR committed<0 OR reserved<committed) OR EXISTS(SELECT 1 FROM ' + rows + ' a LEFT JOIN ' + authority + ' g USING(topic) WHERE g.topic IS NULL OR a.generation IS NULL OR a.generation<=0 OR a.generation<>g.committed) AS broken')).rows[0].broken;
 			check(result, 'alarms', 'generation_authority', !broken);
 		}
-		if (valid.has('alarms') && valid.has('alarm-generations') && valid.has('alarm-executions')) {
+		if (valid.has('alarms') && valid.has('alarm-generations') && valid.has('alarm-executions') && valid.has('alarm-floors') && valid.has('alarm-counts')) {
 			remaining();
 			const rows = sqlName(specs.find(item => item.id === 'alarms').table);
 			const retained = sqlName(specs.find(item => item.id === 'alarm-executions').table);
 			const authority = sqlName(specs.find(item => item.id === 'alarm-generations').table);
+			const [{ topicTenantScopeSql }, { alarmBucketSql, alarmCapacitySchema }, { incompatibleTrigger }] = await Promise.all([
+				import('../../src/shared/tenant-topic.js'), import('../../src/postgres/_alarm-capacity.js'), import('../../src/postgres/_schema-triggers.js')
+			]);
+			const table = specs.find(item => item.id === 'alarms').table;
+			const executionTable = specs.find(item => item.id === 'alarm-executions').table;
+			const expectedTriggers = alarmCapacitySchema(table.split('.').at(-1)).triggers;
+			check(result, 'alarms', 'execution_triggers', !(await incompatibleTrigger({ query }, executionTable, expectedTriggers)));
+			const floors = sqlName(specs.find(item => item.id === 'alarm-floors').table);
+			const counts = sqlName(specs.find(item => item.id === 'alarm-counts').table);
+			const buckets = (await query('SELECT count(*) = 256 AND count(DISTINCT bucket) = 256 AND bool_and(bucket BETWEEN 0 AND 255 AND watermark IS NOT NULL AND watermark >= 0) AS ok FROM ' + floors)).rows[0].ok;
+			check(result, 'alarms', 'retired_watermarks', buckets);
+			const accounting = (await query(`SELECT EXISTS(SELECT 1 FROM
+				(SELECT ${topicTenantScopeSql('topic')} AS scope, ${alarmBucketSql('topic')} % 32 AS shard, count(*) AS records FROM ${retained} GROUP BY 1,2) r
+				FULL JOIN ${counts} c USING(scope,shard) WHERE c.scope IS NULL OR r.scope IS NULL OR c.records IS DISTINCT FROM r.records) AS broken`)).rows[0].broken;
+			check(result, 'alarms', 'execution_counts', !accounting);
 			// Each execution was claimed from a committed generation, and a
 			// generation is either scheduled or retained, never both.
-			const broken = (await query('SELECT EXISTS(SELECT 1 FROM ' + retained + ' e LEFT JOIN ' + authority + " g USING(topic) WHERE g.topic IS NULL OR e.generation IS NULL OR e.generation<=0 OR e.generation>g.committed OR e.attempt IS NULL OR e.attempt<1 OR e.attempt>9007199254740991 OR e.claimed_at IS NULL OR e.status IS NULL OR NOT ((e.status='claimed' AND e.failed_at IS NULL AND e.error_class IS NULL) OR (e.status='failed' AND e.failed_at IS NOT NULL AND e.error_class='handler'))) OR EXISTS(SELECT 1 FROM " + rows + ' a JOIN ' + retained + ' e USING(topic,generation)) OR EXISTS(SELECT 1 FROM ' + rows + ' WHERE attempt IS NULL OR attempt<1 OR attempt>9007199254740991) AS broken')).rows[0].broken;
+			const broken = (await query(`SELECT EXISTS(SELECT 1 FROM ${retained} e LEFT JOIN ${authority} g USING(topic)
+				LEFT JOIN ${floors} f ON f.bucket = ${alarmBucketSql('e.topic')}
+				WHERE e.generation IS NULL OR e.generation<=0 OR e.generation>coalesce(nullif(g.committed,0),f.watermark,0)
+				OR e.attempt IS NULL OR e.attempt<1 OR e.attempt>9007199254740991 OR e.claimed_at IS NULL OR e.status IS NULL
+				OR NOT ((e.status='claimed' AND e.failed_at IS NULL AND e.error_class IS NULL) OR (e.status='failed' AND e.failed_at IS NOT NULL AND e.error_class='handler')))
+				OR EXISTS(SELECT 1 FROM ${rows} a JOIN ${retained} e USING(topic,generation))
+				OR EXISTS(SELECT 1 FROM ${rows} WHERE attempt IS NULL OR attempt<1 OR attempt>9007199254740991) AS broken`)).rows[0].broken;
 			check(result, 'alarms', 'execution_authority', !broken);
 		}
 		await query('ROLLBACK');
