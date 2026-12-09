@@ -444,9 +444,10 @@ export function createDistributedSession(client, options = {}) {
 	// Index the owner of a value about to be written. A no-op without an
 	// extractor or for a value with no owner.
 	async function indexValue(value, token) {
-		if (!forgetUserId) return;
+		if (!forgetUserId) return null;
 		const owner = recordOwner(value);
 		if (owner !== null) await indexOwner(owner, token);
+		return owner;
 	}
 
 	// Index serialized data the way purgeUser will read it back, so a getter,
@@ -454,8 +455,8 @@ export function createDistributedSession(client, options = {}) {
 	// under an owner the purge then fails to recognize.
 	async function indexStored(raw, token) {
 		// An empty record holds no data and no owner, as purgeUser reads it.
-		if (!forgetUserId || raw === '') return;
-		await indexValue(JSON.parse(raw), token);
+		if (!forgetUserId || raw === '') return null;
+		return indexValue(JSON.parse(raw), token);
 	}
 
 	// Slide a stored record's TTL after refreshing its owner's index field, and
@@ -463,8 +464,10 @@ export function createDistributedSession(client, options = {}) {
 	// writes the field rather than only extending it, so a record stored
 	// without one gains it here. Resolves whether the record was still present.
 	async function slide(key, token, value) {
-		await indexValue(value, token);
-		return Number(await legacyCommand(['pexpire', key, ttlMs])) === 1;
+		const owner = await indexValue(value, token);
+		const refreshed = Number(await legacyCommand(['pexpire', key, ttlMs])) === 1;
+		if (!refreshed && owner !== null) await reconcileOwner(key, token, owner);
+		return refreshed;
 	}
 
 	// Slide a qualified record after extending the index field of the identity
@@ -910,6 +913,49 @@ export function createDistributedSession(client, options = {}) {
 		} catch { /* reported to the breaker */ }
 	}
 
+	// Owner hashes can live on a different Redis Cluster slot from the record.
+	// Recheck after each index change so a concurrent replacement is preserved.
+	function storedOwner(raw) {
+		if (!raw) return null;
+		let value;
+		try { value = JSON.parse(raw); } catch { return null; }
+		return qualified ? unwrapQualified(value)?.identity ?? null : recordOwner(value);
+	}
+
+	async function reconcileOwner(key, token, owner) {
+		const index = qualified ? byIdentityKey(owner) : byUserKey(owner);
+		let raw = await redis.get(key);
+		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
+			const current = storedOwner(raw);
+			if (current !== null && (qualified ? sameIdentity(current, owner) : current === owner)) {
+				await indexOwner(owner, token);
+			} else {
+				await redis.hdel(index, token);
+			}
+			const latest = await redis.get(key);
+			if (latest === raw) return;
+			raw = latest;
+		}
+		throw incompleteIndex(new Error('session: the record kept changing during index cleanup'));
+	}
+
+	async function writeLegacy(key, token, raw, onlyExisting = false) {
+		const owner = await indexStored(raw, token);
+		const flags = onlyExisting ? ['XX'] : [];
+		const result = await legacyCommand(['set', key, raw, 'PX', ttlMs, ...flags]);
+		if (owner === null) return;
+		try {
+			// A logout may have removed the prewritten field before SET completed.
+			if (result === null || !Number(await redis.hexists(byUserKey(owner), token))) {
+				await reconcileOwner(key, token, owner);
+			}
+		} catch (cause) {
+			breaker?.failure(cause);
+			if (result !== null) await evalCached(redis, ERASE_RECORD, 1, key, raw);
+			throw incompleteIndex(cause);
+		}
+	}
+
 	function validateToken(token) {
 		if (typeof token !== 'string' || token.length === 0) {
 			throw new Error('session: token must be a non-empty string');
@@ -988,8 +1034,7 @@ export function createDistributedSession(client, options = {}) {
 		}
 		// The index field is written first: a failed index write rejects before
 		// the record exists, so purgeUser can always find what set stored.
-		await indexStored(raw, token);
-		await legacyCommand(['set', key, raw, 'PX', ttlMs]);
+		await writeLegacy(key, token, raw);
 		mSet?.inc();
 	}
 
@@ -1031,7 +1076,17 @@ export function createDistributedSession(client, options = {}) {
 		validateToken(token);
 		const key = fullKey(token);
 		try {
-			const r = await redis.unlink(key);
+			let r;
+			if (qualified || forgetUserId) {
+				const result = await redis.multi().get(key).unlink(key).exec();
+				const error = Array.isArray(result) ? firstCommandError(result) : new Error('session: delete transaction discarded');
+				if (error) throw error;
+				r = result[1][1];
+				const owner = storedOwner(result[0][1]);
+				if (owner !== null) await reconcileOwner(key, token, owner);
+			} else {
+				r = await redis.unlink(key);
+			}
 			breaker?.success();
 			const removed = Number(r) === 1;
 			mDelete?.inc({ result: removed ? 'present' : 'absent' });
@@ -1125,8 +1180,7 @@ export function createDistributedSession(client, options = {}) {
 			return;
 		}
 		// Index first, as in set().
-		await indexStored(raw, token);
-		await legacyCommand(['set', key, raw, 'PX', ttlMs]);
+		await writeLegacy(key, token, raw);
 	}
 
 	// Update a record only while it still exists, so a session deleted while
@@ -1139,7 +1193,6 @@ export function createDistributedSession(client, options = {}) {
 		validateToken(token);
 		const key = fullKey(token);
 		const raw = JSON.stringify({ d: data, c: createdAt });
-		let written;
 		if (qualified) {
 			try {
 				const present = Number(await redis.exists(key)) === 1;
@@ -1161,19 +1214,8 @@ export function createDistributedSession(client, options = {}) {
 				breaker?.failure(err);
 				throw err;
 			}
-			await indexStored(raw, token);
 		}
-		written = await legacyCommand(['set', key, raw, 'PX', ttlMs, 'XX']);
-		if (written != null || !forgetUserId) return;
-		const owner = recordOwner(JSON.parse(raw));
-		if (owner === null) return;
-		try {
-			await redis.hdel(byUserKey(owner), token);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
-			throw err;
-		}
+		await writeLegacy(key, token, raw, true);
 	}
 
 	/**

@@ -13,6 +13,14 @@ sessionErasureContract(() => client);
 describe('session erasure index on a real server', () => {
 	const options = { forgetUserId: (data) => data?.userId, refreshOnGet: false, ttlMs: 30_000 };
 
+	it('drops a logged-out token from a still-active owner hash', async () => {
+		const sessions = createDistributedSession(client, options);
+		await sessions.set('keep', { userId: 'target' });
+		await sessions.set('logout', { userId: 'target' });
+		expect(await sessions.delete('logout')).toBe(true);
+		expect(await client.redis.hkeys(client.key('sess:byuser:target'))).toEqual(['keep']);
+	});
+
 	it('purges through an ioredis-level key prefix', async () => {
 		const prefixed = createBackendClient({ options: { keyPrefix: 'inttest-session-io:' } });
 		const record = 'inttest-session-io:sess:tok';

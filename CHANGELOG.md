@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Session logout removes the token from its owner index on Redis versions with whole-hash expiry.
 - Redis group membership and cursor snapshots use the clock of their Redis primary to decide peer expiry across workers.
 
 - CRDT persistence confirms Redis lease ownership after a fresh lease requires peer synchronization and refuses a reply received past the lease deadline.

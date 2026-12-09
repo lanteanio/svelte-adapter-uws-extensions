@@ -200,7 +200,8 @@ export interface DistributedSession<T = unknown> {
 
 	/**
 	 * Remove an entry. Returns `true` if the token was present, `false`
-	 * if it was missing or already expired.
+	 * if it was missing or already expired. Removes the deleted token from its
+	 * owner's erasure index, including on Redis versions without field expiry.
 	 */
 	delete(token: string): Promise<boolean>;
 

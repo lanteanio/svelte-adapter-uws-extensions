@@ -185,6 +185,50 @@ describe('purgeUser on Redis 6 (perField === false)', () => {
 	const idxKeyFor = (c, tenantId, userId) =>
 		c.key('sess:identity:v1:byuser:' + identityKey({ tenantId, userId }));
 
+	it('deletes only the logged-out token from each owner index without field expiry', async () => {
+		const { client: c } = makeRedis6Client();
+		for (const [options, index] of [
+			[{ forgetUserId: data => data.owner.userId }, c.key('sess:byuser:u1')],
+			[{ forgetIdentity: data => data.owner }, idxKeyFor(c, 'ta', 'u1')]
+		]) {
+			const sessions = createDistributedSession(c, options);
+			await sessions.set('keep', owner('ta', 'u1'));
+			await sessions.set('logout', owner('ta', 'u1'));
+			expect(await sessions.delete('logout')).toBe(true);
+			expect(await sessions.delete('logout')).toBe(false);
+			expect(await c.redis.hkeys(index)).toEqual(['keep']);
+			await sessions.delete('keep');
+			expect(await c.redis.exists(index)).toBe(0);
+		}
+	});
+
+	it('restores a replacement index when logout lands between its index and record writes', async () => {
+		const { client: c } = makeRedis6Client();
+		const sessions = createDistributedSession(c, { forgetUserId: data => data.owner.userId });
+		const index = c.key('sess:byuser:u1');
+		const key = c.key('sess:shared');
+		await sessions.set('shared', owner('ta', 'u1'));
+		const started = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		const set = c.redis.set.bind(c.redis);
+		c.redis.set = async (...args) => {
+			if (args[0] === key) {
+				started.resolve();
+				await resume.promise;
+			}
+			return set(...args);
+		};
+		const replacement = sessions.set('shared', { ...owner('ta', 'u1'), revision: 2 });
+		try {
+			await started.promise;
+			expect(await sessions.delete('shared')).toBe(true);
+			expect(await c.redis.hexists(index, 'shared')).toBe(0);
+		} finally { resume.resolve(); }
+		await replacement;
+		expect(await c.redis.hexists(index, 'shared')).toBe(1);
+		expect((await sessions.get('shared')).revision).toBe(2);
+	});
+
 	it('purges indexed sessions without PEXPIRE NX/GT flags and increments the erasure fence', async () => {
 		const { client: c, pexpireFlags } = makeRedis6Client();
 		const s = createDistributedSession(c, {
