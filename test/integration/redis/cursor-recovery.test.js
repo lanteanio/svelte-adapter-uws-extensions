@@ -42,9 +42,17 @@ describe('cursor recovery over Redis connections', () => {
 		await expect.poll(async () => Object.keys(await admin.redis.hgetall(admin.key('cursor:{board}'))).length).toBe(1);
 		const key = watcherPlatform.published.find(frame => frame.event === 'join').data.key;
 		// Drop the outbound departure frame while retaining its real HDEL.
-		const publish = moverClient.redis.publish.bind(moverClient.redis);
-		moverClient.redis.publish = (channel, value) => JSON.parse(value).event === 'remove' ? Promise.resolve(0) : publish(channel, value);
+		const send = moverClient.redis.sendCommand.bind(moverClient.redis);
+		let dropped = 0;
+		moverClient.redis.sendCommand = (command, ...args) => {
+			if (command.name === 'publish' && JSON.parse(command.args[1]).event === 'remove') {
+				dropped++;
+				return Promise.resolve(0);
+			}
+			return send(command, ...args);
+		};
 		await mover.remove(ws, moverPlatform, 'board');
+		expect(dropped).toBe(1);
 		expect(await admin.redis.hgetall(admin.key('cursor:{board}'))).toEqual({});
 		watcherPlatform.reset();
 		for (const { server, id } of subscriptions) await server.call('CLIENT', 'KILL', 'ID', id);
