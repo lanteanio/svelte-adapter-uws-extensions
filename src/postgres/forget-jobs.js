@@ -77,10 +77,11 @@ export function createForgetJobStore(client, options = {}) {
 		return { job, now };
 	}
 	async function sweepCancellation(tx) {
-		// Consume the complete ordered locking set before sampling time. A
-		// lease may expire during a lock wait; result limits never cap cleanup.
+		// The partial cancellation index is ordered by lease expiry. Locked jobs
+		// remain eligible for a later sweep; unrelated claims never wait on them.
 		await tx.query(`WITH locked AS MATERIALIZED (
-			SELECT job_key FROM ${table} WHERE cancel_requested AND status IN ('pending','failed','exhausted') ORDER BY job_key FOR UPDATE
+			SELECT job_key FROM ${table} WHERE cancel_requested AND status IN ('pending','failed','exhausted') AND lease_until <= floor(extract(epoch from statement_timestamp()) * 1000)
+			ORDER BY lease_until, job_key LIMIT 100 FOR UPDATE SKIP LOCKED
 		), instant AS MATERIALIZED (
 			SELECT floor(extract(epoch from clock_timestamp()) * 1000)::bigint AS now
 			FROM (SELECT count(*) AS n FROM locked) barrier WHERE barrier.n >= 0

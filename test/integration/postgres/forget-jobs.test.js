@@ -91,11 +91,15 @@ describe('PostgreSQL durable erasure jobs', () => {
 		expect(await store.due({ limit: 0, exhausted: true })).toEqual([]);
 		expect(await store.get({ id: 'four' })).toMatchObject({ status: 'abandoned' });
 	});
-	it('settles more than one cleanup page of cancellations even with a zero result limit', async () => {
+	it('settles bounded pages of cancellations even with a zero result limit', async () => {
 		const store = create(); await store.ready();
 		await client.query(`INSERT INTO ${table} (job_key,id,created_order,shared,status,created_at,updated_at,cancel_requested,lease_run_id,lease_until)
 			SELECT encode(sha256(convert_to(to_json('cancelled-' || n)::text,'UTF8')),'hex'),to_json('cancelled-' || n)::text,n,'["step"]','pending',1,1,true,'"old-run"',0 FROM generate_series(1,1001) n`);
-		expect(await store.due({ limit: 0 })).toEqual([]);
+		for (let remaining = 1001; remaining > 0; remaining -= 100) {
+			expect(await store.due({ limit: 0 })).toEqual([]);
+			const pending = await client.query(`SELECT count(*)::int AS n FROM ${table} WHERE cancel_requested`);
+			expect(pending.rows[0].n).toBe(Math.max(0, remaining - 100));
+		}
 		expect((await client.query(`SELECT count(*)::int AS n FROM ${table} WHERE status='abandoned' AND shared IS NULL AND cancelled_run_id='"old-run"'`)).rows[0].n).toBe(1001);
 		expect(await store.renew({ id: 'cancelled-1001', runId: 'old-run', leaseMs: 60000 })).toBe('cancelled');
 	});
@@ -129,21 +133,23 @@ describe('PostgreSQL durable erasure jobs', () => {
 		expect(await store.get({ id: 'terminal' })).toBeNull(); expect(await store.get({ id: 'cancelled' })).toBeNull();
 		expect(await store.get({ id: 'open' })).toMatchObject({ status: 'pending' });
 	});
-	it('samples cancellation expiry only after acquiring the entire ordered lock set', async () => {
+	it('skips locked cancellations and settles them after release', async () => {
 		const store = create();
-		for (const id of ['one','two']) { await store.begin(intent(id)); await store.abandon({ id }); }
-		await client.query(`UPDATE ${table} SET lease_until=floor(extract(epoch from clock_timestamp())*1000)+1000`);
-		const held = (await client.query(`SELECT job_key FROM ${table} ORDER BY job_key DESC LIMIT 1`)).rows[0].job_key;
-		const holder = await client.connect(); let pending;
+		for (const id of ['one', 'two']) {
+			await store.begin(intent(id));
+			await store.abandon({ id });
+			await expire(id);
+		}
+		const holder = await client.connect();
 		try {
-			await holder.query('BEGIN'); await holder.query(`SELECT job_key FROM ${table} WHERE job_key=$1 FOR UPDATE`, [held]);
-			const pid = (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
-			pending = store.due({ limit: 0 });
-			await expect.poll(async () => (await client.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1::int=ANY(pg_blocking_pids(pid))", [pid])).rows[0].n).toBe(1);
-			await expect.poll(async () => (await client.query(`SELECT bool_and(lease_until <= floor(extract(epoch from clock_timestamp())*1000)) AS expired FROM ${table}`)).rows[0].expired).toBe(true);
-			await holder.query('COMMIT'); expect(await pending).toEqual([]);
-			expect((await store.list({ status: 'abandoned' })).map(job => job.id)).toEqual(['one','two']);
-		} finally { await holder.query('ROLLBACK'); holder.release(); await pending?.catch(() => {}); }
+			await holder.query('BEGIN');
+			await holder.query(`SELECT job_key FROM ${table} WHERE id=$1 FOR UPDATE`, [JSON.stringify('one')]);
+			expect(await store.due({ limit: 0 })).toEqual([]);
+			expect((await raw('two')).status).toBe('abandoned');
+			expect((await raw('one')).cancel_requested).toBe(true);
+		} finally { await holder.query('ROLLBACK'); holder.release(); }
+		await store.due({ limit: 0 });
+		expect((await raw('one')).status).toBe('abandoned');
 	});
 
 	it('reads replacement ownership after waiting for the row lock', async () => {

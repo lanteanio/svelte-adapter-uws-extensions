@@ -27,7 +27,9 @@ allowing the holder to stop or finish already completed work. An abandonment
 through cancellation retains its run id, including abandonment by a claim,
 due scan, failed outcome or the holder. That run receives `'cancelled'` from
 renewal and outcome writes until the terminal record expires. `claim` and
-`due` settle every expired cancellation independently of their result limit.
+`due` each settle up to 100 expired cancellations, independently of their result
+limit. They skip rows locked by other operations and revisit them on later calls.
+A claim also settles its own expired cancellation.
 
 A completed or abandoned job stores SQL NULL for its raw user id, audit hash,
 cascade and step list. Open jobs retain the information a resume needs. Identifiers,
