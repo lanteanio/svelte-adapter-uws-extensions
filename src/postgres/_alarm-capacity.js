@@ -1,5 +1,21 @@
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
+// Preserve a durable bucket watermark whenever a settled topic is retired.
+// A near-exhausted topic keeps its own row so it cannot exhaust other topics.
+export const COMPACT_ALARM_BELOW = '4611686018427387904';
+export const alarmBucketSql = topic => `get_byte(decode(md5(${topic}), 'hex'), 0)`;
+
+export function compactAlarmHistory(table) {
+	const authority = table + '_generations', floors = table + '_floors';
+	return `WITH retired AS (DELETE FROM ${authority} g WHERE reserved = committed AND reserved < ${COMPACT_ALARM_BELOW}
+		AND NOT EXISTS (SELECT 1 FROM ${table} a WHERE a.topic = g.topic)
+		AND NOT EXISTS (SELECT 1 FROM ${table}_executions e WHERE e.topic = g.topic AND e.generation = g.reserved)
+		RETURNING topic, reserved)
+		INSERT INTO ${floors} AS f (bucket, watermark)
+		SELECT ${alarmBucketSql('topic')}, max(reserved) FROM retired GROUP BY 1
+		ON CONFLICT (bucket) DO UPDATE SET watermark = greatest(f.watermark, EXCLUDED.watermark)`;
+}
+
 // Shard each tenant's accounting rows so unrelated claims do not share one
 // writer lock. The cap probe reads at most 32 rows from the primary key.
 export function alarmCapacitySchema(table) {

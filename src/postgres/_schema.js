@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
-import { alarmCapacitySchema } from './_alarm-capacity.js';
+import { alarmCapacitySchema, compactAlarmHistory } from './_alarm-capacity.js';
 import { taskCapacitySchema } from './_task-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
@@ -397,6 +397,17 @@ END` };
 		schema.tables.push(capacity.relation);
 		versions.push(capacity.statements);
 		schema.checkpoints[5] = schema.tables;
+	}
+	if (store === 'alarm-store') {
+		const floors = { name: table + '_floors', columns: [integer('bucket', null), ['watermark','bigint',true]],
+			primary: ['bucket'], indexes: [], checks: [], privileges: ['SELECT','INSERT','UPDATE'] };
+		schema.tables = schema.tables.map(relation => relation.name === table + '_generations' ? { ...relation, privileges: [...relation.privileges, 'DELETE'] } : relation);
+		schema.tables.push(floors);
+		versions.push([
+			`CREATE TABLE IF NOT EXISTS ${floors.name} (bucket integer PRIMARY KEY, watermark bigint NOT NULL)`,
+			`DO $migration$ BEGIN LOCK TABLE ${table}_generations IN EXCLUSIVE MODE; INSERT INTO ${floors.name} (bucket, watermark) SELECT n, 0 FROM generate_series(0,255) n ON CONFLICT DO NOTHING; ${compactAlarmHistory(table)}; END $migration$`
+		]);
+		schema.checkpoints[6] = schema.tables;
 	}
 	if (['jobs', 'tasks', 'dead-letter'].includes(store)) {
 		const lease = { name: table + '_sampler', columns: [integer('slot', null), ['owner', 'uuid', true], timestamp('expires_at', true)],

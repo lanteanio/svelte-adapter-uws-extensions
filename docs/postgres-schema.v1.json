@@ -49,7 +49,8 @@
 		{
 			"subpath": "postgres/jobs",
 			"tables": [
-				"svti_jobs"
+				"svti_jobs",
+				"svti_jobs_sampler"
 			],
 			"initialization": "first store operation or ready()",
 			"ready": true,
@@ -60,7 +61,9 @@
 				"CHECK attempts >= 0",
 				"CHECK claim timestamps are both null or both present with claimed_until >= claimed_at",
 				"version 3: claim_token UUID; rows claimed at migration time receive a token no worker holds and keep their payloads, attempts and deadlines",
-				"version 3: chk_svti_jobs_claim_token CHECK claim_token is present exactly while the row is claimed"
+				"version 3: chk_svti_jobs_claim_token CHECK claim_token is present exactly while the row is claimed",
+				"version 4 adds the per-job max_attempts budget and claimable-row index",
+				"version 5 adds the pooled sampler lease and two depth indexes"
 			],
 			"rollbackLimit": "Stop workers that acknowledge by id before version 3 applies: they cannot name a claim, so they can still complete a successor claim, and the ownership check refuses their releases. Keep claim rows and the ledger through a rollback and restore an earlier package and schema together."
 		},
@@ -69,7 +72,8 @@
 			"tables": [
 				"svti_tasks",
 				"svti_tasks_receipts",
-				"svti_tasks_pending"
+				"svti_tasks_pending",
+				"svti_tasks_sampler"
 			],
 			"initialization": "construction",
 			"ready": true,
@@ -85,7 +89,8 @@
 				"version 4: identity_version INTEGER, tenant_id TEXT, CHECK (identity_version IS NULL AND tenant_id IS NULL) OR (identity_version IS NOT NULL AND identity_version = 1), idx_svti_tasks_identity(identity_version, tenant_id, user_id), idx_svti_tasks_pending_scope(identity_version, name, tenant_id, created_at) WHERE status = 'pending'; drops idx_svti_tasks_pending_created",
 				"version 5: svti_tasks_receipts(scope TEXT PRIMARY KEY, svti_tasks_id UUID, input TEXT, identity_version INTEGER, tenant_id TEXT, user_id TEXT, created_at BIGINT, dedup_expires_at BIGINT), CHECK (identity_version IS NULL AND tenant_id IS NULL) OR (identity_version IS NOT NULL AND identity_version = 1), CHECK dedup_expires_at > created_at, idx_svti_tasks_rcpt_expiry(dedup_expires_at), idx_svti_tasks_rcpt_owner(identity_version, tenant_id, user_id)",
 				"version 6: nullable pending_input_bytes BIGINT, a partial created_at index for pending rows, and svti_tasks_pending(scope TEXT PRIMARY KEY, records BIGINT, input_bytes BIGINT) maintained by statement triggers",
-				"version 7: pending claim debits use transaction-specific rows and the deferred svti_tasks_pending_release trigger on svti_tasks_pending"
+				"version 7: pending claim debits use transaction-specific rows and the deferred svti_tasks_pending_release trigger on svti_tasks_pending",
+				"version 8 adds the pooled sampler lease"
 			],
 			"rollbackLimit": "Retain nullable columns; old terminal rows and column-only readers are rehearsed. Drain handlers and preserve fence/receipt data. An earlier release fails automatic migration against the version 4 ledger; one with autoMigrate false keeps running, but writes rows without an identity stamp, claims without tenant fairness and erases by raw user id across tenants, so stop earlier runners before enabling forgetIdentity. An earlier release fails automatic migration against the version 5 ledger and neither reads nor erases enqueue receipts, so its purgeUser leaves them in place; keep the receipts table through a rollback so receipts already returned stay recoverable until they expire. Stop earlier enqueue producers before activating finite admission. Restore the task table, receipts, capacity counters, triggers and ledger together."
 		},
@@ -95,7 +100,8 @@
 				"svti_dead_letter",
 				"svti_dead_letter_purges",
 				"svti_dead_letter_scopes",
-				"svti_dead_letter_pages"
+				"svti_dead_letter_pages",
+				"svti_dead_letter_sampler"
 			],
 			"restoreTogether": true,
 			"initialization": "first store operation or ready()",
@@ -107,7 +113,8 @@
 				"version 4: scope TEXT NOT NULL DEFAULT '' (derived from the topic of existing rows); svti_dead_letter_scopes per-scope record count and oldest id kept by statement triggers for INSERT, UPDATE, DELETE and TRUNCATE (function in the table's schema, search_path pinned); idx_svti_dead_letter_scope(scope,svti_dead_letter_id)",
 				"version 5: nullable capture_key, capture_identity and capture_hash TEXT, all three present or absent together, a unique capture_hash index over keyed rows; nullable data_bytes BIGINT, the UTF-8 length of the data JSON text written with each new row",
 				"version 6: stable cursor identity in svti_dead_letter_pages and ordered indexes on (failed_at, id) and (topic, failed_at, id)",
-				"version 7: nullable traceparent and tracestate TEXT columns for replay trace parenting"
+				"version 7: nullable traceparent and tracestate TEXT columns for replay trace parenting",
+				"version 8 adds the pooled sampler lease"
 			],
 			"rollbackLimit": "Old writers do not fence racing captures and store their rows in the '' scope. Grant the runtime role its privileges on svti_dead_letter_scopes in the same step as version 4, or every write fails. Stop old writers and drain deliveries before downgrade; preserve captures, tombstones and scope counts together."
 		},
@@ -116,7 +123,9 @@
 			"tables": [
 				"svti_alarms",
 				"svti_alarms_generations",
-				"svti_alarms_executions"
+				"svti_alarms_executions",
+				"svti_alarms_counts",
+				"svti_alarms_floors"
 			],
 			"restoreTogether": true,
 			"initialization": "construction",
@@ -125,7 +134,9 @@
 			"additions": [
 				"store table and fire_at index",
 				"version 3: generation BIGINT NOT NULL; retained topic/reserved/committed authority; legacy rows start at generation 1",
-				"version 4: attempt BIGINT NOT NULL DEFAULT 1 on schedules; svti_alarms_executions retains claimed and failed attempts keyed by (topic, generation), with a byte-order (COLLATE \"C\") topic index for paging"
+				"version 4: attempt BIGINT NOT NULL DEFAULT 1 on schedules; svti_alarms_executions retains claimed and failed attempts keyed by (topic, generation), with a byte-order (COLLATE \"C\") topic index for paging",
+				"version 5 maintains 32 indexed execution-count shards per tenant",
+				"version 6 compacts retired authority into 256 persistent bucket watermarks"
 			],
 			"rollbackLimit": "Stop topic-only writers before generation migration. Retain alarm rows, generation authority, retained executions and ledger together; reconcile pending alarms, retained executions and effects before changing schedulers."
 		},
@@ -180,7 +191,8 @@
 			4,
 			5,
 			6,
-			7
+			7,
+			8
 		],
 		"version3Stores": [
 			"postgres/replay",
@@ -191,24 +203,32 @@
 		],
 		"version4Stores": [
 			"postgres/replay",
+			"postgres/jobs",
 			"postgres/tasks",
 			"postgres/dead-letter",
 			"postgres/alarm-store"
 		],
 		"version5Stores": [
 			"postgres/replay",
+			"postgres/jobs",
 			"postgres/tasks",
-			"postgres/dead-letter"
+			"postgres/dead-letter",
+			"postgres/alarm-store"
 		],
 		"version6Stores": [
 			"postgres/tasks",
-			"postgres/dead-letter"
+			"postgres/dead-letter",
+			"postgres/alarm-store"
 		],
 		"version7Stores": [
 			"postgres/tasks",
 			"postgres/dead-letter"
 		],
 		"checksum": "sha256",
-		"restoreWithStores": true
+		"restoreWithStores": true,
+		"version8Stores": [
+			"postgres/tasks",
+			"postgres/dead-letter"
+		]
 	}
 }

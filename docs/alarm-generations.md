@@ -25,7 +25,7 @@ only the matching current generation and returns true to one claimant. A stale
 timer cannot delete a replacement. Deletion preserves watermarks and permits a
 newer pending reservation to commit; it cannot resurrect an old committed alarm.
 `clear` removes current alarms and invalidates all reservations observed before
-its commit, retaining allocation history. Neither operation resets counters.
+its commit. Both operations preserve the allocation watermark.
 
 `delete` is cancellation. Timers and the recovery poll claim through `claim`
 (below), so a cancellation never consumes a running or failed execution.
@@ -88,51 +88,31 @@ to this store's namespace.
 ## Storage layout
 
 - **Redis.** The due-index ZSET (`{alarms}:due`) and metadata hash (`{alarms}:meta`) share a slot with three generation hashes (`{alarms}:reserved`, `{alarms}:committed`, `{alarms}:current`), the retry attempt hash `{alarms}:attempt`, the retained execution hash `{alarms}:executions` and its lexical index ZSET `{alarms}:execution-order`. Atomic scripts reserve generations, conditionally commit, cancel or claim a schedule, and fence execution outcomes by attempt. All eight keys are checked for the same slot at construction. Run the alarm namespace under a `noeviction` memory policy so Redis never evicts retained work.
-- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. Version 5 adds `<table>_counts` and statement triggers that charge every execution insertion and release every removal to its wire-topic tenant. Restore the counts, triggers, execution, authority and schedule tables with the migration ledger. Grant runtime SELECT, INSERT, UPDATE and DELETE on the counts table.
+- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. Version 5 adds `<table>_counts` and statement triggers that charge every execution insertion and release every removal to its wire-topic tenant. Restore the counts, triggers, execution, authority and schedule tables with the migration ledger. Version 6 creates 256 durable allocation watermarks in `${table}_floors`.
+When cancellation or completion retires the latest settled generation, the
+store folds its watermark into the bucket selected by the first byte of the
+MD5 digest of the wire topic. A fresh topic starts above that bucket's
+watermark, so generation values can skip. Pending reservations and retained
+executions eligible for retry keep their individual authority. Topics whose
+watermark reaches 2^62 keep their own row to isolate exhaustion. Migration
+compacts historical settled rows under the authority lock. Stop older writers
+before migrating because they do not consult the floor table.
 
-## PostgreSQL rollout and recovery
+Grant runtime SELECT, INSERT, UPDATE and DELETE on schedules, authority,
+executions and counts. Grant SELECT, INSERT and UPDATE on the floors table,
+schema USAGE and ledger SELECT. Apply all six versions before deploying with
+`autoMigrate: false`.
 
-Stop all old topic-only writers before migration and restart only realtime
-builds implementing this generation contract. Old three-argument `set` and
-topic-only `delete` are incompatible. Await the store's `ready()` gate.
-
-Migration version 3 preserves versions 1 and 2 and adds `generation BIGINT NOT
-NULL` to the alarm table without a default. Its `${table}_generations` companion
-has `topic TEXT PRIMARY KEY`, `reserved BIGINT NOT NULL DEFAULT 0` and `committed
-BIGINT NOT NULL DEFAULT 0`. Valid authority satisfies
-`reserved >= committed >= 0`; current alarm generations are positive. Existing
-alarms receive generation 1, with both watermarks set to 1. Empty topics first
-reserve 1. Backfill takes bounded locks and refuses incompatible existing
-authority instead of resetting it. Rehearse the migration on a restored copy.
-
-Migration version 4 adds `attempt BIGINT NOT NULL DEFAULT 1` to the alarm table
-and the `${table}_executions` table keyed by `(topic, generation)`. Existing
-schedules keep their rows and next claim at attempt 1. Stop workers of the previous generation-aware release before
-applying version 4: they claim through `delete`, so their handlers run without a
-retained execution, and their `set` keeps the attempt of a requeued schedule it
-replaces.
-
-Grant runtime SELECT, INSERT, UPDATE and DELETE on the alarm and executions
-tables and SELECT, INSERT and UPDATE on its authority table, plus schema USAGE and ledger SELECT
-as described in [PostgreSQL readiness](./postgres-support.md). With
-`autoMigrate: false`, deployment must apply versions 3 and 4 before runtime readiness.
 Administrative `clear()` uses a dedicated `READ COMMITTED` transaction, including
 writes that commit while it waits even if the connection defaults to stronger
 isolation. Authority is locked before the alarm table, checkout is bounded to ten seconds, lock waits to five seconds,
 and each statement to ten seconds. Failure rolls back and discards the checkout;
 rollback waits at most one second before the connection is discarded.
-Clear scans retained authority but updates only outstanding reservations, avoiding
-row rewrites and WAL for settled history. Its scan cost still grows with lifetime
-topic cardinality; run it during planned maintenance rather than request handling.
-
-Restore the alarm table, authority table, executions table and migration ledger
-from the same recovery point. Retained authority includes deleted topics and reservations that
-have not yet committed, so an empty alarm table does not mean its authority can
-be discarded. Do not truncate or expire generation records during cleanup.
-Restoring alarms without their authority can otherwise reuse old tokens. Rehearse
-that a deleted topic's next reservation exceeds its restored watermark. Mutations
-refuse an active alarm whose generation disagrees with its retained authority;
-repair a partial restore from a consistent backup rather than resetting counters.
+Clear folds cancelled records and invalidated reservations into the bucket
+watermarks. Retained executions that can still be requeued keep their authority.
+Use a consistent backup of schedules, authority, floors, counts, executions,
+triggers and migration ledger. Restore them together and verify that a deleted
+topic's next reservation exceeds its previous token.
 
 There is no safe mixed-writer rollout or destructive downgrade. Stop producers
 and timers before changing binaries; preserve both tables and reconcile pending

@@ -95,16 +95,39 @@ describe('PostgreSQL ordered alarm generations', () => {
 		expect(await second.get('room')).toMatchObject({ generation: current });
 		expect(await second.set('room', 2, null, pending)).toBe(true);
 	});
-	it('clears without rewriting settled generation history at scale', async () => {
+	it('compacts 100000 settled topics into 256 durable floors and fences old writers', async () => {
 		await ready();
-		await a.query("INSERT INTO svti_alarms_generations (topic, reserved, committed) SELECT 'history:' || n, 1, 1 FROM generate_series(1, 100000) n");
-		await a.query('CREATE TABLE history_versions AS SELECT topic, xmin::text AS version FROM svti_alarms_generations');
+		await a.query("INSERT INTO svti_alarms_generations (topic, reserved, committed) SELECT 'history:' || n, 9, 9 FROM generate_series(1, 100000) n");
 		const pending = await first.nextGeneration('pending');
 		await first.clear();
-		await first.clear();
 		expect(await first.set('pending', 1, null, pending)).toBe(false);
-		expect((await a.query('SELECT count(*)::int AS changed FROM svti_alarms_generations g JOIN history_versions h USING (topic) WHERE g.xmin::text <> h.version')).rows[0].changed).toBe(0);
+		expect((await a.query('SELECT count(*)::int AS n FROM svti_alarms_generations')).rows[0].n).toBe(0);
+		expect((await a.query('SELECT count(*)::int AS n FROM svti_alarms_floors WHERE watermark >= 9')).rows[0].n).toBe(256);
+		const fresh = await second.nextGeneration('history:101');
+		expect(BigInt(fresh)).toBeGreaterThan(9n);
+		expect(await second.set('history:101', 1, null, '9')).toBe(false);
+		expect(await first.set('history:101', 1, null, fresh)).toBe(true);
+		expect(await second.delete('history:101', fresh)).toBe(true);
+		expect((await a.query('SELECT count(*)::int AS n FROM svti_alarms_generations')).rows[0].n).toBe(0);
+		const next = await first.nextGeneration('history:101');
+		expect(BigInt(next)).toBeGreaterThan(BigInt(fresh));
+		expect(await second.set('history:101', 2, null, next)).toBe(true);
+		expect(await first.claim('history:101', next)).toEqual({ attempt: 1 });
+		expect(await second.complete('history:101', next, 1)).toBe(true);
+		expect((await a.query('SELECT count(*)::int AS n FROM svti_alarms_generations')).rows[0].n).toBe(0);
 	});
+	it('preserves a concurrent fresh reservation while cancellation retires the previous generation', async () => {
+		await ready();
+		for (let round = 0; round < 30; round++) {
+			const current = await schedule(first, 'race:retire');
+			const [removed, next] = await Promise.all([second.delete('race:retire', current), first.nextGeneration('race:retire')]);
+			expect(removed).toBe(true);
+			expect(BigInt(next)).toBeGreaterThan(BigInt(current));
+			expect(await second.set('race:retire', 1, null, current)).toBe(false);
+			expect(await first.set('race:retire', 2, null, next)).toBe(true);
+		}
+	});
+
 	it('clear uses READ COMMITTED even when the checkout defaults to REPEATABLE READ', async () => {
 		await ready();
 		const generation = await first.nextGeneration('room'), writer = await b.connect();
@@ -149,7 +172,7 @@ describe('PostgreSQL ordered alarm generations', () => {
 			expect(await second.nextGeneration(`legacy${index}`)).toBe('2');
 		}
 		expect(await first.nextGeneration('new')).toBe('1');
-		expect((await a.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+		expect((await a.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
 	});
 	it('adopts an already provisioned generation schema without a migration ledger', async () => {
 		for (const version of postgresMigrations({ store: 'alarm-store' })) for (const statement of version.statements) await a.query(statement);
@@ -159,7 +182,7 @@ describe('PostgreSQL ordered alarm generations', () => {
 		expect(await first.get('retained')).toMatchObject({ generation: '2' });
 		expect(await second.set('retained', 2, null, '3')).toBe(true);
 		expect(await first.nextGeneration('retained')).toBe('4');
-		expect((await a.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+		expect((await a.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
 	});
 	it('refuses incompatible legacy authority without changing original rows', async () => {
 		const versions = postgresMigrations({ store: 'alarm-store' });

@@ -35,6 +35,7 @@
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
+import { alarmBucketSql, compactAlarmHistory, COMPACT_ALARM_BELOW } from './_alarm-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import {
@@ -96,6 +97,15 @@ export function createAlarmStore(client, options = {}) {
 	const table = rawTable.toLowerCase();
 	const authority = table + '_generations';
 	const executions = table + '_executions';
+	const floors = table + '_floors';
+	const floor = `SELECT bucket, watermark FROM ${floors} WHERE bucket = ${alarmBucketSql('$1::text')} FOR UPDATE`;
+	// Both allocation and retirement acquire the bucket before the authority.
+	// Retiring a settled topic and advancing its watermark commit atomically.
+	const retire = `retired AS (DELETE FROM ${authority} g USING removed r, floor
+		WHERE g.topic = r.topic AND g.reserved = $2::bigint AND g.committed = $2::bigint AND g.reserved < ${COMPACT_ALARM_BELOW}
+		RETURNING g.reserved, floor.bucket),
+		advanced AS (UPDATE ${floors} f SET watermark = greatest(f.watermark, r.reserved) FROM retired r WHERE f.bucket = r.bucket)
+		SELECT topic FROM removed`;
 	const autoMigrate = options.autoMigrate !== false;
 
 	const b = options.breaker;
@@ -138,8 +148,8 @@ export function createAlarmStore(client, options = {}) {
 				try {
 					const result = await client.query({
 						name: 'alarm_reserve_' + table,
-						text: `INSERT INTO ${authority} (topic, reserved, committed)
-						       SELECT $1, 1, 0 WHERE NOT EXISTS (SELECT 1 FROM ${table} a LEFT JOIN ${authority} g ON g.topic = a.topic WHERE a.topic = $1 AND (g.topic IS NULL OR a.generation <> g.committed))
+						text: `WITH floor AS MATERIALIZED (${floor}) INSERT INTO ${authority} (topic, reserved, committed)
+						       SELECT $1, watermark + 1, 0 FROM floor WHERE NOT EXISTS (SELECT 1 FROM ${table} a LEFT JOIN ${authority} g ON g.topic = a.topic WHERE a.topic = $1 AND (g.topic IS NULL OR a.generation <> g.committed))
 						       ON CONFLICT (topic) DO UPDATE SET reserved = ${authority}.reserved + 1 RETURNING reserved::text AS generation`,
 						values: [topic]
 					});
@@ -192,8 +202,8 @@ export function createAlarmStore(client, options = {}) {
 				// Lock the same authority row as set(), then claim only the observed row.
 				const res = await client.query({
 					name: 'alarm_del_g_' + table,
-					text: `WITH authority AS (SELECT topic FROM ${authority} WHERE topic = $1 AND committed = $2::bigint FOR UPDATE)
-					       DELETE FROM ${table} a USING authority g WHERE a.topic = g.topic AND a.generation = $2::bigint RETURNING a.topic`,
+					text: `WITH floor AS MATERIALIZED (${floor}), authority AS (SELECT g.topic FROM ${authority} g, floor WHERE g.topic = $1 AND g.committed = $2::bigint FOR UPDATE OF g),
+					       removed AS (DELETE FROM ${table} a USING authority g WHERE a.topic = g.topic AND a.generation = $2::bigint RETURNING a.topic), ${retire}`,
 					values: [topic, generation]
 				});
 				return res.rowCount === 1;
@@ -233,7 +243,12 @@ export function createAlarmStore(client, options = {}) {
 			assertExecution(topic, generation, attempt);
 			const result = await run(() => client.query({
 				name: 'alarm_complete_' + table,
-				text: `DELETE FROM ${executions} WHERE topic = $1 AND generation = $2::bigint AND attempt = $3::bigint`,
+				// Match requeue's authority-before-execution lock order. Older
+				// executions remain completable after their authority is retired.
+				text: `WITH floor AS MATERIALIZED (${floor}), authority AS MATERIALIZED (
+				       SELECT g.topic FROM ${authority} g, floor WHERE g.topic = $1 FOR UPDATE OF g),
+				       removed AS (DELETE FROM ${executions} e USING floor LEFT JOIN authority ON true
+				       WHERE e.topic = $1 AND e.generation = $2::bigint AND e.attempt = $3::bigint RETURNING e.topic), ${retire}`,
 				values: [topic, generation, attempt]
 			}));
 			return result.rowCount === 1;
@@ -335,6 +350,7 @@ export function createAlarmStore(client, options = {}) {
 					if (invalid.rows.length) throw new Error('postgres alarm store: missing or incompatible generation authority for existing alarm');
 					await query(`UPDATE ${authority} SET committed = reserved WHERE committed <> reserved`);
 					await query(`DELETE FROM ${table}`);
+					await query(compactAlarmHistory(table));
 					await query('COMMIT');
 					failed = false;
 				} catch (error) {
