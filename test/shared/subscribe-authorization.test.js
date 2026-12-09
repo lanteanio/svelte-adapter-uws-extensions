@@ -4,7 +4,11 @@ import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor, SubscribeDeniedError } from '../../src/redis/cursor.js';
-import { checkReplayAccess } from '../../src/shared/replay-gate.js';
+import { serveReplay } from '../../src/shared/replay-gate.js';
+
+async function checkReplayAccess(ws, topic, platform, reqId) {
+	return (await serveReplay(ws, topic, platform, reqId, undefined, async () => true)) === true;
+}
 
 // These three gates are the ONLY authorization on the presence-snapshot,
 // cursor-snapshot and replay-resume read paths. A missing authorizer has to
@@ -90,6 +94,8 @@ describe('checkReplayAccess', () => {
 
 	it('allows an authorized topic', async () => {
 		const platform = mockPlatform();
-		expect(await checkReplayAccess(mockWs({ id: 'bob' }), 'room', platform)).toBe(true);
+		const ws = mockWs({ id: 'bob' });
+		platform.subscribe(ws, 'room');
+		expect(await checkReplayAccess(ws, 'room', platform)).toBe(true);
 	});
 });

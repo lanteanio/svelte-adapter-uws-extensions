@@ -56,7 +56,7 @@ import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } f
 import { replayPublishMethods, reportedFanout, storageOutcome, rejectedStatement } from '../shared/replay-outcome.js';
 export { features } from '../shared/replay-sequence.js';
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
-import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
+import { serveReplay } from '../shared/replay-gate.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -673,6 +673,80 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	async function replayGranted(ws, topic, sinceSeq, platform, reqId, epoch) {
+		const replayTopic = '__replay:' + topic;
+		// Same input gate as since() and the Redis backends: a malformed
+		// sinceSeq would return the entire buffer via `seq > $2` with a
+		// negative bound. Emit a bare `end` marker so the wire protocol
+		// shape is preserved.
+		if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined });
+			return;
+		}
+		const cancelProbe = guardBreaker(b);
+		try {
+			await ensureTable();
+		} catch (err) {
+			pgFailure(b, err, cancelProbe);
+			throw err;
+		}
+
+		let read;
+		try {
+			read = await readGeneration(topic, sinceSeq, epoch, false);
+		} catch (err) {
+			pgFailure(b, err, cancelProbe);
+			throw err;
+		}
+		if (read.stale) {
+			b?.success();
+			mTruncations?.inc(topicLabels(mt(topic)));
+			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
+			return undefined;
+		}
+		const { events: missed, seq: currentSeq } = read;
+
+		// Every seq from sinceSeq + 1 through the counter must be in the read:
+		// a trimmed head, a row removed in the middle (purgeUser, a manual
+		// delete) or a missing tail truncates. Position 0 is owed seq 1.
+		const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
+		if (truncated) {
+			mTruncations?.inc(topicLabels(mt(topic)));
+			platform.send(ws, replayTopic, 'truncated', null);
+		}
+		b?.success();
+
+		for (let i = 0; i < missed.length; i++) {
+			const msg = missed[i];
+			platform.send(ws, replayTopic, 'msg', {
+				...(reqId == null ? {} : { reqId }),
+				seq: msg.seq,
+				event: msg.event,
+				data: msg.data
+			});
+		}
+		if (missed.length > 0) mReplayed?.inc(topicLabels(mt(topic)), missed.length);
+		platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
+		// Covered watermark for the adapter's recovery barrier: the highest seq
+		// this gap-fill actually delivered (ORDER BY seq ASC, so the last row is
+		// the highest). Everything at or below it is already on the wire, so
+		// the barrier dedups its held live frames exactly instead of falling
+		// back to the pre-window floor.
+		if (missed.length > 0) return missed[missed.length - 1].seq;
+		if (sinceSeq === 0) return 0;
+		// Empty gap-fill: the client's claim of being current at sinceSeq is
+		// wire input, trusted only when the seq counter confirms the store
+		// ever issued that seq. An offset above the counter (corrupt client
+		// state, or a failover to a lagging standby regressing the counter
+		// with the epoch unchanged) resolves undefined instead, so the
+		// adapter falls back to its conservative pre-window floor and an
+		// in-window publish is delivered at-least-once rather than silently
+		// skipped. Not clamped to the counter: an in-window publish can bump
+		// the counter to the held frame's own seq before this read, so a
+		// clamped watermark could still swallow that frame.
+		return currentSeq >= sinceSeq ? sinceSeq : undefined;
+	}
+
 	const tracker = {
 		ready: schema.ready,
 		status: schema.status,
@@ -1007,86 +1081,9 @@ export function createReplay(client, options = {}) {
 			return { events, seq, epoch: current, complete };
 		},
 
-		async replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
-			// The resume hook has just run this exact gate for this exact
-			// topic. Re-running it would invoke the APP's subscribe hook a
-			// second time per resumed topic - doubling its authorization load
-			// and any side effects it has (audit rows, rate-limit tokens, a
-			// presence join). Identity-compared against the private token, not
-			// truthiness: this is a public method, so a plain boolean here
-			// would let any caller skip the gate by passing `true`.
-			if (preAuthorized !== RESUME_PREAUTHORIZED && !await checkReplayAccess(ws, topic, platform, reqId)) return;
-			const replayTopic = '__replay:' + topic;
-			// Same input gate as since() and the Redis backends: a malformed
-			// sinceSeq would return the entire buffer via `seq > $2` with a
-			// negative bound. Emit a bare `end` marker so the wire protocol
-			// shape is preserved.
-			if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
-				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined });
-				return;
-			}
-			const cancelProbe = guardBreaker(b);
-			try {
-				await ensureTable();
-			} catch (err) {
-				pgFailure(b, err, cancelProbe);
-				throw err;
-			}
-
-			let read;
-			try {
-				read = await readGeneration(topic, sinceSeq, epoch, false);
-			} catch (err) {
-				pgFailure(b, err, cancelProbe);
-				throw err;
-			}
-			if (read.stale) {
-				b?.success();
-				mTruncations?.inc(topicLabels(mt(topic)));
-				platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
-				return undefined;
-			}
-			const { events: missed, seq: currentSeq } = read;
-
-			// Every seq from sinceSeq + 1 through the counter must be in the read:
-			// a trimmed head, a row removed in the middle (purgeUser, a manual
-			// delete) or a missing tail truncates. Position 0 is owed seq 1.
-			const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
-			if (truncated) {
-				mTruncations?.inc(topicLabels(mt(topic)));
-				platform.send(ws, replayTopic, 'truncated', null);
-			}
-			b?.success();
-
-			for (let i = 0; i < missed.length; i++) {
-				const msg = missed[i];
-				platform.send(ws, replayTopic, 'msg', {
-					...(reqId == null ? {} : { reqId }),
-					seq: msg.seq,
-					event: msg.event,
-					data: msg.data
-				});
-			}
-			if (missed.length > 0) mReplayed?.inc(topicLabels(mt(topic)), missed.length);
-			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
-			// Covered watermark for the adapter's recovery barrier: the highest seq
-			// this gap-fill actually delivered (ORDER BY seq ASC, so the last row is
-			// the highest). Everything at or below it is already on the wire, so
-			// the barrier dedups its held live frames exactly instead of falling
-			// back to the pre-window floor.
-			if (missed.length > 0) return missed[missed.length - 1].seq;
-			if (sinceSeq === 0) return 0;
-			// Empty gap-fill: the client's claim of being current at sinceSeq is
-			// wire input, trusted only when the seq counter confirms the store
-			// ever issued that seq. An offset above the counter (corrupt client
-			// state, or a failover to a lagging standby regressing the counter
-			// with the epoch unchanged) resolves undefined instead, so the
-			// adapter falls back to its conservative pre-window floor and an
-			// in-window publish is delivered at-least-once rather than silently
-			// skipped. Not clamped to the counter: an in-window publish can bump
-			// the counter to the held frame's own seq before this read, so a
-			// clamped watermark could still swallow that frame.
-			return currentSeq >= sinceSeq ? sinceSeq : undefined;
+		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
+			return serveReplay(ws, topic, platform, reqId, preAuthorized,
+				(safeReqId) => replayGranted(ws, topic, sinceSeq, platform, safeReqId, epoch));
 		},
 
 		/**

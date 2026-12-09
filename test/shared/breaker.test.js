@@ -1,3 +1,4 @@
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { guardBreaker } from '../../src/shared/breaker-admission.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createCircuitBreaker, CircuitBrokenError, withBreaker } from '../../src/shared/breaker.js';
@@ -731,7 +732,7 @@ describe('circuit breaker', () => {
 			await new Promise((r) => setTimeout(r, 80));
 			expect(breaker.state).toBe('probing');
 
-			const ws = mockWs();
+			const ws = subscribedWs('chat');
 			await replay.replay(ws, 'chat', 0, platform);
 			expect(breaker.state).toBe('healthy');
 
@@ -1105,7 +1106,7 @@ describe('cancelled breaker admissions', () => {
 		const client = mockRedisClient('stream-probe:');
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 0 });
 		const platform = mockPlatform();
-		const ws = mockWs();
+		const ws = subscribedWs('room');
 		const replay = createReplay(client, { storage: 'stream', breaker });
 		try {
 			await replay.publish(platform, 'room', 'msg', { n: 1 });

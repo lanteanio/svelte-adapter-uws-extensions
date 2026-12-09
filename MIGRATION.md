@@ -1451,31 +1451,9 @@ Redis ACL user restricted by command needs `+incrby`. On a Cluster it also needs
 replicated store opens its own Redis connection (one per primary on a Cluster).
 Count these against `maxclients`.
 
-### Replay answers only held topics under the wire-subscribe gate
+### Direct replay requires confirmed membership
 
-**Symptom.** With `authorizeWireSubscribe` armed, a direct `replay()` call (a
-client `replay` frame your message hook forwards, or a server-side call) sends
-`denied` on `__replay:{topic}` instead of history.
-
-**Why.** A direct `replay()` on all three replay stores authorizes with
-`platform.checkSubscribe(ws, topic, { requireGrant: true })`, the observer-lane
-check `presence.sync` and `cursor.snapshot` use. Under the armed gate it passes
-only for a topic the connection holds, unless an app `subscribe` hook decides
-in legacy mode. The plain check allowed every topic when no app hook was
-exported, so a client could read any topic's buffer by naming it. The check
-also holds the topic name to the wire alphabet, with the gate off as well.
-`resumeHook()` keeps the plain check: the adapter gates every topic it hands
-the hook.
-
-**Action.** Grant the topic with `platform.subscribe(ws, topic)` before calling
-`replay()` for it from server code. Recovery through `resumeHook()` (a wire
-subscribe with a recovery offset, or a `resume` frame after reconnecting)
-needs no change. A hand-written resume hook that calls `replay()` gets the
-observer-lane check, which under the armed gate refuses a plugin-owned topic
-such as `__group:<name>` recovered on subscribe until that subscribe has
-landed; serve such topics through `resumeHook()`. A `replay` frame for a topic
-name outside printable ASCII needs `allowNonAsciiTopics`, as a wire subscribe
-to it does.
+Grant the room before calling `replay()` from server code. A client may send a replay request immediately after subscribing. The Redis sorted-set, Redis stream and PostgreSQL stores wait for the pending subscribe and require the grant to survive the authorization hook. This applies with every wire-subscribe setting. A refused request receives `denied` on `__replay:{topic}`. Use `resumeHook()` for adapter-managed recovery on subscribe.
 
 ### Composite rate limits refuse a `keyBy` result that names no caller
 

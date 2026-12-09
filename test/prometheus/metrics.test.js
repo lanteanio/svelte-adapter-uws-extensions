@@ -1,3 +1,4 @@
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
 	createMetrics,
@@ -965,7 +966,7 @@ describe('prometheus metrics', () => {
 			await replay.publish(platform, 'chat', 'msg', { text: 'b' });
 			await replay.publish(platform, 'chat', 'msg', { text: 'c' });
 
-			const ws = mockWs();
+			const ws = subscribedWs('chat');
 			await replay.replay(ws, 'chat', 0, platform);
 
 			const output = metrics.serialize();
@@ -1128,7 +1129,7 @@ describe('prometheus metrics', () => {
 			await replay.publish(platform, 'events', 'created', { id: 1 });
 			await replay.publish(platform, 'events', 'created', { id: 2 });
 
-			const ws = mockWs();
+			const ws = subscribedWs('events');
 			await replay.replay(ws, 'events', 0, platform);
 
 			const output = metrics.serialize();

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
-import { mockWs } from '../../src/testing/mock-ws.js';
+import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { createReplay } from '../../src/redis/replay.js';
@@ -79,7 +79,7 @@ describe('observer lane: which lanes ask to SEE rather than to be granted', () =
 		await store.publish(platform, 'room', 'msg', { n: 1 });
 		platform.reset();
 
-		await store.replay(mockWs({ id: 'alice' }), 'room', 0, platform);
+		await store.replay(subscribedWs('room', { id: 'alice' }), 'room', 0, platform);
 		await sleep(10);
 
 		expect(laneOf(platform, 'room')).toEqual([OBSERVER_LANE]);

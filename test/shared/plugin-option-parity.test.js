@@ -18,7 +18,7 @@ import * as pgReplay from '../../src/postgres/replay.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
-import { mockWs } from '../../src/testing/mock-ws.js';
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { ODD_VALUES, describeValue } from '../helpers/plugin-option-values.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -108,13 +108,13 @@ describe('counter-topic replay parity with the lead replay server', () => {
 	it.each(callerStores)('%s matches the lead read(), since() and replay() generation contract', async (_label, factory) => {
 		const leaderPlatform = mockPlatform();
 		const followerPlatform = mockPlatform();
-		const ws = mockWs({ id: 'u1' });
 		const leader = leadReplay.createReplay({ size: 2 });
 		const follower = factory();
 		const wire = (p, stripLegacyTruncated = false) => p.sent
 			.filter((s) => !stripLegacyTruncated || s.event !== 'truncated')
 			.map(({ topic, event, data }) => ({ topic, event, data }));
 		const compareWire = async (topic, sinceSeq, reqId, leaderEpoch, followerEpoch, expectedWatermark, expectTruncatedEvent = false) => {
+			const ws = subscribedWs(topic, { id: 'u1' });
 			leaderPlatform.reset();
 			followerPlatform.reset();
 			await leader.replay(ws, topic, sinceSeq, leaderPlatform, reqId, leaderEpoch);

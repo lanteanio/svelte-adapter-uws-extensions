@@ -7,10 +7,12 @@
 // of the buffer.
 import { describe, it, expect, afterEach } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { createReplay as createRedisReplay } from '../../src/redis/replay.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
-import { registerPluginOwnedPrefix, markSideEffectHooks, trackedSubscribe } from 'svelte-adapter-uws/subscriptions';
+import { registerPluginOwnedPrefix, markSideEffectHooks, pendingSubscribe, trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 
 let uWS;
 try {
@@ -134,6 +136,61 @@ const ARMED = [
 	{ name: 'strict gate, no app hook', posture: { authorizeWireSubscribe: 'strict' } },
 	{ name: 'strict gate, permissive app hook', posture: { authorizeWireSubscribe: 'strict', subscribe: () => true } }
 ];
+
+describe.each(STORES)('direct replay admission on $name', ({ make }) => {
+	it.each(['room', OWNED + 'room'])('waits for the pending grant of %s', async (topic) => {
+		const store = make(), platform = mockPlatform(), ws = mockWs();
+		try {
+			const gate = Promise.withResolvers();
+			const subscribing = pendingSubscribe(ws, topic, async (lane) => {
+				await gate.promise;
+				return lane.install();
+			});
+			const reading = store.replay(ws, topic, 0, platform, 'req');
+			await new Promise(resolve => setImmediate(resolve));
+			expect(platform.sent).toEqual([]);
+			gate.resolve();
+			await subscribing;
+			await reading;
+			expect(platform.sent.at(-1)).toMatchObject({ event: 'end', data: { reqId: 'req' } });
+		} finally { store.destroy?.(); }
+	});
+
+	it('rejects membership removed during authorization and releases the pending slot', async () => {
+		const store = make(), platform = mockPlatform(), ws = subscribedWs('room');
+		const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+		platform.checkSubscribe = async () => { entered.resolve(); await gate.promise; return null; };
+		try {
+			const reading = store.replay(ws, 'room', 0, platform, 'first');
+			await entered.promise;
+			trackedUnsubscribe(ws, 'room');
+			gate.resolve();
+			await reading;
+			expect(platform.sent).toHaveLength(1);
+			expect(platform.sent[0]).toMatchObject({ event: 'denied', data: { code: 'FORBIDDEN', reqId: 'first' } });
+			trackedSubscribe(ws, 'room');
+			await store.replay(ws, 'room', 0, platform, 'second');
+			expect(platform.sent.at(-1)).toMatchObject({ event: 'end', data: { reqId: 'second' } });
+		} finally { gate.resolve(); store.destroy?.(); }
+	});
+
+	it('holds 64 concurrent requests per socket and omits overlong request ids', async () => {
+		const store = make(), platform = mockPlatform(), ws = subscribedWs('room');
+		const gate = Promise.withResolvers();
+		platform.checkSubscribe = () => gate.promise;
+		const pending = Array.from({ length: 64 }, (_, i) => store.replay(ws, 'room', 0, platform, i));
+		try {
+			await store.replay(ws, 'room', 0, platform, 'x'.repeat(257));
+			expect(platform.sent).toHaveLength(1);
+			expect(platform.sent[0].data).toEqual({ code: 'RATE_LIMITED' });
+		} finally {
+			gate.resolve(null);
+			await Promise.all(pending);
+			store.destroy?.();
+		}
+		expect(platform.sent.filter(frame => frame.event === 'end')).toHaveLength(64);
+	});
+});
 
 describeUWS('replay reads only what the connection holds under the wire-subscribe gate', () => {
 	for (const backend of STORES) {
@@ -261,15 +318,15 @@ describeUWS('replay reads only what the connection holds under the wire-subscrib
 				expect(msgs(c.frames, 'tenant-c:orders')).toHaveLength(0);
 			});
 
-			it('gate off: replay stays open to every topic, as the contract states', async () => {
+			it('a direct replay still needs membership with the wire grant gate disabled', async () => {
 				const server = await start(backend.make(), {});
 				const c = await connect(server.wsUrl);
 
 				c.send({ type: 'replay', topic: SECRET, since: 0, reqId: 3 });
 				const answer = await c.waitFor(settled(SECRET, 3));
 
-				expect(answer.event).toBe('end');
-				expect(msgs(c.frames, SECRET)).toHaveLength(3);
+				expect(answer.event).toBe('denied');
+				expect(msgs(c.frames, SECRET)).toHaveLength(0);
 			});
 		});
 	}

@@ -1,4 +1,4 @@
-import { mockWs } from '../../helpers/mock-ws.js';
+import { mockWs, subscribedWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 /**
@@ -91,14 +91,14 @@ describe('postgres replay (integration)', () => {
 
 	it('correlates real stored history and an empty truncated end', async () => {
 		for (let n = 1; n <= 3; n++) await replay.publish(platform, 'wire', 'change', { n });
-		await replay.replay(mockWs(), 'wire', 0, platform, 'history');
+		await replay.replay(subscribedWs('wire'), 'wire', 0, platform, 'history');
 		const messages = platform.sent.filter((frame) => frame.event === 'msg');
 		expect(messages.map((frame) => frame.data.seq)).toEqual([1, 2, 3]);
 		for (const frame of messages) expect(frame.data.reqId).toBe('history');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'history' });
 		await client.query(`DELETE FROM ${TABLE} WHERE topic = $1`, ['wire']);
 		platform.reset();
-		await replay.replay(mockWs(), 'wire', 1, platform, 'expired');
+		await replay.replay(subscribedWs('wire'), 'wire', 1, platform, 'expired');
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'expired', truncated: true });
 	});
 
@@ -510,7 +510,7 @@ describe('postgres replay (integration)', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 			expect(platform.sent.some((s) => s.event === 'truncated')).toBe(false);
 
 			for (let i = 2; i <= 7; i++) {
@@ -518,7 +518,7 @@ describe('postgres replay (integration)', () => {
 			}
 			expect(await replay.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 			const events = platform.sent.map((s) => s.event);
 			expect(events[0]).toBe('truncated');
 			expect(platform.sent.at(-1)).toMatchObject({ event: 'end', data: { truncated: true } });
@@ -535,7 +535,7 @@ describe('postgres replay (integration)', () => {
 			for (let i = 1; i <= 3; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -555,7 +555,7 @@ describe('postgres replay (integration)', () => {
 			for (let i = 1; i <= 7; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -780,7 +780,7 @@ describe('postgres replay (integration)', () => {
 				expect((await r.since('chat', 0)).map((m) => m.seq)).toEqual([1]);
 				expect(await r.gap('chat', 0)).toEqual({ truncated: false, missingFrom: null });
 				platform.reset();
-				expect(await r.replay(mockWs(), 'chat', 0, platform)).toBe(1);
+				expect(await r.replay(subscribedWs('chat'), 'chat', 0, platform)).toBe(1);
 			} finally {
 				r.destroy();
 			}

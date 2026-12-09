@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parseFragment } from 'parse5';
 import { describe, expect, it } from 'vitest';
-import { checkReplayAccess } from '../src/shared/replay-gate.js';
+import { serveReplay } from '../src/shared/replay-gate.js';
+
+async function checkReplayAccess(ws, topic, platform, reqId) {
+	return (await serveReplay(ws, topic, platform, reqId, undefined, async () => true)) === true;
+}
 
 const migration = readFileSync(new URL('../MIGRATION.md', import.meta.url), 'utf8');
 function snippet(marker, language) {

@@ -221,11 +221,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * Send buffered messages to a single connection. Sends each missed
 	 * message on `__replay:{topic}`, then an end marker.
 	 *
-	 * Reads only after `platform.checkSubscribe(ws, topic, { requireGrant: true })`
-	 * allows: with wire-subscribe authorization armed, that requires the
-	 * connection to hold the topic, unless an app `subscribe` hook decides in
-	 * legacy mode. A denial, or a platform that cannot answer, sends `denied`
-	 * on `__replay:{topic}` and reads nothing.
+	 * Direct requests wait for pending subscriptions and require confirmed
+	 * membership before and after the adapter's observer authorization.
+	 * Denied requests receive a terminal denial and resolve without a watermark.
+	 * The adapter allows up to 64 in-flight replay requests per connection.
 	 *
 	 * If any seq between `sinceSeq` and the seq counter is missing (a trimmed
 	 * head, a row removed in the middle of the range or at its newest end, or

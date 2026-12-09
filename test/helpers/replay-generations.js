@@ -1,4 +1,4 @@
-import { mockWs } from './mock-ws.js';
+import { subscribedWs } from './mock-ws.js';
 import { expect, it } from 'vitest';
 
 /** Interpose at exactly one atomic read, whether it runs directly or in a pipeline. */
@@ -43,8 +43,8 @@ export function replayGenerationCases(fixture) {
 		expect(vacant).toEqual({ events: [], seq: 0, epoch: expect.any(Number), complete: false });
 		expect(vacant.epoch).not.toBe(previous);
 		platform.reset();
-		await replay.replay(mockWs(), topic, 5, platform, 'legacy');
-		await replay.replay(mockWs(), topic, 5, platform, 'stale', previous);
+		await replay.replay(subscribedWs(topic), topic, 5, platform, 'legacy');
+		await replay.replay(subscribedWs(topic), topic, 5, platform, 'stale', previous);
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([
 			{ event: 'end', data: { reqId: 'legacy' } },
 			{ event: 'end', data: { reqId: 'stale', truncated: true } }
@@ -90,7 +90,7 @@ export function replayGenerationCases(fixture) {
 		expect(await replay.since(topic, 0, empty.epoch)).toBeNull();
 		expect(await replay.since(topic, 0, String(epoch))).toBeNull();
 		platform.reset();
-		expect(await replay.replay(mockWs(), topic, 0, platform, 'req', empty.epoch)).toBeUndefined();
+		expect(await replay.replay(subscribedWs(topic), topic, 0, platform, 'req', empty.epoch)).toBeUndefined();
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'req', truncated: true } }]);
 	});
 	it('adopts an empty generation through a clear and reports retained history after trimming', async () => {
@@ -136,15 +136,15 @@ export function replayGenerationCases(fixture) {
 		await expect(replay.publish(platform, name, 'msg', 1, { relay: false })).rejects.toThrow('a platform.publish option');
 		await expect(replay.publish(platform, name, 'msg', 1, [1])).rejects.toThrow('options must be a plain object');
 		platform.reset();
-		await replay.replay(mockWs(), name, base + 2, platform, 'req');
+		await replay.replay(subscribedWs(name), name, base + 2, platform, 'req');
 		expect(platform.sent.filter(frame => frame.event === 'msg').map(frame => frame.data.seq)).toEqual(expected);
 		expect(platform.sent.at(-1).data).toEqual({ reqId: 'req' });
 		await replay.clearTopic(name);
 		platform.reset();
-		await replay.replay(mockWs(), name, base, platform, 'empty');
+		await replay.replay(subscribedWs(name), name, base, platform, 'empty');
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'empty' } }]);
 		platform.reset();
-		await replay.replay(mockWs(), name, base, platform, 'stale', epoch);
+		await replay.replay(subscribedWs(name), name, base, platform, 'stale', epoch);
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'stale', truncated: true } }]);
 
 		await replay.publish(platform, name, 'msg', 1);

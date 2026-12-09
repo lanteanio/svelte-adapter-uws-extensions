@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
-import { mockWs } from '../helpers/mock-ws.js';
+import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { createReplay } from '../../src/postgres/replay.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
@@ -134,7 +134,7 @@ describe('postgres replay maxTopics and generations', () => {
 				seq: () => replay.seq('room'),
 				since: () => replay.since('room', 0),
 				gap: () => replay.gap('room', 1),
-				replay: () => replay.replay(mockWs({}), 'room', 1, platform)
+				replay: () => replay.replay(subscribedWs('room'), 'room', 1, platform)
 			}[kind];
 			await publishAt(replay, 1000, 'room', 3);
 			const log = recordStatements();

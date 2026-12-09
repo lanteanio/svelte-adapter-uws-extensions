@@ -1,3 +1,4 @@
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
 import { createJobQueue } from '../../src/postgres/jobs.js';
@@ -23,7 +24,7 @@ const variants = [
 	['jobs', createJobQueue, store => store.enqueue('work', {})],
 	['replay', createReplay, store => store.seq('room')],
 	['replay gap', createReplay, store => store.gap('room', 1)],
-	['replay delivery', createReplay, store => store.replay({}, 'room', 0, { checkSubscribe: () => null, send() {} })],
+	['replay delivery', createReplay, store => store.replay(subscribedWs('room'), 'room', 0, { checkSubscribe: () => null, send() {} })],
 	['idempotency', createIdempotencyStore, store => store.acquire('key')],
 	['alarms', createAlarmStore, store => store.get('room')],
 	['dead-letter', createDeadLetter, store => store.count()],

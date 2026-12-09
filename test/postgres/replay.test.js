@@ -1,4 +1,4 @@
-import { mockWs } from '../helpers/mock-ws.js';
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
@@ -214,7 +214,7 @@ describe('postgres replay', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 2 });
 			await replay.publish(platform, 'chat', 'created', { id: 3 });
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -245,7 +245,7 @@ describe('postgres replay', () => {
 		it('sends only end marker when caught up', async () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -254,7 +254,7 @@ describe('postgres replay', () => {
 		});
 
 		it('sends only end marker for unknown topics', async () => {
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('nonexistent');
 			await replay.replay(fakeWs, 'nonexistent', 0, platform);
 
 			expect(platform.sent).toHaveLength(1);
@@ -265,7 +265,7 @@ describe('postgres replay', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 			platform.published = [];
 
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 
 			expect(platform.published).toEqual([]);
 		});
@@ -277,7 +277,7 @@ describe('postgres replay', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -291,7 +291,7 @@ describe('postgres replay', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 2, platform);
 
@@ -307,7 +307,7 @@ describe('postgres replay', () => {
 			// Wipe all buffered rows but leave the seq counter
 			await client.query('DELETE FROM svti_replay WHERE topic = $1', ['chat']);
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -324,7 +324,7 @@ describe('postgres replay', () => {
 
 			await client.query('DELETE FROM svti_replay WHERE topic = $1', ['chat']);
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			// Position 0 has seen nothing, so seq 1 is owed and it is gone.
 			await replay.replay(fakeWs, 'chat', 0, platform);
@@ -345,7 +345,7 @@ describe('postgres replay', () => {
 				for (let i = 1; i <= 5; i++) await store.publish(platform, 'chat', 'created', { author: i === erased ? 'bob' : 'alice' });
 				expect(await store.purgeUser(null, 'bob')).toBe(1);
 				platform.reset();
-				const watermark = await store.replay(mockWs(), 'chat', sinceSeq, platform);
+				const watermark = await store.replay(subscribedWs('chat'), 'chat', sinceSeq, platform);
 				expect(platform.sent.map((s) => s.event === 'msg' ? s.data.seq : s.event)).toEqual(['truncated', ...delivered, 'end']);
 				expect(platform.sent.at(-1).data).toEqual({ truncated: true });
 				expect(watermark).toBe(delivered.at(-1));
@@ -363,7 +363,7 @@ describe('postgres replay', () => {
 				return text.includes('LEFT JOIN LATERAL') ? { ...result, rows: [result.rows[1], result.rows[0], ...result.rows.slice(2)] } : result;
 			};
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 1, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 1, platform);
 			client.query = query;
 			expect(platform.sent.map((s) => s.event === 'msg' ? s.data.seq : s.event)).toEqual([2, 3, 4, 'end']);
 			expect(platform.sent.at(-1).data).toEqual({});
@@ -373,7 +373,7 @@ describe('postgres replay', () => {
 			for (let i = 1; i <= 7; i++) await replay.publish(platform, 'chat', 'created', { id: i });
 
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 
 			expect(platform.sent.map((s) => s.event === 'msg' ? s.data.seq : s.event)).toEqual(['truncated', 3, 4, 5, 6, 7, 'end']);
 		});
@@ -397,7 +397,7 @@ describe('postgres replay', () => {
 				return result;
 			};
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', sinceSeq, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', sinceSeq, platform);
 			client.query = query;
 			expect(published).toBe(true);
 			expect(await replay.seq('chat')).toBe(sinceSeq + 1);
@@ -415,7 +415,7 @@ describe('postgres replay', () => {
 				return text.includes('LEFT JOIN LATERAL') ? { ...result, rows: [...result.rows].reverse() } : result;
 			};
 			platform.reset();
-			const watermark = await replay.replay(mockWs(), 'chat', 0, platform);
+			const watermark = await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 			client.query = query;
 			expect(platform.sent.map((s) => s.event === 'msg' ? s.data.seq : s.event)).toEqual([1, 2, 3, 'end']);
 			expect(watermark).toBe(3);
@@ -423,7 +423,7 @@ describe('postgres replay', () => {
 
 		it('does not send truncated at sinceSeq 0 for an empty topic', async () => {
 			platform.reset();
-			await replay.replay(mockWs(), 'quiet', 0, platform);
+			await replay.replay(subscribedWs('quiet'), 'quiet', 0, platform);
 			expect(platform.sent.map((s) => s.event)).toEqual(['end']);
 		});
 	});
@@ -725,26 +725,26 @@ describe('postgres replay', () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			await replay.publish(platform, 'chat', 'msg', { id: 2 });
 			await replay.publish(platform, 'chat', 'msg', { id: 3 });
-			expect(await replay.replay(mockWs(), 'chat', 1, platform)).toBe(3);
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 1, platform)).toBe(3);
 		});
 
 		it('replay() resolves sinceSeq itself when the client is current', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
-			expect(await replay.replay(mockWs(), 'chat', 1, platform)).toBe(1);
-			expect(await replay.replay(mockWs(), 'empty', 0, platform)).toBe(0);
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 1, platform)).toBe(1);
+			expect(await replay.replay(subscribedWs('empty'), 'empty', 0, platform)).toBe(0);
 		});
 
 		it('replay() resolves undefined when the subscribe gate denies', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.checkSubscribe = async () => 'FORBIDDEN';
-			expect(await replay.replay(mockWs(), 'chat', 0, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 0, platform)).toBeUndefined();
 		});
 
 		it('replay() resolves undefined on a malformed sinceSeq (defense-in-depth path)', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.reset();
-			expect(await replay.replay(mockWs(), 'chat', -1, platform)).toBeUndefined();
-			expect(await replay.replay(mockWs(), 'chat', 1.5, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', -1, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 1.5, platform)).toBeUndefined();
 			// The gate refuses to dump the buffer and keeps the wire shape:
 			// no frames, just the end marker per attempt.
 			expect(platform.sent.filter((s) => s.event === 'msg')).toHaveLength(0);
@@ -757,12 +757,12 @@ describe('postgres replay', () => {
 			// the barrier flush.
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.reset();
-			expect(await replay.replay(mockWs(), 'chat', 999, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 999, platform)).toBeUndefined();
 			// No truncated marker (nothing provably trimmed); the end marker
 			// still arrives. A topic with no history is equally unverifiable.
 			expect(platform.sent.find((s) => s.event === 'truncated')).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'end')).toBeDefined();
-			expect(await replay.replay(mockWs(), 'ghost', 5, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
 		});
 
 		it('resumeHook omits a liar-offset topic but still reports the others', async () => {
@@ -1023,7 +1023,7 @@ describe('postgres replay', () => {
 			await r.publish(platform, 'chat', 'msg', { id: 5 });
 
 			// A client that last saw seq 2 should get truncation
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await r.replay(fakeWs, 'chat', 2, platform);
 

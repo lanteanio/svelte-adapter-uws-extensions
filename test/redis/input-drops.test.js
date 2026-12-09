@@ -5,7 +5,7 @@ import { createMetrics } from '../../src/prometheus/index.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
-import { mockWs } from '../helpers/mock-ws.js';
+import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const secret = 'private-user-payload-and-error';
@@ -54,7 +54,7 @@ describe('bounded corruption and drop diagnostics through Redis stores', () => {
 			expect(drops()[0].dataClass).toBe('operational');
 			expect(JSON.stringify(drops())).not.toContain(secret);
 			await replay.gap(secret, 1);
-			await replay.replay(mockWs(), secret, 0, mockPlatform());
+			await replay.replay(subscribedWs(secret), secret, 0, mockPlatform());
 			expect(count(metrics, 'replay', 'corrupt_entry', 'decode')).toBeGreaterThan(3);
 			expect(drops()).toHaveLength(1);
 		});

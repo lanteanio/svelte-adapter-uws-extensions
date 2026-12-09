@@ -1,4 +1,4 @@
-import { mockWs } from '../helpers/mock-ws.js';
+import { subscribedWs } from '../helpers/mock-ws.js';
 import { interceptReplayRead, replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -126,7 +126,7 @@ describe('redis replay (stream backend)', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 2 });
 			await replay.publish(platform, 'chat', 'created', { id: 3 });
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -137,7 +137,7 @@ describe('redis replay (stream backend)', () => {
 
 		it('sends only end marker when caught up', async () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 			expect(platform.sent).toHaveLength(1);
@@ -148,7 +148,7 @@ describe('redis replay (stream backend)', () => {
 			for (let i = 1; i <= 7; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -162,7 +162,7 @@ describe('redis replay (stream backend)', () => {
 			}
 			client._streams.delete(client.key('replay:streambuf:{chat}'));
 
-			const fakeWs = mockWs();
+			const fakeWs = subscribedWs('chat');
 			platform.reset();
 			await replay.replay(fakeWs, 'chat', 1, platform);
 
@@ -175,7 +175,7 @@ describe('redis replay (stream backend)', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 			expect(platform.sent.map((s) => s.event === 'msg' ? s.data.seq : s.event)).toEqual(['truncated', 3, 4, 5, 6, 7, 'end']);
 			expect(platform.sent.at(-1).data).toEqual({ truncated: true });
 		});
@@ -184,7 +184,7 @@ describe('redis replay (stream backend)', () => {
 			await replay.publish(platform, 'chat', 'created', { id: 1 });
 			client._streams.delete(client.key('replay:streambuf:{chat}'));
 			platform.reset();
-			await replay.replay(mockWs(), 'chat', 0, platform);
+			await replay.replay(subscribedWs('chat'), 'chat', 0, platform);
 			expect(platform.sent.map((s) => s.event)).toEqual(['truncated', 'end']);
 		});
 
@@ -199,7 +199,7 @@ describe('redis replay (stream backend)', () => {
 			it.each([0, 1])('reports a corrupt middle entry as truncated (sinceSeq %i)', async (sinceSeq) => {
 				corrupt((await publishFive())[2]);
 				platform.reset();
-				await replay.replay(mockWs(), 'chat', sinceSeq, platform);
+				await replay.replay(subscribedWs('chat'), 'chat', sinceSeq, platform);
 				expect(frames()).toEqual(['truncated', ...[1, 2, 4, 5].filter((seq) => seq > sinceSeq), 'end']);
 				expect(platform.sent.at(-1).data).toEqual({ truncated: true });
 			});
@@ -214,7 +214,7 @@ describe('redis replay (stream backend)', () => {
 					return snapshot;
 				});
 				platform.reset();
-				expect(await replay.replay(mockWs(), 'chat', 0, platform)).toBe(1);
+				expect(await replay.replay(subscribedWs('chat'), 'chat', 0, platform)).toBe(1);
 				expect(interleaved).toBe(true);
 				expect(await replay.seq('chat')).toBe(2);
 				expect(platform.sent.map(frame => frame.event)).toEqual(['msg', 'end']);
@@ -225,14 +225,14 @@ describe('redis replay (stream backend)', () => {
 				await publishFive();
 				await client.redis.xdel(client.key('replay:streambuf:{chat}'), '3-0');
 				platform.reset();
-				await replay.replay(mockWs(), 'chat', 1, platform);
+				await replay.replay(subscribedWs('chat'), 'chat', 1, platform);
 				expect(frames()).toEqual(['truncated', 2, 4, 5, 'end']);
 			});
 
 			it('reports a corrupt newest entry as truncated', async () => {
 				corrupt((await publishFive())[4]);
 				platform.reset();
-				const watermark = await replay.replay(mockWs(), 'chat', 2, platform);
+				const watermark = await replay.replay(subscribedWs('chat'), 'chat', 2, platform);
 				expect(frames()).toEqual(['truncated', 3, 4, 'end']);
 				expect(watermark).toBe(4);
 			});
@@ -241,7 +241,7 @@ describe('redis replay (stream backend)', () => {
 				await publishFive();
 				for (const sinceSeq of [0, 2, 5]) {
 					platform.reset();
-					await replay.replay(mockWs(), 'chat', sinceSeq, platform);
+					await replay.replay(subscribedWs('chat'), 'chat', sinceSeq, platform);
 					expect(platform.sent.some((s) => s.event === 'truncated'), `sinceSeq ${sinceSeq}`).toBe(false);
 				}
 			});
@@ -744,7 +744,7 @@ describe('redis replay (stream backend)', () => {
 				producerId: 'p1', requestId: 'r1'
 			});
 
-			const ws = mockWs();
+			const ws = subscribedWs('chat');
 			platform.reset();
 			await r.replay(ws, 'chat', 0, platform);
 			const msgs = platform.sent.filter((s) => s.event === 'msg');
@@ -1076,7 +1076,7 @@ describe('redis replay (stream backend)', () => {
 
 		it('replay() with negative sinceSeq sends only end marker (no buffer dump)', async () => {
 			platform.checkSubscribe = async () => null;
-			const ws = mockWs();
+			const ws = subscribedWs('chat');
 			await replay.replay(ws, 'chat', -1, platform, 'r1');
 			const replayFrames = platform.sent.filter((s) => s.topic === '__replay:chat');
 			expect(replayFrames.filter((f) => f.event === 'msg')).toHaveLength(0);
@@ -1086,7 +1086,7 @@ describe('redis replay (stream backend)', () => {
 
 		it('replay() with NaN sinceSeq sends only end marker', async () => {
 			platform.checkSubscribe = async () => null;
-			const ws = mockWs();
+			const ws = subscribedWs('chat');
 			await replay.replay(ws, 'chat', NaN, platform, 'r2');
 			const msgFrames = platform.sent.filter((s) => s.topic === '__replay:chat' && s.event === 'msg');
 			expect(msgFrames).toHaveLength(0);
@@ -1101,20 +1101,20 @@ describe('redis replay (stream backend)', () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			await replay.publish(platform, 'chat', 'msg', { id: 2 });
 			await replay.publish(platform, 'chat', 'msg', { id: 3 });
-			expect(await replay.replay(mockWs(), 'chat', 1, platform)).toBe(3);
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 1, platform)).toBe(3);
 		});
 
 		it('replay() resolves sinceSeq itself when the client is current', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
-			expect(await replay.replay(mockWs(), 'chat', 1, platform)).toBe(1);
-			expect(await replay.replay(mockWs(), 'empty', 0, platform)).toBe(0);
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 1, platform)).toBe(1);
+			expect(await replay.replay(subscribedWs('empty'), 'empty', 0, platform)).toBe(0);
 		});
 
 		it('replay() resolves undefined when denied or malformed (nothing gap-filled)', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
-			expect(await replay.replay(mockWs(), 'chat', -1, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', -1, platform)).toBeUndefined();
 			platform.checkSubscribe = async () => 'FORBIDDEN';
-			expect(await replay.replay(mockWs(), 'chat', 0, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 0, platform)).toBeUndefined();
 		});
 
 		it('replay() resolves undefined when sinceSeq exceeds the seq counter (unverifiable claim)', async () => {
@@ -1123,12 +1123,12 @@ describe('redis replay (stream backend)', () => {
 			// the barrier flush.
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.reset();
-			expect(await replay.replay(mockWs(), 'chat', 999, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 999, platform)).toBeUndefined();
 			// No truncated marker (nothing provably trimmed); the end marker
 			// still arrives. A topic with no history is equally unverifiable.
 			expect(platform.sent.find((s) => s.event === 'truncated')).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'end')).toBeDefined();
-			expect(await replay.replay(mockWs(), 'ghost', 5, platform)).toBeUndefined();
+			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
 		});
 
 		it('resumeHook omits a liar-offset topic but still reports the others', async () => {
