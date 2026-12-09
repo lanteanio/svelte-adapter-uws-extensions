@@ -12,7 +12,8 @@
  * master is confirmed.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { clusterClient, migrateSlotKeys } from '../helpers/cluster-client.js';
+import { finishSlotMigration, importSlotKeys } from '../helpers/cluster-reshard.js';
+import { clusterClient } from '../helpers/cluster-client.js';
 import { createReplay, ReplicationTimeoutError } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { scanAndUnlink } from '../../../src/shared/redis-scan.js';
@@ -70,8 +71,6 @@ describe.each([
 	let replay;
 	/** @type {Array<{ id: string, node: any, replica: any, topic: string }>} */
 	let masters;
-	/** @type {Map<string, { host: string, port: number }>} node id -> cluster-internal address */
-	let addrById;
 
 	beforeAll(async () => {
 		ctrl = clusterClient();
@@ -87,7 +86,6 @@ describe.each([
 			if (slots.length && slots.every((s) => s[3] && byId.has(s[2][2]) && byId.has(s[3][2]))) break;
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		} while (Date.now() < deadline);
-		addrById = new Map(slots.map((e) => [e[2][2], { host: e[2][0], port: Number(e[2][1]) }]));
 		masters = [];
 		for (const entry of slots) {
 			const id = entry[2][2];
@@ -298,7 +296,7 @@ describe.each([
 		it('follows an ASK redirect while the topic slot moves to another master', async () => {
 			const [src, dst] = masters;
 			const slot = keySlot(src.topic);
-			const target = addrById.get(dst.id);
+			const nodes = new Map(masters.map(master => [master.id, master.node]));
 			// A counter and a caller-numbered topic move in the same slot.
 			let callerTopic;
 			for (let i = 0; ; i++) {
@@ -307,15 +305,11 @@ describe.each([
 			}
 			await replay.publish(platform, callerTopic, 'created', 'before', { seq: 10 });
 			const callerEpoch = await replay.currentEpoch(callerTopic);
-			await dst.node.cluster('SETSLOT', slot, 'IMPORTING', src.id);
-			await src.node.cluster('SETSLOT', slot, 'MIGRATING', dst.id);
+			expect(await importSlotKeys(nodes, slot, src.id, dst.id)).toBeGreaterThan(0);
 			let published;
 			let before;
 			try {
-				const keys = await src.node.cluster('GETKEYSINSLOT', slot, 1000);
-				expect(keys.length).toBeGreaterThan(0);
 				// Every key of the topic has moved: the source answers ASK.
-				await migrateSlotKeys(src.node, dst.node, target, keys);
 				before = await waitCalls(dst.node);
 				published = await replay.publish(platform, src.topic, 'created', { asked: true }).then(() => 'confirmed', (err) => err);
 				await replay.publish(platform, callerTopic, 'created', 'after', { seq: 17 });
@@ -323,10 +317,7 @@ describe.each([
 					seq: 17, epoch: callerEpoch, complete: true, events: [{ seq: 10 }, { seq: 17 }]
 				});
 			} finally {
-				// The destination first, then the source, then the rest.
-				for (const m of [dst, src, ...masters.filter((x) => x !== dst && x !== src)]) {
-					await m.node.cluster('SETSLOT', slot, 'NODE', dst.id).catch(() => {});
-				}
+				await finishSlotMigration(nodes, slot, src.id, dst.id);
 			}
 			expect(published).toBe('confirmed');
 			expect(await waitCalls(dst.node) - before).toBeGreaterThanOrEqual(1);

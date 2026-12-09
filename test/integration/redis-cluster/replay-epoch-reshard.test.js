@@ -14,7 +14,8 @@
  * Mirrors the CLUSTER SETSLOT migration drive in sharded-pubsub-reshard.test.js.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { clusterClient, migrateSlotKeys } from '../helpers/cluster-client.js';
+import { finishSlotMigration, importSlotKeys, slotOwner } from '../helpers/cluster-reshard.js';
+import { clusterClient } from '../helpers/cluster-client.js';
 import { createReplay } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -45,18 +46,11 @@ async function waitFor(fn, timeoutMs = 10000) {
 	throw new Error('waitFor timed out after ' + timeoutMs + 'ms');
 }
 
-function ownerIdOf(slots, slot) {
-	for (const e of slots) if (slot >= e[0] && slot <= e[1]) return e[2][2];
-	return null;
-}
-
 describe('replay epoch across a topic slot migration (cluster)', () => {
 	/** @type {import('ioredis').Cluster} */
 	let ctrl;
 	/** @type {Map<string, import('ioredis').Redis>} */
 	let mastersById;
-	/** @type {Map<string, { host: string, port: number }>} nodeId -> cluster-internal address */
-	let addrById;
 	let client;
 	let platform;
 	let replay;
@@ -70,16 +64,6 @@ describe('replay epoch across a topic slot migration (cluster)', () => {
 		for (const node of ctrl.nodes('master')) {
 			mastersById.set(await node.cluster('MYID'), node);
 		}
-		// Capture each master's cluster-internal address (the bridge-network IP
-		// the nodes announce, e.g. 10.249.0.10:6379) so a node-to-node MIGRATE
-		// can target it directly - MIGRATE runs inside the cluster network, not
-		// through the host NAT the client uses.
-		addrById = new Map();
-		const slots = await ctrl.cluster('SLOTS');
-		for (const e of slots) {
-			const [host, port, id] = e[2];
-			addrById.set(id, { host, port: Number(port) });
-		}
 		client = clusterReplayClient(clusterClient(), prefix);
 		platform = mockPlatform();
 		replay = createReplay(client, { size: 50 });
@@ -90,63 +74,29 @@ describe('replay epoch across a topic slot migration (cluster)', () => {
 		if (ctrl) await ctrl.quit().catch(() => ctrl.disconnect());
 	});
 
-	// Move a slot's ownership to a new master WITHOUT carrying its keys - the
-	// lossy handover (operator SETSLOT NODE without MIGRATE). The slot's data is
-	// orphaned on the old node, so the new owner sees an empty seq space.
-	async function reassignSlot(slot, fromId, toId) {
-		const src = mastersById.get(fromId);
-		const tgt = mastersById.get(toId);
-		await tgt.cluster('SETSLOT', slot, 'IMPORTING', fromId);
-		await src.cluster('SETSLOT', slot, 'MIGRATING', toId);
-		for (const [, node] of mastersById) {
-			await node.cluster('SETSLOT', slot, 'NODE', toId).catch(() => {});
-		}
-	}
-
-	// Move a slot AND its keys to a new master - the clean handover. The keys
-	// travel via a real node-to-node MIGRATE before ownership flips, so the new
-	// owner serves the same seq space contiguous.
-	async function migrateSlotWithKeys(slot, fromId, toId, keys) {
-		const src = mastersById.get(fromId);
-		const tgt = mastersById.get(toId);
-		const dst = addrById.get(toId);
-		await tgt.cluster('SETSLOT', slot, 'IMPORTING', fromId);
-		await src.cluster('SETSLOT', slot, 'MIGRATING', toId);
-		// MIGRATE the keys node-to-node (COPY off = move; REPLACE so a re-run is
-		// idempotent). All keys share the slot via the topic hash tag, so one
-		// multi-key MIGRATE moves them together.
-		await migrateSlotKeys(src, tgt, dst, keys);
-		for (const [, node] of mastersById) {
-			await node.cluster('SETSLOT', slot, 'NODE', toId).catch(() => {});
-		}
-	}
-
 	it('leaves the epoch unchanged when a clean migration carries the seq space', async () => {
 		const topic = 'lobby';
 		const epochKey = client.key('replay:epoch:{' + topic + '}');
-		const seqKey = client.key('replay:seq:{' + topic + '}');
-		const bufKey = client.key('replay:buf:{' + topic + '}');
-		const usedKey = client.key('replay:used:{' + topic + '}');
 		const slot = keySlot(epochKey);
+		// The counter-mode marker was added after the original migration fixture.
+		const stateKey = client.key('replay:vacant:{' + topic + '}');
 
 		await replay.publish(platform, topic, 'created', { id: 1 });
 		await replay.publish(platform, topic, 'created', { id: 2 });
 		const epochBefore = await replay.currentEpoch(topic);
 		expect(epochBefore).toBeGreaterThan(0);
 
-		let slots = await ctrl.cluster('SLOTS');
-		const fromId = ownerIdOf(slots, slot);
+		const fromId = slotOwner(await ctrl.cluster('SLOTS'), slot);
 		const toId = [...mastersById.keys()].find((id) => id !== fromId);
 		expect(fromId).toBeTruthy();
 		expect(toId).toBeTruthy();
-		await migrateSlotWithKeys(slot, fromId, toId, [seqKey, bufKey, epochKey, usedKey]);
-
-		slots = await ctrl.cluster('SLOTS');
-		expect(ownerIdOf(slots, slot)).toBe(toId);
+		expect(await importSlotKeys(mastersById, slot, fromId, toId)).toBeGreaterThan(0);
+		await finishSlotMigration(mastersById, slot, fromId, toId);
 
 		// A clean migration relocates seq:/buf:/epoch: intact. The seq space is
 		// contiguous on the new owner and the epoch is unchanged, so a resume
 		// presenting the pre-migration epoch gap-fills rather than rehydrating.
+		expect(await client.redis.get(stateKey)).toBe('c');
 		const epochAfter = await replay.currentEpoch(topic);
 		expect(epochAfter).toBe(epochBefore);
 
@@ -180,7 +130,7 @@ describe('replay epoch across a topic slot migration (cluster)', () => {
 		expect(staleEpoch).toBeGreaterThan(0);
 
 		// Model a lossy handover: the seq + buffer keys are lost (an operator
-		// SETSLOT NODE without MIGRATE on populated keys, or a wipe). The epoch
+		// clears the sequence and buffer during recovery). The epoch
 		// key is NOT dropped here, mirroring a real reshard where only the data
 		// keys went missing - the point under test is that the next publish on
 		// the empty seq space restarts at 1 under a new epoch, set in the

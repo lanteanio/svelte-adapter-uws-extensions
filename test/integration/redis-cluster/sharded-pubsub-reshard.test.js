@@ -10,6 +10,7 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  * asserts the bus re-resolves the new owner and keeps delivering.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { finishSlotMigration, importSlotKeys, slotOwner } from '../helpers/cluster-reshard.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { keySlot } from '../../../src/shared/cluster.js';
@@ -32,11 +33,6 @@ function busClient(cluster) {
 	return { redis: cluster, keyPrefix: '', key: (k) => k, duplicate: (o) => clusterClient(o) };
 }
 
-function ownerIdOf(slots, slot) {
-	for (const e of slots) if (slot >= e[0] && slot <= e[1]) return e[2][2];
-	return null;
-}
-
 describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (cluster)', () => {
 	/** @type {import('ioredis').Cluster} */
 	let ctrl;
@@ -55,19 +51,6 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 	afterAll(async () => {
 		if (ctrl) await ctrl.quit().catch(() => ctrl.disconnect());
 	});
-
-	async function migrateSlot(slot, fromId, toId) {
-		const src = mastersById.get(fromId);
-		const tgt = mastersById.get(toId);
-		await tgt.cluster('SETSLOT', slot, 'IMPORTING', fromId);
-		await src.cluster('SETSLOT', slot, 'MIGRATING', toId);
-		// A pub/sub channel has no keys to MIGRATE; just hand over ownership, then
-		// tell every master so a SLOTS query on any node is immediately fresh.
-		for (const [id, node] of mastersById) {
-			await node.cluster('SETSLOT', slot, 'NODE', toId).catch(() => {});
-		}
-		void src;
-	}
 
 	it.each([false, true])('re-subscribes after reshard with an outstanding PING: %s', async (queuedPing) => {
 		const channelPrefix = 'inttest-reshard:';
@@ -104,8 +87,7 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 			await waitFor(() => platB.published.some((p) => p.data && p.data.n === 1));
 
 			// Migrate the followed channel's slot to a different master.
-			let slots = await ctrl.cluster('SLOTS');
-			const fromId = ownerIdOf(slots, slot);
+			const fromId = slotOwner(await ctrl.cluster('SLOTS'), slot);
 			const toId = [...mastersById.keys()].find((id) => id !== fromId);
 			expect(fromId).toBeTruthy();
 			expect(toId).toBeTruthy();
@@ -122,10 +104,8 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 				void subscriber.ping().catch(() => {});
 				expect(subscriber.commandQueue.length).toBeGreaterThan(0);
 			}
-			await migrateSlot(slot, fromId, toId);
-
-			slots = await ctrl.cluster('SLOTS');
-			expect(ownerIdOf(slots, slot)).toBe(toId); // the slot really moved
+			await importSlotKeys(mastersById, slot, fromId, toId);
+			await finishSlotMigration(mastersById, slot, fromId, toId);
 
 			// Recovery: once B reconciles onto the new owner, a publish lands.
 			// Publishes are one-shot, so re-emit until B receives (or time out) -
@@ -179,7 +159,7 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 			// The owner closes every pub/sub connection. A cluster node connection
 			// never reconnects (ioredis gives it no retry strategy), so the
 			// channel only comes back if the bus replaces the connection.
-			const ownerId = ownerIdOf(await ctrl.cluster('SLOTS'), slot);
+			const ownerId = slotOwner(await ctrl.cluster('SLOTS'), slot);
 			await mastersById.get(ownerId).client('KILL', 'TYPE', 'pubsub');
 
 			await waitFor(async () => {
