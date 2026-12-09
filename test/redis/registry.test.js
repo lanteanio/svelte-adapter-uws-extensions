@@ -2218,7 +2218,7 @@ describe('redis connection registry', () => {
 				await expect.poll(() => held.length).toBe(1);
 				vi.restoreAllMocks();
 				closing = true;
-				await expect(a.hooks.close(ws)).rejects.toThrow('gone');
+				await a.hooks.close(ws);
 				closing = false;
 				held.shift()();
 				await opening;

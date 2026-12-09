@@ -748,7 +748,11 @@ export function createConnectionRegistry(client, options) {
 			// the row, so a close of this socket is always announced after it.
 			// Keyless, it travels with the transaction to the row's node.
 			if (openEnvelope) tx.publish(eventsChannel, openEnvelope);
-			await tx.exec();
+			const results = await tx.exec();
+			const txErr = !Array.isArray(results) || results.length === 0
+				? new Error('registry: transaction aborted')
+				: firstCommandError(results);
+			if (txErr) throw txErr;
 			breaker?.success();
 		} catch (err) {
 			breaker?.failure(err);
@@ -814,7 +818,11 @@ export function createConnectionRegistry(client, options) {
 			const tx = redis.multi();
 			tx.hset(key, 'instanceId', instanceId, 'ts', cachedNow());
 			tx.expire(key, ttl);
-			await tx.exec();
+			const results = await tx.exec();
+			const txErr = !Array.isArray(results) || results.length === 0
+				? new Error('registry: session transaction aborted')
+				: firstCommandError(results);
+			if (txErr) throw txErr;
 			breaker?.success();
 		} catch (err) {
 			breaker?.failure(err);
@@ -1103,7 +1111,6 @@ export function createConnectionRegistry(client, options) {
 				nextIndexCheck = Math.min(nextIndexCheck, record.expiresAt);
 				continue;
 			}
-			removeIndex(userId);
 			indexChecks.set(userId, record);
 			due.push([userId, record]);
 		}
@@ -1111,10 +1118,11 @@ export function createConnectionRegistry(client, options) {
 		indexRefresh = (async () => {
 			let release = null;
 			let settled = false;
+			let retryDue = false;
 			try {
 				if (destroyed) { bootstrapped = false; return; }
 				release = tryGuardBreaker();
-				if (!release) { bootstrapped = false; return; }
+				if (!release) { retryDue = true; bootstrapped = false; return; }
 				for (let offset = 0; offset < due.length && !destroyed; offset += 100) {
 					const batch = due.slice(offset, offset + 100);
 					const results = await execMultiSlot(redis, batch.map(([userId]) => ['hgetall', userKey(userId)]));
@@ -1127,19 +1135,31 @@ export function createConnectionRegistry(client, options) {
 						if (destroyed || indexChecks.get(userId) !== record) continue;
 						indexChecks.delete(userId);
 						const [err, entry] = results[i] || [];
-						if (!err && entry?.instanceId && !localUsers.has(userId)) {
+						if (err) {
+							retryDue = true;
+							continue;
+						}
+						if (entry?.instanceId && !localUsers.has(userId)) {
 							applyOpenEvent(userId, entry.instanceId, parseAttrsField(entry.attrs));
+						} else if (!localUsers.has(userId)) {
+							removeIndex(userId);
+						} else {
+							retryDue = true;
 						}
 					}
 				}
 			} catch (err) {
 				settled = true;
+				retryDue = true;
 				breaker?.failure(err);
 				bootstrapped = false;
 			} finally {
 				if (release && !settled) release();
 				for (const [userId, record] of due) {
 					if (indexChecks.get(userId) === record) indexChecks.delete(userId);
+				}
+				if (retryDue && !destroyed) {
+					nextIndexCheck = Math.min(nextIndexCheck, now);
 				}
 			}
 		})().finally(() => { indexRefresh = null; });
@@ -1163,7 +1183,7 @@ export function createConnectionRegistry(client, options) {
 			release();
 			throw err;
 		}
-		if (targets.length === 0) { release(); return; }
+		if (targets.length === 0) { bootstrapped = false; release(); return; }
 		const seen = new Set();
 		for (const node of targets) {
 			await bootstrapFromNode(node, pattern, seen);
@@ -2132,6 +2152,7 @@ export function createConnectionRegistry(client, options) {
 				if (prevSession && prevSession !== sessionId) {
 					sessionToWs.delete(prevSession);
 					localRefresh.delete(userId);
+					localUsers.delete(userId);
 				}
 
 				// Per-instance state cap. Skip registration past the cap so a
@@ -2143,11 +2164,13 @@ export function createConnectionRegistry(client, options) {
 					return;
 				}
 
+				// Evaluate attributes before populating local maps so a throwing
+				// extractor cannot leave a half-registered socket behind.
+				const attrs = normalizeAttrs(attributes ? attributes(ws) : undefined);
+
 				localUsers.set(userId, sessionId);
 				sessionToWs.set(sessionId, ws);
-				if (qualified) socketUsers.set(ws, userId);
-
-				const attrs = normalizeAttrs(attributes ? attributes(ws) : undefined);
+				socketUsers.set(ws, userId);
 
 				// Update our own view of the secondary index synchronously
 				// before the broadcast lands - self-targeting `sendTo` calls
@@ -2186,18 +2209,14 @@ export function createConnectionRegistry(client, options) {
 					if (sessionId != null && sessionId !== '') releaseAppSession(sessionId, ws, writes);
 				}
 
-				let userId;
-				if (qualified) {
-					// The identity this socket registered under, even when its
-					// user data now names another; a throwing or malformed
-					// extractor releases nothing, as the open hook registers
-					// nothing for it.
-					userId = socketUsers.get(ws);
-					socketUsers.delete(ws);
-					if (userId === undefined) {
-						try { userId = socketUser(ws); } catch { userId = null; }
-					}
-				} else userId = identify(ws);
+				// Prefer the userId recorded when this socket opened so a throwing
+				// or mutated identify() during close still releases the user and
+				// never leaks localUsers/sessionToWs or Redis conns:{userId}.
+				let userId = socketUsers.get(ws);
+				socketUsers.delete(ws);
+				if (userId === undefined) {
+					try { userId = socketUser(ws); } catch { userId = null; }
+				}
 				if (userId) releaseUser(userId, ws, writes);
 				await Promise.all(writes);
 			}

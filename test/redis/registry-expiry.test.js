@@ -96,18 +96,24 @@ it.each(['close', 'forget', 'open', 'destroy'])('a pending reconciliation cannot
 	};
 	now = 1001;
 	await tick();
-	const sending = send();
+	// While reconciliation is in flight, the living peer remains reachable (no 90s blackhole).
+	await send();
+	expect(publishes).toHaveLength(1);
+	publishes.length = 0;
 	await flush();
 	if (action === 'destroy') await registry.destroy();
 	else if (action === 'open') await openRemote('remote', { role: 'new' }, 'fedcba9876543210');
 	else await client.redis.publish(client.key('__registry-events'), JSON.stringify({ type: action, userId: 'remote', instanceId: owner }));
 	client.redis.pipeline = pipeline;
 	finish();
-	await sending;
-	expect(publishes).toEqual([]);
+	await flush();
+	if (action !== 'destroy') {
+		await send();
+		expect(publishes).toEqual([]);
+	}
 	if (action === 'open') { await send({ role: 'new' }); expect(publishes).toHaveLength(1); }
 });
-it('drops expired attributes on read failure and recovers living peers by a later bootstrap', async () => {
+it('keeps remote attributes live on read failure and removes absent peers once Redis recovers', async () => {
 	await openRemote();
 	const pipeline = client.redis.pipeline.bind(client.redis);
 	client.redis.pipeline = () => { const pipe = pipeline(); return new Proxy(pipe, { get(target, key) {
@@ -115,12 +121,17 @@ it('drops expired attributes on read failure and recovers living peers by a late
 	} }); };
 	now = 1001;
 	await tick();
-	await send();
-	expect(publishes).toEqual([]);
-	client.redis.pipeline = pipeline;
-	await tick();
+	// Transient read failure must not blackhole live remote users.
 	await send();
 	expect(publishes).toHaveLength(1);
+	publishes.length = 0;
+	// Once Redis recovers and confirms the row is absent, the rescheduled check removes it.
+	client.redis.pipeline = pipeline;
+	await client.redis.del(client.key('conns:remote'));
+	now = 1101;
+	await tick();
+	await send();
+	expect(publishes).toEqual([]);
 });
 it('never expires locally connected users when Redis is absent', async () => {
 	const ws = mockWs({ userId: 'local', sessionId: 'session', attrs: { email } });
@@ -214,4 +225,100 @@ it('expires a cached row naming this instance when no local socket owns it', asy
 	now = 2002;
 	await tick();
 	expect(reads).toEqual([]);
+});
+
+it('validates MULTI/EXEC per-command errors and null replies in setEntry and setSessionEntry', async () => {
+	const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
+	const breaker = createCircuitBreaker({ failureThreshold: 5 });
+	const reg = createConnectionRegistry(client, {
+		identify: ws => ws.getUserData().userId,
+		sessionIdentify: ws => ws.getUserData().appSid,
+		breaker
+	});
+	const origMulti = client.redis.multi.bind(client.redis);
+	let mode = 'cmd-err';
+	client.redis.multi = () => {
+		const tx = origMulti();
+		return new Proxy(tx, { get(target, key) {
+			if (key === 'exec') {
+				return async () => mode === 'null' ? null : [[new Error('WRONGTYPE Operation against a key'), null]];
+			}
+			return target[key];
+		} });
+	};
+	try {
+		await reg.hooks.open(mockWs({ userId: 'u-err', sessionId: 's1', appSid: 'app-1' }), { platform });
+		// Both setSessionEntry and setEntry saw WRONGTYPE and recorded breaker failures instead of success.
+		expect(breaker.failures).toBeGreaterThanOrEqual(2);
+		const before = breaker.failures;
+		mode = 'null';
+		await reg.hooks.open(mockWs({ userId: 'u-null', sessionId: 's2', appSid: 'app-2' }), { platform });
+		expect(breaker.failures).toBeGreaterThanOrEqual(before + 2);
+	} finally {
+		client.redis.multi = origMulti;
+		await reg.destroy();
+		breaker.destroy();
+	}
+});
+
+it('retries Cluster bootstrap once masters appear after an initial empty nodes("master")', async () => {
+	await client.redis.hset(client.key('conns:peer-user'), 'instanceId', owner, 'attrs', JSON.stringify({ role: 'vip' }));
+	let mastersReady = false;
+	const clusterClient = Object.create(client);
+	clusterClient.redis = Object.create(client.redis);
+	clusterClient.redis.nodes = (role) => role === 'master' && mastersReady ? [client.redis] : [];
+	const reg = createConnectionRegistry(clusterClient, {
+		identify: ws => ws.getUserData().userId,
+		attributes: ws => ws.getUserData().attrs,
+		ttl: 10,
+		heartbeat: 100
+	});
+	try {
+		await reg.hooks.open(mockWs({}), { platform });
+		await flush();
+		// Initially empty masters -> bootstrap did not populate, and bootstrapped reset to false.
+		expect(await reg.sendTo({ role: 'vip' }, 'updates', 'changed', {})).toBe(0);
+		// Once masters come online, next heartbeat retries bootstrap and populates the index.
+		mastersReady = true;
+		await tick();
+		await flush();
+		expect(await reg.sendTo({ role: 'vip' }, 'updates', 'changed', {})).toBe(1);
+	} finally {
+		await reg.destroy();
+	}
+});
+
+it('leaves local maps clean when attributes(ws) throws in hooks.open and guards identify(ws) in hooks.close', async () => {
+	let failClose = false;
+	const reg = createConnectionRegistry(client, {
+		identify: ws => {
+			if (failClose) throw new Error('identify closed boom');
+			return ws.getUserData().userId;
+		},
+		sessionIdentify: ws => ws.getUserData().appSid,
+		attributes: ws => {
+			if (ws.getUserData().badAttrs) throw new Error('bad attrs');
+			return ws.getUserData().attrs;
+		}
+	});
+	try {
+		const badWs = mockWs({ userId: 'bad-user', sessionId: 'bad-s', badAttrs: true });
+		await expect(reg.hooks.open(badWs, { platform })).rejects.toThrow('bad attrs');
+		// Socket must NOT have been inserted into localUsers/sessionToWs before attributes() threw.
+		expect(await reg.lookup('bad-user')).toBeNull();
+		await expect(reg.request('bad-user', 'ping', {})).rejects.toThrow();
+
+		// Now open a valid socket with an app session, then throw inside identify(ws) on close.
+		const okWs = mockWs({ userId: 'ok-user', sessionId: 'ok-s', appSid: 'app-close-1', attrs: { role: 'ok' } });
+		await reg.hooks.open(okWs, { platform });
+		expect(await client.redis.hgetall(client.key('regsess:app-close-1'))).toMatchObject({ instanceId: reg.instanceId });
+		failClose = true;
+		await expect(reg.hooks.close(okWs, { platform })).resolves.toBeUndefined();
+		// Both the app session AND the registered user must be released cleanly despite identify(ws) throwing.
+		expect(await client.redis.hgetall(client.key('regsess:app-close-1'))).toEqual({});
+		expect(await client.redis.hgetall(client.key('conns:ok-user'))).toEqual({});
+		expect(await reg.lookup('ok-user')).toBeNull();
+	} finally {
+		await reg.destroy();
+	}
 });
