@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const script = join(root, 'scripts', 'check-undeclared.js');
+// A cold TypeScript compiler loads Node declarations for each fixture.
+const fixtureTimeout = 30_000;
+const packageTimeout = 90_000;
 
 /** @type {string[]} */
 const fixtures = [];
@@ -28,19 +31,20 @@ function check(files) {
 		mkdirSync(dirname(join(dir, 'src', path)), { recursive: true });
 		writeFileSync(join(dir, 'src', path), text);
 	}
-	const result = spawnSync(process.execPath, [script, '--root', dir], { encoding: 'utf8' });
+	const result = spawnSync(process.execPath, [script, '--root', dir], { encoding: 'utf8', timeout: fixtureTimeout, windowsHide: true });
+	expect(result.error).toBeUndefined();
 	return { status: result.status, output: (result.stdout || '') + (result.stderr || '') };
 }
 
 const clock = 'export function now() {\n\treturn Date.now();\n}\n';
 
-describe('check-undeclared', () => {
+describe('check-undeclared', { timeout: fixtureTimeout + 5_000 }, () => {
 	it('passes the real package', () => {
-		const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 25000, windowsHide: true });
+		const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: packageTimeout, windowsHide: true });
 		expect(result.error).toBeUndefined();
 		expect(result.stdout + result.stderr).toContain('0 undeclared references');
 		expect(result.status).toBe(0);
-	}, 30000);
+	}, packageTimeout + 5_000);
 
 	it('passes a module whose every name is a binding, an import, or a global', () => {
 		const { status, output } = check({

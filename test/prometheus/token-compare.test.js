@@ -43,7 +43,7 @@ describe('tokenEquals', () => {
 		// cost, not a precise constant, so it stays honest on a loaded box.
 		expect(atLength).toBeLessThan(short * 4);
 		expect(long).toBeLessThan(short * 8);
-	});
+	}, 30_000);
 
 	it('is reachable as metrics.tokenEquals, the way the shipped example calls it', () => {
 		// The doc example people copy reads `metrics.tokenEquals(...)`. If it

@@ -94,15 +94,19 @@ describe('field-name verdicts match the adapter', () => {
 	});
 
 	for (const fn of ['isUnsafeProjectionFieldName', 'isSensitiveFieldName', 'isStructurallyUnsafeFieldName']) {
-		it(`${fn} agrees on every name`, () => {
-			const differ = [];
-			for (const name of corpus) {
-				const mine = ours[fn](name);
-				const theirs = adapter[fn](name);
-				if (mine !== theirs) differ.push(`${name}: ours=${mine} adapter=${theirs}`);
-			}
-			expect(differ.slice(0, 20)).toEqual([]);
-		});
+		for (let start = 0; start < corpus.length; start += 25_000) {
+			const end = Math.min(start + 25_000, corpus.length);
+			it(`${fn} agrees on corpus entries ${start + 1} through ${end}`, () => {
+				const differ = [];
+				for (let i = start; i < end; i++) {
+					const name = corpus[i];
+					const mine = ours[fn](name);
+					const theirs = adapter[fn](name);
+					if (mine !== theirs) differ.push(`${name}: ours=${mine} adapter=${theirs}`);
+				}
+				expect(differ.slice(0, 20)).toEqual([]);
+			});
+		}
 	}
 
 	it('bounds depth the same way', () => {
