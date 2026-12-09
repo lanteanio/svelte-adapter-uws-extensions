@@ -42,7 +42,7 @@ import { singleLabel } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS, MAX_STORE_PAYLOAD_BYTES, REPLAY_READ_USE_INTERVAL_MS } from '../shared/caps.js';
-import { now, randomU32 } from '../shared/runtime.js';
+import { monotonicNow, randomU32 } from '../shared/runtime.js';
 
 /** An epoch for a new seq space: random, 1 .. 2^32 - 1 (0 means none). */
 function drawEpoch() {
@@ -263,7 +263,7 @@ export function createReplay(client, options = {}) {
 			RETURNING 1
 		) `;
 	function readStatement(topic, name, text) {
-		const at = now();
+		const at = monotonicNow();
 		const last = readStamps.get(topic);
 		if (last !== undefined && at - last < REPLAY_READ_USE_INTERVAL_MS) return { name, text };
 		readStamps.set(topic, at);
@@ -599,18 +599,18 @@ export function createReplay(client, options = {}) {
 	// event rows from the new generation.
 	// Shared by publish and publishBatch so both reuse one prepared statement
 	// (same name requires byte-identical text).
-	async function trimTopicTo(topic, cutoff, epoch) {
+	async function trimTopicsTo(topics, cutoffs, epochs) {
 		try {
 			await client.query({
-				name: 'replay_trim_' + table,
+				name: 'replay_trim_set_' + table,
 				text: `WITH stale AS (
-					SELECT r.${pkCol} FROM ${table} r
-					 WHERE r.topic = $1 AND r.seq <= $2
-					   AND EXISTS (SELECT 1 FROM ${seqTable} s WHERE s.topic = $1 AND s.epoch = $3 AND s.caller_floor IS NULL)
-					 ORDER BY r.seq FOR UPDATE OF r SKIP LOCKED
+					SELECT r.${pkCol} FROM unnest($1::text[], $2::bigint[], $3::bigint[]) AS t(topic, cutoff, epoch)
+					  JOIN ${seqTable} s ON s.topic = t.topic AND s.epoch = t.epoch AND s.caller_floor IS NULL
+					  JOIN ${table} r ON r.topic = t.topic AND r.seq <= t.cutoff
+					 ORDER BY r.topic, r.seq FOR UPDATE OF r SKIP LOCKED
 				)
 				DELETE FROM ${table} r USING stale WHERE r.${pkCol} = stale.${pkCol}`,
-				values: [topic, cutoff, epoch]
+				values: [topics, cutoffs, epochs]
 			});
 		} catch {
 			// Non-fatal: the next successful publish re-trims with a
@@ -736,14 +736,6 @@ export function createReplay(client, options = {}) {
 			// the next generation; an existing one carries its epoch forward.
 			if (res.rows[0].epoch != null) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
 			mPublishes?.inc(topicLabels(mt(topic)));
-			if (res.rows[0].created === true) await enforceMaxTopics();
-
-			if (given !== undefined) {
-				await trimCallerTopic(topic);
-			} else if (seq > maxSize) {
-				await trimTopicTo(topic, seq - maxSize, res.rows[0].epoch);
-			}
-
 			// Thread the authoritative CTE seq onto the live frame so a resuming
 			// client dedups against the same per-topic contiguous seq space the table
 			// stores (across a restart, or across instances via the shared table)
@@ -752,9 +744,18 @@ export function createReplay(client, options = {}) {
 			// like the degraded local-fanout fallback above, goes out with seq: false:
 			// a local counter value in this topic's seq space could move a client's
 			// watermark past rows the table still holds.
-			return Number.isInteger(seq) && seq >= 1
-				? platform.publish(topic, event, data, { seq })
-				: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
+			try {
+				return Number.isInteger(seq) && seq >= 1
+					? platform.publish(topic, event, data, { seq })
+					: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
+			} finally {
+				if (res.rows[0].created === true) await enforceMaxTopics();
+				if (given !== undefined) {
+					await trimCallerTopic(topic);
+				} else if (seq > maxSize) {
+					await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
+				}
+			}
 		},
 
 		async publishBatch(platform, messages) {
@@ -873,7 +874,6 @@ export function createReplay(client, options = {}) {
 				if (row.epoch != null) epochCacheSet(row.topic, parseInt(row.epoch, 10));
 				if (row.created === true) created = true;
 			}
-			if (created) await enforceMaxTopics();
 			const counts = new Map();
 			for (const topic of topics) counts.set(topic, (counts.get(topic) || 0) + 1);
 			const nextSeq = new Map();
@@ -890,23 +890,30 @@ export function createReplay(client, options = {}) {
 				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? { seq } : UNSEQUENCED_PUBLISH };
 			}
 
-			for (const { topic, epoch } of res.rows) {
-				const high = highs.get(topic);
-				if (high > maxSize) {
-					await trimTopicTo(topic, high - maxSize, epoch);
+			// Deliver the committed batch before waiting for retention.
+			try {
+				let delivered = true;
+				if (typeof platform.publishBatched === 'function') {
+					delivered = platform.publishBatched(batch) ?? true;
+				} else {
+					for (const msg of batch) {
+						if (platform.publish(msg.topic, msg.event, msg.data, msg.options) === false) delivered = false;
+					}
 				}
+				return delivered;
+			} finally {
+				if (created) await enforceMaxTopics();
+				const trimTopics = [], cutoffs = [], trimEpochs = [];
+				for (const { topic, epoch } of res.rows) {
+					const high = highs.get(topic);
+					if (high > maxSize) {
+						trimTopics.push(topic);
+						cutoffs.push(high - maxSize);
+						trimEpochs.push(epoch);
+					}
+				}
+				if (trimTopics.length) await trimTopicsTo(trimTopics, cutoffs, trimEpochs);
 			}
-
-			// Broadcast live in one wire-batched call when the adapter supports
-			// it (duck-typed - no peer floor bump); otherwise per-message.
-			if (typeof platform.publishBatched === 'function') {
-				return platform.publishBatched(batch) ?? true;
-			}
-			let ok = true;
-			for (const msg of batch) {
-				if (platform.publish(msg.topic, msg.event, msg.data, msg.options) === false) ok = false;
-			}
-			return ok;
 		},
 
 		async seq(topic) {

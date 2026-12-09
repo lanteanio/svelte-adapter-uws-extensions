@@ -15,7 +15,7 @@ import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
 import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
-import { now } from './runtime.js';
+import { monotonicNow } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { cutEchoedData, withoutCommandData } from './command-errors.js';
@@ -323,7 +323,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			// wire contract to hand the client an overflow marker it could act
 			// on. A client whose topic set exceeds the bound must be given a
 			// smaller one; the log is what surfaces that.
-			const nowMs = now();
+			const nowMs = monotonicNow();
 			if (nowMs - truncationWarnedAt >= RESUME_TRUNCATION_WARN_INTERVAL_MS) {
 				truncationWarnedAt = nowMs;
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED, {

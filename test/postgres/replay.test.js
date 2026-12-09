@@ -24,6 +24,38 @@ describe('postgres replay', () => {
 		replay.destroy();
 	});
 
+	it('trims mixed topics in one batch query and keeps each independent history', async () => {
+		const messages = [];
+		for (const topic of ['a','b','c']) {
+			for (let n = 0; n < 7; n++) messages.push({ topic, event: 'm', data: n });
+		}
+		const query = vi.spyOn(client, 'query');
+		await replay.publishBatch(platform, messages);
+		const trims = query.mock.calls.filter(([statement]) => statement?.name?.startsWith('replay_trim_set_'));
+		expect(trims).toHaveLength(1);
+		for (const topic of ['a','b','c']) {
+			expect((await replay.since(topic, 0)).map(row => row.seq)).toEqual([3,4,5,6,7]);
+		}
+	});
+
+	it('refreshes a topic read stamp on elapsed time when the wall clock stays fixed', async () => {
+		let elapsed = 0;
+		setRuntimeEnv({ clock: { now: () => 1, monotonic: () => elapsed } });
+		try {
+			await replay.publish(platform, 'chat', 'message', {});
+			const queries = vi.spyOn(client, 'query');
+			await replay.seq('chat');
+			await replay.seq('chat');
+			elapsed += 60000;
+			await replay.seq('chat');
+			const names = queries.mock.calls.map(([config]) => config.name);
+			expect(names).toHaveLength(3);
+			expect(names[0]).toMatch(/_used$/);
+			expect(names[1]).not.toBe(names[0]);
+			expect(names[2]).toBe(names[0]);
+		} finally { resetRuntimeEnv(); }
+	});
+
 	describe('createReplay', () => {
 		it('validates size option', () => {
 			expect(() => createReplay(client, { size: 0 })).toThrow('positive integer');

@@ -1589,6 +1589,19 @@ export function mockPgClient(options = {}) {
 			return { rows: [], rowCount: count };
 		}
 
+		if (sql.includes('AS t(topic, cutoff, epoch)') && sql.includes('r.seq <= t.cutoff')) {
+			const [topics, cutoffs, epochs] = values;
+			const eligible = new Map();
+			for (let i = 0; i < topics.length; i++) {
+				if (Number(epochs[i]) === epochCounters.get(topics[i]) && !callerFloors.has(topics[i])) {
+					eligible.set(topics[i], Number(cutoffs[i]));
+				}
+			}
+			const before = rows.length;
+			rows = rows.filter(row => !eligible.has(row.topic) || row.seq > eligible.get(row.topic));
+			return { rows: [], rowCount: before - rows.length };
+		}
+
 		// Seq-based inline trim: DELETE WHERE topic = $1 AND seq <= $2
 		if (sql.includes('DELETE FROM') && sql.includes('seq <=') && !sql.includes('OFFSET') && !sql.includes('cutoff_seq')) {
 			const topic = values[0];

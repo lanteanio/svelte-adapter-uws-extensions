@@ -5,6 +5,7 @@ import { MAX_RESUME_TOPICS } from '../../src/shared/caps.js';
 import { mockWs } from '../../src/testing/mock-ws.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
 
 describe('resume topic bound', () => {
@@ -121,6 +122,21 @@ describe('resume topic bound', () => {
 			expect(warnings).toHaveLength(1);
 			const record = registeredRecord(warnings[0], EXTENSIONS_ERROR_IDS.RESUME_TOPICS_TRUNCATED);
 			expect(record.attributes).toEqual({ accepted: MAX_RESUME_TOPICS, intervalMs: expect.any(Number) });
+		});
+
+		it('allows a new warning after the interval while wall time stays fixed', async () => {
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { now: () => 1, monotonic: () => elapsed } });
+			try {
+				const { hook } = hookWithSpies({ authorize: async () => false });
+				const ctx = { lastSeenSeqs: overflowing(), platform: mockPlatform() };
+				const warnings = await warningsFrom(async () => {
+					await hook(mockWs(), ctx);
+					elapsed += 60000;
+					await hook(mockWs(), ctx);
+				});
+				expect(warnings).toHaveLength(2);
+			} finally { resetRuntimeEnv(); }
 		});
 
 		it('reports every overflow to metrics even while logs are throttled', async () => {

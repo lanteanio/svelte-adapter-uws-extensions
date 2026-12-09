@@ -313,10 +313,10 @@ describe('postgres replay (integration)', () => {
 			const delayed = {
 				...client,
 				query(statement, ...args) {
-					if (statement?.name === 'replay_trim_' + TABLE) {
+					if (statement?.name === 'replay_trim_set_' + TABLE) {
 						const text = statement.text.replace('WITH stale AS (', `WITH paused AS MATERIALIZED (
 							SELECT pg_advisory_xact_lock(${lock}::bigint)
-						), stale AS (`).replace('WHERE r.topic = $1', 'WHERE EXISTS (SELECT 1 FROM paused) AND r.topic = $1');
+						), stale AS (`).replace('ORDER BY r.topic, r.seq', 'WHERE EXISTS (SELECT 1 FROM paused) ORDER BY r.topic, r.seq');
 						return client.query({ ...statement, name: statement.name + '_held', text }, ...args);
 					}
 					return client.query(statement, ...args);
@@ -357,7 +357,7 @@ describe('postgres replay (integration)', () => {
 			const delayed = {
 				...client,
 				async query(statement, ...args) {
-					if (statement?.name === 'replay_trim_' + TABLE) {
+					if (statement?.name === 'replay_trim_set_' + TABLE) {
 						reachedTrim.resolve();
 						await resume.promise;
 					}
@@ -373,6 +373,7 @@ describe('postgres replay (integration)', () => {
 					? original.publish(platform, 'chat', 'old', 2)
 					: original.publishBatch(platform, [{ topic: 'chat', event: 'old', data: 2 }, { topic: 'chat', event: 'old', data: 3 }]);
 				await Promise.race([reachedTrim.promise, publish.then(() => { throw new Error('publish did not issue a trim'); })]);
+				expect(platform.published.some(message => message.event === 'old' && message.data === 2)).toBe(true);
 				await replay.clearTopic('chat');
 				await replay.publish(platform, 'chat', 'new', 10);
 				await replay.publish(platform, 'chat', 'new', 20);
