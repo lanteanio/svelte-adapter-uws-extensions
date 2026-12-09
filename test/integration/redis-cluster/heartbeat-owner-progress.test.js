@@ -156,7 +156,8 @@ it('keeps cursor snapshots and sweeps landing on a healthy master while another 
 	}
 });
 
-it.each(['cursor', 'registry', 'presence'])('%s leaves a probing breaker its probe while the only master it writes to is paused', async kind => {
+const heartbeatKinds = hashFieldTtl ? ['cursor', 'registry', 'presence'] : ['cursor', 'registry'];
+it.each(heartbeatKinds)('%s leaves a probing breaker its probe while the only master it writes to is paused', async kind => {
 	const interval = captureIntervals();
 	const client = clusterRedisClient('probe-' + kind + ':');
 	const redis = client.redis;
