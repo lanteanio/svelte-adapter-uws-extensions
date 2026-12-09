@@ -54,7 +54,7 @@ describe('redis replay (stream backend)', () => {
 			// topic/event/data forwarded unchanged; the stream's authoritative seq is
 			// threaded as the publish option so the live frame matches the buffer.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1 } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1, epoch: await replay.currentEpoch('chat') } }
 			]);
 		});
 
@@ -614,7 +614,8 @@ describe('redis replay (stream backend)', () => {
 			expect(sharedWaits).toBe(0);
 			expect(conns.connections).toHaveLength(1);
 			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
-			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1 }, { seq: 2 }]);
+			const epoch = await r.currentEpoch('chat');
+			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1, epoch }, { seq: 2, epoch }]);
 		});
 	});
 

@@ -100,7 +100,7 @@ describe('postgres replay', () => {
 			// seq is threaded as the publish option so the live frame carries the same
 			// seq the buffer replays.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1 } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1, epoch: await replay.currentEpoch('chat') } }
 			]);
 		});
 
@@ -1166,9 +1166,9 @@ describe('postgres replay', () => {
 
 			expect(platform.publishedBatches).toHaveLength(1);
 			expect(platform.publishedBatches[0].messages).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1 } },
-				{ topic: 'todos', event: 'created', data: { id: 9 }, options: { seq: 1 } },
-				{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: 2 } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1, epoch: await replay.currentEpoch('chat') } },
+				{ topic: 'todos', event: 'created', data: { id: 9 }, options: { seq: 1, epoch: await replay.currentEpoch('todos') } },
+				{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: 2, epoch: await replay.currentEpoch('chat') } }
 			]);
 		});
 
@@ -1308,8 +1308,8 @@ describe('postgres replay', () => {
 			]);
 
 			expect(bare.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1 } },
-				{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: 2 } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1, epoch: await replay.currentEpoch('chat') } },
+				{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: 2, epoch: await replay.currentEpoch('chat') } }
 			]);
 		});
 

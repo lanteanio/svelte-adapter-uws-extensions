@@ -17,7 +17,7 @@ describe.skipIf(!native)('caller-numbered publications on a real adapter socket'
 		['stream', () => redisReplay(mockRedisClient(), { storage: 'stream', size: 5 })],
 		['postgres', () => pgReplay(mockPgClient(), { size: 5, cleanupInterval: 0 })]
 	]) {
-		it(label + ' stamps sparse caller numbers and never sends refused messages', async () => {
+		it.each([true, false])(label + ' stamps sparse caller numbers with generation capability %s', async (capable) => {
 			const { createTestServer } = await import(/* @vite-ignore */ testing);
 			const server = await createTestServer();
 			cleanup.push(() => server.close());
@@ -28,6 +28,7 @@ describe.skipIf(!native)('caller-numbered publications on a real adapter socket'
 			const frames = [];
 			ws.on('message', (bytes, binary) => { if (!binary) frames.push(JSON.parse(bytes.toString())); });
 			await new Promise((ok, fail) => { ws.once('open', ok); ws.once('error', fail); });
+			if (capable) ws.send(JSON.stringify({ type: 'hello', caps: ['seq.epoch:1'] }));
 			ws.send(JSON.stringify({ type: 'subscribe', topic: 'feed', ref: 1 }));
 			await expect.poll(() => frames.some(frame => frame.type === 'subscribed')).toBe(true);
 			await store.publish(server.platform, 'feed', 'change', 1, { seq: 41n });
@@ -35,7 +36,20 @@ describe.skipIf(!native)('caller-numbered publications on a real adapter socket'
 			await expect(store.publish(server.platform, 'feed', 'bad', 3)).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });
 			await store.publish(server.platform, 'feed', 'change', 4, { seq: 53 });
 			await expect.poll(() => frames.some(frame => frame.seq === 53)).toBe(true);
-			expect(frames.filter(frame => frame.event).map(frame => [frame.event, frame.seq])).toEqual([['change', 41], ['change', 53]]);
+			const epoch = await store.currentEpoch('feed');
+			const wireEpoch = capable ? epoch : undefined;
+			expect(frames.filter(frame => frame.event).map(frame => [frame.event, frame.seq, frame.epoch])).toEqual([['change', 41, wireEpoch], ['change', 53, wireEpoch]]);
+			await store.clearTopic('feed');
+			await store.publish(server.platform, 'feed', 'reset', 5);
+			await expect.poll(() => frames.some(frame => frame.event === 'reset')).toBe(true);
+			const reset = frames.find(frame => frame.event === 'reset');
+			expect(reset.seq).toBe(1);
+			if (capable) {
+				expect(reset.epoch).toBe(await store.currentEpoch('feed'));
+				expect(reset.epoch).not.toBe(epoch);
+			} else {
+				expect(reset).not.toHaveProperty('epoch');
+			}
 		});
 	}
 });

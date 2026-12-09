@@ -53,7 +53,7 @@ describe('redis replay', () => {
 			// seq is threaded as the publish option so the live frame carries the same
 			// seq the buffer replays.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1 } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: 1, epoch: await replay.currentEpoch('chat') } }
 			]);
 		});
 
@@ -1169,7 +1169,8 @@ describe('redis replay', () => {
 			expect(conns.connections[0].overrides.commandTimeout).toBeGreaterThan(500);
 			// The first send of the script carries its text; later ones its digest.
 			expect(conns.pipelines).toEqual([['eval', 'wait'], ['evalsha', 'wait'], ['evalsha', 'wait']]);
-			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1 }, { seq: 2 }]);
+			const epoch = await r.currentEpoch('chat');
+			expect(platform.published.map((p) => p.options)).toEqual([{ seq: 1, epoch }, { seq: 2, epoch }]);
 		});
 
 		it('gives its connection deadlines beyond the WAIT timeout and no command resend after a reconnect', async () => {
@@ -1321,7 +1322,7 @@ describe('redis replay', () => {
 				topic: 'chat',
 				event: 'created',
 				data: { id: 1 },
-				options: { seq: 1 }
+				options: { seq: 1, epoch: await r.currentEpoch('chat') }
 			});
 		});
 

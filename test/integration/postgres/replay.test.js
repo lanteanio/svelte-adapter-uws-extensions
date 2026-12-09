@@ -912,7 +912,11 @@ describe('postgres replay (integration)', () => {
 
 			// The broadcast batch carries each message's authoritative seq.
 			expect(platform.publishedBatches).toHaveLength(1);
-			expect(platform.publishedBatches[0].messages.map((m) => [m.topic, m.options.seq]))
+			const committed = platform.publishedBatches[0].messages;
+			for (const { topic, options } of committed) {
+				expect(options.epoch).toBe(await replay.currentEpoch(topic));
+			}
+			expect(committed.map((m) => [m.topic, m.options.seq]))
 				.toEqual([['a', 1], ['b', 1], ['a', 2], ['c', 1], ['b', 2], ['a', 3]]);
 		});
 

@@ -27,7 +27,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
-import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
+import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -45,7 +45,7 @@ import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
-const wroteSeq = (reply) => !Array.isArray(reply) && Number(reply) !== -1;
+const wroteSeq = (reply) => Array.isArray(reply) ? typeof reply[0] === 'number' : Number(reply) !== -1;
 
 /** The idempotent script writes on a fresh entry and, when confirming, on a duplicate. */
 const wroteIdempotent = (reply) => reply?.[0] !== 'mode' && Number(reply?.[0]) !== -1;
@@ -178,7 +178,7 @@ if ttl > 0 then
   redis.call('expire', vacantKey, ttl)
 end
 
-return {0, seq}
+return {0, seq, epochText}
 `;
 
 /**
@@ -271,7 +271,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return seqNum
+return {seqNum, redis.call('get', epochKey) or '0'}
 `;
 
 function fieldsToObject(arr) {
@@ -555,7 +555,7 @@ export function createStreamReplay(client, options = {}) {
 			// sortedset replay for the full rationale) so a resuming client dedups
 			// against the same seq space the buffer stores. seq comes from the Lua
 			// INCR, so it is a valid positive integer; guarded for safety.
-			await platform.publish(topic, event, data, Number.isInteger(seq) && seq >= 1 ? { seq } : UNSEQUENCED_PUBLISH);
+			await platform.publish(topic, event, data, Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, result[2]) : UNSEQUENCED_PUBLISH);
 			return { seq, isDuplicate: false };
 		},
 
@@ -627,6 +627,7 @@ export function createStreamReplay(client, options = {}) {
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
 			mPublishes?.inc({ topic: mt(topic) });
 
@@ -639,7 +640,7 @@ export function createStreamReplay(client, options = {}) {
 			// one, like the degraded local-fanout fallback above, goes out with
 			// seq: false (see the sorted-set replay for why).
 			return Number.isInteger(seq) && seq >= 1
-				? platform.publish(topic, event, data, { seq })
+				? platform.publish(topic, event, data, numberedReplayOptions(seq, epoch))
 				: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 		},
 

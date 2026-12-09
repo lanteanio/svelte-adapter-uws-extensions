@@ -52,7 +52,7 @@ import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
-import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
+import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { checkReplayAccess, RESUME_PREAUTHORIZED } from '../shared/replay-gate.js';
@@ -746,7 +746,7 @@ export function createReplay(client, options = {}) {
 			// watermark past rows the table still holds.
 			try {
 				return Number.isInteger(seq) && seq >= 1
-					? platform.publish(topic, event, data, { seq })
+					? platform.publish(topic, event, data, numberedReplayOptions(seq, res.rows[0].epoch))
 					: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 			} finally {
 				if (res.rows[0].created === true) await enforceMaxTopics();
@@ -867,10 +867,12 @@ export function createReplay(client, options = {}) {
 			// highs: this batch's run per topic is (new_high - n + 1) .. new_high
 			// in caller order - the same contiguous seq space the table stores.
 			const highs = new Map();
+			const committedEpochs = new Map();
 			let created = false;
 			for (const row of res.rows) {
 				const high = parseInt(row.new_high, 10);
 				highs.set(row.topic, high);
+				committedEpochs.set(row.topic, row.epoch);
 				if (row.epoch != null) epochCacheSet(row.topic, parseInt(row.epoch, 10));
 				if (row.created === true) created = true;
 			}
@@ -887,7 +889,7 @@ export function createReplay(client, options = {}) {
 				const seq = nextSeq.get(topic);
 				nextSeq.set(topic, seq + 1);
 				mPublishes?.inc(topicLabels(mt(topic)));
-				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? { seq } : UNSEQUENCED_PUBLISH };
+				batch[i] = { topic, event: events[i], data: messages[i].data, options: Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, committedEpochs.get(topic)) : UNSEQUENCED_PUBLISH };
 			}
 
 			// Deliver the committed batch before waiting for retention.

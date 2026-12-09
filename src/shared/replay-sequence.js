@@ -89,6 +89,13 @@ export function publishedSeq(reply, given) {
 		const [kind, current] = reply;
 		if (kind === 'mode') throw modeRefusal(Number(current), given);
 		if (kind === 'order') throw notIncreasing(Number(current), given);
+		return Number(kind);
 	}
 	return Number(reply);
+}
+
+// The generation must come from the write that allocated this sequence. A
+// later lookup can already see a reset or another writer's new generation.
+export function numberedReplayOptions(seq, epoch) {
+	return epoch == null ? { seq } : { seq, epoch: Number(epoch) };
 }

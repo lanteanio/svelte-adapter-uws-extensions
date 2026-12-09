@@ -13,6 +13,21 @@ export function interceptReplayRead(client, around) {
 
 /** Run against each durable store and its mock through the public API. */
 export function replayGenerationCases(fixture) {
+	it('publishes the allocated sequence and generation together across a topic reset', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'live-generation-reset';
+		for (let generation = 0; generation < 2; generation++) {
+			const vacant = await replay.currentEpoch(topic);
+			await replay.publish(platform, topic, 'change', generation);
+			const live = platform.published.at(-1).options;
+			expect(live).toEqual({ seq: 1, epoch: vacant });
+			expect(await replay.read(topic, live.seq, live.epoch)).toMatchObject({ complete: true, seq: 1, epoch: vacant });
+			await replay.clearTopic(topic);
+			expect(await replay.currentEpoch(topic)).not.toBe(vacant);
+			expect(await replay.read(topic, live.seq, live.epoch)).toMatchObject({ complete: false, events: [] });
+		}
+	});
+
 	it('reports a cleared counter to preflight and ends an epoch-less wire replay plainly', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'cleared-counter';

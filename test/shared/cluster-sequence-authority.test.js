@@ -513,7 +513,7 @@ describe('replay on a multi-worker runtime', () => {
 			await bus.deactivate();
 		}
 		expect(a.refused).toEqual([]);
-		expect(a.published[0].options).toEqual({ seq: 1, relay: false });
+		expect(a.published[0].options).toEqual({ seq: 1, epoch: expect.any(Number), relay: false });
 	});
 
 	it('redis replay on the bare platform is refused: nothing would fan the frame out to the other workers', async () => {
@@ -566,9 +566,9 @@ describe('replay on a multi-worker runtime', () => {
 		}
 		expect(a.refused).toEqual([]);
 		expect(a.published.map((f) => f.options)).toEqual([
-			{ seq: 1, relay: false },
-			{ seq: 2, relay: false },
-			{ seq: 3, relay: false }
+			{ seq: 1, epoch: expect.any(Number), relay: false },
+			{ seq: 2, epoch: a.published[0].options.epoch, relay: false },
+			{ seq: 3, epoch: a.published[0].options.epoch, relay: false }
 		]);
 	});
 

@@ -38,7 +38,7 @@ import { guardBreaker } from '../shared/breaker-admission.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
-import { publishSeq, assertPublishNames, publishedSeq } from '../shared/replay-sequence.js';
+import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 export { features } from '../shared/replay-sequence.js';
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -53,7 +53,7 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
-const wroteSeq = (reply) => !Array.isArray(reply) && Number(reply) !== -1;
+const wroteSeq = (reply) => Array.isArray(reply) ? typeof reply[0] === 'number' : Number(reply) !== -1;
 export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
@@ -173,7 +173,7 @@ if ttl > 0 then
   redis.call('expire', stateKey, ttl)
 end
 
-return seqNum
+return {seqNum, redis.call('get', epochKey) or '0'}
 `;
 
 
@@ -410,6 +410,7 @@ export function createReplay(client, options = {}) {
 				}
 				throw new ReplayStorageError('publish', err);
 			}
+			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
 			mPublishes?.inc(topicLabels(mt(topic)));
 
@@ -428,7 +429,7 @@ export function createReplay(client, options = {}) {
 			// out with seq: false: a local counter value in this topic's seq space
 			// could move a client's watermark past entries the buffer still holds.
 			return Number.isInteger(seq) && seq >= 1
-				? platform.publish(topic, event, data, { seq })
+				? platform.publish(topic, event, data, numberedReplayOptions(seq, epoch))
 				: platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
 		},
 

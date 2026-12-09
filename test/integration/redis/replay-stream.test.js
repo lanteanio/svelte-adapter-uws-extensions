@@ -328,6 +328,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 			});
 			expect(a).toEqual({ seq: 1, isDuplicate: false });
 			expect(platform.published).toHaveLength(1);
+			expect(platform.published[0].options).toEqual({ seq: a.seq, epoch: await r.currentEpoch('chat') });
 
 			const b = await r.publishIdempotent(platform, 'chat', 'created', { id: 1 }, {
 				producerId: 'p1', requestId: 'r1'
