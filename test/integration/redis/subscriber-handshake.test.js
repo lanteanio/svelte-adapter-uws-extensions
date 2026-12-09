@@ -71,7 +71,9 @@ it.each([false, true])('keeps an unsubscribe across a closed handshake behind an
 	} finally { subscriber.disconnect(); await admin.quit(); }
 });
 
-it('runs startup work under the configured ACL identity on both package connections', async () => {
+// The driver's documented protocol option arrived with RESP3 support.
+const protocols = Redis.defaultOptions?.protocol === 3 ? [undefined, 3] : [undefined];
+it.each(protocols)('runs startup work under the configured ACL identity on both package connections (protocol %s)', async protocol => {
 	const admin = createBackendClient();
 	const username = 'inttest-startup-' + randomUUID(), password = randomUUID();
 	let client, owner;
@@ -85,7 +87,7 @@ it('runs startup work under the configured ACL identity on both package connecti
 		await owner.acl('SETUSER', username, 'reset', 'on', '>' + password, '+ping', '+acl|whoami', ...teardown);
 		client = createRedisClient({
 			url: 'redis://' + owner.options.host + ':' + owner.options.port, autoShutdown: false,
-			options: { username, password, lazyConnect: true, enableReadyCheck: false, disableClientInfo: true }
+			options: { ...(protocol && { protocol }), username, password, lazyConnect: true, enableReadyCheck: false, disableClientInfo: true }
 		});
 		const connections = [client.redis, client.duplicate()];
 		await Promise.all(connections.map(async connection => {

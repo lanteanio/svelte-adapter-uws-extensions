@@ -399,13 +399,13 @@ it.each(['client', 'duplicate'])('withdraws expired offline and handshake waiter
 			expect(connection.offlineQueue.length).toBe(1);
 			connection.options.commandTimeout = 1000;
 			await peer.authSeen;
-			expect(connection.offlineQueue.length).toBe(0);
 			advance(10);
 			connection.options.commandTimeout = 30;
 			const queued = connection.ping().catch(error => error);
 			const pipeline = connection.pipeline().ping().ping().exec();
 			advance(20);
 			expect(await offline).toBeInstanceOf(TimeoutError);
+			expect(connection.offlineQueue.length).toBe(0);
 			advance(40);
 			expect(await queued).toBeInstanceOf(TimeoutError);
 			const result = await pipeline;

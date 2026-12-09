@@ -110,6 +110,10 @@ function captureConsole() {
 	return () => printed.join('\n');
 }
 
+function authRefusal(error) {
+	return error.code === 'CONNECTION_FAILED' ? error.cause : error;
+}
+
 function expectClean(error) {
 	expect(error).toBeInstanceOf(Error);
 	expect(types.isNativeError(error)).toBe(true);
@@ -145,8 +149,9 @@ describe('command errors of a connection made by createRedisClient', () => {
 			client.redis.publish('app:chat', 'hello').catch((e) => e)
 		]);
 		for (const error of failed) {
-			expect(error.message).toBe('WRONGPASS invalid username-password pair or user is disabled.');
-			expect(error.command).toEqual({ name: 'auth' });
+			const refusal = authRefusal(error);
+			expect(refusal.message).toBe('WRONGPASS invalid username-password pair or user is disabled.');
+			expect(refusal.command).toEqual({ name: 'auth' });
 			expectClean(error);
 		}
 		await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
@@ -160,9 +165,10 @@ describe('command errors of a connection made by createRedisClient', () => {
 		const client = connect(port, { credentials: 'app:' + PASSWORD + '@' });
 		client.redis.on('error', () => {});
 		const error = await client.redis.get('app:lock:job').catch((e) => e);
-		expect(error.message).toBe("ERR unknown command 'AUTH', with args beginning with: <redacted>");
-		expect(error.stack).not.toContain(PASSWORD);
-		expect(error.command).toEqual({ name: 'auth' });
+		const refusal = authRefusal(error);
+		expect(refusal.message).toBe("ERR unknown command 'AUTH', with args beginning with: <redacted>");
+		expect(refusal.stack).not.toContain(PASSWORD);
+		expect(refusal.command).toEqual({ name: 'auth' });
 		expectClean(error);
 	});
 
@@ -243,8 +249,13 @@ describe('command errors of a connection made by createRedisClient', () => {
 		const events = [];
 		client.redis.on('error', (error) => events.push(error));
 		const error = await client.redis.get('app:k').catch((e) => e);
-		expect(error.name).toBe('ParserError');
-		expect(error.buffer).toBe('<redacted>');
+		if (error.name === 'ParserError') {
+			expect(error.buffer).toBe('<redacted>');
+		} else {
+			// ioredis 6's decoder reports the invalid type byte alone.
+			expect(error.message).toMatch(/^Unknown RESP type 72 "H"/);
+			expect(error).not.toHaveProperty('buffer');
+		}
 		for (const seen of [error, ...events]) {
 			const text = inspect(seen, { depth: 4 });
 			expect(text).not.toContain(secret);

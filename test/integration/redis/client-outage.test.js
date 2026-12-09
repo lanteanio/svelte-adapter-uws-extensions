@@ -297,7 +297,7 @@ it('keeps an unsent startup write when the connection drops during the handshake
 	} finally { sink.stop(); await admin.redis.del(key); await fixture.close(); }
 });
 
-it('rejects a command written during the handshake when that connection drops before ready', async () => {
+it('settles a handshake publish according to whether the driver already wrote it', async () => {
 	const key = 'inttest-outage:handshake-written';
 	const fixture = await proxyClient({ lazyConnect: true, disableClientInfo: true, retryStrategy: () => 50 }, key);
 	const { client, admin, gate } = fixture;
@@ -316,22 +316,29 @@ it('rejects a command written during the handshake when that connection drops be
 			expect(client.redis.status).toBe('connect');
 			expect(client.redis.commandQueue.toArray().some(entry => entry.command.name === 'info')).toBe(true);
 		}, { timeout: 5000 });
-		// PUBLISH is valid while Redis loads, so ioredis writes it before ready;
-		// SET waits in the offline queue.
+		// ioredis 6 keeps PUBLISH in the offline queue throughout its ready
+		// check. Earlier drivers can write it while Redis loads.
 		const publish = client.redis.publish('inttest-outage:handshake-channel', 'during-handshake');
 		const write = client.redis.set(key, 'after-handshake');
 		publish.catch(() => {});
-		await vi.waitFor(() => expect(received).toEqual(['during-handshake']), { timeout: 5000 });
-		expect(client.redis.commandQueue.toArray().some(entry => entry.command.name === 'publish')).toBe(true);
+		const queued = client.redis.offlineQueue.toArray().some(entry => entry.command.name === 'publish');
+		expect(client.redis.commandQueue.toArray().some(entry => entry.command.name === 'publish')).toBe(!queued);
+		if (queued) expect(received).toEqual([]);
+		else await vi.waitFor(() => expect(received).toEqual(['during-handshake']), { timeout: 5000 });
 		const closed = new Promise(resolve => client.redis.once('close', resolve));
 		const droppedAt = Date.now();
 		client.redis.stream.destroy();
 		await closed;
 		gate.inbound = false;
-		const error = await publish.then(() => null, error => error);
-		expect(error?.name).toBe('ConnectionError');
-		expect(error.message).toMatch(/uncertain/);
-		expect(Date.now() - droppedAt).toBeLessThan(1000);
+		if (queued) {
+			expect(await publish).toBe(1);
+		} else {
+			const error = await publish.then(() => null, error => error);
+			expect(error?.name).toBe('ConnectionError');
+			expect(error.message).toMatch(/uncertain/);
+			expect(Date.now() - droppedAt).toBeLessThan(1000);
+		}
+		await vi.waitFor(() => expect(received).toEqual(['during-handshake']));
 		expect(await write).toBe('OK');
 		expect(client.redis.status).toBe('ready');
 	} finally { subscriber.disconnect(); await admin.redis.del(key); await fixture.close(); }

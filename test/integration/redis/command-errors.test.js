@@ -217,6 +217,20 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 			expect(cleared).toBe(true);
 		});
 
+		it.runIf(Redis.defaultOptions?.protocol === 3)('authenticates password-only RESP3 in either reply mapping', async () => {
+			for (const replyMapping of ['legacy', 'resp3']) {
+				const client = createRedisClient({
+					url: 'redis://' + host + ':' + port,
+					autoShutdown: false,
+					options: { protocol: 3, replyMapping, password: PASSWORD, lazyConnect: true }
+				});
+				try {
+					await client.redis.connect();
+					expect(await client.redis.ping()).toBe('PONG');
+				} finally { await client.quit(); }
+			}
+		});
+
 		it('onError callbacks, rejections and causes never hold the password', async () => {
 			const printed = [];
 			for (const method of ['error', 'warn']) vi.spyOn(console, method).mockImplementation((...args) => { printed.push(...args.map(String)); });
@@ -240,8 +254,10 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 				expect(clockErrors.length).toBeGreaterThan(0);
 				expect(crdtErrors.length).toBeGreaterThan(0);
 			}, { timeout: 5000 });
-			// The refusal itself reached the callbacks, as the error it is.
-			expect([...leaderErrors, ...clockErrors, ...crdtErrors].some((error) => /^WRONGPASS/.test(error.message) && error.command?.name === 'auth')).toBe(true);
+			// A queued command may report the sanitized AUTH refusal as its cause.
+			expect([...leaderErrors, ...clockErrors, ...crdtErrors].some(error =>
+				[...reachable(error)].some(cause => /^WRONGPASS/.test(cause.message) && cause.command?.name === 'auth')
+			)).toBe(true);
 			for (const error of [...leaderErrors, ...clockErrors, ...crdtErrors, ...events]) expectHandedOn(error, []);
 
 			const token = randomBytes(32).toString('hex');

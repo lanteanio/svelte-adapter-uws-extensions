@@ -16,7 +16,7 @@ import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { credential, defineOptions, option } from '../shared/options.js';
-import { keepCommandDataOutOfErrors } from '../shared/command-errors.js';
+import { keepCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -44,11 +44,22 @@ function defaultUserHasNoPassword(error) {
 	);
 }
 
+// ioredis can map the RESP3 HELLO map to an object or an alternating list.
+function acceptedHello(reply) {
+	if (Array.isArray(reply)) {
+		for (let i = 0; i + 1 < reply.length; i += 2) {
+			if (reply[i] === 'proto') return reply[i + 1] === 3 || reply[i + 1] === '3';
+		}
+		return false;
+	}
+	return reply?.proto === 3 || reply?.proto === '3';
+}
+
 // Before ready ioredis writes its own handshake commands and any user command
 // of the same name (INFO, SELECT, CLIENT, AUTH). Only the handshake's own
 // commands may stay unsettled when that connection drops, so they are told
-// apart by when they are sent, never by name. The connect handler resets the
-// command queue and then writes AUTH, SELECT, CLIENT SETNAME and CLIENT
+// apart by when they are sent, never by name. The connect handler enters
+// the connect state and then writes AUTH, SELECT, CLIENT SETNAME and CLIENT
 // SETINFO LIB-NAME synchronously, before the 'connect' event that ioredis
 // emits on the next tick, so no application code runs in that window. The
 // window closes when that event is emitted, ahead of every listener,
@@ -64,10 +75,9 @@ function defaultUserHasNoPassword(error) {
 // listener that replaces `sendCommand`. Returns null when those private seams
 // are missing, so callers fall back to the command name alone.
 function trackHandshake(redis, startQueuedDeadline) {
-	const reset = redis.resetCommandQueue;
 	const readyCheck = redis._readyCheck;
 	const setStatus = redis.setStatus;
-	if (typeof reset !== 'function' || typeof readyCheck !== 'function' || typeof setStatus !== 'function') return null;
+	if (typeof readyCheck !== 'function' || typeof setStatus !== 'function') return null;
 	const own = new WeakSet();
 	let inConnect = false;
 	let inReadyCheck = false;
@@ -114,18 +124,18 @@ function trackHandshake(redis, startQueuedDeadline) {
 		}
 	}
 
-	function rejectWaiting(attempt, detail = 'connection closed or authentication was not accepted before the command was sent') {
+	function rejectWaiting(attempt, detail = 'connection closed or authentication was not accepted before the command was sent', cause = undefined) {
 		if (attempt.error) return;
-		attempt.error = new ConnectionError('redis', detail);
+		attempt.error = new ConnectionError('redis', detail, cause);
 		for (const command of attempt.waiting.keys()) command.reject(attempt.error);
 	}
 
-	function settleAuth(attempt, accepted, passwordlessDefault = false) {
+	function settleAuth(attempt, accepted, passwordlessDefault = false, refusal = undefined) {
 		if (auth !== attempt || attempt.error) return;
 		if (!accepted || redis.stream !== attempt.socket || attempt.socket?.destroyed || redis.status !== 'connect') {
 			rejectWaiting(attempt, passwordlessDefault
 				? 'password-only authentication refused because the Redis default user has no password'
-				: undefined);
+				: undefined, passwordlessDefault ? undefined : withoutCommandData(refusal));
 			// Some AUTH errors are warnings to the driver. This client was
 			// configured with credentials, so discard that unauthenticated socket.
 			if (redis.stream === attempt.socket && redis.status === 'connect') {
@@ -156,13 +166,22 @@ function trackHandshake(redis, startQueuedDeadline) {
 		if (redis.status === 'connect' && (inConnect || (inReadyCheck && command.name === 'info'))) own.add(command);
 		if (auth && redis.status === 'connect') {
 			const attempt = auth;
-			if (!attempt.started && inConnect && command.name === 'auth') {
+			const hello = command.name === 'hello' && redis.condition?.protocol === 3 && command.args[1] === 'AUTH';
+			if (!attempt.started && inConnect && (command.name === 'auth' || hello)) {
 				attempt.started = true;
-				const passwordOnly = command.args.length === 1;
-				const reply = base.call(this, command, stream);
+				const passwordOnly = !Array.isArray(redis.condition.auth);
+				// HELLO AUTH always names a user. Preserve password-only AUTH's
+				// refusal when the default ACL user has no password configured.
+				const passwordCheck = hello && passwordOnly
+					? base.call(this, new Redis.Command('auth', [redis.condition.auth]))
+					: null;
+				const handshakeReply = base.call(this, command, stream);
+				const reply = passwordCheck
+					? Promise.all([passwordCheck, handshakeReply]).then(([ok, handshake]) => String(ok) === 'OK' ? handshake : null)
+					: handshakeReply;
 				reply.then(
-					value => settleAuth(attempt, String(value) === 'OK'),
-					error => settleAuth(attempt, false, passwordOnly && defaultUserHasNoPassword(error))
+					value => settleAuth(attempt, hello ? acceptedHello(value) : String(value) === 'OK'),
+					error => settleAuth(attempt, false, passwordOnly && defaultUserHasNoPassword(error), error)
 				);
 				return reply;
 			}
@@ -194,20 +213,6 @@ function trackHandshake(redis, startQueuedDeadline) {
 		}
 		return base.call(this, command, stream);
 	}
-	redis.resetCommandQueue = function () {
-		const result = reset.apply(this, arguments);
-		inConnect = this.status === 'connect';
-		suppressRetryReset = false;
-		if (auth) rejectWaiting(auth);
-		auth = inConnect && this.condition?.auth
-			? { socket: this.stream, started: false, waiting: new Map(), pipelines: new WeakMap(), rejected: new WeakMap(), ready: false, error: null }
-			: null;
-		if (this.sendCommand !== sendNoting) {
-			base = this.sendCommand;
-			this.sendCommand = sendNoting;
-		}
-		return result;
-	};
 	// setStatus binds `this.emit` when it queues the status event, so the
 	// 'connect' event emitted through this wrapper closes the window before
 	// any listener runs. Other events and later emits use `emit` unchanged.
@@ -234,6 +239,17 @@ function trackHandshake(redis, startQueuedDeadline) {
 			rejectWaiting(failed);
 		}
 		if (status !== 'connect') return setStatus.apply(this, arguments);
+		// ioredis 5 resets the command queue after entering connect, and
+		// ioredis 6 resets it before. Both send the handshake after setStatus.
+		inConnect = true;
+		if (auth) rejectWaiting(auth);
+		auth = this.condition?.auth
+			? { socket: this.stream, started: false, waiting: new Map(), pipelines: new WeakMap(), rejected: new WeakMap(), ready: false, error: null }
+			: null;
+		if (this.sendCommand !== sendNoting) {
+			base = this.sendCommand;
+			this.sendCommand = sendNoting;
+		}
 		const hadOwn = Object.hasOwn(this, 'emit');
 		const emit = this.emit;
 		this.emit = function () {
@@ -484,8 +500,10 @@ export function createRedisClient(options = {}) {
 	const keyPrefix = options.keyPrefix || '';
 	const autoShutdown = options.autoShutdown !== false;
 
-	/** @type {import('ioredis').RedisOptions} */
+	/** @type {import('ioredis').RedisOptions & { protocol?: 2 | 3 }} */
 	const redisOpts = {
+		// Preserve RESP2 command replies and standalone AUTH across driver majors.
+		protocol: 2,
 		autoResendUnfulfilledCommands: false,
 		maxRetriesPerRequest: 1,
 		commandTimeout: 5000,
