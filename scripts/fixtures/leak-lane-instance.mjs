@@ -22,6 +22,7 @@
 // catch it.
 
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createBackendClient } from '../../test/integration/helpers/backend.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createPresence } from '../../src/redis/presence.js';
@@ -45,7 +46,7 @@ client.duplicate = (...args) => {
 	return conn;
 };
 
-const bus = createPubSubBus(client, { channel });
+const bus = createPubSubBus(client, { channel, platformContract: TEST_PLATFORM_CONTRACT });
 const presence = createPresence(client, { ttl: 90 });
 const replay = createReplay(client, { size: 64 });
 const group = createGroup(client, 'room');
