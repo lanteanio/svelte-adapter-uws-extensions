@@ -55,7 +55,7 @@ function recorder() {
 /** Count the fenced publish script calls made through a mock client. */
 function countFencedPublishes(client) {
 	const evalSpy = vi.spyOn(client.redis, 'eval');
-	return () => evalSpy.mock.calls.filter(([script]) => script.includes('-- SMOOTH_PUBLISH_V1')).length;
+	return () => evalSpy.mock.calls.filter(([script]) => /-- SMOOTH_(?:ROUTED_)?PUBLISH/.test(script)).length;
 }
 
 describe('createSmoothCluster relay', () => {
@@ -82,6 +82,12 @@ describe('createSmoothCluster relay', () => {
 
 	it('declares the SmoothCluster ownershipVersion 1 contract', () => {
 		expect(a.ownershipVersion).toBe(1);
+	});
+
+	it('requires valid local room topics and an explicit room list for sharded delivery', () => {
+		expect(() => createSmoothCluster(client, { roomTopics: [''] })).toThrow(/roomTopics/);
+		expect(() => createSmoothCluster(client, { shardedRooms: 'publish' })).toThrow(/roomTopics/);
+		expect(() => createSmoothCluster(client, { roomTopics: [], shardedRooms: 'yes' })).toThrow(/shardedRooms/);
 	});
 
 	it('gives each instance a distinct relay identity', () => {

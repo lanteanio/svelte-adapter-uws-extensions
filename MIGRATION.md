@@ -18,6 +18,14 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Smooth room and inbox channels
+
+For a fleet already using ownership version 1, upgrade the coordinator on every instance with `roomTopics` omitted. Room traffic continues on the legacy `smooth:events` channel. Each upgraded instance listens to its own `smooth:inbox:<id>`, the legacy channel, and the `smooth:room:*` pattern. Existing passive consumers still see all rooms. Give the Redis ACL account `SUBSCRIBE`, `PSUBSCRIBE`, and `PUBLISH` access to these app-prefixed channels before the rollout. Previously deployed owners and requesters continue to exchange acknowledgements and sync replies on the legacy channel.
+
+After upgrading every participant in a room, configure `roomTopics: ['__smooth:arena']` on each instance that hosts that room. Include every logical wire topic whose commands or broadcasts the instance should receive. Its cells use the base topic's channel. Instances that omit the list still receive each ordinary room publication via their wildcard subscription. An empty list creates an inbox-only coordinator.
+
+For Redis 7+ shard routing, first deploy `shardedRooms: 'receive'` and an explicit room list to **every** participant, including passive consumers, of each room the instance will publish to. Grant `SSUBSCRIBE` and `SPUBLISH` on the prefixed `smooth:shard:*` channels. Then switch publishers to `shardedRooms: 'publish'`. Room broadcasts and room-scoped recipient inboxes share the lease's Redis Cluster slot, so a single fenced call preserves base, cell and acknowledgement order. On rollback, return publishers to `'receive'` before removing shard subscriptions. Return room publishers to the default before reintroducing older ownership-version-1 coordinators.
+
 ## Platform capability contracts during activation
 
 **Symptom:** `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, or `createPublishRateAggregator` rejects `activate(platform)` with `TypeError` (`code: 'PLATFORM_ACTIVATION_FAILED'`) before opening its subscriber or `LISTEN` connection when given an incomplete uWS platform, a `createTestServer` platform without `TEST_PLATFORM_CONTRACT`, or an alternate adapter platform without its declared contract.

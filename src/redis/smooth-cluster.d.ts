@@ -11,6 +11,14 @@ export interface SmoothClusterOptions {
 	 * differences between Redis and the instance. Default 10000.
 	 */
 	leaseMs?: number;
+	/**
+	 * Logical wire topics hosted here, such as ['__smooth:arena'] (including
+	 * their cells). Enables room channels. Omit for passive delivery of all
+	 * rooms and legacy-compatible room publishing during a rolling upgrade.
+	 */
+	roomTopics?: string[];
+	/** Enable Redis 7+ shard subscriptions for roomTopics. Stage 'receive' on each room host before selecting 'publish'. */
+	shardedRooms?: 'receive' | 'publish';
 	/** Reject inbound relay envelopes larger than this BEFORE JSON.parse. Default 1048576. */
 	maxEnvelopeBytes?: number;
 	/**

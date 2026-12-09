@@ -45,8 +45,7 @@
  *     A cold-joining client's sync is a correlation-id request the owner
  *     answers with a targeted reply.
  *   - **Broadcasts fan out; acks are targeted.** The owner relays each
- *     update/event/remove once; EVERY instance re-emits it to its own local
- *     subscribers. An ack is relayed to the single instance the commanding
+ *     update/event/remove once for interested instances to re-emit locally. An ack is relayed to the single instance the commanding
  *     client is connected to. Each frame carries the owner's epoch and a
  *     per-topic sequence, so receivers drop frames from a replaced tenure and
  *     redelivered or regressing ones.
@@ -57,8 +56,7 @@
  * forwarded commands are pre-authorized and are not re-checked here - the same
  * peer-trust model the cursor, presence, and document relays use. Defense
  * against a foreign publisher on a shared Redis is the bus validator (pre-parse
- * size cap) plus the app-key-prefixed channel name; the channel itself is the
- * clean `smooth:events` (not `__`-prefixed), so it rides the bus untouched. The
+ * size cap) plus the app-key-prefixed room, inbox and legacy channels. The
  * entity's own wire topic IS `__smooth:`-prefixed, but it travels as a FIELD
  * inside the envelope, so it is validated by shape (`isValidBusTopic`) rather
  * than the envelope-topic gate that would reject a `__`-prefix.
@@ -73,7 +71,7 @@ import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/clust
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
-import { openSubscriber } from '../shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -212,11 +210,23 @@ return 1
  * KEYS[1] = lease key
  * ARGV[1] = expected lease value, ARGV[2] = relay channel, ARGV[3..] = frames
  */
-const SMOOTH_PUBLISH_SCRIPT = `-- SMOOTH_PUBLISH_V1
+function fencedPublishScript(command) {
+	return `-- SMOOTH_PUBLISH_V1
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 for i = 3, #ARGV do
-  redis.call('PUBLISH', ARGV[2], ARGV[i])
+  redis.call('${command}', ARGV[2], ARGV[i])
 end
+return 1
+`;
+}
+const SMOOTH_PUBLISH_SCRIPT = fencedPublishScript('PUBLISH');
+const SMOOTH_SHARD_PUBLISH_SCRIPT = fencedPublishScript('SPUBLISH');
+
+// One tenure can emit base/cell broadcasts and several recipients' replies
+// in the same tick. A single fenced call preserves that order across channels.
+const SMOOTH_ROUTED_PUBLISH_SCRIPT = `-- SMOOTH_ROUTED_PUBLISH
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+for i = 2, #ARGV, 3 do redis.call(ARGV[i], ARGV[i+1], ARGV[i+2]) end
 return 1
 `;
 
@@ -264,6 +274,8 @@ function positive(v, fallback) {
  *   duration while it holds live entities, so the lease only rotates when the
  *   holder goes quiet or dies. A grant guarantees the caller 98% of this; the
  *   rest absorbs clock rate differences between Redis and the instance.
+ * @property {'receive'|'publish'} [shardedRooms] - Stage Redis 7 sharded room reception before enabling sharded publishing.
+ * @property {string[]} [roomTopics] - Local logical wire topics. Configuring this enables per-room publishing.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound relay
  *   envelopes larger than this BEFORE JSON.parse. Defends against a bus-side
  *   DoS on shared-Redis deployments.
@@ -287,6 +299,8 @@ const validateOptions = defineOptions({
 	leaseMs: option.positiveInteger,
 	snapshotTtlMs: option.positiveInteger,
 	maxEnvelopeBytes: option.known,
+	roomTopics: option.stringArray,
+	shardedRooms: option.known,
 	breaker: option.collaborator,
 	onError: option.function
 });
@@ -308,7 +322,35 @@ export function createSmoothCluster(client, options = {}) {
 	const redis = client.redis;
 	const tagRequired = needsClusterTag(client);
 	const channel = client.key('smooth:events');
-	const instanceId = randomBytes(8).toString('hex');
+	// The marker advertises inbox support to other coordinators. Older peers
+	// treat the full id as opaque and reply on the legacy channel.
+	const shardMode = options.shardedRooms;
+	if (shardMode !== undefined && (!options.roomTopics || (shardMode !== 'receive' && shardMode !== 'publish'))) {
+		throw new TypeError("smooth cluster: shardedRooms requires roomTopics and 'receive' or 'publish'");
+	}
+	const instanceId = (shardMode ? 'v2s-' : 'v2-') + randomBytes(8).toString('hex');
+	const inboxPrefix = client.key('smooth:inbox:');
+	const inbox = inboxPrefix + instanceId;
+	const roomPrefix = client.key('smooth:room:');
+	const roomTopics = options.roomTopics ? new Set(options.roomTopics.map(topic => {
+		if (!isValidBusTopic(topic)) throw new TypeError('smooth cluster: roomTopics requires valid wire topics');
+		return leaseTopic(topic);
+	})) : null;
+	const roomPattern = roomPrefix.replace(/[\\*?\[\]]/g, '\\$&') + '*';
+	const roomChannel = topic => roomPrefix + topic;
+	const shardPrefix = client.key('smooth:shard:');
+	const driverPrefix = redis.options?.keyPrefix ?? '';
+	const shardRoom = topic => shardPrefix + 'room:{' + topic + '}';
+	const shardInbox = (topic, id) => shardPrefix + 'inbox:{' + topic + '}:' + id;
+	const shardPublishing = shardMode === 'publish';
+	function destination(topic, to) {
+		if (to !== undefined) {
+			if (shardPublishing && /^v2s-[0-9a-f]{16}$/.test(to)) return shardInbox(topic, to);
+			return /^v2s?-[0-9a-f]{16}$/.test(to) ? inboxPrefix + to : channel;
+		}
+		if (shardPublishing) return shardRoom(topic);
+		return roomTopics ? roomChannel(topic) : channel;
+	}
 	const leaseMs = positive(options.leaseMs, 10000);
 	// The duration a grant guarantees to the caller. Redis starts the PX clock
 	// when it executes the call, after the caller started its own, so the lease
@@ -378,7 +420,7 @@ export function createSmoothCluster(client, options = {}) {
 	// epoch changes, so while a call is in flight everything queued behind it
 	// goes out in the next call rather than one call per turn. An idle lane
 	// starts at the end of the turn, so one turn's frames share a call.
-	/** @typedef {{ topic: string, epoch: string, expected: string, frames: string[], bytes: number }} FencedBatch */
+	/** @typedef {{ topic: string, epoch: string, expected: string, frames: string[], channel: string, destinations: string[] | null, bytes: number }} FencedBatch */
 	/** @typedef {{ busy: boolean, scheduled: boolean, waiting: FencedBatch[] }} FencedLane */
 	/** @type {Map<string, FencedLane>} */
 	const fencedLanes = new Map();
@@ -576,10 +618,13 @@ export function createSmoothCluster(client, options = {}) {
 					failed(err);
 				} : failed;
 				try {
-					Promise.resolve(t.publish(channel, msg)).then(publishSucceeded, rejected);
+					const result = shardPublishing
+						? t.spublish(shardRoom(leaseTopicOf(obj.t)), msg)
+						: t.publish(destination(leaseTopicOf(obj.t)), msg);
+					Promise.resolve(result).then(publishSucceeded, rejected);
 				} catch (err) { rejected(err); }
 			};
-			if (onCluster) resolvePubTarget().then(send, failed);
+			if (onCluster && !shardPublishing) resolvePubTarget().then(send, failed);
 			else send(redis);
 		});
 	}
@@ -622,7 +667,7 @@ export function createSmoothCluster(client, options = {}) {
 	 * @param {string} method
 	 * @param {string} wireTopic
 	 * @param {unknown} epoch
-	 * @param {object} obj
+	 * @param {{ to?: string, [key: string]: any }} obj
 	 */
 	function publishFenced(method, wireTopic, epoch, obj) {
 		if (destroyed) return;
@@ -632,8 +677,9 @@ export function createSmoothCluster(client, options = {}) {
 		}
 		const msg = JSON.stringify(obj);
 		if (!validator.acceptRaw(msg)) return;
-		const bytes = Buffer.byteLength(msg);
 		const topic = leaseTopicOf(wireTopic);
+		const target = destination(topic, obj.to);
+		const bytes = Buffer.byteLength(msg) + (target === channel ? 0 : Buffer.byteLength(target));
 		let lane = fencedLanes.get(topic);
 		if (lane === undefined) {
 			lane = { busy: false, scheduled: false, waiting: [] };
@@ -650,9 +696,11 @@ export function createSmoothCluster(client, options = {}) {
 				fencedTotalBytes -= dropped.bytes;
 				reportBacklog();
 			}
-			batch = { topic, epoch, expected: epoch + ' ' + instanceId, frames: [], bytes: 0 };
+			batch = { topic, epoch, expected: epoch + ' ' + instanceId, frames: [], channel: target, destinations: null, bytes: 0 };
 			lane.waiting.push(batch);
 		}
+		if (target !== batch.channel && !batch.destinations) batch.destinations = Array(batch.frames.length).fill(batch.channel);
+		if (batch.destinations) batch.destinations.push(target);
 		batch.frames.push(msg);
 		batch.bytes += bytes;
 		fencedTotalBytes += bytes;
@@ -708,7 +756,19 @@ export function createSmoothCluster(client, options = {}) {
 			// A refused fence (another tenure is live) is a healthy Redis reply.
 			let pending;
 			try {
-				pending = evalCached(redis, SMOOTH_PUBLISH_SCRIPT, 1, leaseKey(batch.topic), batch.expected, channel, ...batch.frames);
+				if (batch.destinations) {
+					const args = [];
+					for (let i = 0; i < batch.frames.length; i++) {
+						const target = batch.destinations[i];
+						const shard = shardPublishing && target.startsWith(shardPrefix);
+						args.push(shard ? 'SPUBLISH' : 'PUBLISH', shard ? driverPrefix + target : target, batch.frames[i]);
+					}
+					pending = evalCached(redis, SMOOTH_ROUTED_PUBLISH_SCRIPT, 1, leaseKey(batch.topic), batch.expected, ...args);
+				} else {
+					const shard = shardPublishing && batch.channel.startsWith(shardPrefix);
+					pending = evalCached(redis, shard ? SMOOTH_SHARD_PUBLISH_SCRIPT : SMOOTH_PUBLISH_SCRIPT, 1, leaseKey(batch.topic),
+						batch.expected, shard ? driverPrefix + batch.channel : batch.channel, ...batch.frames);
+				}
 			} catch (err) { failed(err); done(); return; }
 			Promise.resolve(pending).then(() => { if (publishSucceeded) publishSucceeded(); done(); }, (err) => { failed(err); done(); });
 		}, done);
@@ -718,11 +778,14 @@ export function createSmoothCluster(client, options = {}) {
 	function ensureSubscriber() {
 		subscriberRequired = true;
 		if (subscriber || destroyed) return;
-		const sub = openSubscriber(client, 'smooth-cluster');
+		const sub = shardMode && onCluster
+			? guardSubscriber(client.duplicate({ enableReadyCheck: false, shardedSubscribers: true }), 'smooth-cluster')
+			: openSubscriber(client, 'smooth-cluster');
 		subscriber = sub;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER, { error: err }));
-		sub.on('message', (ch, message) => {
-			if (ch !== channel) return;
+		const receive = (ch, message) => {
+			if (destroyed || subscriber !== sub) return;
+			if (ch !== channel && ch !== inbox && !ch.startsWith(roomPrefix) && !(shardMode && ch.startsWith(shardPrefix))) return;
 			if (!validator.acceptRaw(message)) return; // size cap before parse
 			let parsed;
 			try { parsed = JSON.parse(message); } catch { return; }
@@ -734,6 +797,12 @@ export function createSmoothCluster(client, options = {}) {
 			// its shape directly - it must NOT go through the validator's
 			// envelope-topic gate, which rejects the `__` prefix.
 			if (typeof kind !== 'string' || !isValidBusTopic(topic)) return;
+			const targeted = kind === KIND_ACK || kind === KIND_SYNC_REPLY;
+			if (!targeted) {
+				const base = leaseTopicOf(topic);
+				if (roomTopics && !roomTopics.has(base)) return;
+				if (ch !== channel && ch !== roomChannel(base) && (!shardMode || ch !== shardRoom(base))) return;
+			} else if (ch !== inbox && ch !== channel && (!shardMode || ch !== shardInbox(leaseTopicOf(topic), instanceId))) return;
 			if (kind === KIND_COMMAND) {
 				if (handlers.onCommand && typeof parsed.id === 'string' && Array.isArray(parsed.b)) {
 					handlers.onCommand(topic, parsed.id, parsed.o, parsed.b);
@@ -773,8 +842,27 @@ export function createSmoothCluster(client, options = {}) {
 					handlers.onShoot(topic, parsed.id, parsed.o, parsed.p);
 				}
 			}
+		};
+		sub.on('message', receive);
+		if (shardMode) sub.on('smessage', (ch, message) => {
+			if (ch.startsWith(driverPrefix)) receive(ch.slice(driverPrefix.length), message);
 		});
-		subscriberReady = sub.subscribe(channel).then(() => { subscribeFailing = false; return null; }, (err) => {
+		if (!roomTopics) sub.on('pmessage', (_pattern, ch, message) => receive(ch, message));
+		async function subscribeChannels() {
+			await sub.subscribe(channel, inbox);
+			if (!roomTopics) return sub.psubscribe(roomPattern);
+			const topics = [...roomTopics];
+			for (let i = 0; i < topics.length && subscriber === sub; i += 32) {
+				const group = topics.slice(i, i + 32);
+				await sub.subscribe(...group.map(roomChannel));
+				if (shardMode) {
+					// One slot per command. Cells, base events and the recipient's
+					// replies arrive on the same connection in fenced script order.
+					await Promise.all(group.map(topic => sub.ssubscribe(shardRoom(topic), shardInbox(topic, instanceId))));
+				}
+			}
+		}
+		subscriberReady = subscribeChannels().then(() => { subscribeFailing = false; return null; }, (err) => {
 			// Failed subscribe: tear down so the next relay re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
@@ -973,6 +1061,13 @@ export function createSmoothCluster(client, options = {}) {
 		async acquireOwner(wireTopic, heldEpoch) {
 			if (destroyed) return null;
 			const topic = leaseTopicOf(wireTopic);
+			if (roomTopics && !roomTopics.has(topic)) return null;
+			if (roomTopics && subscriberRequired) {
+				ensureSubscriber();
+				const failure = await subscriberReady;
+				if (failure) throw failure.error;
+				if (destroyed) return null;
+			}
 			const started = monotonicNow();
 			const explicit = heldEpoch !== undefined;
 			const keep = explicit ? (isEpoch(heldEpoch) ? heldEpoch : '') : heldTenureEpoch(topic, started);

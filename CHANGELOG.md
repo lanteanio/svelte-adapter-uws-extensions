@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Redis smooth coordinators route acknowledgements and sync replies to recipient inboxes. Hosts can configure room channels and Redis 7+ shard routing. See the [smooth channel rollout](MIGRATION.md#smooth-room-and-inbox-channels).
+
 - `postgresReadiness(client, components)` now rejects when a selected store's last observed status is failed (for example after `recheck()` detects schema drift), rather than treating the latched `ready()` result as healthy.
 - Generate CI coverage from a dated Node, client and service support table, including real-server capability checks and scheduled version combinations. Each unpinned Node lane checks for the latest patch, and the matrix guard verifies the PostgreSQL line and image paired with each PgBouncer job.
 - The optional PostgreSQL client requires `pg` 8.0.3 or later in the 8.x series. This is the first 8.x patch that opens a connection on the supported Node versions.

@@ -109,6 +109,64 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		});
 	}
 
+	it.each([undefined, 'publish'])('routes room and inbox frames in fence order with shard mode %s', async (shardedRooms) => {
+		const room = '__smooth:routed';
+		const a = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms }));
+		const b = track(createSmoothCluster(client, { roomTopics: [room], shardedRooms: shardedRooms && 'receive' }));
+		const rawFrames = [];
+		const observingClient = {
+			...client,
+			duplicate(options) {
+				const sub = client.duplicate(options);
+				for (const event of ['message', 'smessage']) sub.on(event, (_ch, raw) => rawFrames.push(JSON.parse(raw)));
+				return sub;
+			}
+		};
+		const other = track(createSmoothCluster(observingClient, { roomTopics: ['__smooth:other'], shardedRooms }));
+		const passive = track(createSmoothCluster(client));
+		const frames = [];
+		const unrelated = recorder(other);
+		const passiveEvents = recorder(passive);
+		const owner = recorder(a);
+		b.onMessage({
+			onSync: () => frames.push('ready'),
+			onBroadcast: (_topic, _event, _data, _exclude, seq) => frames.push(seq),
+			onAck: () => frames.push('ack')
+		});
+		await waitFor(() => {
+			a.requestSync(room, 'first', a.instanceId, 'open');
+			b.requestSync(room, 'second', b.instanceId, 'open');
+			return owner.syncs.length && frames.length;
+		}, 6000);
+		expect(await other.acquireOwner(room)).toBeNull();
+		const { epoch } = await a.acquireOwner(room);
+		a.relayBroadcast(room, 'update', {}, undefined, 1, epoch);
+		a.relayAck(room, 'second', b.instanceId, {}, epoch);
+		a.relayBroadcast('__smoothcell:routed#0,0', 'update', {}, undefined, 2, epoch);
+		await waitFor(() => frames.includes(2));
+		expect(frames.filter(frame => frame !== 'ready')).toEqual([1, 'ack', 2]);
+		await waitFor(() => {
+			a.requestSync('__smooth:other', 'marker', a.instanceId, 'after');
+			return unrelated.syncs.length;
+		});
+		expect(rawFrames.some(frame => frame.t === room || frame.t === '__smoothcell:routed#0,0')).toBe(false);
+		expect(unrelated.broadcasts).toEqual([]);
+		expect(unrelated.acks).toEqual([]);
+		expect(passiveEvents.acks).toEqual([]);
+		if (!shardedRooms) {
+			await waitFor(() => passiveEvents.broadcasts.length === 2);
+			// A pre-upgrade requester still knows only the global channel.
+			const legacy = client.duplicate({ enableReadyCheck: false });
+			try {
+				const legacyFrames = [];
+				legacy.on('message', (_channel, raw) => legacyFrames.push(JSON.parse(raw)));
+				await legacy.subscribe(client.key('smooth:events'));
+				a.relayAck(room, 'old', '0123456789abcdef', {}, epoch);
+				await waitFor(() => legacyFrames.some(frame => frame.to === '0123456789abcdef'));
+			} finally { await legacy.quit(); }
+		}
+	});
+
 	it('forwards a command batch across connections, echo-suppressing the sender', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
