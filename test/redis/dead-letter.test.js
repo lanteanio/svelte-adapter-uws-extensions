@@ -17,6 +17,22 @@ const rec = (over = {}) => ({
 	...over
 });
 
+// Seed the record hash and order set as an older writer would. One public
+// add then builds current tenant accounting before the bulk erasure runs.
+async function seedPurgeRecords(client, store, total) {
+	const records = [];
+	const order = [];
+	for (let id = 1; id < total; id++) {
+		const row = rec({ data: { author: 'u1', n: id }, failedAt: 100 + id });
+		records.push(String(id), JSON.stringify(row));
+		order.push(row.failedAt, String(id));
+	}
+	await client.redis.hset(client.key('dlq:recs:{dlq}'), ...records);
+	await client.redis.zadd(client.key('dlq:order:{dlq}'), ...order);
+	await client.redis.set(client.key('dlq:seq:{dlq}'), String(total - 1));
+	await store.add(rec({ data: { author: 'u1', n: total }, failedAt: 100 + total }));
+}
+
 describe('redis dead-letter store', () => {
 	let client;
 	let store;
@@ -706,9 +722,7 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 		});
 		try {
 			const total = 1100;
-			for (let i = 0; i < total; i++) {
-				await store.add(rec({ data: { author: 'u1', n: i }, failedAt: 100 + i }));
-			}
+			await seedPurgeRecords(client, store, total);
 			expect(await store.count()).toBe(total);
 
 			const batchSizes = [];
@@ -737,9 +751,7 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 		});
 		try {
 			const total = 600;
-			for (let i = 0; i < total; i++) {
-				await store.add(rec({ data: { author: 'u1', n: i }, failedAt: 100 + i }));
-			}
+			await seedPurgeRecords(client, store, total);
 
 			const origEval = client.redis.eval.bind(client.redis);
 			let dropCalls = 0;
