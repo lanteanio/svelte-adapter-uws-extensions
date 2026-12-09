@@ -24,6 +24,7 @@ import { parseRedisVersion } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { isCluster } from '../shared/cluster.js';
+import { ConnectionError } from '../shared/errors.js';
 import { defineOptions, option } from '../shared/options.js';
 
 const SHEBANG_RE = /^#!lua\s+name=(\S+)/;
@@ -34,7 +35,9 @@ const SHEBANG_RE = /^#!lua\s+name=(\S+)/;
 // commands fan across all masters; on a standalone Redis this is the one client.
 function functionTargets(client) {
 	const redis = client.redis;
-	return isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
+	const nodes = isCluster(redis) ? /** @type {any} */ (redis).nodes('master') : [redis];
+	if (nodes.length === 0) throw new ConnectionError('redis', 'cluster has no known masters for function library management');
+	return nodes;
 }
 
 /**
@@ -98,6 +101,37 @@ export function createFunctionLibrary(client, code, options = {}) {
 	const mErrors = m?.counter('redis_function_errors_total', 'FCALL errors', ['library', 'function']);
 
 	let versionChecked = false;
+	let installed = false, restoration;
+	let management = Promise.resolve();
+	// Serialize administration on this handle. A delete must complete after
+	// any already-started restoration, including its slowest master.
+	function manage(fn) {
+		const pending = management.then(fn);
+		management = pending.catch(() => {});
+		return pending;
+	}
+	async function onMasters(fn) {
+		const results = await Promise.allSettled(functionTargets(client).map(fn));
+		const failed = results.find(result => result.status === 'rejected');
+		if (failed) throw failed.reason;
+		return results;
+	}
+	function restoreMissing() {
+		if (!installed) return;
+		restoration ??= manage(async () => {
+			if (!installed) return;
+			const restored = await onMasters(async node => {
+				try { await node.function('LOAD', code); return true; }
+				catch (error) {
+					// Another master or deployment can already hold newer code.
+					if (/^ERR Library (?:'.*' )?already exists[.]?$/.test(error?.message)) return false;
+					throw error;
+				}
+			});
+			if (restored.some(result => result.value === true)) mLoads?.inc({ library: name });
+		}).finally(() => { restoration = undefined; });
+		return restoration;
+	}
 
 	async function ensureVersion() {
 		if (versionChecked) return;
@@ -126,12 +160,13 @@ export function createFunctionLibrary(client, code, options = {}) {
 	return {
 		get name() { return name; },
 
-		async load() {
-			await ensureVersion();
-			await withBreaker(b, () => Promise.all(
-				functionTargets(client).map((node) => node.function('LOAD', 'REPLACE', code))
-			));
-			mLoads?.inc({ library: name });
+		load() {
+			return manage(async () => {
+				await ensureVersion();
+				await withBreaker(b, () => onMasters(node => node.function('LOAD', 'REPLACE', code)));
+				installed = true;
+				mLoads?.inc({ library: name });
+			});
 		},
 
 		async call(funcName, opts = {}) {
@@ -146,7 +181,17 @@ export function createFunctionLibrary(client, code, options = {}) {
 
 			let result;
 			try {
-				result = await withBreaker(b, () => client.redis.fcall(funcName, keys.length, ...keys, ...args));
+				result = await withBreaker(b, async () => {
+					try { return await client.redis.fcall(funcName, keys.length, ...keys, ...args); }
+					catch (error) {
+						if (error?.message === 'ERR Function not found' || error?.message === 'ERR Function not found: ' + funcName) {
+							await restoreMissing();
+						}
+						// A function can return this error after writing. Preserve the
+						// original failure and never automatically replay FCALL.
+						throw error;
+					}
+				});
 			} catch (err) {
 				mErrors?.inc({ library: name, function: funcName });
 				throw err;
@@ -155,10 +200,11 @@ export function createFunctionLibrary(client, code, options = {}) {
 			return result;
 		},
 
-		async delete() {
-			await withBreaker(b, () => Promise.all(
-				functionTargets(client).map((node) => node.function('DELETE', name))
-			));
+		delete() {
+			return manage(async () => {
+				installed = false;
+				await withBreaker(b, () => onMasters(node => node.function('DELETE', name)));
+			});
 		}
 	};
 }

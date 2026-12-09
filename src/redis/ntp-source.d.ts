@@ -10,7 +10,7 @@
  * Injectable wire: send one request datagram and resolve with a reply from the
  * configured peer. A canned reply must copy request bytes 40..47 into its
  * originate timestamp (bytes 24..31). Implementations own their timeout/error
- * cleanup; the default transport uses one connected IPv4 UDP socket per read.
+ * cleanup; the default transport uses one connected IPv4 or IPv6 UDP socket per read.
  */
 export interface NtpTransport {
 	request(packet: Buffer, host: string, port: number, timeoutMs: number): Promise<Buffer>;

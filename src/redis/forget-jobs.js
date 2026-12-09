@@ -1,4 +1,5 @@
 /** Durable erasure jobs with server-clock leases and cancellation fences. */
+import { withBreaker } from '../shared/breaker.js';
 import { needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -11,7 +12,7 @@ import { FORGET_JOBS_SCRIPT } from './forget-jobs/lua.js';
 const validateOptions = defineOptions({
 	factory: 'createForgetJobStore', label: 'redis forget job store',
 	types: 'RedisForgetJobStoreOptions in redis/forget-jobs.d.ts'
-}, { max: option.known });
+}, { max: option.known, breaker: option.collaborator });
 const statuses = new Set(['pending', 'failed', 'exhausted', 'completed', 'abandoned']);
 const active = new Set();
 function shutdown() { for (const store of [...active]) store.destroy(); }
@@ -43,7 +44,7 @@ function publicJob(job) {
 /**
  * Create a durable store with the shared erasure job interface.
  * @param {import('./index.js').RedisClient} client
- * @param {{ max?: number }} [options]
+ * @param {{ max?: number, breaker?: import('../shared/breaker.js').CircuitBreaker }} [options]
  */
 export function createForgetJobStore(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
@@ -57,18 +58,23 @@ export function createForgetJobStore(client, options = {}) {
 		.map(name => client.key('forget:{jobs}:' + name));
 	let destroyed = false, maintaining = false;
 	async function run(operation, request = {}) {
-		if (destroyed) throw new Error('forget job store: destroyed');
-		let raw;
-		try {
-			raw = await evalCached(redis, FORGET_JOBS_SCRIPT, keys.length, ...keys, operation, JSON.stringify(request), max);
-		} catch (error) {
-			rethrowWithoutCommandData(error);
+		let retireThrough;
+		for (;;) {
+			if (destroyed) throw new Error('forget job store: destroyed');
+			let raw;
+			try {
+				raw = await evalCached(redis, FORGET_JOBS_SCRIPT,
+					keys.length, ...keys, operation, JSON.stringify(request), max, retireThrough ?? '');
+			} catch (error) {
+				rethrowWithoutCommandData(error);
+			}
+			const reply = JSON.parse(raw);
+			for (const reference of array(reply.evicted)) {
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_EVICTED, { attributes: { job: decode(reference) } });
+			}
+			retireThrough = reply.retireThrough;
+			if (retireThrough === undefined) return reply.value;
 		}
-		const reply = JSON.parse(raw);
-		for (const reference of array(reply.evicted)) {
-			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_EVICTED, { attributes: { job: decode(reference) } });
-		}
-		return reply.value;
 	}
 	const store = {
 		async begin(intent) {
@@ -94,7 +100,10 @@ export function createForgetJobStore(client, options = {}) {
 				retryAfterMs: Number(outcome.retryAfterMs) || 0, exhausted: outcome.exhausted === true });
 		},
 		abandon(request) { return run('abandon', requestIdentity(request, true)); },
-		async get(request) { return publicJob(await run('get', { id: encode(request.id) })); },
+		async get(request) {
+			if (typeof request?.id !== 'string') throw new TypeError('redis forget job store: invalid job id');
+			return publicJob(await run('get', { id: encode(request.id) }));
+		},
 		async list(filter = {}) {
 			const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 100;
 			return array(await run('list', { status: statuses.has(filter.status) ? filter.status : null, limit })).map(publicJob);
@@ -115,7 +124,7 @@ export function createForgetJobStore(client, options = {}) {
 	const timer = setIntervalTimer(async () => {
 		if (destroyed || maintaining) return;
 		maintaining = true;
-		try { await run('maintain'); }
+		try { await withBreaker(options.breaker, () => run('maintain')); }
 		catch {
 			if (!destroyed) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.FORGET_JOB_MAINTENANCE);
 		} finally { maintaining = false; }

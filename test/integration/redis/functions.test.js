@@ -93,6 +93,14 @@ describeIntegration('redis function library (integration)', () => {
 			expect(names).toContain(LIB_NAME);
 		});
 
+		it('restores a lost library for the next call without replaying the rejected operation', async () => {
+			const lib = createFunctionLibrary(client, SAMPLE_LIB);
+			await lib.load();
+			await deleteLib(client, LIB_NAME);
+			await expect(lib.call('inttest_echo', { args: ['lost'] })).rejects.toThrow('Function not found');
+			expect(await lib.call('inttest_echo', { args: ['restored'] })).toBe('restored');
+		});
+
 		it('REPLACE makes load() idempotent across code revisions', async () => {
 			const lib1 = createFunctionLibrary(client, SAMPLE_LIB);
 			await lib1.load();

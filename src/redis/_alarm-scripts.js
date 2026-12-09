@@ -236,16 +236,7 @@ if operation == 'requeue' then
   if not at or at ~= at or at == math.huge or at == -math.huge then
     fail('redis alarm store: at must be finite')
   end
-  local payload = record.payload
-  if payload ~= '' then
-    local ok, decoded = pcall(cjson.decode, payload)
-    if ok and type(decoded) == 'table' then
-      local meta = decoded.meta
-      if meta == nil then meta = cjson.null end
-      payload = '{"at":' .. ARGV[5] .. ',"meta":' .. cjson.encode(meta) .. '}'
-    end
-    redis.call('HSET', KEYS[2], row.topic, payload)
-  end
+  redis.call('HSET', KEYS[2], row.topic, ARGV[8])
   redis.call('ZADD', KEYS[1], ARGV[5], row.topic)
   redis.call('HSET', KEYS[5], row.topic, generation)
   redis.call('HSET', KEYS[6], row.topic, generation .. ':' .. ARGV[6])

@@ -1,7 +1,10 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { redisNowMs, waitRedisMs } from '../helpers/backend-clock.js';
 import { createForgetJobStore } from '../../../src/redis/forget-jobs.js';
+import { evalCachedName } from '../../../src/shared/eval-cached.js';
+import { FORGET_JOBS_SCRIPT } from '../../../src/redis/forget-jobs/lua.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 
 const intent = (id, extra = {}) => ({ id, runId: 'run:' + id, leaseMs: 60000, userId: 'user', userIdHash: 'audit', tenantId: 'tenant', cascade: { crdt: ['notes'] }, shared: ['store', 'deadLetter'], ...extra });
@@ -27,8 +30,26 @@ describe('durable Redis erasure jobs', () => {
 		await expect(store.begin(intent('job'))).rejects.toThrow('the job already exists');
 	});
 
+	it('checks the maintenance breaker before issuing an idle Redis command', async () => {
+		let tick;
+		setRuntimeEnv({ timers: { setInterval(fn) { tick = fn; return { unref() {} }; }, clearInterval() {} } });
+		const breaker = { guard: vi.fn(() => { throw new Error('cooldown'); }), success: vi.fn(), failure: vi.fn() };
+		const store = make({ breaker });
+		const commands = vi.spyOn(client.redis, evalCachedName(client.redis, FORGET_JOBS_SCRIPT));
+		try {
+			await tick();
+			expect(breaker.guard).toHaveBeenCalledOnce();
+			expect(commands).not.toHaveBeenCalled();
+			breaker.guard.mockImplementation(() => {});
+			await tick();
+			expect(commands).toHaveBeenCalledOnce();
+			expect(breaker.success).toHaveBeenCalledOnce();
+		} finally { commands.mockRestore(); store.destroy(); resetRuntimeEnv(); }
+	});
+
 	it('validates creation and replacement inputs before changing a durable job', async () => {
 		const store = make({ max: 1 });
+		await expect(store.get({ id: 1 })).rejects.toThrow(TypeError);
 		await store.begin(intent('old'));
 		await store.complete({ id: 'old', runId: 'run:old', rowsAffected: 1 });
 		for (const invalid of [{ leaseMs: Infinity }, { runId: null }, { userIdHash: undefined }, { cascade: undefined }]) {
@@ -184,7 +205,11 @@ describe('durable Redis erasure jobs', () => {
 		await Promise.all(ids.map(id => store.begin(intent(id, { leaseMs: 1 }))));
 		await Promise.all(ids.map(id => store.abandon({ id })));
 		await waitRedisMs(client, 10);
-		expect(await store.due({ limit: 0 })).toEqual([]);
+		const calls = vi.spyOn(client.redis, evalCachedName(client.redis, FORGET_JOBS_SCRIPT));
+		try {
+			expect(await store.due({ limit: 0 })).toEqual([]);
+			expect(calls).toHaveBeenCalledTimes(3);
+		} finally { calls.mockRestore(); }
 		expect(await client.redis.zcard(client.key('forget:{jobs}:created:pending'))).toBe(0);
 		expect(await client.redis.zcard(client.key('forget:{jobs}:created:abandoned'))).toBe(ids.length);
 		await store.begin(intent('selective'));

@@ -30,7 +30,8 @@ export interface FunctionLibrary {
 	/**
 	 * Invoke a registered function via `FCALL <funcName> <numkeys> <keys...> <args...>`.
 	 * Note: FCALL keys on function name, not library name - function
-	 * names are global across the server.
+	 * names are global across the server. After a successful load(), a missing-function
+	 * error restores missing libraries for subsequent calls. The failed call is never replayed.
 	 */
 	call(funcName: string, opts?: FunctionCallOptions): Promise<unknown>;
 

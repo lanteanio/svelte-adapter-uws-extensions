@@ -52,7 +52,7 @@ describe('redis ordered alarm generations (integration)', { retry: 0 }, () => {
 		expect((await storeB.executions({ after: page.next })).items.map(item => item.topic)).toEqual(['a\0b', 'ab', accented]);
 	});
 	it('a requeued schedule keeps fractional deadlines and unusual metadata exactly', async () => {
-		const meta = { alarmId: 'a/"b"\\c', path: 'x/y', tenantId: null };
+		const meta = { alarmId: 'a/"b"\\c', path: 'x/y', tenantId: null, nested: [[], {}, { precise: 1.2345678901234567 }] };
 		const generation = await storeA.nextGeneration('exact');
 		await storeA.set('exact', 1.25, meta, generation);
 		await storeA.claim('exact', generation);

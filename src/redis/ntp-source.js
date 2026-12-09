@@ -21,6 +21,8 @@
  */
 
 import dgram from 'node:dgram';
+import dns from 'node:dns';
+import { isIP } from 'node:net';
 import { setTimer, clearTimer, wallEpoch, randomBytes } from '../shared/runtime.js';
 import { defineOptions, option, timerCeiling } from '../shared/options.js';
 
@@ -70,7 +72,7 @@ function clientPacket() {
  * @property {(packet: Buffer, host: string, port: number, timeoutMs: number) => Promise<Buffer>} request -
  *   Send one request datagram and resolve with a reply from that peer (or
  *   reject on error/timeout). Reply bytes 24..31 must echo request bytes 40..47.
- *   The default transport opens a fresh connected IPv4 UDP socket per read and
+ *   The default transport opens a fresh connected IPv4 or IPv6 UDP socket per read and
  *   closes it when settled; a custom transport owns its peer/timeout cleanup.
  */
 
@@ -94,7 +96,7 @@ function createDgramTransport() {
 	return {
 		request(packet, host, port, timeoutMs) {
 			return new Promise((resolve, reject) => {
-				const socket = dgram.createSocket('udp4');
+				let socket;
 				let timer = null;
 				let settled = false, peer;
 				const transmit = Buffer.from(packet.subarray(40, 48));
@@ -102,28 +104,44 @@ function createDgramTransport() {
 					if (settled) return;
 					settled = true;
 					if (timer) { clearTimer(timer); timer = null; }
-					try { socket.close(); } catch { /* already closed */ }
+					try { socket?.close(); } catch { /* already closed */ }
 					fn(arg);
 				};
 				timer = setTimer(() => settle(reject, new Error(`ntp: no reply from ${host}:${port} within ${timeoutMs}ms`)), timeoutMs);
-				socket.on('error', (err) => settle(reject, err));
-				socket.on('message', (msg, rinfo) => {
-					if (settled || !peer || rinfo.address !== peer.address || rinfo.port !== peer.port) return;
-					if (msg.length < 48 || !msg.subarray(24, 32).equals(transmit)) return;
-					settle(resolve, msg);
-				});
-				try {
-					// Connected UDP fixes the resolved destination for this request and
-					// filters other peers in the kernel; retain the explicit tuple check.
-					socket.connect(port, host, (err) => {
-						if (settled) return;
-						if (err) { settle(reject, err); return; }
-						try {
-							peer = socket.remoteAddress();
-							socket.send(packet, (error) => { if (error) settle(reject, error); });
-						} catch (error) { settle(reject, error); }
+				timer?.unref?.();
+				function connect(address, family) {
+					if (settled) return;
+					try { socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4'); }
+					catch (error) { settle(reject, error); return; }
+					socket.on('error', (err) => settle(reject, err));
+					socket.on('message', (msg, rinfo) => {
+						if (settled || !peer || rinfo.address !== peer.address || rinfo.port !== peer.port) return;
+						if (msg.length < 48 || !msg.subarray(24, 32).equals(transmit)) return;
+						settle(resolve, msg);
 					});
-				} catch (error) { settle(reject, error); }
+					try {
+						// Connected UDP fixes the resolved destination for this request and
+						// filters other peers in the kernel; retain the explicit tuple check.
+						socket.connect(port, address, (err) => {
+							if (settled) return;
+							if (err) { settle(reject, err); return; }
+							try {
+								peer = socket.remoteAddress();
+								socket.send(packet, (error) => { if (error) settle(reject, error); });
+							} catch (error) { settle(reject, error); }
+						});
+					} catch (error) { settle(reject, error); }
+				}
+				const family = isIP(host);
+				if (family) connect(host, family);
+				else {
+					// Prefer IPv4 for dual-stack names and admit IPv6-only names.
+					// The same deadline covers DNS, connection and the reply.
+					dns.lookup(host, { order: 'ipv4first' }, (error, address, resolvedFamily) => {
+						if (error) settle(reject, error);
+						else connect(address, resolvedFamily);
+					});
+				}
 			});
 		}
 	};

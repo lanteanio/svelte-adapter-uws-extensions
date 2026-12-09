@@ -98,15 +98,16 @@ end
 -- Cancellation retirement is independent of the requested job, status or
 -- result limit. An expired lease still belongs to its cancelled run.
 if op == 'claim' or op == 'due' then
-	repeat
-		local batch = redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now, 'LIMIT', 0, 100)
-		for _, id in ipairs(batch) do
-			local j = load(id)
-			if not j or not j.cancelRequested or finished(j) then redis.call('ZREM', KEYS[5], id)
-			elseif leased(j) then redis.call('ZADD', KEYS[5], j.leaseUntil, id)
-			else abandon(j) end
-		end
-	until #batch < 100
+	local cutoff = tonumber(ARGV[4]) or now
+	local batch = redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', cutoff, 'LIMIT', 0, 100)
+	for _, id in ipairs(batch) do
+		local j = load(id)
+		if not j or not j.cancelRequested or finished(j) then redis.call('ZREM', KEYS[5], id)
+		elseif j.leaseUntil > cutoff then redis.call('ZADD', KEYS[5], j.leaseUntil, id)
+		else abandon(j) end
+	end
+	-- Resume on another round trip before executing the foreground operation.
+	if #batch == 100 then return cjson.encode({retireThrough=cutoff, evicted=evicted}) end
 end
 
 if op == 'begin' then

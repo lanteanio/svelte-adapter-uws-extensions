@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createFunctionLibrary } from '../../src/redis/functions.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
@@ -161,6 +161,33 @@ describe('redis function library', () => {
 			await lib.load();
 			await expect(lib.call('cleanup')).rejects.toThrow('Lua error');
 		});
+	});
+
+	it('fails administration when cluster discovery has no masters', async () => {
+		client.redis.nodes = () => [];
+		const lib = createFunctionLibrary(client, SAMPLE_LIB);
+		await expect(lib.load()).rejects.toThrow('no known masters');
+		await expect(lib.delete()).rejects.toThrow('no known masters');
+	});
+	it('restores a lost library after a failed call and leaves intentional deletion in place', async () => {
+		const lib = createFunctionLibrary(client, SAMPLE_LIB);
+		await lib.load();
+		await client.redis.function('DELETE', lib.name);
+		await expect(lib.call('cleanup')).rejects.toThrow('Function not found');
+		expect(client._functionLibraries.get(lib.name)).toBe(SAMPLE_LIB);
+		await lib.delete();
+		await expect(lib.call('cleanup')).rejects.toThrow('Function not found');
+		expect(client._functionLibraries.has(lib.name)).toBe(false);
+	});
+	it('preserves a newer library and never replays an ambiguous function error', async () => {
+		const lib = createFunctionLibrary(client, SAMPLE_LIB);
+		await lib.load();
+		const updated = SAMPLE_LIB.replace('return 0', 'return 1');
+		await createFunctionLibrary(client, updated).load();
+		const fcall = vi.spyOn(client.redis, 'fcall').mockRejectedValue(new Error('ERR Function not found'));
+		await expect(lib.call('cleanup')).rejects.toThrow('Function not found');
+		expect(fcall).toHaveBeenCalledOnce();
+		expect(client._functionLibraries.get(lib.name)).toBe(updated);
 	});
 
 	describe('delete', () => {

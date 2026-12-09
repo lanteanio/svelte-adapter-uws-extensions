@@ -33,12 +33,12 @@ afterEach(async () => {
 	if (errors.length) throw new AggregateError(errors, 'Loopback NTP responder failed');
 });
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function server(onRequest) {
+async function server(onRequest, address = '127.0.0.1') {
 	creatingServer = true;
 	let socket;
-	try { socket = dgram.createSocket('udp4'); } finally { creatingServer = false; }
+	try { socket = dgram.createSocket(address === '::1' ? 'udp6' : 'udp4'); } finally { creatingServer = false; }
 	servers.add(socket); socket.on('error', error => failures.push(error));
-	await new Promise((resolve, reject) => { socket.once('listening', resolve); socket.once('error', reject); socket.bind(0, '127.0.0.1'); });
+	await new Promise((resolve, reject) => { socket.once('listening', resolve); socket.once('error', reject); socket.bind(0, address); });
 	if (onRequest) socket.on('message', (packet, peer) => {
 		const handling = Promise.resolve().then(() => onRequest(packet, peer, socket)).catch(error => failures.push(error)).finally(() => handlers.delete(handling));
 		handlers.add(handling);
@@ -55,7 +55,7 @@ function reply(packet, epoch = 1_700_000_000_500, { version = 4, leap = 0, strat
 	return bytes;
 }
 function send(socket, bytes, peer) {
-	assert.equal(peer.address, '127.0.0.1');
+	assert.equal(peer.address, socket.address().address);
 	return new Promise((resolve, reject) => socket.send(bytes, peer.port, peer.address, error => error ? reject(error) : resolve()));
 }
 function source(socket, extra = {}) { return createNtpSource({ host: '127.0.0.1', port: socket.address().port, timeoutMs: 1000, ...extra }); }
@@ -64,6 +64,10 @@ describe('NTP source over local UDP only', () => {
 	for (const version of [3, 4]) it('accepts a correlated synchronized version ' + version + ' reply', async () => {
 		const responder = await server((packet, peer, socket) => send(socket, reply(packet, undefined, { version }), peer));
 		assert.equal(await source(responder, { host: 'localhost' }).read(), 1_700_000_000_500);
+	});
+	it('accepts a correlated reply over IPv6 loopback', async () => {
+		const responder = await server((packet, peer, socket) => send(socket, reply(packet), peer), '::1');
+		assert.equal(await source(responder, { host: '::1' }).read(), 1_700_000_000_500);
 	});
 	it('ignores a correct-looking response from a different UDP endpoint', async () => {
 		const other = await server(); let settled = false;

@@ -235,7 +235,14 @@ export function createAlarmStore(client, options = {}) {
 		async requeue(topic, generation, attempt, options) {
 			assertExecution(topic, generation, attempt);
 			const { at, allowAbandoned, next } = assertAlarmRequeue(attempt, options, LABEL);
-			return (await execute('requeue', topic, generation, String(attempt), String(at), String(next), allowAbandoned ? '1' : '0')) === 1;
+			// An attempt's metadata is immutable. Encode the new envelope in JS
+			// to preserve arrays and numeric precision; Lua fences the write.
+			const raw = await execute('execution', topic, generation);
+			if (!raw) return false;
+			const record = decodeExecution(raw);
+			if (record.attempt !== attempt) return false;
+			const payload = JSON.stringify({ at, meta: record.meta });
+			return (await execute('requeue', topic, generation, String(attempt), String(at), String(next), allowAbandoned ? '1' : '0', payload)) === 1;
 		},
 		async due(nowMs) {
 			assertTime(nowMs);

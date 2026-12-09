@@ -1,7 +1,12 @@
+import type { CircuitBreaker } from '../shared/breaker.js';
 import type { RedisClient } from './index.js';
 
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
-export interface RedisForgetJobStoreOptions { max?: number; }
+export interface RedisForgetJobStoreOptions {
+	max?: number;
+	/** Guard the idle retention pass. */
+	breaker?: CircuitBreaker;
+}
 export interface ForgetJobIntent {
 	id: string;
 	runId: string;

@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import dgram from 'node:dgram';
+import dns from 'node:dns';
 import { EventEmitter } from 'node:events';
 import { createNtpSource } from '../../src/redis/ntp-source.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -52,7 +53,7 @@ describe('ntp-source - validation', () => {
 function datagramFixture() {
 	const timers = new Map(), sockets = [];
 	setRuntimeEnv({ timers: {
-		set(fn, ms) { const handle = {}; timers.set(handle, { fn, ms }); return handle; },
+		set(fn, ms) { const handle = { unref: vi.fn() }; timers.set(handle, { fn, ms }); return handle; },
 		clear(handle) { timers.delete(handle); }
 	} });
 	class Socket extends EventEmitter {
@@ -72,22 +73,40 @@ describe('ntp-source - default transport lifecycle', () => {
 	it('ignores a different address/port/request without replacing the original timeout', async () => {
 		const { timers, sockets, reply } = datagramFixture();
 		let settled = false;
-		const reading = createNtpSource({ host: 'configured.example', port: 1234, timeoutMs: 20 }).read().then(value => { settled = true; return value; });
+		const reading = createNtpSource({ host: '192.0.2.1', port: 1234, timeoutMs: 20 }).read().then(value => { settled = true; return value; });
 		const socket = sockets[0], timer = [...timers.keys()][0];
 		socket.connected();
-		expect(socket.host).toBe('configured.example');
+		expect(socket.host).toBe('192.0.2.1');
 		socket.emit('message', reply(socket), { address: '192.0.2.2', port: 1234 });
 		socket.emit('message', reply(socket), { address: '192.0.2.1', port: 1235 });
 		socket.emit('message', replyFor(1_700_000_000_000), socket.peer);
 		socket.emit('message', Buffer.alloc(20), socket.peer);
 		await Promise.resolve(); await Promise.resolve();
-		expect(settled).toBe(false); expect([...timers.keys()]).toEqual([timer]); expect(timers.get(timer).ms).toBe(20);
+		expect(settled).toBe(false); expect([...timers.keys()]).toEqual([timer]); expect(timers.get(timer).ms).toBe(20); expect(timer.unref).toHaveBeenCalledOnce();
 		socket.emit('message', reply(socket), socket.peer);
 		expect(await reading).toBe(1_700_000_000_500); expect(socket.closed).toBe(1); expect(timers.size).toBe(0);
 	});
+	it('chooses UDP6 for an IPv6-only name and ignores DNS results after the deadline', async () => {
+		const { timers, sockets, reply } = datagramFixture();
+		let resolve;
+		vi.spyOn(dns, 'lookup').mockImplementation((_host, _opts, callback) => { resolve = callback; });
+		const source = createNtpSource({ host: 'configured.example' });
+		const first = source.read();
+		resolve(null, '::1', 6);
+		expect(dgram.createSocket).toHaveBeenCalledWith('udp6');
+		sockets[0].connected();
+		sockets[0].emit('message', reply(sockets[0]), sockets[0].peer);
+		await first;
+		const pending = source.read();
+		const rejection = expect(pending).rejects.toThrow('no reply');
+		[...timers.values()][0].fn();
+		await rejection;
+		resolve(null, '::1', 6);
+		expect(sockets).toHaveLength(1);
+	});
 	it('closes on timeout and does not send after a late connect callback', async () => {
 		const { timers, sockets } = datagramFixture();
-		const reading = createNtpSource({ host: 'configured.example', timeoutMs: 20 }).read();
+		const reading = createNtpSource({ host: '192.0.2.1', timeoutMs: 20 }).read();
 		const rejection = expect(reading).rejects.toThrow('no reply');
 		[...timers.values()][0].fn(); await rejection;
 		const socket = sockets[0]; socket.connected(); socket.emit('error', new Error('late error'));
@@ -99,7 +118,7 @@ describe('ntp-source - default transport lifecycle', () => {
 			const socket = new EventEmitter(); socket.closed = 0; socket.close = () => { socket.closed++; };
 			socket.connect = () => { throw expected; }; sockets.push(socket); return socket;
 		});
-		const reading = createNtpSource({ host: 'configured.example' }).read();
+		const reading = createNtpSource({ host: '192.0.2.1' }).read();
 		const rejected = expect(reading).rejects.toBe(expected), socket = sockets[0];
 		if (failure === 'connect callback') socket.connected(expected);
 		else if (failure === 'send callback') { socket.send = (_packet, callback) => callback(expected); socket.connected(); }

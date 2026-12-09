@@ -2610,7 +2610,7 @@ const clock = createClusterClock(redis, {
 });
 ```
 
-Off by default. One SNTP read per sampling round joins the median, so a lone wrong source - a stepped local clock, a drifting Redis host - is outvoted. A failed NTP read drops the source from the median until it reads again (stale offsets never keep voting) and surfaces via `onError`. Built on `node:dgram`: no new dependency. The default transport accepts a reply only from the IPv4 address and port the host resolved to, and only if it echoes the transmit timestamp this read sent; other datagrams are ignored and do not extend the timeout. An accepted reply that is not from a synchronized NTPv3 or NTPv4 server (leap indicator 0-2, stratum 1-15) fails the read. With a custom `transport`, the reply it resolves with must carry request bytes 40-47 in bytes 24-31 (a real server echoes them; a canned reply must copy them), and the transport does its own peer filtering and timeout. When two sources disagree by `driftThresholdMs` (default 100 ms) or more, `onDrift` fires with a structured `{ driftMs, sources }` event and the `platform_clock_drift_ms` gauge moves.
+Off by default. One IPv4 or IPv6 SNTP read per sampling round joins the median, so a lone wrong source - a stepped local clock, a drifting Redis host - is outvoted. A failed NTP read drops the source from the median until it reads again (stale offsets never keep voting) and surfaces via `onError`. Built on `node:dgram`: no new dependency. The default transport accepts a reply only from the IPv4 address and port the host resolved to, and only if it echoes the transmit timestamp this read sent; other datagrams are ignored and do not extend the timeout. An accepted reply that is not from a synchronized NTPv3 or NTPv4 server (leap indicator 0-2, stratum 1-15) fails the read. With a custom `transport`, the reply it resolves with must carry request bytes 40-47 in bytes 24-31 (a real server echoes them; a canned reply must copy them), and the transport does its own peer filtering and timeout. When two sources disagree by `driftThresholdMs` (default 100 ms) or more, `onDrift` fires with a structured `{ driftMs, sources }` event and the `platform_clock_drift_ms` gauge moves.
 
 #### Admission trip
 
@@ -4447,7 +4447,7 @@ await lib.delete();  // FUNCTION DELETE
 |---|---|
 | `lib.name` | Library name parsed from the shebang |
 | `lib.load()` | `FUNCTION LOAD REPLACE`. Runs `INFO server` on first call and throws on Redis < 7. Idempotent. |
-| `lib.call(funcName, { keys?, args? })` | `FCALL` - returns the function's return value |
+| `lib.call(funcName, { keys?, args? })` | `FCALL` returns the function's value. After a successful load, a missing-function error restores absent libraries for subsequent calls. The failed call is never replayed. |
 | `lib.delete()` | `FUNCTION DELETE <libname>` |
 
 #### When to use this vs `redis.eval`
@@ -4611,7 +4611,7 @@ Pass the gate as `hooks.admission` to `deliverWebhook`, and the budget and break
 Authorize registrations and validate destination URLs first. Delivery admits and retries when Redis cannot answer.
 The breaker's synchronous `guard()` returns a release function that makes an unused half-open probe available immediately, with its shared failure count intact. The adapter's `deliverWebhook` calls it when a delivery ends without a verdict, starting with adapter version 0.6.0-next.98. See the [control interfaces](./src/redis/webhook-controls.d.ts).
 
-Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff. A no-argument `take()` reserves the unnamed slot until `reset()` clears the control. `reset('')` refills that slot. Named-only controls expire after full refill.
+Each gate or budget uses one Redis Cluster slot to enforce its fleet-wide `maxKeys` atomically. For independent limits on separate slots, use distinct client key prefixes with different hash tags. Redis looks up refilled buckets by score on each miss and can reuse a slot during the in-process control's scan backoff. A no-argument `take()` reserves the unnamed slot until `reset()` clears the control. `reset('')` refills that slot. Redis keeps the shared keys while the unnamed reservation exists. Named-only controls expire after full refill.
 
 ## Bus envelope validation
 
