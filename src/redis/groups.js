@@ -202,7 +202,12 @@ return redis.call('zcard', expKey)
 // The retirement marker and roster removal share a slot. A delayed close
 // notification must never resume by deleting a later roster after expiry.
 const CLOSE_DISPOSABLE_SCRIPT = `
-redis.call('SET', KEYS[1], '1', 'PX', ARGV[1])
+local ttl = tonumber(ARGV[1])
+local closed = redis.call('GET', KEYS[1]) == '1'
+local remaining = closed and redis.call('PTTL', KEYS[1]) or -2
+if remaining ~= -1 and remaining < ttl then
+  redis.call('SET', KEYS[1], '1', 'PX', ARGV[1])
+end
 return redis.call('DEL', KEYS[2], KEYS[3])
 `;
 
@@ -251,7 +256,7 @@ return count
  * @typedef {Object} RedisGroupOptions
  * @property {number} [maxMembers=1_000_000] - Maximum members allowed; `Infinity` disables the cap
  * @property {Record<string, any>} [meta] - Initial group metadata
- * @property {number} [closedRetentionMs] - Retain closure for this long on Redis after close. Omit for permanent closure.
+ * @property {number} [closedRetentionMs] - Minimum closure retention from this close. A longer deadline or permanent marker survives. Omit for permanent closure.
  * @property {number} [memberTtl=120] - Member entry TTL in seconds. Entries from crashed instances expire after this.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound bus envelopes larger than this many bytes BEFORE `JSON.parse` runs, and refuse to publish outbound events past the same bound (every peer would drop them on receipt). Defends against bus-side DoS in shared-Redis deployments.
  * @property {(ws: any, role: GroupRole) => GroupRole | false | void} [onJoin] - Synchronous admission decision before membership side effects.
@@ -1077,7 +1082,8 @@ export function createGroup(client, name, options = {}) {
 			try {
 				if (options.closedRetentionMs !== undefined) {
 					await evalCached(redis, CLOSE_DISPOSABLE_SCRIPT, 3, closedKey, membersKey, expKey, options.closedRetentionMs);
-				} else if (await redis.get(closedKey) !== '1') {
+				} else {
+					// SET also removes any shorter expiry left by a disposable handle.
 					await redis.set(closedKey, '1');
 				}
 				isClosed = true;

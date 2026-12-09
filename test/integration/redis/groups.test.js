@@ -74,6 +74,51 @@ describeIntegration('redis groups (integration)', () => {
 		expect(await makeGroup('round-24').join(mockWs(), platform)).toBe(true);
 	});
 
+	it('preserves the longest closure requested across workers and upgrades either order to permanent', async () => {
+		const name = 'mixed-retention';
+		const key = client.key('group:{' + name + '}:closed');
+		const short = makeGroup(name, { closedRetentionMs: 10000 });
+		const long = makeGroup(name, { closedRetentionMs: 120000 });
+		const permanent = makeGroup(name);
+		await short.close(platform);
+		expect(await client.redis.pttl(key)).toBeLessThanOrEqual(10000);
+		await long.close(platform);
+		expect(await client.redis.pttl(key)).toBeGreaterThan(10000);
+		await short.close(platform);
+		expect(await client.redis.pttl(key)).toBeGreaterThan(10000);
+		await permanent.close(platform);
+		expect(await client.redis.pttl(key)).toBe(-1);
+		await long.close(platform);
+		expect(await client.redis.pttl(key)).toBe(-1);
+	});
+
+	it('uses the requested retention when a legacy value is not a closure', async () => {
+		const name = 'legacy-open';
+		const key = client.key('group:{' + name + '}:closed');
+		await client.redis.set(key, '0');
+		const group = makeGroup(name, { closedRetentionMs: 60000 });
+		expect(await group.join(mockWs(), platform)).toBe(true);
+		await group.close(platform);
+		expect(await client.redis.get(key)).toBe('1');
+		expect(await client.redis.pttl(key)).toBeGreaterThan(0);
+		expect(await makeGroup(name).join(mockWs(), platform)).toBe(false);
+	});
+
+	it('leaves a permanent closure and empty roster after concurrent joins and mixed closes', async () => {
+		const name = 'concurrent-retirement';
+		const active = makeGroup(name);
+		await active.join(mockWs(), platform);
+		await Promise.all([
+			makeGroup(name, { closedRetentionMs: 2000 }).close(platform),
+			makeGroup(name).join(mockWs(), platform),
+			makeGroup(name).close(platform),
+			makeGroup(name, { closedRetentionMs: 5000 }).close(platform)
+		]);
+		expect(await client.redis.pttl(client.key('group:{' + name + '}:closed'))).toBe(-1);
+		expect(await makeGroup(name).count()).toBe(0);
+		expect(await makeGroup(name).join(mockWs(), platform)).toBe(false);
+	});
+
 	describe('JOIN_SCRIPT atomicity', () => {
 		it('judges membership on Redis time across skewed workers', async () => {
 			const a = makeGroup('skewed', { memberTtl: 5 });

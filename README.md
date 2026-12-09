@@ -1487,7 +1487,7 @@ export async function close(ws, { platform }) {
 | `maxMembers` | `1_000_000` | Maximum members allowed (enforced atomically); `Infinity` disables the cap |
 | `meta` | `{}` | Initial group metadata |
 | `memberTtl` | `120` | Member entry TTL in seconds. |
-| `closedRetentionMs` | Permanent | Retain a closure for this many milliseconds after the last close. Use a unique name per room lifetime and retire admission to that name before closing it. |
+| `closedRetentionMs` | Permanent | Keep the closure for at least this long after closing. Across handles the longest requested deadline wins, including permanent closure. Use a unique name per room lifetime. Retire admission before closing and drain live handles on every worker before the deadline. |
 | `onJoin` | - | Called after a member joins |
 | `onLeave` | - | Called after a member leaves |
 | `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
