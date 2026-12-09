@@ -66,10 +66,12 @@ describe('Postgres dedicated notification sessions with the native driver', () =
 		const target = mockPlatform(); const watcher = bridge(client, { reconnectInterval: 20 });
 		try {
 			await watcher.activate(target); const observer = admin(); const oldPid = sessions[0].processID;
+			let originalEnded = false;
+			sessions[0].once('end', () => { originalEnded = true; });
 			await observer.query('SELECT pg_terminate_backend($1)', [oldPid]);
-			await until(() => sessions.length === 2 && sessions[1]._connected);
+			await until(() => originalEnded && sessions.length === 2);
 			await until(async () => { await observer.query('SELECT pg_notify($1, $2)', ['lifecycle_probe', '{"topic":"x","event":"recovered"}']); return target.published.length > 0; });
-			expect(sessions).toHaveLength(2); expect(sessions[0]._ended).toBe(true);
+			expect(sessions).toHaveLength(2);
 		} finally { diagnostics.stop(); }
 	});
 	it('closes a native pg session stalled during startup without awaiting its unresolved connect promise', async () => {
