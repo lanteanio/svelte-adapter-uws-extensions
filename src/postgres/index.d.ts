@@ -53,7 +53,8 @@ export interface PgClient {
 	connect(options?: PgOperationOptions): Promise<PoolClient>;
 	/**
 	 * Create a standalone pg.Client with the same connection config (not
-	 * from the pool). Owned factories track it until end(); external-pool wrappers leave it caller-owned. Throws if no connectionString was provided or owned shutdown has begun.
+	 * from the pool). Defaults to `keepAlive: true` and `keepAliveInitialDelayMillis: 30000`
+	 * unless overridden in `options`. Owned factories track it until end(); external-pool wrappers leave it caller-owned. Throws if no connectionString was provided or owned shutdown has begun.
 	 */
 	createClient(): Client;
 	/**

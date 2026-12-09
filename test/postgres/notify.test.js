@@ -398,11 +398,13 @@ describe('postgres notify bridge', () => {
 				.toThrow(/reserved Postgres namespace/);
 		});
 
-		it('accepts well-formed channel names', () => {
+		it('accepts well-formed channel names up to 63 bytes and rejects longer names', () => {
 			expect(() => createNotifyBridge(client, { channel: 'updates' })).not.toThrow();
 			expect(() => createNotifyBridge(client, { channel: 'table_changes' })).not.toThrow();
 			expect(() => createNotifyBridge(client, { channel: '_internal' })).not.toThrow();
 			expect(() => createNotifyBridge(client, { channel: 'CamelCase123' })).not.toThrow();
+			expect(() => createNotifyBridge(client, { channel: 'a'.repeat(63) })).not.toThrow();
+			expect(() => createNotifyBridge(client, { channel: 'a'.repeat(64) })).toThrow(/63-byte identifier limit/);
 		});
 	});
 

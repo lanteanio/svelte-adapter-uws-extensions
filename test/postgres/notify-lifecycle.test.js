@@ -24,7 +24,7 @@ vi.mock('pg', async () => {
 		end = vi.fn(async () => { state.events.push('pool.end'); });
 	}
 	class Client extends EventEmitter {
-		constructor() { super(); this.endCall = this.end; this.queryCall = this.query; state.clients.push(this); }
+		constructor(config) { super(); this.config = config; this.connection = { stream: { destroy: vi.fn() } }; this.endCall = this.end; this.queryCall = this.query; state.clients.push(this); }
 		listening = new Set();
 		connect = vi.fn(() => state.connect?.(this) ?? Promise.resolve());
 		query = vi.fn((sql) => {
@@ -315,6 +315,56 @@ describe('Postgres notification session lifecycle', () => {
 		expect(state.clients[1].endCall).toHaveBeenCalledTimes(1);
 		state.route = null; await vi.advanceTimersByTimeAsync(300);
 		expect(calls(state.clients[2])).toEqual(['LISTEN "lifecycle"']);
+	});
+
+	it('recovers, destroys the stream, and reconnects when client.end() rejects during error teardown', async () => {
+		const { owner, bridge, platform } = setup();
+		await bridge.activate(platform);
+		const first = state.clients[0];
+		state.end = () => Promise.reject(new Error('ECONNRESET during end'));
+		first.emit('error', new Error('socket reset'));
+		await tick();
+		expect(first.connection.stream.destroy).toHaveBeenCalledTimes(1);
+		expect(first.listenerCount('error')).toBe(0);
+		expect(first.listenerCount('end')).toBe(0);
+		state.end = null;
+		await vi.advanceTimersByTimeAsync(150);
+		expect(state.clients).toHaveLength(2);
+		expect(calls(state.clients[1])).toEqual(['LISTEN "lifecycle"']);
+		await bridge.deactivate();
+		await owner.end();
+		expect(state.clients[1].endCall).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not mask startup errors or deadlock subsequent activate/deactivate when client.end() rejects', async () => {
+		state.connect = () => Promise.reject(new Error('connect refused'));
+		state.end = () => Promise.reject(new Error('end failed'));
+		const { bridge, platform } = setup({ autoReconnect: false });
+		await expect(bridge.activate(platform)).rejects.toThrow('connect refused');
+		expect(state.clients[0].connection.stream.destroy).toHaveBeenCalledTimes(1);
+		state.connect = null;
+		state.end = null;
+		await bridge.activate(platform);
+		expect(state.clients).toHaveLength(2);
+		expect(calls(state.clients[1])).toEqual(['LISTEN "lifecycle"']);
+		await bridge.deactivate();
+	});
+
+	it('enables TCP keepAlive defaults on createClient() and honors explicit overrides', () => {
+		const { owner } = setup();
+		owner.createClient();
+		expect(state.clients[0].config).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 30000 });
+
+		const disabled = createPgClient({ connectionString: 'postgres://localhost/test', autoShutdown: false, options: { keepAlive: false } });
+		owners.push(disabled);
+		disabled.createClient();
+		expect(state.clients[1].config.keepAlive).toBe(false);
+		expect(state.clients[1].config.keepAliveInitialDelayMillis).toBeUndefined();
+
+		const custom = createPgClient({ connectionString: 'postgres://localhost/test', autoShutdown: false, options: { keepAliveInitialDelayMillis: 12000 } });
+		owners.push(custom);
+		custom.createClient();
+		expect(state.clients[2].config).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 12000 });
 	});
 
 });

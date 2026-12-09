@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL NOTIFY bridges now clear closing state, force-destroy the socket stream best-effort, and keep scheduling reconnects when `client.end()` rejects during teardown, while `createPgClient().createClient()` cleans up tracking listeners on rejection and enables TCP keepalive (`keepAlive: true`, `keepAliveInitialDelayMillis: 30000`) by default. `createNotifyBridge()` also rejects channel names longer than PostgreSQL's 63-byte identifier limit at construction.
 - Retained release verification checks the exact qualified tarball against both recorded digests, its frozen Git tree and npm's packed-path inventory without writing a replacement archive. The inventory comes from an isolated materialization of the frozen commit, so mutable manifest and ignore files cannot narrow it. Symbolic links must resolve within that materialization, preventing an ignore file from reading mutable external content. Directory publication still requires a primary checkout and a matching fresh pack.
 - `mockPlatform({ sockets })` sees subscriptions installed directly by plugins, applies `sendTo()` filters to live sockets, and refuses observer checks when the socket has no accessible user data.
 - Connection error messages mask passwords in bare addresses followed by diagnostic text and in backtick-quoted Redis and PostgreSQL connection strings.

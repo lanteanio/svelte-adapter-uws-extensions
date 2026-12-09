@@ -19,7 +19,7 @@ export interface NotifyEnvelope {
 export interface NotifyBridgeOptions {
 	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
 	platformContract?: PlatformContract;
-	/** Postgres LISTEN channel name. Required. */
+	/** Postgres LISTEN channel name (1 to 63 ASCII identifier bytes). Required. */
 	channel: string;
 
 	/**

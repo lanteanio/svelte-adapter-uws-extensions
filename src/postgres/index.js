@@ -165,8 +165,16 @@ export function createPgClient(opts) {
 	// pool, we don't have one - defer the error until createClient() is
 	// actually invoked, since most consumers (the task runner, idempotency
 	// stores, etc.) only need pool.query() and never createClient().
+	// Long-lived standalone sessions (such as LISTEN/NOTIFY) sit idle behind
+	// load balancers and firewalls, so enable TCP keepalive by default unless
+	// the caller explicitly disables it.
+	const clientOptions = { ...poolOptions };
+	if (clientOptions.keepAlive === undefined) clientOptions.keepAlive = true;
+	if (clientOptions.keepAlive && clientOptions.keepAliveInitialDelayMillis === undefined) {
+		clientOptions.keepAliveInitialDelayMillis = 30000;
+	}
 	const connectionConfig = opts.connectionString
-		? { connectionString: opts.connectionString, ...poolOptions }
+		? { connectionString: opts.connectionString, ...clientOptions }
 		: null;
 
 	const api = {
@@ -218,13 +226,17 @@ export function createPgClient(opts) {
 			try { client = new Client(connectionConfig); } catch (err) { throw redactError(err); }
 			if (ownedPool) {
 				dedicated.add(client);
-				client.once('end', () => dedicated.delete(client));
+				const untrack = () => {
+					dedicated.delete(client);
+					client.removeListener('end', untrack);
+				};
+				client.once('end', untrack);
 				const rawEnd = client.end.bind(client);
 				let closing = null;
 				client.end = (callback) => {
 					if (!closing) {
-						try { closing = Promise.resolve(rawEnd()).then(() => { dedicated.delete(client); }); }
-						catch (error) { closing = Promise.reject(error); }
+						try { closing = Promise.resolve(rawEnd()).finally(untrack); }
+						catch (error) { untrack(); closing = Promise.reject(error); }
 					}
 					if (typeof callback === 'function') {
 						closing.then(() => callback(), (error) => callback(redactError(error)));

@@ -36,7 +36,7 @@ import { defineOptions, option } from '../shared/options.js';
 /**
  * @typedef {Object} NotifyBridgeOptions
  * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
- * @property {string} channel - Postgres LISTEN channel name (required)
+ * @property {string} channel - Postgres LISTEN channel name (1 to 63 ASCII identifier bytes, required)
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
  *   Defaults to JSON.parse expecting { topic, event, data }.
@@ -152,6 +152,11 @@ export function createNotifyBridge(client, options) {
 		throw new Error(
 			`notify bridge: channel name "${channel}" must match [a-zA-Z_][a-zA-Z0-9_]* ` +
 			`(no spaces, dashes, dots, quotes, or non-ASCII characters).`
+		);
+	}
+	if (channel.length > 63) {
+		throw new Error(
+			`notify bridge: channel name "${channel}" exceeds PostgreSQL's 63-byte identifier limit`
 		);
 	}
 	const lowerChannel = channel.toLowerCase();
@@ -328,14 +333,16 @@ export function createNotifyBridge(client, options) {
 		entry.client.removeListener('notification', onNotification);
 		entry.closing = (async () => {
 			try { await entry.client.end(); }
+			catch {
+				try { entry.client.connection?.stream?.destroy?.(); } catch {}
+			}
 			finally {
 				entry.client.removeListener('error', entry.onError);
 				entry.client.removeListener('end', entry.onEnd);
 			}
 		})();
 		closing.add(entry.closing);
-		// A failed close must not allow a replacement session to overlap it.
-		entry.closing.then(() => closing.delete(entry.closing), () => {});
+		entry.closing.finally(() => closing.delete(entry.closing));
 		return entry.closing;
 	}
 
@@ -359,9 +366,9 @@ export function createNotifyBridge(client, options) {
 		conn = null;
 		isLeader = false;
 		if (!autoReconnect) stopAfterFailure();
-		closeEntry(entry).then(() => {
+		closeEntry(entry).finally(() => {
 			if (active && entry.generation === generation && autoReconnect) scheduleReconnect();
-		}, () => {});
+		});
 	}
 
 	function waitEntry(entry, operation) {
