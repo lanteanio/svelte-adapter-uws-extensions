@@ -1,9 +1,9 @@
 import { createHmac } from 'node:crypto';
 import { createRevocation as localRevocation, RevocationError } from 'svelte-adapter-uws/plugins/revocation';
-import { REVOCATION_REASONS } from 'svelte-adapter-uws/connection';
+import { REVOCATION_CLOSE_CODE, REVOCATION_REASONS } from 'svelte-adapter-uws/connection';
 import { evalCached } from '../shared/eval-cached.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { clearTimer, randomUuid, setTimer } from '../shared/runtime.js';
+import { clearTimer, monotonicNow, randomUuid, setTimer } from '../shared/runtime.js';
 import { REVOCATIONS } from './_revocation-delivery.js';
 
 const MAX_TIMER = 2147483647;
@@ -43,65 +43,117 @@ export function createRevocation(client, options) {
 	const worker = digest('worker', workerId), owner = randomUuid();
 	const signature = digest('configuration', [windowMs, maxWorkers, maxEvents]);
 	const rows = new Map(), enrolled = new WeakMap();
-	let inOpen, releasing;
+	const recent = new Map(), pending = new Map();
+	let currentRegistry, inOpen, closing, predecessor, retirement;
+	let attemptedRegistration = false, registrationUncertain = false;
+	let earliestExpiry = Infinity, refuseUnknownUntil = 0, pendingOverflow = 0, acknowledged = 0;
 	let admitted = false, registered = false, cold = true, stopped = false, destroyed = false;
 	let timer, flight, transportEpoch = 0, previouslyAcknowledged = 0;
-	function release(id) {
-		if (!releaseHeld) return;
-		let raw = releasing?.id === id ? releasing.raw : rows.get(id)?.raw;
-		if (raw === undefined && heldIdentities) {
-			let visited = 0;
-			for (const identity of heldIdentities()) {
-				if (++visited > maxTracked || !validIdentity(identity)) throw new RevocationError('release_failed');
-				if (digest('identity', identity) === id) { raw = identity; break; }
+	function remember(id, reason, until, now) {
+		if (until <= now || recent.get(id)?.until > until) return;
+		if (recent.size >= maxRecent && !recent.has(id) && now >= earliestExpiry) {
+			earliestExpiry = Infinity;
+			for (const [identity, record] of recent) {
+				if (record.until <= now) recent.delete(identity);
+				else earliestExpiry = Math.min(earliestExpiry, record.until);
 			}
 		}
-		if (raw !== undefined) {
-			const result = releaseHeld(raw);
-			if (result && typeof result.then === 'function') {
-				Promise.resolve(result).catch(() => {});
-				throw new RevocationError('release_failed');
-			}
+		if (recent.size >= maxRecent && !recent.has(id)) {
+			refuseUnknownUntil = Math.max(refuseUnknownUntil, until);
+			return;
 		}
+		recent.set(id, { reason, until });
+		earliestExpiry = Math.min(earliestExpiry, until);
 	}
-	const local = localRevocation({
-		windowMs, maxRecent,
-		key(data) {
-			const raw = key(data);
-			if (raw == null) return raw;
-			if (raw && typeof raw.then === 'function') { Promise.resolve(raw).catch(() => {}); throw new RevocationError('invalid_identity'); }
-			if (!validIdentity(raw) || !admitted || stopped) throw new RevocationError('admission_unavailable');
-			const id = digest('identity', raw);
-			if (!rows.has(id) && rows.size >= maxTracked) throw new RevocationError('worker_capacity');
-			inOpen.identity = { id, raw };
-			return id;
-		},
-		releaseHeld: release
-	});
+	function release(id, raw = rows.get(id)?.raw) {
+		if (!releaseHeld) return;
+		try {
+			if (raw === undefined && heldIdentities) {
+				let visited = 0;
+				for (const identity of heldIdentities()) {
+					if (++visited > maxTracked || !validIdentity(identity)) throw new RevocationError('release_failed');
+					if (digest('identity', identity) === id) { raw = identity; break; }
+				}
+			}
+			if (raw !== undefined) {
+				const result = releaseHeld(raw);
+				if (result && typeof result.then === 'function') {
+					Promise.resolve(result).catch(() => {});
+					throw new RevocationError('release_failed');
+				}
+			}
+		} catch { throw new RevocationError('release_failed'); }
+	}
 
-	// ws.end() may synchronously re-enter hooks.close and remove the final
-	// indexed row before the adapter asks us to release the identity's hold.
+	// All normal opens share the same adapter registry. Once a registry closes
+	// sockets it only handles those existing sockets' lifecycle. New sockets
+	// use the Redis-derived fence, including its original deadline, and join
+	// the next registry. Replaying a record never renews authorization denial.
+	function makeRegistry() {
+		return localRevocation({
+			windowMs: 1, maxRecent: 1,
+			key(data) {
+				const raw = key(data);
+				if (raw == null) return raw;
+				if (raw && typeof raw.then === 'function') { Promise.resolve(raw).catch(() => {}); throw new RevocationError('invalid_identity'); }
+				if (!validIdentity(raw) || !admitted || stopped) throw new RevocationError('admission_unavailable');
+				const id = digest('identity', raw), now = monotonicNow(), fence = recent.get(id);
+				if (pending.has(id)) inOpen.denial = pending.get(id).reason;
+				else if (fence && now < fence.until) inOpen.denial = fence.reason;
+				else if (pendingOverflow || now < refuseUnknownUntil) inOpen.denial = POLICY;
+				if (inOpen.denial) return null;
+				if (fence) recent.delete(id);
+				if (!rows.has(id) && rows.size >= maxTracked) throw new RevocationError('worker_capacity');
+				inOpen.identity = { id, raw };
+				return id;
+			},
+			releaseHeld(id) {
+				// The distributed operation releases once across all generations.
+				// The adapter additionally releases a kept socket's later hold.
+				if (closing?.id === id) release(id, closing.row.raw);
+			}
+		});
+	}
+
 	function apply(id, reason, keep, raw = rows.get(id)?.raw) {
-		const previous = releasing;
-		releasing = { id, raw };
-		try { return local.revoke(id, { reason, keep }); }
-		finally { releasing = previous; }
+		const row = rows.get(id), retained = keep && enrolled.get(keep);
+		let count = 0, closeError;
+		if (row) {
+			for (const registry of [...row.registries.keys()]) {
+				if (registry === currentRegistry) currentRegistry = undefined;
+				try {
+					count += registry.revoke(id, { reason, keep });
+					if (retained?.id !== id || retained.registry !== registry) row.registries.delete(registry);
+				} catch (error) { closeError = error; }
+			}
+		}
+		release(id, raw);
+		if (closeError) throw closeError;
+		return count;
 	}
 	function open(ws) {
+		const enrolledAlready = enrolled.get(ws);
+		if (enrolledAlready) return enrolledAlready.registry.hooks.open(ws);
+		const registry = currentRegistry ??= makeRegistry();
 		const previous = inOpen;
 		const frame = {};
 		inOpen = frame;
 		try {
-			const allowed = local.hooks.open(ws);
+			const allowed = registry.hooks.open(ws);
+			if (frame.denial) {
+				try { ws.end(REVOCATION_CLOSE_CODE, frame.denial); } catch { /* already closed */ }
+				return false;
+			}
 			if (allowed && frame.identity) {
 				const { id, raw } = frame.identity;
 				let row = rows.get(id);
 				if (!row) {
-					row = { raw: releaseHeld ? raw : null, sockets: 0, timer: null };
+					row = { raw: releaseHeld ? raw : null, sockets: 0, timer: null, registries: new Map() };
 					rows.set(id, row);
 				}
 				row.sockets++;
-				enrolled.set(ws, { id, row });
+				row.registries.set(registry, (row.registries.get(registry) ?? 0) + 1);
+				enrolled.set(ws, { id, row, registry });
 			}
 			return allowed;
 		} finally { inOpen = previous; }
@@ -109,23 +161,27 @@ export function createRevocation(client, options) {
 
 	function close(ws, ctx) {
 		const entry = enrolled.get(ws);
-		try { local.hooks.close(ws, ctx); }
+		if (!entry) return;
+		enrolled.delete(ws);
+		const previous = closing;
+		closing = entry;
+		try { entry.registry.hooks.close(ws, ctx); }
 		finally {
-			if (entry) {
-				enrolled.delete(ws);
-				const { id, row } = entry;
-				row.sockets--;
-				if (!destroyed && releaseHeld && holdsOnClose(ctx)) {
-					if (row.timer) clearTimer(row.timer);
-					// Presence close ran first. Its grace timer is already scheduled.
-					row.timer = setTimer(() => {
-						row.timer = null;
-						if (!row.sockets) rows.delete(id);
-					}, holdWindowMs);
-					row.timer?.unref?.();
-				}
-				if (!row.sockets && !row.timer) rows.delete(id);
+			closing = previous;
+			const { id, row, registry } = entry;
+			row.sockets--;
+			const count = row.registries.get(registry);
+			if (count > 1) row.registries.set(registry, count - 1);
+			else row.registries.delete(registry);
+			if (!destroyed && releaseHeld && holdsOnClose(ctx)) {
+				if (row.timer) clearTimer(row.timer);
+				row.timer = setTimer(() => {
+					row.timer = null;
+					if (!row.sockets) rows.delete(id);
+				}, holdWindowMs);
+				row.timer?.unref?.();
 			}
+			if (!row.sockets && !row.timer) rows.delete(id);
 		}
 	}
 
@@ -148,14 +204,31 @@ export function createRevocation(client, options) {
 	async function read() {
 		const epoch = transportEpoch;
 		if (!registered) {
-			const [, previous] = await command('register', maxWorkers);
-			previouslyAcknowledged = Number(previous);
-			registered = true;
+			if (predecessor === undefined) [, predecessor, retirement] = await command('observe');
+			// Compare against the owner observed before the first registration.
+			// A lost reply can be retried by our nonce, never by fencing its successor.
+			for (;;) {
+				attemptedRegistration = true;
+				let registration;
+				try { registration = await command('register', maxWorkers, predecessor, retirement); }
+				catch (error) {
+					if (error.code === 'transport_unavailable') registrationUncertain = true;
+					throw error;
+				}
+				if (registration[1] !== 'changed') {
+					previouslyAcknowledged = Number(registration[1]);
+					registered = true;
+					break;
+				}
+				if (registrationUncertain) throw new RevocationError('worker_replaced');
+				retirement = registration[2];
+			}
 		}
 		let through = MAX_SEQUENCE;
 		for (;;) {
 			if (stopped) return;
 			const [, from, high, now, entries] = await command('read', through);
+			const observed = monotonicNow();
 			through = Math.min(through, Number(high));
 			let sequence = Number(from);
 			for (const [streamId, fields] of entries) {
@@ -166,14 +239,15 @@ export function createRevocation(client, options) {
 					originName !== 'origin' || !origin) throw new RevocationError('history_gap');
 				// Origin already applied the operation synchronously using its exact
 				// keep socket. The process nonce changes on restart.
+				const remaining = Number(at) + windowMs - Number(now);
+				remember(id, reason, observed + remaining, observed);
 				if (origin !== owner) {
-					if (!cold || Number(at) + windowMs > Number(now)) apply(id, reason);
-					else if (sequence > previouslyAcknowledged) {
-						try { release(id); } catch { throw new RevocationError('release_failed'); }
-					}
+					if (!cold || remaining > 0) apply(id, reason);
+					else if (sequence > previouslyAcknowledged) release(id);
 				}
 			}
 			if (sequence !== Number(from)) await command('ack', from, sequence);
+			acknowledged = sequence;
 			if (sequence >= through) break;
 			if (!entries.length) throw new RevocationError('history_gap');
 		}
@@ -181,14 +255,17 @@ export function createRevocation(client, options) {
 		if (epoch !== transportEpoch) throw new RevocationError('transport_unavailable');
 		admitted = !stopped;
 	}
+	function failRead(error) {
+		admitted = false;
+		if (!stopped && (error.code === 'history_gap' || error.code === 'worker_replaced')) {
+			stopped = true;
+			revokeTracked();
+		}
+	}
 	function ready() {
 		if (stopped) return Promise.reject(new RevocationError('closed'));
 		flight ??= read().catch(error => {
-			admitted = false;
-			if (error.code === 'history_gap' || error.code === 'worker_replaced') {
-				stopped = true;
-				revokeTracked();
-			}
+			failRead(error);
 			throw error;
 		}).finally(() => { flight = undefined; });
 		return flight;
@@ -212,12 +289,34 @@ export function createRevocation(client, options) {
 			// Local cleanup is also required for app-owned holds predating the
 			// local socket index. No raw identity crosses the Redis boundary.
 			if (stopped) throw new RevocationError('closed');
-			let count, localFailure;
-			try { count = apply(id, reason, keep, identity); } catch (error) { localFailure = error; }
-			await ready();
-			await command('append', maxEvents, windowMs, id, reason);
-			if (localFailure) throw localFailure;
-			return count;
+			const now = monotonicNow();
+			remember(id, reason, now + windowMs, now);
+			// A slow registration, append or lost reply can outlive the local
+			// provisional deadline. Keep admission fenced through the origin's own
+			// acknowledged stream position and its authoritative remaining window.
+			const pin = pending.get(id), indexed = pin !== undefined || pending.size < maxRecent;
+			if (indexed) pending.set(id, { count: (pin?.count ?? 0) + 1, reason });
+			else pendingOverflow++;
+			try {
+				let count, localFailure;
+				try { count = apply(id, reason, keep, identity); } catch (error) { localFailure = error; }
+				await ready();
+				let receipt;
+				try { receipt = await command('append', maxEvents, windowMs, id, reason); }
+				catch (error) {
+					if (error.code !== 'stream_capacity') failRead(error);
+					throw error;
+				}
+				while (acknowledged < Number(receipt[1])) await ready();
+				if (localFailure) throw localFailure;
+				return count;
+			} finally {
+				if (!indexed) pendingOverflow--;
+				else {
+					const current = pending.get(id);
+					if (--current.count === 0) pending.delete(id);
+				}
+			}
 		},
 		async destroy() {
 			if (destroyed) return;
@@ -228,11 +327,13 @@ export function createRevocation(client, options) {
 			client.redis.removeListener?.('reconnecting', offline);
 			await flight?.catch(() => {});
 			revokeTracked();
-			if (registered) {
+			if (attemptedRegistration) {
 				try { await command('retire'); } catch (error) { if (error.code !== 'worker_replaced') throw error; }
 			}
 			for (const row of rows.values()) if (row.timer) clearTimer(row.timer);
 			rows.clear();
+			currentRegistry = undefined;
+			recent.clear();
 			destroyed = true;
 		}
 	};

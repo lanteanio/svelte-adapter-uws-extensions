@@ -14,7 +14,15 @@ local function now()
   local t = redis.call('TIME')
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 end
+if op == 'observe' then
+  return {'ok', redis.call('HGET', KEYS[3], worker) or '', redis.call('HGET', KEYS[3], ':retired') or ''}
+end
 if op == 'register' then
+  local current = redis.call('HGET', KEYS[3], worker)
+  if current == owner then return {'ok', tonumber(redis.call('HGET', KEYS[3], worker .. ':prior')) or 0} end
+  if (current or '') ~= ARGV[6] then return {'worker_replaced'} end
+  local retired = redis.call('HGET', KEYS[3], ':retired') or ''
+  if not current and retired ~= ARGV[7] then return {'ok', 'changed', retired} end
   if not stored then
     if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3]) > 0 then return {'history_gap'} end
     redis.call('SET', KEYS[4], signature)
@@ -38,6 +46,7 @@ if op == 'register' then
 end
 if not stored or redis.call('HGET', KEYS[3], worker) ~= owner then return {'worker_replaced'} end
 if op == 'retire' then
+  redis.call('HSET', KEYS[3], ':retired', owner)
   redis.call('ZREM', KEYS[2], worker)
   redis.call('HDEL', KEYS[3], worker, worker .. ':prior')
   return {'ok'}
@@ -69,5 +78,5 @@ end
 if high >= 9007199254740990 then return {'stream_capacity'} end
 redis.call('XADD', KEYS[1], 'MAXLEN', '=', cap, decimal(high + 1) .. '-0',
   'at', decimal(time), 'identity', ARGV[7], 'reason', ARGV[8], 'origin', owner)
-return {'ok'}
+return {'ok', high + 1}
 `;

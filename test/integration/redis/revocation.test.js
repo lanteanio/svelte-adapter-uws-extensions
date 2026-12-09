@@ -5,10 +5,20 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { createBackendClient } from '../helpers/backend.js';
 import { createRevocation, RevocationError } from '../../../src/redis/revocation.js';
 
+import { monotonicNow, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
+
 const clients = [], registries = [];
 const secret = randomBytes(32);
-function worker(workerId, namespace, options = {}) {
+function worker(workerId, namespace, options = {}, intercept) {
 	const client = createBackendClient({ keyPrefix: 'rt2454:' });
+	if (intercept) {
+		const define = client.redis.defineCommand.bind(client.redis);
+		client.redis.defineCommand = (name, spec) => {
+			define(name, spec);
+			const command = client.redis[name].bind(client.redis);
+			client.redis[name] = (...args) => intercept(args[5], () => command(...args), client.redis);
+		};
+	}
 	const registry = createRevocation(client, {
 		key: data => data.identity, secret, workerId, namespace, pollIntervalMs: 60000, ...options
 	});
@@ -24,6 +34,7 @@ const redisKeys = (client, namespace) => {
 afterEach(async () => {
 	await Promise.allSettled(registries.splice(0).map(registry => registry.destroy()));
 	await Promise.allSettled(clients.splice(0).map(client => client.quit()));
+	resetRuntimeEnv();
 });
 
 describe('durable identity revocation', () => {
@@ -162,6 +173,150 @@ describe('durable identity revocation', () => {
 		await b.ready();
 		expect(peer.end).toHaveBeenCalledWith(4403, 'session_revoked');
 		expect(b.hooks.open(socket('page67'))).toBe(false);
+	});
+
+	it.each([false, true])('retires safely after a registration error, persisted=%s', async persist => {
+		const n = randomUUID();
+		const w = worker('old', n, { maxWorkers: 1 }, async (op, send) => {
+			if (op !== 'register') return send();
+			if (persist) await send();
+			throw new Error('registration response lost');
+		});
+		await expect(w.ready()).rejects.toMatchObject({ code: 'transport_unavailable' });
+		await w.destroy();
+		const other = worker('other', n, { maxWorkers: 1 });
+		await expect(other.ready()).resolves.toBeUndefined();
+	});
+
+	it.each([false, true])('an ambiguous registration retry cannot replace a successor, persisted=%s', async persist => {
+		const n = randomUUID();
+		let first = true;
+		const old = worker('slot', n, {}, async (op, send) => {
+			if (op !== 'register' || !first) return send();
+			first = false;
+			if (persist) await send();
+			throw new Error('registration response lost');
+		});
+		await expect(old.ready()).rejects.toMatchObject({ code: 'transport_unavailable' });
+		const successor = worker('slot', n);
+		await successor.ready();
+		await expect(old.ready()).rejects.toMatchObject({ code: 'worker_replaced' });
+		await old.destroy();
+		await expect(successor.revoke('user')).resolves.toBe(0);
+	});
+
+	it('acknowledges an ambiguous registration without taking over or rewinding again', async () => {
+		const n = randomUUID();
+		let first = true;
+		const old = worker('slot', n, {}, async (op, send) => {
+			const reply = await send();
+			if (op === 'register' && first) { first = false; throw new Error('lost reply'); }
+			return reply;
+		});
+		await expect(old.ready()).rejects.toMatchObject({ code: 'transport_unavailable' });
+		await expect(old.ready()).resolves.toBeUndefined();
+		expect(old.hooks.open(socket('user'))).toBe(true);
+	});
+
+	it('closes existing sockets when a delayed record expires and admits fresh authenticated opens', async () => {
+		const n = randomUUID(), a = worker('a', n, { windowMs: 30 }), b = worker('b', n, { windowMs: 30 });
+		await Promise.all([a.ready(), b.ready()]);
+		const previous = socket('user');
+		b.hooks.open(previous);
+		await a.revoke('user');
+		await wait(60);
+		await b.ready();
+		expect(previous.end).toHaveBeenCalledWith(4403, 'session_revoked');
+		expect(b.hooks.open(socket('user'))).toBe(true);
+	});
+
+	it('fences a restarting worker only for the remaining Redis lifetime', async () => {
+		const n = randomUUID(), windowMs = 60000, a = worker('a', n, { windowMs });
+		await a.ready();
+		await a.revoke('user', { reason: 'user_banned' });
+		await wait(30);
+		let clock = monotonicNow(), remaining;
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const b = worker('restart', n, { windowMs }, async (op, send) => {
+			const reply = await send();
+			if (op === 'read' && reply[4].length) remaining = Number(reply[4][0][1][1]) + windowMs - Number(reply[3]);
+			return reply;
+		});
+		await b.ready();
+		expect(remaining).toBeGreaterThan(0);
+		expect(remaining).toBeLessThan(windowMs);
+		const denied = socket('user');
+		expect(b.hooks.open(denied)).toBe(false);
+		expect(denied.end).toHaveBeenCalledWith(4403, 'user_banned');
+		clock += remaining;
+		expect(b.hooks.open(socket('user'))).toBe(true);
+	});
+
+	it('holds admission closed if the connection drops between a successful read and its observation', async () => {
+		let armed = false;
+		const n = randomUUID(), w = worker('one', n, {}, async (op, send, redis) => {
+			const reply = await send();
+			if (op === 'read' && armed) {
+				armed = false;
+				const end = once(redis, 'end');
+				redis.disconnect();
+				await end;
+			}
+			return reply;
+		});
+		await w.ready();
+		armed = true;
+		await expect(w.ready()).rejects.toMatchObject({ code: 'transport_unavailable' });
+		expect(w.hooks.open(socket('one'))).toBe(false);
+		await w.client.redis.connect();
+		await w.ready();
+		expect(w.hooks.open(socket('one'))).toBe(true);
+	});
+
+	it('holds the origin fence through a delayed append and revokes across the kept and newly admitted socket generations', async () => {
+		let resume, waiting;
+		const paused = new Promise(resolve => { waiting = resolve; });
+		const gate = new Promise(resolve => { resume = resolve; });
+		let clock = monotonicNow();
+		setRuntimeEnv({ clock: { monotonic: () => clock } });
+		const w = worker('origin', randomUUID(), { windowMs: 100 }, async (op, send) => {
+			if (op === 'append') { waiting(); await gate; }
+			return send();
+		});
+		await w.ready();
+		const keep = socket('p');
+		w.hooks.open(keep);
+		const operation = w.revoke('p', { keep });
+		await paused;
+		clock += 101;
+		expect(w.hooks.open(socket('p'))).toBe(false);
+		resume();
+		await operation;
+		expect(keep.end).not.toHaveBeenCalled();
+		clock += 101;
+		const fresh = socket('p');
+		expect(w.hooks.open(fresh)).toBe(true);
+		await expect(w.revoke('p', { reason: 'user_banned' })).resolves.toBe(2);
+		for (const ws of [keep, fresh]) expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'user_banned');
+	});
+
+	it('fences the losing owner immediately if a replacement lands between read and append', async () => {
+		const n = randomUUID();
+		let successor;
+		const old = worker('slot', n, {}, async (op, send) => {
+			if (op === 'append') {
+				successor = worker('slot', n);
+				await successor.ready();
+			}
+			return send();
+		});
+		await old.ready();
+		const live = socket('somebody');
+		old.hooks.open(live);
+		await expect(old.revoke('user')).rejects.toMatchObject({ code: 'worker_replaced' });
+		expect(live.end).toHaveBeenCalledWith(4403, 'policy');
+		expect(old.hooks.open(socket('another'))).toBe(false);
+		expect(successor.hooks.open(socket('another'))).toBe(true);
 	});
 
 	it('refuses invalid identities and reasons with redacted errors', async () => {
