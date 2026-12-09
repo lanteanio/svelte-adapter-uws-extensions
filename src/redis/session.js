@@ -32,7 +32,7 @@
 
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
+import { execMultiSlot, firstCommandError, isCluster, clusterTopology, keySlot } from '../shared/cluster.js';
 import { MAX_REDIS_PIPELINE_COMMANDS } from '../shared/caps.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { defineOptions, option, wholeExpiry } from '../shared/options.js';
@@ -41,6 +41,18 @@ import { keepClientCommandDataOutOfErrors, rethrowWithoutCommandData } from '../
 import { readIdentity, purgeIdentity, sameIdentity, identityKey, identityTuple, tupleIdentity, legacyResidueError } from '../shared/forget-identity.js';
 
 // Delete only the exact record inspected; a concurrent replacement survives.
+// Redis 6 lacks PEXPIRE GT. Compare on the primary that owns this key.
+const EXTEND_COVERAGE = `-- SESSION_EXTEND_COVERAGE
+pcall(redis.replicate_commands)
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl == -2 then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+elseif ttl >= 0 and ttl < tonumber(ARGV[2]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 1
+`;
+
 const ERASE_RECORD = `
 -- SESSION_ERASE_RECORD
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -697,9 +709,9 @@ export function createDistributedSession(client, options = {}) {
 	// slid it reached the server.
 	//
 	// A renewal is `SET key value NX PX 1.5 * ttlMs` plus `PEXPIRE key
-	// 1.5 * ttlMs GT` (see sendRenewal), plain commands a client allowed SET but
-	// not EVAL can send. A renewal only ever moves the expiry forward, whatever
-	// the renewing store's ttlMs.
+	// 1.5 * ttlMs GT` when the server supports GT. Older servers use an
+	// atomic compare-and-extend, including for a client without scripting
+	// permission. A shorter-lived store cannot move another deadline back.
 	//
 	// Before a write or slide the store awaits a renewal when its estimate of
 	// what is left falls under AWAIT_BELOW = 1.25 * ttlMs: the command is sent
@@ -745,29 +757,70 @@ export function createDistributedSession(client, options = {}) {
 		coverage = renewal;
 		return renewal;
 	}
-	// SET NX creates the key; PEXPIRE GT then only ever moves its expiry
-	// forward, so a store with a shorter ttlMs on the same prefix cannot
-	// shorten what a longer one set. Both are sent in the same tick, one round
-	// trip on the key's connection. A server older than Redis 7 rejects GT;
-	// the store then renews with a plain SET PX, which can shorten it.
+	// A no-EVAL ACL on a pre-7 server uses WATCH on a private connection.
+	// Pin the transaction to one primary without reconnect/replay: moving to
+	// another connection between WATCH and EXEC would lose the comparison.
+	async function extendWatched(key) {
+		let primary = redis;
+		if (isCluster(redis)) {
+			const address = redis.slots?.[keySlot((redis.options?.keyPrefix || '') + key)]?.[0];
+			primary = redis.nodes('master').find(node => node.options.host + ':' + node.options.port === address);
+			if (!primary) throw new Error('session: the coverage primary is unavailable');
+		}
+		const connection = primary.duplicate({
+			keyPrefix: redis.options?.keyPrefix || primary.options?.keyPrefix || '',
+			enableOfflineQueue: true, retryStrategy: null, reconnectOnError: null,
+			autoResendUnfulfilledCommands: false, maxRetriesPerRequest: 0
+		});
+		try {
+			for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
+				await connection.watch(key);
+				const remaining = Number(await connection.pttl(key));
+				if (remaining === -1 || remaining >= COVERAGE_TTL) return;
+				const tx = connection.multi();
+				if (remaining === -2) tx.set(key, COVERAGE_VALUE, 'PX', COVERAGE_TTL);
+				else tx.pexpire(key, COVERAGE_TTL);
+				const result = await tx.exec();
+				if (result === null) continue;
+				const error = firstCommandError(result);
+				if (error) throw error;
+				return;
+			}
+			throw new Error('session: the coverage changed during every renewal attempt');
+		} finally { connection.disconnect(); }
+	}
 	let gtUnsupported = false;
+	let scriptDenied = false;
+	async function extendLegacy(key) {
+		if (!scriptDenied) {
+			try { await evalCached(redis, EXTEND_COVERAGE, 1, key, COVERAGE_VALUE, COVERAGE_TTL); return; }
+			catch (error) {
+				if (!/\bNOPERM\b/i.test(String(error?.message))) throw error;
+				scriptDenied = true;
+			}
+		}
+		await extendWatched(key);
+	}
 	async function sendRenewal() {
 		const started = monotonicNow();
 		const wall = wallEpoch();
+		const key = coverageKey();
 		try {
+			const created = redis.set(key, COVERAGE_VALUE, 'NX', 'PX', COVERAGE_TTL);
+			let inserted;
 			if (gtUnsupported) {
-				await redis.set(coverageKey(), COVERAGE_VALUE, 'PX', COVERAGE_TTL);
+				inserted = await created;
 			} else {
-				const created = redis.set(coverageKey(), COVERAGE_VALUE, 'NX', 'PX', COVERAGE_TTL);
-				const extended = redis.pexpire(coverageKey(), COVERAGE_TTL, 'GT');
-				const [, outcome] = await Promise.allSettled([created, extended]);
-				await created;
-				if (outcome.status === 'rejected') {
-					if (!/syntax|wrong number|unsupported|unknown/i.test(String(outcome.reason?.message))) throw outcome.reason;
+				const extended = redis.pexpire(key, COVERAGE_TTL, 'GT');
+				const [creation, extension] = await Promise.allSettled([created, extended]);
+				if (creation.status === 'rejected') throw creation.reason;
+				inserted = creation.value;
+				if (extension.status === 'rejected') {
+					if (!/syntax|wrong number|unsupported|unknown/i.test(String(extension.reason?.message))) throw extension.reason;
 					gtUnsupported = true;
-					await redis.set(coverageKey(), COVERAGE_VALUE, 'PX', COVERAGE_TTL);
 				}
 			}
+			if (gtUnsupported && inserted !== 'OK') await extendLegacy(key);
 			breaker?.success();
 			coveredUntil = started + COVERAGE_TTL;
 			renewedMono = started;

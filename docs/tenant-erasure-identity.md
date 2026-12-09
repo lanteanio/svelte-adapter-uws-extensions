@@ -73,7 +73,9 @@ unknown:
   `sess:identity:v1:legacy-active` alive for `1.5 * ttlMs` on the server's
   clock, renewing it before its writes and slides with a `ttlMs / 4` margin,
   and purges report residue while the key exists, so for up to `1.5 * ttlMs`
-  after the last renewal. The migration guide covers its memory policy, its
+  after the last renewal. Redis 6 extends this key atomically with a keyed script.
+  A writer without scripting permission uses `WATCH`, `PTTL` and a private
+  transaction on the primary. The migration guide covers its memory policy, its
   Cluster dependency and how to end the window early. A legacy session still
   listed in the `forgetUserId` index of this user id is residue as well.
 - Redis registry: a `conns:<userId>` row written by `identify`.

@@ -13,6 +13,34 @@ sessionErasureContract(() => client);
 describe('session erasure index on a real server', () => {
 	const options = { forgetUserId: (data) => data?.userId, refreshOnGet: false, ttlMs: 30_000 };
 
+	it('preserves and extends pre-7 coverage when scripts are denied', async () => {
+		const redis = client.redis;
+		const key = client.key('sess:identity:v1:legacy-active');
+		await redis.set(key, 'active', 'PX', 60000);
+		const send = redis.sendCommand;
+		let scriptDenials = 0;
+		redis.sendCommand = function (command, ...args) {
+			if (command.name === 'pexpire' && command.args.some(arg => String(arg).toUpperCase() === 'GT')) {
+				return Promise.reject(new Error('ERR syntax error'));
+			}
+			if (/^eval/i.test(command.name)) {
+				scriptDenials++;
+				return Promise.reject(new Error('NOPERM'));
+			}
+			return send.call(this, command, ...args);
+		};
+		try {
+			const short = createDistributedSession(client, { ttlMs: 2000 });
+			await short.set('first', { owner: 'a' });
+			expect(await redis.pttl(key)).toBeGreaterThan(30000);
+			await redis.pexpire(key, 500);
+			const long = createDistributedSession(client, { ttlMs: 10000 });
+			await long.set('second', { owner: 'b' });
+			expect(await redis.pttl(key)).toBeGreaterThan(10000);
+			expect(scriptDenials).toBeGreaterThan(0);
+		} finally { redis.sendCommand = send; }
+	});
+
 	it('drops a logged-out token from a still-active owner hash', async () => {
 		const sessions = createDistributedSession(client, options);
 		await sessions.set('keep', { userId: 'target' });

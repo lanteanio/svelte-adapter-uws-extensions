@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis 6 session writers preserve longer erasure coverage deadlines during concurrent renewals, including for writers without scripting permission.
 - Session logout removes the token from its owner index on Redis versions with whole-hash expiry.
 - Redis group membership and cursor snapshots use the clock of their Redis primary to decide peer expiry across workers.
 
