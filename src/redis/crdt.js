@@ -1501,27 +1501,33 @@ export function createCrdtCluster(client, options = {}) {
 		if (destroyed) return { acquired: false, fresh: false };
 		assertSynced(topic, reached);
 		const key = client.key('crdt:persist:' + topic);
-		const r = await redis.set(key, instanceId, 'NX', 'PX', persistLeaseMs);
-		if (r !== 'OK') {
-			// Held by someone: renew only if it is ours (compare-and-pexpire).
-			const renew = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, instanceId, persistLeaseMs);
-			if (Number(renew) !== 1) {
+		let sentAt = monotonicNow();
+		const acquired = await redis.set(key, instanceId, 'NX', 'PX', persistLeaseMs) === 'OK';
+		let renew = !acquired;
+		if (acquired) {
+			freshLeases.add(topic);
+			if (!synced && known.has(topic)) {
+				// The previous writer may have held edits this replica never
+				// received. The lease can change hands during this round.
+				reached = await syncRound(topic);
+				if (destroyed) return { acquired: false, fresh: false };
+				await awaitRelayed(topic);
+				assertSynced(topic, reached);
+				renew = true;
+			}
+		}
+		if (destroyed) return { acquired: false, fresh: false };
+		if (renew) {
+			sentAt = monotonicNow();
+			const owned = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, instanceId, persistLeaseMs);
+			if (Number(owned) !== 1) {
 				freshLeases.delete(topic);
 				return { acquired: false, fresh: false };
 			}
-		} else {
-			freshLeases.add(topic);
 		}
-		if (r === 'OK' && !synced && known.has(topic)) {
-			// Newly acquired: the previous writer may have held edits this
-			// replica never received.
-			reached = await syncRound(topic);
-			if (destroyed) return { acquired: false, fresh: false };
-			await awaitRelayed(topic);
-		}
-		if (destroyed) return { acquired: false, fresh: false };
-		// Edits marked or relays started while the lease was being taken
-		// count as well.
+		if (destroyed || monotonicNow() - sentAt >= persistLeaseMs) return { acquired: false, fresh: false };
+		// A relay started during the ownership check has not yet been confirmed.
+		if (inflight.has(topic)) throw relayPending();
 		assertSynced(topic, reached);
 		return { acquired: true, fresh: consume ? freshLeases.delete(topic) : freshLeases.has(topic) };
 	}

@@ -102,16 +102,19 @@ describe('redis crdt cluster coordinator (integration)', () => {
 		return { updates, syncRequests, syncReplies };
 	}
 
-	it('relays an applied update across connections, echo-suppressing the sender', async () => {
-		const a = track(createCrdtCluster(client));
-		const b = track(createCrdtCluster(client));
+	async function subscribedPair(label) {
+		const name = 'crdt-' + label + '-' + process.pid;
+		const named = namedDuplicates(client, name);
+		const a = track(createCrdtCluster(named));
+		const b = track(createCrdtCluster(named));
 		const ra = recorder(a);
 		const rb = recorder(b);
-		// Let both subscribers attach before publishing.
-		a.requestSync('warmup', 'warmup', []);
-		b.requestSync('warmup', 'warmup', []);
-		await wait(100);
-		ra.syncRequests.length = 0; rb.syncRequests.length = 0;
+		await waitFor(async () => (await namedPubsubClients(client, name)).length === 2, 10000);
+		return { a, b, ra, rb };
+	}
+
+	it('relays an applied update across connections, echo-suppressing the sender', async () => {
+		const { a, b, ra, rb } = await subscribedPair('relay');
 
 		a.relayUpdate('dk1', 'board:1', [1, 2, 3, 4]);
 		await waitFor(() => rb.updates.length > 0);
@@ -120,14 +123,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 	});
 
 	it('round-trips a cold-join sync request and a targeted reply', async () => {
-		const a = track(createCrdtCluster(client));
-		const b = track(createCrdtCluster(client));
-		const ra = recorder(a);
-		const rb = recorder(b);
-		a.requestSync('warmup', 'warmup', []);
-		b.requestSync('warmup', 'warmup', []);
-		await wait(100);
-		ra.syncRequests.length = 0; rb.syncRequests.length = 0;
+		const { a, b, ra, rb } = await subscribedPair('sync');
 
 		// B cold-joins board:9.
 		b.requestSync('dk1', 'board:9', [5]);

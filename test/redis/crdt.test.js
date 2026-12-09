@@ -11,6 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vites
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createCrdtCluster } from '../../src/redis/crdt.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { createDocInstance, createBackend, itemsOf } from '../helpers/crdt-replica-harness.js';
 
@@ -117,6 +118,19 @@ describe('createCrdtCluster per-topic persist lease', () => {
 		expect(await a.acquirePersist('board:1')).toBe(true); // first acquires
 		expect(await b.acquirePersist('board:1')).toBe(false); // someone else holds it
 		expect(await a.acquirePersist('board:1')).toBe(true); // holder renews
+	});
+
+	it('refuses an acquisition reply delayed beyond the lease deadline', async () => {
+		let elapsed = 0;
+		setRuntimeEnv({ clock: { monotonic: () => elapsed } });
+		const set = client.redis.set.bind(client.redis);
+		client.redis.set = async (...args) => {
+			const reply = await set(...args);
+			elapsed += 120_000;
+			return reply;
+		};
+		try { expect(await a.acquirePersist('board:1')).toBe(false); }
+		finally { resetRuntimeEnv(); }
 	});
 
 	it('reports a fresh lease only for a new acquisition, never a renewal or denial', async () => {
@@ -235,8 +249,10 @@ describe('createCrdtCluster repair after a lost relay', () => {
 	});
 
 	it('retries a relay Redis failed without any breaker until the peers have it', async () => {
-		const a = instance();
-		const b = instance();
+		// A persistence attempt also initiates repair. Exercise the relay retry alone.
+		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
+		const a = instance({}, quiet);
+		const b = instance({}, quiet);
 		await a.join(TOPIC);
 		await b.join(TOPIC);
 		await settle();
@@ -277,6 +293,20 @@ describe('createCrdtCluster repair after a lost relay', () => {
 		const started = Date.now();
 		expect(await b.crdt.acquirePersist(TOPIC)).toBe(true);
 		expect(Date.now() - started).toBeLessThan(100);
+	});
+
+	it('confirms it still owns a fresh lease after synchronizing the replica', async () => {
+		const a = instance({}, { debounceWait: 60000, debounceMaxWait: 60000 });
+		await a.join(TOPIC);
+		await settle();
+		const key = client.key('crdt:persist:' + TOPIC);
+		const publish = client.redis.publish.bind(client.redis);
+		client.redis.publish = async (channel, message) => {
+			if (JSON.parse(message).k === 'sreq') await client.redis.set(key, 'replacement', 'PX', 60000);
+			return publish(channel, message);
+		};
+		expect(await a.crdt.acquirePersistDetailed(TOPIC)).toEqual({ acquired: false, fresh: false });
+		expect(await client.redis.get(key)).toBe('replacement');
 	});
 
 	it('moves no document bytes when a fresh lease finds the replicas converged', async () => {
@@ -713,6 +743,29 @@ describe('createCrdtCluster repair after a lost relay', () => {
 			}
 		};
 	}
+
+	it('rejects a renewal when a local relay starts during the ownership check', async () => {
+		const a = instance({}, { debounceWait: 60000, debounceMaxWait: 60000 });
+		await a.join(TOPIC);
+		await settle();
+		expect(await a.crdt.acquirePersist(TOPIC)).toBe(true);
+		const hold = holdUpdates(a);
+		const set = client.redis.set.bind(client.redis);
+		client.redis.set = async (...args) => {
+			const result = await set(...args);
+			a.edit(TOPIC, 'during-renewal', 1);
+			return result;
+		};
+		try {
+			await expect(a.crdt.acquirePersist(TOPIC)).rejects.toMatchObject({ code: 'CRDT_RELAY_PENDING' });
+			expect(hold.held).toHaveLength(1);
+		} finally {
+			client.redis.set = set;
+			hold.release();
+		}
+		await settle();
+		expect(await a.crdt.acquirePersist(TOPIC)).toBe(true);
+	});
 
 	it('refuses persistence while Redis has not confirmed the relay of a local edit', async () => {
 		const quiet = { debounceWait: 60000, debounceMaxWait: 60000 };
@@ -1200,7 +1253,7 @@ describe('createCrdtCluster states past the part limit', () => {
 	let bigA;
 	let bigB;
 	beforeEach(() => {
-		bigA ??= new Array(SIZE).fill(7);
+		bigA ??= new Uint8Array(SIZE).fill(7);
 		if (!bigB) { bigB = bigA.slice(); bigB[0] = 8; }
 	});
 	afterAll(() => { bigA = null; bigB = null; });
@@ -1301,7 +1354,7 @@ describe('createCrdtCluster states past the part limit', () => {
 
 describe('createCrdtCluster states past the part limit on a Redis Cluster', () => {
 	let big;
-	beforeEach(() => { big ??= new Array(38000000).fill(7); });
+	beforeEach(() => { big ??= new Uint8Array(38000000).fill(7); });
 	afterAll(() => { big = null; });
 
 	/** A lone holder on a client whose nodes answer PUBSUB NUMSUB through `numsub`. */
@@ -1599,7 +1652,7 @@ describe('createCrdtCluster documents past the relay limit', () => {
 		try {
 			await settle();
 			// The room one part leaves for data, read off a small split envelope.
-			a.relayUpdate('dk1', 'doc:edge', new Array(900000).fill(7));
+			a.relayUpdate('dk1', 'doc:edge', new Uint8Array(900000).fill(7));
 			await settle();
 			const room = parts[0];
 			received.length = 0;
@@ -1607,16 +1660,16 @@ describe('createCrdtCluster documents past the relay limit', () => {
 			// The most whole base64 quanta that whole parts of that room carry
 			// within what a receiver holds for one sender.
 			const of = Math.floor((48 * 1024 * 1024) / room);
-			const bytes = new Array(3 * Math.floor((of * room) / 4)).fill(7);
-			a.relayUpdate('dk1', 'doc:edge', bytes);
+			const length = 3 * Math.floor((of * room) / 4);
+			const bytes = new Uint8Array(length + 3).fill(7);
+			a.relayUpdate('dk1', 'doc:edge', bytes.subarray(0, length));
 			await settle();
 			expect(parts).toHaveLength(of);
-			expect(received).toHaveLength(1);
-			expect(received[0].length).toBe(bytes.length);
+			expect(received.length).toBe(1);
+			expect(received[0].length).toBe(length);
 			received.length = 0;
 			parts.length = 0;
 			// Three bytes more need one more part, which no receiver accepts.
-			bytes.push(7, 7, 7);
 			a.relayUpdate('dk1', 'doc:edge', bytes);
 			await settle();
 			expect(parts).toHaveLength(0);
