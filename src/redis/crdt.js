@@ -193,6 +193,19 @@ function byteArray(bytes) {
 	return Array.isArray(bytes) ? bytes : Array.from(bytes);
 }
 
+/**
+ * A decoded payload as the inbound handlers receive it: a number array, the
+ * published handler contract. `raw` is the field the envelope carried; a
+ * version 1 array was validated while decoding and is handed over as is, any
+ * other payload is copied out of its decoded bytes.
+ * @param {unknown} raw
+ * @param {Uint8Array} bytes
+ * @returns {number[]}
+ */
+function handlerBytes(raw, bytes) {
+	return Array.isArray(raw) ? raw : Array.from(bytes);
+}
+
 /** Encode a Uint8Array (zero-copy view) or byte array to standard base64. */
 function encodeBase64(bytes) {
 	if (Buffer.isBuffer(bytes)) return bytes.toString('base64');
@@ -512,7 +525,7 @@ export function createCrdtCluster(client, options = {}) {
 		const slot = { declKey, topic, bytes: null };
 		capture = slot;
 		try {
-			h(declKey, topic, EMPTY_BYTES, localReplyTo);
+			h(declKey, topic, [], localReplyTo);
 		} catch {
 			/* a handler that throws holds nothing readable */
 		} finally {
@@ -1011,7 +1024,7 @@ export function createCrdtCluster(client, options = {}) {
 		} else if (kind === KIND_UPDATE) {
 			if (handlers.onUpdate) {
 				const bytes = decodeEnvelopeBytes(parsed);
-				if (bytes !== null) handlers.onUpdate(declKey, topic, bytes);
+				if (bytes !== null) handlers.onUpdate(declKey, topic, handlerBytes(parsed.b, bytes));
 			}
 		} else if (kind === KIND_SYNC_REQUEST) {
 			answerSyncRequest(parsed, declKey, topic);
@@ -1026,7 +1039,7 @@ export function createCrdtCluster(client, options = {}) {
 				&& !oversize.has(topic) && pushedRounds.get(topic)?.confirmed >= replyRound;
 			const beforeMerge = alreadyPushed ? readState(declKey, topic) : null;
 			const beforeDigest = beforeMerge === null ? null : digestOf(beforeMerge);
-			if (bytes.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, bytes);
+			if (bytes.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, handlerBytes(parsed.b, bytes));
 			if (declKey === known.get(topic)) {
 				const round = rounds.get(topic);
 				const running = round !== undefined && !round.done;
@@ -1116,7 +1129,7 @@ export function createCrdtCluster(client, options = {}) {
 			const prev = answering;
 			answering = ctx;
 			try {
-				handlers.onSyncRequest(declKey, topic, v, from);
+				handlers.onSyncRequest(declKey, topic, handlerBytes(parsed.v, v), from);
 			} finally {
 				answering = prev;
 			}
@@ -1553,6 +1566,7 @@ export function createCrdtCluster(client, options = {}) {
 		 *   - onSyncReply(declKey, topic, bytes): apply a peer's catch-up diff locally + fan out.
 		 *   - hasTopic(declKey, topic): optional lightweight check for whether a topic
 		 *     is currently loaded locally, used by background sweeps to avoid full state encodes.
+		 * `bytes` and `sv` are number arrays, whichever wire version carried them.
 		 * @param {{ onUpdate?: Function, onSyncRequest?: Function, onSyncReply?: Function, hasTopic?: Function }} h
 		 */
 		onMessage(h) {

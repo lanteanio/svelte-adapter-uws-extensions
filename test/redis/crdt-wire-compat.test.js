@@ -129,7 +129,7 @@ describe('createCrdtCluster beside a 0.6.0-next.65 coordinator', () => {
 		published.relayUpdate('dk', 'doc:1', [6, 7]);
 		await settle();
 		expect(rp.updates).toEqual([[1, 2, 3], [4, 5]]);
-		expect(rc.updates).toEqual([new Uint8Array([6, 7])]);
+		expect(rc.updates).toEqual([[6, 7]]);
 	});
 
 	it('answers cold joins in both directions with the state vector intact', async () => {
@@ -137,7 +137,7 @@ describe('createCrdtCluster beside a 0.6.0-next.65 coordinator', () => {
 		await settle();
 		published.requestSync('dk', 'doc:1', [5]);
 		await settle();
-		expect(rc.syncRequests).toEqual([{ sv: new Uint8Array([5]), from: published.instanceId }]);
+		expect(rc.syncRequests).toEqual([{ sv: [5], from: published.instanceId }]);
 		current.sendSyncReply('dk', 'doc:1', new Uint8Array([42, 7]), published.instanceId);
 		await settle();
 		expect(rp.syncReplies).toEqual([[42, 7]]);
@@ -147,7 +147,7 @@ describe('createCrdtCluster beside a 0.6.0-next.65 coordinator', () => {
 		expect(rp.syncRequests).toEqual([{ sv: [8, 9], from: current.instanceId }]);
 		published.sendSyncReply('dk', 'doc:2', [3, 1], current.instanceId);
 		await settle();
-		expect(rc.syncReplies).toEqual([new Uint8Array([3, 1])]);
+		expect(rc.syncReplies).toEqual([[3, 1]]);
 	});
 
 	it('carries envelopes over maxEnvelopeBytes as parts in both directions', async () => {
@@ -160,7 +160,7 @@ describe('createCrdtCluster beside a 0.6.0-next.65 coordinator', () => {
 		await settle();
 		expect(rp.updates).toHaveLength(1);
 		expect(rp.updates[0]).toEqual(Array.from(payload));
-		expect(rc.updates).toEqual([new Uint8Array(Array.from(payload).reverse())]);
+		expect(rc.updates).toEqual([Array.from(payload).reverse()]);
 	});
 
 	it('sends only envelopes the published decoder reads: number arrays and no version field', async () => {
