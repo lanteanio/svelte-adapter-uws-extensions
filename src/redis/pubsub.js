@@ -1,3 +1,4 @@
+import { createClusterPublisher } from './_cluster-publisher.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
@@ -243,8 +244,8 @@ export function createPubSubBus(client, options = {}) {
 		relay: (data) => scheduleRelay(JSON.stringify({ instanceId, topic: systemChannel, event: 'recovered', data, s: false }), 1),
 		// An empty batch: peers parse it and deliver nothing.
 		probe: () => {
-			const redis = relayPublisher();
-			return redis.publish(channel, JSON.stringify({ instanceId, batch: [] }));
+			const publish = redis => redis.publish(channel, JSON.stringify({ instanceId, batch: [] }));
+			return clusterPublisher ? clusterPublisher.submit(publish) : publish(client.redis);
 		},
 		gone: () => client.redis.status === 'end',
 		detached: () => {
@@ -681,20 +682,7 @@ export function createPubSubBus(client, options = {}) {
 		return relayable;
 	}
 
-	// A keyless Cluster pipeline may choose a different origin for each chunk.
-	// Its reply does not fence gossip from that origin, so keep a ready master
-	// for successive chunks. Borrow the existing node; its deadlines and
-	// lifecycle remain owned by the caller's Cluster.
-	const clusteredPublisher = isCluster(client.redis);
-	let publisher = null;
-	function relayPublisher() {
-		if (!clusteredPublisher) return client.redis;
-		const masters = /** @type {any} */ (client.redis).nodes('master');
-		if (publisher?.status === 'ready' && masters.includes(publisher)) return publisher;
-		publisher = masters.find(node => node.status === 'ready') || null;
-		if (!publisher) throw operationError('REDIS_CLUSTER_PUBLISHER_UNAVAILABLE', 'No ready Redis Cluster publisher');
-		return publisher;
-	}
+	const clusterPublisher = isCluster(client.redis) ? createClusterPublisher(client.redis, MAX_PENDING_RELAY_MS) : null;
 
 	function queueFinalGapNotices(topics, data, jitterMs) {
 		for (let i = 0; i < topics.length; i++) {
@@ -708,7 +696,8 @@ export function createPubSubBus(client, options = {}) {
 		const submitted = gapNotices.generation;
 		let totalMessages = 0;
 		for (let i = 0; i < batch.length; i++) totalMessages += batch[i].count;
-		try { guardBreaker(b); } catch {
+		let release;
+		try { release = guardBreaker(b); } catch {
 			hints?.lostOutbound();
 			relayMetrics?.dropped('breaker_open', batch.length, totalMessages);
 			lostEntries(batch, submitted);
@@ -716,13 +705,17 @@ export function createPubSubBus(client, options = {}) {
 		}
 		const started = relayMetrics?.start();
 		const failed = (err) => {
+			if (err?.code === 'BUS_DEACTIVATED') {
+				release();
+				relayMetrics?.dropped('deactivated', batch.length, totalMessages);
+				return;
+			}
 			hints?.lostOutbound();
 			relayMetrics?.settled(started, batch.length, batch.length, totalMessages);
 			b?.failure(err);
 			lostEntries(batch, submitted);
 		};
-		try {
-			const redis = relayPublisher();
+		const publish = redis => {
 			if (batch.length === 1) {
 				return redis.publish(channel, batch[0].msg).then(() => {
 					mBatchSize?.observe(1);
@@ -730,7 +723,7 @@ export function createPubSubBus(client, options = {}) {
 					relayMetrics?.settled(started, 1, 0, 0);
 					b?.success();
 					relayedOk(submitted);
-				}).catch(failed);
+				});
 			}
 			const pipe = redis.pipeline();
 			for (let i = 0; i < batch.length; i++) pipe.publish(channel, batch[i].msg);
@@ -751,7 +744,11 @@ export function createPubSubBus(client, options = {}) {
 				relayMetrics?.settled(started, batch.length, failedEnvelopes, totalMessages - relayed);
 				if (failedEnvelopes > 0) { hints?.lostOutbound(); b?.failure(err); }
 				else { b?.success(); relayedOk(submitted); }
-			}).catch(failed);
+			});
+		};
+		try {
+			const sending = clusterPublisher ? clusterPublisher.submit(publish, batch[0].enqueued) : publish(client.redis);
+			return sending.catch(failed);
 		} catch (err) { failed(err); }
 	}
 
@@ -1353,6 +1350,7 @@ export function createPubSubBus(client, options = {}) {
 			relayQueue.clear();
 			gapNotices.flushOutbound(queueFinalGapNotices);
 			relayQueue.drainNow();
+			clusterPublisher?.cancel();
 			wireCodecs.reset();
 			gapNotices.stop();
 			lastInboundRefetchAt = -Infinity;

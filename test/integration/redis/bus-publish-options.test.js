@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
 import { PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
-import { createBackendClient } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend } from '../helpers/backend.js';
 import { createPubSubBus } from '../../../src/redis/pubsub.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -68,6 +68,42 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 		expect(data.slice(0, 3).map(frame => frame.options.compress)).toEqual([false, true, false]);
 		if (fallback) expect(data.slice(3).map(frame => frame.options.compress)).toEqual([false, false, false]);
 		else expect(remote.publishedBatches[0].options).toBeUndefined();
+	} finally {
+		await a.deactivate();
+		await b.deactivate();
+		await client.quit();
+	}
+});
+
+it.skipIf(!isClusterBackend()).each([
+	['lazy', { lazyConnect: true }, false],
+	['eager', { lazyConnect: false }, false],
+	['lazy, fail-fast root', { lazyConnect: true, enableOfflineQueue: false }, true],
+	['lazy, fail-fast node options', { lazyConnect: true, redisOptions: { enableOfflineQueue: false } }, true]
+])('delivers fresh classic publications after %s Cluster startup', async (_label, options, failFast) => {
+	const client = createBackendClient({ options });
+	const channel = 'inttest-bus-startup:' + randomUUID();
+	const errors = [], local = mockPlatform(), remote = mockPlatform();
+	const breaker = { guard() {}, success() {}, failure(err) { errors.push(err); } };
+	const a = createPubSubBus(client, { channel, breaker }), b = createPubSubBus(client, { channel });
+	try {
+		await a.activate(local);
+		await b.activate(remote);
+		if (options.lazyConnect) expect(client.redis.status).toBe('wait');
+		const wrapped = a.wrap(local);
+		wrapped.publish('room', 'msg', 0);
+		if (failFast) {
+			await until(() => errors.length > 0);
+			expect(errors[0]).toMatchObject({ code: 'REDIS_CLUSTER_PUBLISHER_UNAVAILABLE' });
+			await until(() => client.redis.status === 'ready' && client.redis.nodes('master').some(node => node.status === 'ready'));
+		}
+		for (let i = 1; i <= 300; i++) wrapped.publish('room', 'msg', i);
+		await until(() => remote.published.some(frame => frame.event === 'msg' && frame.data === 300));
+		const messages = frames => frames.filter(frame => frame.event === 'msg').map(frame => frame.data);
+		const expected = Array.from({ length: 301 }, (_, i) => i);
+		expect(messages(local.published)).toEqual(expected);
+		expect(messages(remote.published)).toEqual(failFast ? expected.slice(1) : expected);
+		if (!failFast) expect(errors).toEqual([]);
 	} finally {
 		await a.deactivate();
 		await b.deactivate();
