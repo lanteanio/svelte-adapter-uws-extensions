@@ -31,6 +31,31 @@ describe('cursor erasure state keys', () => {
 	it.each(['cursor:room', 'prefix{}:cursor:{room}', 'prefix{unmatched'])('retains the one-key fence for %s', key => {
 		expect(erasureStateKey(key)).toBeNull();
 	});
+
+	it('keeps a room older than the cursor TTL quiet until an erasure marks it', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false, ttl: 2, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 100 });
+		trackers.push(tracker);
+		const platform = mockPlatform();
+		const mover = mockWs({ id: 'mover' }), erased = mockWs({ id: 'erased' });
+		await tracker.attach(mover, 'room', platform);
+		await tracker.attach(erased, 'room', platform);
+		const hash = client.key('cursor:{room}'), state = erasureStateKey(hash);
+		const seen = [];
+		for (let i = 0; i < 40; i++) {
+			tracker.update(mover, 'room', { x: i }, platform);
+			tracker.update(erased, 'room', { x: -i }, platform);
+			await vi.advanceTimersByTimeAsync(200);
+			if (i % 5 === 4) seen.push([await client.redis.exists(hash), await client.redis.get(state)]);
+		}
+		// Eight seconds of movement spans four 2-second TTLs.
+		expect(seen).toEqual(Array.from({ length: 8 }, () => [1, '0']));
+		expect(await tracker.purgeUser(null, 'erased')).toBe(1);
+		expect(await client.redis.get(state)).toBe('1');
+		tracker.update(mover, 'room', { x: 40 }, platform);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(await client.redis.get(state)).toBe('1');
+	});
 });
 
 describe('cursor erasure notifications', () => {

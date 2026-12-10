@@ -113,10 +113,11 @@ A cursor hash with a non-empty first Cluster hash tag can have a string
 companion formed by appending `:erase` to its full key. For example,
 `<keyPrefix>cursor:{board}:erase` belongs to the same slot as
 `<keyPrefix>cursor:{board}`. Hashes without such a tag keep the one-key receipt
-fence and have no companion. The companion contains `0` when no receipts were
-present at initialization and `1` when receipt checks are required. It expires
-after the cursor TTL. Snapshots do not refresh that TTL; a missing companion
-makes snapshots check the receipts for the fields they write.
+fence and have no companion. The companion contains `0` when the hash had no
+receipts at initialization and `1` when receipt checks are required. It expires
+after the cursor TTL. Each snapshot that finds `0` extends that TTL, so an
+active hash stays quiet until an erasure writes `1`; a missing companion makes
+snapshots check the receipts for the fields they write.
 
 **Do not run one-key erasure writers and companion-based snapshot writers
 concurrently. A rolling deployment or rollback that mixes them is not
@@ -162,9 +163,10 @@ elapsed time alone. Once deletion or expiry is verified, new snapshots check rec
 
 The new snapshot path issues `GET` on the companion and, when it is missing,
 `EXISTS` on the cursor hash. An absent hash allows the script to set companion
-state `0` with `SET ... EX <cursor TTL>`. For an existing hash it checks the
+state `0` with `SET ... EX <cursor TTL>`, and a later snapshot that reads `0`
+extends it with `EXPIRE`. For an existing hash without a companion it checks the
 receipt of each field in the write with `HMGET`. Erasure sets state `1` for the
-same TTL. Grant `+get`, `+set`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
+same TTL. Grant `+get`, `+set`, `+expire`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
 existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
 both keys. An ACL that lists exact cursor keys must also grant the companion
 `<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is

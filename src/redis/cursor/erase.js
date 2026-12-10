@@ -29,7 +29,11 @@ if #KEYS == 2 then
   -- An empty hash has no receipts. For an existing hash with an expired
   -- companion, check only the fields in this write. A rolling upgrade
   -- or delayed snapshot must still respect every older receipt.
-  if not state and redis.call('EXISTS', KEYS[1]) == 0 then
+  -- Every erasure sets '1' in the script that stores its receipt, so
+  -- extending a '0' keeps a busy hash quiet without hiding a receipt.
+  if state == '0' then
+    redis.call('EXPIRE', KEYS[2], ARGV[2])
+  elseif not state and redis.call('EXISTS', KEYS[1]) == 0 then
     state = '0'
     redis.call('SET', KEYS[2], state, 'EX', ARGV[2])
   end
