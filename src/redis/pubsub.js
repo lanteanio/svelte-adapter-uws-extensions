@@ -426,13 +426,15 @@ export function createPubSubBus(client, options = {}) {
 	// reported and dropped by scheduleRelay.
 	let traceOmissionReported = false;
 	function relayTraced(env, count, traceContext, dataJson) {
-		const plain = stringifyRelayEnvelope(env, dataJson);
+		return relaySerialized(stringifyRelayEnvelope(env, dataJson), count, env.topic, traceContext);
+	}
+	function relaySerialized(plain, count, topics, traceContext) {
 		if (traceContext === null) {
-			return scheduleRelay(plain, count, env.topic);
+			return scheduleRelay(plain, count, topics);
 		}
 		const traced = appendRelayTrace(plain, traceContext);
 		if (validator.acceptRaw(traced)) {
-			return scheduleRelay(traced, count, env.topic);
+			return scheduleRelay(traced, count, topics);
 		}
 		if (!traceOmissionReported && validator.acceptRaw(plain)) {
 			traceOmissionReported = true;
@@ -440,7 +442,7 @@ export function createPubSubBus(client, options = {}) {
 				attributes: { maxEnvelopeBytes: validator.maxBytes }
 			});
 		}
-		return scheduleRelay(plain, count, env.topic);
+		return scheduleRelay(plain, count, topics);
 	}
 
 	// Only a bus with a breaker publishes degraded / recovered, so only there
@@ -1018,8 +1020,15 @@ export function createPubSubBus(client, options = {}) {
 				const nativeWireRelay = wire && MULTI_WORKER_RUNTIME && local?.relay !== false;
 				const capturedData = nativeWireRelay ? data : receiptData(data);
 				const envelope = wire ? wireEnvelope(topic, event, capturedData, wire, delivery) : singleEnvelope(topic, event, capturedData, delivery);
+				// The platform serializes a JSON publish itself before it stamps
+				// one. A wire frame can reach binary readers without a JSON form,
+				// so the relay JSON is built first and a value without one is
+				// refused before anything is stamped or delivered.
+				const serialized = wire ? stringifyRelayEnvelope(envelope) : undefined;
 				delivery.onCommit = receipt => {
-					queued = relayTraced(envelope, 1, traceContext);
+					queued = serialized === undefined
+						? relayTraced(envelope, 1, traceContext)
+						: relaySerialized(serialized, 1, topic, traceContext);
 					report(receipt);
 				};
 				const result = wire
@@ -1095,8 +1104,10 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, wire, options, traceContext);
 					}
+					// Serialized before the local call, as in publishWithReceipt.
+					const serialized = stringifyRelayEnvelope(wireEnvelope(topic, event, data, wire, options));
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
-					relayTraced(wireEnvelope(topic, event, data, wire, options), 1, traceContext);
+					relaySerialized(serialized, 1, topic, traceContext);
 					return result;
 				});
 			};
@@ -1243,11 +1254,13 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, wire, options, null);
 					}
-					const result = platform.publishWire(topic, event, data, wire, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					// excludeWs is NOT carried: the excluded socket is local to this
 					// origin instance; other instances have no such socket and fan out
 					// fully (the adapter relays on its excludeWs walk path too).
-					scheduleRelay(JSON.stringify(wireEnvelope(topic, event, data, wire, options)), 1, topic);
+					// Serialized before the local call, as in publishWithReceipt.
+					const msg = JSON.stringify(wireEnvelope(topic, event, data, wire, options));
+					const result = platform.publishWire(topic, event, data, wire, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
+					scheduleRelay(msg, 1, topic);
 					return result;
 				} : undefined,
 				sendWire: typeof platform.sendWire === 'function' ? platform.sendWire.bind(platform) : undefined,

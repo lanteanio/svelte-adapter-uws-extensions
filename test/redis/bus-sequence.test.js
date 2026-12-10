@@ -235,7 +235,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); }
 	});
 
-	it('keeps native validation and skips payload serialization on egress refusal with receipts', async () => {
+	it('keeps native validation and skips JSON lane serialization on egress refusal with receipts', async () => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {}, egress: { topic: { messages: 1 }, windowMs: 30000 } });
 		const { b, busA, close } = await pair('refused-receipts:');
@@ -258,7 +258,9 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 				expect(reads).toBe(1);
 				server.platform.publish(lane, 'prime', null);
 				expect(send()).toEqual(lane === 'batch' ? [false] : false);
-				expect(reads).toBe(1);
+				// A wire publish builds its relay JSON before the local call,
+				// since a binary delivery may never serialize the value.
+				expect(reads).toBe(lane === 'publishWire' ? 2 : 1);
 			}
 			expect(calls).toEqual([]);
 			expect(b.published).toEqual([]);

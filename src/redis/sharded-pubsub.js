@@ -462,7 +462,9 @@ export function createShardedBus(client, options = {}) {
 	// cap on its own is reported and dropped by scheduleRelay.
 	let traceOmissionReported = false;
 	function relayTraced(channel, env, topics, traceContext, dataJson) {
-		const plain = stringifyRelayEnvelope(env, dataJson);
+		return relaySerialized(channel, stringifyRelayEnvelope(env, dataJson), topics, traceContext);
+	}
+	function relaySerialized(channel, plain, topics, traceContext) {
 		if (traceContext === null) {
 			return scheduleRelay(channel, plain, topics);
 		}
@@ -2102,8 +2104,15 @@ export function createShardedBus(client, options = {}) {
 				const nativeWireRelay = wire && MULTI_WORKER_RUNTIME && local?.relay !== false;
 				const capturedData = nativeWireRelay ? data : receiptData(data);
 				const envelope = wire ? wireEnvelope(topic, event, capturedData, wire, delivery) : singleEnvelope(topic, event, capturedData, delivery);
+				// The platform serializes a JSON publish itself before it stamps
+				// one. A wire frame can reach binary readers without a JSON form,
+				// so the relay JSON is built first and a value without one is
+				// refused before anything is stamped or delivered.
+				const serialized = wire ? stringifyRelayEnvelope(envelope) : undefined;
 				delivery.onCommit = receipt => {
-					queued = relayTraced(channelFor(topic), envelope, [topic], traceContext);
+					queued = serialized === undefined
+						? relayTraced(channelFor(topic), envelope, [topic], traceContext)
+						: relaySerialized(channelFor(topic), serialized, [topic], traceContext);
 					report(receipt);
 				};
 				const result = wire
@@ -2190,8 +2199,10 @@ export function createShardedBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, wire, opts, traceContext);
 					}
+					// Serialized before the local call, as in publishWithReceipt.
+					const serialized = stringifyRelayEnvelope(wireEnvelope(topic, event, data, wire, opts));
 					const result = platform.publishWire(topic, event, data, wire, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
-					relayTraced(channelFor(topic), wireEnvelope(topic, event, data, wire, opts), [topic], traceContext);
+					relaySerialized(channelFor(topic), serialized, [topic], traceContext);
 					return result;
 				});
 			};
@@ -2319,11 +2330,13 @@ export function createShardedBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, wire, opts, null);
 					}
-					const result = platform.publishWire(topic, event, data, wire, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					// excludeWs is NOT carried: the excluded socket is local to this
 					// origin instance; other instances have no such socket and fan out
 					// fully (the adapter relays on its excludeWs walk path too).
-					scheduleRelay(channelFor(topic), JSON.stringify(wireEnvelope(topic, event, data, wire, opts)), [topic]);
+					// Serialized before the local call, as in publishWithReceipt.
+					const msg = JSON.stringify(wireEnvelope(topic, event, data, wire, opts));
+					const result = platform.publishWire(topic, event, data, wire, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
+					scheduleRelay(channelFor(topic), msg, [topic]);
 					return result;
 				} : undefined,
 				sendWire: typeof platform.sendWire === 'function' ? platform.sendWire.bind(platform) : undefined,
