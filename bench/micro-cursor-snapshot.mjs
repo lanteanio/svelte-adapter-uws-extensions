@@ -1,5 +1,7 @@
 // Each observation runs in a fresh process. Set CURSOR_BENCH_ROUNDS,
 // CURSOR_BENCH_ITERATIONS and CURSOR_BENCH_REDIS_URL to override the defaults.
+// CURSOR_BENCH_AGED=1 keeps writing past a one-second cursor TTL before
+// sampling, so each hash is older than its first erasure-state companion.
 import { spawnSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +53,8 @@ return stored
 `;
 
 const url = process.env.CURSOR_BENCH_REDIS_URL || 'redis://127.0.0.1:56379';
+const aged = process.env.CURSOR_BENCH_AGED === '1';
+const ttl = aged ? 1 : 60;
 const scriptPath = fileURLToPath(import.meta.url);
 const widths = [1, 8, 64];
 
@@ -75,19 +79,24 @@ async function measure(mode, width, iterations) {
 	const key = `bench:cursor:{snapshot:paired:${width}}`;
 	const stateKey = mode === 'companion' ? erasureStateKey(key) : null;
 	const fields = [];
-	const args = [ERASE_FIELD, 60];
+	const args = [ERASE_FIELD, ttl];
 	for (let i = 0; i < width; i++) {
 		const field = `connection:${i}`, value = JSON.stringify({ user: 'mover', data: { x: i, y: i }, activation: 1, ts: 1 });
 		fields.push(field, value);
 		args.push(field, value);
 	}
 	const write = mode === 'unfenced'
-		? () => redis.pipeline().hset(key, ...fields).expire(key, 60).exec()
+		? () => redis.pipeline().hset(key, ...fields).expire(key, ttl).exec()
 		: mode === 'parent'
 			? () => redis.snapshotWrite(1, key, ...args)
 			: () => redis.snapshotWrite(2, key, stateKey, ...args);
 	try {
-		for (let i = 0; i < 200; i++) await write();
+		if (aged) {
+			const until = performance.now() + 1300;
+			while (performance.now() < until) await write();
+		} else {
+			for (let i = 0; i < 200; i++) await write();
+		}
 		const samples = [];
 		for (let i = 0; i < iterations; i++) {
 			const started = performance.now();
