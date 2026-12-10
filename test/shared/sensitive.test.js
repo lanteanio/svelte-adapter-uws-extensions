@@ -318,6 +318,77 @@ describe('shared/sensitive: redactConnectionUrl', () => {
 			const text = nest(JSON.stringify({ note: 'plain words, no address' }), 12, JSON.stringify);
 			expect(redactConnectionUrl(text)).toBe(text);
 		});
+
+		// One input for each credential form the scanner, the query parser, the
+		// Unix socket parser, the Lua framing and the named JSON fields mask.
+		const sha = 'a'.repeat(40);
+		const maskedForms = [
+			['scheme userinfo', 'redis://user:' + SECRET + '@cache.internal:6379/0'],
+			['password-only userinfo', 'redis://:' + SECRET + '@cache.internal:6379'],
+			['userinfo password containing @', 'redis://user:p@' + SECRET + '@cache.internal'],
+			['userinfo before an IPv6 host', 'redis://user:' + SECRET + '@[::1]:6379'],
+			['escaped-slash scheme', 'redis:\\/\\/user:' + SECRET + '@cache.internal'],
+			['u002f-escaped scheme', 'redis:\\u002f\\u002fuser:' + SECRET + '@cache.internal'],
+			['protocol-relative userinfo', '//user:' + SECRET + '@cache.internal:6379/2'],
+			['bare userinfo', 'user:' + SECRET + '@cache.internal:6379'],
+			['bare password-only userinfo', ':' + SECRET + '@localhost'],
+			['bare userinfo after a log label', 'Error: ' + SECRET + '@cache.example'],
+			['scheme-only Postgres query', 'postgres:app?host=db&password=' + SECRET + '&application_name=check'],
+			...['password', 'pass', 'pwd', 'sslpassword', 'PASSWORD', '%70assword', 'pass%77ord', 'ssl%70assword']
+				.map((key) => ['query ' + key, 'postgres://db/app?sslmode=require&' + key + '=' + SECRET + '&x=1']),
+			['leading query-only DSN', '?host=db&password=' + SECRET],
+			['bare host query', 'cache?password=' + SECRET + '&db=2'],
+			['host and port query', 'cache:6379?db=2&password=' + SECRET],
+			['IPv6 host query', '[::1]:6379?password=' + SECRET + '&db=2'],
+			['Unix socket query', '/run/redis.sock?db=2&password=' + SECRET + '#suffix&x=1'],
+			['Lua script error', 'ERR Error running script (call to f_' + sha + '): @user_script:1: user_script:1: redis://u:' + SECRET + '@h:6379'],
+			['Lua compile error', 'ERR Error compiling script (new function): user_script:1: postgres://h/db?password=' + SECRET],
+			['Lua function error', 'ERR @mylib:1: redis://u:' + SECRET + '@h'],
+			['Lua error with a script trailer', 'ERR user_script:12: connection failed for worker:' + SECRET + '@cache.internal script: ' + sha + ', on @user_script:12.'],
+			['named connection field', JSON.stringify({ dsn: 'Error: ' + SECRET + ' suffix@cache.example', status: 'failed' })],
+			['address in free text', 'connect failed for redis://u:' + SECRET + '@h, retrying']
+		];
+		const wrappers = [
+			['string', JSON.stringify, JSON.parse],
+			['escaped-slash string', escapedString, JSON.parse],
+			['escaped-slash object field', escapedObject, (text) => JSON.parse(text).url]
+		];
+
+		it.each(maskedForms)('masks the %s form wrapped past the bound', (_label, form) => {
+			// The form carries what the fail-closed rule looks for, and is masked unwrapped.
+			expect(form).toMatch(/[@?]|\\u/);
+			expect(redactConnectionUrl(form)).not.toContain(SECRET);
+			for (const [name, wrap, unwrap] of wrappers) {
+				const out = redactConnectionUrl(nest(form, 9, wrap));
+				expect(out, name).not.toContain(SECRET);
+				let value = out;
+				for (let i = 0; i < 8; i++) value = unwrap(value);
+				expect(value, name).toBe('***');
+			}
+		});
+
+		it('redacts nothing from text without an @, a ? or a \\u escape', () => {
+			const tokens = ['redis://', 'rediss://', 'postgres:', 'postgresql://', '//', '/', ':', '::', '[', ']', '&', '#', '=',
+				'password=', 'pass=', 'pwd=', 'sslpassword=', '%70assword=', '%40', '%3F', 'user', 'cache.internal', '6379',
+				' ', '\t', '\n', '\\/', '\\', '"', "'", '{', '}', ',', ';', '(', ')', '<', '>', '|', '`', '.', '-', '_',
+				'ERR ', 'Error: ', ' script: ', ', on ', 'user_script:1: ', 'Error compiling script (new function): ', SECRET];
+			let seed = 0x2884;
+			const pick = () => {
+				seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+				return tokens[seed % tokens.length];
+			};
+			let checked = 0;
+			for (let i = 0; i < 4000; i++) {
+				let text = '';
+				for (let length = 1 + (seed % 24); length > 0; length--) text += pick();
+				for (const input of [text, JSON.stringify(text), JSON.stringify({ dsn: text, url: text, password: text })]) {
+					if (/[@?]|\\u/.test(input)) continue;
+					checked++;
+					expect(redactConnectionUrl(input)).toBe(input);
+				}
+			}
+			expect(checked).toBeGreaterThan(10000);
+		});
 	});
 });
 
