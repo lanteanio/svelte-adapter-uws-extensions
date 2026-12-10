@@ -240,27 +240,84 @@ describe('shared/sensitive: redactConnectionUrl', () => {
 			expect(out3).toContain('***');
 
 			// Deeply nested JSON (12 layers) stops unwrapping at the depth cap
-			// rather than calling JSON.parse for every layer.
+			// rather than calling JSON.parse for every layer: two parses for
+			// each of the 8 decoded layers, and the value past them is masked.
 			parseSpy.mockClear();
 			let deep = 'redis://user:deepsecret@host:6379';
 			for (let i = 0; i < 12; i++) deep = JSON.stringify(deep);
 			const outDeep = redactConnectionUrl(deep);
+			expect(parseSpy.mock.calls.length).toBe(16);
+			parseSpy.mockRestore();
 			expect(outDeep).not.toContain('deepsecret');
-			expect(outDeep).toContain('***');
-			expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
-			expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(10);
+			let decoded = outDeep;
+			for (let i = 0; i < 8; i++) decoded = JSON.parse(decoded);
+			expect(decoded).toBe('***');
 
 			// Alternating Lua framing and JSON cannot reset or bypass the depth cap.
-			parseSpy.mockClear();
+			const altSpy = vi.spyOn(JSON, 'parse');
 			let alternating = 'redis://user:altsecret@host:6379';
 			for (let i = 0; i < 12; i++) alternating = JSON.stringify('ERR @mylib:1: ' + alternating);
 			const outAlt = redactConnectionUrl(alternating);
+			expect(altSpy.mock.calls.length).toBeGreaterThan(0);
+			expect(altSpy.mock.calls.length).toBeLessThanOrEqual(24);
+			altSpy.mockRestore();
 			expect(outAlt).not.toContain('altsecret');
-			expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
-			expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(14);
 		} finally {
 			parseSpy.mockRestore();
 		}
+	});
+
+	describe('JSON nested past the decoding bound', () => {
+		const SECRET = 'Zq8SecretPw';
+		/** @param {string} inner @param {number} levels @param {(text: string) => string} wrap */
+		const nest = (inner, levels, wrap) => {
+			let text = inner;
+			for (let i = 0; i < levels; i++) text = wrap(text);
+			return text;
+		};
+		const escapedObject = (text) => JSON.stringify({ url: text }).replaceAll('/', '\\/');
+		const escapedString = (text) => JSON.stringify(text).replaceAll('/', '\\/');
+
+		it.each([6, 7])('redacts a password wrapped %i times as an object field with escaped slashes', (levels) => {
+			const out = redactConnectionUrl(nest('redis://user:' + SECRET + '@cache.internal/0', levels, escapedObject));
+			expect(out).not.toContain(SECRET);
+			let value = out;
+			for (let i = 0; i < levels; i++) value = JSON.parse(value).url;
+			expect(value).toBe('redis://user:***@cache.internal/0');
+		});
+
+		it('never returns a nested password at any depth', () => {
+			for (const wrap of [escapedObject, escapedString, (text) => JSON.stringify({ url: text }), JSON.stringify]) {
+				for (const inner of ['redis://user:' + SECRET + '@cache.internal/0', 'postgres://cache.internal/db?password=' + SECRET]) {
+					for (let levels = 1; levels <= 12; levels++) {
+						expect(redactConnectionUrl(nest(inner, levels, wrap)), wrap.name + ' ' + levels).not.toContain(SECRET);
+					}
+				}
+			}
+		});
+
+		it('masks a value past the bound whole, keeping the layers above it', () => {
+			const out = redactConnectionUrl(nest('redis://user:' + SECRET + '@cache.internal/0', 10, escapedObject));
+			let value = out;
+			for (let i = 0; i < 8; i++) value = JSON.parse(value).url;
+			expect(value).toBe('***');
+		});
+
+		it('masks a value past the bound whose credential only appears after a \\u escape decodes', () => {
+			// The `@` exists only as `@` from the second layer outward, so
+			// the masked value holds no raw `@` or `?`.
+			const inner = JSON.stringify('redis://user:' + SECRET + '@cache.internal/0').replace('@', '\\u0040');
+			const text = nest(inner, 11, JSON.stringify);
+			let probe = text;
+			for (let i = 0; i < 8; i++) probe = JSON.parse(probe);
+			expect(probe).not.toMatch(/[@?]/);
+			expect(redactConnectionUrl(text)).not.toContain(SECRET);
+		});
+
+		it('keeps text past the bound that cannot hold a credential', () => {
+			const text = nest(JSON.stringify({ note: 'plain words, no address' }), 12, JSON.stringify);
+			expect(redactConnectionUrl(text)).toBe(text);
+		});
 	});
 });
 

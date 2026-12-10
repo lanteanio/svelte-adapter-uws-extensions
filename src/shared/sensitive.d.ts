@@ -7,7 +7,8 @@
 
 /**
  * Match keys that look like auth/session credentials. Excludes the bare
- * substring "key" because legitimate id-like fields often contain it.
+ * substring "key" because legitimate id-like fields often contain it; only
+ * the api, private and access key forms (`apiKey`, `private_key`) match.
  * Used by `stripInternal()` to redact userData before it leaves the
  * process.
  */
@@ -25,7 +26,8 @@ export const SENSITIVE_WARN_RE: RegExp;
  * Drops keys starting with `__` (internal adapter state - catches
  * `__proto__` so the result is safe to spread / `Object.assign` without
  * triggering prototype pollution), keys matching `SENSITIVE_STRIP_RE`
- * (token/secret/password/auth/session/cookie/jwt/credential), and the
+ * (token/secret/password/passwd/passphrase/api key/private key/access key/
+ * auth/session/cookie/jwt/credential), and the
  * `constructor` / `prototype` keys (defense-in-depth against shadow-via-
  * `Object.assign` on consumer targets).
  *
@@ -62,10 +64,10 @@ export const STRIP_MAX_NODES: number;
 /**
  * Redact the password segment of a connection URL so the URL is safe to
  * embed in log lines and error messages. Substitutes the userinfo
- * password with `***` and any `password=` / `pass=` / `pwd=` query-string
- * value with `***`. Other URL bytes (scheme, user, host, port, path,
- * fragment, non-password query params) pass through unchanged where their
- * boundaries are unambiguous. Defensive
+ * password with `***` and any `password=` / `pass=` / `pwd=` /
+ * `sslpassword=` query-string value with `***`. Other URL bytes (scheme,
+ * user, host, port, path, fragment, non-password query params) pass through
+ * unchanged where their boundaries are unambiguous. Defensive
  * against non-string input so callers can pipe through arbitrary error
  * context without a type guard.
  *
@@ -77,7 +79,8 @@ export const STRIP_MAX_NODES: number;
  * - **IPv6 hosts** (`redis://:secret@[::1]:6379`). Keeps host brackets
  *   without treating brackets inside a password as host syntax.
  * - **Query-string passwords** (`postgres://host/db?password=hunter2`).
- *   Case-insensitive match on decoded `password` / `pass` / `pwd` keys;
+ *   Case-insensitive match on decoded `password` / `pass` / `pwd` /
+ *   `sslpassword` keys;
  *   the value runs to the next `&` or `#`, or to the end of the string.
  * - **Redis addresses without a scheme.** Protocol-relative and bare hosts
  *   support userinfo and query passwords. An absolute Unix socket path
@@ -93,7 +96,9 @@ export const STRIP_MAX_NODES: number;
  *   in a password: a userinfo password runs to the last `@` before the next
  *   `/`, `?` or `#`. Free text after a URL can be redacted with it, never
  *   text before it. Valid JSON input is redacted per string value and keeps
- *   its other fields and formatting.
+ *   its other fields and formatting. A string nested more than eight JSON
+ *   string layers deep is replaced with `***` when it contains an `@`, a
+ *   `?` or a `\u` escape.
  *
  * @example
  * redactConnectionUrl('redis://:s3cret@redis.internal:6379');
@@ -110,7 +115,9 @@ export function redactConnectionUrl(url: unknown): string;
 /**
  * Create a one-shot warner for sensitive userData keys. The returned
  * function recursively scans up to depth 3, calls `console.warn` on the
- * first match it finds, and latches so subsequent calls are no-ops.
+ * first match it finds, and latches so subsequent calls are no-ops. Binary
+ * views (`Buffer`, `TypedArray`, `DataView`, `ArrayBuffer`) are skipped, and
+ * one call stops after visiting 1000 objects, keys and array entries.
  *
  * @param prefix - Module label, e.g. `"redis/cursor"`.
  */

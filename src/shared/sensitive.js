@@ -1,6 +1,7 @@
 /**
  * Match keys that look like auth/session credentials. Excludes the bare
- * substring "key" because legitimate id-like fields often contain it.
+ * substring "key" because legitimate id-like fields often contain it; only
+ * the api, private and access key forms ("apiKey", "private_key") match.
  * Used by stripInternal() to redact userData before it leaves the process.
  */
 export const SENSITIVE_STRIP_RE = /token|secret|password|passwd|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|auth|session|cookie|jwt|credential/i;
@@ -17,7 +18,8 @@ export const SENSITIVE_WARN_RE = /token|secret|password|passwd|passphrase|key|au
  * Drops keys starting with "__" (internal adapter state - catches
  * "__proto__" so the result is safe to spread / Object.assign without
  * triggering prototype pollution), keys matching SENSITIVE_STRIP_RE
- * (token/secret/password/auth/session/cookie/jwt/credential), and the
+ * (token/secret/password/passwd/passphrase/api key/private key/access key/
+ * auth/session/cookie/jwt/credential), and the
  * "constructor" and "prototype" keys (defense-in-depth against
  * shadow-via-Object.assign on consumer targets).
  *
@@ -173,7 +175,12 @@ export function stripInternal(obj, ancestors, depth, budget, dropKey) {
 	return result;
 }
 
-const REDACT_MAX_JSON_DEPTH = 4;
+/**
+ * JSON string layers decoded for redaction. Each layer escapes the quotes of
+ * the one inside it, so real text stays far below this; a value nested deeper
+ * is masked whole whenever it could still carry a credential.
+ */
+const REDACT_MAX_JSON_DEPTH = 8;
 
 /**
  * Redact the password segment of a connection URL so the URL is safe to
@@ -203,7 +210,9 @@ const REDACT_MAX_JSON_DEPTH = 4;
  *   The scan does not stop at whitespace: a userinfo password runs to the
  *   last `@` before the next `/`, `?` or `#`, and a query password to the
  *   next `&` or `#` or the end of the string. JSON containers are decoded
- *   per string (up to a bounded nesting depth) so unrelated fields and formatting are retained.
+ *   per string so unrelated fields and formatting are retained. A string
+ *   nested more than eight JSON string layers deep is replaced with `***`
+ *   when it contains an `@`, a `?` or a `\u` escape.
  *
  * @param {unknown} url
  * @param {PropertyKey} [propertyName] The field carrying this text, when known.
@@ -214,9 +223,14 @@ const REDACT_MAX_JSON_DEPTH = 4;
  */
 export function redactConnectionUrl(url, propertyName, insideLuaReport = false, rawOnly = false, jsonDepth = 0) {
 	if (typeof url !== 'string' || url.length === 0) return String(url);
+	// Past the bound, fail closed. Nothing is redacted from text without an
+	// `@` or a `?`; JSON escaping keeps both verbatim and only a `\u` escape
+	// can produce one in a deeper layer, so text without any of the three
+	// holds no credential however far it decodes.
+	if (jsonDepth >= REDACT_MAX_JSON_DEPTH) return /[@?]|\\u/.test(url) ? '***' : url;
 	// Decode valid JSON strings before looking for schemes, including schemes
 	// whose slashes are escaped. Preserve all other fields and formatting.
-	if (jsonDepth < REDACT_MAX_JSON_DEPTH && /^\s*[\[{\"]/.test(url)) {
+	if (/^\s*[\[{\"]/.test(url)) {
 		try {
 			JSON.parse(url);
 			let property;

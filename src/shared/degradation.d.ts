@@ -8,17 +8,23 @@ export interface DegradationNotice {
 	bannerCopy?: string;
 }
 
-/** The precomputed client mitigation broadcast when a failure class degrades. */
+/**
+ * The precomputed client mitigation broadcast when a failure class degrades.
+ * Other fields pass through to clients unchanged. The envelope travels as
+ * JSON: it must serialize to a JSON object without cycles or `BigInt` values,
+ * and no object in it may have a `__proto__`, `constructor` or `prototype` key.
+ * The policy and every receiving Redis bus apply the same checks.
+ */
 export interface Mitigation extends DegradationNotice {
-	/** Stream topics to treat as unavailable while degraded (at most 256 entries). */
+	/** Stream topics to treat as unavailable while degraded (at most 256 entries, each at most 256 UTF-16 code units like a topic). */
 	streams?: string[];
-	/** RPC paths to treat as unavailable while degraded (at most 256 entries). */
+	/** RPC paths to treat as unavailable while degraded (at most 256 entries, each at most 256 UTF-16 code units). */
 	rpcs?: string[];
 	/** How long (ms) the client should hold off before retrying. */
 	retryAfterMs?: number;
 }
 
-/** The optional recovery hint broadcast when the failure class recovers. */
+/** The optional recovery hint broadcast when the failure class recovers. The same envelope rules as `Mitigation` apply. */
 export interface RecoveryHint extends DegradationNotice {
 	/** The client should refetch affected streams. */
 	refetch?: boolean;

@@ -19,7 +19,10 @@ const shapes = {
 
 const policyContainers = [
 	['object', () => ({ custom: 'kept', streams: ['application'] })],
-	['null-prototype object', () => Object.assign(Object.create(null), { custom: 'kept', messageKey: 'service.status' })]
+	['null-prototype object', () => Object.assign(Object.create(null), { custom: 'kept', messageKey: 'service.status' })],
+	['object with many custom fields', () => ({ bannerCopy: 'Down', ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['f' + i, i])) })],
+	['object with a long custom field', () => ({ bannerCopy: 'Down', detail: 'x'.repeat(2000) })],
+	['object with a CJK stream topic', () => ({ streams: [String.fromCharCode(0x623f).repeat(100)] })]
 ];
 
 for (const kind of ['pubsub', 'sharded']) {
@@ -74,12 +77,13 @@ for (const kind of ['pubsub', 'sharded']) {
 		it.each([
 			['Date', () => new Date('2020-01-01T00:00:00.000Z'), '2020-01-01T00:00:00.000Z'],
 			['custom toJSON', () => ({ messageKey: 'service.status', toJSON: () => 'local-only-value' }), 'local-only-value']
-		])('keeps %s serialization local without accepting primitive peer details', async (_label, container, serialized) => {
+		])('refuses a %s envelope that every peer would drop and announces the bare event', async (_label, container, serialized) => {
+			expect(() => createDegradationPolicy({ mitigation: container() })).toThrow(/serialize to a JSON object/);
 			const client = mockRedisClient();
 			const local = mockPlatform();
 			const remote = mockPlatform();
 			const breaker = createCircuitBreaker({ failureThreshold: 1 });
-			const policy = createDegradationPolicy({ mitigation: container() });
+			const policy = createDegradationPolicy({ mitigation: () => container() });
 			const producer = createPubSubBus(client, { channel: 'local-policy', breaker, degradationPolicy: policy });
 			const receiver = kind === 'pubsub'
 				? createPubSubBus(client, { channel: 'remote-policy' })
@@ -95,13 +99,14 @@ for (const kind of ['pubsub', 'sharded']) {
 				breaker.failure();
 				expect(local.published).toHaveLength(1);
 				const { topic, event, data, options } = local.published[0];
+				expect(event).toBe('degraded');
+				expect(Object.keys(data)).toEqual(['at']);
 				expect(options).toEqual({ relay: false, seq: false });
 				expect(relayed).not.toHaveBeenCalled();
-				const raw = JSON.stringify({ instanceId: 'peer', topic, event, data });
-				expect(JSON.parse(raw).data.mitigation).toBe(serialized);
-				await publish(raw);
-				expect(remote.published).toHaveLength(0);
-				await publish(JSON.stringify({ instanceId: 'peer', topic, event, data: { at: 1, mitigation: {} } }));
+				await publish(JSON.stringify({ instanceId: 'peer', topic, event, data }));
+				expect(remote.published).toHaveLength(1);
+				// A peer still drops the primitive detail if another publisher sends it.
+				await publish(JSON.stringify({ instanceId: 'peer', topic, event, data: { at: 1, mitigation: serialized } }));
 				expect(remote.published).toHaveLength(1);
 			} finally {
 				relayed.mockRestore();

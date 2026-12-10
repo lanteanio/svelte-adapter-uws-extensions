@@ -5,70 +5,46 @@ const MAX_MESSAGE_PARAMS = 64;
 const MAX_MESSAGE_PARAM_STRING_BYTES = 1024;
 const MAX_MESSAGE_PARAMS_BYTES = 4096;
 const MAX_AFFECTED_ITEMS = 256;
-const MAX_AFFECTED_ITEM_BYTES = 256;
-const MAX_UNKNOWN_FIELDS = 32;
-const MAX_UNKNOWN_KEY_BYTES = 128;
-const MAX_UNKNOWN_STRING_BYTES = 1024;
-const MAX_UNKNOWN_BYTES = 4096;
-const MAX_UNKNOWN_DEPTH = 4;
-const MAX_UNKNOWN_NODES = 128;
+// Counted in UTF-16 code units like the adapter's topic rule (at most 256), so
+// every topic the adapter accepts fits, whatever its UTF-8 length.
+const MAX_AFFECTED_ITEM_UNITS = 256;
 const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const KNOWN_ENVELOPE_FIELDS = new Set([
-	'streams', 'rpcs', 'retryAfterMs', 'bannerCopy',
-	'messageKey', 'messageParams', 'refetch', 'clearCache'
-]);
 
 function isMessageKey(value) {
 	return typeof value === 'string' && !BLOCKED_KEYS.has(value) && /^[A-Za-z0-9_.-]+$/.test(value) && Buffer.byteLength(value, 'utf8') <= MAX_MESSAGE_KEY_BYTES;
 }
 
-function isStringArray(value, max, maxItemBytes) {
+function isStringArray(value, max, maxItemUnits) {
 	if (!Array.isArray(value) || value.length > max) return false;
 	for (let i = 0; i < value.length; i++) {
-		if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return false;
-		if (Buffer.byteLength(value[i], 'utf8') > maxItemBytes) return false;
+		if (!Object.hasOwn(value, i) || typeof value[i] !== 'string' || value[i].length > maxItemUnits) return false;
 	}
 	return true;
 }
 
-function isSafeUnknownValue(value, depth, budget) {
-	if (++budget.n > MAX_UNKNOWN_NODES) return false;
-	if (value === null || typeof value === 'boolean') return true;
-	if (typeof value === 'number') return Number.isFinite(value);
-	if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') <= MAX_UNKNOWN_STRING_BYTES;
-	if (typeof value !== 'object' || depth >= MAX_UNKNOWN_DEPTH) return false;
-	if (Array.isArray(value)) {
-		if (value.length > MAX_UNKNOWN_NODES) return false;
-		for (let i = 0; i < value.length; i++) {
-			if (!Object.hasOwn(value, i) || !isSafeUnknownValue(value[i], depth + 1, budget)) return false;
-		}
-		return true;
+/**
+ * Parse the envelope back from the JSON every peer and client receives.
+ * JSON.stringify throws on a cycle or a BigInt, and the replacer sees each key
+ * at every depth after any toJSON, so a frame built from an accepted envelope
+ * never makes a parser create a prototype key.
+ * @param {object} env
+ * @param {string} label
+ * @returns {unknown}
+ */
+function serializedEnvelope(env, label) {
+	/** @type {string | undefined} */
+	let blocked;
+	let json;
+	try {
+		json = JSON.stringify(env, (key, value) => {
+			if (blocked === undefined && BLOCKED_KEYS.has(key)) blocked = key;
+			return value;
+		});
+	} catch {
+		throw new Error('degradation policy: ' + label + ' must be JSON-serializable, without cycles or BigInt values');
 	}
-	const proto = Object.getPrototypeOf(value);
-	if (proto !== Object.prototype && proto !== null) return false;
-	const entries = Object.entries(value);
-	if (entries.length > MAX_UNKNOWN_NODES) return false;
-	for (const [k, v] of entries) {
-		if (BLOCKED_KEYS.has(k) || Buffer.byteLength(k, 'utf8') > MAX_UNKNOWN_KEY_BYTES) return false;
-		if (!isSafeUnknownValue(v, depth + 1, budget)) return false;
-	}
-	return true;
-}
-
-function validateUnknownFields(env) {
-	const unknown = Object.create(null);
-	let count = 0;
-	const budget = { n: 0 };
-	for (const key of Object.keys(env)) {
-		if (KNOWN_ENVELOPE_FIELDS.has(key)) continue;
-		if (BLOCKED_KEYS.has(key) || Buffer.byteLength(key, 'utf8') > MAX_UNKNOWN_KEY_BYTES) return false;
-		if (++count > MAX_UNKNOWN_FIELDS) return false;
-		const val = env[key];
-		if (!isSafeUnknownValue(val, 0, budget)) return false;
-		unknown[key] = val;
-	}
-	if (count === 0) return true;
-	return Buffer.byteLength(JSON.stringify(unknown), 'utf8') <= MAX_UNKNOWN_BYTES;
+	if (blocked !== undefined) throw new Error('degradation policy: ' + label + ' must not contain prototype key "' + blocked + '" at any depth');
+	return json === undefined ? undefined : JSON.parse(json);
 }
 
 function validateMessageParams(params, label) {
@@ -87,23 +63,20 @@ function validateMessageParams(params, label) {
 }
 
 /**
- * Validate a mitigation / recovery envelope. All fields optional; unknown fields are
- * passed through untouched (the client interprets them).
+ * Check the known fields of one envelope value.
  * @param {any} env
  * @param {string} label
- * @returns {any}
  */
-export function validatePolicyEnvelope(env, label) {
-	if (env == null) return null;
+function checkEnvelope(env, label) {
 	if (typeof env !== 'object' || Array.isArray(env)) throw new Error('degradation policy: ' + label + ' must be an object or null');
 	for (const key of BLOCKED_KEYS) {
 		if (Object.hasOwn(env, key)) throw new Error('degradation policy: ' + label + ' must not contain prototype key "' + key + '"');
 	}
-	if (env.streams !== undefined && !isStringArray(env.streams, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_BYTES)) {
-		throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_BYTES + ' UTF-8 bytes)');
+	if (env.streams !== undefined && !isStringArray(env.streams, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_UNITS)) {
+		throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
 	}
-	if (env.rpcs !== undefined && !isStringArray(env.rpcs, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_BYTES)) {
-		throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_BYTES + ' UTF-8 bytes)');
+	if (env.rpcs !== undefined && !isStringArray(env.rpcs, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_UNITS)) {
+		throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
 	}
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
 		throw new Error('degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
@@ -120,9 +93,30 @@ export function validatePolicyEnvelope(env, label) {
 	if (env.messageParams !== undefined) validateMessageParams(env.messageParams, label);
 	if (env.refetch !== undefined && typeof env.refetch !== 'boolean') throw new Error('degradation policy: ' + label + '.refetch must be a boolean');
 	if (env.clearCache !== undefined && typeof env.clearCache !== 'boolean') throw new Error('degradation policy: ' + label + '.clearCache must be a boolean');
-	return env;
 }
 
+/**
+ * Validate a mitigation / recovery envelope. All fields optional; other fields
+ * pass through untouched (the client interprets them). The policy factory and
+ * every receiving bus run this one function, and it checks the envelope as a
+ * peer parses it from the frame as well as the value itself, so a peer of the
+ * same version accepts every envelope its sender accepted.
+ * @param {any} env
+ * @param {string} label
+ * @returns {any}
+ */
+export function validatePolicyEnvelope(env, label) {
+	if (env == null) return null;
+	checkEnvelope(env, label);
+	const serialized = serializedEnvelope(env, label);
+	if (serialized != null) {
+		if (typeof serialized !== 'object' || Array.isArray(serialized)) {
+			throw new Error('degradation policy: ' + label + ' must serialize to a JSON object or null');
+		}
+		checkEnvelope(serialized, label);
+	}
+	return env;
+}
 
 /**
  * The bus-owned control topic carries the producer's two health events.
@@ -142,11 +136,6 @@ export function isHealthEvent(event, data) {
 	const value = Object.hasOwn(data, detail) ? data[detail] : undefined;
 	try {
 		validatePolicyEnvelope(value, detail);
-		if (value != null) {
-			const valueProto = Object.getPrototypeOf(value);
-			if (valueProto !== Object.prototype && valueProto !== null) return false;
-			if (!validateUnknownFields(value)) return false;
-		}
 		return true;
 	} catch {
 		return false;

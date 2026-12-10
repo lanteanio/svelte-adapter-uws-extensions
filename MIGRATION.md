@@ -51,12 +51,19 @@ For Redis 7+ shard routing, first deploy `shardedRooms: 'receive'` and an explic
 ## Degradation policy affected streams and RPCs
 
 **Symptom:** A degradation policy throws if a `mitigation` or `recovery` value
-lists more than 256 entries in `streams` or `rpcs`. Static values are checked
-when the policy is created. Callback results are checked when the policy runs.
+lists more than 256 entries in `streams` or `rpcs`, or an entry longer than
+256 UTF-16 code units (the adapter's topic length limit). It also throws for
+a value with a `__proto__`, `constructor` or `prototype` key at any depth, a
+value that cannot be serialized (a cycle or a `BigInt`), and a value that
+serializes to something other than an object, such as a `Date`. Static values
+are checked when the policy is created. Callback results are checked when the
+policy runs, and a refused result announces the event without an envelope.
 
-**Action:** Limit each list to 256 entries. Redis bus receivers drop health
-events that exceed the same limit. Apply the limit to senders before upgrading
-receivers in a mixed-version fleet.
+**Action:** Limit each list to 256 entries of at most 256 UTF-16 code units,
+and pass an object that serializes to a JSON object. Other fields still pass
+through to clients unchanged. Redis bus receivers drop health events that fail the same
+checks, which senders and receivers share. Apply the limits to senders before
+upgrading receivers in a mixed-version fleet.
 
 ## Redis test double Lua execution
 
