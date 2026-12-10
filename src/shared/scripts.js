@@ -4,10 +4,12 @@ local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)`;
 export const READ_REDIS_NOW = REDIS_NOW + '\nreturn now';
 
 // Stamp serialized object fields without re-encoding nested JSON in Lua
-// (Redis cjson cannot round-trip empty arrays).
-export const STAMP_JSON = `local function stamp(raw)
+// (Redis cjson cannot round-trip empty arrays). Follows REDIS_NOW; the
+// stamp text is formatted once per call and shared by every value.
+export const STAMP_JSON = `local stampTail = '"ts":' .. string.format('%.0f', now) .. '}'
+local function stamp(raw)
   local sep = raw == '{}' and '' or ','
-  return string.sub(raw, 1, -2) .. sep .. '"ts":' .. string.format('%.0f', now) .. '}'
+  return string.sub(raw, 1, -2) .. sep .. stampTail
 end`;
 
 /**

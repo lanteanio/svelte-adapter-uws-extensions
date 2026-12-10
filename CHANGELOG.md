@@ -88,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Redis cursor snapshot writes run as one Redis script.** The script checks erasure receipts in the same operation that stores the positions, so a delayed write from another worker cannot restore an erased cursor, and it stamps every entry with the clock of the Redis primary, so peer expiry does not depend on worker clocks. The stamp is formatted once per call. On Redis 7.4 on Linux, in a room older than the cursor TTL, Redis spends 21.6, 39.9 and 178.9 microseconds per write of 1, 8 and 64 cursors, against 1.9, 3.8 and 17.4 microseconds for the pipelined `HSET` and `EXPIRE` of 0.6.0-next.65. Writes are coalesced per `snapshotIntervalMs` (100 ms by default), so the difference shows with `snapshotIntervalMs: 0`, where every move is a write, and in very large rooms.
+
 - Redis dead-letter capture limits each expiry, fair-share eviction and legacy index repair script to 100 records. A short-lived `dlq:repair:{dlq}` token coordinates repair across writers.
 
 - Redis smooth coordinators route acknowledgements and sync replies to recipient inboxes. Hosts can configure room channels and Redis 7+ shard routing. See the [smooth channel rollout](MIGRATION.md#smooth-room-and-inbox-channels).
