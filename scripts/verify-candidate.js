@@ -353,6 +353,8 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
 				errors.push('the registry holds ' + member.name + '@' + member.version + ' with integrity ' + published.integrity + ', the candidate has ' + member.integrity);
 			} else if (published.shasum !== member.shasum) {
 				errors.push('the registry holds ' + member.name + '@' + member.version + ' with shasum ' + published.shasum + ', the candidate has ' + member.shasum);
+			} else if (published.gitHead != null && published.gitHead !== member.commit) {
+				errors.push('the registry holds ' + member.name + '@' + member.version + ' with gitHead ' + published.gitHead + ', the candidate has ' + member.commit);
 			} else passed.push(member.name + '@' + member.version + ' is on the registry with its candidate integrity');
 		});
 	}

@@ -575,6 +575,12 @@ describe('verify step before npm publish', () => {
 		expect(otherBytes.errors).toEqual(['the registry holds ' + key + ' with integrity sha512-other, the candidate has ' + adapter.integrity]);
 		const otherShasum = await verify({ pack, registry: registryOf({ [key]: { integrity: adapter.integrity, shasum: 'f'.repeat(40) } }) });
 		expect(otherShasum.errors).toEqual(['the registry holds ' + key + ' with shasum ' + 'f'.repeat(40) + ', the candidate has ' + adapter.shasum]);
+		const identity = published(ADAPTER)[key];
+		const otherHead = { ...identity, gitHead: 'f'.repeat(40) };
+		const contradictory = await verify({ pack, registry: registryOf({ [key]: otherHead }) });
+		expect(contradictory.errors).toEqual(['the registry holds ' + key + ' with gitHead ' + otherHead.gitHead + ', the candidate has ' + adapter.commit]);
+		const tarballPublish = await verify({ pack, registry: registryOf({ [key]: { ...identity, gitHead: null } }) });
+		expect(tarballPublish.errors).toEqual([]);
 		const unreachable = await verify({ pack, registry: async () => { throw new Error('getaddrinfo ENOTFOUND'); } });
 		expect(unreachable.errors).toEqual([
 			'cannot read ' + key + ' from the registry: getaddrinfo ENOTFOUND',

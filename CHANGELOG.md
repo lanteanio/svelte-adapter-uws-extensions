@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Release verification checks the frozen adapter commit against npm's `gitHead` when the registry supplies it.
+
 - Redis replay erasure and stream migration read histories in pages of 256. Migration pipelines ordered stream writes and preserves caller-numbered floors across trims.
 
 - Disposable Redis groups can set `closedRetentionMs` when their application retires admission to unique room names. Permanent group closure remains the default.
