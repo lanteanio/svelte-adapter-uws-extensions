@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
@@ -116,7 +116,7 @@ it('reports a refused repair command and retries after the backend row becomes u
 	await reached(peer, pa, wa);
 });
 
-it('announces a row restored after a peer close from the script, so peers route sendTo to the surviving socket', async () => {
+it('announces a row restored after a peer close from the script, so peers route sendTo to the surviving socket', async ({ onTestFinished }) => {
 	const keyPrefix = 'restored-owner:' + randomUUID() + ':';
 	const options = { attributes: () => ({ role: 'reader' }), keyPrefix };
 	const a = registry(options), b = registry(options);
@@ -133,6 +133,8 @@ it('announces a row restored after a peer close from the script, so peers route 
 		return sub;
 	};
 	const peer = registry(options, observed);
+	const publish = vi.spyOn(client.redis, 'publish');
+	onTestFinished(() => publish.mockRestore());
 	const open = owner => JSON.stringify({ type: 'open', userId: 'user', instanceId: owner.instanceId, attrs: { role: 'reader' } });
 	const close = owner => JSON.stringify({ type: 'close', userId: 'user', instanceId: owner.instanceId });
 	const expected = [];
@@ -159,8 +161,12 @@ it('announces a row restored after a peer close from the script, so peers route 
 	await observe(close(a));
 	expect(await peer.lookup('user')).toBeNull();
 	expect(await peer.sendTo({ role: 'reader' }, 'room', 'closed', 1)).toBe(0);
-	expect(pa.sent.map(frame => frame.event)).toEqual(['initial', 'restored']);
-	expect(pb.sent.map(frame => frame.event)).toEqual(['replacement']);
+	const delivery = (ws, event) => ({ ws, topic: 'room', event, data: 1 });
+	expect(pa.sent).toMatchObject([delivery(wa, 'initial'), delivery(wa, 'restored')]);
+	expect(pb.sent).toMatchObject([delivery(wb, 'replacement')]);
+	const push = client.key(keyPrefix + '__push:');
+	expect(publish.mock.calls.filter(([channel]) => channel.startsWith(push)).map(([channel]) => channel))
+		.toEqual([push + a.instanceId, push + b.instanceId, push + a.instanceId]);
 });
 
 it.skipIf(!isClusterBackend())('announces every event for a user through the node that owns the user row', async () => {
