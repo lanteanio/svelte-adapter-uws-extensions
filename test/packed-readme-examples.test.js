@@ -35,8 +35,9 @@ describe('packed README examples', () => {
 		consumer = join(temp, 'consumer');
 		const installed = join(consumer, 'node_modules', packageName);
 		mkdirSync(installed, { recursive: true });
-		execFileSync('tar', ['-xf', join(temp, packed[0].filename), '-C', installed, '--strip-components=1'], {
-			encoding: 'utf8', timeout: 120_000, windowsHide: true
+		// Relative paths: GNU tar (Git Bash, Linux) reads a drive-letter path as host:path.
+		execFileSync('tar', ['-xf', packed[0].filename, '-C', 'consumer/node_modules/' + packageName, '--strip-components=1'], {
+			cwd: temp, encoding: 'utf8', timeout: 120_000, windowsHide: true
 		});
 		writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'readme-consumer', private: true, type: 'module' }));
 		// Supply the lockfile-resolved dependency tree while the package itself

@@ -24,7 +24,8 @@ it('resolves its boot-banner version and typechecks consumers from the packed pa
 		const packed = JSON.parse(run(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', work], root));
 		const installed = join(work, 'node_modules/svelte-adapter-uws-extensions');
 		mkdirSync(installed, { recursive: true });
-		run('tar', ['-xf', packed[0].filename, '--strip-components=1', '-C', installed], work);
+		// Relative paths: GNU tar (Git Bash, Linux) reads a drive-letter path as host:path.
+		run('tar', ['-xf', packed[0].filename, '--strip-components=1', '-C', 'node_modules/svelte-adapter-uws-extensions'], work);
 		const manifest = JSON.parse(readFileSync(join(work, 'node_modules/svelte-adapter-uws-extensions/package.json'), 'utf8'));
 		expect(manifest.dependencies['@types/pg']).toEqual(expect.any(String));
 		writeFileSync(join(work, 'version-consumer.mjs'), `
