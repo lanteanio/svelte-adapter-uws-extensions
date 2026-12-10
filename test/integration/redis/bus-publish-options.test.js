@@ -37,6 +37,8 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 	remote.trace.enabled = traced;
 	if (fallback) remote.publishBatched = undefined;
 	try {
+		// Activation readies the subscriber. This test also needs a ready command connection.
+		await client.redis.ping();
 		await a.activate(local);
 		await b.activate(remote);
 		if (kind === 'sharded') for (const topic of topics) await b.follow(topic);
