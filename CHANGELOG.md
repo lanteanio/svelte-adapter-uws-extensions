@@ -113,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The standard Redis Cluster bus starts a lazy publisher on first use and honors the relay deadline and the caller's offline-queue policy while it connects.
 - Redis presence heartbeats keep the latest durable identity and fields when relay messages arrive out of order. An already joined worker can continue updating its member across an identity change made by an older worker.
 - Sharded Redis pub/sub recognizes ioredis 6 binary channel names, including Unicode names, when checking whether a subscription survived a reconnect.
 - Redis Cluster multi-slot batches keep unrelated keys routed to their original masters when one slot moves. Commands in the batch that already succeeded keep their results.
