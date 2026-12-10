@@ -15,7 +15,7 @@
 x-cluster-node: &cluster-node
   image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541}
   command: ["redis-server", "--port", "6379", "--cluster-enabled", "yes",
-            "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
+            "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "${INTEGRATION_REDIS_CLUSTER_NODE_TIMEOUT_MS:-5000}",
             "--appendonly", "no", "--save", "",
             "--tls-cluster", "yes", "--tls-replication", "yes", "--tls-port", "6380",
             "--tls-cert-file", "/certs/peer.crt", "--tls-key-file", "/certs/peer.key",

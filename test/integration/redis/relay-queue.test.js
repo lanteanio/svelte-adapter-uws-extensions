@@ -68,6 +68,18 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 	});
 }
 
+function burstDiagnostics(topics, pending, published, metrics, prefix) {
+	const progress = topics.map(topic => {
+		const data = published.filter(frame => frame.topic === topic && Number.isInteger(frame.data));
+		return `${topic}=${data.length} (last ${data.at(-1)?.data ?? 'none'})`;
+	});
+	const sender = metrics.serialize().split('\n').filter(line => [
+		'_relay_queue_envelopes', '_relay_attempts_total', '_messages_local_only_total'
+	].some(name => line.startsWith(prefix + name)));
+	return 'Missing recovery markers: ' + ([...pending].join(', ') || 'none') +
+		'\nReceived data per topic: ' + progress.join(', ') + '\n' + sender.join('\n');
+}
+
 for (const [name, factory, prefix] of [
 	['standard', createPubSubBus, 'pubsub'], ['sharded', createShardedBus, 'sharded_pubsub']
 ].filter(supportedBus)) it(`${name} bounds a real relay burst and preserves accepted per-channel order across chunks`, async () => {
@@ -78,15 +90,16 @@ for (const [name, factory, prefix] of [
 	const metrics = createMetrics(), source = mockPlatform(), remote = mockPlatform();
 	// An acknowledged PUBLISH can still be in transit to the subscriber.
 	// A recovery marker on each channel follows that channel's data.
-	const recovered = new Map(topics.map(topic => [topic, Promise.withResolvers()]));
+	const pending = new Set(topics), recovered = Promise.withResolvers();
+	const markerDeadline = performance.now() + 45000; // leave time for teardown before the 50 s test timeout
 	const deliveryMethod = typeof remote.deliverReceived === 'function' ? 'deliverReceived' : 'publish';
 	const deliver = remote[deliveryMethod].bind(remote);
 	remote[deliveryMethod] = (topic, event, data, options) => {
 		const result = deliver(topic, event, data, options);
-		if (event === 'event' && data === 'recovered') recovered.get(topic)?.resolve();
+		if (event === 'event' && data === 'recovered' && pending.delete(topic) && pending.size === 0) recovered.resolve();
 		return result;
 	};
-	let bus, peer, diagnostic;
+	let bus, peer, diagnostic, markerTimer;
 	try {
 		// Standard bus expires queued relays after 5 s monotonic time (covered on a
 		// real clock below). Pin monotonic time only for standard so a loaded cluster
@@ -110,8 +123,12 @@ for (const [name, factory, prefix] of [
 			expect(snapshot).toContain(prefix + '_relay_queue_envelopes{state="in_flight"} 0');
 		}, { timeout: 20000 });
 		for (const topic of topics) wrapped.publish(topic, 'event', 'recovered');
-		await Promise.all([...recovered.values()].map(completion => completion.promise));
-		expect(remote.published).toHaveLength(8192 + topics.length);
+		const describeProgress = () => burstDiagnostics(topics, pending, remote.published, metrics, prefix);
+		markerTimer = setTimeout(() => recovered.reject(new Error(describeProgress())), Math.max(0, markerDeadline - performance.now()));
+		await recovered.promise;
+		clearTimeout(markerTimer);
+		const expectedTotal = 8192 + topics.length;
+		expect(remote.published, remote.published.length === expectedTotal ? undefined : describeProgress()).toHaveLength(expectedTotal);
 		for (let group = 0; group < topics.length; group++) {
 			const expected = Array.from({ length: 2048 }, (_, i) => i * topics.length + group);
 			expect(remote.published.filter(message => message.topic === topics[group]).map(message => message.data))
@@ -120,6 +137,7 @@ for (const [name, factory, prefix] of [
 		// 8192 accepted data frames, four recovery probes and four gap notices.
 		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 8200'), { timeout: 10000 });
 	} finally {
+		clearTimeout(markerTimer);
 		resetRuntimeEnv();
 		diagnostic?.mockRestore();
 		await bus?.deactivate(); await peer?.deactivate();

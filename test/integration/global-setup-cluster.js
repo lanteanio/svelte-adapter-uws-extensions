@@ -62,6 +62,7 @@ function compose(args, opts = {}) {
 			env: {
 				...process.env,
 				INTEGRATION_REDIS_CLUSTER_SUBNET: SUBNET,
+				INTEGRATION_REDIS_CLUSTER_NODE_TIMEOUT_MS: String(opts.nodeTimeoutMs ?? 5000),
 				INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE: String(NODE_PORTS[0]),
 				INTEGRATION_REDIS_CLUSTER_NODE_1_PORT: String(NODE_PORTS[1]),
 				INTEGRATION_REDIS_CLUSTER_NODE_2_PORT: String(NODE_PORTS[2]),
@@ -144,7 +145,11 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 	console.log(`[integration-cluster] starting docker compose stack (project=${PROJECT_NAME})...`);
 	try {
 		const extraFiles = largeRelayBuffers ? ['-f', path.join(__dirname, 'docker-compose.cluster-relay.yml')] : [];
-		compose([...extraFiles, 'up', '-d', '--wait']);
+		// Redis 6.2 forwards the 8,192-message mirror burst as over 18 MiB per
+		// peer. Its TLS write loop can still be draining when the 5 s fault-test
+		// setting reconnects the link and discards buffered publications.
+		const legacyRelay = largeRelayBuffers && process.env.INTEGRATION_SERVER_LINE === '6.2';
+		compose([...extraFiles, 'up', '-d', '--wait'], { nodeTimeoutMs: legacyRelay ? 30000 : 5000 });
 		console.log('[integration-cluster] containers healthy; waiting for cluster bootstrap...');
 		await waitForClusterReady();
 	} catch (error) {
