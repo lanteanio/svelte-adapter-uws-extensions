@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { shardedPubsub } from '../helpers/capabilities.js';
 import { it, expect } from 'vitest';
 import { PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
@@ -25,7 +26,8 @@ async function until(check) {
 
 const cases = ['pubsub', 'sharded'].filter(kind => kind !== 'sharded' || shardedPubsub).flatMap(kind => [false, true].flatMap(traced => [false, true].map(fallback => [kind, traced, fallback])));
 it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=%s)', async (kind, traced, fallback) => {
-	const client = createBackendClient({ keyPrefix: 'inttest-bus-options:' });
+	const client = createBackendClient({ keyPrefix: 'inttest-bus-options:' + randomUUID() + ':' });
+	const topics = ['chat', 'other'];
 	const create = (extra = {}) => (kind === 'pubsub'
 		? createPubSubBus(client, { channel: client.key('bus:'), ...extra })
 		: createShardedBus(client, { channelPrefix: client.key('sharded:'), ...extra }));
@@ -37,7 +39,7 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 	try {
 		await a.activate(local);
 		await b.activate(remote);
-		if (kind === 'sharded') { await b.follow('chat'); await b.follow('other'); }
+		if (kind === 'sharded') for (const topic of topics) await b.follow(topic);
 		const wrapped = a.wrap(local);
 		wrapped.publish('chat', 'msg', 101, { compress: false });
 		wrapped.batch([
@@ -53,11 +55,16 @@ it.each(cases)('%s relays compression and coalesced values (traced=%s, fallback=
 			{ topic: 'other', event: 'msg', data: 5, coalesceKey: 'cross-topic' },
 			{ topic: 'chat', event: 'msg', data: 6, coalesceKey: 'cross-topic' }
 		]);
-		await until(() => remote.published.length >= 6);
-		await wait(20);
-		expect(remote.published.map(entry => entry.data)).toEqual([101, 102, 103, 1, 2, 6]);
-		expect(remote.published.slice(0, 3).map(entry => entry.options.compress)).toEqual([false, true, false]);
-		if (fallback) expect(remote.published.slice(3).map(entry => entry.options.compress)).toEqual([false, false, false]);
+		// In sharded mode the two topics may arrive through different masters.
+		// Observe a final publication on each before checking the coalesced result.
+		for (const topic of topics) wrapped.publish(topic, 'options-complete', null);
+		await until(() => topics.every(topic => remote.published.some(frame =>
+			frame.topic === topic && frame.event === 'options-complete')));
+		const data = remote.published.filter(frame => frame.event === 'msg');
+		expect(remote.published).toHaveLength(6 + topics.length);
+		expect(data.map(frame => [frame.topic, frame.data])).toEqual([101, 102, 103, 1, 2, 6].map(value => ['chat', value]));
+		expect(data.slice(0, 3).map(frame => frame.options.compress)).toEqual([false, true, false]);
+		if (fallback) expect(data.slice(3).map(frame => frame.options.compress)).toEqual([false, false, false]);
 		else expect(remote.publishedBatches[0].options).toBeUndefined();
 	} finally {
 		await a.deactivate();
