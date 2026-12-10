@@ -463,41 +463,52 @@ export function createPresence(client, options = {}) {
 		for (const topic of activeTopics) {
 			const counts = localCounts.get(topic);
 			const data = counts && counts.size > 0 ? localData.get(topic) : undefined;
-			if (data && data.size > 0) {
-				topics.push(topic);
-				if (subscriberCtx.activePlatform) {
-					// Publish a `{userKey: data}` map (instead of a key-only
-					// array) so a client whose entry aged out between
-					// heartbeats can re-add it from the heartbeat alone.
-					// Pre-fix, the wire carried only `keys` and the client
-					// handler could only refresh `existing` entries; an
-					// entry the client swept (cross-replica relay latency,
-					// brief backpressure, JS thread saturation) could never
-					// be recovered without a diff for that user.
-					// Older clients fall back gracefully: they see an
-					// object instead of an array and skip the legacy
-					// "refresh-existing" branch, but the next diff
-					// or state still reconciles them.
-					/** @type {Record<string, any>} */
-					const dataMap = Object.create(null);
-					let any = false;
-					for (const [userKey, entry] of data) {
-						if (!counts.has(userKey)) continue;
-						dataMap[userKey] = publicData(entry);
-						any = true;
-					}
-					if (!any) continue;
-					// Per topic: a publish that throws for one topic must not end the
-					// tick, which would skip every other topic's heartbeat and, worse,
-					// the TTL refresh below for all of them, letting the whole
-					// instance's roster expire. The failure is reported, not dropped.
-					published++;
-					try {
-						emit('__presence:' + topic, 'heartbeat', dataMap, subscriberCtx.activePlatform);
-					} catch (err) {
-						if (publishFailed++ === 0) { firstPublishError = err; firstFailedTopic = topic; }
-					}
+			const live = data !== undefined && data.size > 0;
+			// Members held by the grace window ride the roster frame, so a
+			// client's maxAge sweep keeps them as the in-memory plugin does,
+			// but not the TTL refresh: Redis times their window.
+			const held = heldMembers.get(topic);
+			if (live) topics.push(topic);
+			if (!subscriberCtx.activePlatform || (!live && held === undefined)) continue;
+			// Publish a `{userKey: data}` map (instead of a key-only
+			// array) so a client whose entry aged out between
+			// heartbeats can re-add it from the heartbeat alone.
+			// Pre-fix, the wire carried only `keys` and the client
+			// handler could only refresh `existing` entries; an
+			// entry the client swept (cross-replica relay latency,
+			// brief backpressure, JS thread saturation) could never
+			// be recovered without a diff for that user.
+			// Older clients fall back gracefully: they see an
+			// object instead of an array and skip the legacy
+			// "refresh-existing" branch, but the next diff
+			// or state still reconciles them.
+			/** @type {Record<string, any>} */
+			const dataMap = Object.create(null);
+			let any = false;
+			if (live) {
+				for (const [userKey, entry] of data) {
+					if (!counts.has(userKey)) continue;
+					dataMap[userKey] = publicData(entry);
+					any = true;
 				}
+			}
+			if (held !== undefined) {
+				for (const [userKey, record] of held) {
+					if (record.entry === null || userKey in dataMap) continue;
+					dataMap[userKey] = publicData(record.entry);
+					any = true;
+				}
+			}
+			if (!any) continue;
+			// Per topic: a publish that throws for one topic must not end the
+			// tick, which would skip every other topic's heartbeat and, worse,
+			// the TTL refresh below for all of them, letting the whole
+			// instance's roster expire. The failure is reported, not dropped.
+			published++;
+			try {
+				emit('__presence:' + topic, 'heartbeat', dataMap, subscriberCtx.activePlatform);
+			} catch (err) {
+				if (publishFailed++ === 0) { firstPublishError = err; firstFailedTopic = topic; }
 			}
 		}
 		refreshTopics(topics, { tickStart, release });
@@ -538,7 +549,8 @@ export function createPresence(client, options = {}) {
 		eventChannel,
 		mKeyspaceCleanups,
 		acceptsField: fieldNames.fromServer,
-		transientFields
+		transientFields,
+		onRemoteMember: stopCarryingHeld
 	});
 	const { subscribeToTopic, unsubscribeFromTopic } = subscriberCtx;
 
@@ -554,7 +566,9 @@ export function createPresence(client, options = {}) {
 
 	/** Whether anything on this instance still needs the topic's event channel. */
 	function channelHeld(topic) {
-		return localCounts.has(topic) || syncCounts.has(topic) || pendingObservers.has(topic);
+		// A hold keeps the channel so a peer's resume, update or leave of the
+		// held member is heard and the member stops riding this heartbeat.
+		return localCounts.has(topic) || syncCounts.has(topic) || pendingObservers.has(topic) || heldMembers.has(topic);
 	}
 
 	/**
@@ -562,7 +576,9 @@ export function createPresence(client, options = {}) {
 	 * key closed with a code a drop, a navigation or a restart produces. A
 	 * held generation expires on Redis without heartbeat renewal. The local
 	 * timer announces departure only if Redis still recognizes that lease.
-	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, platform: any, owner: string, timer: any, holdDone: Promise<void> | null }>>}
+	 * `entry` is the roster entry the heartbeat keeps carrying, or null once
+	 * another instance announced the member.
+	 * @type {Map<string, Map<string, { topic: string, key: string, data: Record<string, any>, entry: any, platform: any, owner: string, timer: any, holdDone: Promise<void> | null }>>}
 	 */
 	const heldMembers = new Map();
 	const heldOrder = new Set();
@@ -572,14 +588,15 @@ export function createPresence(client, options = {}) {
 	 * @param {string} topic
 	 * @param {string} key
 	 * @param {Record<string, any>} data - the closing connection's selection, for the leave
+	 * @param {any} entry - the member's roster entry, for the heartbeat
 	 * @param {any} platform
 	 * @param {string} owner
 	 */
-	function holdMember(topic, key, data, platform, owner) {
+	function holdMember(topic, key, data, entry, platform, owner) {
 		evictHeldForSlot();
 		let byKey = heldMembers.get(topic);
 		if (!byKey) heldMembers.set(topic, byKey = new Map());
-		const record = { topic, key, data, platform, owner, timer: null, holdDone: null };
+		const record = { topic, key, data, entry, platform, owner, timer: null, holdDone: null };
 		record.timer = setTimer(() => { expireHeld(record).catch(() => { /* reported through the breaker */ }); }, graceMs);
 		record.timer?.unref?.();
 		byKey.set(key, record);
@@ -626,12 +643,26 @@ export function createPresence(client, options = {}) {
 	}
 
 	/**
-	 * Keep the topic active while local connections remain. Held members are
-	 * timed directly by Redis per-field TTLs and do not need heartbeat renewal.
+	 * Keep the topic active while local connections or held members remain.
+	 * Held members are timed directly by Redis per-field TTLs and get no
+	 * renewal; the topic stays active so the heartbeat still carries them.
 	 * @param {string} topic
 	 */
 	function settleActiveTopic(topic) {
-		if (!localCounts.has(topic)) activeTopics.delete(topic);
+		if (!localCounts.has(topic) && !heldMembers.has(topic)) activeTopics.delete(topic);
+	}
+
+	/**
+	 * Another instance announced (topic, key): it presents the member now, or
+	 * the member left. The hold keeps its lease and timer, but this instance
+	 * stops carrying it in heartbeats, which would otherwise overwrite the
+	 * newer data or bring back a member that already left.
+	 * @param {string} topic
+	 * @param {string} key
+	 */
+	function stopCarryingHeld(topic, key) {
+		const record = heldMembers.get(topic)?.get(key);
+		if (record !== undefined) record.entry = null;
 	}
 
 	/**
@@ -649,6 +680,7 @@ export function createPresence(client, options = {}) {
 			if (topicData.size === 0) localData.delete(topic);
 		}
 		settleActiveTopic(topic);
+		if (!channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
 		// Issued before the first await, as every leave is, so a later join on
 		// this instance reaches Redis after it.
 		let leaving = null;
@@ -1040,8 +1072,6 @@ export function createPresence(client, options = {}) {
 		const pendingHolds = [];
 		const pendingUpdatedRelays = [];
 		const deferredRestores = [];
-		/** @type {string[]} */
-		const heldChannels = [];
 
 		if (connTopics) {
 			for (const [topic, { key, data, committed, matchable, owner }] of connTopics) {
@@ -1060,14 +1090,16 @@ export function createPresence(client, options = {}) {
 					const previous = retireHolds ? heldMembers.get(topic)?.get(key) : undefined;
 					if (previous) releaseHeld(topic, key);
 					const topicData = localData.get(topic);
+					const entry = topicData?.get(key);
 					if (topicData) {
 						topicData.delete(key);
 						if (topicData.size === 0) localData.delete(topic);
 					}
 					if (hold) {
-						pendingHolds.push(holdMember(topic, key, data, platform, owner));
+						pendingHolds.push(holdMember(topic, key, data, entry, platform, owner));
 					}
 
+					// A hold keeps the topic active and its channel subscribed.
 					let needsUnsub = false;
 					if (counts.size === 0) {
 						localCounts.delete(topic);
@@ -1077,10 +1109,7 @@ export function createPresence(client, options = {}) {
 						}
 					}
 
-					if (hold) {
-						if (needsUnsub) heldChannels.push(topic);
-						continue;
-					}
+					if (hold) continue;
 					pendingLeaves.push({ topic, key, data, owner, heldOwner: previous?.owner, needsUnsub });
 				} else {
 					counts.set(key, current - 1);
@@ -1162,7 +1191,6 @@ export function createPresence(client, options = {}) {
 				unsubPromises.push(unsubscribeFromTopic(topic));
 			}
 		}
-		for (const topic of heldChannels) unsubPromises.push(unsubscribeFromTopic(topic));
 
 		let results;
 		if (leaving) {
@@ -2069,7 +2097,7 @@ export function createPresence(client, options = {}) {
 				}
 				// Drop local-instance state for the user on this topic, a held
 				// member included: an erased user is not held.
-				releaseHeld(topic, presenceKey);
+				const wasHeld = releaseHeld(topic, presenceKey);
 				const counts = localCounts.get(topic);
 				if (counts) {
 					counts.delete(presenceKey);
@@ -2079,6 +2107,7 @@ export function createPresence(client, options = {}) {
 				settleActiveTopic(topic);
 				const td = localData.get(topic);
 				if (td) { td.delete(presenceKey); if (td.size === 0) localData.delete(topic); }
+				if (wasHeld && !channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
 				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
 				// not per-user state - purging a user must leave it untouched.
 				try { await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null }); } catch { /* leave broadcast best-effort */ }

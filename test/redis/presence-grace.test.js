@@ -295,6 +295,66 @@ describe('presence grace', () => {
 		expect(heartbeatsB.some((frame) => frame.data.alice?.name === 'New')).toBe(true);
 	});
 
+	it('keeps a held member in the holding worker heartbeats past the client maxAge without renewing its TTL', async () => {
+		const c = await cluster({ ttl: 30, heartbeat: 5000, grace: 120000 });
+		const alice = mockWs({ id: 'alice' });
+		await c.a.join(alice, 'room', c.pa);
+		reset(c);
+		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
+
+		// Past the client's default 90 s maxAge sweep, which only a heartbeat refreshes.
+		await vi.advanceTimersByTimeAsync(100000);
+		const carried = c.pa.published.filter((frame) => frame.event === 'heartbeat').map((frame) => 'alice' in frame.data);
+		expect(carried.length).toBeGreaterThanOrEqual(19);
+		expect(carried.every(Boolean)).toBe(true);
+		expect(await listed(c.b)).toBe(true);
+		// Redis still times the window from the close: a renewal would have
+		// pushed the roster row back out to the 30 s TTL.
+		const [ttl] = await c.client.redis.hpttl(c.client.key('presence:topic:{room}'), 'FIELDS', 1, 'alice');
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(20000);
+
+		reset(c);
+		await vi.advanceTimersByTimeAsync(20100);
+		expect(aliceDiffs(c).sort()).toEqual(['a:leave', 'b:leave']);
+		expect(await listed(c.b)).toBe(false);
+		c.pa.reset();
+		await vi.advanceTimersByTimeAsync(20000);
+		const after = c.pa.published.filter((frame) => frame.event === 'heartbeat');
+		expect(after.length).toBeGreaterThan(0);
+		expect(after.some((frame) => 'alice' in frame.data)).toBe(false);
+	});
+
+	it('stops carrying a held member once a peer resumes it, after the last live member left the holder', async () => {
+		vi.useFakeTimers();
+		const client = mockRedisClient();
+		const options = { binary: false, heartbeat: 400, grace: 10000, select: (u) => ({ id: u.id, name: u.name }) };
+		const a = createPresence(client, options), b = createPresence(client, options);
+		trackers.push(a, b);
+		const pa = mockPlatform(), pb = mockPlatform();
+		await b.join(mockWs({ id: 'bob' }), 'room', pb);
+		const carol = mockWs({ id: 'carol' });
+		const dropped = mockWs({ id: 'alice', name: 'Old' });
+		await a.join(carol, 'room', pa);
+		await a.join(dropped, 'room', pa);
+		await a.hooks.close(dropped, { platform: pa, code: 1006 });
+		await a.hooks.close(carol, { platform: pa, code: LEAVE_CLOSE_CODE });
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(pa.published.some((frame) => frame.event === 'heartbeat' && frame.data.alice?.name === 'Old')).toBe(true);
+
+		await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
+		a.flushDiffs(); b.flushDiffs(); pa.reset(); pb.reset();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(pa.published.some((frame) => frame.event === 'heartbeat' && 'alice' in frame.data)).toBe(false);
+		expect(pb.published.some((frame) => frame.event === 'heartbeat' && frame.data.alice?.name === 'New')).toBe(true);
+
+		// The hold kept the holder on the topic's event channel; its end releases it.
+		const channel = client.key('presence:events:room');
+		expect(await client.redis.publish(channel, '{}')).toBe(2);
+		await vi.advanceTimersByTimeAsync(10000);
+		expect(await client.redis.publish(channel, '{}')).toBe(1);
+	});
+
 	it('expires a held member on Redis at grace without heartbeat renewal when the holding worker stops', async () => {
 		const c = await cluster({ ttl: 90, grace: 2000, heartbeat: 500 });
 		const alice = mockWs({ id: 'alice' });

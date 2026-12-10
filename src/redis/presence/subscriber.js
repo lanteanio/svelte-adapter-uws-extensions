@@ -136,10 +136,11 @@ function isValidPresencePayload(event, payload) {
  *   eventChannel: (topic: string) => string,
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
- *   acceptsField: (k: string) => boolean
+ *   acceptsField: (k: string) => boolean,
+ *   onRemoteMember?: (topic: string, key: string) => void
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set() }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const publicData = makePublicData(transientFields);
 	const fieldReads = new Map();
 	function reconcileFields(topic, key, entry) {
@@ -668,6 +669,9 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					if (!activePlatform) return;
 					const ev = parsed.event;
 					const payload = parsed.payload;
+					// Every event names one member another instance presents
+					// or retired, which ends a local hold's roster carry.
+					onRemoteMember?.(topic, payload.key);
 					// Relayed entry data gets the reserved-name rule of the local
 					// join and the Redis read-back. A peer's join and leave data is
 					// its select output after that rule, and its update data

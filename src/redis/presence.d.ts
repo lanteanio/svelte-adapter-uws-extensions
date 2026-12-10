@@ -26,6 +26,9 @@ export interface RedisPresenceOptions {
 	 * inside that window takes the entry back with no leave or join diff, on
 	 * this instance or on any other, and retires the held lease atomically so
 	 * a subsequent intentional leave broadcasts immediately cluster-wide.
+	 * While held, the member still appears in snapshots, `list()`, `count()`
+	 * and the holding worker's heartbeats, which carry it without renewing
+	 * its Redis TTL.
 	 *
 	 * Pass the whole close context to `hooks.close`. On the next.97 peer,
 	 * grace covers 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the
