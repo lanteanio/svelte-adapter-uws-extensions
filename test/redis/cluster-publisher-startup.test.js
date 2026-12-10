@@ -116,3 +116,52 @@ it('never retries a write rejected after admission', async () => {
 	await expect(sending).rejects.toBe(failure);
 	expect(write).toHaveBeenCalledOnce();
 });
+
+it.each(['release', 'cancel', 'deadline', 'throw'])('coalesces eager fail-fast warmup through %s', async mode => {
+	const node = connection('wait');
+	const { publisher, root } = cluster('connecting', [node], { enableOfflineQueue: false, redisOptions: { commandTimeout: 75 } });
+	const write = vi.fn();
+	if (mode === 'throw') node.connect.mockImplementation(() => { throw new Error('synchronous connection failure'); });
+	for (let i = 0; i < 10; i++) {
+		await expect(publisher.submit(write)).rejects.toMatchObject({ code: 'REDIS_CLUSTER_PUBLISHER_UNAVAILABLE' });
+	}
+	expect(root.listenerCount('ready')).toBe(1);
+	if (mode === 'cancel') publisher.cancel();
+	if (mode === 'deadline') await vi.advanceTimersByTimeAsync(75);
+	root.ready();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(root.listenerCount('close')).toBe(0);
+	expect(node.connect).toHaveBeenCalledTimes(mode === 'release' || mode === 'throw' ? 1 : 0);
+	expect(write).not.toHaveBeenCalled();
+	if (mode === 'release') {
+		node.ready();
+		publisher.submit(write);
+		expect(write.mock.calls).toEqual([[node]]);
+	}
+});
+
+it('acquires an unused replacement after failover without replaying an uncertain publication', async () => {
+	const old = connection('ready'), standby = connection('wait');
+	const masters = [old, standby];
+	const { publisher } = cluster('ready', masters);
+	const uncertain = Promise.withResolvers();
+	const original = vi.fn(() => uncertain.promise), fresh = vi.fn();
+	const first = publisher.submit(original);
+	masters.shift();
+	old.status = 'end';
+	const error = new Error('connection lost after write');
+	uncertain.reject(error);
+	await expect(first).rejects.toBe(error);
+	const next = publisher.submit(fresh);
+	expect(standby.connect).toHaveBeenCalledOnce();
+	expect(fresh).not.toHaveBeenCalled();
+	standby.ready();
+	await next;
+	expect(original.mock.calls).toEqual([[old]]);
+	expect(fresh.mock.calls).toEqual([[standby]]);
+	standby.status = 'connecting';
+	standby.retryAttempts = 2;
+	await expect(publisher.submit(fresh)).rejects.toMatchObject({ code: 'REDIS_CLUSTER_PUBLISHER_UNAVAILABLE' });
+	expect(standby.listenerCount('close')).toBe(0);
+	expect(fresh).toHaveBeenCalledOnce();
+});

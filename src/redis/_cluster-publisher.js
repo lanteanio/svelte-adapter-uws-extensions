@@ -2,20 +2,16 @@ import { operationError } from '../shared/errors.js';
 import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
 
 const unavailable = () => operationError('REDIS_CLUSTER_PUBLISHER_UNAVAILABLE', 'No ready Redis Cluster publisher');
-const starting = connection => connection.status === 'wait' || connection.status === 'connecting' || connection.status === 'connect';
-const deactivated = () => operationError('BUS_DEACTIVATED', 'Redis publisher deactivated during startup');
+const starting = connection => !connection.retryAttempts && (connection.status === 'wait' || connection.status === 'connecting' || connection.status === 'connect');
+class PublisherStartupCancelled extends Error {}
+const deactivated = () => operationError('BUS_DEACTIVATED', 'Redis publisher deactivated during startup', PublisherStartupCancelled);
+export const publisherStartupCancelled = err => err instanceof PublisherStartupCancelled;
 
 function deadlineFor(options, enqueued, deadline) {
 	for (const ms of [options?.commandTimeout, options?.connectTimeout]) {
 		if (Number.isFinite(ms) && ms > 0) deadline = Math.min(deadline, enqueued + ms);
 	}
 	return deadline;
-}
-
-// A fail-fast call still starts a dormant driver, just as a native command
-// would. Only the handshake belongs to the driver; the refused frame is gone.
-function startLazy(connection, onReady) {
-	if (connection?.status === 'wait') connection.connect().then(onReady, () => {});
 }
 
 // No application command enters a driver's offline queue during startup.
@@ -55,6 +51,7 @@ function waitForReady(connection, deadline, signal) {
 export function createClusterPublisher(cluster, maxPendingMs) {
 	let pinned;
 	const waiting = new Set();
+	let warmup;
 
 	function readyMaster(masters) {
 		if (pinned?.status === 'ready' && masters.includes(pinned)) return pinned;
@@ -63,36 +60,54 @@ export function createClusterPublisher(cluster, maxPendingMs) {
 		return ready;
 	}
 
+	// An unbuffered publication is already refused. Progress only the ordinary
+	// discovery/connection handshake, including for an already connecting root.
+	// This work is coalesced and never captures a publication or its callback.
+	function warmFailFast(enqueued, deadline) {
+		if (warmup || monotonicNow() >= deadline) return;
+		const controller = new AbortController();
+		warmup = controller;
+		async function connect() {
+			try {
+				if (starting(cluster)) await waitForReady(cluster, deadline, controller.signal);
+				if (controller.signal.aborted || monotonicNow() >= deadline || cluster.status !== 'ready') return;
+				const masters = cluster.nodes('master');
+				if (masters.some(node => node.status === 'ready')) return;
+				const node = masters.find(starting);
+				if (node) await waitForReady(node, deadlineFor(node.options, enqueued, deadline), controller.signal);
+			} finally {
+				if (warmup === controller) warmup = undefined;
+			}
+		}
+		connect().catch(() => {}); // The caller already received publisher-unavailable.
+	}
+
 	async function initialMaster(write, enqueued) {
-		if (pinned) throw unavailable();
 		// Native ConnectionPool forces physical enableOfflineQueue on even
 		// when a caller explicitly disabled it through Cluster.redisOptions.
 		const failFast = cluster.options?.enableOfflineQueue === false || cluster.options?.redisOptions?.enableOfflineQueue === false;
 		let deadline = deadlineFor(cluster.options, enqueued, enqueued + maxPendingMs);
 		deadline = deadlineFor(cluster.options?.redisOptions, enqueued, deadline);
+		if (failFast) {
+			warmFailFast(enqueued, deadline);
+			throw unavailable();
+		}
 		const controller = new AbortController();
 		waiting.add(controller);
 		try {
 			// Until the first slot map is ready the driver can temporarily list
 			// a startup replica among its masters.
-			if (starting(cluster)) {
-				if (failFast) {
-					startLazy(cluster, () => {
-						if (cluster.status !== 'ready') return;
-						const masters = cluster.nodes('master');
-						if (!masters.some(node => node.status === 'ready')) startLazy(masters.find(starting));
-					});
-					throw unavailable();
-				}
-				await waitForReady(cluster, deadline, controller.signal);
-			}
+			if (starting(cluster)) await waitForReady(cluster, deadline, controller.signal);
 			if (controller.signal.aborted) throw deactivated();
 			if (cluster.status !== 'ready') throw unavailable();
 			const masters = cluster.nodes('master');
 			if (!masters.some(node => node.status === 'ready')) {
 				const node = masters.find(starting);
 				if (!node) throw unavailable();
-				if (failFast || node.options?.enableOfflineQueue === false) { startLazy(node); throw unavailable(); }
+				if (node.options?.enableOfflineQueue === false) {
+					warmFailFast(enqueued, deadline);
+					throw unavailable();
+				}
 				deadline = deadlineFor(node.options, enqueued, deadline);
 				await waitForReady(node, deadline, controller.signal);
 			}
@@ -113,8 +128,12 @@ export function createClusterPublisher(cluster, maxPendingMs) {
 			return initialMaster(write, enqueued ?? monotonicNow());
 		},
 		cancel() {
+			const cancelled = waiting.size > 0;
+			warmup?.abort();
+			warmup = undefined;
 			for (const controller of waiting) controller.abort();
 			waiting.clear();
+			return cancelled;
 		}
 	};
 }

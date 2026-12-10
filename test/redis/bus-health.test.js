@@ -1,6 +1,7 @@
 // The pub/sub and sharded buses share one health announcer per platform and
 // topic: one degraded / recovered per transition of the breakers they were
 // given together, one degradation policy, and one merged refetch event.
+import { EventEmitter } from 'node:events';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -223,6 +224,35 @@ describe('shared health announcer', () => {
 		expect(idle.state).toBe('healthy');
 		expect(frames(p, 'degraded')).toHaveLength(1);
 		expect(frames(p, 'recovered')).toHaveLength(1);
+	});
+
+	it.each([false, true])('returns an unsent Cluster probe admission on shutdown (remaining source %s)', async other => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+		const node = Object.assign(new EventEmitter(), { status: 'connecting', publish: vi.fn() });
+		const p = mockPlatform();
+		const root = { status: 'ready', nodes: () => [node] };
+		const cold = createPubSubBus({ ...client, redis: root }, { channel: 'cold', breaker });
+		const peer = createPubSubBus(client, { channel: 'peer', breaker });
+		const send = vi.spyOn(client.redis, 'publish');
+		cleanups.push(async () => { await cold.deactivate(); await peer.deactivate(); breaker.destroy(); send.mockRestore(); });
+		await cold.activate(p);
+		if (other) await peer.activate(p);
+		breaker.failure();
+		await vi.advanceTimersByTimeAsync(105);
+		expect(breaker.state).toBe('probing');
+		expect(node.listenerCount('ready')).toBe(1);
+		expect(() => breaker.guard()).toThrow();
+		await cold.deactivate();
+		await tick();
+		expect(node.publish).not.toHaveBeenCalled();
+		expect(node.listenerCount('ready')).toBe(0);
+		if (other) {
+			expect(breaker.state).toBe('healthy');
+			expect(send.mock.calls.map(([channel, raw]) => [channel, JSON.parse(raw).batch])).toEqual([['peer', []]]);
+		} else {
+			expect(breaker.state).toBe('probing');
+			breaker.guard()();
+		}
 	});
 
 	it('keeps a breaker open while the connection answers but may not publish, and stops probing once healthy', async () => {

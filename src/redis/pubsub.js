@@ -1,4 +1,4 @@
-import { createClusterPublisher } from './_cluster-publisher.js';
+import { createClusterPublisher, publisherStartupCancelled } from './_cluster-publisher.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
@@ -247,6 +247,7 @@ export function createPubSubBus(client, options = {}) {
 			const publish = redis => redis.publish(channel, JSON.stringify({ instanceId, batch: [] }));
 			return clusterPublisher ? clusterPublisher.submit(publish) : publish(client.redis);
 		},
+		probeCancelled: publisherStartupCancelled,
 		gone: () => client.redis.status === 'end',
 		detached: () => {
 			if (readyListener !== null || typeof client.redis.once !== 'function') return;
@@ -705,7 +706,7 @@ export function createPubSubBus(client, options = {}) {
 		}
 		const started = relayMetrics?.start();
 		const failed = (err) => {
-			if (err?.code === 'BUS_DEACTIVATED') {
+			if (publisherStartupCancelled(err)) {
 				release();
 				relayMetrics?.dropped('deactivated', batch.length, totalMessages);
 				return;
@@ -1350,7 +1351,7 @@ export function createPubSubBus(client, options = {}) {
 			relayQueue.clear();
 			gapNotices.flushOutbound(queueFinalGapNotices);
 			relayQueue.drainNow();
-			clusterPublisher?.cancel();
+			if (clusterPublisher?.cancel()) relayQueue.clear();
 			wireCodecs.reset();
 			gapNotices.stop();
 			lastInboundRefetchAt = -Infinity;

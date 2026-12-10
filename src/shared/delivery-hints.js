@@ -120,6 +120,7 @@ export function announcersOf(platform) {
  *   policy?: { onDegraded(transition: { from: string, to: string }): any, onRecovered(transition: { from: string, to: string }): any },
  *   relay: (data: object) => void,
  *   probe?: () => unknown,
+ *   probeCancelled?: (error: unknown) => boolean,
  *   gone?: () => boolean,
  *   detached?: () => void,
  *   counters?: { degraded?: { inc(): void }, recovered?: { inc(): void } }
@@ -268,8 +269,9 @@ function createAnnouncer(platform, topic, forget) {
 			break;
 		}
 		if (pinger === null) return;
+		let releaseAdmission;
 		try {
-			guardBreaker(b);
+			releaseAdmission = guardBreaker(b);
 		} catch {
 			// Another caller holds the probe slot; its outcome may never come.
 			entry.retryMs = entry.retryMs === 0 ? PROBE_RETRY_MIN_MS : Math.min(entry.retryMs * 2, PROBE_RETRY_MAX_MS);
@@ -280,7 +282,14 @@ function createAnnouncer(platform, topic, forget) {
 		entry.retryMs = 0;
 		let reply;
 		try { reply = Promise.resolve(pinger.source.probe()); } catch (err) { reply = Promise.reject(err); }
-		reply.then(() => { /** @type {any} */ (b).success?.(); }, (err) => { /** @type {any} */ (b).failure?.(err); });
+		reply.then(() => { /** @type {any} */ (b).success?.(); }, (err) => {
+			if (pinger.source.probeCancelled?.(err)) {
+				releaseAdmission();
+				if (b.state === 'probing') probeSoon(b);
+			} else {
+				/** @type {any} */ (b).failure?.(err);
+			}
+		});
 	}
 	function probeSoon(b) {
 		const entry = breakers.get(b);
