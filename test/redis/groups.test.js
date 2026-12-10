@@ -1204,6 +1204,15 @@ describe('redis groups', () => {
 			expect(await g.join(ws, platform)).toBe(true);
 			g.destroy();
 		});
+
+		it('roster entries that are not JSON objects count as expired instead of failing the scripts', async () => {
+			const membersKey = client.key('group:{lobby}:members');
+			await client.redis.hset(membersKey, 'number', '7', 'flag', 'true', 'nothing', 'null');
+			expect(await group.count()).toBe(0);
+			expect(await group.join(mockWs(), platform)).toBe(true);
+			expect(await client.redis.hlen(membersKey)).toBe(1);
+			expect(await group.count()).toBe(1);
+		});
 	});
 
 	describe('close partial-close state', () => {

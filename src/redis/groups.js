@@ -63,18 +63,35 @@ const EVENTS = Object.freeze({
 	ROLE_FILTERED: '__role_filtered'
 });
 
-// Shared Lua helper: evict expired members using the sorted-set expiry index
-// in O(log N + K) with <=512-element chunks (avoiding Lua 5.1 LUAI_MAXCSTACK
-// unpack overflows). If the hash and sorted set diverge (for example after a
-// direct HSET or partial key expiry), rebuild the index once in chunked calls.
-const EVICT_EXPIRED_LUA = `
+// The `ts` in a member's roster entry decides whether it is live. The expiry
+// index mirrors it as the member's score, so expiry is found in O(log N + K)
+// without reading the hash, and every write of this module updates both. A
+// writer that refreshes the hash alone leaves the score behind: the
+// 0.6.0-next.65 heartbeat rewrites an entry with a new ts and no ZADD, so
+// during a rolling upgrade a member an older worker keeps alive has an old
+// score while HLEN still equals ZCARD. A score past the cutoff is therefore
+// only a candidate. Its entry is read (HMGET); a live entry is re-scored
+// from its own ts, and only an expired entry is deleted. Candidates go 512
+// at a time, under Lua 5.1's LUAI_MAXCSTACK unpack limit. A candidate the
+// hash no longer holds means a field was deleted without ZREM, so the hash
+// may also hold fields the index lacks; that, like HLEN differing from ZCARD
+// (a field added without ZADD, or one of the keys expired), rebuilds the
+// index from the hash with chunked HDEL and ZADD calls.
+const ENTRY_TS_LUA = `
+local function entryTs(raw)
+  local ok, val = pcall(cjson.decode, raw)
+  if ok and type(val) == 'table' then return tonumber(val.ts) end
+  return nil
+end
+`;
+
+const EVICT_EXPIRED_LUA = ENTRY_TS_LUA + `
 local function rebuildExp(key, expKey, now, memberTtl)
   local all = redis.call('hgetall', key)
   local stale = {}
   local live = {}
   for i = 1, #all, 2 do
-    local ok, val = pcall(cjson.decode, all[i+1])
-    local ts = ok and val and tonumber(val.ts) or nil
+    local ts = entryTs(all[i+1])
     if ts and (now - ts) <= memberTtl then
       live[#live + 1] = string.format('%.0f', ts)
       live[#live + 1] = all[i]
@@ -104,19 +121,35 @@ local function rebuildExp(key, expKey, now, memberTtl)
 end
 
 local function evictExpired(key, expKey, now, memberTtl)
-  local cutoff = string.format('(%.0f', now - memberTtl)
   if redis.call('hlen', key) ~= redis.call('zcard', expKey) then
     return rebuildExp(key, expKey, now, memberTtl)
   end
+  local cutoff = string.format('(%.0f', now - memberTtl)
   local removed = 0
   while true do
-    local expired = redis.call('zrangebyscore', expKey, '-inf', cutoff, 'LIMIT', 0, 512)
-    if #expired == 0 then break end
-    local hdelCount = redis.call('hdel', key, unpack(expired))
-    redis.call('zrem', expKey, unpack(expired))
-    removed = removed + hdelCount
-    if hdelCount ~= #expired then
-      return removed + rebuildExp(key, expKey, now, memberTtl)
+    local due = redis.call('zrangebyscore', expKey, '-inf', cutoff, 'LIMIT', 0, 512)
+    if #due == 0 then break end
+    local entries = redis.call('hmget', key, unpack(due))
+    local stale = {}
+    local renewed = {}
+    for i = 1, #due do
+      if not entries[i] then
+        return removed + rebuildExp(key, expKey, now, memberTtl)
+      end
+      local ts = entryTs(entries[i])
+      if ts and (now - ts) <= memberTtl then
+        renewed[#renewed + 1] = string.format('%.0f', ts)
+        renewed[#renewed + 1] = due[i]
+      else
+        stale[#stale + 1] = due[i]
+      end
+    end
+    if #stale > 0 then
+      removed = removed + redis.call('hdel', key, unpack(stale))
+      redis.call('zrem', expKey, unpack(stale))
+    end
+    if #renewed > 0 then
+      redis.call('zadd', expKey, unpack(renewed))
     end
   end
   return removed
@@ -224,6 +257,11 @@ end
 return evictExpired(key, expKey, now, memberTtl)
 `;
 
+// Counts without writing. Members scored at or after the cutoff are live; a
+// member scored before it is a candidate whose own entry decides, as in
+// evictExpired. The candidates are the lowest ranks, read 512 at a time. A
+// candidate the hash no longer holds, or HLEN differing from ZCARD, means
+// the index cannot be trusted, and the whole hash is counted instead.
 const GROUP_COUNT_SCRIPT = `-- GROUP_COUNT
 local key = KEYS[1]
 local expKey = KEYS[2]
@@ -233,14 +271,33 @@ local memberTtl = tonumber(ARGV[1])
 if now == nil or memberTtl == nil then
   return redis.error_reply('COUNT: now/memberTtl must be numeric')
 end
-if redis.call('hlen', key) == redis.call('zcard', expKey) then
-  return redis.call('zcount', expKey, string.format('%.0f', now - memberTtl), '+inf')
+` + ENTRY_TS_LUA + `
+local stored = redis.call('hlen', key)
+if stored == redis.call('zcard', expKey) then
+  local count = redis.call('zcount', expKey, string.format('%.0f', now - memberTtl), '+inf')
+  local due = stored - count
+  local trusted = true
+  for first = 0, due - 1, 512 do
+    local ids = redis.call('zrange', expKey, first, math.min(first + 511, due - 1))
+    local entries = redis.call('hmget', key, unpack(ids))
+    for i = 1, #ids do
+      if not entries[i] then
+        trusted = false
+        break
+      end
+      local ts = entryTs(entries[i])
+      if ts and (now - ts) <= memberTtl then
+        count = count + 1
+      end
+    end
+    if not trusted then break end
+  end
+  if trusted then return count end
 end
 local all = redis.call('hgetall', key)
 local count = 0
 for i = 1, #all, 2 do
-  local ok, parsed = pcall(cjson.decode, all[i+1])
-  local ts = ok and parsed and tonumber(parsed.ts) or nil
+  local ts = entryTs(all[i+1])
   if ts and (now - ts) <= memberTtl then
     count = count + 1
   end
@@ -860,8 +917,9 @@ export function createGroup(client, name, options = {}) {
 			// The hash also
 			// holds stale entries, so HLEN never undercounts the live members:
 			// below the cap it proves there is room. Only when the stored
-			// entries reach the cap does GROUP_COUNT_SCRIPT (an O(log N) ZCOUNT
-			// on the expiry index, falling back to a hash scan on divergence)
+			// entries reach the cap does GROUP_COUNT_SCRIPT (a ZCOUNT on the
+			// expiry index that reads only the entries scored past the cutoff,
+			// falling back to a hash scan when the index cannot be trusted)
 			// decide. Joins only, never messages.
 			const requestedRole = role;
 			if (onJoin && Number.isFinite(maxMembers)) {
