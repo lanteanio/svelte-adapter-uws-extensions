@@ -97,33 +97,40 @@ it('reaches the configured rate-limit floor and breaker within the retry budget'
 	} finally { client.redis.disconnect(); breaker.destroy(); sink.stop(); }
 });
 
-it('keeps an individual command deadline despite unrelated pubsub traffic', async () => {
+it('keeps an individual command deadline despite unrelated pubsub traffic', async ({ onTestFinished }) => {
 	const admin = createBackendClient();
 	await admin.redis.ping();
 	const source = typeof admin.redis.nodes === 'function' ? admin.redis.nodes('master')[0] : admin.redis;
 	const client = createRedisClient({ url: 'redis://' + source.options.host + ':' + source.options.port, autoShutdown: false, options: { commandTimeout: 150 } });
 	const topic = 'inttest-outage:deadline-traffic';
+	const publishes = [];
 	let timer;
-	try {
-		await client.redis.subscribe(topic);
-		let messages = 0;
-		client.redis.on('message', () => { messages++; });
-		const write = client.redis.stream.write.bind(client.redis.stream);
-		client.redis.stream.write = (chunk, ...args) => chunk.toString().toLowerCase().includes('\r\nping\r\n') ? true : write(chunk, ...args);
-		timer = setInterval(() => { void admin.redis.publish(topic, 'traffic'); }, 10);
-		const started = Date.now();
-		const closed = new Promise(resolve => client.redis.once('close', resolve));
-		await expect(client.redis.ping()).rejects.toThrow(/timed out/);
-		await closed;
-		expect(Date.now() - started).toBeLessThan(500);
-		expect(messages).toBeGreaterThan(2);
-		expect(client.redis.status).not.toBe('ready');
-		expect(client.redis.commandQueue.length).toBe(0);
-	} finally {
+	onTestFinished(async () => {
 		clearInterval(timer);
 		client.redis.disconnect();
+		const failures = (await Promise.all(publishes)).filter(error => error !== null);
 		await admin.quit();
-	}
+		if (failures.length === 1) throw failures[0];
+		if (failures.length) throw new AggregateError(failures, 'Redis traffic publications failed');
+	});
+
+	await client.redis.subscribe(topic);
+	let messages = 0;
+	client.redis.on('message', () => { messages++; });
+	const write = client.redis.stream.write.bind(client.redis.stream);
+	client.redis.stream.write = (chunk, ...args) => chunk.toString().toLowerCase().includes('\r\nping\r\n') ? true : write(chunk, ...args);
+	timer = setInterval(() => {
+		// Capture refusals immediately, even when the next timer tick precedes the reply.
+		publishes.push(admin.redis.publish(topic, 'traffic').then(() => null, error => error));
+	}, 10);
+	const started = Date.now();
+	const closed = new Promise(resolve => client.redis.once('close', resolve));
+	await expect(client.redis.ping()).rejects.toThrow(/timed out/);
+	await closed;
+	expect(Date.now() - started).toBeLessThan(500);
+	expect(messages).toBeGreaterThan(2);
+	expect(client.redis.status).not.toBe('ready');
+	expect(client.redis.commandQueue.length).toBe(0);
 });
 
 
