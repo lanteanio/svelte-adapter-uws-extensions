@@ -254,6 +254,7 @@
 		"test:leak": "node scripts/leak-lane.js",
 		"test:leak:cluster": "node scripts/leak-lane.js --backend cluster",
 		"smoke": "node scripts/smoke.js",
+		"siblings": "node scripts/siblings.js",
 		"check:format": "node scripts/check-formatting.js",
 		"check:contributor-map": "node scripts/check-contributor-map.js",
 		"verify:fast": "npm run check",

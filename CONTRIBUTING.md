@@ -181,6 +181,13 @@ development, peer and optional packages for all platforms. The hosted dependency
 job retains that CycloneDX file for 30 days and can be called by a release workflow
 through `workflow_call`. CI workflow presence does not configure branch protection.
 
+### Testing against the adapter's local head
+
+`npm run siblings` packs the committed head of the svelte-adapter-uws checkout
+beside this one and installs that tarball over the registry version. It leaves
+`package.json` and `package-lock.json` untouched; `npm ci` goes back to the
+registry version, and `npm run siblings -- --status` shows which one is installed.
+
 ### Database client maintenance
 
 Keep ioredis and pg on supported compatible releases and commit their resolved
