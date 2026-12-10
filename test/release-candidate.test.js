@@ -575,12 +575,6 @@ describe('verify step before npm publish', () => {
 		expect(otherBytes.errors).toEqual(['the registry holds ' + key + ' with integrity sha512-other, the candidate has ' + adapter.integrity]);
 		const otherShasum = await verify({ pack, registry: registryOf({ [key]: { integrity: adapter.integrity, shasum: 'f'.repeat(40) } }) });
 		expect(otherShasum.errors).toEqual(['the registry holds ' + key + ' with shasum ' + 'f'.repeat(40) + ', the candidate has ' + adapter.shasum]);
-		const identity = published(ADAPTER)[key];
-		const otherHead = { ...identity, gitHead: 'f'.repeat(40) };
-		const contradictory = await verify({ pack, registry: registryOf({ [key]: otherHead }) });
-		expect(contradictory.errors).toEqual(['the registry holds ' + key + ' with gitHead ' + otherHead.gitHead + ', the candidate has ' + adapter.commit]);
-		const tarballPublish = await verify({ pack, registry: registryOf({ [key]: { ...identity, gitHead: null } }) });
-		expect(tarballPublish.errors).toEqual([]);
 		const unreachable = await verify({ pack, registry: async () => { throw new Error('getaddrinfo ENOTFOUND'); } });
 		expect(unreachable.errors).toEqual([
 			'cannot read ' + key + ' from the registry: getaddrinfo ENOTFOUND',
@@ -590,6 +584,23 @@ describe('verify step before npm publish', () => {
 		const asked = [];
 		await verify({ pack, registry: async (name, version) => { asked.push(name + '@' + version); return published(ADAPTER)[name + '@' + version] ?? null; } });
 		expect(asked).toEqual([key, EXTENSIONS + '@' + VERSIONS[EXTENSIONS]]);
+	}, 60_000);
+
+	it.each([false, true])('checks the earlier registry commit for retained=%s', async (retained) => {
+		const adapter = set.value.packages[0];
+		const report = qualificationFor(set.value.packages);
+		const args = [set.file, '--report', report];
+		if (retained) args.push('--retained');
+		const options = parseArguments(args, {});
+		for (const [gitHead, accepted] of [[adapter.commit, true], [undefined, retained], [null, false], ['f'.repeat(40), false]]) {
+			const registry = (name, version) => readRegistryVersion(name, version, {
+				fetch: async () => name === ADAPTER
+					? Response.json({ name, version, dist: { integrity: adapter.integrity, shasum: adapter.shasum }, gitHead })
+					: new Response(null, { status: 404 })
+			});
+			const result = await verifyCandidate({ ...options, directory: set.repos[EXTENSIONS].directory, readers: { registry } });
+			expect(result.errors).toEqual(accepted ? [] : [ADAPTER + '@' + adapter.version + ' has no matching registry gitHead for commit ' + adapter.commit]);
+		}
 	}, 60_000);
 
 	it('refuses a version the registry already holds', async () => {
@@ -611,7 +622,7 @@ describe('verify step before npm publish', () => {
 		// A checkout pinned to an adapter of an earlier set says nothing
 		// about this set's adapter bytes.
 		const earlier = candidatesWith((_value, packages) => { packages[0].version = '0.6.0-next.950'; });
-		const pinnedEarlier = await verify({ pack, registry: registryOf({ [ADAPTER + '@0.6.0-next.950']: tarballDigests(set.bytes[ADAPTER]) }) }, earlier);
+		const pinnedEarlier = await verify({ pack, registry: registryOf({ [ADAPTER + '@0.6.0-next.950']: { ...tarballDigests(set.bytes[ADAPTER]), gitHead: set.repos[ADAPTER].commit } }) }, earlier);
 		expect(pinnedEarlier.errors).toEqual([]);
 		expect(pinnedEarlier.passed.join('\n')).not.toContain('package-lock.json');
 	});
@@ -730,7 +741,7 @@ describe('registry reader', () => {
 		expect(found.calls[0].signal).toBeInstanceOf(AbortSignal);
 		expect(await readRegistryVersion(ADAPTER, '9.9.9', { fetch: responder(404, {}).fetch })).toBeNull();
 		const bare = responder(200, { name: ADAPTER, version: '1.0.0' });
-		expect(await readRegistryVersion(ADAPTER, '1.0.0', { fetch: bare.fetch, registry: 'https://registry.example' })).toEqual({ integrity: null, shasum: null, gitHead: null });
+		expect(await readRegistryVersion(ADAPTER, '1.0.0', { fetch: bare.fetch, registry: 'https://registry.example' })).toEqual({ integrity: null, shasum: null, gitHead: undefined });
 		expect(bare.calls[0].url).toBe('https://registry.example/svelte-adapter-uws/1.0.0');
 	});
 

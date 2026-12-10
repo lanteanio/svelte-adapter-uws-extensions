@@ -206,7 +206,7 @@ export function packInventory(directory, commit) {
  * @param {string} name
  * @param {string} version
  * @param {{ fetch?: typeof fetch, registry?: string }} [options]
- * @returns {Promise<{ integrity: string | null, shasum: string | null, gitHead: string | null } | null>}
+ * @returns {Promise<{ integrity: string | null, shasum: string | null, gitHead?: string | null } | null>}
  */
 export async function readRegistryVersion(name, version, { fetch = globalThis.fetch, registry = REGISTRY } = {}) {
 	const response = await fetch(registry + '/' + name.replace('/', '%2f') + '/' + encodeURIComponent(version), {
@@ -218,7 +218,7 @@ export async function readRegistryVersion(name, version, { fetch = globalThis.fe
 	if (!response.ok) throw new Error('the registry answered ' + response.status + ' for ' + name + '@' + version);
 	const body = await response.json();
 	if (body?.name !== name || body?.version !== version) throw new Error('the registry answered with another package for ' + name + '@' + version);
-	return { integrity: body.dist?.integrity ?? null, shasum: body.dist?.shasum ?? null, gitHead: body.gitHead ?? null };
+	return { integrity: body.dist?.integrity ?? null, shasum: body.dist?.shasum ?? null, gitHead: body.gitHead };
 }
 
 /** The readers `verifyCandidate` uses when none is injected. */
@@ -353,8 +353,8 @@ export async function verifyCandidate({ directory = here, candidatesPath, report
 				errors.push('the registry holds ' + member.name + '@' + member.version + ' with integrity ' + published.integrity + ', the candidate has ' + member.integrity);
 			} else if (published.shasum !== member.shasum) {
 				errors.push('the registry holds ' + member.name + '@' + member.version + ' with shasum ' + published.shasum + ', the candidate has ' + member.shasum);
-			} else if (published.gitHead != null && published.gitHead !== member.commit) {
-				errors.push('the registry holds ' + member.name + '@' + member.version + ' with gitHead ' + published.gitHead + ', the candidate has ' + member.commit);
+			} else if ((!retained || published.gitHead !== undefined) && published.gitHead !== member.commit) {
+				errors.push(member.name + '@' + member.version + ' has no matching registry gitHead for commit ' + member.commit);
 			} else passed.push(member.name + '@' + member.version + ' is on the registry with its candidate integrity');
 		});
 	}
