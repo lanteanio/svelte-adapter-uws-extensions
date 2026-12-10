@@ -36,11 +36,11 @@ export type RateLimitKey = string | number | bigint | boolean | null | undefined
 export type RateLimitAdminKey = string | number | bigint | boolean | null;
 
 export interface RedisRateLimitOptions {
-	/** In-memory-only bucket limit. Redis emits an option warning. */
+	/** In-memory-only bucket limit. Redis emits an option warning; a value that is not a positive integer throws. */
 	maxBuckets?: number;
-	/** In-memory-only eviction sample. Redis emits an option warning. */
+	/** In-memory-only eviction sample. Redis emits an option warning; a value that is not a positive integer throws. */
 	evictionSample?: number;
-	/** In-memory-only eviction notification. Redis emits an option warning. */
+	/** In-memory-only eviction notification. Redis emits an option warning; a value that is not a function throws. */
 	onEvict?: (evicted: { key: string; banned: boolean }) => void;
 	/** Tokens available per interval. Must be a positive integer. */
 	points: number;

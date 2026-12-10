@@ -30,4 +30,4 @@ Unless the client requested leave, presence can be held after close codes 1000, 
 
 ### Redis rate limiter eviction options
 
-Supplying `maxBuckets`, `evictionSample` or `onEvict` to `createRateLimit` emits a specific in-memory-only warning once per option. Expiry and the Redis server's memory policy control the shared bucket keyspace. Other workers can cause server eviction, so the Redis limiter cannot supply an authoritative per-instance eviction callback.
+Supplying `maxBuckets`, `evictionSample` or `onEvict` to `createRateLimit` emits a specific in-memory-only warning once per option; a value of the wrong type (not a positive integer, or for `onEvict` not a function) throws at construction. Expiry and the Redis server's memory policy control the shared bucket keyspace. Other workers can cause server eviction, so the Redis limiter cannot supply an authoritative per-instance eviction callback.

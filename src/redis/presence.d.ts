@@ -12,7 +12,7 @@ export interface RedisPresenceOptions {
 	maxTopicsPerConnection?: number;
 	/** Maximum live participant connections plus held roster entries on this instance. The oldest hold is released first, then the oldest connection. The independent Redis tracker limit is 10000000 live connections. @default 1000000 */
 	maxConnections?: number;
-	/** In-memory-only room-roster eviction policy. Supplying this to Redis presence emits a warning. */
+	/** In-memory-only room-roster eviction policy. Supplying this to Redis presence emits a warning; a value that is not a positive integer throws. */
 	maxTopics?: number;
 	/** Minimum diff batching interval in ms; zero uses the next timer turn. @default 16 */
 	topicThrottle?: number;
