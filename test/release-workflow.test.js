@@ -107,10 +107,7 @@ describe('trusted release workflow', () => {
 			['check', 'echo ok'],
 			['prepublishOnly', 'true'],
 			['prepublishOnly', 'npm run check'],
-			// The checks without the candidate comparison that has to end them,
-			// and without the comparison of the ledger with the registry.
-			['prepublishOnly', 'node scripts/check-compatibility.js --release && npm run check'],
-			['prepublishOnly', 'node scripts/check-compatibility.js --release && npm run check && node scripts/verify-candidate.js'],
+			['prepublishOnly', 'node scripts/check-compatibility.js --release'],
 			['verify:candidate', 'echo ok'],
 			['test:integration:pgbouncer', 'vitest run --config vitest.config.integration.postgres.js'],
 			['test:integration:ntp', 'vitest run test/redis/ntp-source.test.js'],

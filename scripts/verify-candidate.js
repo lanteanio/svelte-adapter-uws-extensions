@@ -5,11 +5,10 @@
  *
  *   node scripts/verify-candidate.js <path/to/candidates.json> --report <report.json> [--report <report.json>] [--retained]
  *
- * `prepublishOnly` runs it last and without arguments; the candidates file is
- * then read out of the RELEASE_CANDIDATES environment variable and the
+ * `npm run verify:candidate` runs it. Without arguments the candidates file is
+ * read out of the RELEASE_CANDIDATES environment variable and the
  * qualification reports out of RELEASE_QUALIFICATION (several paths joined
  * with the platform's path delimiter, `;` on Windows and `:` elsewhere).
- * `npm publish` packs straight after it and refuses without it.
  *
  * It passes only when all of this holds:
  *

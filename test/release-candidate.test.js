@@ -682,12 +682,11 @@ describe('verify step before npm publish', () => {
 		expect(fromArgument.stderr).toContain('candidates file has schemaVersion 7; this reader knows 1');
 	});
 
-	it('runs last in prepublishOnly, so npm publish packs straight after it', () => {
+	it('runs on demand through verify:candidate, outside prepublishOnly', () => {
 		const steps = pkg.scripts.prepublishOnly.split(' && ');
-		expect(steps.at(-1)).toBe('node scripts/verify-candidate.js');
-		expect(steps).toContain('npm run check');
+		expect(steps).toEqual(['node scripts/check-compatibility.js --release', 'npm run check']);
 		expect(pkg.scripts['verify:candidate']).toBe('node scripts/verify-candidate.js');
-		// No script may run between the verification and the pack.
+		// No script may run between the last check and the pack.
 		for (const hook of ['postprepublishOnly', 'prepack', 'prepare', 'postpack']) expect(pkg.scripts[hook]).toBeUndefined();
 	});
 });

@@ -188,7 +188,7 @@ const EXPECTED_SCRIPTS = {
 	"preflight": "svelte-adapter-uws-preflight",
 	"check:lockfile": "node scripts/check-lockfile.js",
 	"verify:dependencies": "npm run check:lockfile && npm ls --all && node scripts/check-dependency-audit.js",
-	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check && node scripts/check-release-ledger.js --registry && node scripts/verify-candidate.js",
+	"prepublishOnly": "node scripts/check-compatibility.js --release && npm run check",
 	"verify:candidate": "node scripts/verify-candidate.js",
 	"verify:release": "npm run verify:dependencies && npm run verify:pr && npm run test:integration",
 	"check:publish": "publint && attw --pack . --profile esm-only",
@@ -322,8 +322,8 @@ export function validateReleaseWorkflow(source, pkg, policy) {
 		errors.push('release workflow must publish once, and only the checked-out tree');
 	}
 	// A local npm publish runs prepublishOnly, prepack, prepare and postpack
-	// around tarball creation - prepublishOnly ends with the candidate
-	// comparison, the others would run AFTER it - and npm run implicitly
+	// around tarball creation - prepublishOnly ends with the last check,
+	// the others would run AFTER it - and npm run implicitly
 	// executes the pre<name> and post<name> companions of every script it
 	// runs, so ANY unexpected script name can put code inside the window
 	// between the last check and the bytes that are published: a

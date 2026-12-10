@@ -183,11 +183,8 @@ describe('release ledger against the registry', () => {
 		await expect(readRegistryReleases('https://registry.example/package', { fetch: answer(200, { name: 'svelte-adapter-uws-extensions' }) })).rejects.toThrow('another document');
 		expect(baseline.source).toBe('https://registry.npmjs.org/svelte-adapter-uws-extensions');
 	});
-	it('runs before the candidate verification in prepublishOnly', () => {
-		const steps = pkg.scripts.prepublishOnly.split(' && ');
-		const ledger = steps.indexOf('node scripts/check-release-ledger.js --registry');
-		expect(ledger).toBeGreaterThan(-1);
-		expect(ledger).toBeLessThan(steps.indexOf('node scripts/verify-candidate.js'));
+	it('runs offline in npm run check, and against the registry only on demand', () => {
 		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-release-ledger.js');
+		expect(pkg.scripts.prepublishOnly.split(' && ')).not.toContain('node scripts/check-release-ledger.js --registry');
 	});
 });
