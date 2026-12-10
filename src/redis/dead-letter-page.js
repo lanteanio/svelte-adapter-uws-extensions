@@ -36,10 +36,37 @@ local function index_page(id, at, topic)
 end
 `;
 
+// Every retained record with an ID up to the marker (KEYS[16]) is indexed.
+// A capture moves the marker to its own ID only from the ID before it, or
+// into an empty collection, so an ID taken by a writer of an earlier release,
+// which does not index, stays above the marker until ready() or page()
+// indexes it. Equal counts then also rule out page entries whose record that
+// writer removed.
+const PAGE_TRUST = `
+local function page_trusted()
+	local total = redis.call('ZCARD', KEYS[3])
+	if total ~= redis.call('ZCARD', KEYS[11]) then return false end
+	if total > 0 and not redis.call('GET', KEYS[14]) then return false end
+	return redis.call('GET', KEYS[16]) == redis.call('GET', KEYS[1])
+end
+`;
+
 export const PAGE_STATE = `-- DLQ_PAGE_STATE
-local expected = redis.call('ZCARD', KEYS[3])
-local indexed = redis.call('ZCARD', KEYS[11])
-return { redis.call('GET', KEYS[14]) or '', expected, indexed }
+${PAGE_TRUST}
+return { redis.call('GET', KEYS[14]) or '', page_trusted() and 1 or 0, redis.call('GET', KEYS[16]) or '',
+	redis.call('GET', KEYS[1]) or '', redis.call('ZCARD', KEYS[3]) }
+`;
+
+// Move the marker to the sequence once every ID up to it is indexed. ARGV:
+// the sequence the caller indexed through ('' for none). Returns { 1 }, or
+// { 0, current sequence } when IDs were taken since.
+export const ADVANCE_PAGES = `-- DLQ_PAGE_ADVANCE
+local seq = redis.call('GET', KEYS[1]) or ''
+if seq ~= ARGV[1] then return { 0, seq } end
+if seq == '' then redis.call('DEL', KEYS[16]) else redis.call('SET', KEYS[16], seq) end
+local ttl = redis.call('PTTL', KEYS[3])
+if ttl >= 0 then redis.call('PEXPIRE', KEYS[16], ttl) end
+return { 1 }
 `;
 
 // One old record's metadata is added only if a current writer has not already
@@ -82,8 +109,10 @@ return members[#members]
 
 export const READ_PAGE = `-- DLQ_READ_PAGE
 ${SCORE_KEY}
+${PAGE_TRUST}
 local namespace = redis.call('GET', KEYS[14]) or ''
 if namespace ~= ARGV[1] then return { -1 } end
+if not page_trusted() then return { -2 } end
 local topic, time, id, limit, budget, ttl = ARGV[2], ARGV[3], ARGV[4], tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7])
 local filtered = topic ~= '-'
 local key = filtered and KEYS[12] or KEYS[11]

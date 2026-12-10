@@ -199,7 +199,8 @@ export function redisPageCases(connections) {
 			rows.push([second, 45, JSON.stringify(capture('other', 45, 'added'))]);
 		}
 		await legacy(client, rows);
-		if (!balanced) await expect(b.count({ topic: 't' })).rejects.toThrow('ready()');
+		// Counts and pages index the changed collection again before reading.
+		expect(await b.count({ topic: 't' })).toBe(2);
 		await b.ready();
 		for (const name of ['page', 'topic-page']) {
 			expect(await client.redis.zcard(key(client, name))).toBe(balanced ? 103 : 102);

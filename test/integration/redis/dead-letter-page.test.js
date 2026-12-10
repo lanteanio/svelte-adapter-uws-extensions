@@ -44,7 +44,7 @@ describe('real Redis dead-letter paging', () => {
 		const id = await store.add(capture('t', 0, 'old'));
 		const first = await store.page({ limit: 1 });
 		expect(typeof first.next).toBe('string');
-		const names = ['seq', 'page', 'topic-page', 'page-member', 'page-generation'];
+		const names = ['seq', 'page', 'topic-page', 'page-member', 'page-generation', 'page-seq'];
 		const keys = names.map(name => a.key('dlq:' + name + ':{dlq}'));
 		for (const key of keys) expect(await a.redis.pttl(key)).toBeGreaterThan(0);
 		await expect.poll(() => a.redis.exists(...keys), { timeout: 3000, interval: 20 }).toBe(0);
