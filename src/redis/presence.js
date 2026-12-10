@@ -749,6 +749,27 @@ export function createPresence(client, options = {}) {
 		return command;
 	}
 
+	// Advancing a full snapshot's revision floor also covers its durable fields.
+	// An unstamped change during the read can be newer or merely delivered late.
+	function mergeSnapshotFields(entry, fields, revision, observed) {
+		if (!fields) return false;
+		let reconcile = false;
+		const clock = entry.relayClock;
+		entry.fields ||= newFieldMap();
+		for (const name of Object.keys(fields)) {
+			if (transientFields.has(name)) continue;
+			if (clock && Math.max(clock.floor, clock.fields.get(name) || 0) > revision) continue;
+			if (observed && entry.fieldRevisions && entry.fieldRevisions[name] !== observed[name]) {
+				if (!deepEqual(entry.fields[name], fields[name])) reconcile = true;
+				continue;
+			}
+			entry.fields[name] = fields[name];
+			if (entry.fieldRevisions) entry.fieldRevisions[name] = (entry.fieldRevisions[name] || 0) + 1;
+		}
+		entry.fieldsBytes = undefined;
+		return reconcile;
+	}
+
 	/** Remove this reservation and clean up only membership still owned by it. */
 	async function undoJoin(ws, topic, key, reservation, write, platform) {
 		const connTopics = wsTopics.get(ws);
@@ -788,6 +809,11 @@ export function createPresence(client, options = {}) {
 			if (token && (!latestCounts?.has(key) || ownerFor(latestCounts, key) !== reservation.owner)) write = { token };
 		}
 		if (write) {
+			let observed;
+			if (cached) {
+				cached.fieldRevisions ||= newFieldMap();
+				observed = { ...cached.fieldRevisions };
+			}
 			const rollbackKeys = leaseEnabled
 				? leaseKeys(topic, key)
 				: [userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic)];
@@ -802,8 +828,10 @@ export function createPresence(client, options = {}) {
 				// compensation was in flight. Never replace that newer identity.
 				if (restored && current && current === cached && current.data === cachedIdentity && current.legacyData === cachedLegacy && !deepEqual(current.data, restored.data)) {
 					setLocalData(localData.get(topic), key, restored.data);
-					localData.get(topic).get(key).remoteIdentity = true;
-					snapshotClock(localData.get(topic).get(key), result[3], result[4]);
+					const entry = localData.get(topic).get(key);
+					entry.remoteIdentity = true;
+					snapshotClock(entry, result[3], result[4]);
+					if (mergeSnapshotFields(entry, restored.fields, result[4], observed)) subscriberCtx.reconcileFields(topic, key, entry);
 				}
 				if (restored && result[2] === 1) {
 					mLeaves?.inc({ topic: mt(topic) });
@@ -841,17 +869,13 @@ export function createPresence(client, options = {}) {
 			const entry = topicData.get(key);
 			entry.authorityToken = result[1];
 			snapshotClock(entry, result[2], result[3]);
-			if (restored.fields) {
-				entry.fields ||= newFieldMap();
-				for (const name of Object.keys(restored.fields)) {
-					if (entry.fieldRevisions[name] === revisions[name]) {
-						entry.fields[name] = restored.fields[name];
-						entry.fieldRevisions[name] = (entry.fieldRevisions[name] || 0) + 1;
-					}
-				}
-			}
+			if (mergeSnapshotFields(entry, restored.fields, result[3], revisions)) subscriberCtx.reconcileFields(topic, key, entry);
 			bufferDiff(topic, 'join', key, publicData(entry), platform);
-			await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, entry));
+			// Only the atomic Redis result belongs to this outgoing revision.
+			// A local field may still be reconciling or belong to a newer write.
+			restored.authorityToken = result[1];
+			snapshotClock(restored, result[2], result[3]);
+			await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
 
@@ -1688,16 +1712,7 @@ export function createPresence(client, options = {}) {
 			} else {
 				committed.remoteIdentity = true;
 			}
-			if (stored?.fields) {
-				const committed = topicData.get(key);
-				committed.fields ||= newFieldMap();
-				for (const name of Object.keys(stored.fields)) {
-					if (committed.relayClock && Math.max(committed.relayClock.floor, committed.relayClock.fields.get(name) || 0) > joinWrite?.revision) continue;
-					committed.fields[name] = stored.fields[name];
-					if (committed.fieldRevisions) committed.fieldRevisions[name] = (committed.fieldRevisions[name] || 0) + 1;
-				}
-				committed.fieldsBytes = undefined;
-			}
+			mergeSnapshotFields(committed, stored?.fields, joinWrite?.revision);
 			reservation.committed = true;
 			activeTopics.add(topic);
 

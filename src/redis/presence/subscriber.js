@@ -151,10 +151,11 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		reads.set(key, request);
 		entry.fieldRevisions ||= newFieldMap();
 		const revisions = { ...entry.fieldRevisions };
+		const clock = entry.relayClock;
 		void (async () => {
 			try {
 				const raw = await client.redis.hget(client.key('presence:topic:{' + topic + '}'), key);
-				if (disposed || !activePlatform || localData.get(topic)?.get(key) !== entry || !raw) return;
+				if (disposed || !activePlatform || localData.get(topic)?.get(key) !== entry || entry.relayClock !== clock || !raw) return;
 				const stored = parseEntries({ [key]: raw }, acceptsField).get(key);
 				if (!stored?.fields) return;
 				let changed = false;
@@ -901,6 +902,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	}));
 
 	return {
+		reconcileFields,
 		subscribeToTopic,
 		unsubscribeFromTopic,
 		unsubscribeAllChannels,
