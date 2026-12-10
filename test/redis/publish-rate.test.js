@@ -482,6 +482,7 @@ describe('redis publish-rate aggregator', () => {
 
 		it('caps the local subs at topN sorted descending by count', async () => {
 			const big = Array.from({ length: 30 }, (_, i) => ({ topic: 't' + i, count: 30 - i }));
+			big.push({ topic: 't29', count: 2 });
 			const agg = createPublishRateAggregator(client, {
 				topN: 5,
 				subjects: () => big
@@ -502,6 +503,7 @@ describe('redis publish-rate aggregator', () => {
 			expect(received.subs).toHaveLength(5);
 			expect(received.subs[0]).toEqual({ topic: 't0', count: 30 });
 			expect(received.subs[4]).toEqual({ topic: 't4', count: 26 });
+			expect(agg.subscribersOf('t29')).toBe(3);
 			await agg.deactivate();
 		});
 

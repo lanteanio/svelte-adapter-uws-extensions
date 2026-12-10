@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Redis publish-rate subscriber lookups include local topics below the broadcast cutoff.
+
 - Redis buses preserve the original serialized payload when trace metadata would exceed the relay size limit, including batched publishes.
 
 - Release verification requires the published adapter's `gitHead` to match its frozen commit. For retained tarball verification npm may omit the field.

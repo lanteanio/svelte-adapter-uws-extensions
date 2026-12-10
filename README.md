@@ -3932,7 +3932,7 @@ const cluster = busWithCluster.subscribers('chat:room-7');
 // Local count + sum from non-stale remote instances.
 ```
 
-Without an aggregator wired, `bus.subscribers(topic)` returns the local count only - same number `platform.subscribers(topic)` reports. Eventually-consistent within `publishInterval` for the remote contribution; the local read is always live. For exact counts (audit log, billing), track a Redis SET cluster-wide on subscribe / unsubscribe and `SCARD` it.
+Without an aggregator wired, `bus.subscribers(topic)` returns the local count only - same number `platform.subscribers(topic)` reports. Each remote instance broadcasts its `topN` topics by subscriber count every `publishInterval`; expired samples are ignored. Local lookups read all topics from the live `subjects()` result, including those omitted from the broadcast. For exact counts (audit log, billing), track a Redis SET cluster-wide on subscribe / unsubscribe and `SCARD` it.
 
 The unsharded `createPubSubBus` does not track per-topic state (it forwards every topic through a single Redis channel), so it does not expose `localSubjects` / `subscribers`. Apps that need cluster-wide subscriber counts on the unsharded bus thread their own per-topic state into the aggregator's `subjects` callback.
 

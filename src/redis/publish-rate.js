@@ -217,11 +217,16 @@ export function createPublishRateAggregator(client, options = {}) {
 		return top.length > topN ? top.slice(0, topN) : top.slice();
 	}
 
-	function snapshotLocalSubjects() {
+	function readLocalSubjects() {
 		if (!subjects) return null;
 		let raw;
 		try { raw = subjects(); } catch { return []; }
-		if (!Array.isArray(raw)) return [];
+		return Array.isArray(raw) ? raw : [];
+	}
+
+	function snapshotLocalSubjects() {
+		const raw = readLocalSubjects();
+		if (raw === null) return null;
 		// Dedupe by topic (sum counts) and cap at topN by descending count.
 		const merged = new Map();
 		for (const s of raw) {
@@ -581,9 +586,11 @@ export function createPublishRateAggregator(client, options = {}) {
 	function subscribersOf(topic) {
 		pruneStale();
 		let total = 0;
-		const local = snapshotLocalSubjects();
-		if (local) {
-			for (const s of local) if (s.topic === topic) total += s.count;
+		const local = readLocalSubjects();
+		if (local && typeof topic === 'string') {
+			for (const s of local) {
+				if (s?.topic === topic) total += Number(s.count) || 0;
+			}
 		}
 		for (const entry of remoteSubs.values()) {
 			const c = entry.subs.get(topic);

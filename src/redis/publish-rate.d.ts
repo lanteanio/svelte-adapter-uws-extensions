@@ -110,8 +110,8 @@ export interface PublishRateAggregator {
 
 	/**
 	 * Cluster-wide subscriber count for a topic, summed across this
-	 * instance's live local count (from `subjects()`) and all non-stale
-	 * remote contributions. Returns 0 when no `subjects` callback is
+	 * instance's live local count (from all of `subjects()`) and non-stale
+	 * remote top-N contributions. Returns 0 when no `subjects` callback is
 	 * wired and no remote instance has reported the topic.
 	 *
 	 * Eventually-consistent within `publishInterval`; bounded by
