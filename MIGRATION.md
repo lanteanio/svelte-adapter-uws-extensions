@@ -20,6 +20,10 @@ Other changes surface on calls that used to succeed.
 
 Every item lists the **symptom** you will actually see and the **action**.
 
+## Rolling upgrades between prereleases
+
+A rolling upgrade, in which instances of two versions share one Redis, is supported only from 0.6.0-next.65 to the prerelease that follows it, one prerelease at a time and with the stop and drain steps named below; a rolling upgrade that skips a prerelease is not supported.
+
 ## Redis dead-letter maintenance
 
 Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection. Existing `dlq:*` grants cover the new key. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.

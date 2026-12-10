@@ -118,8 +118,14 @@ import { isCluster, keySlot } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
 
-/** Relay wire envelope version for base64 binary payloads. */
-const ENVELOPE_VERSION = 2;
+// Envelopes are read in two wire versions. Version 1 has no version field and
+// carries bytes as JSON number arrays, a sync request's state vector in `v`.
+// Version 2 is marked `v: 2` and carries bytes as base64 strings, a sync
+// request's state vector in `sv`. Coordinators up to 0.6.0-next.65 drop
+// version 2 envelopes, so only version 1 is written; writing version 2 waits
+// for a later release. Parts carry base64 slices in both versions.
+/** The wire version of envelopes whose bytes are base64 strings. */
+const BASE64_ENVELOPE_VERSION = 2;
 /** Shared empty byte view for empty diffs, replies, and state vectors. */
 const EMPTY_BYTES = new Uint8Array(0);
 const BASE64_INVALID_CHAR = /[^A-Za-z0-9+/]/;
@@ -182,6 +188,11 @@ function isBytesLike(value) {
 	return value instanceof Uint8Array || Array.isArray(value);
 }
 
+/** A byte payload as the JSON number array a version 1 envelope carries. */
+function byteArray(bytes) {
+	return Array.isArray(bytes) ? bytes : Array.from(bytes);
+}
+
 /** Encode a Uint8Array (zero-copy view) or byte array to standard base64. */
 function encodeBase64(bytes) {
 	if (Buffer.isBuffer(bytes)) return bytes.toString('base64');
@@ -238,9 +249,9 @@ function decodeByteArray(arr) {
  * @returns {Uint8Array | null}
  */
 function decodeEnvelopeBytes(parsed) {
-	if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== ENVELOPE_VERSION) return null;
+	if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== BASE64_ENVELOPE_VERSION) return null;
 	if (parsed.b instanceof Uint8Array) return parsed.b;
-	if (parsed.v === ENVELOPE_VERSION) {
+	if (parsed.v === BASE64_ENVELOPE_VERSION) {
 		return typeof parsed.b === 'string' ? decodeBase64(parsed.b) : null;
 	}
 	return decodeByteArray(parsed.b);
@@ -254,7 +265,7 @@ function decodeEnvelopeBytes(parsed) {
  * @returns {Uint8Array | null}
  */
 function decodeSyncVector(parsed) {
-	if (parsed.v === ENVELOPE_VERSION) {
+	if (parsed.v === BASE64_ENVELOPE_VERSION) {
 		if (parsed.sv === undefined) return EMPTY_BYTES;
 		if (parsed.sv instanceof Uint8Array) return parsed.sv;
 		return typeof parsed.sv === 'string' ? decodeBase64(parsed.sv) : null;
@@ -549,7 +560,7 @@ export function createCrdtCluster(client, options = {}) {
 		}
 		lastRelayError = err;
 		if (obj.k === KIND_SYNC_REPLY && typeof obj.to === 'string' && isBytesLike(obj.b) && obj.b.length > 0) {
-			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: obj.d, t: topic, b: EMPTY_BYTES, to: obj.to, c: obj.c, o: 1 });
+			publish({ i: instanceId, k: KIND_SYNC_REPLY, d: obj.d, t: topic, b: EMPTY_BYTES, to: obj.to, c: obj.c, o: 1 });
 		}
 		if (typeof topic !== 'string' || !known.has(topic)) { report(err); return; }
 		if (obj.k === KIND_UPDATE) {
@@ -738,18 +749,20 @@ export function createCrdtCluster(client, options = {}) {
 	}
 
 	/**
-	 * Serialize an envelope into the messages that carry it: itself with
-	 * base64-encoded binary payloads when it fits `maxEnvelopeBytes`, else
-	 * parts whose base64 slices rebuild it on the receiver. Null when even
-	 * parts cannot carry it.
+	 * Serialize an envelope into the version 1 messages that carry it: itself,
+	 * its bytes as a JSON number array, when it fits `maxEnvelopeBytes`, else
+	 * parts whose base64 slices of its bytes rebuild it on the receiver. Null
+	 * when even parts cannot carry it.
 	 * @returns {string[] | null}
 	 */
 	function encode(obj) {
+		// Each byte takes at least two characters of a JSON array, so a large
+		// state vector or state is never serialized whole only to be found
+		// too big.
 		if (obj.k === KIND_SYNC_REQUEST) {
-			const sv = isBytesLike(obj.sv) ? obj.sv : EMPTY_BYTES;
-			const svChars = Math.ceil(sv.length / 3) * 4;
-			if (svChars >= validator.maxBytes) return null;
-			const msg = JSON.stringify({ ...obj, sv: encodeBase64(sv) });
+			const sv = isBytesLike(obj.v) ? obj.v : EMPTY_BYTES;
+			if (sv.length * 2 >= validator.maxBytes) return null;
+			const msg = JSON.stringify({ ...obj, v: byteArray(sv) });
 			return Buffer.byteLength(msg) <= validator.maxBytes ? [msg] : null;
 		}
 		const bytes = isBytesLike(obj.b) ? obj.b.length : -1;
@@ -757,21 +770,15 @@ export function createCrdtCluster(client, options = {}) {
 			const msg = JSON.stringify(obj);
 			return Buffer.byteLength(msg) <= validator.maxBytes ? [msg] : null;
 		}
-		const chars = Math.ceil(bytes / 3) * 4;
-		if (chars > PART_SENDER_MAX_CHARS) return null;
-		/** @type {string | null} */
-		let data = null;
-		// Base64 expands bytes by 4/3, so a payload whose encoded length
-		// already meets maxEnvelopeBytes skips whole-envelope serialization.
-		if (chars < validator.maxBytes) {
-			data = encodeBase64(obj.b);
-			const msg = JSON.stringify({ ...obj, b: data });
+		if (bytes * 2 < validator.maxBytes) {
+			const msg = JSON.stringify(Array.isArray(obj.b) ? obj : { ...obj, b: byteArray(obj.b) });
 			if (Buffer.byteLength(msg) <= validator.maxBytes) return [msg];
 		}
-		if (chars === 0) return null;
+		const chars = Math.ceil(bytes / 3) * 4;
+		if (chars === 0 || chars > PART_SENDER_MAX_CHARS) return null;
 		const { i, d, t, b: _bytes, ...rest } = obj;
 		/** @type {any} */
-		const head = { v: ENVELOPE_VERSION, i, k: KIND_PART, d, t, p: randomBytes(6).toString('hex') };
+		const head = { i, k: KIND_PART, d, t, p: randomBytes(6).toString('hex') };
 		// A receiver drops the parts of a reply addressed to someone else.
 		if (typeof obj.to === 'string') head.to = obj.to;
 		const overhead = Buffer.byteLength(JSON.stringify({ ...head, n: 1e9, of: 1e9, e: rest, x: '' }));
@@ -779,7 +786,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (room < 1) return null;
 		const of = Math.ceil(chars / room);
 		if (!partsFit(Math.min(room, chars), of)) return null;
-		if (data === null) data = encodeBase64(obj.b);
+		const data = encodeBase64(obj.b);
 		const out = [];
 		for (let n = 0; n < of; n++) {
 			/** @type {any} */
@@ -883,7 +890,7 @@ export function createCrdtCluster(client, options = {}) {
 	 * may arrive in any order (a Redis Cluster routes each PUBLISH on its own).
 	 */
 	function assemble(parsed) {
-		if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== ENVELOPE_VERSION) return null;
+		if (parsed.v !== undefined && parsed.v !== 1 && parsed.v !== BASE64_ENVELOPE_VERSION) return null;
 		const { i: from, p: id, n, of, x, d, t } = parsed;
 		if (typeof from !== 'string' || typeof id !== 'string' || typeof x !== 'string') return null;
 		if (!Number.isInteger(of) || of < 1 || !Number.isInteger(n) || n < 0 || n >= of) return null;
@@ -915,7 +922,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (n === 0) {
 			const e = parsed.e;
 			if (!e || typeof e !== 'object' || Array.isArray(e) || e.k === KIND_PART
-				|| (e.v !== undefined && e.v !== 1 && e.v !== ENVELOPE_VERSION)) {
+				|| (e.v !== undefined && e.v !== 1 && e.v !== BASE64_ENVELOPE_VERSION)) {
 				dropAssembly(key);
 				return null;
 			}
@@ -1116,14 +1123,14 @@ export function createCrdtCluster(client, options = {}) {
 		}
 		// A resync round counts its answers, so a peer holding nothing says so.
 		if (parsed.a === 1 && !ctx.replied && typeof from === 'string') {
-			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: EMPTY_BYTES, to: from, c: ctx.c });
+			publish({ i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: EMPTY_BYTES, to: from, c: ctx.c });
 		}
 	}
 
 	/** Publish a sync reply targeted at one requester. */
 	function sendReply(declKey, topic, bytes, to, c, v) {
 		/** @type {any} */
-		const env = { v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: bytes, to };
+		const env = { i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: bytes, to };
 		if (c !== undefined) env.c = c;
 		if (v !== undefined) replyVectors.set(env, v);
 		publish(env);
@@ -1240,7 +1247,7 @@ export function createCrdtCluster(client, options = {}) {
 		// A marked round already pushed its initial state. Only another
 		// peer's contribution can make a further broadcast necessary.
 		if (digest === round.peerDigest || (round.mark !== undefined && digest === round.digest)) return;
-		publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }, null, undefined, round.slot, round.slotKey).then((count) => {
+		publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: round.topic, b: merged }, null, undefined, round.slot, round.slotKey).then((count) => {
 			if (count !== null && (!countsReceivers || (round.receivers !== null && count >= round.receivers))) confirmRoundPush(round);
 		});
 	}
@@ -1311,7 +1318,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (round.timer && round.timer.unref) round.timer.unref();
 		const verdict = { reached: false, err: /** @type {unknown} */ (null), cancels };
 		unpushable.delete(topic);
-		const update = mark === undefined ? null : { v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full };
+		const update = mark === undefined ? null : { i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: full };
 		const encoded = update === null ? null : encode(update);
 		const slotKey = routeRounds && encoded !== null
 			? (redis.options?.keyPrefix ?? '') + client.key('crdt:persist:' + topic)
@@ -1324,7 +1331,7 @@ export function createCrdtCluster(client, options = {}) {
 		let pushed = update !== null && encoded === null ? publish(update, verdict, null) : Promise.resolve(0);
 		round.unpushable = unpushable.get(topic) ?? null;
 		if (round.unpushable !== null) unrelayed.set(topic, /** @type {number} */ (mark));
-		const request = { v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, sv: EMPTY_BYTES, c: round.id, a: 1, h: round.digest };
+		const request = { i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: EMPTY_BYTES, c: round.id, a: 1, h: round.digest };
 		// A round whose state cannot be pushed needs every peer's answer. On
 		// a Redis Cluster the subscribers are counted before the request and
 		// after it, and the larger count is waited for; with no first count the
@@ -1423,7 +1430,9 @@ export function createCrdtCluster(client, options = {}) {
 				peers.delete(to);
 				if (peers.size === 0) owed.delete(topic);
 				const before = breakerRefusals;
-				answerSyncRequest({ v: ENVELOPE_VERSION, i: to, sv: req.v, c: req.c }, req.declKey, topic);
+				// Never published: the version 2 shape passes the decoded
+				// state vector through unchanged.
+				answerSyncRequest({ v: BASE64_ENVELOPE_VERSION, i: to, sv: req.v, c: req.c }, req.declKey, topic);
 				if (breakerRefusals !== before) return; // refused again: re-owed, retried later
 			}
 		}
@@ -1560,7 +1569,7 @@ export function createCrdtCluster(client, options = {}) {
 		/** Relay one applied update to peers so their replicas converge. */
 		relayUpdate(declKey, topic, bytes) {
 			remember(declKey, topic);
-			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: bytes });
+			publish({ i: instanceId, k: KIND_UPDATE, d: declKey, t: topic, b: bytes });
 		},
 
 		/** Broadcast a cold-join sync request carrying this replica's state vector. */
@@ -1569,7 +1578,7 @@ export function createCrdtCluster(client, options = {}) {
 			remember(declKey, topic);
 			ensureSubscriber(); // so the targeted reply finds a live subscriber
 			joining.set(topic, monotonicNow() + persistLeaseMs);
-			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, sv });
+			publish({ i: instanceId, k: KIND_SYNC_REQUEST, d: declKey, t: topic, v: sv });
 		},
 
 		/** Answer a peer's sync request with the updates it lacks (targeted). */
