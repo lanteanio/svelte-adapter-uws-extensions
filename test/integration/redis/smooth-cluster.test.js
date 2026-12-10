@@ -428,15 +428,17 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		// masters. Observe this tenure on B before submitting its ordered burst.
 		a.relayBroadcast(base, 'start', null, undefined, 0, epoch);
 		await started.promise;
+		const expected = [];
 		for (let seq = 0; seq < 400; seq++) {
 			const topic = seq % 3 === 0 ? base : '__smoothcell:arena#' + (seq % 5) + ',' + (seq % 7);
+			expected.push({ wireTopic: topic, event: 'update', seq: seq + 1, data: { seq } });
 			a.relayBroadcast(topic, 'update', { seq }, undefined, seq + 1, epoch);
 		}
 		a.relayBroadcast(base, 'finish', null, undefined, 401, epoch);
 		await finished.promise;
 		expect(rb.broadcasts.every(frame => frame.ownerInstance === a.instanceId && frame.epoch === epoch)).toBe(true);
 		expect(rb.broadcasts.map(frame => frame.seq)).toEqual(Array.from({ length: 402 }, (_, i) => i));
-		expect(rb.broadcasts.slice(1, -1).map(frame => frame.data.seq)).toEqual(Array.from({ length: 400 }, (_, i) => i));
+		expect(rb.broadcasts.slice(1, -1)).toMatchObject(expected);
 		expect(await b.acquireOwner('__smoothcell:arena#1,1')).toBeNull();
 	});
 
