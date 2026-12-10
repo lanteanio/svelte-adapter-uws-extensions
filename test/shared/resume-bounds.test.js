@@ -6,7 +6,10 @@ import { mockWs } from '../../src/testing/mock-ws.js';
 import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
-import { registeredRecord } from '../helpers/diagnostic-line.js';
+import { registeredRecord, captureRegistered } from '../helpers/diagnostic-line.js';
+import { createReplay } from '../../src/redis/replay.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { mockRedisClient } from '../../src/testing/mock-redis.js';
 
 describe('resume topic bound', () => {
 	function hookWithSpies(options = {}) {
@@ -97,6 +100,174 @@ describe('resume topic bound', () => {
 		expect(watermarks['room:63']).toBe(42);
 		expect(watermarks['room:10']).toBeUndefined();
 		expect(Object.keys(watermarks)).toHaveLength(63);
+	});
+
+	describe('failed gap-fill', () => {
+		/** @param {(topic: string) => boolean} fails */
+		function failingHook(fails, error = Object.assign(new Error('READONLY replica for replay:buf:{room:secret}'), { code: 'READONLY' })) {
+			return createResumeHook({
+				currentEpochs: async (topics) => new Map(topics.map((t) => [t, 1])),
+				replay: async (_ws, topic, seq) => {
+					if (fails(topic)) throw error;
+					return seq + 3;
+				}
+			});
+		}
+
+		function replayFrames(platform, topic) {
+			return platform.sent.filter((s) => s.topic === '__replay:' + topic).map((s) => ({ event: s.event, data: s.data }));
+		}
+
+		it('tells the failing topic to rehydrate, keeps sibling watermarks, and reports the failure', async () => {
+			const hook = failingHook((topic) => topic === 'room:secret');
+			const platform = mockPlatform();
+			const cap = captureRegistered();
+			let covered;
+			try {
+				covered = await hook(mockWs({ id: 'u' }), {
+					lastSeenSeqs: { 'room:a': 4, 'room:secret': 7, 'room:b': 9 },
+					platform,
+					reqId: 'r1'
+				});
+			} finally { cap.stop(); }
+
+			expect({ ...covered }).toEqual({ 'room:a': 7, 'room:b': 12 });
+			expect(replayFrames(platform, 'room:secret')).toEqual([{ event: 'end', data: { reqId: 'r1', truncated: true } }]);
+			expect(replayFrames(platform, 'room:a')).toEqual([]);
+			expect(replayFrames(platform, 'room:b')).toEqual([]);
+
+			expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.RESUME_REPLAY_FAILED]);
+			const record = cap.records[0];
+			expect(record.attributes).toEqual({
+				failed: 1,
+				intervalMs: 60000,
+				error: { name: 'Error', code: 'READONLY', message: '<redacted>' }
+			});
+			// The thrown message names the topic key; neither it nor the user may
+			// reach the record.
+			const text = JSON.stringify(record);
+			expect(text).not.toContain('secret');
+			expect(text).not.toContain('"u"');
+		});
+
+		it('settles every topic when all of them fail, with one report for the request', async () => {
+			const hook = failingHook(() => true);
+			const platform = mockPlatform();
+			const lastSeenSeqs = {};
+			for (let i = 0; i < 40; i++) lastSeenSeqs['room:' + i] = 1;
+			const cap = captureRegistered();
+			let covered;
+			try {
+				covered = await hook(mockWs({ id: 'u' }), { lastSeenSeqs, platform });
+			} finally { cap.stop(); }
+
+			expect(Object.keys(covered)).toEqual([]);
+			for (let i = 0; i < 40; i++) {
+				expect(replayFrames(platform, 'room:' + i)).toEqual([{ event: 'end', data: { reqId: undefined, truncated: true } }]);
+			}
+			expect(cap.records).toHaveLength(1);
+			expect(cap.records[0].attributes.failed).toBe(40);
+		});
+
+		it('keeps settling the other topics when the end frame itself cannot be sent', async () => {
+			const hook = failingHook((topic) => topic === 'room:x');
+			const platform = mockPlatform();
+			const send = platform.send.bind(platform);
+			platform.send = (ws, topic, event, data) => {
+				if (topic === '__replay:room:x') throw new Error('socket closed');
+				return send(ws, topic, event, data);
+			};
+			const cap = captureRegistered();
+			let covered;
+			try {
+				covered = await hook(mockWs({ id: 'u' }), { lastSeenSeqs: { 'room:x': 1, 'room:y': 2 }, platform });
+			} finally { cap.stop(); }
+			expect({ ...covered }).toEqual({ 'room:y': 5 });
+			expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.RESUME_REPLAY_FAILED]);
+		});
+
+		it('reports at most once per interval and counts the failures in between', async () => {
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { now: () => 1, monotonic: () => elapsed } });
+			const cap = captureRegistered();
+			try {
+				const hook = failingHook((topic) => topic.startsWith('down:'));
+				const ctx = () => ({ lastSeenSeqs: { 'down:1': 1, 'down:2': 1, 'up:1': 1 }, platform: mockPlatform() });
+				await hook(mockWs(), ctx());
+				await hook(mockWs(), ctx());
+				await hook(mockWs(), ctx());
+				expect(cap.records).toHaveLength(1);
+				expect(cap.records[0].attributes.failed).toBe(2);
+				elapsed += 60000;
+				await hook(mockWs(), ctx());
+				expect(cap.records).toHaveLength(2);
+				// The two throttled requests' failures plus this one.
+				expect(cap.records[1].attributes.failed).toBe(6);
+			} finally {
+				cap.stop();
+				resetRuntimeEnv();
+			}
+		});
+
+		it('says nothing when every gap-fill succeeds', async () => {
+			const hook = failingHook(() => false);
+			const cap = captureRegistered();
+			try {
+				await hook(mockWs({ id: 'u' }), { lastSeenSeqs: { 'room:1': 1 }, platform: mockPlatform() });
+			} finally { cap.stop(); }
+			expect(cap.records).toEqual([]);
+		});
+
+		describe('through the Redis replay store', () => {
+			async function storeWithFailingReads(breaker) {
+				const client = mockRedisClient();
+				const replay = createReplay(client, { breaker });
+				await replay.publish(mockPlatform(), 'room', 'msg', { a: 1 });
+				const err = new Error('READONLY You can\'t write against a read only replica');
+				client.redis.eval = () => Promise.reject(err);
+				client.redis.evalsha = () => Promise.reject(err);
+				return replay;
+			}
+
+			it('a failing store read records the breaker failure and still answers the client', async () => {
+				const breaker = createCircuitBreaker({ failureThreshold: 1000 });
+				const replay = await storeWithFailingReads(breaker);
+				const platform = mockPlatform();
+				const cap = captureRegistered();
+				let covered;
+				try {
+					covered = await replay.resumeHook()(mockWs({ id: 'u' }), { lastSeenSeqs: { room: 0 }, platform });
+				} finally { cap.stop(); breaker.destroy(); }
+				expect({ ...covered }).toEqual({});
+				expect(breaker.failures).toBe(1);
+				expect(replayFrames(platform, 'room')).toEqual([{ event: 'end', data: { reqId: undefined, truncated: true } }]);
+				expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.RESUME_REPLAY_FAILED]);
+			});
+
+			it('an open breaker answers the client and names CIRCUIT_BROKEN', async () => {
+				const breaker = createCircuitBreaker({ failureThreshold: 1 });
+				const replay = await storeWithFailingReads(breaker);
+				const hook = replay.resumeHook();
+				const first = mockPlatform();
+				const second = mockPlatform();
+				const cap = captureRegistered();
+				let elapsed = 0;
+				setRuntimeEnv({ clock: { now: () => 1, monotonic: () => elapsed } });
+				try {
+					await hook(mockWs({ id: 'u' }), { lastSeenSeqs: { room: 0 }, platform: first });
+					expect(breaker.state).toBe('broken');
+					elapsed += 60000;
+					await hook(mockWs({ id: 'u' }), { lastSeenSeqs: { room: 0 }, platform: second });
+				} finally {
+					cap.stop();
+					resetRuntimeEnv();
+					breaker.destroy();
+				}
+				expect(replayFrames(second, 'room')).toEqual([{ event: 'end', data: { reqId: undefined, truncated: true } }]);
+				expect(cap.records).toHaveLength(2);
+				expect(cap.records[1].attributes.error).toMatchObject({ name: 'CircuitBrokenError', code: 'CIRCUIT_BROKEN' });
+			});
+		});
 	});
 
 	describe('truncation report', () => {

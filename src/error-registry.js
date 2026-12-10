@@ -114,6 +114,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	SMOOTH_LEASE_FAILED: 'EXTENSIONS-ERR-SMOOTH-LEASE-FAILED',
 	SMOOTH_RELAY_BACKLOG: 'EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG',
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
+	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
 	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
@@ -1025,6 +1026,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None for that request.',
 		nextAction: 'Give the client fewer topics per connection, or spread its subscriptions across connections.',
 		sources: ['src/shared/replay-helpers.js'], anchor: 'extensions-err-resume-topics-truncated'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.RESUME_REPLAY_FAILED,
+		event: 'replay.resume.replay-failed', component: 'runtime.replay', severity: 'error',
+		problemPrefix: 'A resume gap-fill failed for one or more topics; those topics were told to rehydrate.',
+		cause: 'The replay store read for a resumed topic failed: the store is unreachable or slow, the circuit breaker is open, or the Redis or Postgres user lacks a permission the read needs. The error attribute names one such failure by name and code; its message is withheld because it can echo a topic key.',
+		consequence: 'Each failed topic gets an end frame with truncated: true on its __replay: channel, so the client re-reads that topic instead of gap-filling it, and the adapter falls back to its conservative floor for that topic; the other topics of the request resume normally. Reported at most once per interval (intervalMs attribute) per store; the failed attribute counts every failed topic since the previous report.',
+		automaticRecovery: 'Yes: the next resume reads the store again, and a configured breaker re-probes on its own.',
+		nextAction: 'Check connectivity to the replay store and the breaker state; the error code names the failure class.',
+		sources: ['src/shared/replay-helpers.js'], anchor: 'extensions-err-resume-replay-failed'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PROMETHEUS_SERIES_CAP,

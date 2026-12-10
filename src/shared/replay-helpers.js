@@ -45,6 +45,13 @@ const RESUME_REPLAY_CONCURRENCY = 16;
 const RESUME_TRUNCATION_WARN_INTERVAL_MS = 60_000;
 
 /**
+ * How often one resume hook may report failed gap-fills. A store outage or an
+ * open breaker fails every topic of every reconnecting client at once, so the
+ * report is windowed like the truncation one and carries the count instead.
+ */
+const RESUME_REPLAY_FAILURE_REPORT_INTERVAL_MS = 60_000;
+
+/**
  * Thrown when `WAIT` reports fewer replicas than `minReplicas` within
  * `replicationTimeoutMs`. The data is in the master; callers should skip
  * the local broadcast so live consumers are not committed to state that
@@ -261,7 +268,10 @@ export function parseReplayOptions(prefix, options) {
  * is preserved by its replay call, and topics settle independently: a
  * failing topic is omitted from `covered` so the adapter falls back to its
  * conservative pre-window floor for that topic while sibling topics keep
- * their watermarks.
+ * their watermarks. The failing topic's client gets an `end` frame with
+ * `truncated: true` so it rehydrates instead of waiting on a gap-fill that
+ * never comes, and the failure is reported as a windowed diagnostic that
+ * carries a count and the error's name and code, never a topic or message.
  *
  * Covered watermark: resolves `{ [topic]: highestSeqCovered }` for every topic
  * it gap-filled, where the value is the seq the store's `replay()` reported
@@ -287,6 +297,8 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 	// happened to trigger it first. `-Infinity` so the first occurrence always
 	// reports.
 	let truncationWarnedAt = -Infinity;
+	let replayFailureReportedAt = -Infinity;
+	let replayFailuresUnreported = 0;
 	return async (ws, ctx) => {
 		if (!ctx || !ctx.lastSeenSeqs || !ctx.platform) return;
 		const presented = (ctx.lastSeenEpochs && typeof ctx.lastSeenEpochs === 'object')
@@ -395,21 +407,45 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 		/** @type {Record<string, number>} */
 		const covered = Object.create(null);
 		let nextFill = 0;
+		let failed = 0;
+		let firstFailure;
 		async function replayWorker() {
 			while (nextFill < pendingFills.length) {
 				const item = pendingFills[nextFill++];
 				try {
 					const wm = await replay(ws, item.topic, item.seq, ctx.platform, ctx.reqId, item.want, RESUME_PREAUTHORIZED);
 					if (typeof wm === 'number') covered[item.topic] = wm;
-				} catch {
+				} catch (err) {
 					// Per-topic settlement: one failing topic must not discard
-					// watermarks already collected for sibling topics.
+					// watermarks already collected for sibling topics. The topic
+					// stays out of `covered`, and its client is told the gap
+					// cannot be filled, so it re-reads instead of waiting.
+					if (failed++ === 0) firstFailure = err;
+					try {
+						ctx.platform.send(ws, '__replay:' + item.topic, 'end', { reqId: ctx.reqId ?? undefined, truncated: true });
+					} catch { /* a send that throws on this socket must not stop the other topics */ }
 				}
 			}
 		}
 		const replayWorkers = [];
 		for (let i = 0; i < Math.min(RESUME_REPLAY_CONCURRENCY, pendingFills.length); i++) replayWorkers.push(replayWorker());
 		await Promise.all(replayWorkers);
+		if (failed > 0) {
+			replayFailuresUnreported += failed;
+			const nowMs = monotonicNow();
+			if (nowMs - replayFailureReportedAt >= RESUME_REPLAY_FAILURE_REPORT_INTERVAL_MS) {
+				replayFailureReportedAt = nowMs;
+				const count = replayFailuresUnreported;
+				replayFailuresUnreported = 0;
+				// redact: true keeps the error's name and code and drops its
+				// message, which can echo a key or command argument naming the topic.
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RESUME_REPLAY_FAILED, {
+					error: firstFailure,
+					redact: true,
+					attributes: { failed: count, intervalMs: RESUME_REPLAY_FAILURE_REPORT_INTERVAL_MS }
+				});
+			}
+		}
 		return covered;
 	};
 }

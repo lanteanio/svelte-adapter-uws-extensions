@@ -4,7 +4,9 @@
 `svelte-adapter-uws-extensions/prometheus`. Pass the same registry used by the
 extensions, and retain its returned cleanup function. Call cleanup when the
 binding is no longer needed, including application shutdown before discarding
-the breaker. `breaker.destroy()` stops timers; it does not remove metrics wiring.
+the breaker. `breaker.destroy()` stops timers and drops the breaker's
+state-change listeners, so `circuit_breaker_transitions_total` stops counting
+for it, but the breaker keeps contributing to the state gauge until cleanup runs.
 
 | Metric | Meaning |
 |---|---|

@@ -3958,9 +3958,8 @@ Both wirers (per-instance via `wirePublishRateMetrics`, cluster via `wireCluster
 
 ## Circuit breaker
 
-Prevents thundering herd when a backend goes down. When Redis or Postgres becomes unreachable, every extension that uses the breaker fails fast instead of queueing up timeouts, and fire-and-forget operations (heartbeats, relay flushes, cursor broadcasts) are skipped entirely. See [breaker metrics wiring](docs/breaker-metrics.md) for aggregate state and transitions.
+Prevents thundering herd when a backend goes down. When Redis or Postgres becomes unreachable, every extension that uses the breaker fails fast instead of queueing up timeouts, and fire-and-forget operations (heartbeats, relay flushes, cursor broadcasts) are skipped entirely. See [breaker metrics wiring](docs/breaker-metrics.md) for aggregate state and transitions. It has three states:
 
-Three states:
 - **healthy** - everything works, requests go through
 - **broken** - too many failures, requests fail fast via `CircuitBrokenError`
 - **probing** - one request is allowed through to test if the backend is back
@@ -3997,7 +3996,8 @@ Failures from any extension contribute to the same breaker. When one trips it, a
 |---|---|---|
 | `failureThreshold` | `5` | Consecutive failures before breaking |
 | `resetTimeout` | `30000` | Ms before transitioning from broken to probing |
-| `onStateChange` | - | Called on state transitions: `(from, to) => void` |
+| `probeTimeout` | `0` | Ms an admitted half-open probe may stay unsettled before the circuit re-opens; `0` disables the timeout |
+| `onStateChange` | - | Called on state transitions: `(from, to, key) => void`, where `key` is the partition (`''` for the default) |
 
 #### API
 
@@ -4010,7 +4010,7 @@ Failures from any extension contribute to the same breaker. When one trips it, a
 | `breaker.success()` | Record a successful operation |
 | `breaker.failure()` | Record a failed operation |
 | `breaker.reset()` | Force back to healthy |
-| `breaker.destroy()` | Clear internal timers |
+| `breaker.destroy()` | Clear internal timers, drop every state-change listener (including `onStateChange` and metrics wiring) and stop re-probing for good |
 
 #### How extensions use it
 
