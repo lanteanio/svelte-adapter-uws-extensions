@@ -10,6 +10,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
+import { interceptReplayRead } from '../helpers/replay-generations.js';
 import { createReplay as createRedisReplay } from '../../src/redis/replay.js';
 import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { registerPluginOwnedPrefix, markSideEffectHooks, pendingSubscribe, trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
@@ -189,6 +190,47 @@ describe.each(STORES)('direct replay admission on $name', ({ make }) => {
 			store.destroy?.();
 		}
 		expect(platform.sent.filter(frame => frame.event === 'end')).toHaveLength(64);
+	});
+});
+
+// Park the store's history read so the membership can end while it is in flight.
+function holdPgRead(client, around) {
+	const original = client.query.bind(client);
+	client.query = (statement, ...args) => {
+		if (!statement?.text?.includes('SELECT c.current_seq')) return original(statement, ...args);
+		client.query = original;
+		return around(() => original(statement, ...args));
+	};
+}
+
+const HELD_READS = [
+	{ name: 'redis sorted-set', client: () => mockRedisClient('rgh:'), store: (c) => createRedisReplay(c, { size: 100 }), hold: interceptReplayRead },
+	{ name: 'redis stream', client: () => mockRedisClient('rgh:'), store: (c) => createRedisReplay(c, { size: 100, storage: 'stream' }), hold: interceptReplayRead },
+	{ name: 'postgres', client: () => mockPgClient(), store: (c) => createPgReplay(c, { size: 100, cleanupInterval: 0 }), hold: holdPgRead }
+];
+
+describe.each(HELD_READS)('direct replay on $name', ({ client: makeClient, store: makeStore, hold }) => {
+	it('delivers no history once the connection loses the topic mid-read', async () => {
+		const client = makeClient(), store = makeStore(client), platform = mockPlatform(), ws = subscribedWs('room');
+		try {
+			await store.publish(platform, 'room', 'change', 1);
+			await store.publish(platform, 'room', 'change', 2);
+			const entered = Promise.withResolvers(), release = Promise.withResolvers();
+			hold(client, async (execute) => {
+				entered.resolve();
+				await release.promise;
+				return execute();
+			});
+			const reading = store.replay(ws, 'room', 0, platform, 'req');
+			await entered.promise;
+			trackedUnsubscribe(ws, 'room');
+			release.resolve();
+			await reading;
+			expect(platform.sent.filter(frame => frame.topic === '__replay:room').map(({ event, data }) => ({ event, data })))
+				.toEqual([{ event: 'denied', data: { code: 'FORBIDDEN', reqId: 'req' } }]);
+		} finally {
+			store.destroy?.();
+		}
 	});
 });
 

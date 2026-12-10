@@ -673,14 +673,13 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	async function replayGranted(ws, topic, sinceSeq, platform, reqId, epoch) {
-		const replayTopic = '__replay:' + topic;
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch) {
 		// Same input gate as since() and the Redis backends: a malformed
 		// sinceSeq would return the entire buffer via `seq > $2` with a
 		// negative bound. Emit a bare `end` marker so the wire protocol
 		// shape is preserved.
 		if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
-			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined });
+			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
 		const cancelProbe = guardBreaker(b);
@@ -701,7 +700,7 @@ export function createReplay(client, options = {}) {
 		if (read.stale) {
 			b?.success();
 			mTruncations?.inc(topicLabels(mt(topic)));
-			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
+			send('end', { reqId: reqId ?? undefined, truncated: true });
 			return undefined;
 		}
 		const { events: missed, seq: currentSeq } = read;
@@ -710,23 +709,26 @@ export function createReplay(client, options = {}) {
 		// a trimmed head, a row removed in the middle (purgeUser, a manual
 		// delete) or a missing tail truncates. Position 0 is owed seq 1.
 		const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
-		if (truncated) {
-			mTruncations?.inc(topicLabels(mt(topic)));
-			platform.send(ws, replayTopic, 'truncated', null);
-		}
+		if (truncated) mTruncations?.inc(topicLabels(mt(topic)));
 		b?.success();
+		if (truncated && !send('truncated', null)) return undefined;
 
-		for (let i = 0; i < missed.length; i++) {
-			const msg = missed[i];
-			platform.send(ws, replayTopic, 'msg', {
+		// `send` refuses once the connection has lost the topic since admission:
+		// the rest of the history and the end frame stay with the store.
+		let sent = 0;
+		while (sent < missed.length) {
+			const msg = missed[sent];
+			if (!send('msg', {
 				...(reqId == null ? {} : { reqId }),
 				seq: msg.seq,
 				event: msg.event,
 				data: msg.data
-			});
+			})) break;
+			sent++;
 		}
-		if (missed.length > 0) mReplayed?.inc(topicLabels(mt(topic)), missed.length);
-		platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
+		if (sent > 0) mReplayed?.inc(topicLabels(mt(topic)), sent);
+		if (sent < missed.length) return undefined;
+		send('end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 		// Covered watermark for the adapter's recovery barrier: the highest seq
 		// this gap-fill actually delivered (ORDER BY seq ASC, so the last row is
 		// the highest). Everything at or below it is already on the wire, so
@@ -1083,7 +1085,7 @@ export function createReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId) => replayGranted(ws, topic, sinceSeq, platform, safeReqId, epoch));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch));
 		},
 
 		/**

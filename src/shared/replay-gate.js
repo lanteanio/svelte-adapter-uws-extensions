@@ -14,23 +14,32 @@ export const RESUME_PREAUTHORIZED = Symbol('svti.replay.resume-preauthorized');
 
 /**
  * Hold the adapter's admission slot until storage reads and terminal delivery
- * have finished. The adapter supplies the bounded request id. Resume calls
- * have already passed the separate recovery policy in createResumeHook.
+ * have finished. The adapter supplies the bounded request id and the `send`
+ * every frame of the read goes through: it returns false, and the read stops,
+ * once the connection has lost the topic since admission. Resume calls have
+ * already passed the separate recovery policy in createResumeHook and send
+ * straight through the platform.
  * @template T
  * @param {any} ws
  * @param {string} topic
  * @param {any} platform
  * @param {string | number | undefined} reqId
  * @param {unknown} preAuthorized
- * @param {(reqId: string | number | undefined) => Promise<T>} read
+ * @param {(reqId: string | number | undefined, send: (event: string, data?: unknown) => boolean) => Promise<T>} read
  * @returns {Promise<T | undefined>}
  */
 export async function serveReplay(ws, topic, platform, reqId, preAuthorized, read) {
-	if (preAuthorized === RESUME_PREAUTHORIZED) return read(reqId);
+	if (preAuthorized === RESUME_PREAUTHORIZED) {
+		const replayTopic = '__replay:' + topic;
+		return read(reqId, (event, data) => {
+			platform.send(ws, replayTopic, event, data);
+			return true;
+		});
+	}
 	/** @type {T | undefined} */
 	let result;
-	await authorizeReplay(ws, topic, platform, reqId, async (safeReqId) => {
-		result = await read(safeReqId);
+	await authorizeReplay(ws, topic, platform, reqId, async (safeReqId, send) => {
+		result = await read(safeReqId, send);
 	});
 	return result;
 }

@@ -465,14 +465,13 @@ export function createStreamReplay(client, options = {}) {
 	// omitted (it can embed user ids - the metric carries the sanitized label).
 	let warnedStorageFallback = false;
 
-	async function replayGranted(ws, topic, sinceSeq, platform, reqId, epoch) {
-		const replayTopic = '__replay:' + topic;
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch) {
 		// Same input gate as since(): malformed sinceSeq would fall
 		// through to `'-'` (entire stream) via the prior ternary.
 		// Emit a bare `end` marker so the wire protocol shape is
 		// preserved.
 		if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
-			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined });
+			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
 		guardBreaker(b);
@@ -489,7 +488,7 @@ export function createStreamReplay(client, options = {}) {
 			// read: replaying the new one from its offset would splice a
 			// foreign history onto the client's view, so report the gap.
 			mTruncations?.inc({ topic: mt(topic) });
-			platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, truncated: true });
+			send('end', { reqId: reqId ?? undefined, truncated: true });
 			return undefined;
 		}
 
@@ -500,14 +499,20 @@ export function createStreamReplay(client, options = {}) {
 			: replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) {
 			mTruncations?.inc({ topic: mt(topic) });
-			platform.send(ws, replayTopic, 'truncated', null);
+			if (!send('truncated', null)) return undefined;
 		}
 
-		for (const msg of missed) {
-			platform.send(ws, replayTopic, 'msg', { ...(reqId == null ? {} : { reqId }), seq: msg.seq, event: msg.event, data: msg.data });
+		// `send` refuses once the connection has lost the topic since admission:
+		// the rest of the history and the end frame stay with the store.
+		let sent = 0;
+		while (sent < missed.length) {
+			const msg = missed[sent];
+			if (!send('msg', { ...(reqId == null ? {} : { reqId }), seq: msg.seq, event: msg.event, data: msg.data })) break;
+			sent++;
 		}
-		if (missed.length > 0) mReplayed?.inc({ topic: mt(topic) }, missed.length);
-		platform.send(ws, replayTopic, 'end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
+		if (sent > 0) mReplayed?.inc({ topic: mt(topic) }, sent);
+		if (sent < missed.length) return undefined;
+		send('end', { reqId: reqId ?? undefined, ...(truncated ? { truncated: true } : {}) });
 		// Covered watermark for the adapter's recovery barrier: the highest seq
 		// this gap-fill actually delivered (XRANGE is id-ascending and the seq
 		// IS the stream id's ms part, so the last valid decode is the highest).
@@ -797,7 +802,7 @@ export function createStreamReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId) => replayGranted(ws, topic, sinceSeq, platform, safeReqId, epoch));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch));
 		},
 
 		async clear() {
