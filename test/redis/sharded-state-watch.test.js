@@ -56,3 +56,73 @@ it('reconciles silent shard loss and stops old watchdogs across deactivate and r
 		resetRuntimeEnv();
 	}
 });
+
+it('checks every followed channel on each one-second tick, a bounded slice per event-loop turn', async () => {
+	const ticks = [];
+	setRuntimeEnv({ timers: {
+		set: (cb, ms, ...a) => {
+			if (ms !== 1000) return setTimeout(cb, ms, ...a);
+			const h = { cb, unref() {} };
+			ticks.push(h);
+			return h;
+		},
+		clear: (h) => {
+			const i = ticks.indexOf(h);
+			if (i >= 0) ticks.splice(i, 1); else clearTimeout(h);
+		}
+	} });
+	const client = mockRedisClient();
+	const node = client.redis.duplicate();
+	const sub = node.duplicate();
+	const slots = [[0, 16383, ['127.0.0.1', 6379, 'master']]];
+	node.cluster = async (cmd) => cmd === 'MYID' ? 'master' : slots;
+	client.redis.nodes = () => [node];
+	client.redis.cluster = node.cluster;
+	client.redis.refreshSlotsCache = (cb) => cb?.();
+	node.duplicate = () => sub;
+	// The shape ioredis 5 keeps: a server SUNSUBSCRIBE absorbed by another
+	// command removes the channel here and emits nothing.
+	const set = {};
+	let lookups = 0;
+	const channels = new Proxy(set, {
+		getOwnPropertyDescriptor(target, key) {
+			lookups++;
+			return Reflect.getOwnPropertyDescriptor(target, key);
+		}
+	});
+	const seen = [];
+	sub.status = 'ready';
+	sub.condition = { subscriber: { set: { ssubscribe: channels } } };
+	sub.ssubscribe = async (...names) => {
+		for (const name of names) { seen.push(name); set[name] = true; }
+		return names.length;
+	};
+	const total = 20000;
+	const bus = createShardedBus(client);
+	try {
+		await bus.activate(mockPlatform());
+		await bus.followBatch(Array.from({ length: total }, (_, i) => 'room-' + i));
+		expect(seen).toHaveLength(total);
+		expect(ticks).toHaveLength(1);
+		const dropped = ['uws:sharded:room-0', 'uws:sharded:room-10000', 'uws:sharded:room-19999'];
+		for (const channel of dropped) delete set[channel];
+		seen.length = 0;
+		lookups = 0;
+
+		ticks.shift().cb();
+		// One turn reads a slice, not all of them.
+		expect(lookups).toBeGreaterThan(0);
+		expect(lookups).toBeLessThanOrEqual(4096);
+		for (let turn = 0; turn < 500 && seen.length < dropped.length; turn++) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		// One-second timers fire only when the test calls them, so the rest of
+		// the sweep ran without a second check: every dropped channel is
+		// subscribed again after one.
+		expect(seen.sort()).toEqual([...dropped].sort());
+		expect(lookups).toBe(total);
+	} finally {
+		await bus.deactivate();
+		resetRuntimeEnv();
+	}
+});

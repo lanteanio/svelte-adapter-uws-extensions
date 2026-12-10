@@ -8,7 +8,7 @@ is enabled. Replace `<bus>` with `pubsub` or `sharded_pubsub`.
 | Metric | Type | Labels | Unit |
 |---|---|---|---|
 | `<bus>_relay_attempts_total` | Counter | `outcome`: `success`, `error`, `breaker_open` | Relay envelopes |
-| `<bus>_messages_local_only_total` | Counter | `reason`: `backend_error`, `breaker_open`, `envelope_oversized`, `queue_full`, `deactivated`, `expired` (standard bus) | Logical messages |
+| `<bus>_messages_local_only_total` | Counter | `reason`: `backend_error`, `breaker_open`, `envelope_oversized`, `queue_full`, `deactivated`, `expired` | Logical messages |
 | `<bus>_relay_duration_seconds` | Histogram | None | Seconds per Redis flush |
 | `<bus>_relay_queue_envelopes` | Gauge | `state`: `queued`, `in_flight` | Retained envelopes |
 | `<bus>_relay_queue_bytes` | Gauge | `state`: `queued`, `in_flight` | Encoded UTF-8 bytes |
@@ -74,7 +74,7 @@ Chunks contain at most 256 envelopes and normally at most 1 MiB; conservative
 UTF-8 accounting may produce smaller chunks. One envelope
 larger than 1 MiB uses a chunk alone if it fits the configured envelope cap.
 Every subsequent chunk yields through the timer
-queue. On the standard bus, pending envelopes expire after five seconds, even
+queue. On both buses, pending envelopes expire after five seconds, even
 while a prior submission is stalled. This drops only their remote copy, counts
 `expired`, and puts the affected topic on the gap-notice queue. A submission
 already handed to Redis keeps its reservation until the client settles it.
@@ -99,7 +99,7 @@ There is no latest-value coalescing for ordinary ordered event streams.
 publish. The standard bus sends any final gap notices through the same bounded
 queue. Queue gauges sum live buses sharing a metrics registry and bus prefix.
 Oldest age includes in-flight entries. Gauges use no topic or channel labels and
-are collected at scrape time using exact encoded lengths. The standard bus reads
+are collected at scrape time using exact encoded lengths. Both buses read
 the monotonic clock for expiry even with metrics disabled. Normal admission charges a safe UTF-8 upper
 bound without scanning the string, then resolves exact retained lengths before
 refusing on bytes.

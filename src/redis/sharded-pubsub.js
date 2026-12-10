@@ -29,7 +29,7 @@ import { guardBreaker } from '../shared/breaker-admission.js';
  * @module svelte-adapter-uws-extensions/redis/sharded-pubsub
  */
 
-import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { randomBytes, now, monotonicNow, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
 import { parseRedisVersion } from '../shared/redis-version.js';
 import { MAX_SHARDED_BUS_TOPICS } from '../shared/caps.js';
@@ -72,8 +72,9 @@ const SHARD_SUBSCRIBE_TIMEOUT_MS = 5000;
 const RECONCILE_RETRY_FIRST_MS = 1000;
 const RECONCILE_RETRY_MAX_MS = 30000;
 // ioredis updates its subscription set on server SUNSUBSCRIBE even when an
-// outstanding command absorbs the reply. Inspect that local state off the
-// message path; no additional Redis commands or public options are needed.
+// outstanding command absorbs the reply, and emits no event for it. Every
+// channel is compared with that local state once a second, off the message
+// path, in slices of SHARD_STATE_SLICE channels per event-loop turn.
 const SHARD_STATE_CHECK_MS = 1000;
 const SHARD_STATE_SLICE = 2048;
 
@@ -897,15 +898,6 @@ export function createShardedBus(client, options = {}) {
 				s.on('smessage', (ch, message) => {
 					if (subByNodeId.get(id) === s) handleSMessage(ch, message);
 				});
-				s.on('sunsubscribe', (ch) => {
-					if (subByNodeId.get(id) !== s || typeof ch !== 'string') return;
-					if (channelNode.get(ch) === id && subscribedChannels.has(ch)) {
-						channelNode.delete(ch);
-						topologyDirty = true;
-						refreshSlotMap();
-						scheduleReconcile();
-					}
-				});
 				// ioredis gives cluster node connections no retry strategy and a
 				// duplicate inherits it, so this connection never reconnects: one
 				// the master drops ends for good.
@@ -1205,75 +1197,72 @@ export function createShardedBus(client, options = {}) {
 		function tick() {
 			if (!subOpen || generation !== subGeneration) return;
 			shardStateTimer = null;
-			if (channelNode.size === 0) {
-				shardStateCursor = null;
-			} else {
-				// Read driver membership directly, without copying all channels per tick.
-				/** @type {Map<string, (channel: string) => boolean>} */
-				const reported = new Map();
-				let anyEmpty = false;
-				for (const [id, conn] of subByNodeId) {
-					if (conn.status !== 'ready' || !conn.condition) continue;
-					const state = conn.condition.subscriber;
-					const channels = state?.set?.ssubscribe;
-					if (state === false) {
-						reported.set(id, () => false);
-						anyEmpty = true;
-					} else if (channels instanceof Map) {
-						// ioredis 6 stores the display name under the channel's bytes
-						// interpreted as Latin-1. ASCII names usually need no conversion.
-						reported.set(id, channel => channels.get(channel) === channel ||
-							channels.has(Buffer.from(channel).toString('latin1')));
-					} else if (channels && typeof channels === 'object') {
-						reported.set(id, channel => Object.hasOwn(channels, channel));
-					} else if (typeof state?.channels === 'function') {
-						const snapshot = new Set(state.channels('ssubscribe'));
-						reported.set(id, channel => snapshot.has(channel));
-					}
-				}
-				let lost = false;
-				if (anyEmpty) {
-					for (const [channel, id] of channelNode) {
-						if (!subscribedChannels.has(channel)) continue;
-						const hasChannel = reported.get(id);
-						if (hasChannel && !hasChannel(channel)) {
-							channelNode.delete(channel);
-							lost = true;
-						}
-					}
-					shardStateCursor = null;
-				} else if (reported.size > 0) {
-					if (shardStateCursor === null) shardStateCursor = channelNode.entries();
-					let checked = 0;
-					while (checked < SHARD_STATE_SLICE) {
-						let step = shardStateCursor.next();
-						if (step.done) {
-							if (checked === 0 && channelNode.size > 0) {
-								shardStateCursor = channelNode.entries();
-								step = shardStateCursor.next();
-								if (step.done) { shardStateCursor = null; break; }
-							} else {
-								shardStateCursor = null;
-								break;
-							}
-						}
-						checked++;
-						const [channel, id] = step.value;
-						if (!subscribedChannels.has(channel)) continue;
-						const hasChannel = reported.get(id);
-						if (hasChannel && !hasChannel(channel)) {
-							channelNode.delete(channel);
-							lost = true;
-						}
-					}
-				}
-				if (lost) {
-					refreshSlotMap();
-					scheduleReconcile();
-				}
+			// A sweep that outlasted the last second goes on rather than starting over.
+			if (shardStateCursor === null && channelNode.size > 0) {
+				shardStateCursor = channelNode.entries();
+				sweep();
 			}
 			shardStateTimer = setTimer(tick, SHARD_STATE_CHECK_MS);
 			shardStateTimer.unref?.();
+		}
+		// Every channel is checked on each sweep, a slice per event-loop turn.
+		// Membership is read again on every slice, because a connection can end
+		// or its subscription set be replaced between turns. What a sweep finds
+		// goes to one reconciliation when it ends.
+		let sweepLost = false;
+		function sweep() {
+			if (!subOpen || generation !== subGeneration || shardStateCursor === null) return;
+			/** @type {Map<string, (channel: string) => boolean>} */
+			const reported = new Map();
+			let limit = SHARD_STATE_SLICE;
+			for (const [id, conn] of subByNodeId) {
+				if (conn.status !== 'ready' || !conn.condition) continue;
+				const state = conn.condition.subscriber;
+				const channels = state?.set?.ssubscribe;
+				if (state === false) {
+					reported.set(id, () => false);
+				} else if (channels instanceof Map) {
+					// ioredis 6 stores the display name under the channel's bytes
+					// interpreted as Latin-1. ASCII names usually need no conversion.
+					reported.set(id, channel => channels.get(channel) === channel ||
+						channels.has(Buffer.from(channel).toString('latin1')));
+				} else if (channels && typeof channels === 'object') {
+					reported.set(id, channel => Object.hasOwn(channels, channel));
+				} else if (typeof state?.channels === 'function') {
+					// A driver that only lists its channels is read from a copy. The
+					// copy already costs a pass over all of them, so this sweep ends
+					// in this turn instead of copying again on every slice.
+					const snapshot = new Set(state.channels('ssubscribe'));
+					reported.set(id, channel => snapshot.has(channel));
+					limit = Infinity;
+				}
+			}
+			if (reported.size === 0) {
+				shardStateCursor = null;
+			} else {
+				for (let checked = 0; checked < limit; checked++) {
+					const step = shardStateCursor.next();
+					if (step.done) {
+						shardStateCursor = null;
+						break;
+					}
+					const [channel, id] = step.value;
+					if (!subscribedChannels.has(channel)) continue;
+					const hasChannel = reported.get(id);
+					if (hasChannel && !hasChannel(channel)) {
+						channelNode.delete(channel);
+						sweepLost = true;
+					}
+				}
+			}
+			if (shardStateCursor !== null) {
+				setImmediateTimer(sweep);
+				return;
+			}
+			if (!sweepLost) return;
+			sweepLost = false;
+			refreshSlotMap();
+			scheduleReconcile();
 		}
 		shardStateTimer = setTimer(tick, SHARD_STATE_CHECK_MS);
 		shardStateTimer.unref?.();
