@@ -1,0 +1,15 @@
+# The mirror exercises large Pub/Sub payloads and lease-checked bursts.
+# Older Valkey versions can reset a busy Cluster link during a nonblocking
+# write. Size each mirror node's TCP buffers for this workload.
+x-relay-node: &relay-node
+  sysctls:
+    net.ipv4.tcp_wmem: "4096 16777216 33554432"
+    net.ipv4.tcp_rmem: "4096 16777216 33554432"
+
+services:
+  valkey-node-0: *relay-node
+  valkey-node-1: *relay-node
+  valkey-node-2: *relay-node
+  valkey-node-3: *relay-node
+  valkey-node-4: *relay-node
+  valkey-node-5: *relay-node

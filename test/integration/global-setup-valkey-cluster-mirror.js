@@ -8,5 +8,5 @@ import valkeyClusterSetup from './global-setup-valkey-cluster.js';
 
 export default async function setup() {
 	process.env.INTEGRATION_BACKEND = 'cluster';
-	return valkeyClusterSetup();
+	return valkeyClusterSetup({ largeRelayBuffers: true });
 }

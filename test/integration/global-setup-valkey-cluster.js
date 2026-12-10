@@ -106,13 +106,14 @@ async function waitForClusterReady() {
 	throw new Error('Valkey cluster was not ready within 60s. Last: ' + (lastErr?.message || 'unknown'));
 }
 
-export default async function setup() {
+export default async function setup({ largeRelayBuffers = false } = {}) {
 	process.env.INTEGRATION_REDIS_CLUSTER_NODES = NODE_PORTS.map((p) => `127.0.0.1:${p}`).join(',');
 	process.env.INTEGRATION_REDIS_CLUSTER_NAT_MAP = JSON.stringify(NAT_MAP);
 
 	console.log(`[integration-valkey-cluster] starting docker compose stack (project=${PROJECT_NAME})...`);
 	try {
-		compose(['up', '-d', '--wait']);
+		const extraFiles = largeRelayBuffers ? ['-f', path.join(__dirname, 'docker-compose.valkey-cluster-relay.yml')] : [];
+		compose([...extraFiles, 'up', '-d', '--wait']);
 		console.log('[integration-valkey-cluster] containers healthy; waiting for cluster bootstrap...');
 		await waitForClusterReady();
 	} catch (error) {

@@ -78,7 +78,7 @@ describe('redis smooth cluster coordinator (integration)', () => {
 		});
 	}
 
-	function recorder(c) {
+	function recorder(c, observeBroadcast) {
 		const commands = [];
 		const syncs = [];
 		const warmups = new Set();
@@ -93,7 +93,11 @@ describe('redis smooth cluster coordinator (integration)', () => {
 				else syncs.push({ wireTopic, identity, originInstance, corr });
 			},
 			onSyncReply: (wireTopic, corr, payload, epoch) => syncReplies.push({ wireTopic, corr, payload, epoch }),
-			onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch) => broadcasts.push({ wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch }),
+			onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch) => {
+				const frame = { wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch };
+				broadcasts.push(frame);
+				observeBroadcast?.(frame);
+			},
 			onAck: (wireTopic, identity, payload, epoch) => acks.push({ wireTopic, identity, payload, epoch }),
 			onLeave: (wireTopic, identity, originInstance) => leaves.push({ wireTopic, identity, originInstance })
 		});
@@ -410,17 +414,29 @@ describe('redis smooth cluster coordinator (integration)', () => {
 	it('fences cell frames on the base lease and keeps a large burst in order on the wire', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
-		const ra = recorder(a);
-		const rb = recorder(b);
-		await warmup(a, b, ra, rb);
 		const base = '__smooth:arena';
+		const started = Promise.withResolvers(), finished = Promise.withResolvers();
+		const ra = recorder(a);
+		const rb = recorder(b, frame => {
+			if (frame.wireTopic !== base || frame.ownerInstance !== a.instanceId) return;
+			if (frame.event === 'start') started.resolve();
+			if (frame.event === 'finish') finished.resolve();
+		});
+		await warmup(a, b, ra, rb);
 		const { epoch } = await a.acquireOwner(base);
+		// Global sync requests and the lease-keyed publish can run on different
+		// masters. Observe this tenure on B before submitting its ordered burst.
+		a.relayBroadcast(base, 'start', null, undefined, 0, epoch);
+		await started.promise;
 		for (let seq = 0; seq < 400; seq++) {
 			const topic = seq % 3 === 0 ? base : '__smoothcell:arena#' + (seq % 5) + ',' + (seq % 7);
-			a.relayBroadcast(topic, 'update', { seq }, undefined, seq, epoch);
+			a.relayBroadcast(topic, 'update', { seq }, undefined, seq + 1, epoch);
 		}
-		await waitFor(() => rb.broadcasts.length >= 400, 10_000);
-		expect(rb.broadcasts.map((f) => f.seq)).toEqual(Array.from({ length: 400 }, (_, i) => i));
+		a.relayBroadcast(base, 'finish', null, undefined, 401, epoch);
+		await finished.promise;
+		expect(rb.broadcasts.every(frame => frame.ownerInstance === a.instanceId && frame.epoch === epoch)).toBe(true);
+		expect(rb.broadcasts.map(frame => frame.seq)).toEqual(Array.from({ length: 402 }, (_, i) => i));
+		expect(rb.broadcasts.slice(1, -1).map(frame => frame.data.seq)).toEqual(Array.from({ length: 400 }, (_, i) => i));
 		expect(await b.acquireOwner('__smoothcell:arena#1,1')).toBeNull();
 	});
 
