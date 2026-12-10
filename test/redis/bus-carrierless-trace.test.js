@@ -9,6 +9,37 @@ const activation = { traceparent: '00-0123456789abcdef0123456789abcdef-012345678
 const producer = { traceparent: '00-fedcba9876543210fedcba9876543210-fedcba9876543210-01' };
 for (const sharded of [false, true]) {
 	describe(sharded ? 'sharded consumer context' : 'pubsub consumer context', () => {
+		it.each([true, false])('only carries valid fields from a provider-annotated parent (valid %s)', async (valid) => {
+			const client = mockRedisClient();
+			const platform = mockPlatform();
+			platform.traceContext = producer;
+			platform.trace = {
+				enabled: true,
+				run(_, { parent }, fn) {
+					parent.privateTag = 10n;
+					if (!valid) parent.traceparent = 'invalid';
+					return fn();
+				}
+			};
+			const bus = (sharded ? createShardedBus : createPubSubBus)(client);
+			const sub = client.duplicate();
+			const received = new Promise(resolve => {
+				sub.on(sharded ? 'smessage' : 'message', (_, wire) => resolve(JSON.parse(wire)));
+			});
+			try {
+				if (sharded) await sub.ssubscribe('uws:sharded:chat');
+				else await sub.subscribe('uws:pubsub');
+				bus.wrap(platform).publish('chat', 'message', 'hello');
+				const envelope = await received;
+				expect(envelope.data).toBe('hello');
+				expect(envelope.traceparent).toBe(valid ? producer.traceparent : undefined);
+				expect(envelope).not.toHaveProperty('privateTag');
+			} finally {
+				await bus.deactivate();
+				sub.disconnect();
+			}
+		});
+
 		it.each([undefined, 'invalid', producer.traceparent])('isolates carried context %s from activation', async (traceparent) => {
 			const active = new AsyncLocalStorage();
 			const spans = [];

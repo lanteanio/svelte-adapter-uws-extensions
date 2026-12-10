@@ -737,13 +737,23 @@ describe('redis sharded bus', () => {
 			await busB.activate(platformB);
 			await busA.follow('chat');
 			await busB.follow('chat');
-			const data = 'x'.repeat(400);
-			busA.wrap(platformA).publish('chat', 'msg', data);
-			busA.wrap(platformA).publish('chat', 'msg', data);
+			const value = 'x'.repeat(400);
+			let relayReads = 0;
+			const data = {
+				toJSON(key) {
+					if (key !== 'data') return value;
+					relayReads++;
+					return value + relayReads;
+				}
+			};
+			const wrapped = busA.wrap(platformA);
+			wrapped.publish('chat', 'msg', data);
+			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data }]);
 			await settle();
 
 			const delivered = platformB.published.filter((entry) => entry.event === 'msg');
-			expect(delivered.map((entry) => entry.data)).toEqual([data, data]);
+			expect(delivered.map((entry) => entry.data)).toEqual([value + '1', value + '2']);
+			expect(relayReads).toBe(2);
 			expect(platformB.traceOperations.map((op) => op.options.parent)).toEqual([]);
 			expect(warn).toHaveBeenCalledOnce();
 			expect(warn.mock.calls[0][0]).toContain('event=redis.sharded-pubsub.trace-context.omitted');

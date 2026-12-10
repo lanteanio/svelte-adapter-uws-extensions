@@ -3,7 +3,7 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
-import { prepareCoalescedEnvelope, stringifyRelayEnvelope } from '../shared/coalesced-envelope.js';
+import { prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } from '../shared/coalesced-envelope.js';
 /**
  * Redis pub/sub bus for svelte-adapter-uws.
  *
@@ -28,7 +28,6 @@ import { createRelayMetrics } from './_relay-metrics.js';
 import { isCluster } from '../shared/cluster.js';
 import {
 	REDIS_TRACE_ATTRIBUTES,
-	injectTraceContext,
 	carriedTraceContext,
 	liveTraceContext,
 	runTraceOperation,
@@ -426,17 +425,14 @@ export function createPubSubBus(client, options = {}) {
 	// reported and dropped by scheduleRelay.
 	let traceOmissionReported = false;
 	function relayTraced(env, count, traceContext, dataJson) {
+		const plain = stringifyRelayEnvelope(env, dataJson);
 		if (traceContext === null) {
-			return scheduleRelay(stringifyRelayEnvelope(env, dataJson), count, env.topic);
+			return scheduleRelay(plain, count, env.topic);
 		}
-		injectTraceContext(env, traceContext);
-		const traced = stringifyRelayEnvelope(env, dataJson);
+		const traced = appendRelayTrace(plain, traceContext);
 		if (validator.acceptRaw(traced)) {
 			return scheduleRelay(traced, count, env.topic);
 		}
-		delete env.traceparent;
-		delete env.tracestate;
-		const plain = stringifyRelayEnvelope(env, dataJson);
 		if (!traceOmissionReported && validator.acceptRaw(plain)) {
 			traceOmissionReported = true;
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_TRACE_OMITTED, {
@@ -623,20 +619,15 @@ export function createPubSubBus(client, options = {}) {
 		}
 	} : JSON.stringify;
 
-	function oversizedBatch(env, traceContext) {
-		if (traceContext !== null) {
-			delete env.traceparent;
-			delete env.tracestate;
-			const plain = encodeBatch(env);
-			if (plain.length <= safeEnvelopeChars || validator.acceptRaw(plain)) {
-				if (!traceOmissionReported) {
-					traceOmissionReported = true;
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_TRACE_OMITTED, {
-						attributes: { maxEnvelopeBytes: validator.maxBytes }
-					});
-				}
-				return plain;
+	function oversizedBatch(plain) {
+		if (plain !== null && (plain.length <= safeEnvelopeChars || validator.acceptRaw(plain))) {
+			if (!traceOmissionReported) {
+				traceOmissionReported = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_TRACE_OMITTED, {
+					attributes: { maxEnvelopeBytes: validator.maxBytes }
+				});
 			}
+			return plain;
 		}
 		mBatchRejected?.inc({ reason: 'oversized' });
 		throw operationError('RELAY_ENVELOPE_TOO_LARGE', 'pubsub bus: batched relay envelope exceeds maxEnvelopeBytes', RangeError);
@@ -657,10 +648,10 @@ export function createPubSubBus(client, options = {}) {
 	}
 
 	function prepareBatch(batch, options, traceContext = null) {
-		const env = batchEnvelope(batch, options);
-		if (traceContext !== null) injectTraceContext(env, traceContext);
-		const msg = encodeBatch(env);
-		return msg.length <= safeEnvelopeChars || validator.acceptRaw(msg) ? msg : oversizedBatch(env, traceContext);
+		const plain = encodeBatch(batchEnvelope(batch, options));
+		const msg = traceContext === null ? plain : appendRelayTrace(plain, traceContext);
+		if (msg.length <= safeEnvelopeChars || validator.acceptRaw(msg)) return msg;
+		return oversizedBatch(traceContext === null ? null : plain);
 	}
 
 	function wireEnvelope(topic, event, data, wire, options) {
@@ -1078,7 +1069,7 @@ export function createPubSubBus(client, options = {}) {
 				if (count !== messages.length) relayable.length = count;
 				const env = batchEnvelope(relayable, options);
 				const msg = encodeBatch(env);
-				if (msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) oversizedBatch(env, null);
+				if (msg.length > safeEnvelopeChars && !validator.acceptRaw(msg)) oversizedBatch(null);
 				const admitted = admitBatch(msg, relayable.length, relayable);
 				try { platform.publishBatched(relayedBatchLocally(messages, entryReachesSiblings), options); }
 				catch (err) { relayQueue.withdraw(admitted, 1); throw err; }

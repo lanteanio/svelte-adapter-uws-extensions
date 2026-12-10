@@ -2,7 +2,7 @@ import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '..
 import { operationError } from '../shared/errors.js';
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
-import { prepareCoalescedEnvelope, stringifyRelayEnvelope } from '../shared/coalesced-envelope.js';
+import { prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } from '../shared/coalesced-envelope.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 /**
  * Sharded Redis pub/sub bus for svelte-adapter-uws.
@@ -44,7 +44,6 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import {
 	REDIS_TRACE_ATTRIBUTES,
-	injectTraceContext,
 	carriedTraceContext,
 	liveTraceContext,
 	runTraceOperation,
@@ -455,17 +454,14 @@ export function createShardedBus(client, options = {}) {
 	// cap on its own is reported and dropped by scheduleRelay.
 	let traceOmissionReported = false;
 	function relayTraced(channel, env, topics, traceContext, dataJson) {
+		const plain = stringifyRelayEnvelope(env, dataJson);
 		if (traceContext === null) {
-			return scheduleRelay(channel, stringifyRelayEnvelope(env, dataJson), topics);
+			return scheduleRelay(channel, plain, topics);
 		}
-		injectTraceContext(env, traceContext);
-		const traced = stringifyRelayEnvelope(env, dataJson);
+		const traced = appendRelayTrace(plain, traceContext);
 		if (validator.acceptRaw(traced)) {
 			return scheduleRelay(channel, traced, topics);
 		}
-		delete env.traceparent;
-		delete env.tracestate;
-		const plain = stringifyRelayEnvelope(env, dataJson);
 		if (!traceOmissionReported && validator.acceptRaw(plain)) {
 			traceOmissionReported = true;
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_TRACE_OMITTED, {
@@ -633,20 +629,15 @@ export function createShardedBus(client, options = {}) {
 		}
 	} : JSON.stringify;
 
-	function oversizedBatch(env, traceContext) {
-		if (traceContext !== null) {
-			delete env.traceparent;
-			delete env.tracestate;
-			const plain = encodeBatch(env);
-			if (plain.length <= safeEnvelopeChars || validator.acceptRaw(plain)) {
-				if (!traceOmissionReported) {
-					traceOmissionReported = true;
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_TRACE_OMITTED, {
-						attributes: { maxEnvelopeBytes: validator.maxBytes }
-					});
-				}
-				return plain;
+	function oversizedBatch(plain) {
+		if (plain !== null && (plain.length <= safeEnvelopeChars || validator.acceptRaw(plain))) {
+			if (!traceOmissionReported) {
+				traceOmissionReported = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_TRACE_OMITTED, {
+					attributes: { maxEnvelopeBytes: validator.maxBytes }
+				});
 			}
+			return plain;
 		}
 		mBatchRejected?.inc({ reason: 'oversized' });
 		throw operationError('RELAY_ENVELOPE_TOO_LARGE', 'sharded bus: batched relay envelope exceeds maxEnvelopeBytes', RangeError);
@@ -669,10 +660,10 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	function prepareBatch(batch, options, traceContext = null) {
-		const env = batchEnvelope(batch, options);
-		if (traceContext !== null) injectTraceContext(env, traceContext);
-		const msg = encodeBatch(env);
-		return msg.length <= safeEnvelopeChars || validator.acceptRaw(msg) ? msg : oversizedBatch(env, traceContext);
+		const plain = encodeBatch(batchEnvelope(batch, options));
+		const msg = traceContext === null ? plain : appendRelayTrace(plain, traceContext);
+		if (msg.length <= safeEnvelopeChars || validator.acceptRaw(msg)) return msg;
+		return oversizedBatch(traceContext === null ? null : plain);
 	}
 
 	function wireEnvelope(topic, event, data, wire, opts) {

@@ -29,3 +29,13 @@ export function stringifyRelayEnvelope(env, dataJson) {
 	const json = JSON.stringify(env);
 	return dataJson === undefined ? json : json.slice(0, -1) + ',"data":' + dataJson + '}';
 }
+
+/**
+ * Append the normalized trace fields from runTraceOperation to an encoded
+ * relay object, keeping the plain bytes available for the envelope size cap.
+ * @param {string} json
+ * @param {{ traceparent: string, tracestate?: string }} context
+ */
+export function appendRelayTrace(json, context) {
+	return json.slice(0, -1) + ',' + JSON.stringify(context).slice(1);
+}

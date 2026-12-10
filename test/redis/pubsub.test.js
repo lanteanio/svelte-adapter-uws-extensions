@@ -679,13 +679,23 @@ describe('redis pubsub bus', () => {
 			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			await origin.activate(source);
 			await peer.activate(remote);
-			const data = 'x'.repeat(400);
-			origin.wrap(source).publish('chat', 'msg', data);
-			origin.wrap(source).publish('chat', 'msg', data);
+			const value = 'x'.repeat(400);
+			let relayReads = 0;
+			const data = {
+				toJSON(key) {
+					if (key !== 'data') return value;
+					relayReads++;
+					return value + relayReads;
+				}
+			};
+			const wrapped = origin.wrap(source);
+			wrapped.publish('chat', 'msg', data);
+			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data }]);
 			await settle();
 
 			const delivered = remote.published.filter((entry) => entry.event === 'msg');
-			expect(delivered.map((entry) => entry.data)).toEqual([data, data]);
+			expect(delivered.map((entry) => entry.data)).toEqual([value + '1', value + '2']);
+			expect(relayReads).toBe(2);
 			expect(remote.traceOperations.map((op) => op.options.parent)).toEqual([]);
 			expect(warn).toHaveBeenCalledOnce();
 			expect(warn.mock.calls[0][0]).toContain('event=redis.pubsub.trace-context.omitted');

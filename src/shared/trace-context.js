@@ -163,12 +163,10 @@ export function traceEnabled(platform) {
 }
 
 function currentContext(platform, fallback) {
-	try {
-		const current = platform?.trace?.current?.();
-		return normalizeTraceContext(current) ?? fallback;
-	} catch {
-		return fallback;
-	}
+	let current;
+	try { current = platform?.trace?.current?.(); } catch { /* use the parent */ }
+	// A provider can annotate the parent it received in trace.run.
+	return normalizeTraceContext(current) ?? normalizeTraceContext(fallback);
 }
 
 /**
@@ -193,7 +191,7 @@ export function runTraceOperation(platform, name, kind, parent, attributes, fn) 
 		}
 		return platform.trace.run(name, { kind, parent, attributes }, () => fn(currentContext(platform, parent)));
 	}
-	if (parent !== null || kind === 'consumer') return withTraceContext(platform, parent, () => fn(parent));
+	if (parent !== null || kind === 'consumer') return withTraceContext(platform, parent, () => fn(normalizeTraceContext(parent)));
 	return fn(parent);
 }
 
