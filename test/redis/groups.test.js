@@ -2050,10 +2050,10 @@ describe('redis groups', () => {
 
 	describe('destroy under subscriber quit() failure', () => {
 		it('falls back to disconnect() without throwing TypeError when quit rejects', async () => {
-			// Regression: destroy() previously called subscriber.quit().catch(() => subscriber.disconnect())
-			// then immediately set subscriber = null. If the catch fired AFTER the
-			// null-assignment, accessing subscriber.disconnect threw TypeError.
-			// The fix captures into a local before nulling the outer reference.
+			// destroy() runs subscriber.quit().catch(() => ...disconnect()) and then
+			// sets subscriber = null. The catch can fire AFTER the null-assignment,
+			// where reading subscriber.disconnect would throw TypeError, so destroy()
+			// captures the subscriber in a local before nulling the outer reference.
 			let disconnectCalled = false;
 			const origDuplicate = client.duplicate.bind(client);
 			client.duplicate = (overrides) => {

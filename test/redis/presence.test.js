@@ -1217,7 +1217,7 @@ describe('redis presence', () => {
 		});
 
 		it('keeps a sync-observer subscribed when a co-resident participant leaves (dual-role)', async () => {
-			// The reported bug: one socket is BOTH a participant (join) and a
+			// One socket is BOTH a participant (join) and a
 			// sync-observer (presence-snapshot) of the same topic. Leaving the
 			// participant role must NOT evict the observer's subscription, or the
 			// observer's roster freezes with the departed user still shown.

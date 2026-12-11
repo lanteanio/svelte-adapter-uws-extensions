@@ -471,12 +471,10 @@ describe('postgres tasks core (integration)', () => {
 		});
 	});
 
-	// Pre-fix bug: idempotencyKey was used verbatim as the cache slot
-	// across all task names. Codex's round-5 PoC confirmed that a caller
-	// running tasks.run('publicTask', {idempotencyKey:'abc'}) right after
-	// a privileged tasks.run('privateTask', {idempotencyKey:'abc'}) read
-	// the private result without ever running publicTask. The fix
-	// namespaces the cache slot by task name.
+	// An idempotencyKey is scoped to its task name: the cache slot is
+	// namespaced by task, so tasks.run('public_task', {idempotencyKey:'abc'})
+	// after a privileged tasks.run('private_task', {idempotencyKey:'abc'})
+	// runs public_task and never returns the private task's cached result.
 	describe('cross-task idempotency isolation', () => {
 		it('same idempotencyKey on two task names returns DIFFERENT cached results', async () => {
 			const idemStore = createIdempotencyStore(client, { autoMigrate: true });

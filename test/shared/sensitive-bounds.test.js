@@ -168,7 +168,7 @@ describe('stripInternal fan-out bound', () => {
 		const ms = Number(process.hrtime.bigint() - t0) / 1e6;
 
 		expect(countValues(out)).toBeLessThanOrEqual(STRIP_MAX_NODES + 60_000);
-		// Pre-fix this shape took tens of seconds; the guard makes every
+		// Unguarded, this shape takes tens of seconds; the guard makes every
 		// post-budget visit O(1). A generous ceiling keeps it non-flaky on a
 		// loaded machine while still failing by orders of magnitude.
 		expect(ms).toBeLessThan(2000);

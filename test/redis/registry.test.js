@@ -1553,8 +1553,8 @@ describe('redis connection registry', () => {
 				await new Promise((r) => setImmediate(r));
 
 				// At least one pipeline batch (the bootstrap SCAN page) queued
-				// five HGETALLs. The pre-fix code called redis.hgetall(k)
-				// directly for each key, never constructing a pipeline at all.
+				// five HGETALLs. Calling redis.hgetall(k) directly for each
+				// key would never construct a pipeline at all.
 				expect(pipelineExecs).toBeGreaterThanOrEqual(1);
 				expect(maxHgetallsInOnePipeline).toBeGreaterThanOrEqual(5);
 			} finally {
@@ -1565,8 +1565,8 @@ describe('redis connection registry', () => {
 
 		it('setEntry uses MULTI/EXEC so HSET + (optional HDEL) + EXPIRE land atomically', async () => {
 			// Spy on redis.multi() to verify setEntry uses the transactional
-			// path. The pre-fix code did three serial awaited round-trips
-			// which left a half-applied state observable to other readers
+			// path. Three serial awaited round-trips would leave a
+			// half-applied state observable to other readers
 			// if the process died between HSET and EXPIRE (key present
 			// without a TTL).
 			let multiCalls = 0;

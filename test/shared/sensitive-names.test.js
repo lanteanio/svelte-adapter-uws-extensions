@@ -89,11 +89,10 @@ describe('credential-shaped key names', () => {
 		}
 	});
 
-	// THE FLAT SPELLING, which is the one that actually leaked. The parity test
-	// above was written to the shape of the fix rather than the shape of the
-	// threat: a lowercase name with no separator and no hump is a SINGLE word,
-	// so the word rule never saw `key` inside it and `streamkey` rode the roster
-	// while `streamKey` and `stream_key` were dropped. A database column, a SQL
+	// THE FLAT SPELLING. A lowercase name with no separator and no hump is a
+	// SINGLE word, so a word rule alone never sees `key` inside it and
+	// `streamkey` would ride the roster while `streamKey` and `stream_key`
+	// are dropped. A database column, a SQL
 	// row and plenty of JSON payloads give you exactly that spelling.
 	it('drops the flat and SCREAMING spellings too', () => {
 		const qualifiers = [

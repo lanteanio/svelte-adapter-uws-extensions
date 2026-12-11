@@ -122,7 +122,7 @@ describe('forget-store purge fan-out', () => {
 
 		// Count commands actually in flight. Asserting only that the purge
 		// completes would pass with an unbounded Promise.allSettled and with
-		// no worker pool at all, which is to say it would not test the fix.
+		// no worker pool at all, so it would not test the bound.
 		let inFlight = 0;
 		let peak = 0;
 		const realEval = redis.eval.bind(redis);

@@ -242,10 +242,9 @@ describeIntegration('redis replay (integration)', () => {
 			expect(truncated).toHaveLength(1);
 		});
 
-		// Pre-fix bug: a client could send a `resume` frame with
-		// lastSeenSeqs:{"private:room":0} and read the entire replay
-		// buffer for a topic they could not subscribe to live. The fix
-		// routes platform.checkSubscribe before the buffer fetch.
+		// A `resume` frame with lastSeenSeqs:{"private:room":0} must not
+		// read the replay buffer of a topic the client cannot subscribe to
+		// live: replay runs platform.checkSubscribe before the buffer fetch.
 		it('honors platform.checkSubscribe denial: emits denied, no msg/end frames', async () => {
 			for (let i = 1; i <= 3; i++) {
 				await replay.publish(platform, 'private:room', 'created', { id: i, secret: 'leak' });

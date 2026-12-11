@@ -399,7 +399,7 @@ describe('presence read-back from Redis', () => {
 		await presence.join(ws, 'room', platform);
 		await sleep(20);
 
-		// Simulate what a pre-fix instance mid-rolling-upgrade (or anything
+		// Simulate what an older instance mid-rolling-upgrade (or anything
 		// else with Redis write access) leaves behind: reserved names stored
 		// durably. Read back unfiltered they ride into every roster frame,
 		// and '__proto__' lands on the emitted object's PROTOTYPE.

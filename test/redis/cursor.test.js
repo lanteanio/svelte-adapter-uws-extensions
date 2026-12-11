@@ -548,7 +548,7 @@ describe('redis cursor', () => {
 		});
 
 		it('attach + update on a remote ws delivers an update on the local subscriber set', async () => {
-			// End-to-end intent of the fix: a connection that came in via
+			// End-to-end intent: a connection that came in via
 			// attach IS in __cursor:{topic}'s subscriber set, so when
 			// another connection publishes an update, the platform's
 			// publish path treats the attached ws as a deliverable target.
@@ -1824,8 +1824,8 @@ describe('redis cursor', () => {
 			platform.reset();
 
 			// Within the window, a peer-originated UPDATE arrives via the relay
-			// channel. Pre-fix this would immediately publish a separate frame
-			// (doublet); now it enqueues into inboundDirty.
+			// channel. It enqueues into inboundDirty instead of publishing a
+			// separate frame (doublet).
 			const handler = client._pubsubHandlers[client._pubsubHandlers.length - 1];
 			const onMessage = handler.listeners.get('message');
 			onMessage(client.key('cursor:events'), JSON.stringify({

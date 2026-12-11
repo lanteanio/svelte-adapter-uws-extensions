@@ -432,8 +432,8 @@ describeIntegration('redis groups (integration)', () => {
 				ts: 'injected', user: { id: 'evil' }
 			}));
 
-			// JOIN_SCRIPT used to crash here with "attempt to perform
-			// arithmetic on field 'ts' (a string value)". Post-fix, the
+			// Arithmetic on a string ts would crash JOIN_SCRIPT ("attempt to
+			// perform arithmetic on field 'ts' (a string value)"). The
 			// poisoned ts is treated as stale (tonumber returns nil) and
 			// the entry lands in the HDEL list. The legit join proceeds.
 			const ok = await group.join(mockWs(), platform);

@@ -1,12 +1,12 @@
 /**
- * Pins the regression that `scanAndUnlink` must work against a real Redis
- * Cluster: SCAN must run per-master (the cursor is meaningful only on the
- * node that produced it) and UNLINK must run one key at a time (a multi-
- * key UNLINK that spans hash slots fails with CROSSSLOT).
+ * Pins that `scanAndUnlink` works against a real Redis Cluster: SCAN must
+ * run per-master (the cursor is meaningful only on the node that produced
+ * it) and UNLINK must run one key at a time (a multi-key UNLINK that spans
+ * hash slots fails with CROSSSLOT).
  *
- * The pre-fix code path used `redis.scan(cursor, ...)` (sample-one-node
- * fallback) + batched `redis.unlink(...keys)` (CROSSSLOT-prone). The fix
- * iterates `redis.nodes('master')` and runs per-key UNLINK on Cluster.
+ * A plain `redis.scan(cursor, ...)` samples a single node, and a batched
+ * `redis.unlink(...keys)` hits CROSSSLOT. `scanAndUnlink` iterates
+ * `redis.nodes('master')` and runs per-key UNLINK on Cluster.
  *
  * This test is the seed of the cluster integration tier; future Cluster-
  * correctness work lands additional test files next to this one.
@@ -101,7 +101,7 @@ describe('scanAndUnlink (cluster)', () => {
 	it('removes 100 hash-tagged keys (all keys in one slot) without falling back to a single-node scan', async () => {
 		// `{tag}:rest` syntax: only the tag participates in slot hashing,
 		// so all keys land in the same slot (and thus the same master).
-		// The fix must STILL iterate every master because SCAN may have
+		// scanAndUnlink must STILL iterate every master because SCAN may have
 		// returned 0 keys from the empty masters but we cannot tell that
 		// from a single-node call.
 		const pipe = cluster.pipeline();
@@ -149,12 +149,12 @@ describe('scanAndUnlink (cluster)', () => {
 	});
 
 	it('does NOT raise CROSSSLOT when the underlying SCAN returns multiple slot-spanning keys in one batch', async () => {
-		// Pre-fix code path would HGETALL-like-batched the SCAN result into
-		// `redis.unlink(k1, k2, k3, ...)`. Two non-tagged keys are
-		// near-guaranteed to span different slots, so a 100-key batch would
-		// reliably trigger `CROSSSLOT Keys in request don't hash to the
-		// same slot`. The fix runs per-key UNLINK on Cluster, which avoids
-		// the multi-key restriction entirely.
+		// Batching the SCAN result into `redis.unlink(k1, k2, k3, ...)` would
+		// fail here. Two non-tagged keys are near-guaranteed to span
+		// different slots, so a 100-key batch would reliably trigger
+		// `CROSSSLOT Keys in request don't hash to the same slot`.
+		// scanAndUnlink runs per-key UNLINK on Cluster, which avoids the
+		// multi-key restriction entirely.
 		//
 		// Plant a larger batch (300 keys) to make slot-spanning effectively
 		// certain within the SCAN COUNT 100 batches. Individual SETs (not

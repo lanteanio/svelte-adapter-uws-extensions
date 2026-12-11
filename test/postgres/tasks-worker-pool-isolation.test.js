@@ -72,9 +72,9 @@ describe('worker pool IPC origin check', () => {
 		expect(idA).not.toBe(idB);
 
 		// Compromised worker A fires a forged result for the id that was
-		// actually dispatched to worker B. Pre-fix, this would resolve
-		// pB with the poison value and the eventual real result from B
-		// would be silently dropped.
+		// actually dispatched to worker B. Accepting it would resolve pB
+		// with the poison value and silently drop the eventual real
+		// result from B.
 		wA._fireMessage({ type: 'result', id: idB, result: { hijacked: true } });
 
 		// Now worker B emits its legitimate result. This must be the

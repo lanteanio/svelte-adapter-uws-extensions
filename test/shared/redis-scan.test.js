@@ -119,8 +119,8 @@ describe('scanAndUnlink', () => {
 
 			await scanAndUnlink(cluster, 'foo:*');
 
-			// Every unlink call took exactly one key. If the fix regressed
-			// to batched UNLINK, the Cluster mock above would throw CROSSSLOT.
+			// Every unlink call took exactly one key. A batched UNLINK would
+			// make the Cluster mock above throw CROSSSLOT.
 			for (const master of cluster._masters) {
 				for (const call of master._calls) {
 					expect(call).toEqual(['unlink', 1]);

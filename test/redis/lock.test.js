@@ -155,7 +155,7 @@ describe('redis distributed lock', () => {
 		it('retry sleeps are jittered, not all identical, and bounded by 1.25x retryDelayMs', async () => {
 			// Plant a foreign holder so every acquire attempt fails and the
 			// jittered sleep runs. Sample sleeps; verify they are not all
-			// identical (the pre-fix behavior) and the upper bound holds.
+			// identical (a fixed delay) and the upper bound holds.
 			// The lower bound is not asserted because the sleep is clamped
 			// to (callMaxWaitMs - elapsed), so the final retries before
 			// timeout will fall below the [0.75x] floor.
@@ -628,11 +628,11 @@ describe('redis distributed lock', () => {
 		});
 
 		it('heartbeat refreshes never overlap when an eval is slower than heartbeatMs', async () => {
-			// Pre-fix: setInterval(async () => ...) fired a new eval every
-			// heartbeatMs regardless of whether the previous eval was still in
-			// flight. With heartbeatMs=5 and eval taking 40ms, the pre-fix
-			// code would have 8 concurrent heartbeat evals at any moment.
-			// Post-fix: each tick is chained off the previous promise, so the
+			// A setInterval(async () => ...) heartbeat would fire a new eval
+			// every heartbeatMs whether or not the previous eval was still in
+			// flight: with heartbeatMs=5 and eval taking 40ms, 8 concurrent
+			// heartbeat evals at any moment. Each tick is chained off the
+			// previous promise instead, so the
 			// number of CONCURRENT heartbeat evals (eval calls carrying the
 			// HEARTBEAT_SCRIPT first arg) never exceeds 1.
 			const lock = createDistributedLock(client, {
@@ -664,8 +664,8 @@ describe('redis distributed lock', () => {
 
 			const result = lock.withLock('slow', async () => {
 				// Hold long enough for many heartbeat ticks to schedule onto
-				// the in-flight chain. Pre-fix this would land in 8+
-				// concurrent evals; post-fix the chain serializes them to 1.
+				// the in-flight chain. An interval would put 8+ evals in
+				// flight; the chain serializes them to 1.
 				await sleep(200);
 			});
 			await result;
