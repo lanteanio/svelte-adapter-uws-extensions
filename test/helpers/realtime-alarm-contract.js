@@ -39,7 +39,9 @@ export function realtimeAlarmContract(name, createStore, { acceptOnly = false } 
 			expect(() => alarm.configureAlarm({ store, pollMs: 100000 })).not.toThrow();
 		});
 
-		it.skipIf(acceptOnly)('retains a failed precise fire, then dispatches its explicit retry on the recovery poll', async () => {
+		// A double that executes no alarm operations registers only the configuration
+		// check; its native backend suite runs this test.
+		(acceptOnly ? () => {} : it)('retains a failed precise fire, then dispatches its explicit retry on the recovery poll', async () => {
 			await load();
 			const store = await createStore();
 			const seen = [];
