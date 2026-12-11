@@ -16,6 +16,11 @@ const identityLine = lineOf(historical);
 // again: the state between a publication and its record.
 const latest = baseline.releases.at(-1);
 const unrecorded = { manifest: manifest.replace(lineOf(latest) + '\n', ''), baseline: { ...baseline, releases: baseline.releases.slice(0, -1) } };
+// The changelog without the heading of a version being prepared (package.json
+// states it, no row records it yet). Cases that name another current version
+// start from this, so they hold between a version commit and its record.
+const settled = rows.some(row => row.Version === pkg.version) ? changelog
+	: changelog.split('\n').filter(line => !line.startsWith('## [' + pkg.version + '] - ')).join('\n');
 
 describe('offline release ledger', () => {
 	it('reconciles every recorded identity with its changelog heading', () => {
@@ -68,11 +73,11 @@ describe('offline release ledger', () => {
 	});
 	it('requires a heading to have a published row, the superseded marker, or the current package version', () => {
 		const heading = '\n## [8.8.8] - 2026-10-10\n\n';
-		const added = changelog + heading + 'Entry of the ledger test.\n';
+		const added = settled + heading + 'Entry of the ledger test.\n';
 		expect(() => validate(manifest, added)).toThrow('release heading has neither a published row nor the superseded marker: 8.8.8');
-		expect(() => validate(manifest, changelog + heading + SUPERSEDED_MARKER + '\n')).not.toThrow();
+		expect(() => validate(manifest, settled + heading + SUPERSEDED_MARKER + '\n')).not.toThrow();
 		// Any other line under the heading is body text, not a status.
-		expect(() => validate(manifest, changelog + heading + '*Not published to npm; development candidate.*\n')).toThrow('neither a published row nor the superseded marker: 8.8.8');
+		expect(() => validate(manifest, settled + heading + '*Not published to npm; development candidate.*\n')).toThrow('neither a published row nor the superseded marker: 8.8.8');
 		// The version package.json states is the one being prepared.
 		expect(validate(manifest, added, baseline, '8.8.8').open).toBe(1);
 		expect(() => validateReleaseLedger(manifest, added, baseline, 'not a version')).toThrow('invalid current package version');
@@ -80,12 +85,12 @@ describe('offline release ledger', () => {
 	});
 	it('lets a publication stay unrecorded only until the package version moves on', () => {
 		// Published, row not appended yet: the package still states that version.
-		expect(validate(unrecorded.manifest, changelog, unrecorded.baseline, latest.Version).open).toBe(1);
+		expect(validate(unrecorded.manifest, settled, unrecorded.baseline, latest.Version).open).toBe(1);
 		// The next version commit cannot pass while that row is missing.
-		const next = changelog.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [9.9.9-next.1] - 2026-12-01\n\nNext changes.\n');
-		expect(next === changelog).toBe(false);
+		const next = settled.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [9.9.9-next.1] - 2026-12-01\n\nNext changes.\n');
+		expect(next === settled).toBe(false);
 		expect(() => validate(unrecorded.manifest, next, unrecorded.baseline, '9.9.9-next.1')).toThrow('release heading has neither a published row nor the superseded marker: ' + latest.Version);
-		expect(() => validate(unrecorded.manifest, changelog, unrecorded.baseline, '9.9.9-next.1')).toThrow(latest.Version);
+		expect(() => validate(unrecorded.manifest, settled, unrecorded.baseline, '9.9.9-next.1')).toThrow(latest.Version);
 		// With the row appended it does.
 		expect(validate(manifest, next, baseline, '9.9.9-next.1').open).toBe(1);
 	});
@@ -152,8 +157,8 @@ describe('release ledger against the registry', () => {
 	it('requires the publication candidate to have active release notes and the canonical registry source', () => {
 		const version = '9.9.9';
 		const check = text => validateReleaseLedger(manifest, text, baseline, version, { publishing: true });
-		expect(() => check(changelog)).toThrow('active changelog heading');
-		const withHeading = changelog + '\n## [9.9.9] - 2026-11-30\n\n';
+		expect(() => check(settled)).toThrow('active changelog heading');
+		const withHeading = settled + '\n## [9.9.9] - 2026-11-30\n\n';
 		expect(() => check(withHeading + SUPERSEDED_MARKER)).toThrow('active changelog heading');
 		expect(() => check(withHeading + 'Changes.')).not.toThrow();
 		expect(() => validate(manifest, changelog, { ...baseline, source: 'https://registry.example' })).toThrow('registry source');
