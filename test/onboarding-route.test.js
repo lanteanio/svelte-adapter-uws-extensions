@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { describe, it, expect } from 'vitest';
 import { minVersion } from 'semver';
+import { nativeArchiveVersion, nativeIdentity } from '../scripts/native-identity.js';
 
 const root = resolve(import.meta.dirname, '..');
 const read = (path) => readFileSync(resolve(root, path), 'utf8');
@@ -69,7 +70,7 @@ describe('first-success route', () => {
 		['missing native addon', { native: { nativeVersion: null, nativeError: 'module not found' } }]
 	])('fails before demonstration for %s', async (_name, fault) => {
 		const output = [];
-		const nativeVersion = /v(\d+\.\d+\.\d+)/.exec(adapter.optionalDependencies['uWebSockets.js'])[1];
+		const nativeVersion = nativeArchiveVersion(nativeIdentity(adapter));
 		const result = await runPreflight({
 			pkg: adapter, nodeVersion: '22.0.0', platform: 'linux', arch: 'x64',
 			libc: { name: 'glibc', version: '2.39' }, native: { nativeVersion, nativeError: null },

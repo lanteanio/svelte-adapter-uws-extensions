@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { minVersion, valid, validRange } from 'semver';
+import { bundlesNative, nativeArchiveVersion, nativeIdentity } from './native-identity.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ADAPTER = 'svelte-adapter-uws';
@@ -77,13 +78,17 @@ export function validateCompatibility(rows, pkg, adapter, { release = false, sch
 	const floor = adapterFloor(pkg);
 	if (pkg.devDependencies?.[ADAPTER] !== floor) throw new Error('Adapter peer floor and development pin disagree');
 	if (adapter.version !== floor) throw new Error('Installed adapter and development pin disagree');
-	if (current.uwebsockets !== adapter.optionalDependencies['uWebSockets.js']) throw new Error('Native addon pin disagrees with the installed adapter');
-	if (!/^https:\/\/github\.com\/uNetworking\/uWebSockets\.js\/archive\/refs\/tags\/v\d+\.\d+\.\d+\.tar\.gz$/.test(current.uwebsockets)) throw new Error('Invalid native addon install source');
+	if (current.uwebsockets !== nativeIdentity(adapter)) throw new Error('Native addon pin disagrees with the installed adapter');
+	if (nativeArchiveVersion(current.uwebsockets) === null) throw new Error('Invalid native addon install source');
 	if (current.wire_protocol !== WIRE_PROTOCOL) throw new Error('Installed adapter declares wire protocol revision ' + (current.wire_protocol || '(none)') + '; this package implements revision ' + WIRE_PROTOCOL);
 	return current;
 }
 
-export function renderBlocks(rows, pkg) {
+/**
+ * The README blocks for the installed adapter. An adapter that bundles its
+ * native addon needs no separate install line; an earlier one does.
+ */
+export function renderBlocks(rows, pkg, adapter) {
 	const current = rows.find(row => row.current === 'true');
 	const table = ['| `svelte-adapter-uws` | `svelte-realtime` | `svelte-adapter-uws-extensions` | Notes |', '|---|---|---|---|'];
 	for (const row of rows) {
@@ -94,7 +99,7 @@ export function renderBlocks(rows, pkg) {
 	table.push('', 'Each row is one release series, read from the installed adapter\'s compatibility file. Within a series the three packages are published together: install the versions one dist-tag (`next` or `latest`) names, and npm checks this package\'s peer range on `svelte-adapter-uws`.');
 	return {
 		table: table.join('\n'),
-		install: ['```bash', 'npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis', 'npm install ' + current.uwebsockets, 'npm exec -- svelte-adapter-uws-preflight', '```'].join('\n'),
+		install: ['```bash', 'npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis', ...(bundlesNative(adapter) ? [] : ['npm install ' + current.uwebsockets]), 'npm exec -- svelte-adapter-uws-preflight', '```'].join('\n'),
 		floor: 'Requires `svelte-adapter-uws >= ' + adapterFloor(pkg) + '` as a peer dependency.'
 	};
 }
@@ -181,7 +186,7 @@ function main() {
 	const release = process.argv.includes('--release');
 	const current = validateCompatibility(rows, pkg, adapter, { release, schema });
 	const floor = nodeFloor(current.node);
-	const blocks = new Map([['README.md', renderBlocks(rows, pkg)], ['MIGRATION.md', renderMigrationBlocks(pkg)]]);
+	const blocks = new Map([['README.md', renderBlocks(rows, pkg, adapter)], ['MIGRATION.md', renderMigrationBlocks(pkg)]]);
 	const files = new Set([...blocks.keys(), ...NODE_FLOOR_STATEMENTS.map(statement => statement.file)]);
 	// Render every file before writing any, so a missing or duplicated marker
 	// or statement leaves the tree untouched instead of half rewritten.

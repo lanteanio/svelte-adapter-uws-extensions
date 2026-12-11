@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { COMPATIBILITY_COLUMNS, NODE_FLOOR_STATEMENTS, WIRE_PROTOCOL, adapterFloor, inSeries, installedCompatibility, nodeFloor, parseCompatibility, readCompatibility, renderBlocks, renderMigrationBlocks, replaceBlocks, replaceNodeFloor, validateCompatibility } from '../scripts/check-compatibility.js';
+import { nativeIdentity } from '../scripts/native-identity.js';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
@@ -22,7 +23,7 @@ const validate = (nextRows, nextPkg = pkg, nextAdapter = adapter, options = {}) 
 // The header the adapter gives its second compatibility file. It has none of
 // the sibling version, sibling commit or sibling floor columns of the first.
 const V2_HEADERS = ['schema_version', 'owner', 'current', 'channel', 'dist_tag', 'adapter_version', 'provenance', 'adapter', 'realtime', 'extensions', 'node', 'uwebsockets', 'train', 'wire_protocol', 'procedure', 'sveltekit'];
-const native = adapter.optionalDependencies['uWebSockets.js'];
+const native = nativeIdentity(adapter);
 const V2_ROWS = [
 	['2', 'svelte-adapter-uws', 'false', 'legacy', '', '', '', '0.4.x', '0.4.x', '0.4.x', '', '', '0.4', '', '', ''],
 	['2', 'svelte-adapter-uws', 'false', 'stable', 'latest', '0.5.12', 'npm:svelte-adapter-uws@0.5.12', '0.5.x', '0.5.x', '0.5.x', '>=22.0.0', 'github:uNetworking/uWebSockets.js#v20.69.0', '0.5', '', '', ''],
@@ -49,7 +50,7 @@ function adapterDirectory(files) {
 describe('installed adapter compatibility declaration', () => {
 	it('pins the series, installation and peer floor before tests and publication', () => {
 		expect(validate(rows)).toEqual(rows[currentIndex]);
-		expect(identical(replaceBlocks(readme, renderBlocks(rows, pkg)), readme), 'README.md compatibility blocks are stale').toBe(true);
+		expect(identical(replaceBlocks(readme, renderBlocks(rows, pkg, adapter)), readme), 'README.md compatibility blocks are stale').toBe(true);
 		expect(identical(replaceBlocks(migration, renderMigrationBlocks(pkg)), migration), 'MIGRATION.md compatibility blocks are stale').toBe(true);
 		expect(pkg.scripts.check.split(' && ')).toContain('node scripts/check-compatibility.js');
 		expect(pkg.scripts.pretest).toBe('npm run check');
@@ -69,7 +70,7 @@ describe('installed adapter compatibility declaration', () => {
 		const parsed = parseCompatibility(csv(V2_HEADERS, V2_ROWS));
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '2' })).toEqual(parsed[2]);
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '2', release: true })).toEqual(parsed[2]);
-		const blocks = renderBlocks(parsed, pkg);
+		const blocks = renderBlocks(parsed, pkg, adapter);
 		expect(blocks.table).toContain('| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0.');
 		expect(blocks.table).toContain('| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |');
 		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapter.version + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
@@ -99,7 +100,7 @@ describe('installed adapter compatibility declaration', () => {
 	it('carries no sibling version, commit or floor of the first schema into a row or a generated block', () => {
 		const parsed = parseCompatibility(csv(V1_HEADERS, V1_ROWS));
 		expect(validateCompatibility(parsed, pkg, adapter, { schema: '1', release: true })).toEqual(parsed[1]);
-		const blocks = renderBlocks(parsed, pkg);
+		const blocks = renderBlocks(parsed, pkg, adapter);
 		const visible = JSON.stringify(parsed) + [blocks.table, blocks.install, blocks.floor, ...Object.values(renderMigrationBlocks(pkg))].join('\n');
 		for (const [column, value] of Object.entries(V1_SIBLINGS)) {
 			expect(visible, column).not.toContain(column);
@@ -120,7 +121,7 @@ describe('installed adapter compatibility declaration', () => {
 		const expected = replaceBlocks(migration, renderMigrationBlocks(next));
 		expect(expected).toContain('### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.999`');
 		expect(expected).toContain('**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.999`');
-		const blocks = renderBlocks(rows, next);
+		const blocks = renderBlocks(rows, next, adapter);
 		expect(blocks.floor).toBe('Requires `svelte-adapter-uws >= 0.6.0-next.999` as a peer dependency.');
 		expect(blocks.install).toContain('npm install svelte-adapter-uws@0.6.0-next.999 svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
 		// The installed adapter then has to be that version, or the suite
@@ -133,15 +134,15 @@ describe('installed adapter compatibility declaration', () => {
 		const next = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': range } };
 		expect(() => adapterFloor(next)).toThrow('The svelte-adapter-uws peer range must be >= one exact version, got ' + range);
 		expect(() => validate(rows, next)).toThrow('must be >= one exact version');
-		expect(() => renderBlocks(rows, next)).toThrow('must be >= one exact version');
+		expect(() => renderBlocks(rows, next, adapter)).toThrow('must be >= one exact version');
 	});
 
 	it.each(['table', 'install', 'floor'])('detects hand-edited %s content and refuses duplicate or missing ownership markers', name => {
 		const marker = '<!-- compatibility-' + name + ':start -->';
 		const drift = readme.replace(marker, marker + '\nIncorrect hand-maintained version');
-		expect(identical(replaceBlocks(drift, renderBlocks(rows, pkg)), drift)).toBe(false);
-		expect(() => replaceBlocks(readme + marker, renderBlocks(rows, pkg))).toThrow('one ordered');
-		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg))).toThrow('one ordered');
+		expect(identical(replaceBlocks(drift, renderBlocks(rows, pkg, adapter)), drift)).toBe(false);
+		expect(() => replaceBlocks(readme + marker, renderBlocks(rows, pkg, adapter))).toThrow('one ordered');
+		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg, adapter))).toThrow('one ordered');
 	});
 
 	it('refuses mismatched peer floor, development pin, installed version and native build', () => {
@@ -154,6 +155,21 @@ describe('installed adapter compatibility declaration', () => {
 		}
 		expect(() => validate(rows, pkg, { ...adapter, version: '0.6.0-next.1' })).toThrow('Installed adapter and development pin disagree');
 		expect(() => validate(rows, pkg, { ...adapter, optionalDependencies: { 'uWebSockets.js': 'different' } })).toThrow(/disagree/);
+	});
+
+	it('maps an exact native version to its release archive and installs the archive only for an adapter that does not bundle it', () => {
+		const archive = 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz';
+		const exact = { ...adapter, optionalDependencies: { 'uWebSockets.js': '20.69.0' }, bundleDependencies: ['uWebSockets.js'] };
+		const declared = { ...adapter, optionalDependencies: { 'uWebSockets.js': archive }, bundleDependencies: undefined };
+		const pinned = rows.map(row => row.current === 'true' ? { ...row, uwebsockets: archive } : row);
+		expect(nativeIdentity(exact)).toBe(archive);
+		expect(nativeIdentity(declared)).toBe(archive);
+		expect(validate(pinned, pkg, exact)).toEqual(pinned[currentIndex]);
+		expect(validate(pinned, pkg, declared)).toEqual(pinned[currentIndex]);
+		expect(() => validate(pinned, pkg, { ...exact, optionalDependencies: { 'uWebSockets.js': '20.69.1' } })).toThrow(/disagree/);
+		expect(() => validate(pinned, pkg, { ...exact, optionalDependencies: { 'uWebSockets.js': 'github:uNetworking/uWebSockets.js#v20.69.0' } })).toThrow(/disagree/);
+		expect(renderBlocks(pinned, pkg, exact).install).not.toContain('uWebSockets.js');
+		expect(renderBlocks(pinned, pkg, declared).install).toContain('npm install ' + archive);
 	});
 
 	it('holds the installed adapter and the publication version to their series', () => {
@@ -219,6 +235,7 @@ describe('installed adapter compatibility declaration', () => {
 		try {
 			mkdirSync(join(fixture, 'scripts'));
 			copyFileSync(new URL('../scripts/check-compatibility.js', import.meta.url), join(fixture, 'scripts/check-compatibility.js'));
+			copyFileSync(new URL('../scripts/native-identity.js', import.meta.url), join(fixture, 'scripts/native-identity.js'));
 			writeFileSync(join(fixture, 'README.md'), readme);
 			writeFileSync(join(fixture, 'MIGRATION.md'), migration);
 			for (const name of floorFiles) {
@@ -240,7 +257,7 @@ describe('installed adapter compatibility declaration', () => {
 		const unstamped = run([]);
 		expect(unstamped.status).toBe(1);
 		expect(unstamped.stderr).toContain('README.md compatibility blocks or Node floor statements are stale');
-		writeFileSync(join(fixture, 'README.md'), replaceBlocks(readme, renderBlocks(rows, stamped)));
+		writeFileSync(join(fixture, 'README.md'), replaceBlocks(readme, renderBlocks(rows, stamped, adapter)));
 		const development = run([]), release = run(['--release']);
 		expect(development.status, development.stderr).toBe(0);
 		expect(release.status).toBe(1);
@@ -277,7 +294,7 @@ describe('installed adapter compatibility declaration', () => {
 	const adapterShipping = files => modules => {
 		const directory = join(modules, 'svelte-adapter-uws');
 		mkdirSync(join(directory, 'docs'), { recursive: true });
-		writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'svelte-adapter-uws', version: adapter.version, type: 'module', exports: { './testing': './testing.js' }, optionalDependencies: adapter.optionalDependencies }));
+		writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'svelte-adapter-uws', version: adapter.version, type: 'module', exports: { './testing': './testing.js' }, optionalDependencies: adapter.optionalDependencies, bundleDependencies: adapter.bundleDependencies }));
 		writeFileSync(join(directory, 'testing.js'), 'export {};\n');
 		for (const [name, text] of Object.entries(files)) writeFileSync(join(directory, name), text);
 		symlinkSync(fileURLToPath(new URL('../node_modules/semver', import.meta.url)), join(modules, 'semver'), 'junction');

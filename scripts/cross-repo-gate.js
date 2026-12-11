@@ -110,6 +110,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digestMismatches, readCandidates } from './candidates.js';
 import { readTarball } from './check-packed-tree.js';
+import { nativeArchiveVersion, nativeIdentity } from './native-identity.js';
 
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -423,12 +424,14 @@ function rungInstall() {
 	// What was packed, not what a checkout holds: under --candidates the two
 	// can differ, and the consumer installs the tarballs.
 	const adapter = state.packed['svelte-adapter-uws'];
-	const native = adapter.optionalDependencies?.['uWebSockets.js'] || adapter.dependencies?.['uWebSockets.js'];
-	if (typeof native !== 'string' || !/^https:\/\/github\.com\/uNetworking\/uWebSockets\.js\/archive\/refs\/tags\/v[\d.]+\.tar\.gz$/.test(native)) {
-		record('install', FAIL, 'the adapter must declare a pinned canonical uWebSockets.js tarball');
+	// An exact version maps to its release archive; an earlier adapter names the archive.
+	const native = nativeIdentity(adapter);
+	if (nativeArchiveVersion(native) === null) {
+		record('install', FAIL, 'the adapter must declare an exact uWebSockets.js version or its release archive');
 		return false;
 	}
-	// The native binding is mandatory here even when it is optional for apps.
+	// The runtime rung imports uWebSockets.js from the consumer itself, so the
+	// archive goes in as a root dependency even when the adapter bundles a copy.
 	deps['uWebSockets.js'] = native;
 	for (const name of HEADS) deps[name] = `file:${state.tarballs[name].replace(/\\/g, '/')}`;
 

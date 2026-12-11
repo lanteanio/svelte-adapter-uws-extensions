@@ -17,7 +17,8 @@ The script:
 1. packs this checkout with `npm pack`, unless `--extensions` names a tarball
    or a published version;
 2. installs extensions, `svelte-adapter-uws`, `svelte-realtime`, their peers
-   and the adapter's pinned native `uWebSockets.js` into a fresh consumer;
+   and the release archive of the `uWebSockets.js` version the adapter declares
+   into a fresh consumer;
 3. starts the Redis Cluster of the cluster integration lane
    (`test/integration/docker-compose.cluster.yml`: three masters, three
    replicas, Redis 7.4) unless an external cluster is named;
@@ -93,8 +94,8 @@ npm run oracle:real-cluster -- \
 Required services: Docker with Compose v2 able to pull `redis:7.4-alpine`,
 six free host ports from the chosen base, and a free /24 bridge subnet; or an
 external cluster through `ORACLE_CLUSTER_NODES` instead of Docker. Network
-access to the npm registry and to GitHub (the native `uWebSockets.js` tarball
-the adapter pins) is required for the install. Keep `result.json` and
+access to the npm registry and to GitHub (the `uWebSockets.js` release archive
+of the version the adapter declares) is required for the install. Keep `result.json` and
 `scenario-stderr.log` together with the host's own claim identifier. The
 scenario itself comes from the checkout, so `source.commit` in the result
 names the scenario revision while `packages` names the attested artifacts.

@@ -74,6 +74,7 @@ import Module from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { nativeIdentity } from './native-identity.js';
 
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -438,10 +439,11 @@ function installConsumer(consumer, sources) {
 	let r = npm(['install', '--no-audit', '--no-fund', '--loglevel=error'], consumer);
 	if (r.code !== 0) throw new StepError('install', 'the consumer did not install', r.stderr || r.stdout);
 
-	// The native binding is optional for applications and mandatory here. Take
-	// the exact pin of the adapter that actually landed.
+	// The oracle imports uWebSockets.js from the consumer itself. Take the
+	// release archive of the adapter that actually landed: its exact version
+	// maps to the archive, an earlier adapter names the archive.
 	const landedAdapter = readJson(join(consumer, 'node_modules', 'svelte-adapter-uws', 'package.json'));
-	const native = landedAdapter?.optionalDependencies?.['uWebSockets.js'] || landedAdapter?.dependencies?.['uWebSockets.js'];
+	const native = nativeIdentity(landedAdapter);
 	if (!readJson(join(consumer, 'node_modules', 'uWebSockets.js', 'package.json'))) {
 		if (typeof native !== 'string') throw new StepError('install', 'the adapter declares no uWebSockets.js pin');
 		r = npm(['install', '--no-audit', '--no-fund', '--loglevel=error', `uWebSockets.js@${native}`], consumer);

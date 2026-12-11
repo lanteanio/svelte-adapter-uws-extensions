@@ -139,11 +139,11 @@ For mixed-version reports, first capture the adapter boot banner package tuple (
 <!-- compatibility-install:start -->
 ```bash
 npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.66 ioredis
-npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
 npm exec -- svelte-adapter-uws-preflight
 ```
 <!-- compatibility-install:end -->
 
+With yarn, add the `resolutions` entry from the adapter's [package manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers) before installing.
 Continue only after `preflight OK`; it checks Node, OS, architecture, Linux libc and the native addon before backend setup. The checkout tests its installed adapter; the generated table lists the release series that adapter declares.
 
 Postgres support is optional:
