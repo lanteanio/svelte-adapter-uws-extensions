@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0-next.66] - 2026-12-11
+
 ### Breaking Changes
 
 - **The adapter peer floor is raised to `svelte-adapter-uws >= 0.6.0-next.98`.** Its platform contract adds `deliverReceived` and `setMetrics`, and this release relies on its replay authorization, subscription lifecycle, commit receipts and replay generation tokens. Upgrade both packages together.

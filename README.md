@@ -138,7 +138,7 @@ For mixed-version reports, first capture the adapter boot banner package tuple (
 
 <!-- compatibility-install:start -->
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.65 ioredis
+npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.66 ioredis
 npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
 npm exec -- svelte-adapter-uws-preflight
 ```
