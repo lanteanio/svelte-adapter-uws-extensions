@@ -308,7 +308,9 @@ export function createPresenceState(client, options = {}) {
 		const read = redis.hgetall(key).then(all => ({
 			entries: parseEntries(all, fieldNames.fromServer),
 			get shared() { return pending.shared; }
-		})).finally(() => hgetallInflight.delete(key));
+		})).finally(() => {
+			if (hgetallInflight.get(key) === pending) hgetallInflight.delete(key);
+		});
 		pending = { shared: false, read };
 		hgetallInflight.set(key, pending);
 		return read;

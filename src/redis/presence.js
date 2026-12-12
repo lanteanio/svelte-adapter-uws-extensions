@@ -227,7 +227,7 @@ export function createPresence(client, options = {}) {
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
 		mSelfPreserveActivations, selfPreservation, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
-		readRoster
+		readRoster, hgetallInflight
 	} = ctx;
 
 	let lastHeartbeatLatency = 0;
@@ -288,7 +288,7 @@ export function createPresence(client, options = {}) {
 	const { indexAdd, indexRemove, findOtherWsData, topicKeyCount, clear: clearIndex } = createLocalIndex(wsTopics);
 
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
-	const { bufferDiff, bufferUpdate, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
+	const { bufferDiff: queueDiff, bufferUpdate, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
 		emit,
 		localData,
 		publicData,
@@ -298,6 +298,13 @@ export function createPresence(client, options = {}) {
 		mDiffCoalesced,
 		mDiffFrames
 	});
+
+	function bufferDiff(topic, op, key, data, platform) {
+		// A later observer must not join a read started before this local
+		// or remote departure, even while the diff is still buffered.
+		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
+		queueDiff(topic, op, key, data, platform);
+	}
 
 	// Heartbeat: refresh timestamps on local entries, TTL on hash keys,
 	// and clean up stale fields from crashed instances
@@ -2165,6 +2172,10 @@ export function createPresence(client, options = {}) {
 					firstFailure ??= { cause: err };
 					if (err?.code === 'CIRCUIT_BROKEN') break;
 					continue;
+				} finally {
+					// The publishing tracker ignores its own LEAVE. A partial
+					// delete can also remove the public row before reporting failure.
+					hgetallInflight.delete(topicHashKey(topic));
 				}
 				// Drop local-instance state for the user on this topic, a held
 				// member included: an erased user is not held.
@@ -2197,6 +2208,7 @@ export function createPresence(client, options = {}) {
 
 		async clear() {
 			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
+			hgetallInflight.clear();
 
 			for (const [ws, connTopics] of wsTopics) {
 				for (const topic of connTopics.keys()) {
@@ -2230,6 +2242,7 @@ export function createPresence(client, options = {}) {
 			stopOnlineMetric?.();
 			refreshTopics.stop();
 			destroyed = true;
+			hgetallInflight.clear();
 			heartbeatTick.stop();
 			if (heartbeatTimer !== null) {
 				clearIntervalTimer(heartbeatTimer);

@@ -388,6 +388,33 @@ describe('redis presence', () => {
 			expect(second.data.alice.name.display).toBe('Alice');
 		});
 
+		it.each(['local', 'peer'])('starts a new roster read after a %s erasure', async origin => {
+			const eraser = origin === 'local' ? presence : createPresence(client);
+			const held = Promise.withResolvers(), release = Promise.withResolvers();
+			try {
+				await presence.join(mockWs({ id: 'alice' }), 'room', platform);
+				const get = client.redis.hgetall.bind(client.redis);
+				vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
+					const rows = await get(key);
+					held.resolve();
+					await release.promise;
+					return rows;
+				});
+				const old = presence.sync(mockWs({ id: 'before' }), 'room', platform);
+				await held.promise;
+				expect(await eraser.purgeUser(null, 'alice')).toBe(1);
+				const watcher = mockWs({ id: 'after' });
+				const fresh = presence.sync(watcher, 'room', platform);
+				await new Promise(resolve => setImmediate(resolve));
+				release.resolve();
+				await Promise.all([old, fresh]);
+				expect(statesOf(platform).find(frame => frame.ws === watcher)?.data).toEqual({});
+			} finally {
+				release.resolve();
+				if (eraser !== presence) eraser.destroy();
+			}
+		});
+
 		it('sends empty snapshot for an unknown topic', async () => {
 			const observer = mockWs({ id: 'obs' });
 			await presence.sync(observer, 'empty-room', platform);
