@@ -1,7 +1,7 @@
 import type { Pool, PoolClient, PoolConfig, QueryResult, QueryConfig, Client } from 'pg';
 import type { MetricsRegistry } from '../prometheus/index.js';
 
-export interface PgClientOptions {
+export type PgClientOptions = ({ connectionString: string } | { pool: Pool }) & {
 	/** Postgres connection string. Required UNLESS `pool` is provided. */
 	connectionString?: string;
 	/**
@@ -36,7 +36,7 @@ export interface PgClientOptions {
 	 * @default true
 	 */
 	preparedStatements?: boolean;
-}
+};
 
 export interface PgOperationOptions {
 	/** Stops the caller's wait, not the database operation. Capacity remains reserved

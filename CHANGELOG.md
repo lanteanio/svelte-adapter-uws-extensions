@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PgClientOptions` requires a connection string, an existing pool or both in TypeScript, matching `createPgClient` at runtime.
 - `attachClockFence` rejects a Redis clock-skew sampler created without fencing enabled.
 - Redis lock acquisition timeouts show whole milliseconds in the message and preserve full precision in `waitedMs`.
 - The Redis webhook breaker omits the endpoint key from circuit errors so URL credentials stay out of logs.

@@ -187,6 +187,13 @@ inferred.set('token', { userId: 5 });
 // @ts-expect-error Explicit writes require the complete data shape.
 explicit.set('token', { userId: 'user' });
 createPgClient({ connectionString: 'postgres://localhost/example' }).query('SELECT 1').then(result => result.rows);
+declare const pool: PgClient['pool'];
+createPgClient({ pool, autoShutdown: false });
+createPgClient({ pool, connectionString: 'postgres://localhost/example' }).createClient();
+// @ts-expect-error A client needs a connection string or an existing pool.
+createPgClient({});
+// @ts-expect-error Pool configuration alone does not supply a connection.
+createPgClient({ options: { max: 10 } });
 `);
 		run(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--strict', '--noEmit', '--target', 'es2022', '--module', 'esnext', '--moduleResolution', 'bundler', '--skipLibCheck', 'false', '--types', 'node', 'consumer.ts'], work);
 		const deprecatedFile = join(work, 'deprecated-consumer.ts');
