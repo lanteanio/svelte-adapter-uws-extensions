@@ -32,7 +32,7 @@ export async function shutdown() {
 }
 ```
 
-`isLeader()` is the only call on the hot path. It reads a cached boolean (no Redis I/O, microsecond cost) and is safe to call at every cron tick / scheduled-job entry. Falsy means "another worker holds the lease" or "no Redis, fail closed" - in both cases the consumer skips.
+`isLeader()` checks the cached lease against a monotonic deadline without Redis I/O. The deadline runs from the time the acquire or renewal was sent, so a pause cannot extend the lease. Skip the job when the check returns false. Missed intervals during a stalled command are discarded, and the next interval resumes normal operation.
 
 ### How it works
 

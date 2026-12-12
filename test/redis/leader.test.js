@@ -453,6 +453,7 @@ describe('redis leader', () => {
 
 		it('drops overlapping interval ticks during a Redis stall without a burst storm on recovery', async () => {
 			vi.useFakeTimers();
+			const renewals = vi.spyOn(client.redis, 'eval');
 			let setCalls = 0;
 			let resolveFirst;
 			const origSet = client.redis.set.bind(client.redis);
@@ -464,7 +465,7 @@ describe('redis leader', () => {
 				return origSet(...args);
 			};
 
-			const l = track(createLeader(client, { leaseMs: 300, renewMs: 50 }));
+			const l = track(createLeader(client, { leaseMs: 3000, renewMs: 50 }));
 			expect(setCalls).toBe(1);
 			// Advance through 20 missed intervals while the first tick is stalled.
 			vi.advanceTimersByTime(1000);
@@ -472,10 +473,12 @@ describe('redis leader', () => {
 
 			// Unblock the first tick: no queued backlog of ticks should burst immediately.
 			resolveFirst();
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l.isLeader()).toBe(true);
 			expect(setCalls).toBe(1);
+			expect(renewals).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(50);
+			expect(renewals).toHaveBeenCalledOnce();
 			await l.stop();
 		});
 
