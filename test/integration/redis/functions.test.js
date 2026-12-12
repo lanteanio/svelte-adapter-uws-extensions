@@ -9,6 +9,9 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  * test/redis/functions.test.js stays as-is; this file is additive.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { inventoryMarkdown } from '../../../scripts/check-doc-code.js';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createFunctionLibrary } from '../../../src/redis/functions.js';
 
@@ -75,6 +78,22 @@ describeIntegration('redis function library (integration)', () => {
 	afterAll(async () => {
 		await deleteLib(client, LIB_NAME);
 		await client.quit();
+	});
+
+	it('loads and calls the example libraries on the server', () => {
+		const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
+		for (const { language, content } of inventoryMarkdown(readme)) {
+			if (language !== 'js' || !content.includes('svelte-adapter-uws-extensions/redis/functions')) continue;
+			const source = `
+				import { createBackendClient } from './test/integration/helpers/backend.js';
+				const redis = createBackendClient({ keyPrefix: 'inttest-example:' });
+				${content}
+				await redis.quit();
+			`;
+			execFileSync(process.execPath, ['--input-type=module', '--eval', source], {
+				cwd: new URL('../../../', import.meta.url), timeout: 20_000, windowsHide: true
+			});
+		}
 	});
 
 	describe('load + FUNCTION LIST', () => {

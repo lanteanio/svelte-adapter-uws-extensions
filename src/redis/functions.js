@@ -73,9 +73,10 @@ const validateOptions = defineOptions({
  *
  * @example
  * ```js
- * const lib = createFunctionLibrary(redis, `#!lua name=ws-presence
+ * const lib = createFunctionLibrary(redis, `#!lua name=ws_presence
  *   redis.register_function('cleanup', function(keys, args)
- *     - ...
+ *     -- The example leaves the data unchanged.
+ *     return 0
  *   end)
  * `);
  * await lib.load();

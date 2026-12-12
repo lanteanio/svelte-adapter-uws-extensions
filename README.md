@@ -4409,18 +4409,18 @@ Each room's eviction is independent and retry-safe: if one room hands off but a 
 
 `createFunctionLibrary` (`svelte-adapter-uws-extensions/redis/functions`) is a thin wrapper over Redis 7+ `FUNCTION LOAD` / `FCALL`. Versioned, hot-reloadable server-side scripts: ship a new library version and `load()` swaps it in atomically without an app redeploy.
 
-The library code is plain Lua and must start with `#!lua name=<libname>` - the wrapper parses the name from the shebang. Inside the library, declare functions via `redis.register_function(...)`. Function names are global on the Redis server (not namespaced by library), which is why `call(funcName, ...)` keys on function name only.
+Use letters, digits and underscores for the library name. The library code is plain Lua and must start with `#!lua name=<libname>` - the wrapper parses the name from the shebang. Inside the library, declare functions via `redis.register_function(...)`. Function names are global on the Redis server (not namespaced by library), which is why `call(funcName, ...)` keys on function name only.
 
 ```js
 import { createFunctionLibrary } from 'svelte-adapter-uws-extensions/redis/functions';
 
-const lib = createFunctionLibrary(redis, `#!lua name=ws-presence
+const lib = createFunctionLibrary(redis, `#!lua name=ws_presence
 redis.register_function('cleanup', function(keys, args)
-  - args[1] = now (ms), args[2] = ttl (ms)
+  -- args[1] = now (ms), args[2] = ttl (ms)
   local now = tonumber(args[1])
   local ttl = tonumber(args[2])
   local removed = 0
-  - ... iterate hash fields, HDEL stale ...
+  -- Add your cleanup logic here. This example leaves the data unchanged.
   return removed
 end)
 `);
