@@ -15,6 +15,7 @@ it against a real Redis server.
 - [Choose Redis idempotency keys](./idempotency-keys.md)
 - [Handle Redis outages](./redis-outages.md) and [show accessible degradation notices](./degradation-notices.md)
 - [Rotate database credentials](./credential-rotation.md)
+- [Plan PostgreSQL capacity, failover and recovery](./postgres-operations.md)
 - [Clean up expired PostgreSQL data](./postgres-retention.md)
 - [Recover storage after a failure](./recovery.md)
 
