@@ -1112,6 +1112,9 @@ describe('a refused credential option names the kind of value, never the value',
 		const raw = [];
 		for (const file of sourceFiles()) {
 			const source = readFileSync(file, 'utf8');
+			// A cooked string containing "got" needs the literal text or an
+			// escape. Keep escaped spellings and line continuations in scope.
+			if (!source.includes('got') && !source.includes('\\')) continue;
 			const where = (node) => `${path.relative(srcDir, file).split(path.sep).join('/')}: ${source.slice(node.start, node.end)}`;
 			walkAst(parseSource(source), (node) => {
 				if (node.type === 'TemplateLiteral') {
@@ -1124,7 +1127,7 @@ describe('a refused credential option names the kind of value, never the value',
 			});
 		}
 		expect(raw).toEqual([]);
-	});
+	}, 30000); // This checks the entire source tree, including filesystem I/O.
 
 	it('every factory option declared as a credential is one of the options pinned above', () => {
 		const declared = [];
