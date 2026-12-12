@@ -1355,12 +1355,13 @@ describe('cancelled breaker admissions', () => {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			expect(crdtBreaker.releases).toBe(1);
 
+			// A stalled subscription must not advertise this instance.
+			expect(tbBreaker.guards).toBe(0);
 			tbClient.deliverMessage('tb-once:topic-broadcast:events', JSON.stringify({
 				i: 'peer', k: 'treq', ref: 'r1', t: 'room', e: 'ping', d: {}, ms: 50
 			}));
 			await new Promise((resolve) => setTimeout(resolve, 0));
-			// 1 guard from refreshPresence on onRequest() + 1 guard from the parked publish reply.
-			expect(tbBreaker.guards).toBe(2);
+			expect(tbBreaker.guards).toBe(1); // The parked reply alone.
 			await broadcast.destroy();
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			expect(tbBreaker.releases).toBe(1);

@@ -201,6 +201,7 @@ export function createTopicBroadcast(client, options = {}) {
 	let subscriber = null;
 	/** @type {Promise<any> | null} */
 	let subscriberReady = null;
+	let listening = false;
 	// One report per failure streak: every broadcast retries a failed subscribe.
 	let subscribeFailing = false;
 	/** @type {any} */
@@ -263,7 +264,9 @@ export function createTopicBroadcast(client, options = {}) {
 
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
 	async function refreshPresence() {
-		if (destroyed) return;
+		// The command connection can finish ZADD before the separate
+		// subscriber accepts SUBSCRIBE. Never advertise that window.
+		if (destroyed || !listening) return;
 		let admission;
 		try { admission = guardBreaker(b); } catch { return; }
 		try {
@@ -309,7 +312,12 @@ export function createTopicBroadcast(client, options = {}) {
 			if (parsed.k === KIND_REQUEST) handleInboundRequest(parsed);
 			else if (parsed.k === KIND_REPLY) handleInboundReply(parsed);
 		});
-		subscriberReady = sub.subscribe(channel).then(() => { subscribeFailing = false; }, (err) => {
+		subscriberReady = sub.subscribe(channel).then(() => {
+			if (destroyed || subscriber !== sub) return;
+			subscribeFailing = false;
+			listening = true;
+			if (heartbeatTimer) void refreshPresence();
+		}, (err) => {
 			// Failed subscribe: tear down so the next broadcast re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
 			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
@@ -467,9 +475,12 @@ export function createTopicBroadcast(client, options = {}) {
 
 			pending.set(ref, { collect, finish: () => finish('complete') });
 			cancelPublish = publish(encodedRequest, deadline, encodeRequest);
-			// send() waits on the same subscription. An unlisted peer cannot
-			// respond until the publish has been submitted.
-			Promise.all([liveInstances(), subscriberReady]).then(([live]) => {
+			// Discover alongside send(). A peer may have started listening
+			// while this instance was waiting for its own SUBSCRIBE.
+			Promise.resolve(subscriberReady).then(() => {
+				if (finished || monotonicNow() >= deadline) return [];
+				return liveInstances();
+			}).then(live => {
 				if (finished) return;
 				if (monotonicNow() >= deadline) return finish('timeout');
 				remaining = new Set(live.filter(id => id !== instanceId));

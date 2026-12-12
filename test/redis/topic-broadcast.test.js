@@ -179,6 +179,35 @@ describe('redis topic-broadcast coordinator', () => {
 			expect(await result).toEqual([]);
 		});
 
+		it('advertises only subscribed peers and discovers them when the origin can send', async () => {
+			const key = client.key('{topic-broadcast}:instances');
+			const duplicate = client.duplicate.bind(client);
+			const originReady = Promise.withResolvers(), peerReady = Promise.withResolvers();
+			const gates = [originReady, peerReady];
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				const subscribe = sub.subscribe.bind(sub);
+				const gate = gates.shift();
+				sub.subscribe = async (...channels) => { await gate.promise; return subscribe(...channels); };
+				return sub;
+			};
+			const origin = make({ heartbeat: 40 }), peer = make({ heartbeat: 40 });
+			origin.onRequest(serve(['local']));
+			peer.onRequest(async () => {
+				await new Promise(resolve => setTimeout(resolve, 100));
+				return ['peer'];
+			});
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 500 });
+			await vi.advanceTimersByTimeAsync(60); // Even a periodic refresh must wait.
+			expect.soft(await client.redis.zrange(key, 0, -1)).toEqual([]);
+			peerReady.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			expect.soft(await client.redis.zrange(key, 0, -1)).toEqual([peer.instanceId]);
+			originReady.resolve();
+			await vi.advanceTimersByTimeAsync(150);
+			expect(await result).toEqual(['local', 'peer']);
+		});
+
 		it('gives an unlisted peer a discovery window after delayed subscription', async () => {
 			const peer = make();
 			peer.onRequest(serve(['peer']));
