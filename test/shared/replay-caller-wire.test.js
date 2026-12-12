@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
@@ -16,16 +16,21 @@ const cleanup = [];
 afterEach(async () => { for (const stop of cleanup.splice(0).reverse()) await stop(); });
 
 describe.skipIf(!native)('caller-numbered publications on a real adapter socket', () => {
+	// Load the adapter once so the first store has the same wire deadline as the others.
+	let createTestServer, connect;
+	beforeAll(async () => {
+		({ createTestServer } = await import(/* @vite-ignore */ testing));
+		vi.stubGlobal('WebSocket', WebSocket);
+		({ connect } = await import(/* @vite-ignore */ client));
+	});
+	afterAll(() => vi.unstubAllGlobals());
+
 	for (const [label, create] of [
 		['sorted set', () => redisReplay(mockRedisClient(), { size: 5 })],
 		['stream', () => redisReplay(mockRedisClient(), { storage: 'stream', size: 5 })],
 		['postgres', () => pgReplay(mockPgClient(), { size: 5, cleanupInterval: 0 })]
 	]) {
 		it(label + ' delivers sparse caller numbers and the generation of each write', async () => {
-			const { createTestServer } = await import(/* @vite-ignore */ testing);
-			vi.stubGlobal('WebSocket', WebSocket);
-			cleanup.push(() => vi.unstubAllGlobals());
-			const { connect } = await import(/* @vite-ignore */ client);
 			const server = await createTestServer();
 			cleanup.push(() => server.close());
 			const store = create();
