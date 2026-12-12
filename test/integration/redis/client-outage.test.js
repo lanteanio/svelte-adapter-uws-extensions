@@ -246,10 +246,14 @@ it('retires a timed-out WAIT without replaying it on reconnect', async () => {
 
 it.each([false, true])('does not resend a timed-out applied write (already reconnecting: %s)', async reconnecting => {
 	const key = 'inttest-outage:ambiguous-write';
-	const fixture = await proxyClient({ commandTimeout: 150, socketTimeout: undefined, retryStrategy: () => 300 }, key);
+	const fixture = await proxyClient({ commandTimeout: 1000, socketTimeout: undefined, retryStrategy: () => 300 }, key);
 	const { client, admin, gate } = fixture;
 	try {
 		await admin.redis.del(key); await client.redis.ping();
+		// Only the write with a suppressed reply needs to expire before
+		// reconnect. Allow normal round trips for setup and recovery PINGs.
+		const normalTimeout = client.redis.options.commandTimeout;
+		client.redis.options.commandTimeout = 150;
 		gate.inbound = true;
 		let retired = false;
 		const closed = new Promise(resolve => client.redis.once('close', () => { retired = true; resolve(); }));
@@ -257,6 +261,7 @@ it.each([false, true])('does not resend a timed-out applied write (already recon
 		await vi.waitFor(async () => expect(await admin.redis.get(key)).toBe('1'));
 		if (reconnecting) { client.redis.stream.destroy(); await closed; }
 		expect(await result).toMatchObject(reconnecting ? { name: 'ConnectionError' } : { code: 'OPERATION_TIMEOUT', ms: 150 });
+		client.redis.options.commandTimeout = normalTimeout;
 		await vi.waitFor(() => expect(retired).toBe(true), { timeout: 500 });
 		gate.inbound = false;
 		await closed; await ready(client.redis);
