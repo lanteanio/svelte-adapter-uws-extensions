@@ -171,6 +171,23 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		}
 	});
 
+	it('projects ordinary publication data once for local and Redis delivery', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {} });
+		const { b, busA, close } = await pair('single-projection:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		let reads = 0;
+		try {
+			const wrapped = busA.wrap(platform);
+			wrapped.publish('chat', 'one', { get value() { return ++reads; } });
+			await until(() => b.published.length === 1);
+			expect(reads).toBe(1);
+			expect(b.published[0].data).toEqual({ value: 1 });
+		} finally { await close(); await server.close(); }
+	});
+
 	it.each(['publish', 'publishWire'])('keeps a committed %s relay when its caller callback throws', async lane => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });

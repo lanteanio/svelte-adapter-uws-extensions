@@ -747,7 +747,7 @@ describe('redis sharded bus', () => {
 				}
 			};
 			const wrapped = busA.wrap(platformA);
-			wrapped.publish('chat', 'msg', data);
+			wrapped.publish('chat', 'msg', { toJSON() { return value + (++relayReads); } });
 			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data }]);
 			await settle();
 

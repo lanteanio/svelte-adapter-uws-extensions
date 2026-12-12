@@ -1,28 +1,37 @@
 const receiptInputs = new WeakMap();
 
 export function originalReceiptData(data) {
-	return receiptInputs.get(data) ?? data;
+	return receiptInputs.get(data)?.original ?? data;
 }
 
-// The adapter first serializes plain publications after admission (or when
-// deferring inside delivery authorization). Memoize the JSON projection at
-// that same point, so refusal does not execute application serialization.
+// Preserve the first JSON projection. The platform may evaluate it before
+// reporting a commit, or the relay may need it first on a deferred publish.
 export function receiptData(data) {
 	if (data === null || typeof data !== 'object') return data;
-	let captured = false;
+	const entry = { original: data, captured: false, json: undefined };
 	let value;
 	const body = {
 		toJSON() {
-			if (!captured) {
-				const json = JSON.stringify(data);
-				value = json === undefined ? undefined : JSON.parse(json);
-				captured = true;
-			}
+			const json = capture(entry);
+			if (json !== undefined && value === undefined) value = JSON.parse(json);
 			return value;
 		}
 	};
-	receiptInputs.set(body, data);
+	receiptInputs.set(body, entry);
 	return body;
+}
+
+function capture(entry) {
+	if (!entry.captured) {
+		entry.json = JSON.stringify(entry.original);
+		entry.captured = true;
+	}
+	return entry.json;
+}
+
+export function receiptJson(data) {
+	const entry = receiptInputs.get(data);
+	return entry ? capture(entry) : undefined;
 }
 
 // Testing recorders expose the logical JSON payload that was serialized.

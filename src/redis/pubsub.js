@@ -1042,6 +1042,7 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, options, traceContext);
 					}
+					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
 					return scheduled && event === GAP_EVENT ? true : result;
@@ -1118,13 +1119,13 @@ export function createPubSubBus(client, options = {}) {
 			const batchUntraced = (messages, options) => {
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
-						m => scheduleRelay(JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic));
+						m => scheduleRelay(stringifyRelayEnvelope(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic));
 				}
 				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
 				for (let i = 0; i < messages.length; i++) {
 					const m = messages[i];
 					if (!m.options || m.options.relay !== false) {
-						scheduleRelay(JSON.stringify(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic);
+						scheduleRelay(stringifyRelayEnvelope(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic);
 					}
 				}
 				return results;
@@ -1191,6 +1192,7 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, options, null);
 					}
+					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 
 					// Carry the de-herd window across the cluster so subscribers on
@@ -1211,7 +1213,7 @@ export function createPubSubBus(client, options = {}) {
 					if (s !== undefined) /** @type {any} */ (env).s = s;
 					if (s !== false && options?.epoch != null) /** @type {any} */ (env).epoch = options.epoch;
 					if (typeof options?.compress === 'boolean') /** @type {any} */ (env).compress = options.compress;
-					const scheduled = scheduleRelay(JSON.stringify(env), 1, topic);
+					const scheduled = scheduleRelay(stringifyRelayEnvelope(env), 1, topic);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
 					return scheduled && event === GAP_EVENT ? true : result;
 				},

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis bus single JSON publications now reuse the application value serialized for the local adapter when building the remote envelope. An accessor or toJSON method that returns a different value on each call can no longer make peers observe different values.
 - Redis sessions, locks, leader election, clocks and publish-rate broadcasts now check the shared circuit breaker before reporting outcomes. A broken circuit or a probe held by another caller prevents new commands. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.
 - Redis presence reports RATE_LIMITED when the roster observer limit is reached and keeps topic and user keys containing delimiters distinct. Cursor relay drops report invalid_raw for a rejected frame and queue_overflow for a full queue.
 - Redis dead-letter readiness rebuilds page indexes when restored ids match stale entries. It refreshes known byte charges and invalidates cursors from the previous collection. Page and topic count reads stay bounded during preparation.

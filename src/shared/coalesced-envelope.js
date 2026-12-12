@@ -1,3 +1,4 @@
+import { receiptJson } from './receipt-data.js';
 import { assertEnvelopeName } from './frame-topic.js';
 
 /**
@@ -26,6 +27,10 @@ export function prepareCoalescedEnvelope(instanceId, topic, event, data, coalesc
  * @param {string | undefined} [dataJson]
  */
 export function stringifyRelayEnvelope(env, dataJson) {
+	if (dataJson === undefined && env.data !== null && typeof env.data === 'object') {
+		dataJson = receiptJson(env.data);
+		if (dataJson !== undefined) env = { ...env, data: undefined };
+	}
 	const json = JSON.stringify(env);
 	return dataJson === undefined ? json : json.slice(0, -1) + ',"data":' + dataJson + '}';
 }
