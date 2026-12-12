@@ -13,6 +13,8 @@ and omit the `size()` method; distributed locks use expiring leases and omit
 `held`, `size`, and `clear`. Check each extension's API and failure behavior
 before replacing an in-memory primitive.
 
+Browse the [documentation by task](./docs/README.md) or start with these common questions.
+
 <!-- documentation-paths:start -->
 | Need | Type | Route | Owner |
 | --- | --- | --- | --- |
