@@ -1076,7 +1076,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		consequence: 'Commands on this client fail or queue until the connection is restored; modules report their own failures on top of this one.',
 		automaticRecovery: REDIS_RECONNECTS,
 		nextAction: 'Check Redis reachability and credentials; the error attribute carries the redacted cause.',
-		sources: ['src/redis/index.js'], anchor: 'extensions-err-redis-client'
+		sources: ['src/shared/redis-connection.js'], anchor: 'extensions-err-redis-client'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_RESUBSCRIBE,
@@ -1226,7 +1226,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		consequence: 'The socket closes and waiting commands reject with ConnectionError before being sent.',
 		automaticRecovery: 'Each new socket authenticates before sending further commands. The diagnostic is emitted once per connection failure streak.',
 		nextAction: 'Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the client configuration.',
-		sources: ['src/redis/index.js'], anchor: 'extensions-err-redis-auth-passwordless-default'
+		sources: ['src/shared/redis-connection.js'], anchor: 'extensions-err-redis-auth-passwordless-default'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_CONNECTION,

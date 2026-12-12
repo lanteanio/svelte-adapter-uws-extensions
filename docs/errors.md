@@ -1356,7 +1356,7 @@ the stable ID tag on the line):
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
 - **Next action:** Check Redis reachability and credentials; the error attribute carries the redacted cause.
 - **Runtime help:** `docs/errors.md#extensions-err-redis-client`
-- **Runtime sources:** [src/redis/index.js](../src/redis/index.js)
+- **Runtime sources:** [src/shared/redis-connection.js](../src/shared/redis-connection.js)
 
 <a id="extensions-err-redis-resubscribe"></a>
 ## `EXTENSIONS-ERR-REDIS-RESUBSCRIBE`
@@ -1536,7 +1536,7 @@ the stable ID tag on the line):
 - **Automatic recovery:** Each new socket authenticates before sending further commands. The diagnostic is emitted once per connection failure streak.
 - **Next action:** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the client configuration.
 - **Runtime help:** `docs/errors.md#extensions-err-redis-auth-passwordless-default`
-- **Runtime sources:** [src/redis/index.js](../src/redis/index.js)
+- **Runtime sources:** [src/shared/redis-connection.js](../src/shared/redis-connection.js)
 
 <a id="extensions-err-postgres-notify-connection"></a>
 ## `EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION`

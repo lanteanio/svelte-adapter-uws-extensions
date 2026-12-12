@@ -2,6 +2,9 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
 import Redis from 'ioredis';
 import { describe, it, expect, vi } from 'vitest';
+import { createRedisClient } from '../../src/redis/index.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
 import { renewCoverageWithoutGT } from '../../src/shared/redis-coverage.js';
 import { keySlot } from '../../src/shared/cluster.js';
 
@@ -89,6 +92,44 @@ describe('coverage renewal without conditional expiry', () => {
 		await f.run();
 		expect(owner.duplicate).toHaveBeenCalledWith(expect.objectContaining({ keyPrefix: 'wire:' }));
 		expect(f.client.duplicate).not.toHaveBeenCalled();
+	});
+
+	it.each(['standalone', 'Cluster'])('sends nothing behind refused AUTH on the private %s connection', async mode => {
+		const wire = [];
+		const server = createServer(socket => {
+			socket.on('error', () => {});
+			socket.on('data', chunk => {
+				wire.push(chunk);
+				socket.write('-WRONGPASS authentication refused\r\n');
+			});
+		});
+		await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+		const port = server.address().port;
+		const url = 'redis://127.0.0.1:' + port;
+		const options = { lazyConnect: true, password: 'private-test', protocol: 2 };
+		const master = new Redis(url, options);
+		const client = mode === 'standalone'
+			? createRedisClient({ url, options, autoShutdown: false })
+			: { redis: {
+				slots: { [keySlot('coverage')]: ['127.0.0.1:' + port] },
+				nodes: () => [master]
+			} };
+		const sink = captureRegistered();
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await expect(renewCoverageWithoutGT(client, 'coverage', 'value', 100)).rejects.toThrow();
+			await new Promise(resolve => server.close(resolve));
+			expect(Buffer.concat(wire).toString().toLowerCase()).toBe('*2\r\n$4\r\nauth\r\n$12\r\nprivate-test\r\n');
+			expect(sink.ids()).toContain(EXTENSIONS_ERROR_IDS.REDIS_CLIENT);
+			expect(JSON.stringify(sink.records)).not.toContain('private-test');
+			expect(log).not.toHaveBeenCalled();
+		} finally {
+			sink.stop();
+			log.mockRestore();
+			master.disconnect();
+			client.redis.disconnect?.();
+			if (server.listening) await new Promise(resolve => server.close(resolve));
+		}
 	});
 
 	it('fails closed when the Cluster slot owner is unavailable', async () => {

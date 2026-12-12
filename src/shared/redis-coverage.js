@@ -1,4 +1,5 @@
 import { isCluster, keySlot, firstCommandError } from './cluster.js';
+import { guardRedisConnection, reportRedisErrors } from './redis-connection.js';
 import { setTimer, clearTimer } from './runtime.js';
 
 const MAX_ATTEMPTS = 8;
@@ -28,7 +29,8 @@ export async function renewCoverageWithoutGT(client, key, value, ttl) {
 	if (isCluster(redis)) options.keyPrefix = redis.options?.keyPrefix || '';
 	const connection = node === redis ? client.duplicate(options) : node.duplicate(options);
 	const stop = () => { connection.disconnect(); };
-	connection.on('error', () => { /* command promises report failures */ });
+	guardRedisConnection(connection, true);
+	reportRedisErrors(connection);
 	redis.on?.('end', stop);
 	let connecting;
 	try {
