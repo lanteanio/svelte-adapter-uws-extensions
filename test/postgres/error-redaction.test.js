@@ -193,7 +193,10 @@ describe('nested and structural redaction', () => {
 		expect(Object.keys(err)).not.toContain('stack');
 		expect(Object.keys(err)).not.toContain('message');
 		expect(JSON.stringify(err)).not.toContain('at ');
-		expect(err.code).toBe('08006');
+		expect(err.code).toBe('CONNECTION_FAILED');
+		expect(err.cause.code).toBe('08006');
+		expect(Object.keys(err.cause)).not.toContain('message');
+		expect(Object.keys(err.cause)).not.toContain('stack');
 	});
 
 	it('survives a property whose getter throws', async () => {

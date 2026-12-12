@@ -10,8 +10,8 @@ Values in angle brackets vary at runtime. A remote handler can supply any messag
 
 | Code | Class and message prefix | Produced by | Meaning |
 | --- | --- | --- | --- |
-| `CONNECTION_FAILED` | `ConnectionError: redis:` or `ConnectionError: postgres:` | Redis and PostgreSQL client connection wrappers | The connection could not be established. |
-| `OPERATION_TIMEOUT` | `TimeoutError: redis: command timed out after` or `TimeoutError: postgres tasks: worker queue timed out after` or `<service>: <operation> timed out after` | Redis and PostgreSQL client timeout wrappers | The operation did not complete before its deadline. |
+| `CONNECTION_FAILED` | `ConnectionError: redis:` or `ConnectionError: postgres:` | Redis and PostgreSQL client connection wrappers | The connection failed or closed, or Redis exhausted its retries or queue capacity. Check the redacted driver cause when present. |
+| `OPERATION_TIMEOUT` | `TimeoutError: redis: command timed out after` or `TimeoutError: postgres tasks: worker queue timed out after` or `<service>: <operation> timed out after` | Redis and PostgreSQL client timeout wrappers | A client deadline or PostgreSQL statement timeout expired. A write may have taken effect. The driver failure is available as `cause` when the driver reported the timeout. |
 | `CIRCUIT_BROKEN` | `CircuitBrokenError: circuit breaker is open - backend unavailable` or `registry: the circuit breaker refused the erasure` | Circuit breaker | The breaker refused the operation while open. |
 | `REPLICATION_TIMEOUT` | `ReplicationTimeoutError: replication timed out:` | Redis replay | Fewer replicas acknowledged than required. The primary may already hold the write. |
 | `REDIS_REPLICATION_CAPACITY` | `RangeError: redis: replicated write capacity exceeded` | Replicated Redis writes | The writer reached its outstanding work or byte limit. Reduce concurrency or payload size and retry with backoff. |

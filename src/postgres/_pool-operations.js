@@ -84,7 +84,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* foreign signal cleanup */ } }
 			inFlight--;
 			active?.dec(operationLabels[operation].active);
-			const timeout = isTimeout(error);
+			const timeout = isPgTimeout(error);
 			if (timeout) timeouts?.inc(operationLabels[operation].active);
 			duration?.observe(operationLabels[operation][timeout ? 'timeout' : rejectedOperation ? 'error' : 'ok'], Math.max(0, monotonicNow() - started) / 1000);
 		}
@@ -142,12 +142,14 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 	};
 }
 
-function isTimeout(error) {
+export function isPgTimeout(error) {
 	try {
-		return error?.message === 'Query read timeout'
+		if (error?.code === '57014') return /statement timeout/.test(error.message);
+		if (error?.code) return error.code === 'OPERATION_TIMEOUT' || error.code === 'ETIMEDOUT';
+		return error?.message === 'timeout expired'
+			|| error?.message === 'Query read timeout'
 			|| error?.message === 'timeout exceeded when trying to connect'
-			|| error?.message === 'Connection terminated due to connection timeout'
-			|| (error?.code === '57014' && /statement timeout/.test(error.message));
+			|| error?.message === 'Connection terminated due to connection timeout';
 	} catch { return false; }
 }
 

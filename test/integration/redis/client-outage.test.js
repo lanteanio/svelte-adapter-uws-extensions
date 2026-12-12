@@ -269,7 +269,9 @@ it.each(['reset', 'socket deadline'])('does not resend an applied write after %s
 		const result = client.redis.incr(key).catch(error => error);
 		await vi.waitFor(async () => expect(await admin.redis.get(key)).toBe('1'));
 		if (cause === 'reset') client.redis.stream.destroy();
-		expect(await result).toMatchObject({ name: 'ConnectionError' });
+		expect(await result).toMatchObject(cause === 'reset'
+			? { name: 'ConnectionError', code: 'CONNECTION_FAILED' }
+			: { name: 'TimeoutError', code: 'OPERATION_TIMEOUT', ms: 100, cause: expect.any(Error) });
 		client.redis.options.socketTimeout = normalTimeout;
 		gate.inbound = false;
 		await ready(client.redis);

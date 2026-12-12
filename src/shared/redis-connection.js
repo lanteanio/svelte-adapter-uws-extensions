@@ -1,5 +1,5 @@
 import Redis from 'ioredis';
-import { ConnectionError, TimeoutError } from './errors.js';
+import { ConnectionError, TimeoutError, isNetworkFailure } from './errors.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
 import { monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -262,6 +262,56 @@ function trackHandshake(redis, startQueuedDeadline) {
 	return { has(command) { return own.has(command); } };
 }
 
+// ioredis fails an entire queue when retries run out. Translate that
+// failure once, before command callbacks and pipeline result tuples split.
+function redisFailure(redis, error) {
+	if (error?.name === 'MaxRetriesPerRequestError') {
+		return new ConnectionError('redis', 'connection retries exhausted', withoutCommandData(error));
+	}
+	if (isNetworkFailure(error?.code)) {
+		return new ConnectionError('redis', 'connection failed', withoutCommandData(error));
+	}
+	if (error?.code === 'ETIMEDOUT') {
+		return new TimeoutError('redis', 'connection', redis.options.connectTimeout, withoutCommandData(error));
+	}
+	if (error?.code || error?.name === 'ReplyError') return error;
+	if (error?.message === 'Command timed out') {
+		return new TimeoutError('redis', 'command', redis.options.commandTimeout, withoutCommandData(error));
+	}
+	if (error?.message === 'Connection is closed.' ||
+		error?.message === "Stream isn't writeable and enableOfflineQueue options is false") {
+		return socketDeadline(redis) ?? new ConnectionError('redis', 'connection closed', withoutCommandData(error));
+	}
+	return error;
+}
+
+function socketDeadline(redis) {
+	const cause = redis.stream?.errored;
+	if (cause?.message?.startsWith('Socket timeout. Expecting data,')) {
+		return new TimeoutError('redis', 'socket', redis.options.socketTimeout, withoutCommandData(cause));
+	}
+	if (cause?.code === 'ETIMEDOUT') {
+		return new TimeoutError('redis', 'connection', redis.options.connectTimeout, withoutCommandData(cause));
+	}
+}
+
+function classifyConnectionFailures(redis) {
+	const flush = redis.flushQueue;
+	if (typeof flush === 'function') redis.flushQueue = function (error, options) {
+		return flush.call(this, redisFailure(this, error), options);
+	};
+	const connect = redis.connect;
+	if (typeof connect === 'function') redis.connect = function (callback) {
+		const cb = typeof callback === 'function'
+			? (error, ...args) => callback(error ? redisFailure(this, error) : error, ...args)
+			: undefined;
+		const promise = connect.call(this, cb).catch(error => { throw redisFailure(this, error); });
+		// Native callback callers may ignore the returned promise.
+		if (cb) promise.catch(() => {});
+		return promise;
+	};
+}
+
 // ioredis rejects timed-out commands without removing them from its offline
 // queue. Unsent pipelines must be cancelled as a whole: ioredis only writes
 // their buffered bytes after every member has passed through sendCommand.
@@ -328,7 +378,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 	redis.on('close', () => {
 		const wasReady = connectionReady;
 		connectionReady = false;
-		const error = new ConnectionError('redis', 'connection closed before the command reply; execution is uncertain');
+		const error = socketDeadline(redis) ?? new ConnectionError('redis', 'connection closed before the command reply; execution is uncertain', withoutCommandData(redis.stream?.errored));
 		if (!wasReady) {
 			const queue = redis.commandQueue;
 			for (let i = queue.length - 1; i >= 0; i--) {
@@ -394,9 +444,17 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		prepareDeadline(command);
 		command.setTimeout(redis.options.commandTimeout); // determinism-allow: ioredis Command.prototype.setTimeout deadline hook
 	}
+	const classified = new WeakSet();
 	function sendTimed(command, stream) {
+		// Direct send refusals and native fallback deadlines bypass flushQueue.
+		// Leave ordinary ready commands on the allocation-free path.
+		if ((!sharedDeadlines || this.status !== 'ready' || !this.stream?.writable) && !classified.has(command)) {
+			classified.add(command);
+			const reject = command.reject;
+			command.reject = error => reject.call(command, redisFailure(redis, error));
+		}
 		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {
-			if (error?.message === 'Command timed out' && wasSent(command)) retireConnection(error);
+			if (error?.code === 'OPERATION_TIMEOUT' && wasSent(command)) retireConnection(error);
 		});
 		return send.call(this, command, stream);
 	}
@@ -445,7 +503,10 @@ export function guardRedisConnection(redis, keepOfflineQueue) {
 	if (guarded.has(redis)) return;
 	keepCommandDataOutOfErrors(redis);
 	boundOfflineQueue(redis, keepOfflineQueue);
-	if (typeof redis.sendCommand === 'function') endOnDisconnectBetweenAttempts(redis);
+	if (typeof redis.sendCommand === 'function') {
+		classifyConnectionFailures(redis);
+		endOnDisconnectBetweenAttempts(redis);
+	}
 	guarded.add(redis);
 }
 

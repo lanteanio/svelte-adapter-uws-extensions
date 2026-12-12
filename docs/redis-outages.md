@@ -52,10 +52,11 @@ Prefer `commandTimeout <= socketTimeout` so normal deadline failures carry the
 command's `TimeoutError`. Explicit `autoResendUnfulfilledCommands: true` restores
 ioredis replay behavior and can repeat writes whose reply was lost.
 
-Failures reject the calling promise through the existing ioredis errors,
-extensions `TimeoutError` for shared command deadlines, or `ConnectionError` for
-queue-cap admission. Deadline errors expose `code: 'OPERATION_TIMEOUT'`,
-`service: 'redis'` and the configured deadline as `ms`. This gives a configured breaker and
+Connection failures, exhausted retries and queue capacity refusals reject with
+`ConnectionError` (`CONNECTION_FAILED`). Command and socket deadlines reject with
+`TimeoutError` (`OPERATION_TIMEOUT`), `service: 'redis'` and the deadline as `ms`.
+Driver failures are available as a redacted `cause`. Redis command replies such as
+`WRONGTYPE` keep their ioredis error. This gives a configured breaker and
 `localFloorOnStorageFailure` rate limiter a failure to handle. The floor remains
 an explicit application choice; its allowance is per process. Store durable work
 in the task or outbox store instead of using an offline connection queue as a

@@ -981,6 +981,12 @@ versions/checksums. Await this gate before serving traffic.
 
 ## 3. Fails on a call that used to succeed
 
+### Database error codes
+
+Redis and PostgreSQL operations report terminal connection failures as `CONNECTION_FAILED` and deadlines as `OPERATION_TIMEOUT`. If you matched a driver's error name, message or SQLSTATE for these failures, branch on the wrapper's `code` and inspect `error.cause` for the redacted driver failure. A PostgreSQL statement timeout moves SQLSTATE `57014` to the cause. An explicit cancellation keeps `57014` on the original error. Caller-provided abort signals still reject with the caller's reason.
+
+Missing connection settings and invalid connection URLs no longer produce `CONNECTION_FAILED`. Correct the configuration before starting the service. When an operation loses its reply, check the outcome before retrying a write.
+
 ### WebSocket arguments
 
 TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.

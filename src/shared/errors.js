@@ -33,6 +33,15 @@ export class ConnectionError extends Error {
 	}
 }
 
+const NETWORK_FAILURES = new Set([
+	'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED',
+	'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETDOWN'
+]);
+
+export function isNetworkFailure(code) {
+	return NETWORK_FAILURES.has(code);
+}
+
 /**
  * Thrown when an operation times out.
  */
@@ -40,14 +49,16 @@ export class TimeoutError extends Error {
 	/**
 	 * @param {string} service
 	 * @param {string} operation
-	 * @param {number} ms
+	 * @param {number | undefined} ms - Some drivers report only which deadline expired.
+	 * @param {Error} [cause]
 	 */
-	constructor(service, operation, ms) {
-		super(`${service}: ${operation} timed out after ${ms}ms`);
+	constructor(service, operation, ms, cause) {
+		super(`${service}: ${operation} timed out` + (ms === undefined ? '' : ` after ${ms}ms`));
 		this.name = 'TimeoutError';
 		this.code = 'OPERATION_TIMEOUT';
 		this.service = service;
-		this.ms = ms;
+		if (ms !== undefined) this.ms = ms;
+		if (cause) this.cause = cause;
 	}
 }
 

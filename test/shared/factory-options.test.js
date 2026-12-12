@@ -1031,7 +1031,8 @@ describe('a refused credential option names the kind of value, never the value',
 		const canary = 'canary-pw-7713';
 		const url = `redis://app:${canary}${char}rest@cache.internal:6379`;
 		const { thrown, text } = refusal(() => createRedisClient({ url, autoShutdown: false, options: { lazyConnect: true } }));
-		expect(thrown.name).toBe('ConnectionError');
+		expect(thrown).toBeInstanceOf(TypeError);
+		expect(thrown.code).toBeUndefined();
 		expect(thrown.message).toBe('redis: failed to create client (ERR_INVALID_URL); the url is not shown because it can carry a credential');
 		// The parser's error carries the whole string as `input`; only its name and code remain.
 		expect(thrown.cause.name).toBe('TypeError');

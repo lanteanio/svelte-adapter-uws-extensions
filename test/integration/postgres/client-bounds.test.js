@@ -50,18 +50,25 @@ describe('PostgreSQL pool bounds against the real driver', () => {
 
 	it('limits queued work and expires checkout waits behind a held connection', async () => {
 		const metrics = createMetrics();
-		const client = create({ maxInFlight: 2, metrics, options: { max: 1, connectionTimeoutMillis: 100 } });
+		const client = create({ maxInFlight: 2, metrics, options: { max: 1 } });
 		const lease = await client.connect();
+		// pg-pool shares this limit between fresh connections and queued
+		// checkouts. Bound only the waiters behind the acquired lease.
+		const startupTimeout = client.pool.options.connectionTimeoutMillis;
+		client.pool.options.connectionTimeoutMillis = 100;
 		try {
 			const first = client.query('SELECT 1').catch((error) => error);
 			const second = client.connect().catch((error) => error);
 			await expect(client.query('SELECT 2')).rejects.toHaveProperty('code', 'PG_CAPACITY_EXCEEDED');
 			expect(client.pool.waitingCount).toBe(2);
 			expect(metrics.serialize()).toContain('postgres_pool_waiters 2');
-			for (const result of await Promise.all([first, second])) expect(result.message).toBe('timeout exceeded when trying to connect');
+			for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { message: 'timeout exceeded when trying to connect' } });
 			expect(client.pool.waitingCount).toBe(0);
 			expect(metrics.serialize()).toContain('postgres_operation_timeouts_total{operation="connect"} 1');
-		} finally { lease.release(); }
+		} finally {
+			client.pool.options.connectionTimeoutMillis = startupTimeout;
+			lease.release();
+		}
 		await expect(client.query({ text: 'SELECT $1::int AS value', values: [42] })).resolves.toMatchObject({ rows: [{ value: 42 }] });
 	});
 
@@ -70,7 +77,7 @@ describe('PostgreSQL pool bounds against the real driver', () => {
 		const client = create({ maxInFlight: 1, metrics, options: { max: 1, statement_timeout: 60, query_timeout: 2000 } });
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		try {
-			await expect(withBreaker(breaker, () => client.query('SELECT pg_sleep(1)'))).rejects.toMatchObject({ code: '57014' });
+			await expect(withBreaker(breaker, () => client.query('SELECT pg_sleep(1)'))).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { code: '57014' } });
 			expect(breaker.state).toBe('broken');
 			expect(metrics.serialize()).toContain('postgres_operation_timeouts_total{operation="query"} 1');
 			await expect(client.query('SELECT 1')).resolves.toHaveProperty('rowCount', 1);
@@ -79,7 +86,7 @@ describe('PostgreSQL pool bounds against the real driver', () => {
 
 	it('bounds client query reads with the server deadline disabled', async () => {
 		const client = create({ maxInFlight: 1, options: { max: 1, query_timeout: 60, statement_timeout: 0 } });
-		await expect(client.query('SELECT pg_sleep(1)')).rejects.toThrow('Query read timeout');
+		await expect(client.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { message: 'Query read timeout' } });
 		await expect(client.query('SELECT 1')).resolves.toHaveProperty('rowCount', 1);
 	});
 

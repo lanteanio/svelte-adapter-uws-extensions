@@ -235,7 +235,7 @@ describe('PostgreSQL schema contracts', () => {
 			const started = performance.now();
 			// The driver's final poll deadline can win the race with the explicit
 			// advisory deadline. Both must bound the wait and release the checkout.
-			await expect(migrate(client, { store: 'jobs' })).rejects.toThrow(/advisory lock deadline exceeded|Query read timeout/);
+			await expect(migrate(client, { store: 'jobs' })).rejects.toThrow(/advisory lock deadline exceeded|query timed out/);
 			expect(performance.now() - started).toBeLessThan(10000);
 		} finally { holder.release(true); }
 		await migrate(client, { store: 'jobs' });

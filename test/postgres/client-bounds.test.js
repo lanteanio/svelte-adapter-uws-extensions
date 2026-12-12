@@ -1,6 +1,8 @@
+import { createServer } from 'node:net';
 import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
+import { ConnectionError, TimeoutError } from '../../src/shared/errors.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { createCircuitBreaker, withBreaker } from '../../src/shared/breaker.js';
@@ -22,6 +24,65 @@ function owned(options = {}) {
 afterEach(async () => { resetRuntimeEnv(); await Promise.all(clients.splice(0).map((client) => client.end())); });
 
 describe('PostgreSQL pool admission and deadlines', () => {
+	it('refuses permanent configuration errors without an outage code', () => {
+		for (const options of [{}, { pool: {} }, { connectionString: '' }]) {
+			expect(() => createPgClient(options)).toThrow(TypeError);
+		}
+		expect(() => createPgClient({ pool: poolWith(deferred()) }).createClient()).toThrow(TypeError);
+	});
+
+	it('wraps real pool and standalone startup deadlines, including callback mode', async () => {
+		const sockets = new Set();
+		const server = createServer(socket => {
+			sockets.add(socket);
+			socket.on('error', () => {});
+			socket.on('close', () => sockets.delete(socket));
+		});
+		await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+		const client = owned({
+			connectionString: 'postgres://localhost/example',
+			options: { connectionString: 'postgres://127.0.0.1:' + server.address().port + '/example', connectionTimeoutMillis: 100 }
+		});
+		try {
+			const failure = { code: 'OPERATION_TIMEOUT', service: 'postgres', cause: expect.any(Error) };
+			await expect(client.connect()).rejects.toMatchObject(failure);
+			await expect(client.query('SELECT 1')).rejects.toMatchObject(failure);
+			await expect(client.createClient().connect()).rejects.toMatchObject(failure);
+			const err = await new Promise(resolve => client.createClient().connect(resolve));
+			expect(err).toMatchObject(failure);
+		} finally {
+			for (const socket of sockets) socket.destroy();
+			await new Promise(resolve => server.close(resolve));
+		}
+	});
+
+	it.each([false, true])('classifies redacted driver failures with metrics %s and preserves user cancellation', async metrics => {
+		const pool = poolWith(deferred());
+		const client = createPgClient({ pool, metrics: metrics ? createMetrics() : undefined });
+		const error = Object.assign(new Error('lookup postgres://app:secret@db.internal/app'), { code: 'ENOTFOUND' });
+		pool.connect.mockRejectedValueOnce(error);
+		pool.query.mockRejectedValueOnce(error);
+		for (const call of [() => client.connect(), () => client.query('SELECT 1')]) {
+			const failure = await call().catch(reason => reason);
+			expect(failure).toBeInstanceOf(ConnectionError);
+			expect(failure).toMatchObject({ code: 'CONNECTION_FAILED', cause: { code: 'ENOTFOUND' } });
+			expect(failure.cause.message).not.toContain('secret');
+		}
+		for (const timeout of [
+			new Error('Query read timeout'),
+			Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+		]) {
+			pool.query.mockRejectedValueOnce(timeout);
+			const failure = await client.query('SELECT 1').catch(reason => reason);
+			expect(failure).toBeInstanceOf(TimeoutError);
+			expect(failure).toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { message: timeout.message } });
+		}
+		const cancelled = Object.assign(new Error('canceling statement due to user request'), { code: '57014' });
+		pool.query.mockRejectedValueOnce(cancelled);
+		await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: '57014' });
+		await expect(client.check({ timeoutMs: 20 })).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 20 });
+	});
+
 	it('configures finite owned-pool defaults and explicit zero opt-outs', () => {
 		const bounded = owned();
 		expect(bounded.pool.options).toMatchObject({ connectionTimeoutMillis: 10000, query_timeout: 30000, statement_timeout: 30000 });

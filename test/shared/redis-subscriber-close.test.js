@@ -214,7 +214,7 @@ describe('client quit with queued reconnecting connections', () => {
 
 		expect(await within(settled(client.quit()))).toBe('resolved');
 
-		expect(await within(write)).toBe('rejected: Connection is closed.');
+		expect(await within(write)).toBe('rejected: redis: connection closed');
 		await until(() => client.redis.status === 'end');
 		expect(client.redis.offlineQueue.length).toBe(0);
 	});
@@ -229,7 +229,7 @@ describe('client quit with queued reconnecting connections', () => {
 
 		expect(await within(settled(client.quit()))).toBe('resolved');
 
-		expect(await within(write)).toBe('rejected: Connection is closed.');
+		expect(await within(write)).toBe('rejected: redis: connection closed');
 		await until(() => client.redis.status === 'end');
 	});
 

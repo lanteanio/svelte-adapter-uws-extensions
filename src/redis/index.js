@@ -93,10 +93,9 @@ export function createRedisClient(options = {}) {
 		// error carries the whole string as `input`, so the cause keeps only
 		// its name and code.
 		const cause = nameAndCodeOnly(err);
-		throw new ConnectionError(
-			'redis',
-			`failed to create client (${cause.message}); the url is not shown because it can carry a credential`,
-			cause
+		throw new TypeError(
+			`redis: failed to create client (${cause.message}); the url is not shown because it can carry a credential`,
+			{ cause }
 		);
 	}
 

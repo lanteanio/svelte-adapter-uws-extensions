@@ -10,8 +10,8 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
 import { registerPgLifecycle } from './_client-lifecycle.js';
-import { createPoolOperations, stripPreparedName } from './_pool-operations.js';
-import { ConnectionError } from '../shared/errors.js';
+import { createPoolOperations, isPgTimeout, stripPreparedName } from './_pool-operations.js';
+import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -82,15 +82,15 @@ const validateOptions = defineOptions({
  */
 export function createPgClient(opts) {
 	if (!opts) {
-		throw new ConnectionError('postgres', 'connectionString or pool is required');
+		throw new TypeError('postgres: connectionString or pool is required');
 	}
 	opts = validateOptions(opts);
 	const externalPool = opts.pool;
 	if (externalPool === undefined && !opts.connectionString) {
-		throw new ConnectionError('postgres', 'connectionString or pool is required');
+		throw new TypeError('postgres: connectionString or pool is required');
 	}
 	if (externalPool !== undefined && (!externalPool || typeof externalPool !== 'object' || typeof externalPool.query !== 'function')) {
-		throw new ConnectionError('postgres', 'pool must be a pg.Pool instance');
+		throw new TypeError('postgres: pool must be a pg.Pool instance');
 	}
 
 	const ownedPool = externalPool === undefined;
@@ -117,7 +117,7 @@ export function createPgClient(opts) {
 				...poolOptions
 			});
 		} catch (err) {
-			throw new ConnectionError('postgres', 'failed to create pool', err);
+			throw new TypeError('postgres: failed to create pool', { cause: nameAndCodeOnly(err) });
 		}
 		pool.on('error', (err) => {
 			// Idle client errors should not crash the process; pg.Pool handles
@@ -130,7 +130,7 @@ export function createPgClient(opts) {
 		pool = externalPool;
 	}
 
-	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, redactError, preparedStatements);
+	const operations = createPoolOperations(pool, maxInFlight, opts.metrics, postgresFailure, preparedStatements);
 
 	let ended = false;
 	let ending = null;
@@ -190,7 +190,11 @@ export function createPgClient(opts) {
 
 		async check({ timeoutMs = 5000 } = {}) {
 			if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw new TypeError('postgres check: timeoutMs must be a positive timer-sized integer');
-			const result = await operations.query({ text: 'SHOW server_version_num', query_timeout: timeoutMs }, undefined, { signal: AbortSignal.timeout(timeoutMs) });
+			const signal = AbortSignal.timeout(timeoutMs);
+			const result = await operations.query({ text: 'SHOW server_version_num', query_timeout: timeoutMs }, undefined, { signal }).catch(error => {
+				if (signal.aborted && error === signal.reason) throw new TimeoutError('postgres', 'check', timeoutMs, error);
+				throw error;
+			});
 			const version = result.rows[0]?.server_version_num;
 			if (typeof version !== 'string' || !/^\d{5,6}$/.test(version) || Number(version) < 160000) throw new Error('postgres check: PostgreSQL 16 or newer is required');
 			return { serverVersionNum: Number(version) };
@@ -221,10 +225,7 @@ export function createPgClient(opts) {
 		createClient() {
 			if (ended) throw new ConnectionError('postgres', 'client is closing');
 			if (!connectionConfig) {
-				throw new ConnectionError(
-					'postgres',
-					'createClient() requires connectionString - pass it alongside pool when wrapping an external pool'
-				);
+				throw new TypeError('postgres: createClient() requires connectionString - pass it alongside pool when wrapping an external pool');
 			}
 			// pg parses the connection string here, and an older parser's
 			// refusal carries the whole string.
@@ -255,6 +256,10 @@ export function createPgClient(opts) {
 			// LISTEN/NOTIFY runs on a dedicated client, and its connect() is
 			// the DSN-bearing path.
 			client.connect = (...args) => {
+				if (typeof args[0] === 'function') {
+					const callback = args[0];
+					return rawConnect((error, ...values) => callback(error ? postgresFailure(error) : error, ...values));
+				}
 				const out = rawConnect(...args);
 				return out && typeof out.catch === 'function' ? out.catch(redactAndRethrow) : out;
 			};
@@ -335,7 +340,7 @@ function wrapClientQuery(client, preparedStatements = true, pooled = false) {
 			}
 			const last = args[args.length - 1];
 			if (typeof last === 'function') {
-				args[args.length - 1] = (err, res) => last(err ? redactError(err) : err, res);
+				args[args.length - 1] = (err, res) => last(err ? postgresFailure(err) : err, res);
 				return rawQuery(...args);
 			}
 			const out = rawQuery(...args);
@@ -382,6 +387,24 @@ function wrapClientQuery(client, preparedStatements = true, pooled = false) {
 	}
 	state.stripPrepared = !preparedStatements;
 	return client;
+}
+
+// Classify after redaction so no driver data bypasses the guarded copy.
+function postgresFailure(error) {
+	const cause = redactError(error);
+	try {
+		const code = cause?.code;
+		if (code === 'OPERATION_TIMEOUT' || code === 'CONNECTION_FAILED') return cause;
+		if (isPgTimeout(cause)) {
+			const querying = cause.message === 'Query read timeout' || code === '57014';
+			return new TimeoutError('postgres', querying ? 'query' : 'connection', undefined, cause);
+		}
+		if (isNetworkFailure(code) || (typeof code === 'string' && /^(?:08[0-9A-Z]{3}|57P0[123])$/.test(code))
+			|| (!code && (cause?.message === 'Connection terminated unexpectedly' || cause?.message === 'Connection terminated'))) {
+			return new ConnectionError('postgres', 'connection failed', cause);
+		}
+	} catch { /* a foreign pool may reject with an unreadable object */ }
+	return cause;
 }
 
 /**
@@ -694,5 +717,5 @@ function defineCopied(target, key, value, enumerable = false) {
  * @returns {never}
  */
 function redactAndRethrow(err) {
-	throw redactError(err);
+	throw postgresFailure(err);
 }

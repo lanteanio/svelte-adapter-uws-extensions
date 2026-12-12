@@ -222,7 +222,7 @@ export async function migrate(client, options) {
 	};
 	const ddl = (text, index) => query(text).catch(async error => {
 		if (error && typeof error === 'object') {
-			if (error.code === '57014') boundedDdl.add(error);
+			if (error.code === '57014' || (error.code === 'OPERATION_TIMEOUT' && error.cause?.code === '57014')) boundedDdl.add(error);
 			else if (error.code === '55P03' && index) {
 				// indisready is set once the concurrent build has scanned the
 				// table; a lock deadline before that point costs nothing to retry.
@@ -485,6 +485,7 @@ export async function postgresReadiness(client, components = [], { recheck = fal
 
 export function createStoreSchema(client, store, table, automatic) {
 	const retryable = error => !(error && typeof error === 'object' && boundedDdl.has(error)) && (error?.code === 'PG_CAPACITY_EXCEEDED'
+		|| error?.code === 'CONNECTION_FAILED'
 		|| error?.name === 'TimeoutError'
 		|| ['Query read timeout', 'Connection terminated unexpectedly', 'Connection terminated', 'Connection terminated due to connection timeout', 'timeout exceeded when trying to connect'].includes(error?.message)
 		|| /^(08|40|53)/.test(error?.code ?? '')

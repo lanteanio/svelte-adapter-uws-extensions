@@ -9,6 +9,29 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
+it('reports terminal retries, explicit connect failure and offline rejection with the driver cause', async () => {
+	const server = createServer(socket => socket.destroy());
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+	const client = createRedisClient({
+		url: 'redis://127.0.0.1:' + server.address().port,
+		autoShutdown: false,
+		options: { lazyConnect: true, retryStrategy: () => 50, maxRetriesPerRequest: 0 }
+	});
+	const sink = captureRegistered();
+	try {
+		const connect = client.redis.connect().catch(error => error);
+		const queued = client.redis.get('key').catch(error => error);
+		expect(await connect).toMatchObject({ code: 'CONNECTION_FAILED', cause: { message: 'Connection is closed.' } });
+		expect(await queued).toMatchObject({ code: 'CONNECTION_FAILED', cause: { name: 'MaxRetriesPerRequestError' } });
+		client.redis.disconnect();
+		await expect(client.redis.get('key')).rejects.toMatchObject({ code: 'CONNECTION_FAILED', cause: expect.any(Error) });
+	} finally {
+		client.redis.disconnect();
+		sink.stop();
+		await new Promise(resolve => server.close(resolve));
+	}
+});
+
 it.each([
 	'ERR Client sent AUTH, but no password is set',
 	'ERR AUTH <password> called without any password configured for the default user'
@@ -98,7 +121,7 @@ it.each(['missing', 'changed'])('preserves native deadlines when the private com
 		});
 		client = createRedisClient({ url: 'redis://127.0.0.1:' + server.address().port, autoShutdown: false, options: { lazyConnect: true, commandTimeout: 30 } });
 		commandGetter?.mockRestore();
-		await expect(client.redis.set('never', 'applied')).rejects.toThrow('Command timed out');
+		await expect(client.redis.set('never', 'applied')).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', ms: 30, cause: { message: 'Command timed out' } });
 		expect(client.redis.offlineQueue.length).toBe(0);
 	} finally {
 		commandGetter?.mockRestore();

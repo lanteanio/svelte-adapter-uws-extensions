@@ -284,8 +284,9 @@ describe('connection password delimiters', () => {
 			} });
 			for (const operation of [() => client.query('SELECT 1'), () => client.connect()]) {
 				const error = await operation().catch(failure => failure);
-				expect(error.code).toBe('ECONNREFUSED');
-				expect(error.message).toContain('***');
+				expect(error.code).toBe('CONNECTION_FAILED');
+				expect(error.cause.code).toBe('ECONNREFUSED');
+				expect(error.cause.message).toContain('***');
 				expect(inspect(error)).not.toContain('credential');
 				expect(inspect(error)).not.toContain('suffix');
 			}
