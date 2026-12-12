@@ -104,10 +104,10 @@ describe('postgres replay', () => {
 			]);
 		});
 
-		it('returns platform.publish result', async () => {
-			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toBe(false);
+		it('reports recipient status independently of persistence', async () => {
+			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toEqual({ outcome: 'committed', phase: 'complete', persisted: true, broadcasted: false, seq: 1 });
 			platform.subscribers = () => 1;
-			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toBe(true);
+			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toEqual({ outcome: 'committed', phase: 'complete', persisted: true, broadcasted: true, seq: 2 });
 		});
 
 		it('increments the sequence number', async () => {
@@ -1063,7 +1063,7 @@ describe('postgres replay', () => {
 			const origQuery = client.query.bind(client);
 			client.query = async (textOrObj, values) => {
 				const name = typeof textOrObj === 'object' ? textOrObj.name : '';
-				if (name && name.startsWith('replay_publish_')) throw new Error('db down');
+				if (name && name.startsWith('replay_publish_')) throw Object.assign(new Error('query rejected'), { code: '23514', severity: 'ERROR' });
 				return origQuery(textOrObj, values);
 			};
 			const warns = [];
@@ -1079,7 +1079,7 @@ describe('postgres replay', () => {
 			expect(platform.published).toHaveLength(2); // both fell back to local publish
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-pg', error: { name: 'Error', code: null, message: 'db down' } });
+			expect(record.attributes).toEqual({ requestId: 'req-pg', error: { name: 'Error', code: '23514', message: 'query rejected' } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 			r.destroy();

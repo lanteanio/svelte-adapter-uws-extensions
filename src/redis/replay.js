@@ -38,9 +38,9 @@ import { guardBreaker } from '../shared/breaker-admission.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
-import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
-import { replayPublishMethods, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
-export { features } from '../shared/replay-sequence.js';
+import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
+import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
+export { features };
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
 import { serveReplay } from '../shared/replay-gate.js';
@@ -49,7 +49,7 @@ import { eraseReplayUser } from './_replay-maintenance.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
-import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
+import { UNSEQUENCED_DELIVERY } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
@@ -61,7 +61,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
  * @typedef {Object} RedisReplayOptions
  * @property {number} [size=1000] - Max messages per topic
  * @property {number} [ttlSeconds=0] - TTL in seconds for replay keys (0 = no expiry)
- * @property {'replicated'} [durability] - Opt into per-publish replication signalling. Each write goes out with `WAIT minReplicas replicationTimeoutMs` behind it in one pipeline on a connection of the store's own; throws `ReplicationTimeoutError` and skips the local broadcast when fewer than `minReplicas` replicas ack.
+ * @property {'replicated'} [durability] - Opt into per-publish replication signalling. Each write goes out with `WAIT minReplicas replicationTimeoutMs` behind it in one pipeline on a connection of the store's own; reports an indeterminate outcome and skips the local broadcast when fewer than `minReplicas` replicas ack.
  * @property {number} [minReplicas=1] - Minimum replicas that must ack before publish is considered durable. Required when `durability: 'replicated'`.
  * @property {number} [replicationTimeoutMs=1000] - Per-publish replication timeout in milliseconds. `0` disables the Redis WAIT timeout; the replication connection still gives up `replicationTimeoutMs` plus 5000 ms after a write.
  * @property {number} [maxDataBytes=262144] - Positive-integer byte cap on one JSON-encoded payload, shared by sorted-set and stream storage.
@@ -70,7 +70,8 @@ export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
  * @typedef {Object} RedisReplayBuffer
- * @property {(platform: import('#adapter').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<boolean>} publish
+ * @property {typeof features} features - Capabilities of this buffer.
+ * @property {(platform: import('#adapter').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<import('#adapter/plugins/replay').ReplayPublishOutcome>} publish
  * @property {(topic: string) => Promise<number>} seq
  * @property {(topic: string, lastSeenSeq: number) => Promise<{truncated: boolean, missingFrom: number | null}>} gap
  * @property {(topic: string, since: number, epoch?: number | null) => Promise<Array<{seq: number, topic: string, event: string, data: unknown}> | null>} since
@@ -177,8 +178,7 @@ end
 
 return {seqNum, redis.call('get', epochKey) or '0'}
 `;
-const PUBLISH_SCRIPT = `${WRITE_EVENT}${RETAIN_EVENT}`;
-const REPORT_PUBLISH_SCRIPT = `${WRITE_EVENT}
+const PUBLISH_SCRIPT = `${WRITE_EVENT}
 local function maintain()
 ${RETAIN_EVENT}
 end
@@ -423,8 +423,9 @@ export function createReplay(client, options = {}) {
 	}
 
 	const tracker = {
+		get features() { return features; },
 		destroy() { writer?.destroy(); },
-		...replayPublishMethods(async (platform, topic, event, data, options, detailed) => {
+		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);
 			const seqArg = given === undefined ? '' : String(given);
@@ -454,9 +455,9 @@ export function createReplay(client, options = {}) {
 				throw new ReplaySerializationError('publish', new Error(`redis replay: data exceeds maxDataBytes (${maxDataBytes} bytes)`));
 			}
 
+			const publish = replayPublisher(platform);
 			let seq;
 			let reserving = false;
-			const script = detailed ? REPORT_PUBLISH_SCRIPT : PUBLISH_SCRIPT;
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
@@ -465,18 +466,18 @@ export function createReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, script, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, 0, seqArg], wroteSeq);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, 0, seqArg], wroteSeq);
 					seq = replication.reply;
 					if (seq === -1) {
 						reserving = true;
 						await topics.reserve(topic);
 						reserving = false;
-						replication = await writer.run(b, script, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, topics.drawEpoch(), seqArg], wroteSeq);
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [event, payload, maxSize, ttl, topics.drawEpoch(), seqArg], wroteSeq);
 						seq = replication.reply;
 					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalCached(redis, script, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, 0, seqArg)
+						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, 0, seqArg)
 					);
 					if (seq === -1) {
 						reserving = true;
@@ -484,63 +485,43 @@ export function createReplay(client, options = {}) {
 						reserving = false;
 						const epoch = topics.drawEpoch();
 						seq = await withBreaker(b, () =>
-							evalCached(redis, script, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, epoch, seqArg)
+							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), event, payload, maxSize, ttl, epoch, seqArg)
 						);
 					}
 				}
 			} catch (err) {
-				if (detailed) {
-					const rejected = reserving || err?.code === 'CIRCUIT_BROKEN' || err?.code === REPLICATION_CAPACITY;
-					if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
-				} else if (err?.code === REPLICATION_CAPACITY) throw err;
-				if (localFanoutOnStorageFailure) {
-					mStorageFallbacks?.inc(topicLabels(mt(topic)));
-					if (!warnedStorageFallback) {
-						warnedStorageFallback = true;
-						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK, {
-							error: err,
-							// Each key embeds the topic; cut them should the error repeat one.
-							redact: [sk, bk, ek, uk, topic],
-							attributes: platform?.requestId ? { requestId: platform.requestId } : null
-						});
-					}
-					if (detailed) return reportedFanout(platform, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
-					return platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
+				const rejected = reserving || err?.code === 'CIRCUIT_BROKEN' || err?.code === REPLICATION_CAPACITY;
+				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
+				mStorageFallbacks?.inc(topicLabels(mt(topic)));
+				if (!warnedStorageFallback) {
+					warnedStorageFallback = true;
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK, {
+						error: err,
+						// Each key embeds the topic; cut them should the error repeat one.
+						redact: [sk, bk, ek, uk, topic],
+						attributes: platform?.requestId ? { requestId: platform.requestId } : null
+					});
 				}
-				throw new ReplayStorageError('publish', err);
+				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_DELIVERY, undefined, err);
 			}
-			const retentionError = detailed && Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
+			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;
 			seq = publishedSeq(seq, given);
+			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false);
 			if (epoch != null) epochCache.set(topic, Number(epoch));
 			mPublishes?.inc(topicLabels(mt(topic)));
 
-			// The WAIT behind the write that stored the entry; its failure is
-			// thrown as it is, outside the storage fallback above, because the
-			// entry is stored and only its replication is unconfirmed.
+			// A WAIT failure leaves the primary write intact. Never fall back
+			// to an unsequenced delivery after this point.
 			if (replication !== null) {
 				try { writer.confirm(replication, mReplications, mReplicationTimeouts); }
 				catch (error) {
-					if (!detailed) throw error;
 					return { outcome: 'indeterminate', persisted: true, broadcasted: false, phase: 'storage', seq, error };
 				}
 			}
 			if (retentionError) return { outcome: 'retention-failed', persisted: true, broadcasted: false, phase: 'retention', seq, error: retentionError };
-
-			// Thread the authoritative buffer seq (the Lua INCR result) onto the live
-			// frame so a resuming client gap-fills against the SAME seq space the
-			// buffer stores - across a restart, or across instances via the shared
-			// Redis buffer - instead of the adapter's per-worker counter, which would
-			// diverge and cause duplicate/dropped events on resume. Guard on a valid
-			// positive integer (the adapter poisons its convergence tracker on 0/NaN).
-			// A frame without one, like the degraded local-fanout fallback above, goes
-			// out with seq: false: a local counter value in this topic's seq space
-			// could move a client's watermark past entries the buffer still holds.
-			const delivery = Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, epoch) : UNSEQUENCED_PUBLISH;
-			if (!detailed) return platform.publish(topic, event, data, delivery);
-			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid Redis replay publish acknowledgement'), false);
-			return reportedFanout(platform, topic, event, data, delivery, seq);
-		}),
+			return reportedFanout(platform, publish, topic, event, data, numberedReplayOptions(seq, epoch), seq);
+		},
 
 		async seq(topic) {
 			const val = await withBreaker(b, () => readStamped(topic, 'get', seqKey(topic)));

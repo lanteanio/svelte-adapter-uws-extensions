@@ -82,6 +82,8 @@ try {
 		run(process.execPath, ['task-consumer.mjs'], work);
 		writeFileSync(join(work, 'consumer.ts'), `
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
+import { createReplay as redisReplay, type ReplayPublishOutcome } from 'svelte-adapter-uws-extensions/redis/replay';
+import { createReplay as pgReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
 import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
@@ -153,6 +155,13 @@ void pgErasureJobs;
 const erasureLease: Promise<boolean | 'cancelled'> = erasureJobs.renew({ id: 'job', runId: 'run', leaseMs: 1000 });
 void erasureLease;
 declare const nativePlatform: Platform;
+for (const replay of [redisReplay(redis), redisReplay(redis, { storage: 'stream' }), pgReplay(jobPgClient)]) {
+  const callerSeq: true = replay.features.callerSeq;
+  const generated: Promise<ReplayPublishOutcome> = replay.publish(nativePlatform, 'room', 'event', 1);
+  const supplied: Promise<ReplayPublishOutcome> = replay.publish(nativePlatform, 'other', 'event', 2, { seq: 42 });
+  // @ts-expect-error a publish result must be inspected before treating it as success
+  const legacy: Promise<boolean> = generated;
+}
 for (const bus of [createPubSubBus(redis), createShardedBus(redis)]) {
   const wrapped = bus.wrap(nativePlatform);
   const admitted: boolean = wrapped.relayCoalesced('room', 'changed', { n: 1 }, null);

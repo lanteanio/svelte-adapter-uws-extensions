@@ -1,3 +1,4 @@
+import { exerciseReplayWrapper } from '../helpers/replay-wrapper.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createBackendClient } from '../helpers/backend.js';
@@ -20,18 +21,22 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		return store;
 	}
 
+	it('forwards sequence authority through an opted-in wrapper', async () => {
+		await exerciseReplayWrapper(setup());
+	});
+
 	it('reports a committed zero-recipient publish, a live transport failure, and typed caller refusals', async () => {
 		const store = setup(), platform = { publish: vi.fn().mockReturnValue(false) };
-		expect(features.publishOutcome).toBe(true);
-		await expect(store.publishOutcome(platform, 'a', 'e', null, { seq: 4 })).resolves.toEqual({
+		expect(store.features).toBe(features);
+		await expect(store.publish(platform, 'a', 'e', null, { seq: 4 })).resolves.toEqual({
 			outcome: 'committed', phase: 'complete', persisted: true, broadcasted: false, seq: 4
 		});
 		const failure = new Error('fanout');
 		platform.publish.mockImplementation(() => { throw failure; });
-		await expect(store.publishOutcome(platform, 'a', 'e', null, { seq: 7 })).resolves.toEqual({
+		await expect(store.publish(platform, 'a', 'e', null, { seq: 7 })).resolves.toEqual({
 			outcome: 'fanout-failed', phase: 'fanout', persisted: true, broadcasted: null, seq: 7, error: failure
 		});
-		await expect(store.publishOutcome(platform, 'a', 'e', null, { seq: 7 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_NOT_INCREASING' });
+		await expect(store.publish(platform, 'a', 'e', null, { seq: 7 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_NOT_INCREASING' });
 		expect((await store.read('a', 0)).events.map(e => e.seq)).toEqual([4, 7]);
 	});
 
@@ -40,12 +45,12 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		breaker.failure();
 		const a = setup({ breaker }), b = setup({ breaker, localFanoutOnStorageFailure: true });
 		const platform = { publish: vi.fn(() => true) };
-		await expect(a.publishOutcome(platform, 'a', 'e', 1)).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
+		await expect(a.publish(platform, 'a', 'e', 1)).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
 		expect(platform.publish).not.toHaveBeenCalled();
-		await expect(b.publishOutcome(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('b', 'e', 1, { seq: false });
+		await expect(b.publish(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('b', 'e', 1, { seq: false, relay: false });
 		platform.publish.mockImplementation(() => { throw new Error('partial delivery'); });
-		await expect(b.publishOutcome(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'indeterminate', phase: 'fanout', persisted: false, broadcasted: null });
+		await expect(b.publish(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'indeterminate', phase: 'fanout', persisted: false, broadcasted: null });
 	});
 
 	it('does not deliver or retry when the real append succeeds and the reply is lost', async () => {
@@ -63,7 +68,7 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 				};
 			};
 		});
-		await expect(store.publishOutcome(platform, 'a', 'e', 1)).resolves.toEqual({
+		await expect(store.publish(platform, 'a', 'e', 1)).resolves.toEqual({
 			outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false, error: lost
 		});
 		expect(platform.publish).not.toHaveBeenCalled();
@@ -81,7 +86,7 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 			};
 		});
 		const platform = { publish: vi.fn() };
-		const outcome = await store.publishOutcome(platform, 'a', 'e', 1);
+		const outcome = await store.publish(platform, 'a', 'e', 1);
 		expect(outcome).toMatchObject({ outcome: 'retention-failed', phase: 'retention', seq: 1, persisted: true, broadcasted: false });
 		expect(outcome.error.message).toMatch(/WRONGTYPE/i);
 		expect(platform.publish).not.toHaveBeenCalled();

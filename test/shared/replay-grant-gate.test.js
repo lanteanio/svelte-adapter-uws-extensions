@@ -5,7 +5,7 @@
 // wiring, and each replay store's own resume hook. History is published
 // before the client connects, so every `msg` frame the client sees came out
 // of the buffer.
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -210,7 +210,7 @@ const HELD_READS = [
 ];
 
 describe.each(HELD_READS)('direct replay on $name', ({ client: makeClient, store: makeStore, hold }) => {
-	it('delivers no history once the connection loses the topic mid-read', async () => {
+	it.each(['unsubscribe', 'unsubscribe and resubscribe', 'close'])('delivers no history after %s mid-read', async (action) => {
 		const client = makeClient(), store = makeStore(client), platform = mockPlatform(), ws = subscribedWs('room');
 		try {
 			await store.publish(platform, 'room', 'change', 1);
@@ -223,11 +223,17 @@ describe.each(HELD_READS)('direct replay on $name', ({ client: makeClient, store
 			});
 			const reading = store.replay(ws, 'room', 0, platform, 'req');
 			await entered.promise;
-			trackedUnsubscribe(ws, 'room');
+			const send = vi.spyOn(platform, 'send');
+			if (action === 'close') ws.close();
+			else {
+				trackedUnsubscribe(ws, 'room');
+				if (action === 'unsubscribe and resubscribe') trackedSubscribe(ws, 'room');
+			}
 			release.resolve();
 			await reading;
-			expect(platform.sent.filter(frame => frame.topic === '__replay:room').map(({ event, data }) => ({ event, data })))
-				.toEqual([{ event: 'denied', data: { code: 'FORBIDDEN', reqId: 'req' } }]);
+			// Check attempts too. The mock silently drops every send to a closed socket.
+			expect(send).toHaveBeenCalledExactlyOnceWith(ws, '__replay:room', 'denied', { code: 'FORBIDDEN', reqId: 'req' });
+			if (action === 'close') expect(platform.sent).toEqual([]);
 		} finally {
 			store.destroy?.();
 		}

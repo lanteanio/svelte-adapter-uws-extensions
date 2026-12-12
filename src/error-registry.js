@@ -775,9 +775,9 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK,
 		event: 'redis.replay.storage-fallback', component: 'runtime.redis.replay', severity: 'warn',
-		problemPrefix: 'Replay storage failed; the publish went to live subscribers without a replay sequence, so durability is degraded.',
-		cause: 'A replay publish could not write to Redis (unreachable, breaker open, or the publish script failed) and the buffer was created with localFanoutOnStorageFailure.',
-		consequence: 'Subscribers connected now receive the message, but it is not in the replay buffer, so a client that reconnects and resumes cannot recover it. Only the first fallback is reported; replay_storage_fallbacks_total counts every one.',
+		problemPrefix: 'Replay storage failed. Attempting live delivery without a replay sequence.',
+		cause: 'Redis replay confirmed a refusal before append and the buffer was created with localFanoutOnStorageFailure.',
+		consequence: 'Live delivery may reach current subscribers. Reconnecting clients cannot rely on replaying this message. Only the first fallback is reported. replay_storage_fallbacks_total counts every attempt.',
 		automaticRecovery: 'Yes for later publishes: each one tries the store first and is stored again once Redis answers. Messages that fell back are not backfilled.',
 		nextAction: 'Check Redis connectivity and the breaker, then read replay_storage_fallbacks_total for how many publishes went unstored. The requestId attribute correlates the first one with its request.',
 		sources: ['src/redis/replay.js'], anchor: 'extensions-err-redis-replay-storage-fallback'
@@ -785,9 +785,9 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_STORAGE_FALLBACK,
 		event: 'redis.replay-stream.storage-fallback', component: 'runtime.redis.replay-stream', severity: 'warn',
-		problemPrefix: 'Stream replay storage failed; the publish went to live subscribers without a replay sequence, so durability is degraded.',
-		cause: 'A stream replay publish could not write to Redis (unreachable, breaker open, or the publish script failed) and the buffer was created with localFanoutOnStorageFailure.',
-		consequence: 'Subscribers connected now receive the message, but it is not in the stream, so a client that reconnects and resumes cannot recover it. Only the first fallback is reported; replay_storage_fallbacks_total counts every one.',
+		problemPrefix: 'Stream replay storage failed. Attempting live delivery without a replay sequence.',
+		cause: 'Redis replay confirmed a refusal before append and the buffer was created with localFanoutOnStorageFailure.',
+		consequence: 'Live delivery may reach current subscribers. Reconnecting clients cannot rely on replaying this message. Only the first fallback is reported. replay_storage_fallbacks_total counts every attempt.',
 		automaticRecovery: 'Yes for later publishes: each one tries the store first and is stored again once Redis answers. Messages that fell back are not backfilled.',
 		nextAction: 'Check Redis connectivity and the breaker, then read replay_storage_fallbacks_total for how many publishes went unstored. The requestId attribute correlates the first one with its request.',
 		sources: ['src/redis/replay-stream.js'], anchor: 'extensions-err-redis-replay-stream-storage-fallback'
@@ -795,9 +795,9 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_STORAGE_FALLBACK,
 		event: 'postgres.replay.storage-fallback', component: 'runtime.postgres.replay', severity: 'warn',
-		problemPrefix: 'Replay storage failed; the publish went to live subscribers without a replay sequence, so durability is degraded.',
-		cause: 'A replay publish could not write to Postgres (unreachable, breaker open, or the insert failed) and the buffer was created with localFanoutOnStorageFailure.',
-		consequence: 'Subscribers connected now receive the message, but it is not in the replay table, so a client that reconnects and resumes cannot recover it. Only the first fallback is reported; replay_storage_fallbacks_total counts every one.',
+		problemPrefix: 'Replay storage failed. Attempting live delivery without a replay sequence.',
+		cause: 'Postgres replay confirmed a refusal before commit or a batch failed and the buffer was created with localFanoutOnStorageFailure.',
+		consequence: 'Live delivery may reach current subscribers. Reconnecting clients cannot rely on replaying this message. Only the first fallback is reported. replay_storage_fallbacks_total counts every attempt.',
 		automaticRecovery: 'Yes for later publishes: each one tries the store first and is stored again once Postgres answers. Messages that fell back are not backfilled.',
 		nextAction: 'Check Postgres connectivity and the breaker, then read replay_storage_fallbacks_total for how many publishes went unstored. The requestId attribute correlates the first one with its request.',
 		sources: ['src/postgres/replay.js'], anchor: 'extensions-err-postgres-replay-storage-fallback'

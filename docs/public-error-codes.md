@@ -17,7 +17,7 @@ Values in angle brackets vary at runtime. A remote handler can supply any messag
 | `REDIS_REPLICATION_CAPACITY` | `RangeError: redis: replicated write capacity exceeded` | Replicated Redis writes | The writer reached its outstanding work or byte limit. Reduce concurrency or payload size and retry with backoff. |
 | `REPLAY_SEQ_MODE` | `replay: this topic is numbered by` | Redis and PostgreSQL replay | A publish tried to switch between caller and buffer numbering. Keep the existing mode or use another topic. |
 | `REPLAY_SEQ_NOT_INCREASING` | `RangeError: replay: seq <seq> is not above` | Redis and PostgreSQL replay | The caller's sequence did not exceed the current one. Nothing was stored or sent. Check ordering before resubmitting. |
-| `REPLAY_STORAGE_FAILED` | `ReplayStorageError: replay storage failed during` | Redis and PostgreSQL replay | Replay storage failed; inspect the cause when diagnosing the backend. |
+| `REPLAY_STORAGE_FAILED` | `ReplayStorageError: replay storage failed during` | Redis and PostgreSQL replay | Stream `publishIdempotent` or PostgreSQL `publishBatch` failed. Inspect the cause when diagnosing the backend. Single publishes return [outcomes](replay-publish-outcomes.md). |
 | `REPLAY_SERIALIZATION_FAILED` | `ReplaySerializationError: replay payload could not be serialized during` | Redis and PostgreSQL replay | The supplied data could not be serialized. Correct the input before retrying. |
 | `LOCK_ACQUIRE_TIMEOUT` | `LockAcquireTimeoutError: lock: failed to acquire` | Redis locks | The lock was not acquired before the wait deadline. |
 | `LOCK_LOST` | `LockLostError: lock: lost ownership of` | Redis locks | The lease is no longer owned; stop work that requires ownership. |

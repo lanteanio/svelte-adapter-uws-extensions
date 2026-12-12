@@ -6,7 +6,7 @@ import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
 /** Sequence authorities supported by this replay entry. */
-export declare const features: Readonly<{ callerSeq: true; publishOutcome: true }>;
+export declare const features: Readonly<{ callerSeq: true }>;
 export interface ReplayPublishOptions {
 	/** A positive safe integer or bigint no larger than 9007199254740991n. Omit to use the store counter. */
 	seq?: number | bigint;
@@ -31,11 +31,11 @@ export interface RedisReplayOptions {
 	 * Opt into per-publish replication signalling. Each write goes out with
 	 * `WAIT minReplicas replicationTimeoutMs` behind it, in one pipeline on a
 	 * connection of the store's own, so the WAIT runs on the master that took
-	 * the write (on a Redis Cluster too); throws `ReplicationTimeoutError` and
+	 * the write (on a Redis Cluster too). An under-acknowledged write
 	 * skips the local broadcast when fewer than `minReplicas` replicas ack
 	 * within the timeout. When the writer's local pending-write queue or byte
-	 * budget is saturated, `publish()` and `publishIdempotent()` reject before
-	 * writing with a `RangeError` carrying `code: 'REDIS_REPLICATION_CAPACITY'`
+	 * budget is saturated, publish reports storage-rejected and publishIdempotent
+	 * rejects. Both carry a `RangeError` with `code: 'REDIS_REPLICATION_CAPACITY'`
 	 * (including when `localFanoutOnStorageFailure` is enabled). A
 	 * `publishIdempotent` retry answered from the dedup cache is confirmed the
 	 * same way.
@@ -65,24 +65,11 @@ export interface RedisReplayOptions {
 	 */
 	idempotencyTtl?: number;
 	/**
-	 * When `true`, `publish()` falls back to a best-effort
-	 * `platform.publish(topic, event, data, { seq: false })` if the underlying storage
-	 * call fails (Redis down, breaker open, etc.) instead of throwing.
-	 * The `replay_storage_fallbacks_total{topic}` counter increments
-	 * on each fallback, so observability is preserved.
-	 *
-	 * Default `false` is the safe choice for production: storage failure
-	 * surfaces as `ReplayStorageError` so reconnecting clients don't see
-	 * messages that were delivered live but never persisted. Set `true`
-	 * for dev environments running without Redis, or for use cases where
-	 * loss of replay durability is acceptable as long as live delivery
-	 * keeps working.
-	 *
-	 * Does not affect `publishIdempotent`, which always throws on
-	 * storage failure to preserve its exactly-once contract. The local
-	 * frame carries `seq: false`: it has no buffer seq, and a counter value
-	 * could move a client's watermark past entries the buffer holds.
-	 *
+	 * When enabled, a confirmed pre-commit refusal can trigger one local
+	 * delivery with `{ seq: false, relay: false }`. The unsequenced frame
+	 * cannot move a client's watermark. Ambiguous writes never fall back.
+	 * `replay_storage_fallbacks_total{topic}` counts these attempts.
+	 * Replication capacity refusals and publishIdempotent never fall back.
 	 * @default false
 	 */
 	localFanoutOnStorageFailure?: boolean;
@@ -132,7 +119,7 @@ export interface PublishIdempotentResult {
 }
 
 /**
- * Thrown by `publish()` and `publishIdempotent()` when
+ * Returned in an indeterminate publish outcome or thrown by publishIdempotent when
  * `durability: 'replicated'` is set and the Redis WAIT behind the write
  * reports fewer replicas than `minReplicas` within `replicationTimeoutMs`.
  * Carries the actual ack count for caller introspection.
@@ -146,17 +133,7 @@ export class ReplicationTimeoutError extends Error {
 	constructor(ack: number, minReplicas: number, timeoutMs: number);
 }
 
-/**
- * Thrown by `publish()` and `publishIdempotent()` when the underlying
- * storage call fails (Redis eval, circuit breaker open, connection refused).
- * The original error is preserved in `.cause`. Catch this to fall back to a
- * best-effort `platform.publish(topic, event, data, { seq: false })`, or set
- * `localFanoutOnStorageFailure: true` to have the backend do that for you.
- *
- * Always thrown by `publishIdempotent` even when the option is set, since
- * silent fanout would issue the message but leave the dedup cache empty,
- * breaking the exactly-once contract on a retry.
- */
+/** Thrown by publishIdempotent on storage failure. Single publishes return an outcome. */
 export class ReplayStorageError extends Error {
 	readonly code: 'REPLAY_STORAGE_FAILED';
 	readonly name: 'ReplayStorageError';
@@ -235,23 +212,19 @@ export type ResumeHook = (
 ) => Promise<Record<string, number> | undefined>;
 
 export interface RedisReplayBuffer {
+	/** Only expose this capability on wrappers that forward the sequence option. */
+	readonly features: typeof features;
 	/** Release owned replication sockets and reject outstanding replicated writes. Idempotent. */
 	destroy(): void;
 	/**
-	 * Publish a message through the buffer. Stores it in Redis with a
-	 * sequence number, then calls platform.publish() as normal. Under
-	 * `durability: 'replicated'`, rejects with `ReplicationTimeoutError` when
-	 * fewer than `minReplicas` acknowledge within `replicationTimeoutMs`, or a
-	 * `RangeError` with `code: 'REDIS_REPLICATION_CAPACITY'` when the writer's
-	 * local pending-write queue or byte budget is full.
+	 * Report storage, retention and live delivery independently. Caller-input
+	 * errors reject. Check the outcome before retrying a failed publish.
 	 * The first publish selects the generation's numbering. Mixing modes rejects
 	 * with `REPLAY_SEQ_MODE`; a caller seq at or below the current number rejects
 	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
 	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<boolean>;
-	/** Report storage, retention and live delivery independently. Caller-input refusals still reject. */
-	publishOutcome(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
 
 	/** Get the current sequence number for a topic. Returns 0 if unknown. */
 	seq(topic: string): Promise<number>;

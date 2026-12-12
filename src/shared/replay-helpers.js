@@ -69,11 +69,8 @@ export class ReplicationTimeoutError extends Error {
 }
 
 /**
- * Thrown by replay backends when the underlying storage call fails (Redis
- * eval / Postgres query / circuit breaker open). Wraps the original error in
- * `.cause`. Caller policy: catch this to fall back to a best-effort local
- * `platform.publish`, or set `localFanoutOnStorageFailure: true` at
- * construction time to have the backend do that for you.
+ * Storage failures from publishIdempotent or publishBatch. Single publishes
+ * report the redacted error in their outcome.
  */
 export class ReplayStorageError extends Error {
 	constructor(op, cause) {
@@ -96,7 +93,7 @@ export class ReplayStorageError extends Error {
  * so `instanceof` checks on the original error class still hold.
  * @param {any} cause
  */
-function redactCause(cause) {
+export function redactCause(cause) {
 	// A Redis error names the command it answers; its arguments are the
 	// payload, the topic keys and the script, and they stay out of the cause.
 	cause = withoutCommandData(cause);

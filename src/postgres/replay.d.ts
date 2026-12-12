@@ -7,7 +7,7 @@ import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 
 /** Sequence authorities supported by this replay entry. */
-export declare const features: Readonly<{ callerSeq: true; publishOutcome: true }>;
+export declare const features: Readonly<{ callerSeq: true }>;
 export interface ReplayPublishOptions {
 	/** A positive safe integer or bigint no larger than 9007199254740991n. Omit to use the store counter. */
 	seq?: number | bigint;
@@ -25,21 +25,11 @@ export interface PgReplayOptions {
 	/** Maximum jitter delay between bounded maintenance passes, in ms. 0 disables; integer up to 2147483647. @default 60000 */
 	cleanupInterval?: number;
 	/**
-	 * When `true`, `publish()` falls back to a best-effort
-	 * `platform.publish(topic, event, data, { seq: false })` if the underlying Postgres
-	 * call fails (connection refused, breaker open, etc.) instead of
-	 * throwing. The `replay_storage_fallbacks_total{topic}` counter
-	 * increments on each fallback.
-	 *
-	 * Default `false` is the safe choice for production: storage failure
-	 * surfaces as `ReplayStorageError` so reconnecting clients don't see
-	 * messages that were delivered live but never persisted. Set `true`
-	 * for dev environments running without Postgres, or for use cases
-	 * where loss of replay durability is acceptable as long as live
-	 * delivery keeps working. The local frame carries `seq: false`: it has
-	 * no buffer seq, and a counter value could move a client's watermark
-	 * past rows the table holds.
-	 *
+	 * When enabled, a confirmed pre-commit refusal can trigger one local
+	 * delivery with `{ seq: false, relay: false }`. The unsequenced frame
+	 * cannot move a client's watermark. Ambiguous writes never fall back.
+	 * `replay_storage_fallbacks_total{topic}` counts these attempts.
+	 * publishBatch retains its separate boolean and fallback contract.
 	 * @default false
 	 */
 	localFanoutOnStorageFailure?: boolean;
@@ -70,13 +60,7 @@ export interface PgReplayOptions {
 	breaker?: CircuitBreaker;
 }
 
-/**
- * Thrown by `publish()` when the underlying Postgres query fails (connection
- * refused, circuit breaker open, etc). The original error is preserved in
- * `.cause`. Catch this to fall back to a best-effort
- * `platform.publish(topic, event, data, { seq: false })`, or set
- * `localFanoutOnStorageFailure: true` to have the backend do that for you.
- */
+/** Thrown by publishBatch on storage failure. Single publishes return an outcome. */
 export class ReplayStorageError extends Error {
 	readonly name: 'ReplayStorageError';
 	readonly code: 'REPLAY_STORAGE_FAILED';
@@ -162,18 +146,18 @@ export type ResumeHook = (
 ) => Promise<Record<string, number> | undefined>;
 
 export interface PgReplayBuffer extends PostgresStoreReadiness {
+	/** Only expose this capability on wrappers that forward the sequence option. */
+	readonly features: typeof features;
 	recheck(): Promise<PostgresStoreStatus>;
 	/**
-	 * Publish a message through the buffer. Stores it in Postgres with a
-	 * sequence number, then calls platform.publish() as normal.
+	 * Report storage, retention and live delivery independently. Caller-input
+	 * errors reject. Check the outcome before retrying a failed publish.
 	 * The first publish selects the generation's numbering. Mixing modes rejects
 	 * with `REPLAY_SEQ_MODE`; a caller seq at or below the current number rejects
 	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
 	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<boolean>;
-	/** Report storage, retention and live delivery independently. Caller-input refusals still reject. */
-	publishOutcome(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
 
 	/**
 	 * Publish a burst of messages (one or more topics) through the buffer in a

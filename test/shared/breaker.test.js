@@ -7,7 +7,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createPresence } from '../../src/redis/presence.js';
-import { createReplay, ReplayStorageError } from '../../src/redis/replay.js';
+import { createReplay } from '../../src/redis/replay.js';
 import { createRateLimit } from '../../src/redis/ratelimit.js';
 import { createGroup } from '../../src/redis/groups.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -591,15 +591,15 @@ describe('circuit breaker', () => {
 			breaker.destroy();
 		});
 
-		it('replay: guard() throws on publish when broken', async () => {
+		it('replay: publish reports a storage rejection when broken', async () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 1 });
 			breaker.failure();
 
 			const replay = createReplay(client, { breaker });
-			const err = await replay.publish(platform, 'chat', 'msg', {}).catch((e) => e);
-			expect(err).toBeInstanceOf(ReplayStorageError);
-			expect(err.cause).toBeInstanceOf(CircuitBrokenError);
-			expect(err.cause).toMatchObject({ code: 'CIRCUIT_BROKEN' });
+			const result = await replay.publish(platform, 'chat', 'msg', {});
+			expect(result).toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
+			expect(result.error).toBeInstanceOf(CircuitBrokenError);
+			expect(result.error).toMatchObject({ code: 'CIRCUIT_BROKEN' });
 			breaker.destroy();
 		});
 
@@ -661,7 +661,7 @@ describe('circuit breaker', () => {
 			client.redis.eval = async () => { throw new Error('connection lost'); };
 
 			// First failure from replay
-			await replay.publish(platform, 'chat', 'msg', {}).catch(() => {});
+			await replay.publish(platform, 'chat', 'msg', {});
 			expect(breaker.failures).toBe(1);
 			expect(breaker.state).toBe('healthy');
 
@@ -671,9 +671,9 @@ describe('circuit breaker', () => {
 			expect(breaker.state).toBe('broken');
 
 			// Both extensions now fail fast
-			const replayErr = await replay.publish(platform, 'a', 'b', {}).catch((e) => e);
-			expect(replayErr).toBeInstanceOf(ReplayStorageError);
-			expect(replayErr.cause).toBeInstanceOf(CircuitBrokenError);
+			const replayResult = await replay.publish(platform, 'a', 'b', {});
+			expect(replayResult).toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
+			expect(replayResult.error).toBeInstanceOf(CircuitBrokenError);
 			await expect(limiter.consume(ws)).rejects.toThrow(CircuitBrokenError);
 
 			// Restore and reset
@@ -886,12 +886,12 @@ describe('circuit breaker', () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 1 });
 			breaker.failure();
 
-			const { createReplay: createPgReplay, ReplayStorageError: PgReplayStorageError } = await import('../../src/postgres/replay.js');
+			const { createReplay: createPgReplay } = await import('../../src/postgres/replay.js');
 			const replay = createPgReplay(pgClient, { breaker, cleanupInterval: 0 });
 
-			const err = await replay.publish(platform, 'chat', 'msg', {}).catch((e) => e);
-			expect(err).toBeInstanceOf(PgReplayStorageError);
-			expect(err.cause).toBeInstanceOf(CircuitBrokenError);
+			const result = await replay.publish(platform, 'chat', 'msg', {});
+			expect(result).toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
+			expect(result.error).toBeInstanceOf(CircuitBrokenError);
 			expect(pgClient._queries).toHaveLength(0);
 
 			replay.destroy();
@@ -977,7 +977,7 @@ describe('circuit breaker', () => {
 			const { createReplay: createPgReplay } = await import('../../src/postgres/replay.js');
 			const replay = createPgReplay(pgClient, { breaker, cleanupInterval: 0 });
 
-			await expect(replay.publish(platform, 'chat', 'msg', {})).rejects.toThrow('DDL failed');
+			await expect(replay.publish(platform, 'chat', 'msg', {})).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, error: { message: 'DDL failed' } });
 			expect(ddlFailed).toBe(true);
 			expect(breaker.failures).toBe(1);
 

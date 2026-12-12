@@ -273,7 +273,7 @@ describe('causes', () => {
 		expectHandedOn(error, refused);
 	});
 
-	it.each(['sortedset', 'stream'])('ReplayStorageError (%s) carries the storage failure without the payload or the script', async (storage) => {
+	it.each(['sortedset', 'stream'])('replay outcome (%s) carries the storage failure without the payload or the script', async (storage) => {
 		quietConsole();
 		const client = mockRedisClient('sink-replay-' + storage + ':');
 		const replay = track(createReplay(client, { storage }));
@@ -282,16 +282,15 @@ describe('causes', () => {
 		client.redis.eval = failing;
 		client.redis.xadd = failing;
 		client.redis.multi = () => { throw refused; };
-		const error = await replay.publish(mockPlatform(), 'room', 'created', { body: RECORD }).catch((e) => e);
-		expect(error.name).toBe('ReplayStorageError');
-		expect(error.code).toBe('REPLAY_STORAGE_FAILED');
-		expect(error.cause).toBeInstanceOf(ReplyError);
-		expect(error.cause.message).toBe(refused.message);
-		expect(error.cause.command).toEqual({ name: 'evalsha' });
+		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: RECORD });
+		expect(outcome).toBe('indeterminate');
+		expect(error).toBeInstanceOf(ReplyError);
+		expect(error.message).toBe(refused.message);
+		expect(error.command).toEqual({ name: 'evalsha' });
 		expectHandedOn(error, refused);
 	});
 
-	it('ReplayStorageError removes a materialized stale command echo inside a structured cause', async () => {
+	it('replay outcome removes a materialized stale command echo inside a structured cause', async () => {
 		quietConsole();
 		const client = mockRedisClient('sink-replay-stale:');
 		const replay = track(createReplay(client, {}));
@@ -300,9 +299,9 @@ describe('causes', () => {
 		refused.message = 'storage command failed';
 		const outer = new Error('transaction failed', { cause: { attempts: [{ originalError: refused }] } });
 		client.redis.eval = async () => { throw outer; };
-		const error = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 }).catch((e) => e);
-		expect(error.name).toBe('ReplayStorageError');
-		const reported = error.cause.cause.attempts[0].originalError;
+		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 });
+		expect(outcome).toBe('indeterminate');
+		const reported = error.cause.attempts[0].originalError;
 		expect(reported).toBeInstanceOf(ReplyError);
 		expect(reported.message).toBe(refused.message);
 		expect(reported.stack).not.toContain(TOKEN);
@@ -310,13 +309,14 @@ describe('causes', () => {
 		expect(oldStack).toContain(TOKEN);
 	});
 
-	it('ReplayStorageError does not repeat an argument echo in its own message', async () => {
+	it('replay outcome does not repeat an argument echo in its own message', async () => {
 		quietConsole();
 		const client = mockRedisClient('sink-replay-echo:');
 		const replay = track(createReplay(client, {}));
 		client.redis.eval = async () => { throw new ReplyError(`ERR unknown command 'EVALSHA', with args beginning with: 'app:replay:${TOKEN}' '${RECORD}' `); };
-		const error = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 }).catch((e) => e);
-		expect(error.message).toBe("replay storage failed during publish: ERR unknown command 'EVALSHA', with args beginning with: <redacted>");
+		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 });
+		expect(outcome).toBe('indeterminate');
+		expect(error.message).toBe("ERR unknown command 'EVALSHA', with args beginning with: <redacted>");
 		expectHandedOn(error);
 	});
 

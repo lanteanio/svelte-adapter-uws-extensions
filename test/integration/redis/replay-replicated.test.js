@@ -36,24 +36,24 @@ if (!isClusterBackend()) it('replaces a writer connection after its WAIT deadlin
 	};
 	const replay = createReplay(client, { ...OPTIONS, replicationTimeoutMs: 0, ttlSeconds: 30 });
 	const platform = mockPlatform();
-	const publish = n => replay.publish(platform, 'board', 'event', { n }).then(() => null, error => error);
+	const publish = n => replay.publish(platform, 'board', 'event', { n });
 	try {
 		await resetBackendKeys(base);
 		// Establish the topic separately so the first replicated pipeline
 		// contains an append, without a generation-creation probe beforehand.
 		await createReplay(base, { ttlSeconds: 30 }).publish(mockPlatform(), 'board', 'event', { warm: true });
 		let firstError;
-		const first = publish(1).then(error => { firstError = error; return error; });
+		const first = publish(1).then(result => { firstError = result.error; return result; });
 		await expect.poll(() => {
 			if (firstError) throw firstError;
 			return replay.seq('board');
 		}, { timeout: 3000 }).toBe(2);
 		const second = publish(2);
-		expect(await first).toMatchObject({ message: 'Command timed out' });
+		expect(await first).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: { message: 'Command timed out' } });
 		await expect.poll(() => replay.seq('board'), { timeout: 3000 }).toBe(3);
 		expect(owned).toHaveLength(2);
 		await expect.poll(() => owned[0].status).toBe('end');
-		expect(await second).toMatchObject({ message: 'Command timed out' });
+		expect(await second).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: { message: 'Command timed out' } });
 		expect((await replay.since('board', 1)).map(event => event.data)).toEqual([{ n: 1 }, { n: 2 }]);
 		expect(platform.published).toHaveLength(0);
 	} finally {
@@ -85,15 +85,15 @@ describe.each([
 		const replay = createReplay(client, { ...storage, ...OPTIONS });
 		const topic = name + '-room';
 		const outcomes = await Promise.all([1, 2, 3].map((n) =>
-			replay.publish(platform, topic, 'created', { n }).then(() => 'confirmed', (err) => err)
+			replay.publish(platform, topic, 'created', { n })
 		));
 		if (isClusterBackend()) {
-			expect(outcomes).toEqual(['confirmed', 'confirmed', 'confirmed']);
+			expect(outcomes.map(result => result.outcome)).toEqual(['committed', 'committed', 'committed']);
 			expect(platform.published).toHaveLength(3);
 		} else {
-			for (const err of outcomes) {
-				expect(err).toBeInstanceOf(ReplicationTimeoutError);
-				expect(err.ack).toBe(0);
+			for (const result of outcomes) {
+				expect(result).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
+				expect(result.error.ack).toBe(0);
 			}
 			expect(platform.published).toHaveLength(0);
 		}

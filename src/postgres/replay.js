@@ -52,15 +52,15 @@ import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
-import { publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
-import { replayPublishMethods, reportedFanout, storageOutcome, rejectedStatement } from '../shared/replay-outcome.js';
-export { features } from '../shared/replay-sequence.js';
+import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
+import { replayPublisher, reportedFanout, storageOutcome, rejectedStatement } from '../shared/replay-outcome.js';
+export { features };
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { serveReplay } from '../shared/replay-gate.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
-import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
+import { UNSEQUENCED_DELIVERY, UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
@@ -126,7 +126,8 @@ const TOPIC_RETENTION_STATEMENTS = 64;
 
 /**
  * @typedef {Object} PgReplayBuffer
- * @property {(platform: import('#adapter').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<boolean>} publish
+ * @property {typeof features} features - Capabilities of this buffer.
+ * @property {(platform: import('#adapter').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<import('#adapter/plugins/replay').ReplayPublishOutcome>} publish
  * @property {(topic: string) => Promise<number>} seq
  * @property {(topic: string, lastSeenSeq: number) => Promise<{truncated: boolean, missingFrom: number | null}>} gap
  * @property {(topic: string, since: number, epoch?: number | null) => Promise<Array<{seq: number, topic: string, event: string, data: unknown}> | null>} since
@@ -750,15 +751,17 @@ export function createReplay(client, options = {}) {
 	}
 
 	const tracker = {
+		get features() { return features; },
 		ready: schema.ready,
 		status: schema.status,
 		recheck: schema.recheck,
-		...replayPublishMethods(async (platform, topic, event, data, options, detailed) => {
+		async publish(platform, topic, event, data, options) {
 			const given = publishSeq(options);
 			assertPublishNames(topic, event);
 			// Serialize and size-check before the storage try-block. Caller-input
 			// failures must not enter the breaker or trigger local fan-out.
 			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
+			const publish = replayPublisher(platform);
 			let userId = null;
 			if (forgetUserId) {
 				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
@@ -804,51 +807,34 @@ export function createReplay(client, options = {}) {
 					});
 				});
 			} catch (err) {
-				if (detailed) {
-					const rejected = !submitted || rejectedStatement(err);
-					if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
-				}
-				if (localFanoutOnStorageFailure) {
-					mStorageFallbacks?.inc(topicLabels(mt(topic)));
-					warnStorageFallbackOnce(platform, err);
-					if (detailed) return reportedFanout(platform, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
-					return platform.publish(topic, event, data, UNSEQUENCED_PUBLISH);
-				}
-				throw new ReplayStorageError('publish', err);
+				const rejected = !submitted || rejectedStatement(err);
+				if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
+				mStorageFallbacks?.inc(topicLabels(mt(topic)));
+				warnStorageFallbackOnce(platform, err);
+				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_DELIVERY, undefined, err);
 			}
-			if (detailed && !res?.rows?.[0]) return storageOutcome(new Error('Missing PostgreSQL replay publish acknowledgement'), false);
+			if (!res?.rows?.[0]) return storageOutcome(new Error('Missing PostgreSQL replay publish acknowledgement'), false);
 			if (res.rows[0].refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], given);
-			const seq = detailed ? Number(res.rows[0].seq) : parseInt(res.rows[0].seq, 10);
-			if (detailed && (!Number.isSafeInteger(seq) || seq < 1)) return storageOutcome(new Error('Invalid PostgreSQL replay publish acknowledgement'), false);
+			const seq = Number(res.rows[0].seq);
+			if (!Number.isSafeInteger(seq) || seq < 1) return storageOutcome(new Error('Invalid PostgreSQL replay publish acknowledgement'), false);
 			// Cache the epoch the CTE returned so cachedEpoch is fresh for the
 			// synchronous ack carrier without a follow-up read. A new topic takes
 			// the next generation; an existing one carries its epoch forward.
 			if (res.rows[0].epoch != null) epochCacheSet(topic, parseInt(res.rows[0].epoch, 10));
 			mPublishes?.inc(topicLabels(mt(topic)));
-			// Thread the authoritative CTE seq onto the live frame so a resuming
-			// client dedups against the same per-topic contiguous seq space the table
-			// stores (across a restart, or across instances via the shared table)
-			// instead of the adapter's per-worker counter. seq is a contiguous
-			// positive integer from the CTE; guarded for safety. A frame without one,
-			// like the degraded local-fanout fallback above, goes out with seq: false:
-			// a local counter value in this topic's seq space could move a client's
-			// watermark past rows the table still holds.
-			const delivery = Number.isInteger(seq) && seq >= 1 ? numberedReplayOptions(seq, res.rows[0].epoch) : UNSEQUENCED_PUBLISH;
-			let result, eviction, trim;
-			try {
-				result = detailed ? await reportedFanout(platform, topic, event, data, delivery, seq) : platform.publish(topic, event, data, delivery);
-			} finally {
-				if (res.rows[0].created === true) eviction = await enforceMaxTopics();
-				if (given !== undefined) trim = await trimCallerTopic(topic);
-				else if (seq > maxSize) trim = await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
-			}
-			if (detailed && (trim || eviction)) {
+			const delivery = numberedReplayOptions(seq, res.rows[0].epoch);
+			const result = await reportedFanout(platform, publish, topic, event, data, delivery, seq);
+			let eviction, trim;
+			if (res.rows[0].created === true) eviction = await enforceMaxTopics();
+			if (given !== undefined) trim = await trimCallerTopic(topic);
+			else if (seq > maxSize) trim = await trimTopicsTo([topic], [seq - maxSize], [res.rows[0].epoch]);
+			if (trim || eviction) {
 				const errors = [result, eviction, trim].filter(value => value && 'error' in value).map(value => value.error);
 				const error = errors.length === 1 ? errors[0] : new AggregateError(errors, 'Replay fan-out or retention failed');
 				return { outcome: 'retention-failed', persisted: true, broadcasted: result.broadcasted, phase: 'retention', seq, error };
 			}
 			return result;
-		}),
+		},
 
 		async publishBatch(platform, messages) {
 			if (!Array.isArray(messages)) {

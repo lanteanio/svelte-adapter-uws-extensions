@@ -109,6 +109,28 @@ const callerStores = [
 	['postgres', () => pgReplay.createReplay(mockPgClient(), { size: 2, cleanupInterval: 0 })]
 ];
 
+describe('replay publisher validation', () => {
+	it.each(callerStores)('%s reads the method before storage and preserves its receiver', async (_label, factory) => {
+		const store = factory();
+		let reads = 0;
+		const receiver = {
+			get publish() {
+				if (++reads > 1) throw new Error('second lookup');
+				return function () { return this === receiver; };
+			}
+		};
+		try {
+			await expect(store.publish({}, 'topic', 'event', 1)).rejects.toThrow(TypeError);
+			await expect(store.publish({ get publish() { throw new Error('lookup'); } }, 'topic', 'event', 1)).rejects.toThrow('lookup');
+			expect(await store.seq('topic')).toBe(0);
+			await expect(store.publish(receiver, 'topic', 'event', 1)).resolves.toEqual({
+				outcome: 'committed', phase: 'complete', persisted: true, broadcasted: true, seq: 1
+			});
+			expect(reads).toBe(1);
+		} finally { store.destroy(); }
+	});
+});
+
 describe('counter-topic replay parity with the lead replay server', () => {
 	it.each(callerStores)('%s matches the lead read(), since() and replay() generation contract', async (_label, factory) => {
 		const leaderPlatform = mockPlatform();

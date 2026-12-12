@@ -574,7 +574,7 @@ describe('redis replay (stream backend)', () => {
 	});
 
 	describe('replicated durability', () => {
-		it('throws ReplicationTimeoutError when ack < minReplicas', async () => {
+		it('reports ReplicationTimeoutError when ack < minReplicas', async () => {
 			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				storage: 'stream',
@@ -585,7 +585,7 @@ describe('redis replay (stream backend)', () => {
 			conns.acks = 1;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
-				.rejects.toBeInstanceOf(ReplicationTimeoutError);
+				.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
 			expect(platform.published).toHaveLength(0);
 		});
 
@@ -920,7 +920,7 @@ describe('redis replay (stream backend)', () => {
 
 			client.redis.eval = async () => { throw new Error('eval failed'); };
 
-			await expect(r.publish(platform, 'chat', 'msg', { id: 1 })).rejects.toThrow('eval failed');
+			await expect(r.publish(platform, 'chat', 'msg', { id: 1 })).resolves.toMatchObject({ outcome: 'indeterminate', persisted: null, broadcasted: false, error: { message: 'eval failed' } });
 			expect(breaker.failures).toBe(1);
 
 			breaker.destroy();
@@ -928,38 +928,33 @@ describe('redis replay (stream backend)', () => {
 	});
 
 	describe('storage failure', () => {
-		it('publish throws ReplayStorageError with cause when storage fails', async () => {
+		it('reports an ambiguous append and preserves the storage error', async () => {
 			const r = createReplay(client, { storage: 'stream' });
 			const failure = new Error('redis down');
 			client.redis.eval = async () => { throw failure; };
 
-			let caught;
-			try { await r.publish(platform, 'chat', 'msg', { id: 1 }); }
-			catch (err) { caught = err; }
-
-			expect(caught).toBeInstanceOf(ReplayStorageError);
-			expect(caught).toMatchObject({ code: 'REPLAY_STORAGE_FAILED' });
-			expect(caught.op).toBe('publish');
-			expect(caught.cause).toBe(failure);
+			const result = await r.publish(platform, 'chat', 'msg', { id: 1 });
+			expect(result).toEqual({ outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false, error: failure });
+			expect(result.error).toBe(failure);
 		});
 
 		it('publish falls back to platform.publish when localFanoutOnStorageFailure: true', async () => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
-			client.redis.eval = async () => { throw new Error('redis down'); };
+			client.redis.eval = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
 			platform.subscribers = () => 1;
 
 			const result = await r.publish(platform, 'chat', 'msg', { id: 1 });
 
-			expect(result).toBe(true);
+			expect(result).toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
 			// No authoritative seq, and no counter seq in the buffer's seq space.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'msg', data: { id: 1 }, options: { seq: false } }
+				{ topic: 'chat', event: 'msg', data: { id: 1 }, options: { seq: false, relay: false } }
 			]);
 		});
 
 		it('warns once carrying requestId on the localFanout fallback, then suppresses', async () => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
-			client.redis.eval = async () => { throw new Error('redis down'); };
+			client.redis.eval = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));
 			try {
@@ -971,7 +966,7 @@ describe('redis replay (stream backend)', () => {
 			}
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-st', error: { name: 'Error', code: null, message: 'redis down' } });
+			expect(record.attributes).toEqual({ requestId: 'req-st', error: { name: 'Error', code: 'CIRCUIT_BROKEN', message: 'redis down' } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 		});
@@ -979,7 +974,7 @@ describe('redis replay (stream backend)', () => {
 		it('cuts the topic keys out of a fallback report whose error repeats them', async () => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
 			client.redis.eval = async (_script, _numKeys, ...keys) => {
-				throw new Error("backend refused '" + keys.join("', '") + "'");
+				throw Object.assign(new Error("backend refused '" + keys.join("', '") + "'"), { code: 'CIRCUIT_BROKEN' });
 			};
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));

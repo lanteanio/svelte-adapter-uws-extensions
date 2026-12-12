@@ -57,10 +57,10 @@ describe('redis replay', () => {
 			]);
 		});
 
-		it('returns platform.publish result', async () => {
-			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toBe(false);
+		it('reports recipient status independently of persistence', async () => {
+			expect(await replay.publish(platform, 'chat', 'created', { id: 1 })).toEqual({ outcome: 'committed', phase: 'complete', persisted: true, broadcasted: false, seq: 1 });
 			platform.subscribers = () => 1;
-			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toBe(true);
+			expect(await replay.publish(platform, 'chat', 'created', { id: 2 })).toEqual({ outcome: 'committed', phase: 'complete', persisted: true, broadcasted: true, seq: 2 });
 		});
 
 		it('increments the sequence number', async () => {
@@ -1073,7 +1073,7 @@ describe('redis replay', () => {
 			store.destroy();
 			store.destroy();
 			expect(close).toHaveBeenCalledOnce();
-			await expect(publish()).rejects.toThrow();
+			await expect(publish()).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: expect.any(Error) });
 			expect(platform.published).toHaveLength(1);
 			expect(waits.connections).toHaveLength(1);
 		});
@@ -1109,7 +1109,7 @@ describe('redis replay', () => {
 			const first = send(0);
 			await entered.promise;
 			const admitted = Array.from({ length: 509 }, (_, i) => send(i + 1));
-			const refused = send(510).then(() => null, (err) => err);
+			const refused = send(510);
 			const overloaded = [refused];
 			if (storage === 'stream') {
 				overloaded.push(store.publishIdempotent(platform, 'chat', 'change', 511, {
@@ -1127,7 +1127,9 @@ describe('redis replay', () => {
 				await Promise.all([first, ...admitted, ...overloaded]);
 			}
 			expect(errors).toHaveLength(overloaded.length);
-			for (const err of errors) expect(err).toMatchObject({ name: 'RangeError', code: 'REDIS_REPLICATION_CAPACITY' });
+			const capacity = { name: 'RangeError', code: 'REDIS_REPLICATION_CAPACITY' };
+			expect(errors[0]).toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false, error: capacity });
+			if (storage === 'stream') expect(errors[1]).toMatchObject(capacity);
 			await send(512);
 			expect(await store.seq('chat')).toBe(512);
 			expect(platform.published).toHaveLength(512);
@@ -1142,15 +1144,15 @@ describe('redis replay', () => {
 			const hold = Promise.withResolvers();
 			waits.impl = () => { entered.resolve(); return hold.promise; };
 			// A single request exceeding the shared backlog budget still fits on an idle writer.
-			const big = store.publish(platform, 'chat', 'change', 'a'.repeat(9 * 1024 * 1024)).catch((err) => err);
+			const big = store.publish(platform, 'chat', 'change', 'a'.repeat(9 * 1024 * 1024));
 			await entered.promise;
-			const next = store.publish(platform, 'chat', 'change', 'later').catch((err) => err);
+			const next = store.publish(platform, 'chat', 'change', 'later');
 			const immediate = await Promise.race([next, new Promise((resolve) => setImmediate(() => resolve(null)))]);
 			waits.impl = null;
 			hold.reject(new Error('WAIT reply lost'));
-			expect(await big).toBeInstanceOf(Error);
+			expect(await big).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(Error) });
 			await next;
-			expect(immediate).toMatchObject({ code: 'REDIS_REPLICATION_CAPACITY' });
+			expect(immediate).toMatchObject({ outcome: 'storage-rejected', persisted: false, error: { code: 'REDIS_REPLICATION_CAPACITY' } });
 			await store.publish(platform, 'chat', 'change', 'resumed');
 			expect(await store.seq('chat')).toBe(3);
 		});
@@ -1293,8 +1295,8 @@ describe('redis replay', () => {
 			releases[0]();
 
 			await a;
-			await expect(b).rejects.toThrow('client is shut down');
-			await expect(c).rejects.toThrow('client is shut down');
+			await expect(b).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
+			await expect(c).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
 		});
 
 		it('resends a script refused with NOSCRIPT as text ahead of a new WAIT, and ignores the WAIT behind the refusal', async () => {
@@ -1340,7 +1342,7 @@ describe('redis replay', () => {
 			});
 		});
 
-		it('throws ReplicationTimeoutError and skips broadcast when ack < minReplicas', async () => {
+		it('reports ReplicationTimeoutError and skips broadcast when ack < minReplicas', async () => {
 			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, {
 				durability: 'replicated',
@@ -1350,7 +1352,7 @@ describe('redis replay', () => {
 			conns.acks = 1;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
-				.rejects.toBeInstanceOf(ReplicationTimeoutError);
+				.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
 			expect(platform.published).toHaveLength(0);
 		});
 
@@ -1363,12 +1365,7 @@ describe('redis replay', () => {
 			});
 			conns.acks = 1;
 
-			let caught;
-			try {
-				await r.publish(platform, 'chat', 'created', { id: 1 });
-			} catch (err) {
-				caught = err;
-			}
+			const { error: caught } = await r.publish(platform, 'chat', 'created', { id: 1 });
 			expect(caught).toBeInstanceOf(ReplicationTimeoutError);
 			expect(caught).toMatchObject({ code: 'REPLICATION_TIMEOUT' });
 			expect(caught.ack).toBe(1);
@@ -1414,7 +1411,7 @@ describe('redis replay', () => {
 			conns.error = new Error('connection lost');
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
-				.rejects.toThrow('connection lost');
+				.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: conns.error });
 			expect(reports).toEqual(['failure']);
 			expect(breaker.failures).toBe(1);
 			expect(await r.seq('chat')).toBe(2);
@@ -1432,7 +1429,7 @@ describe('redis replay', () => {
 			conns.error = new Error('connection lost');
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
-				.rejects.toThrow('connection lost');
+				.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: conns.error });
 			expect(platform.published).toHaveLength(0);
 		});
 
@@ -1483,7 +1480,7 @@ describe('redis replay', () => {
 			expect(bDone).toBe(true);
 		});
 
-		it('an under-acked WAIT rejects EVERY write in its pipeline with ReplicationTimeoutError', async () => {
+		it('an under-acked WAIT reports ReplicationTimeoutError for every write in its pipeline', async () => {
 			const conns = stubReplicatedConnections(client);
 			const r = createReplay(client, { durability: 'replicated', minReplicas: 2, replicationTimeoutMs: 500 });
 			await r.publish(platform, 'chat', 'created', { id: 'warm' });
@@ -1500,8 +1497,8 @@ describe('redis replay', () => {
 			await a;
 			while (releases.length < 2) await new Promise((res) => setTimeout(res, 0));
 			releases[1](1);
-			await expect(bp).rejects.toBeInstanceOf(ReplicationTimeoutError);
-			await expect(cp).rejects.toBeInstanceOf(ReplicationTimeoutError);
+			await expect(bp).resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
+			await expect(cp).resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
 		});
 
 		it('stores with different (minReplicas, timeout) never share a WAIT', async () => {
@@ -1533,7 +1530,7 @@ describe('redis replay', () => {
 			conns.acks = 0;
 
 			await expect(r.publish(platform, 'chat', 'created', { id: 1 }))
-				.rejects.toBeInstanceOf(ReplicationTimeoutError);
+				.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
 			// WAIT succeeded as a command; durability check is a separate
 			// signal layer and should not trip the breaker.
 			expect(breaker.failures).toBe(0);
@@ -1565,25 +1562,21 @@ describe('redis replay', () => {
 	});
 
 	describe('storage failure', () => {
-		function failEval(c) {
+		function failEval(c, refused = true) {
 			const orig = c.redis.eval;
 			const failure = new Error('redis down');
+			if (refused) failure.code = 'CIRCUIT_BROKEN';
 			c.redis.eval = async () => { throw failure; };
 			return { failure, restore: () => { c.redis.eval = orig; } };
 		}
 
-		it('throws ReplayStorageError when storage fails (default behavior)', async () => {
+		it('reports an ambiguous append and preserves the storage error', async () => {
 			const r = createReplay(client);
-			const { failure, restore } = failEval(client);
+			const { failure, restore } = failEval(client, false);
 
-			let caught;
-			try { await r.publish(platform, 'chat', 'created', { id: 1 }); }
-			catch (err) { caught = err; }
-
-			expect(caught).toBeInstanceOf(ReplayStorageError);
-			expect(caught).toMatchObject({ code: 'REPLAY_STORAGE_FAILED' });
-			expect(caught.op).toBe('publish');
-			expect(caught.cause).toBe(failure);
+			const result = await r.publish(platform, 'chat', 'created', { id: 1 });
+			expect(result).toEqual({ outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false, error: failure });
+			expect(result.error).toBe(failure);
 			expect(platform.published).toHaveLength(0);
 
 			restore();
@@ -1596,10 +1589,10 @@ describe('redis replay', () => {
 
 			const result = await r.publish(platform, 'chat', 'created', { id: 1 });
 
-			expect(result).toBe(true);
+			expect(result).toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
 			// No authoritative seq, and no counter seq in the buffer's seq space.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: false } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: false, relay: false } }
 			]);
 
 			restore();
@@ -1620,7 +1613,7 @@ describe('redis replay', () => {
 			}
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-ss', error: { name: 'Error', code: null, message: 'redis down' } });
+			expect(record.attributes).toEqual({ requestId: 'req-ss', error: { name: 'Error', code: 'CIRCUIT_BROKEN', message: 'redis down' } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 		});
@@ -1629,7 +1622,7 @@ describe('redis replay', () => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true });
 			const orig = client.redis.eval;
 			client.redis.eval = async (_script, _numKeys, ...keys) => {
-				throw new Error("backend refused '" + keys.join("', '") + "'");
+				throw Object.assign(new Error("backend refused '" + keys.join("', '") + "'"), { code: 'CIRCUIT_BROKEN' });
 			};
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));

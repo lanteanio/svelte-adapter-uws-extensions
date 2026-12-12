@@ -10,7 +10,7 @@ When a client requests replay, the buffer checks whether the client's last-seen 
 
 > **Replay authorization.** Grant the socket access to the topic before calling `replay()`. The Redis and PostgreSQL stores use the adapter's `authorizeReplay` contract. A request that arrives during a subscribe waits for it to settle. The socket must hold the topic before and after `platform.checkSubscribe(ws, topic, { requireGrant: true })`, including when wire-subscribe authorization is disabled. A refusal sends `denied` on `__replay:{topic}` and resolves without a watermark. The adapter limits each socket to 64 concurrent requests and omits string request IDs longer than 256 UTF-16 code units. Forward client replay frames to the store so it can resolve pending subscriptions and return a terminal response. Use `resumeHook()` for adapter-managed recovery on subscribe, including plugin-owned topics. See [Authorize every extension call](../operations/authorization.md).
 
-A narrower probe, `gap(topic, lastSeenSeq)`, returns `{ truncated, missingFrom }` for SSR loaders choosing between an incremental fetch and a full reload. On a counter-numbered topic it checks only the next seq, `lastSeenSeq + 1`. `gap(topic, 0)` always returns `{ truncated: false, missingFrom: null }` because a client with no position loads in full. At a nonzero position on a vacant topic, `gap()` reports truncation because the store cannot continue that cursor. Wire `replay()` on a vacant topic sends a plain `end` when the request omits the epoch, and an `end` with `truncated: true` when the supplied epoch is stale. Carry the epoch and use `read()` to verify that the store can continue a cursor. Await `publishOutcome()` for an explicit storage, retention and live-delivery result on either backend. [Replay publish outcomes](../replay-publish-outcomes.md)
+A narrower probe, `gap(topic, lastSeenSeq)`, returns `{ truncated, missingFrom }` for SSR loaders choosing between an incremental fetch and a full reload. On a counter-numbered topic it checks only the next seq, `lastSeenSeq + 1`. `gap(topic, 0)` always returns `{ truncated: false, missingFrom: null }` because a client with no position loads in full. At a nonzero position on a vacant topic, `gap()` reports truncation because the store cannot continue that cursor. Wire `replay()` on a vacant topic sends a plain `end` when the request omits the epoch, and an `end` with `truncated: true` when the supplied epoch is stale. Carry the epoch and use `read()` to verify that the store can continue a cursor. Await `publish()` for an explicit storage, retention and live-delivery result on either backend. [Replay publish outcomes](../replay-publish-outcomes.md)
 
 ### Aggregate vs broadcast topics
 
@@ -43,7 +43,7 @@ export const actions = {
 };
 ```
 
-The buffer publishes the sequence and generation from the same durable write. Keep the `seq` and `epoch` of each numbered live frame together. A topic reset can reuse a sequence under a different generation. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](pubsub.md#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` sends while storage is down, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
+The buffer publishes the sequence and generation from the same durable write. Keep the `seq` and `epoch` of each numbered live frame together. A topic reset can reuse a sequence under a different generation. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](pubsub.md#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` can attempt after a confirmed refusal, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
 
 <!-- doc-code: ambient names="db,replay" -->
 ```js
@@ -200,7 +200,7 @@ This pairs with the durable task runner (`postgres/tasks`): a task that publishe
 
 ### Replicated durability
 
-For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](../replay-durability.md)). Call `replay.destroy()` to close the buffer's replication sockets during teardown. If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
+For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](../replay-durability.md)). Call `replay.destroy()` to close the buffer's replication sockets during teardown. If fewer than `minReplicas` replicas ack within the timeout, `publish()` returns `indeterminate` with a `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
 
 <!-- doc-code: ambient names="order,platform,redis" -->
 ```js
@@ -212,18 +212,16 @@ const replay = createReplay(redis, {
   replicationTimeoutMs: 1000
 });
 
-try {
-  await replay.publish(platform, 'orders', 'created', order);
-} catch (err) {
-  if (err instanceof ReplicationTimeoutError) {
-    // err.ack, err.minReplicas, err.timeoutMs available for logging
-    // The entry can already be stored. Use stream publishIdempotent for retryable writes.
-  }
-  throw err;
+const result = await replay.publish(platform, 'orders', 'created', order);
+if (result.outcome === 'indeterminate' && result.error instanceof ReplicationTimeoutError) {
+  console.warn('Replica acknowledgements', result.error.ack, result.error.minReplicas);
+  // Reconcile the existing entry before retrying.
+} else if (result.outcome !== 'committed') {
+  console.warn('Replay publish', result.outcome, result.phase);
 }
 ```
 
-Once the write succeeds, the entry is in the buffer on the master. An ordinary `publish()` retry can append a second entry. For retryable writes, use stream-backed `publishIdempotent` with the same producer and request IDs. A dedup hit still runs WAIT and throws `ReplicationTimeoutError` until enough replicas acknowledge the entry. WAIT command errors count as breaker failures. A response with too few acknowledgements raises `ReplicationTimeoutError` and leaves the breaker healthy.
+Once the write succeeds, the entry is in the buffer on the master. An ordinary `publish()` retry can append a second entry. For retryable writes, use stream-backed `publishIdempotent` with the same producer and request IDs. A dedup hit still runs WAIT and throws `ReplicationTimeoutError` until enough replicas acknowledge the entry. WAIT command errors count as breaker failures. A response with too few acknowledgements reports `ReplicationTimeoutError` and leaves the breaker healthy.
 
 ### API
 
@@ -231,7 +229,7 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 
 | Method | Description |
 |---|---|
-| `publish(platform, topic, event, data, options?)` | Store + broadcast; optional `{ seq }` uses caller numbering ([caller numbering](../replay-topics.md#caller-numbered-topics)). May throw `ReplicationTimeoutError` when `durability: 'replicated'`. |
+| `publish(platform, topic, event, data, options?)` | Store + broadcast; optional `{ seq }` uses caller numbering ([caller numbering](../replay-topics.md#caller-numbered-topics)). Returns a [publish outcome](../replay-publish-outcomes.md). |
 | `seq(topic)` | Current sequence number |
 | `gap(topic, lastSeenSeq)` | Probe for a buffer gap. Returns `{ truncated, missingFrom }` |
 | `read(topic, sinceSeq, epoch?)` | Atomic `{ events, seq, epoch, complete }` snapshot; establishes an expiring vacant generation when empty (pass validated topic names) |

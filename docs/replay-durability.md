@@ -20,17 +20,17 @@
 
 | Outcome | `publish()` | Broadcast | Breaker | Metric |
 |---|---|---|---|---|
-| At least `minReplicas` replicas acknowledged | resolves | yes, with the stored seq | success | `replay_replications_total` |
-| Fewer replicas acknowledged within `replicationTimeoutMs` | throws `ReplicationTimeoutError` (`ack`, `minReplicas`, `timeoutMs`) | no | success | `replay_replication_timeouts_total` |
-| The `WAIT` itself failed (connection lost, command deadline) | throws the `WAIT` error as it is | no | one failure | - |
-| The writer reached its local capacity | throws a `RangeError` with code `REDIS_REPLICATION_CAPACITY` | no, including with local fallback enabled | unchanged | - |
-| The script failed | throws `ReplayStorageError`, or falls back to local fanout under `localFanoutOnStorageFailure` | only on that fallback | one failure | - |
+| At least `minReplicas` replicas acknowledged | `committed` on successful fan-out | yes, with the stored seq | success | `replay_replications_total` |
+| Fewer replicas acknowledged within `replicationTimeoutMs` | `indeterminate` with `ReplicationTimeoutError` (`ack`, `minReplicas`, `timeoutMs`) | no | success | `replay_replication_timeouts_total` |
+| The `WAIT` itself failed (connection lost, command deadline) | `indeterminate` with the `WAIT` error | no | one failure | - |
+| The writer reached its local capacity | `storage-rejected` with a `RangeError` with code `REDIS_REPLICATION_CAPACITY` | no, including with local fallback enabled | unchanged | - |
+| The script reply was lost | `indeterminate` with `persisted: null` | no | one failure | - |
 
 In the first three rows the entry is stored on the master: other instances replay it, and only the local broadcast is held back. That is why a failed `WAIT` never takes the `localFanoutOnStorageFailure` fallback, which exists for writes that did not reach storage.
 
 `WAIT` confirms replication at the time of the reply. A later failover can promote a replica outside that set and lose the entry. See the [Redis WAIT reference](https://redis.io/docs/latest/commands/wait/).
 
-A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer returns the error and disables ioredis's automatic Cluster pipeline retries on failover (`retryDelayOnFailover: 0`) and cluster-down (`retryDelayOnClusterDown: 0`), handling `CLUSTERDOWN` per write through its own bounded redirect loop. A custom `reconnectOnError` policy still reconnects the writer when requested. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
+A connection can close after Redis applies an ordinary publish and before the client receives its reply. The writer reports the error in the [publish outcome](replay-publish-outcomes.md) and disables ioredis's automatic Cluster pipeline retries on failover (`retryDelayOnFailover: 0`) and cluster-down (`retryDelayOnClusterDown: 0`), handling `CLUSTERDOWN` per write through its own bounded redirect loop. A custom `reconnectOnError` policy still reconnects the writer when requested. A caller that needs to retry delivery can use a stream-backed `publishIdempotent` with the same producer and request identifiers.
 
 ## Idempotent publish
 

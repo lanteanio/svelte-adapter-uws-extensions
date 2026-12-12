@@ -168,11 +168,12 @@ describe.each([
 			await store.publish(local, topic, 'event', { warm: true });
 			const before = await store.seq(topic);
 			dropping = true;
-			const result = await store.publish(local, topic, 'event', { applied: true }).then(() => null, (err) => err);
+			const result = await store.publish(local, topic, 'event', { applied: true });
 			expect(lost).toEqual(['evalsha', 'wait']);
 			expect(await store.seq(topic)).toBe(before + 1);
 			expect((await store.since(topic, before)).map((item) => item.data)).toEqual([{ applied: true }]);
-			expect(result?.message).toContain('Connection is closed.');
+			expect(result).toMatchObject({ outcome: 'indeterminate', persisted: null, broadcasted: false });
+			expect(result.error.message).toContain('Connection is closed.');
 			expect(local.published).toHaveLength(1);
 		} finally {
 			await probe.quit();
@@ -187,17 +188,17 @@ describe.each([
 		let confirmed;
 		try {
 			for (let i = 0; i < 3; i++) {
-				refused.push(await replay.publish(platform, stalled.topic, 'created', { i }).then(() => null, (err) => err));
+				refused.push(await replay.publish(platform, stalled.topic, 'created', { i }));
 			}
-			confirmed = await replay.publish(platform, healthy.topic, 'created', { ok: true }).then(() => 'confirmed', (err) => err);
+			confirmed = await replay.publish(platform, healthy.topic, 'created', { ok: true });
 		} finally {
 			await stalled.replica.call('CLIENT', 'UNPAUSE');
 		}
-		for (const err of refused) {
-			expect(err).toBeInstanceOf(ReplicationTimeoutError);
-			expect(err.ack).toBe(0);
+		for (const result of refused) {
+			expect(result).toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
+			expect(result.error.ack).toBe(0);
 		}
-		expect(confirmed).toBe('confirmed');
+		expect(confirmed.outcome).toBe('committed');
 		// The refused writes are stored on the master all the same.
 		await caughtUp(stalled.node);
 		const stored = await replay.since(stalled.topic, 0);
@@ -317,7 +318,7 @@ describe.each([
 			await dst.replica.call('CLIENT', 'PAUSE', String(PAUSE_MS), 'WRITE');
 			try {
 				await expect(replay.publish(platform, src.topic, 'created', { held: true }))
-					.rejects.toBeInstanceOf(ReplicationTimeoutError);
+					.resolves.toMatchObject({ outcome: 'indeterminate', persisted: true, broadcasted: false, error: expect.any(ReplicationTimeoutError) });
 			} finally {
 				await dst.replica.call('CLIENT', 'UNPAUSE');
 			}

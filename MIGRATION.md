@@ -810,9 +810,17 @@ An explicit sequence must be a positive safe integer or a bigint between 1 and
 Mixing modes rejects with `REPLAY_SEQ_MODE`, and an explicit sequence at or
 below the current sequence rejects with `REPLAY_SEQ_NOT_INCREASING`.
 
-**Action.** Remove extra publish options, and validate topic and event before
-calling replay `publish()`. Check `replayModule.features?.callerSeq === true`
-before depending on explicit numbering. Keep numbering and authority stable
+**Action.** Await `buffer.publish()` and inspect `result.outcome`. Replace
+`publishOutcome()` calls with `publish()` and remove boolean checks on
+the return value. The object is truthy even when storage rejected a write.
+`result.broadcasted` reports live delivery separately. An unknown commit
+or a failed delivery after persistence needs reconciliation before retrying.
+See [publish outcomes](docs/replay-publish-outcomes.md). Stream
+`publishIdempotent()` and PostgreSQL `publishBatch()` keep their contracts.
+
+Remove extra publish options, and validate topic and event before
+calling replay `publish()`. Check `buffer.features?.callerSeq === true`
+on the installed buffer or wrapper before depending on explicit numbering. Keep numbering and authority stable
 for each topic name across clears, expiry, eviction and restarts. See
 [caller-numbered topics](docs/replay-topics.md#caller-numbered-topics).
 
@@ -2617,6 +2625,8 @@ These change observable runtime behavior. Most apps are unaffected; a few will n
 **How to migrate.** Update any client-side end-marker check from `data === null` to an object check. Handle or ignore the new `truncated` event in your replay store.
 
 ### `replay.publish()` storage failures throw `ReplayStorageError`
+
+For 0.6 and later, use [publish outcomes](docs/replay-publish-outcomes.md). This section covers the 0.5 API.
 
 **What changed.** Storage failures in `publish()` (and `publishIdempotent` on the stream backend) now throw `ReplayStorageError` with the original error preserved on `.cause`. Pre-fix the underlying error propagated raw. Affects `redis/replay`, `redis/replay-stream`, and `postgres/replay`.
 

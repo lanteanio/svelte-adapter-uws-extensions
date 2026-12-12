@@ -1,5 +1,5 @@
 // Public spellings match the adapter replay server's caller-numbered contract.
-export const features = Object.freeze({ callerSeq: true, publishOutcome: true });
+export const features = Object.freeze({ callerSeq: true });
 const PLATFORM_PUBLISH_KEYS = new Set(['relay', 'compress', 'jitterMs']);
 
 /** Describe a rejected value without reading its contents or invoking application code.

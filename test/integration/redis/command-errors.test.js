@@ -143,11 +143,11 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 
 		const replay = createReplay(client, {});
 		stoppers.push(() => replay.destroy?.());
-		const stored = await replay.publish({ publish() { return 0; } }, '@t/tenant-77/' + token, 'created', { body: RECORD }).catch((e) => e);
-		expect(stored.code).toBe('REPLAY_STORAGE_FAILED');
-		expect(stored.cause).toBeInstanceOf(Error);
-		expect(stored.cause.message).toMatch(/^NOPERM/);
-		expect(typeof stored.cause.command.name).toBe('string');
+		const { error: stored, outcome } = await replay.publish({ publish() { return 0; } }, '@t/tenant-77/' + token, 'created', { body: RECORD });
+		expect(outcome).toBe('indeterminate');
+		expect(stored).toBeInstanceOf(Error);
+		expect(stored.message).toMatch(/^NOPERM/);
+		expect(typeof stored.command.name).toBe('string');
 		expectHandedOn(stored, [token, 'local seqKey']);
 
 		const crdt = createCrdtCluster(client, { persistLeaseMs: 300, onError: () => {} });
@@ -251,8 +251,8 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 			expectHandedOn(await sessions.get(token).catch((e) => e), [token]);
 			const replay = createReplay(client, {});
 			stoppers.push(() => replay.destroy?.());
-			const stored = await replay.publish({ publish() { return 0; } }, 'room', 'created', { body: RECORD }).catch((e) => e);
-			expect(stored.code).toBe('REPLAY_STORAGE_FAILED');
+			const { error: stored, outcome } = await replay.publish({ publish() { return 0; } }, 'room', 'created', { body: RECORD });
+			expect(outcome).toBe('indeterminate');
 			expectHandedOn(stored, [token]);
 			crdt.relayUpdate('decl', 'doc-' + token, DOC);
 			await sleep(400);

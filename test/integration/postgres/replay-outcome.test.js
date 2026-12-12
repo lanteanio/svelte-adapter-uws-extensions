@@ -1,3 +1,4 @@
+import { exerciseReplayWrapper } from '../helpers/replay-wrapper.js';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createReplay } from '../../../src/postgres/replay.js';
@@ -24,23 +25,26 @@ afterAll(async () => {
 	await client.end();
 });
 
-it('preserves boolean publishing and distinguishes confirmed storage rejection, fallback and partial transport failure', async () => {
+it('forwards sequence authority through an opted-in wrapper', async () => {
+	await exerciseReplayWrapper(durable);
+});
+
+it('distinguishes confirmed storage rejection, fallback and partial transport failure', async () => {
 	const platform = { publish: vi.fn(() => false) };
-	await expect(durable.publish(platform, 'legacy', 'ok', 1)).resolves.toBe(false);
-	const noRecipients = await durable.publishOutcome(platform, 'new', 'ok', 1);
+	const noRecipients = await durable.publish(platform, 'new', 'ok', 1);
 	expect(noRecipients).toEqual({ outcome: 'committed', persisted: true, broadcasted: false, seq: 1, phase: 'complete' });
 	platform.publish.mockClear();
-	await expect(durable.publishOutcome(platform, 'new', 'reject', 2)).resolves.toMatchObject({
+	await expect(durable.publish(platform, 'new', 'reject', 2)).resolves.toMatchObject({
 		outcome: 'storage-rejected', phase: 'storage', persisted: false, broadcasted: false, error: { code: '23514' }
 	});
 	expect(platform.publish).not.toHaveBeenCalled();
-	await expect(available.publishOutcome(platform, 'new', 'reject', 2)).resolves.toMatchObject({
+	await expect(available.publish(platform, 'new', 'reject', 2)).resolves.toMatchObject({
 		outcome: 'degraded', persisted: false, broadcasted: false, error: { code: '23514' }
 	});
-	expect(platform.publish).toHaveBeenCalledExactlyOnceWith('new', 'reject', 2, { seq: false });
+	expect(platform.publish).toHaveBeenCalledExactlyOnceWith('new', 'reject', 2, { seq: false, relay: false });
 	const failure = new Error('transport stopped');
 	platform.publish.mockImplementation(() => { throw failure; });
-	await expect(durable.publishOutcome(platform, 'new', 'ok', 2)).resolves.toEqual({
+	await expect(durable.publish(platform, 'new', 'ok', 2)).resolves.toEqual({
 		outcome: 'fanout-failed', phase: 'fanout', persisted: true, broadcasted: null, seq: 2, error: failure
 	});
 	expect((await durable.read('new', 1)).events).toHaveLength(1);
@@ -54,10 +58,10 @@ it('keeps retention failures and combined transport failures distinct from rejec
 	await client.query(`CREATE TRIGGER retention_failure BEFORE DELETE ON ${table}
 		FOR EACH ROW EXECUTE FUNCTION ${table}_fail_trim()`);
 	try {
-		const failedTrim = await durable.publishOutcome(platform, 'trim', 'ok', 2);
+		const failedTrim = await durable.publish(platform, 'trim', 'ok', 2);
 		expect(failedTrim).toMatchObject({ outcome: 'retention-failed', phase: 'retention', persisted: true, broadcasted: true, seq: 2, error: { code: 'P0001' } });
 		platform.publish.mockImplementation(() => { throw new Error('transport'); });
-		const both = await durable.publishOutcome(platform, 'trim', 'ok', 3);
+		const both = await durable.publish(platform, 'trim', 'ok', 3);
 		expect(both).toMatchObject({ outcome: 'retention-failed', seq: 3, persisted: true, broadcasted: null });
 		expect(both.error.errors.map(e => e.message)).toEqual(['transport', 'fixture retention failure']);
 		expect((await client.query(`SELECT count(*) FROM ${table} WHERE topic='trim'`)).rows[0].count).toBe('3');
@@ -73,7 +77,7 @@ it('does not repeat a committed PostgreSQL event after a lost response in availa
 	});
 	const platform = { publish: vi.fn() };
 	try {
-		await expect(available.publishOutcome(platform, 'lost', 'ok', 1)).resolves.toMatchObject({
+		await expect(available.publish(platform, 'lost', 'ok', 1)).resolves.toMatchObject({
 			outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false
 		});
 		expect(platform.publish).not.toHaveBeenCalled();

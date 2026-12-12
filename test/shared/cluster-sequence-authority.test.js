@@ -521,7 +521,9 @@ describe('replay on a multi-worker runtime', () => {
 		const a = clusteredPlatform();
 		const replay = createRedisReplay(client);
 		try {
-			await expect(replay.publish(a, 'chat', 'created', { id: 1 })).rejects.toThrow(policy.CLUSTER_SEQUENCE_ERROR);
+			const result = await replay.publish(a, 'chat', 'created', { id: 1 });
+			expect(result).toMatchObject({ outcome: 'fanout-failed', persisted: true, seq: 1, broadcasted: null });
+			expect(result.error.message).toContain(policy.CLUSTER_SEQUENCE_ERROR);
 		} finally {
 			replay.destroy?.();
 		}
@@ -532,9 +534,9 @@ describe('replay on a multi-worker runtime', () => {
 		const a = clusteredPlatform();
 		const replay = createRedisReplay(client, { storage, localFanoutOnStorageFailure: true });
 		const orig = client.redis.eval;
-		client.redis.eval = async () => { throw new Error('redis down'); };
+		client.redis.eval = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
 		const evalsha = client.redis.evalsha;
-		client.redis.evalsha = async () => { throw new Error('redis down'); };
+		client.redis.evalsha = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
 			await replay.publish(a, 'chat', 'created', { id: 1 });
@@ -544,7 +546,7 @@ describe('replay on a multi-worker runtime', () => {
 			replay.destroy?.();
 		}
 		expect(a.refused).toEqual([]);
-		expect(a.published[0].options).toEqual({ seq: false });
+		expect(a.published[0].options).toEqual({ seq: false, relay: false });
 	});
 
 	it('postgres replay publishes single and batched frames through the bus-wrapped platform', async () => {
@@ -579,7 +581,7 @@ describe('replay on a multi-worker runtime', () => {
 		const orig = pg.query.bind(pg);
 		pg.query = async (textOrObj, values) => {
 			const name = typeof textOrObj === 'object' ? textOrObj.name : '';
-			if (name && name.startsWith('replay_publish')) throw new Error('db down');
+			if (name && name.startsWith('replay_publish')) throw Object.assign(new Error('query rejected'), { code: '23514', severity: 'ERROR' });
 			return orig(textOrObj, values);
 		};
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -590,7 +592,7 @@ describe('replay on a multi-worker runtime', () => {
 			replay.destroy();
 		}
 		expect(a.refused).toEqual([]);
-		expect(a.published.map((f) => f.options)).toEqual([{ seq: false }, { seq: false }]);
+		expect(a.published.map((f) => f.options)).toEqual([{ seq: false, relay: false }, { seq: false }]);
 	});
 });
 
