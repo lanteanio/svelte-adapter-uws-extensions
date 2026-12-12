@@ -4,8 +4,7 @@
 
 # svelte-adapter-uws-extensions
 
-Run one [svelte-adapter-uws](https://github.com/lanteanio/svelte-adapter-uws)
-app on many instances with Redis and PostgreSQL.
+Run a SvelteKit WebSocket app on many instances with Redis and PostgreSQL.
 
 [Docs](https://svelte-realtime.dev/docs/ecosystem/extensions) |
 [Tutorial](https://svelte-realtime.dev/tutorial) |
@@ -21,6 +20,13 @@ has asynchronous methods, and a distributed [lock](docs/extensions/lock.md)
 gives you a lease that can expire while work is still running.
 
 ## Quick start
+
+Choose one active adapter and its matching Vite plugin. This example uses
+`svelte-adapter-uws` on Node.js. For a Node.js host without the native addon,
+install `svelte-adapter-ws` instead, use its package name in both adapter
+imports below and skip the uWS preflight. For Bun, use
+`svelte-adapter-bunserve`. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter)
+for configuration, platform APIs and plugin contracts.
 
 In a SvelteKit 3 app with `"#lib/*": "./src/lib/*"` in `package.json` imports,
 use these files. On SvelteKit 2 replace `#lib/` with `$lib/` and follow the
@@ -139,7 +145,7 @@ see [public entry points](docs/public-entries.md).
 
 ## Compatibility and requirements
 
-Use the same release series for all packages in an application.
+For the uWS adapter, use matching release series.
 
 | Series | svelte-adapter-uws | svelte-adapter-uws-extensions | svelte-realtime (optional) |
 | --- | --- | --- | --- |
@@ -147,8 +153,8 @@ Use the same release series for all packages in an application.
 | 0.5 | `@0.5` | `@0.5` | `@0.5` |
 
 - Use SvelteKit 2 or 3 with Node.js 22 or later. Check your SvelteKit and Vite versions for any
-  higher minimum. Wait for `preflight OK` before connecting a backend.
-- For Yarn, follow the adapter's [native dependency instructions](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers).
+  higher minimum. With uWS, wait for `preflight OK` before connecting a backend.
+- For Yarn with uWS, follow the adapter's [native dependency instructions](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers).
 - [Redis](docs/extensions/redis.md) requires Redis 6.2+ or Valkey 7.2+.
   Sharded pub/sub and functions require Redis 7+ or Valkey 7.2+.
   Presence requires Redis 7.4+ or Valkey 9.0+.
