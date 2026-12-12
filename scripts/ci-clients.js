@@ -11,7 +11,7 @@ export function clientSpecs(profile, table, manifest, published = {}) {
 		const range = manifest[policy.section][name];
 		let version = semver.minVersion(range)?.version;
 		if (profile === 'latest') {
-			version = policy.latest === 'latest' ? 'latest' : semver.maxSatisfying(published[name] ?? [], range, { includePrerelease: true });
+			version = policy.latest === 'latest' ? 'latest' : semver.maxSatisfying(published[name] ?? [], range);
 		}
 		if (!version) throw new Error('Cannot resolve client version for ' + name);
 		return name + '@' + version;
