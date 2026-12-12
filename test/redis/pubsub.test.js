@@ -762,6 +762,20 @@ describe('redis pubsub bus', () => {
 			expect(platform.published).toHaveLength(1);
 		});
 
+		it('filters invalid event names before dispatching a received envelope', async () => {
+			const receiver = createPubSubBus(client);
+			const target = mockPlatform();
+			const received = vi.spyOn(target, 'deliverReceived');
+			await receiver.activate(target);
+			try {
+				for (const event of ['bad"quote', 'bad\nline', 'created']) {
+					await client.redis.publish('uws:pubsub', JSON.stringify({ instanceId: 'peer', topic: 'chat', event, data: 1 }));
+				}
+				await settle();
+				expect(received.mock.calls.map(args => args[1])).toEqual(['created']);
+			} finally { await receiver.deactivate(); }
+		});
+
 		it('skips malformed messages', async () => {
 			await bus.activate(platform);
 			await client.redis.publish('uws:pubsub', 'not-json');

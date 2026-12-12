@@ -255,7 +255,7 @@ describe('postgres notify bridge', () => {
 				replica._killConnection();
 				await vi.advanceTimersByTimeAsync(50);
 				const notices = platform.published.filter(item => item.event === '__realtime.gap');
-				expect(notices).toEqual([{ topic: '@t/a/items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { relay: false, seq: false, jitterMs: 1000 } }]);
+				expect(notices).toEqual([{ topic: '@t/a/items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnected' }, options: { relay: false, seq: false, jitterMs: 1000 } }]);
 			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
 		});
 
@@ -559,6 +559,16 @@ describe('postgres notify bridge', () => {
 			}));
 
 			expect(platform.published).toHaveLength(0);
+		});
+
+		it('filters malformed event names before dispatching a notification', async () => {
+			const received = vi.spyOn(platform, 'deliverReceived');
+			bridge = createNotifyBridge(client, { channel: 'changes' });
+			await bridge.activate(platform);
+			for (const event of ['bad"quote', 'bad\nline', 'created']) {
+				client._simulate('changes', JSON.stringify({ topic: 'orders', event, data: 1 }));
+			}
+			expect(received.mock.calls.map(args => args[1])).toEqual(['created']);
 		});
 
 		it('skips malformed JSON', async () => {

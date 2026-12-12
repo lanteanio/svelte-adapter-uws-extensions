@@ -70,7 +70,7 @@ describe('postgres notify bridge (integration)', () => {
 		await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: topics[0], event: 'missed' })]);
 		await waitFor(() => platform.published.length === 2, 4000);
 		expect(listener).not.toBe(original);
-		expect(platform.published).toEqual(topics.map(topic => ({ topic, event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { seq: false, relay: false, jitterMs: 1000 } })));
+		expect(platform.published).toEqual(topics.map(topic => ({ topic, event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnected' }, options: { seq: false, relay: false, jitterMs: 1000 } })));
 		await client.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: topics[0], event: 'restored' })]);
 		await waitFor(() => platform.published.some(item => item.event === 'restored'));
 	});

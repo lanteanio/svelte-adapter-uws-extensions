@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The PostgreSQL notification bridge now reports `reconnected` after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
 - Function-library version refusals now release a circuit-breaker probe without counting a local capability mismatch as an outage. Redis rate limits identify the NUL tenant delimiter consistently with the adapter.
 - Redis bus single JSON publications now reuse the application value serialized for the local adapter when building the remote envelope. An accessor or toJSON method that returns a different value on each call can no longer make peers observe different values.
 - Redis sessions, locks, leader election, clocks and publish-rate broadcasts now check the shared circuit breaker before reporting outcomes. A broken circuit or a probe held by another caller prevents new commands. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.

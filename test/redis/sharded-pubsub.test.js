@@ -547,6 +547,21 @@ describe('redis sharded bus', () => {
 	});
 
 	describe('cross-instance delivery', () => {
+		it('filters invalid event names before dispatching a received envelope', async () => {
+			const receiver = createShardedBus(client);
+			const target = mockPlatform();
+			const received = vi.spyOn(target, 'deliverReceived');
+			await receiver.activate(target);
+			try {
+				await receiver.follow('chat');
+				for (const event of ['bad"quote', 'bad\nline', 'created']) {
+					await client.redis.spublish('uws:sharded:chat', JSON.stringify({ instanceId: 'peer', topic: 'chat', event, data: 1 }));
+				}
+				await settle();
+				expect(received.mock.calls.map(args => args[1])).toEqual(['created']);
+			} finally { await receiver.deactivate(); }
+		});
+
 		it('forwards smessage to the local platform with relay: false', async () => {
 			// Two buses sharing the same client to simulate two replicas.
 			const busA = createShardedBus(client);

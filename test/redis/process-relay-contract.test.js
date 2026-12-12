@@ -55,6 +55,12 @@ for (const [name, factory] of [['standard', createPubSubBus], ['sharded', create
 			return { source, sibling, remote, wrapped: nodes[0].bus.wrap(source), client };
 		}
 
+		it('reports admission to the sibling relay even without local subscribers', async () => {
+			const { wrapped } = await setup();
+			expect(wrapped.publish('room', 'event', 1, { seq: false })).toBe(true);
+			expect(wrapped.publish('room', 'event', 2, { seq: false, relay: false })).toBe(false);
+		});
+
 		it('uses Redis for sibling delivery when ordinary native admission is unobservable', async () => {
 			expect(MULTI_WORKER_RUNTIME).toBe(true);
 			const { source, sibling, remote, wrapped } = await setup();

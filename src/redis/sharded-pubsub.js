@@ -2107,7 +2107,7 @@ export function createShardedBus(client, options = {}) {
 				const result = wire
 					? platform.publishWire(topic, event, capturedData, capturedData === data ? wire : receiptWire(wire), delivery)
 					: platform.publish(topic, event, capturedData, delivery);
-				return !wire && queued && event === GAP_EVENT ? true : result;
+				return !wire && queued && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 			}
 			const publishTraced = (topic, event, data, opts) => {
 				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
@@ -2118,7 +2118,7 @@ export function createShardedBus(client, options = {}) {
 					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(channelFor(topic), singleEnvelope(topic, event, data, opts), [topic], traceContext);
-					return scheduled && event === GAP_EVENT ? true : result;
+					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				});
 			};
 			// A batch with nothing to relay opens no operation, like a publish
@@ -2283,7 +2283,7 @@ export function createShardedBus(client, options = {}) {
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = scheduleRelay(channelFor(topic), stringifyRelayEnvelope(singleEnvelope(topic, event, data, opts)), [topic]);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.
-					return scheduled && event === GAP_EVENT ? true : result;
+					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 				},
 				batch: typeof platform.batch === 'function' ? batch : undefined,
 				publishBatched: typeof platform.publishBatched === 'function' ? publishBatched : undefined,

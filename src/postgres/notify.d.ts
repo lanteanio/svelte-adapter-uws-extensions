@@ -16,7 +16,12 @@ export interface NotifyEnvelope {
 	tracestate?: string;
 }
 
-export interface NotifyBridgeOptions {
+export type NotifyBridgeOptions = NotifyBridgeSettings & (
+	| { multiListener?: 'all' }
+	| { multiListener: 'advisory'; lockId: number; gapTopics: NonNullable<NotifyBridgeSettings['gapTopics']> }
+);
+
+interface NotifyBridgeSettings {
 	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
 	platformContract?: PlatformContract;
 	/** Postgres LISTEN channel name (1 to 63 ASCII identifier bytes). Required. */
