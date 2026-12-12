@@ -21,22 +21,25 @@ for (const [name, factory, prefix, command] of [
 	const client = createBackendClient({ options: isClusterBackend() ? { redisOptions: auth } : auth });
 	const metrics = createMetrics();
 	const channel = 'inttest-outcome:' + user;
-	const options = { channel, channelPrefix: channel + ':' };
+	// An application topic also schedules a recovery notice after refusal.
+	// Use a system topic to isolate these counters from that extra publish.
+	const topic = '__relay_outcomes';
+	const options = { channel, channelPrefix: channel + ':', allowSystemTopics: true };
 	const bus = factory(client, { ...options, metrics }), peer = factory(admin, options);
 	const source = mockPlatform(), remote = mockPlatform();
 	try {
 		await bus.activate(source); await peer.activate(remote);
-		if (name === 'sharded') await peer.follow('room');
+		if (name === 'sharded') await peer.follow(topic);
 		const wrapped = bus.wrap(source);
-		wrapped.publishBatched([{ topic: 'room', event: 'event', data: 1 }, { topic: 'room', event: 'event', data: 2 }]);
+		wrapped.publishBatched([{ topic, event: 'event', data: 1 }, { topic, event: 'event', data: 2 }]);
 		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="error"} 1'));
 		expect(source.published).toHaveLength(2);
 		expect(remote.published).toHaveLength(0);
 		expect(metrics.serialize()).toContain(prefix + '_messages_local_only_total{reason="backend_error"} 2');
 		await changeUser('+' + command);
-		wrapped.publish('room', 'event', 3);
+		wrapped.publish(topic, 'event', 3);
 		await vi.waitFor(() => expect(remote.published.map(message => message.data)).toEqual([3]));
-		expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 1');
+		await vi.waitFor(() => expect(metrics.serialize()).toContain(prefix + '_relay_attempts_total{outcome="success"} 1'));
 		expect(metrics.serialize()).toContain(prefix + '_relay_duration_seconds_count 2');
 	} finally {
 		await bus.deactivate(); await peer.deactivate(); await client.quit();
