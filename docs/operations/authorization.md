@@ -61,4 +61,7 @@ Apply these checks at the handler boundary:
 | A queued task or webhook receives a caller-supplied URL or payload | Validate the payload, authorize its target, and enforce the application's outbound destination policy before enqueueing or dispatching. |
 | A caller invokes an operator or control-plane operation | Restrict route access and require explicit operator authorization before clears, erasure, task controls, or administrative broadcasts. |
 
-The same pattern applies to every extension in this README: read identity, decide, derive keys/topics from trusted identity prefixes, **then** invoke. An extension that "looks like an auth gate" by virtue of accepting an identity-shaped key is just substituting whatever string the caller hands it.
+Apply the same steps to every extension. Authenticate the caller, check
+permission, then derive keys and topics from the trusted identity. An
+extension that accepts a user ID as a key cannot tell whether the caller
+is entitled to use that ID.

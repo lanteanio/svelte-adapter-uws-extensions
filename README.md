@@ -24,7 +24,7 @@ gives you a lease that can expire while work is still running.
 
 In a SvelteKit 3 app with `"#lib/*": "./src/lib/*"` in `package.json` imports,
 use these files. On SvelteKit 2 replace `#lib/` with `$lib/` and follow the
-[adapter setup](https://github.com/lanteanio/svelte-adapter-uws#quick-start).
+[adapter setup](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start-websocket).
 This local example lets anyone on the demo subscribe and send a fixed greeting.
 
 ```sh
@@ -66,7 +66,7 @@ export function message(ws, { platform }) {
 }
 ```
 
-Run `npm run build` once. Start each instance in its own shell.
+Run `npm run build` once. Start each instance in its own Bash shell.
 
 ```sh
 HOST=127.0.0.1 PORT=24341 ORIGIN=http://127.0.0.1:24341 node build

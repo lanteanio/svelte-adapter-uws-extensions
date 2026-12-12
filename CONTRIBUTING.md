@@ -108,7 +108,7 @@ npm run test:integration:cluster-mirror   # the same Redis suites against a real
 
 In-memory mocks for Redis and Postgres that mirror the public APIs closely enough to drive the extensions through their happy paths and edge cases. Fast feedback (~15s for the full suite), no Docker required.
 
-The mocks live at `testing/mock-redis.js` and `testing/mock-pg.js` and are exported as `svelte-adapter-uws-extensions/testing` so consumers of this package can use them too. See [Testing your own code](docs/extensions/testing.md) below.
+The mocks live at `testing/mock-redis.js` and `testing/mock-pg.js` and are exported as `svelte-adapter-uws-extensions/testing` so consumers of this package can use them too. See [Testing your own code](docs/extensions/testing.md).
 
 ### Integration layer (`test/integration/`)
 
