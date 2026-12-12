@@ -2,15 +2,9 @@
 
 [Package overview](../README.md)
 
-<!-- ci-coverage:start -->
-Review: 2026-11-30; due: 2026-12-29. Pinned Node: 24.13.1. Pull-request service jobs: 24; scheduled service jobs: 216.
-<!-- ci-coverage:end -->
-
-The dated table in [test/support-matrix.json](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/support-matrix.json)
-generates the workflow matrices. The review window appears above. Update upstream support status, dates and image digests together.
-The check fails after the review deadline, on an EOL line, or when a required
-workflow lane is missing. Unknown upstream EOL dates stay unknown; they are
-bounded by the same review deadline.
+[The support matrix](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/support-matrix.json)
+selects the runtimes and service images used by CI. When changing a service
+line, use its upstream support information and select a matching image digest.
 
 ## Node and clients
 
@@ -19,13 +13,11 @@ and 26.x, following the latest patch, and on pinned Node 24.13.1. The onboarding
 check also runs on the declared Node 22.0.0 floor. Existing Linux coverage is
 retained. Node support dates come from the [Node release schedule](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json).
 
-<!-- ci-nodes:start -->
 | Node | Upstream EOL |
 | --- | --- |
 | 22 | 2027-04-30 |
 | 24 | 2028-04-30 |
 | 26 | 2029-04-30 |
-<!-- ci-nodes:end -->
 
 Each push and pull request runs every service line below with locked clients on
 Node 24.13.1. At 03:21 UTC daily, and on manual dispatch, the integration workflow
@@ -33,11 +25,7 @@ runs every Node 22.x/24.x/26.x and service combination with three client profile
 locked, declared range floor, and latest. The scheduled workflow must be present
 on the repository's default branch for GitHub to start scheduled runs.
 
-<!-- ci-floors:start -->
-CI tests the declared client floors ioredis@5.10.1, pg@8.3.0, svelte-adapter-uws@0.6.0-next.98.
-<!-- ci-floors:end -->
-
-The latest profile resolves the current stable ioredis and pg
+The floor profile takes the minimum versions of ioredis, pg and the adapter\nfrom their dependency ranges in [package.json](../package.json).\n\nThe latest profile resolves the current stable ioredis and pg
 releases, including a new major, and the newest adapter release satisfying its
 peer range (including prereleases). CI uses temporary installs without rewriting
 the manifest or lockfile. Each job logs the installed versions and image digests.
@@ -65,7 +53,6 @@ accepts INTEGRATION_REDIS_IMAGE, INTEGRATION_VALKEY_IMAGE,
 INTEGRATION_POSTGRES_IMAGE and INTEGRATION_PGBOUNCER_IMAGE overrides. The default
 local images stay pinned separately so a local baseline is reproducible.
 
-<!-- ci-servers:start -->
 | Service | Upstream-supported line | Upstream EOL |
 | --- | --- | --- |
 | redis | 6.2 | 2027-04-01 |
@@ -89,7 +76,6 @@ local images stay pinned separately so a local baseline is reproducible.
 | postgres | 18 | 2030-11-14 |
 | postgres | 19 | 2031-11-19 |
 | pgbouncer | 1.26 | Not announced |
-<!-- ci-servers:end -->
 
 Sources: [Redis security support](https://github.com/redis/redis/security),
 [Redis lifecycle](https://redis.io/docs/latest/operate/oss_and_stack/install/version-mgmt/),
@@ -102,7 +88,7 @@ listed with extended security support. The community security policy still lists
 Redis 8.4 and 8.6 as supported after their vendor lifecycle windows. Their
 community end dates are unannounced. Redis's newest lines
 have EOL listed as TBD. PgBouncer publishes a current stable release without a
-calendar support schedule; its entry is rechecked at every table review.
+calendar support schedule.
 
 The nightly cross-product has 216 jobs and a concurrency limit of 12. Pull
 requests use 24 service jobs; cluster and mirror suites run sequentially inside

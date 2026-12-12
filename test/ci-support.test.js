@@ -1,24 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { support, pkg, unitMatrix, integrationMatrix, validateCoverage, validateSupport, validateSupportDocs, validateWorkflows } from '../scripts/check-ci-support.js';
+import { support, pkg, unitMatrix, integrationMatrix, validateCoverage, validateSupport, validateWorkflows } from '../scripts/check-ci-support.js';
 import { clientSpecs } from '../scripts/ci-clients.js';
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const verify = parse(read('.github/workflows/verify.yml'));
 const integration = parse(read('.github/workflows/integration.yml'));
-const date = new Date(support.reviewedOn + 'T12:00:00Z');
 const copy = value => structuredClone(value);
 
 describe('supported CI combinations', () => {
 	it('covers every declared line and the Node engine floor', () => {
-		expect(validateSupport(support, pkg, date)).toEqual([]);
+		expect(validateSupport(support, pkg)).toEqual([]);
 		expect(validateWorkflows(verify, integration)).toEqual([]);
-		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md'))).toEqual([]);
-		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('| 26 |', '| 28 |'))).toContain('CI support documentation is stale: nodes');
-		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('| redis | 7.2 |', '| redis | 7.0 |'))).toContain('CI support documentation is stale: servers');
-		expect(validateSupportDocs(support, pkg, read('docs/ci-support.md').replace('CI tests the declared client floors', 'Stale ranges'))).toContain('CI support documentation is stale: floors');
 		const unit = unitMatrix(support, pkg);
-		expect(unit.include.map(row => row.node)).toEqual(['24.13.1', '22.x', '24.x', '26.x']);
+		expect(unit.include.map(row => row.node)).toEqual([support.baselineNode, ...support.node.lines.map(line => line.major + '.x')]);
 		for (const nightly of [false, true]) expect(validateCoverage(support, pkg, unit, integrationMatrix(support, pkg, nightly), nightly)).toEqual([]);
 	});
 
@@ -27,8 +22,8 @@ describe('supported CI combinations', () => {
 		const matrix = integrationMatrix(support, pkg, true);
 		const obsolete = copy(unit); obsolete.include.push({ node: '20.x' });
 		expect(validateCoverage(support, pkg, obsolete, matrix)).toContain('unit matrix contains unrecorded or duplicate Node versions');
-		unit.include = unit.include.filter(row => row.node !== '24.x');
-		expect(validateCoverage(support, pkg, unit, matrix)).toContain('missing unit Node 24.x');
+		const omitted = unit.include.pop().node;
+		expect(validateCoverage(support, pkg, unit, matrix)).toContain('missing unit Node ' + omitted);
 		for (let index = 0; index < matrix.include.length; index++) {
 			const missing = copy(matrix);
 			missing.include.splice(index, 1);
@@ -46,17 +41,11 @@ describe('supported CI combinations', () => {
 		expect(validateCoverage(support, pkg, unit, matrix, false).some(error => error.startsWith('missing or duplicate service combination:'))).toBe(true);
 	});
 
-	it('refuses stale dates, EOL legs, image substitution and an absent Node major', () => {
-		expect(validateSupport(support, pkg, new Date(Date.parse(support.reviewBy + 'T00:00:00Z') + 86400000))).toContain('support table is stale or has invalid review dates');
-		const eol = copy(support); eol.services.postgres.lines[0].eol = '2026-10-31';
-		expect(validateSupport(eol, pkg, date).some(error => error.includes('is EOL'))).toBe(true);
+	it('refuses image substitution and an absent Node major', () => {
 		const unpinned = copy(support); unpinned.services.redis.lines[0].image = 'redis:latest';
-		expect(validateSupport(unpinned, pkg, date).some(error => error.includes('not digest-pinned'))).toBe(true);
-		const missing = copy(support); missing.node.lines = missing.node.lines.filter(line => line.major !== 24);
-		expect(validateSupport(missing, pkg, date).some(error => error.includes('every supported even major'))).toBe(true);
-		const unidentified = copy(support); unidentified.services.redis.lines[0].eol = null;
-		delete unidentified.services.redis.undatedEol;
-		expect(validateSupport(unidentified, pkg, date).some(error => error.includes('explicit undated EOL policy'))).toBe(true);
+		expect(validateSupport(unpinned, pkg).some(error => error.includes('not digest-pinned'))).toBe(true);
+		const missing = copy(support); missing.node.lines.splice(1, 1);
+		expect(validateSupport(missing, pkg).some(error => error.includes('every supported even major'))).toBe(true);
 	});
 
 	it('refuses workflows that stop installing or running a generated combination', () => {

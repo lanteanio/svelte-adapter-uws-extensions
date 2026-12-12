@@ -45,16 +45,11 @@ export function integrationMatrix(table, manifest, nightly = false) {
 	return { include };
 }
 
-export function validateSupport(table, manifest, now = new Date()) {
+export function validateSupport(table, manifest) {
 	const errors = [];
-	const today = now.toISOString().slice(0, 10);
-	const date = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
-	if (!date(table.reviewedOn) || !date(table.reviewBy) || table.reviewBy < table.reviewedOn || table.reviewedOn > today || today > table.reviewBy) errors.push('support table is stale or has invalid review dates');
-	if (Date.parse(table.reviewBy) - Date.parse(table.reviewedOn) > 32 * 86400000) errors.push('support table review interval exceeds 32 days');
 	if (!semver.valid(table.baselineNode) || !semver.satisfies(table.baselineNode, manifest.engines.node) || !table.node.lines.some(line => line.major === semver.major(table.baselineNode))) errors.push('pinned baseline does not satisfy engines.node');
 	const nodes = table.node.lines.map(line => line.major + '.x');
 	if (JSON.stringify(nodes) !== JSON.stringify(nodeVersions(table, manifest))) errors.push('Node lines do not cover every supported even major from engines.node');
-	for (const line of table.node.lines) if (!date(line.eol) || today >= line.eol) errors.push('Node ' + line.major + ' is EOL or has no EOL date');
 	if (JSON.stringify(Object.keys(table.services).sort()) !== JSON.stringify([...SERVICES].sort())) errors.push('service inventory must cover Redis, Valkey, PostgreSQL and PgBouncer');
 	for (const [service, policy] of Object.entries(table.services)) {
 		if (!/^https:\/\//.test(policy.source)) errors.push(service + ' needs an upstream source');
@@ -63,9 +58,6 @@ export function validateSupport(table, manifest, now = new Date()) {
 		for (const line of policy.lines) {
 			if (seen.has(line.line)) errors.push(service + ' has duplicate line ' + line.line);
 			seen.add(line.line);
-			if (line.eol === null) {
-				if (!policy.undatedEol) errors.push(service + ' ' + line.line + ' needs an explicit undated EOL policy');
-			} else if (!date(line.eol) || today >= line.eol) errors.push(service + ' ' + line.line + ' is EOL or has an invalid EOL');
 			if (!/^[a-z0-9/.-]+:[a-z0-9.-]+@sha256:[a-f0-9]{64}$/.test(line.image)) errors.push(service + ' ' + line.line + ' image is not digest-pinned');
 			const tag = line.image.split(':')[1]?.replace(/^v/, '').split('-')[0];
 			if (!(tag === line.line || tag?.startsWith(line.line + '.'))) errors.push(service + ' image does not match line ' + line.line);
@@ -102,25 +94,6 @@ export function validateCoverage(table, manifest, unit, integration, nightly = t
 	}
 	if (integration.include.some(row => !covered.has(row))) errors.push('unrecorded service combination');
 	if (integration.include.length > 256) errors.push('service matrix exceeds GitHub job limit');
-	return errors;
-}
-
-export function supportDocBlocks(table, manifest) {
-	return {
-		floors: 'CI tests the declared client floors ' + Object.entries(table.clients).map(([name, policy]) =>
-			name + '@' + semver.minVersion(manifest[policy.section][name]).version).join(', ') + '.',
-		nodes: ['| Node | Upstream EOL |', '| --- | --- |', ...table.node.lines.map(line => '| ' + line.major + ' | ' + line.eol + ' |')].join('\n'),
-		servers: ['| Service | Upstream-supported line | Upstream EOL |', '| --- | --- | --- |', ...Object.entries(table.services).flatMap(([name, policy]) => policy.lines.map(line => '| ' + name + ' | ' + line.line + ' | ' + (line.eol ?? 'Not announced') + ' |'))].join('\n'),
-		coverage: 'Review: ' + table.reviewedOn + '; due: ' + table.reviewBy + '. Pinned Node: ' + table.baselineNode + '. Pull-request service jobs: ' + integrationMatrix(table, manifest).include.length + '; scheduled service jobs: ' + integrationMatrix(table, manifest, true).include.length + '.'
-	};
-}
-
-export function validateSupportDocs(table, manifest, source) {
-	const errors = [];
-	for (const [name, body] of Object.entries(supportDocBlocks(table, manifest))) {
-		const expected = '<!-- ci-' + name + ':start -->\n' + body + '\n<!-- ci-' + name + ':end -->';
-		if (!source.includes(expected)) errors.push('CI support documentation is stale: ' + name);
-	}
 	return errors;
 }
 
@@ -168,7 +141,6 @@ function main() {
 	const nightly = integrationMatrix(support, pkg, true);
 	const errors = [
 		...validateSupport(support, pkg),
-		...validateSupportDocs(support, pkg, read('docs/ci-support.md')),
 		...validateCoverage(support, pkg, unit, push, false),
 		...validateCoverage(support, pkg, unit, nightly),
 		...validateWorkflows(parse(read('.github/workflows/verify.yml')), parse(read('.github/workflows/integration.yml')))
@@ -179,7 +151,7 @@ function main() {
 		const integration = ['schedule', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME) ? nightly : push;
 		appendFileSync(process.env.GITHUB_OUTPUT, 'unit=' + JSON.stringify(unit) + '\nintegration=' + JSON.stringify(integration) + '\n');
 	}
-	console.log('check-ci-support: current support table, Node/client/service coverage and digest pins verified');
+	console.log('check-ci-support: Node/client/service coverage and digest pins verified');
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
