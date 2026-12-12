@@ -266,21 +266,20 @@ describe('subscriber connection errors are reported through the registry', () =>
 		// Another instance's live position, so the catch-up has something to deliver.
 		await client.redis.hset(client.key('cursor:{room}'), 'other:c9', JSON.stringify({ user: { id: 'c9' }, data: { x: 1 }, ts: Date.now() }));
 		const platform = mockPlatform();
-		const publish = platform.publish.bind(platform);
+		const publishWire = platform.publishWire.bind(platform);
 		let catalogs = 0;
-		platform.publish = (topic, event, ...rest) => {
+		platform.publishWire = (topic, event, ...rest) => {
 			if (event === 'catalog') {
 				catalogs++;
 				throw new Error('catalog delivery failed');
 			}
-			return publish(topic, event, ...rest);
+			return publishWire(topic, event, ...rest);
 		};
 		const cursor = createCursor(client);
 		sink = captureRegistered();
 		try {
 			cursor.update(mockWs({ id: 'c1' }), 'room', { x: 1, y: 2 }, platform);
-			await settle();
-			expect(catalogs).toBeGreaterThan(0);
+			await expect.poll(() => catalogs).toBeGreaterThan(0);
 			expect(sink.ids()).not.toContain(EXTENSIONS_ERROR_IDS.CURSOR_SUBSCRIBE);
 		} finally {
 			cursor.destroy?.();
