@@ -736,13 +736,8 @@ export function createConnectionRegistry(client, options) {
 			evalCachedName(redis, REFRESH_REGISTRATION), 1, key,
 			instanceId, sessionId, now, rawAttrs, ttl, announceChannel, announcedUser
 		]);
-		// Pipeline HSET (+ optional HDEL when attrs are absent) and EXPIRE
-		// into a single MULTI/EXEC round-trip. Pre-fix this was 2-3 awaited
-		// round-trips, which left a half-applied state observable to other
-		// readers if the process died between HSET and EXPIRE: the key would
-		// be present with the new fields but no TTL, lingering past the
-		// presence-expiry window. The MULTI wraps the writes in a Redis
-		// transaction so either all three land or none of them do.
+		// Apply the fields and expiry in one MULTI/EXEC so readers cannot
+		// observe a new registration before its TTL is set.
 		try {
 			const tx = redis.multi();
 			if (rawAttrs) {

@@ -1934,16 +1934,9 @@ export function createCursor(client, options = {}) {
 					tracker.update(ws, data.topic, data.data, platform);
 					return;
 				}
-				// Client-initiated reconnect-snapshot. The cursor plugin client
-				// sends `{type:'cursor-snapshot', topic}` on every status==='open'
-				// (initial connect + reconnect). Pre-fix, this text frame had no
-				// server handler and was a dead wire frame; the snapshot path
-				// only fired through `hooks.subscribe` -> `tracker.snapshot` when
-				// the ws subscribed to the `__cursor:{topic}` channel. With this
-				// branch, the snapshot also re-emits on the explicit frame so a
-				// reconnecting tab that resubscribes via `subscribe-batch` (which
-				// the adapter dedups when the topic is already in the user data
-				// set) still gets a fresh catalog + bulk.
+				// The client requests a snapshot on every open. Resend the catalog
+				// and bulk state even when the adapter deduplicates a reconnecting
+				// tab's subscribe-batch and skips the subscribe hook.
 				if (data && data.type === 'cursor-snapshot' && typeof data.topic === 'string') {
 					// Fire-and-forget, so the rejection needs an owner here: an
 					// unhandled one terminates the worker.

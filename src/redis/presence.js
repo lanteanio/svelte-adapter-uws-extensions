@@ -473,11 +473,6 @@ export function createPresence(client, options = {}) {
 			// Publish a `{userKey: data}` map (instead of a key-only
 			// array) so a client whose entry aged out between
 			// heartbeats can re-add it from the heartbeat alone.
-			// Pre-fix, the wire carried only `keys` and the client
-			// handler could only refresh `existing` entries; an
-			// entry the client swept (cross-replica relay latency,
-			// brief backpressure, JS thread saturation) could never
-			// be recovered without a diff for that user.
 			// Older clients fall back gracefully: they see an
 			// object instead of an array and skip the legacy
 			// "refresh-existing" branch, but the next diff

@@ -78,10 +78,8 @@ export function makePublicData(transientFields) {
 		if (!entry.fields) return identity;
 		const out = { ...identity };
 		for (const k of Object.keys(entry.fields)) {
-			// The read-back path is the third fields ingress and gets the same
-			// rule as the other two. Durable fields come out of Redis, which a
-			// pre-fix instance mid-rolling-upgrade (or anything else with write
-			// access) may have stored a reserved name into. Assigned here they
+			// An older instance or another writer can store reserved field
+			// names in Redis. If copied without checking, those fields
 			// would ride into every roster and heartbeat frame, and a
 			// '__proto__' would land on `out`'s prototype rather than on `out`.
 			if (isReservedPresenceField(k) || transientFields.has(k)) continue;

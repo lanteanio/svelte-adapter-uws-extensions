@@ -48,10 +48,9 @@ export function assertSafeTableName(table, mod) {
  * existing table has the same name but a different shape. When a guard is
  * supplied the function ALWAYS verifies the resolved table against
  * `information_schema.columns` after the DDL runs and throws if any expected
- * column is missing. Verifying only in the `42P07` catch was the original
- * bug: `CREATE TABLE IF NOT EXISTS` on a PRE-EXISTING table succeeds with a
- * notice and NEVER raises `42P07`, so the steady-state "table already there
- * with the wrong shape" case - the common one - skipped the check entirely.
+ * column is missing. CREATE TABLE IF NOT EXISTS reports an existing
+ * table with a notice, so checking only on a 42P07 error would miss
+ * a table with the wrong shape.
  * Without this guard, schema-drift surfaces much later as a confusing
  * `42703` (undefined_column) error from a downstream query.
  *

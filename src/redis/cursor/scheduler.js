@@ -418,14 +418,6 @@ export function createScheduler({
 	 * broadcasts dispatched in the same loop iteration end up in one flush
 	 * regardless of how many task boundaries separate them.
 	 *
-	 * 0.5.5/0.5.6 shipped a `queueMicrotask` + `pendingMicroflush` variant
-	 * built on the wrong dispatch-model assumption (that co-arriving
-	 * broadcasts share a JS task). Demo measured ~99% single-cursor UPDATE /
-	 * ~1% BULK at 1000-mover load on the deployed 0.5.6 - essentially the
-	 * pre-fix shape. The bench validated the assumed input shape (all
-	 * broadcasts in one synchronous task) instead of the input shape uWS
-	 * actually produces (per-message tasks separated by microtask drains).
-	 *
 	 * First-cursor latency cost of always-tick: up to `topicThrottleMs` (16ms
 	 * default, one frame budget) before fanout. Below the perceptual floor
 	 * for cursors. Same trade-off the adapter's bundled cursor plugin makes.
