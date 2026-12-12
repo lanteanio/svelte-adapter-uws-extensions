@@ -791,9 +791,21 @@ export function createCursor(client, options = {}) {
 		},
 		mergeRoster: roster.merge,
 		invalidateConfirmations: roster.invalidateConfirmations,
-		restoreLocal(platform) {
+		restoreLocal(platform, snapshots) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
 				if (entry.removing) continue;
+				// The relay may have missed an erasure while disconnected. A
+				// retained receipt must suppress both the write and the JOIN.
+				const marker = snapshots.get(topic)?.all[ERASE_FIELD + key];
+				if (marker !== undefined) {
+					let erased;
+					try { erased = Number(JSON.parse(marker).activation); }
+					catch { inputDropped('corrupt_entry', 'snapshot_read'); }
+					if (!Number.isSafeInteger(erased) || erased <= 0 || erased >= entry.activation) {
+						rememberErasure(topic, key, entry.activation, platform);
+						continue;
+					}
+				}
 				queueSnapshot(topic, key, entry.user, entry.data);
 				emitJoin(topic, key, entry.user, platform, entry.activation, entry.renew);
 			}

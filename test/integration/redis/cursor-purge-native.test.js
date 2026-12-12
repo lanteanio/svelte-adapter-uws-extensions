@@ -168,6 +168,9 @@ it.each([0, 25])('keeps a cursor erased when a submitted write arrives after a p
 	await waitFor(async () => (await snapshotRows(originClient.redis, hash))[key], 'first stored snapshot');
 	const lane = await storageKey(originClient.redis, hash);
 	expect(lane).not.toBe(hash);
+	const other = mockWs({ id: 'other' });
+	origin.update(other, topic, { x: 10 }, p);
+	await waitFor(async () => (await peer.list(topic)).length === 2, 'second mover');
 	const proceed = Promise.withResolvers(), written = Promise.withResolvers();
 	const pipeline = originClient.redis.pipeline;
 	let held = false;
@@ -190,14 +193,16 @@ it.each([0, 25])('keeps a cursor erased when a submitted write arrives after a p
 	};
 	try {
 		origin.update(mover, topic, { x: 2 }, p);
+		origin.update(other, topic, { x: 11 }, p);
 		await waitFor(() => held, 'submitted snapshot');
 		expect(await peer.purgeUser(null, 'mover')).toBe(1);
 		proceed.resolve();
 		expect((await written.promise)[0][0]?.message).toContain('WRONGTYPE');
-		expect(await originClient.redis.get(lane)).toBe('retired');
+		expect(await originClient.redis.get(lane)).toMatch(/^retired:\d+$/);
 		await waitFor(async () => await originClient.redis.pttl(lane) > 30000, 'restored retirement window');
 		expect(await originClient.redis.hget(hash, key)).toBeNull();
-		expect(await peer.list(topic)).toEqual([]);
+		await waitFor(async () => (await peer.list(topic)).some(row => row.data.x === 11), 'unaffected move');
+		expect((await peer.list(topic)).map(row => row.user.id)).toEqual(['other']);
 	} finally {
 		proceed.resolve();
 		originClient.redis.pipeline = pipeline;
@@ -254,6 +259,22 @@ it('stores both first moves when two sockets concurrently discover a peer genera
 	writer.update(mockWs({ id: 'second' }), 'board', { x: 3 }, platform);
 	await waitFor(async () => (await observer.list('board')).length === 3, 'both new movers');
 	expect((await observer.list('board')).map(row => row.data.x).sort()).toEqual([1, 2, 3]);
+});
+
+it('retains the newest positions of unaffected movers across a concurrent generation retirement', async () => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const { redis } = client;
+	const cursor = createCursor(client); trackers.push(cursor);
+	const hash = client.key('cursor:{board}'), state = erasureStateKey(hash);
+	const key = hash + ':' + randomUUID().slice(0, 22);
+	const row = (user, x) => JSON.stringify({ user, activation: 1, data: { x } });
+	await redis.eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD + '+', 30, 'a', row('victim', 1), 'b', row('kept', 2));
+	const pending = redis.pipeline().eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD, 30,
+		'a', row('victim', 3), 'b', row('kept', 4), 'c', row('new', 5));
+	expect(await cursor.purgeUser(null, 'victim')).toBe(1);
+	expect(await pending.exec()).toEqual([[null, 2]]);
+	expect(await redis.hget(hash, 'a')).toBeNull();
+	expect((await cursor.list('board')).map(row => row.data.x).sort()).toEqual([4, 5]);
 });
 
 // Snapshot writers send the unstamped JSON. Erasers compare the exact bytes

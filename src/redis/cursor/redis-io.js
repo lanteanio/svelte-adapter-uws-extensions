@@ -22,7 +22,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -167,12 +167,20 @@ export function createRedisIo({
 		retryRecoveryLater();
 	}
 
-	function rosterCommands(topics) {
+	async function readRosters(topics) {
 		const time = evalCachedName(redis, READ_REDIS_NOW);
-		return topics.flatMap(topic => {
+		const commands = topics.flatMap(topic => {
 			const key = hashKey(topic);
 			return [['hgetall', key], [time, 1, key]];
 		});
+		const results = await execMultiSlot(redis, commands);
+		const error = firstCommandError(results);
+		if (error) throw error;
+		const rows = await Promise.all(topics.map(async (topic, i) => {
+			const all = await readSnapshot(redis, hashKey(topic), results[2 * i][1]);
+			return [topic, { all, now: results[2 * i + 1][1] }];
+		}));
+		return new Map(rows);
 	}
 
 	function catchUp() {
@@ -182,26 +190,19 @@ export function createRedisIo({
 		const topicList = [...new Set([...activeTopics, ...watchedTopics()])];
 		if (topicList.length === 0) { recoveryNeeded = false; return Promise.resolve(); }
 		const run = (async () => {
-			const commands = rosterCommands(topicList);
 			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
 			let results;
 			try {
-				results = await execMultiSlot(redis, commands);
-				const error = firstCommandError(results);
-				if (error) throw error;
-				await Promise.all(topicList.map(async (topic, i) => {
-					results[2 * i][1] = await readSnapshot(redis, hashKey(topic), results[2 * i][1]);
-				}));
+				results = await readRosters(topicList);
 				b?.success();
 			} catch (error) { inputDropped('redis_failure', 'catch_up'); b?.failure(error); return; }
 			if (disposed || !activePlatform || generation !== recoveryGeneration || !relayOnline) return;
 			if (localRefreshNeeded) {
 				localRefreshNeeded = false;
-				restoreLocal(activePlatform);
+				restoreLocal(activePlatform, results);
 			}
-			for (let i = 0; i < topicList.length; i++) {
-				const topic = topicList[i];
-				const cursors = mergeRoster(topic, results[2 * i][1], activePlatform, results[2 * i + 1][1]);
+			for (const [topic, { all, now }] of results) {
+				const cursors = mergeRoster(topic, all, activePlatform, now);
 				recoverTopic(topic, cursors, activePlatform);
 			}
 			recoveryNeeded = localRefreshNeeded;
@@ -218,17 +219,14 @@ export function createRedisIo({
 		if (topicList.length === 0) return true;
 		if (disposed || !relayOnline || !activePlatform) return false;
 		const generation = recoveryGeneration;
-		const commands = rosterCommands(topicList);
 		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
 		let results;
 		try {
-			results = await execMultiSlot(redis, commands);
-			const error = firstCommandError(results);
-			if (error) throw error;
+			results = await readRosters(topicList);
 			b?.success();
 		} catch (error) { inputDropped('redis_failure', 'catch_up'); b?.failure(error); return false; }
 		if (disposed || generation !== recoveryGeneration || !relayOnline) return false;
-		for (let i = 0; i < topicList.length; i++) mergeRoster(topicList[i], results[2 * i][1], activePlatform, results[2 * i + 1][1]);
+		for (const [topic, { all, now }] of results) mergeRoster(topic, all, activePlatform, now);
 		return true;
 	}
 
@@ -450,17 +448,22 @@ export function createRedisIo({
 		if (sampled - started >= cursorTtlMs / 2) generations.delete(topic);
 		else if (current && activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
 		if (written) return;
-		// A peer reserved this generation first. Send only entries still owned
-		// by this worker, under the receipt check if the room changed again.
+		return retrySnapshot(topic, key, command, 7);
+	}
+
+	function retrySnapshot(topic, key, command, first) {
+		// A peer reserved or retired this generation first. Send only entries
+		// still owned by this worker, through the original receipt check.
 		const entries = [];
-		for (let i = 7; i < command.length; i += 2) {
-			const field = command[i], entry = localEntry?.(topic, field);
-			if (localEntry && (!entry || entry.removing || entry.activation !== JSON.parse(command[i + 1]).activation)) continue;
-			entries.push(field, entry ? JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, renew: entry.renew || undefined }) : command[i + 1]);
+		for (let i = first; i < command.length; i += 2) {
+			const field = command[i], submitted = parseSnapshot(command[i + 1]);
+			const entry = localEntry ? localEntry(topic, field) : submitted;
+			if (!entry || entry.removing || entry.activation !== submitted.activation) continue;
+			entries.push(field, JSON.stringify({ user: entry.user, data: entry.data, activation: entry.activation, renew: entry.renew || undefined }));
 		}
 		if (!entries.length) return;
-		return evalCached(redis, SNAPSHOT_SCRIPT, 3, hash, erasureStateKey(hash), key, ERASE_FIELD, cursorTtl, ...entries)
-			.then(result => { if (Array.isArray(result) && !result[0]) retryLocalRestore(); });
+		const hash = hashKey(topic);
+		return evalCached(redis, SNAPSHOT_SCRIPT, 3, hash, erasureStateKey(hash), key, ERASE_FIELD, cursorTtl, ...entries);
 	}
 
 	function snapshotFailed(error) {
@@ -470,15 +473,14 @@ export function createRedisIo({
 	}
 
 	// A retired generation is a normal race, not a Redis outage. Confirm
-	// the marker before treating WRONGTYPE as an expected refusal. A peer
-	// that has seen the erasure can resubmit its remaining live movers.
+	// the marker before treating WRONGTYPE as an expected refusal. The
+	// receipt check filters erased movers even before their relay arrives.
 	async function refusedSnapshot(topic, command, error) {
-		const previous = generations.get(topic);
 		generations.delete(topic);
 		if (command[0] === 'hset' && error.message?.startsWith('WRONGTYPE')) {
 			try {
 				if (await evalCached(redis, REFRESH_RETIREMENT, 1, command[1], cursorTtl * 2)) {
-					if (previous?.key !== command[1] && activeTopics.has(topic)) retryLocalRestore();
+					if (!disposed && activeTopics.has(topic)) await retrySnapshot(topic, command[1], command, 2);
 					return;
 				}
 			} catch { /* Report the original command refusal. */ }

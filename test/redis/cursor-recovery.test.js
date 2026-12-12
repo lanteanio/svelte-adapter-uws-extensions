@@ -1,4 +1,4 @@
-import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, SNAPSHOT_SCRIPT, parseSnapshot } from '../../src/redis/cursor/erase.js';
 import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, afterEach, vi } from 'vitest';
@@ -214,6 +214,41 @@ describe('cursor relay recovery', () => {
 		expect(removedPeer(platform)).toBe(false);
 		await cursor.snapshot(watcher, 'board', platform);
 		expect(platform.sent.filter(frame => frame.event === 'catalog').at(-1).data).toEqual([{ key: 'peer:1', user: { id: 'peer' } }]);
+	});
+
+	it('confirms a provisional peer from its active generation', async () => {
+		virtualClock();
+		const { cursor, client, platform, reconnect } = setup({ snapshotIntervalMs: 20 });
+		await cursor.attach(mockWs({ id: 'watcher' }), 'board', platform);
+		await peer(client, 'join', { key: 'peer:1', user: { id: 'peer' } }, 1);
+		reconnect();
+		await flush();
+		const hash = client.key('cursor:{board}');
+		const row = JSON.stringify({ user: { id: 'peer' }, activation: 1, data: { x: 7 } });
+		await client.redis.eval(SNAPSHOT_SCRIPT, 3, hash, hash + ':erase', hash + ':abcdefghijklmnopqrstuv', ERASE_FIELD + '+', 30, 'peer:1', row);
+		await vi.advanceTimersByTimeAsync(41);
+		expect(removedPeer(platform)).toBe(false);
+		expect(await cursor.list('board')).toEqual([{ key: 'peer:1', user: { id: 'peer' }, data: { x: 7 } }]);
+	});
+
+	it('consumes an erasure receipt before announcing local movers after a relay gap', async () => {
+		virtualClock();
+		const { cursor, client, platform, pause, reconnect } = setup({ snapshotIntervalMs: 0 });
+		const mover = mockWs({ id: 'erased' });
+		await cursor.attach(mover, 'board', platform);
+		cursor.update(mover, 'board', { x: 1 }, platform);
+		cursor.update(mockWs({ id: 'kept' }), 'board', { x: 2 }, platform);
+		await flush();
+		pause();
+		const eraser = createCursor(client);
+		trackers.push(eraser);
+		expect(await eraser.purgeUser(null, 'erased')).toBe(1);
+		const publish = vi.spyOn(client.redis, 'publish');
+		reconnect();
+		await flush();
+		const joins = publish.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(frame => frame.event === 'join');
+		expect(joins.map(frame => frame.payload.user.id)).toEqual(['kept']);
+		expect((await cursor.list('board')).map(entry => entry.user.id)).toEqual(['kept']);
 	});
 	it('does not spend a breaker probe when no provisional peer remains for confirmation', async () => {
 		virtualClock();

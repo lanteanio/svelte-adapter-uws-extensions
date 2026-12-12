@@ -73,9 +73,13 @@ if #KEYS == 3 then
     ARGV[1] = string.sub(ARGV[1], 1, -2)
     if not fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
   elseif token ~= proposed then
-    -- A renewal can only refresh its own generation. It can arrive after
-    -- the old hash, erasure receipt and retirement marker have all expired.
-    return 0
+    -- A surviving mover may have a renewal in flight during an erasure.
+    -- Use the canonical receipt check only within the original retirement
+    -- window, while that receipt is guaranteed to remain in the hash.
+    if token or redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+    local marker = redis.pcall('GET', KEYS[3])
+    local retired = type(marker) == 'string' and tonumber(string.match(marker, '^retired:(%d+)$'))
+    if not retired or now < retired or now - retired >= ARGV[2] * 1000 then return 0 end
   end
   if token and token ~= proposed then return {0, token, now} end
   if fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) ~= '1' then
@@ -139,7 +143,8 @@ return stored
 // EXPIRE in a rejected HSET pipeline still runs. Restore the longer
 // retirement window only after confirming we hit a retired generation.
 export const REFRESH_RETIREMENT = `
-if redis.call('GET', KEYS[1]) ~= 'retired' then return 0 end
+local marker = redis.call('GET', KEYS[1])
+if not marker or not string.match(marker, '^retired:%d+$') then return 0 end
 return redis.call('EXPIRE', KEYS[1], ARGV[1])
 `;
 
@@ -183,7 +188,7 @@ if token then
   else
     redis.call('DEL', KEYS[1])
   end
-  redis.call('SET', KEYS[3], 'retired', 'EX', ARGV[8] * 2)
+  redis.call('SET', KEYS[3], 'retired:' .. string.format('%.0f', now), 'EX', ARGV[8] * 2)
 end
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
