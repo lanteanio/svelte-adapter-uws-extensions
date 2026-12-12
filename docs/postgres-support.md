@@ -320,6 +320,8 @@ try {
 } finally {
   await deployment.end();
 }
+// Grant the runtime role access to jobs, its sampler, sequence and
+// migration ledger before running the application code below.
 const runtime = createPgClient({ connectionString: process.env.DATABASE_URL });
 const jobs = createJobQueue(runtime, { autoMigrate: false });
 await postgresReadiness(runtime, [jobs]);
@@ -345,19 +347,23 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Relation (default name) | Runtime table privileges |
 | --- | --- |
 | Replay events `svti_replay` and counters `svti_replay_seq` | SELECT, INSERT, UPDATE, DELETE (plus EXECUTE on `svti_replay_next_seq` if `PUBLIC` execute is revoked) |
-| Jobs `svti_jobs` | SELECT, INSERT, UPDATE, DELETE |
+| Jobs `svti_jobs` and sampler `svti_jobs_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
-| Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts` and capacity counters `svti_tasks_pending` | SELECT, INSERT, UPDATE, DELETE |
+| Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts`, capacity counters `svti_tasks_pending` and sampler `svti_tasks_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
-| Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges` and scope counts `svti_dead_letter_scopes` | SELECT, INSERT, UPDATE, DELETE |
+| Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges`, scope counts `svti_dead_letter_scopes` and sampler `svti_dead_letter_sampler` | SELECT, INSERT, UPDATE, DELETE |
+| Dead-letter page cursors `svti_dead_letter_pages` | SELECT |
 | Alarm schedules `svti_alarms` | SELECT, INSERT, UPDATE, DELETE |
-| Alarm authority `svti_alarms_generations` | SELECT, INSERT, UPDATE |
+| Alarm authority `svti_alarms_generations` and counts `svti_alarms_counts` | SELECT, INSERT, UPDATE, DELETE |
+| Alarm watermarks `svti_alarms_floors` | SELECT, INSERT, UPDATE |
 | Alarm executions `svti_alarms_executions` | SELECT, INSERT, UPDATE, DELETE |
 | Migration ledger `svti_schema_migrations` | SELECT |
 
 Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs, erasure intents and
 dead letters. Substitute configured names and grant only the stores in use.
+Readiness checks the sampler privileges even when metrics are disabled.
+
 Replay and dead-letter cleanup select rows with `FOR UPDATE SKIP LOCKED`, so
 `UPDATE` is required even though their public event operations insert and delete
 rather than updating stored payloads. The dead-letter scope-count triggers run as the
