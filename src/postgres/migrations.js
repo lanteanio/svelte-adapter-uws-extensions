@@ -172,6 +172,19 @@ const boundedDdl = new WeakSet();
 // Only a comparison of returned catalog data can confirm a schema difference.
 class SchemaDifference extends Error {}
 
+// Retain only our own guidance for aggregate reports. Components can also
+// throw arbitrary driver or application errors containing sensitive details.
+const readinessGuidance = new WeakMap();
+
+function absentTable({ store, table }, relation) {
+	const message = `postgres schema: ${store} table ${relation} is absent. ` +
+		`For a new store, run migrate(pg, { store: '${store}', table: '${table}' }) as the schema owner or enable autoMigrate. ` +
+		'If the migration was already applied, restore the missing table before retrying.';
+	const error = new SchemaDifference(message);
+	readinessGuidance.set(error, message);
+	return error;
+}
+
 const TYPES = 'PostgresSchemaOptions in postgres/index.d.ts';
 const schemaOptionsFor = (factory) => defineOptions({ factory, label: 'postgres migrations', types: TYPES }, {
 	store: option.known,
@@ -346,6 +359,11 @@ async function precheckColumns(client, schema) {
 async function validateColumns(client, schema, known = schema) {
 	for (const relation of schema.tables) {
 		const { rows } = await readColumns(client, relation.name);
+		if (!rows.length) {
+			// A zero-column table is legal. Check existence only on this path.
+			const result = await client.query('SELECT to_regclass($1) IS NOT NULL AS present', [relation.name]);
+			if (result.rows[0]?.present === false) throw absentTable(known, relation.name);
+		}
 		const permitted = known.tables.find(entry => entry.name === relation.name) ?? relation;
 		const columns = [...relation.columns, ...permitted.columns.filter(column => !relation.columns.some(entry => entry[0] === column[0]) && rows.some(entry => entry.column_name === column[0]))];
 		for (const actual of rows) {
@@ -480,7 +498,10 @@ export async function postgresReadiness(client, components = [], { recheck = fal
 		if (observed?.state === 'failed') throw observed.error;
 	}));
 	const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
-	if (errors.length) throw new AggregateError(errors, 'PostgreSQL components are not ready');
+	if (errors.length) {
+		const guidance = errors.map(error => readinessGuidance.get(error)).filter(Boolean);
+		throw new AggregateError(errors, ['PostgreSQL components are not ready.', ...guidance].join(' '));
+	}
 }
 
 export function createStoreSchema(client, store, table, automatic) {

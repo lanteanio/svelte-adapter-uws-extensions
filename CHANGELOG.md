@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL readiness reports missing tables separately from missing columns. Both individual and aggregate errors identify the store and the migration to run.
 - Redis and PostgreSQL connection failures and deadlines carry stable codes and preserve redacted driver causes. Configuration errors no longer report an outage.
 - The PostgreSQL client guide explains how to disable named statements with PgBouncer transaction pooling or RDS Proxy and how checkout release restores naming.
 - PostgreSQL task retries can recover a committed result after a failed cache write and an expired lease. A tenant-specific erasure also clears paired cache slots for a globally keyed task user. Invalid takeover ids no longer reach PostgreSQL.

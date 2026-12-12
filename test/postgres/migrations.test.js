@@ -232,7 +232,14 @@ describe('PostgreSQL migration contracts', () => {
 		client.connect = vi.fn(client.connect);
 		client.query = vi.fn(client.query);
 		const replay = createReplay(client, { autoMigrate: false, cleanupInterval: 0 });
-		await expect(replay.ready()).rejects.toThrow('missing expected column');
+		const action = "replay table svti_replay is absent. For a new store, run migrate(pg, { store: 'replay', table: 'svti_replay' })";
+		await expect(replay.ready()).rejects.toThrow(action);
+		const unavailable = new Error('confidential backend detail');
+		const aggregate = await postgresReadiness(client, [replay, { ready() { throw unavailable; } }]).catch(error => error);
+		expect(aggregate).toBeInstanceOf(AggregateError);
+		expect(aggregate.message).toContain(action);
+		expect(aggregate.message).not.toContain(unavailable.message);
+		expect(aggregate.errors[1]).toBe(unavailable);
 		expect(client.connect).not.toHaveBeenCalled();
 		expect(client.query.mock.calls.every(([statement]) => statement.text.startsWith('SELECT '))).toBe(true);
 		replay.destroy();

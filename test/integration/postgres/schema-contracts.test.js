@@ -201,10 +201,29 @@ describe('PostgreSQL schema contracts', () => {
 		await expect(createJobQueue(client, { autoMigrate: false }).ready()).rejects.toThrow('incompatible ledger');
 	});
 
+	it('distinguishes an absent table from a table with no user columns in the read-only gate', async () => {
+		const table = 'empty_idempotency';
+		const idempotency = createIdempotencyStore(client, { table, autoMigrate: false, cleanupInterval: 0 });
+		const replay = createReplay(client, { table: 'empty_replay', autoMigrate: false, cleanupInterval: 0 });
+		stores.push(idempotency, replay);
+		const action = "idempotency table empty_idempotency is absent. For a new store, run migrate(pg, { store: 'idempotency', table: 'empty_idempotency' })";
+		await expect(idempotency.ready()).rejects.toThrow(action);
+		for (const recheck of [false, true]) {
+			const gate = postgresReadiness(client, [idempotency, replay], { recheck });
+			const error = await gate.catch(reason => reason);
+			expect(error).toBeInstanceOf(AggregateError);
+			expect(error.message).toContain(action);
+			expect(error.message).toContain("replay table empty_replay is absent. For a new store, run migrate(pg, { store: 'replay', table: 'empty_replay' })");
+			expect(error.errors).toHaveLength(2);
+		}
+		await client.query('CREATE TABLE empty_idempotency ()');
+		await expect(idempotency.ready()).rejects.toThrow('missing expected column svti_idempotency_key');
+	});
+
 	it('refuses to recreate a missing table when its migration ledger is already applied', async () => {
 		await migrate(client, { store: 'jobs' });
 		await client.query('DROP TABLE svti_jobs');
-		await expect(migrate(client, { store: 'jobs' })).rejects.toThrow('missing expected column');
+		await expect(migrate(client, { store: 'jobs' })).rejects.toThrow(/jobs table svti_jobs is absent.*restore/);
 		expect((await client.query("SELECT to_regclass('svti_jobs') AS table_name")).rows[0].table_name).toBeNull();
 	});
 
