@@ -50,7 +50,9 @@ hold. A live participant or an absent hold returns false.
 
 Unless the client requested leave, presence can be held after close codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014. When the adapter exports `mayHoldAfterClose` from `svelte-adapter-uws/connection`, its rule also holds a 1013 tagged by the runtime for recovery. Explicit leave, unsubscribe and user erasure end presence immediately. Anonymous identities leave on close.
 
-`maxConnections` defaults to 1,000,000 per presence instance. Each live participant connection occupies one slot. After it disconnects, each held room entry occupies one slot. A new participant displaces the oldest hold first, then the oldest live participant. The Redis tracker caps its local connection map at 10,000,000 entries even if you configure a higher eviction threshold. Supplying `maxTopics` emits an in-memory-only warning because a shared Redis room can still have members on other workers.
+`maxConnections` defaults to 1,000,000 per presence instance. Each live participant connection occupies one slot. After it disconnects, each held room entry occupies one slot. A new participant displaces the oldest hold first, then the oldest live participant. The Redis tracker caps its local connection map at 10,000,000 entries even if you configure a higher eviction threshold.
+
+Redis presence checks `maxTopics` at construction using the in-memory plugin's rule. A positive integer produces one warning and has no effect on Redis because a shared room can still have members on other workers. An invalid value such as `0` throws before any warning.
 
 ### Redis cursor capacity
 
@@ -58,4 +60,4 @@ Unless the client requested leave, presence can be held after close codes 1000, 
 
 ### Redis rate limiter eviction options
 
-Supplying `maxBuckets`, `evictionSample` or `onEvict` to `createRateLimit` emits a specific in-memory-only warning once per option; a value of the wrong type (not a positive integer, or for `onEvict` not a function) throws at construction. Expiry and the Redis server's memory policy control the shared bucket keyspace. Other workers can cause server eviction, so the Redis limiter cannot supply an authoritative per-instance eviction callback.
+`createRateLimit` applies the in-memory plugin's validation rules at construction. `maxBuckets` and `evictionSample` require positive integers. `onEvict` requires a function. Invalid values throw before any warning for that option. Valid values produce one warning per option and have no effect on Redis. Expiry and the Redis server's memory policy control the shared bucket keyspace. Other workers can cause server eviction, so the Redis limiter cannot supply an authoritative per-instance eviction callback.
