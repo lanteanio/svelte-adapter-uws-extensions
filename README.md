@@ -32,10 +32,11 @@ With one supported adapter installed, extensions select it automatically.
 If several are installed, set `SVELTE_REALTIME_ADAPTER` to the active package
 name (for example `svelte-adapter-ws`) for the build and every server process.
 Use that same name in TypeScript's `compilerOptions.customConditions` for
-provider-specific declarations. Before building, run
-`node --input-type=module -e "import 'svelte-adapter-uws-extensions/redis/pubsub'"`
-to check that the choice is installed and unambiguous. The server validates
-the platform contract again when the bus starts.
+provider-specific declarations. For a multi-adapter install, copy the
+[build check](docs/examples/adapter-selection.mjs) beside `vite.config.js`,
+import `verifyAdapter` as its default export and add `verifyAdapter()` to
+`plugins`. It rejects missing, duplicate or mismatched providers before
+building. The server validates the platform contract when the bus starts.
 
 The `/safe-url` entry uses the selected provider's URL checks. For DNS
 pinning and redirect validation choose a provider that exports
