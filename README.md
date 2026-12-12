@@ -954,7 +954,7 @@ export async function close(ws, context) {
 | `count(topic)` | Count unique users |
 | `metrics()` | Synchronous snapshot: `{ totalOnline, heartbeatLatencyMs, staleCleanedTotal }`. See [Metrics snapshot](#metrics-snapshot). |
 | `flushDiffs()` | Drain the pending `diff` buffer synchronously. Use in graceful-shutdown paths or tests that need the diff to land before the await chain continues. |
-| `clear()` | Reset all presence state |
+| `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Other instances keep tracking their members locally, but heartbeats cannot recreate deleted entries. Members must leave and rejoin to appear in the shared roster again. Use `destroy()` for [per-instance shutdown](#graceful-shutdown). |
 | `destroy()` | Stop heartbeat and subscriber |
 | `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
 
@@ -2837,7 +2837,9 @@ if (s) s.lastSeen = Date.now();   // persisted once, on disconnect
 
 #### Pairing with the bundled Session plugin
 
-The stores share `get` / `set` / `delete` / `touch` / `clear` names and sliding-TTL semantics. Redis-backed storage methods return promises and require `await`; the bundled plugin is synchronous and additionally exposes `size()`, which the distributed store omits. The distributed store also provides `purgeUser`, `create`, `withHooks`, and `of` for erasure and connection lifecycle integration. The TTL option is `ttl` in both, in milliseconds; it is required in memory and defaults to 24 hours here, and `ttlMs` remains as its earlier Redis name. `maxEntries` bounds the in-memory plugin's map of one process and is not applied by the Redis store, which says so once when it is set. Review these differences when replacing a process-local session store with Redis.
+The stores share `get` / `set` / `delete` / `touch` / `clear` names and sliding-TTL semantics. In memory, `clear()` empties one process's map. On Redis it deletes the sessions of **every instance** using the same key prefix.
+
+Redis-backed storage methods return promises and require `await`. The bundled plugin is synchronous and additionally exposes `size()`, which the distributed store omits. The distributed store also provides `purgeUser`, `create`, `withHooks`, and `of` for erasure and connection lifecycle integration. Both stores measure `ttl` in milliseconds. It is required in memory and defaults to 24 hours here. Redis also accepts its earlier name, `ttlMs`. Only the in-memory plugin applies `maxEntries` to bound its process-local map. The Redis store warns once if you set it.
 
 #### Pairing with the connection registry
 
@@ -2882,7 +2884,7 @@ export async function message(ws) {
 
 #### `clear()` and operational notes
 
-`clear()` removes every session under the configured `keyPrefix` via SCAN + UNLINK. Cluster-wide cost scales with total session count - not a hot-path operation. Use for graceful-shutdown teardowns, test harnesses, or operator-initiated wipes (e.g., post-incident "log everyone out"). Other keys outside the prefix are untouched.
+`clear()` removes every instance's sessions under the configured `keyPrefix` via SCAN + UNLINK. The cost scales with the total session count. Reserve it for isolated tests and operator-initiated wipes such as logging everyone out after an incident. Other keys outside the prefix are untouched. For [graceful shutdown](#graceful-shutdown), stop the extensions and call `redis.quit()`.
 
 There is intentionally no `size()` method: a cluster-wide count of session keys requires SCAN every time, and exposing it as a synchronous-looking accessor would be misleading. Apps that want session counts should track a separate Redis SET on `set` / `delete` and `SCARD` it.
 

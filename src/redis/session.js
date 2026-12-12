@@ -1129,8 +1129,9 @@ export function createDistributedSession(client, options = {}) {
 
 	async function clear() {
 		// SCAN-based cleanup. Cluster-wide cost scales with total session
-		// count; not a hot-path operation. Use for graceful-shutdown
-		// teardowns, test harnesses, or operator-initiated wipes.
+		// count. This deletes sessions on behalf of every instance sharing
+		// the prefix. Reserve it for isolated tests and operator wipes.
+		// For shutdown, stop extensions and quit the Redis client.
 		//
 		// Routed through the shared scanAndUnlink helper so the wipe is
 		// correct on a Redis Cluster: it runs an independent SCAN per master
