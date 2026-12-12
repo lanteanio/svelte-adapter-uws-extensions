@@ -86,6 +86,7 @@ ALTER ROLE application_runtime SET statement_timeout = '30s';
 ```js
 const runtime = createPgClient({
   connectionString: process.env.DATABASE_PROXY_URL,
+  preparedStatements: false,
   options: { statement_timeout: 0 }
 });
 const { rows } = await runtime.query('SHOW statement_timeout');
@@ -93,6 +94,13 @@ const { rows } = await runtime.query('SHOW statement_timeout');
 ```
 
 Here `statement_timeout: 0` omits that startup parameter; it does not clear a role/database default. The factory still supplies its 10-second connection deadline, 30-second query-read deadline and 100-operation admission bound. PostgreSQL applies [role defaults at login](https://www.postgresql.org/docs/16/sql-alterrole.html); if PgBouncer forces a backend user, configure that role. Verify `SHOW statement_timeout` through every application route and test a server-cancelled statement. Merely adding `statement_timeout` to PgBouncer's `ignore_startup_parameters` discards it without installing an execution limit; a client read timeout alone does not establish server cancellation.
+
+Set `preparedStatements: false` when PgBouncer transaction pooling has
+`max_prepared_statements = 0` or when avoiding named statements on RDS Proxy.
+The default is `true`. With it disabled, `query()`, checkouts from `connect()`
+and standalone clients from `createClient()` omit the statement name and keep
+the bound values. A checkout restores naming on `release()`. Direct calls to
+the underlying `pool` bypass the wrapper.
 
 Use a separate direct/session route for deployment migrations and runtime `autoMigrate: false` through transaction pooling. Notification bridges still require their own direct/session route. A session-mode proxy also needs the startup-parameter adjustment for `createClient()`; supply the corresponding standalone `options` when wrapping an external pool.
 

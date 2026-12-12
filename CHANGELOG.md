@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The PostgreSQL client guide explains how to disable named statements with PgBouncer transaction pooling or RDS Proxy and how checkout release restores naming.
 - PostgreSQL task retries can recover a committed result after a failed cache write and an expired lease. A tenant-specific erasure also clears paired cache slots for a globally keyed task user. Invalid takeover ids no longer reach PostgreSQL.
 - Operator guides separate defaults, limits, failure behavior and recovery steps, including PostgreSQL session probes and Redis replication.
 - The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.

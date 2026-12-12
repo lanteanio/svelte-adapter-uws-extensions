@@ -217,6 +217,7 @@ export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
 |---|---|---|
 | `connectionString` | - | Postgres connection string. Required UNLESS `pool` is provided. |
 | `pool` | - | An existing `pg.Pool` to wrap. When provided, `autoShutdown` defaults to `false` and `end()` never closes the pool. Pass `connectionString` alongside `pool` if you also need `createClient()`. |
+| `preparedStatements` | `true` | Set to `false` to omit statement names through PgBouncer with tracking disabled or RDS Proxy. Parameter binding stays enabled. |
 | `autoShutdown` | `true` (owned pool) / `false` (wrapped pool) | Call `end()` on `sveltekit:shutdown`. Only an owned pool is closed. |
 | `options` | 10s checkout; 30s query/statement | Owned pool deadlines; each accepts `0` to disable. Supplied pools keep their settings. See [pool bounds, cancellation and metrics](docs/postgres-support.md#pool-operation-bounds) for `maxInFlight` and `metrics`. |
 
@@ -225,8 +226,9 @@ export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
 | Method | Description |
 |---|---|
 | `pg.pool` | The underlying pg Pool (provided or owned). |
+| `pg.preparedStatements` | Whether wrapper queries retain prepared statement names. |
 | `pg.query(textOrConfig, values?, { signal }?)` | Run a query. An optional signal cancels the caller wait; SQL can still execute. |
-| `pg.connect({ signal }?)` | Acquire a dedicated pooled connection. Prefer this over `pool.connect()`: connection acquisition is the failure whose pg error text carries the DSN, and a raw handle bypasses redaction entirely. The returned client's `query` redacts too; `release` is unchanged. |
+| `pg.connect({ signal }?)` | Acquire a dedicated pooled connection with error redaction on checkout and query. Call `release()` as usual. With `preparedStatements: false`, release restores statement naming before returning the client to the pool. |
 | `pg.createClient()` | New standalone pg.Client with the same config. Throws when only `pool` was provided - pass `connectionString` alongside `pool` to enable this path. |
 | `pg.end()` | Gracefully close the pool and remove the `sveltekit:shutdown` listener. An externally-provided pool stays open. |
 

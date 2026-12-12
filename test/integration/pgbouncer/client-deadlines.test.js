@@ -28,7 +28,7 @@ for (const mode of ['session', 'transaction']) {
 		await owner.ready();
 		const runtime = create(url(), { statement_timeout: 0, query_timeout: 2000 });
 		const metrics = createMetrics();
-		const poolOnly = createPgClient({ pool: runtime.pool });
+		const poolOnly = createPgClient({ pool: runtime.pool, preparedStatements: mode !== 'transaction' });
 		const jobs = createJobQueue(poolOnly, { table, autoMigrate: false, metrics });
 		await jobs.ready();
 		expect((await runtime.query('SHOW statement_timeout')).rows[0].statement_timeout).toBe('125ms');
@@ -45,6 +45,25 @@ for (const mode of ['session', 'transaction']) {
 		} finally { await standalone.end(); }
 	});
 }
+
+it('omits statement names through a transaction proxy with tracking disabled', async () => {
+	const runtime = createPgClient({
+		connectionString: process.env.INTEGRATION_PGBOUNCER_TRANSACTION_URL,
+		options: { statement_timeout: 0 }, preparedStatements: false, autoShutdown: false
+	});
+	clients.push(runtime);
+	expect(runtime.preparedStatements).toBe(false);
+	const checkout = await runtime.connect();
+	try {
+		await checkout.query('BEGIN');
+		const query = { name: 'proxy_probe', text: 'SELECT $1::int AS answer', values: [42] };
+		expect((await checkout.query(query)).rows).toEqual([{ answer: 42 }]);
+		expect((await checkout.query("SELECT name FROM pg_prepared_statements WHERE name = 'proxy_probe'")).rows).toEqual([]);
+		expect(query.name).toBe('proxy_probe');
+	} finally {
+		try { await checkout.query('ROLLBACK'); } finally { checkout.release(); }
+	}
+});
 
 for (const multiListener of ['all', 'advisory']) {
 	it('activates the ' + multiListener + ' notification bridge through the documented session proxy route', async () => {
