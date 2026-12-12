@@ -2,6 +2,8 @@
 
 [Package overview](../README.md) | [Public entry points](public-entries.md) | [Recovery](recovery.md)
 
+For in-memory state across processes, use [`createForgetClusterStore` and worker receipts](extensions/erasure.md#confirm-erasure-on-every-worker) from the same package entry. The shared job store below tracks resumable shared steps.
+
 ```js
 import { configureForget } from 'svelte-realtime/server';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';

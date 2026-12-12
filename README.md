@@ -145,6 +145,7 @@ see [public entry points](docs/public-entries.md).
 | Persist alarms | `redis/alarm-store`, `postgres/alarm-store` | Either | [Alarms](docs/extensions/alarm-store.md) |
 | Keep failed deliveries | `redis/dead-letter`, `postgres/dead-letter` | Either | [Dead letters](docs/extensions/dead-letter.md) |
 | Erase user data | `forget-store` | Either | [Erasure](docs/extensions/erasure.md) |
+| Confirm erasure on every worker | `postgres/forget-jobs` or the Redis client with Realtime's `createRedisForgetClusterStore` | Either | [Worker receipts](docs/extensions/erasure.md#confirm-erasure-on-every-worker) |
 | Budget webhook retries | `redis/webhook-controls` | Redis | [Delivery controls](docs/extensions/webhook-controls.md) |
 | **Protection and operations** | | | |
 | Limit requests | `redis/ratelimit` | Redis | [Rate limits](docs/extensions/ratelimit.md) and [shared HTTP and WebSocket buckets](docs/extensions/ratelimit.md#share-a-bucket-with-http) |

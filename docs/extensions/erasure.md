@@ -45,6 +45,46 @@ The Redis and Postgres dead-letter stores also close the in-flight-delivery race
 
 The session and idempotency per-user indexes stay in lockstep with their entries, with per-field `HPEXPIRE` on Redis 7.4+ / Valkey 9.0+ and a whole-key sliding TTL fallback on older servers. Qualified session erasure extends its index fence atomically without shortening a longer index TTL; this fallback also works on Redis 6.2. Every path that slides an entry's TTL - `set`, `get`, `touch`, a lifecycle load - refreshes its index field too. A session index field is written or refreshed before its record is written or slid and lives one minute longer than the record; `set`, `create` and `touch` reject rather than store or extend a session whose index write failed, while `get` and lifecycle loads return the session without extending it. A session kept alive by activity therefore always remains addressable by `purgeUser`, at the cost of one extra index write per refresh, one read per `touch`, and one parse of the serialized value per `set` or `create`, when the extractor is configured. CRDT documents are not purgeable here - merged edits in a shared document are not surgically erasable; use svelte-realtime's `onForget` hook to delete app-owned documents. Needs `svelte-realtime >= 0.6.0-next.51`.
 
+## Confirm erasure on every worker
+
+Use a Realtime build that exports `startForgetCluster`. A shared purge can remove stored rows while a replica still holds a connection or a pending push. Give every process that holds user state a stable slot. Configure the same stores, tenant rules and aggregate generations on each process. Use one backend for the whole deployment and await catch-up before accepting traffic.
+
+For PostgreSQL, pass your existing `createPgClient` result as `pg`.
+
+```js
+import { createForgetClusterStore } from 'svelte-adapter-uws-extensions/postgres/forget-jobs';
+import { startForgetCluster } from 'svelte-realtime/server';
+
+const inbox = createForgetClusterStore(pg, {
+  namespace: 'accounts_prod',
+  workers: ['east_1', 'east_2']
+});
+await inbox.ready();
+const cluster = await startForgetCluster({ store: inbox, worker: process.env.WORKER_SLOT });
+```
+
+By default the `forget-cluster` migration creates `svti_forget_cluster` for ownership and `svti_forget_cluster_requests` for pending work and receipts. Set `table` to change the base name. For a runtime role without DDL privileges, run `migrate(pg, { store: 'forget-cluster' })` as the owner with the same table option and set `autoMigrate: false` on the store. Grant the runtime role SELECT, INSERT and UPDATE on both tables and USAGE on the request sequence. Keep both tables logged and the sequence ascending with NO CYCLE and CACHE 1 so pooled connections preserve admission order.
+
+For Redis or Valkey, pass the ioredis handle from `createRedisClient` (or a compatible Cluster handle) to Realtime. Enable persistence, disable eviction and allow scripting. The keys for one namespace share a hash slot.
+
+```js
+import { createRedisForgetClusterStore, startForgetCluster } from 'svelte-realtime/server';
+
+const inbox = createRedisForgetClusterStore(client.redis, {
+  namespace: 'accounts_prod',
+  workers: ['east_1', 'east_2']
+});
+const cluster = await startForgetCluster({ store: inbox, worker: process.env.WORKER_SLOT });
+```
+
+Use 2 to 128 distinct worker names. Each name and the namespace take 1 to 64 ASCII letters, digits, underscores or hyphens. To change the roster, stop new work, complete outstanding jobs, retire the old processes and start with a fresh namespace.
+
+1. Stop the user's access and writes before calling `await live.forget(userId, { tenantId })`. The origin persists the request, handles shared steps and waits for all workers. Make those steps idempotent in case a worker stops between purging and confirming.
+2. Save `result.job` and `result.workers` for audit. On `FORGET_INCOMPLETE`, keep writes blocked. If the error carries a job ID, check `await cluster.status(error.job)` before starting another request. A timeout leaves work pending. A null result can mean a missing or expired receipt and cannot establish success.
+3. Workers poll every 250 ms by default. Call `await cluster.drain()` after reconnect for an immediate pass. Stop traffic and writers before `await cluster.close()`. A crashed process keeps its slot. Only after confirming it has stopped, read `await inbox.owner(slot)` and pass that UUID as `replace` to the successor's `startForgetCluster`. A disconnected worker may still be running.
+
+Protect storage and backups as sensitive data. Pending requests include the raw user, tenant and cascade until every slot confirms. Missing workers stay pending indefinitely. `maxPending` defaults to 1000 open requests. Final confirmation clears the payload. Receipt lookup expires after `receiptTtlSeconds` (default 86400). Each PostgreSQL poll clears up to 100 expired receipt details. Both backends permanently reserve each request UUID for deduplication, so budget for growth.
+
 ## Cluster room state: owner succession and presence rosters
 
 `live.forget` runs on ONE instance, but svelte-realtime's clustered room state lives in Redis for every instance: `__live-room-owner:<topic>` hashes (the owner role, the join order that decides succession, per-identity connection counts) and `__live-presence:<topic>` rosters. An erased user who owned a room through ANOTHER instance - or was merely a member there - is invisible to the forgetting instance's local purge: the room would keep the erased user as owner both live and on resume, and a leftover join-sequence field could even elect the erased user as a LATER succession's winner.

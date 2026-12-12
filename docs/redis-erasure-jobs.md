@@ -2,6 +2,8 @@
 
 [Package overview](../README.md) | [Public entry points](public-entries.md) | [Recovery](recovery.md)
 
+For in-memory state across processes, pass the client's `.redis` handle to [Realtime's worker receipt store](extensions/erasure.md#confirm-erasure-on-every-worker). The shared job store below tracks resumable shared steps.
+
 `createForgetJobStore` from `svelte-adapter-uws-extensions/redis/forget-jobs` supplies the job store accepted by `configureForget({ jobs })`. It records the request before erasure starts and keeps shared steps available to another process after a restart.
 
 ```js
