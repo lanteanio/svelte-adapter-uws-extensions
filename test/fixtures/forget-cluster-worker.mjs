@@ -1,19 +1,40 @@
-import { createBackendClient } from '../integration/helpers/backend.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
 
-const [server, namespace, roster, worker] = process.argv.slice(2);
+const [server, config, worker] = process.argv.slice(2);
+const { namespace, workers, table, backend } = JSON.parse(config);
 const { configureForget, createRedisForgetClusterStore, live, pushHooks, startForgetCluster } = await import(server);
-const client = createBackendClient({ keyPrefix: 'inttest-forget:' + namespace + ':' });
-await client.redis.ping();
-const store = createRedisForgetClusterStore(client.redis, { namespace, workers: JSON.parse(roster) });
-configureForget({ store: createForgetStore({
-	profile: {
+
+async function postgres() {
+	const { createPgClient } = await import('svelte-adapter-uws-extensions/postgres');
+	const { createForgetClusterStore } = await import('svelte-adapter-uws-extensions/postgres/forget-jobs');
+	const client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+	const store = createForgetClusterStore(client, { namespace, workers, table, autoMigrate: false });
+	await store.ready();
+	return {
+		store, close: () => client.end(),
+		async purgeUser(_tenant, id) {
+			await client.query(`UPDATE ${table}_profiles SET purges=purges+1 WHERE id='control'`);
+			return (await client.query(`DELETE FROM ${table}_profiles WHERE id=$1`, [id])).rowCount;
+		}
+	};
+}
+
+async function redis() {
+	const { createBackendClient } = await import('../integration/helpers/backend.js');
+	const client = createBackendClient({ keyPrefix: 'inttest-forget:' + namespace + ':' });
+	await client.redis.ping();
+	return {
+		store: createRedisForgetClusterStore(client.redis, { namespace, workers }),
+		close: () => client.quit(),
 		async purgeUser(_tenant, id) {
 			await client.redis.incr(client.key('purges'));
 			return client.redis.del(client.key('profile:' + id));
 		}
-	}
-}) });
+	};
+}
+
+const { store, close, purgeUser } = await (backend === 'postgres' ? postgres() : redis());
+configureForget({ store: createForgetStore({ profile: { purgeUser } }) });
 
 // Model local state already present when a consumer starts or is restored.
 // Use the public push route to prove that erasure removed only the target.
@@ -34,7 +55,7 @@ async function probe(userId) {
 let consumer, held;
 const commands = {
 	async start({ replace, holdReceipt = false } = {}) {
-		// Interrupt the real consumer after local work, before its Redis receipt.
+		// Interrupt the real consumer after local work, before its durable receipt.
 		const gated = holdReceipt ? { ...store, record(slot, incarnation, job, receipt) {
 			held = { slot, incarnation, job, receipt };
 			return new Promise(() => {});
@@ -49,7 +70,7 @@ const commands = {
 	async state() { return { target: await probe('target'), control: await probe('control'), held }; },
 	forget: () => live.forget('target', { tenantId: null }),
 	status: job => consumer.status(job),
-	async stop() { if (!held) await consumer?.close(); await client.quit(); }
+	async stop() { if (!held) await consumer?.close(); await close(); }
 };
 
 process.on('disconnect', () => process.exit(1));
