@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The NTP recovery test checks that the first request reached the responder and gives the second request the same reply deadline as the other loopback checks.
 - The smooth cluster lease test verifies renewal on the Redis primary without assuming a round trip takes less than 100 ms.
 - A timed-out sharded subscription closes its stalled subscriber socket before retrying so abandoned commands cannot accumulate across slot moves.
 - PostgreSQL worker tests check that separate threads run concurrently even on a busy host.

@@ -105,9 +105,13 @@ describe('NTP source over local UDP only', () => {
 	it('times out an unanswered request and permits a later valid read', async () => {
 		let calls = 0;
 		const responder = await server((packet, peer, socket) => ++calls === 1 ? undefined : send(socket, reply(packet), peer));
-		const ntp = source(responder, { timeoutMs: 40 });
-		await assert.rejects(ntp.read(), /no reply/);
-		assert.equal(await ntp.read(), 1_700_000_000_500); assert.equal(calls, 2);
+		// Use the same loopback budget as the other reads. A busy host can
+		// spend more than 40 ms just scheduling the second socket's callback.
+		const ntp = source(responder);
+		await assert.rejects(ntp.read(), /no reply .* within 1000ms/);
+		assert.equal(calls, 1);
+		assert.equal(await ntp.read(), 1_700_000_000_500);
+		assert.equal(calls, 2);
 	});
 	for (const [name, header] of [['unsynchronized stratum', { stratum: 16 }], ['unsupported version', { version: 0 }], ['unsynchronized LI', { leap: 3 }]]) {
 		it('rejects a correlated reply from the configured peer with ' + name, async () => {
