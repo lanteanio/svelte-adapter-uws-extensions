@@ -46,6 +46,7 @@ import { types } from 'node:util';
 import { createHash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import {
+	microtask,
 	randomBytes,
 	monotonicNow,
 	wallEpoch,
@@ -1136,14 +1137,19 @@ export function createCursor(client, options = {}) {
 	 * @returns {Promise<{ all: Record<string, string>, now: number }>}
 	 */
 	function readPersisted(topic) {
-		let pending = pendingReads.get(topic);
-		if (!pending) {
-			pending = read(topic).finally(() => {
-				if (pendingReads.get(topic) === pending) pendingReads.delete(topic);
-			});
-			pendingReads.set(topic, pending);
-		}
-		return pending;
+		const epoch = redisIo.readEpoch();
+		const current = pendingReads.get(topic);
+		if (current?.epoch === epoch) return current.promise;
+		const pending = { epoch, promise: read(topic) };
+		const release = () => {
+			if (pendingReads.get(topic) === pending) pendingReads.delete(topic);
+		};
+		pendingReads.set(topic, pending);
+		// Without a live relay a peer removal can go unnoticed. Only share
+		// synchronous calls then, and never reach across a subscription gap.
+		if (epoch === null) microtask(release);
+		else pending.promise = pending.promise.finally(release);
+		return pending.promise;
 	}
 
 	async function read(topic) {

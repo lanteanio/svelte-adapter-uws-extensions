@@ -1014,6 +1014,7 @@ export function createRedisIo({
 		relay,
 		broadcastRemove,
 		getTopicPending,
+		readEpoch: () => relayOnline && !disposed ? recoveryGeneration : null,
 		pendingAdmission(topic) { return admissions.get(topic); },
 		dropTopicPending,
 		dropKeyPending,

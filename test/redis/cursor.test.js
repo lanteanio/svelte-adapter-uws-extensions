@@ -10,6 +10,7 @@ import { PREPARE_SNAPSHOT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../..
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv } from '../../src/shared/runtime.js';
+import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 
 it('shares simultaneous snapshot reads for the same topic and refreshes the next read', async () => {
 	const client = mockRedisClient('read:');
@@ -21,6 +22,50 @@ it('shares simultaneous snapshot reads for the same topic and refreshes the next
 		await cursor.list('one');
 		expect(read).toHaveBeenCalledTimes(3);
 	} finally { cursor.destroy(); }
+});
+
+it.each(['first subscription', 'reconnect'])('discards cursor reads spanning an erasure before %s', async mode => {
+	const client = mockRedisClient('read:');
+	const reader = createCursor(client, { binary: false }), eraser = createCursor(client, { binary: false });
+	const platform = mockPlatform(), key = client.key('cursor:{room}');
+	const duplicate = vi.spyOn(client, 'duplicate');
+	const held = Promise.withResolvers(), release = Promise.withResolvers();
+	try {
+		if (mode === 'reconnect') await reader.attach(mockWs({ id: 'existing' }), 'room', platform);
+		const sub = duplicate.mock.results[0]?.value;
+		await client.redis.hset(key, 'abc', JSON.stringify({ user: 'alice', data: { x: 1 }, ts: Date.now() }));
+		const get = client.redis.hgetall.bind(client.redis);
+		vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async hash => {
+			const rows = await get(hash);
+			held.resolve();
+			await release.promise;
+			return rows;
+		});
+		const old = reader.list('room');
+		await held.promise;
+		if (sub) {
+			sub._listeners.get(SUBSCRIBER_RESTORING)();
+			sub._subscribedChannels.clear();
+		}
+		expect(await eraser.purgeUser(null, 'alice')).toBe(1);
+		expect(await client.redis.hget(key, 'abc')).toBeNull();
+		if (sub) {
+			await sub.subscribe(client.key('cursor:events'));
+			sub._listeners.get(SUBSCRIBER_RESTORED)();
+		}
+		const fresh = reader.list('room'), watcher = mockWs({ id: 'bob' });
+		const attached = reader.attach(watcher, 'room', platform);
+		await new Promise(resolve => setImmediate(resolve));
+		release.resolve();
+		await Promise.all([old, attached]);
+		expect.soft(await fresh).toEqual([]);
+		const snapshot = platform.sent.filter(frame => frame.ws === watcher && ['catalog', 'bulk'].includes(frame.event));
+		expect(snapshot.flatMap(frame => frame.data)).not.toContainEqual(expect.objectContaining({ key: 'abc' }));
+	} finally {
+		release.resolve();
+		reader.destroy();
+		eraser.destroy();
+	}
 });
 
 describe('redis cursor', () => {
