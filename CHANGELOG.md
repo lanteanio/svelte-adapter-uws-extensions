@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The operational error table now includes message prefixes and class names for logs that omit error codes.
 - The documentation directory now links to tutorials, guides, reference pages and explanations by task.
 - The migration guide groups startup failures, operational steps and testing changes by impact, with separate alarm and sampler instructions.
 - The testing platform matches the adapter trace and publish rate signatures. Trace extraction validates carriers, and publish rate fixtures without a delivery count report zero deliveries.

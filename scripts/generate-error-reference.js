@@ -300,6 +300,8 @@ export function renderErrorReference(entries = EXTENSIONS_ERROR_REGISTRY, option
 		'',
 		'[Package overview](../README.md) | [Public entry points](public-entries.md)',
 		'',
+		'For thrown errors such as lock or task timeouts, look up the [operational error codes](./public-error-codes.md) by message or class.',
+		'',
 		'Search this page with the exact stable ID, event, or beginning of the line you saw.',
 		'Three kinds of failure are indexed here, each with its cause, what it means for traffic,',
 		'whether anything recovers on its own, and what to do next:',

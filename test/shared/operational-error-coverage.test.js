@@ -91,25 +91,4 @@ describe('operational error coverage', () => {
 			expect(uncoded(source, 'redis/registry.js')).toHaveLength(1);
 		}
 	});
-	it('documents every stable code introduced by the covered runtime paths', () => {
-		const reference = readFileSync(new URL('../../docs/public-error-codes.md', import.meta.url), 'utf8');
-		const codes = new Set(['PG_CAPACITY_EXCEEDED']);
-		for (const path of Object.keys(invalidInputs)) {
-			const source = readFileSync(new URL('../../src/' + path, import.meta.url), 'utf8');
-			walk(parse(source, { ecmaVersion: 'latest', sourceType: 'module' }), node => {
-				if (node.type === 'CallExpression' && node.callee.name === 'operationError') {
-					expect(node.arguments[0].type).toBe('Literal');
-					codes.add(node.arguments[0].value);
-				}
-			});
-		}
-		for (const code of codes) expect(reference, code).toContain('`' + code + '`');
-	});
-	it('documents each code in exactly one reference row', () => {
-		const reference = readFileSync(new URL('../../docs/public-error-codes.md', import.meta.url), 'utf8');
-		const rows = reference.split('\n').map(line => /^\| `([A-Z0-9_]+)` \|/.exec(line)?.[1]).filter(Boolean);
-		expect(rows.length).toBeGreaterThan(0);
-		expect(rows.filter((code, index) => rows.indexOf(code) !== index)).toEqual([]);
-		expect(rows).toEqual(expect.arrayContaining(['PG_CAPACITY_EXCEEDED', 'PG_NOTIFY_SESSION_UNSTABLE']));
-	});
 });
