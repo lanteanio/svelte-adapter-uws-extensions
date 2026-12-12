@@ -286,6 +286,23 @@ describe('shared/sensitive: redactConnectionUrl', () => {
 			expect(value).toBe('redis://user:***@cache.internal/0');
 		});
 
+		it('masks JSON escape layers embedded in diagnostic text and Lua errors', () => {
+			for (const slash of ['\\/', '\\u002f']) {
+				const wrap = value => JSON.stringify({ message: value }).replaceAll('/', slash);
+				for (const prefix of ['connect failed ', 'ERR @mylib:1: ']) {
+					let detail = 'redis://user:' + SECRET + '@cache.internal/0';
+					for (let depth = 1; depth <= 12; depth++) {
+						detail = prefix + wrap(detail);
+						for (const message of [detail, wrap(detail)]) {
+							const safe = redactConnectionUrl(message);
+							expect(safe, prefix + depth).not.toContain(SECRET);
+							expect(safe).toContain('cache.internal');
+						}
+					}
+				}
+			}
+		});
+
 		it('never returns a nested password at any depth', () => {
 			for (const wrap of [escapedObject, escapedString, (text) => JSON.stringify({ url: text }), JSON.stringify]) {
 				for (const inner of ['redis://user:' + SECRET + '@cache.internal/0', 'postgres://cache.internal/db?password=' + SECRET]) {

@@ -326,28 +326,27 @@ function buildScan(source, unescapeSlashes) {
 		const code = source.charCodeAt(i);
 		if (code === 9 || code === 10 || code === 13) { skipped++; continue; }
 		if (needsUnescape && code === 92) {
-			const next = source.charCodeAt(i + 1);
-			if (next === 92) {
-				chars.push('\\', '\\');
-				offsets.push(i, i + 1);
-				if (controlCount) controlCount.push(skipped, skipped);
-				i += 1;
-				continue;
-			}
-			if (next === 47) {
+			// A diagnostic can contain JSON quoted inside more JSON without
+			// being a JSON document itself. Collapse the full escape run in
+			// this scan view only. Keep the raw scan and original offsets.
+			let end = i + 1;
+			while (source.charCodeAt(end) === 92) end++;
+			const next = source.charCodeAt(end);
+			if (next === 47 || ((next === 117 || next === 85) && source.slice(end + 1, end + 5).toLowerCase() === '002f')) {
 				chars.push('/');
 				offsets.push(i);
 				if (controlCount) controlCount.push(skipped);
-				i += 1;
+				i = next === 47 ? end : end + 4;
 				continue;
 			}
-			if ((next === 117 || next === 85) && source.slice(i + 2, i + 6).toLowerCase() === '002f') {
-				chars.push('/');
+			// Consume unrelated escapes once, even in a long backslash run.
+			for (; i < end; i++) {
+				chars.push(source[i]);
 				offsets.push(i);
 				if (controlCount) controlCount.push(skipped);
-				i += 5;
-				continue;
 			}
+			i--;
+			continue;
 		}
 		chars.push(source[i]);
 		offsets.push(i);
