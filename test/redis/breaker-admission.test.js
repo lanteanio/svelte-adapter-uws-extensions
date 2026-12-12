@@ -87,6 +87,30 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 	});
 });
 
+it('keeps a late session operation from settling another caller\'s probe', async () => {
+	vi.useFakeTimers();
+	const client = mockRedisClient('gated:');
+	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeTimeout: 20 });
+	const store = createDistributedSession(client, { breaker });
+	const reply = Promise.withResolvers();
+	vi.spyOn(client.redis, 'pttl').mockReturnValueOnce(reply.promise);
+	try {
+		breaker.failure();
+		await vi.advanceTimersByTimeAsync(10);
+		const clear = store.clear();
+		await vi.advanceTimersByTimeAsync(30);
+		breaker.guard();
+		reply.resolve(-2);
+		await clear;
+		expect(breaker.state).toBe('probing');
+		expect(() => breaker.guard()).toThrow();
+	} finally {
+		breaker.destroy();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	}
+});
+
 it('releases an owned lock without closing a probe that started during its callback', async () => {
 	vi.useFakeTimers();
 	const client = mockRedisClient('gated:');

@@ -31,7 +31,7 @@
  */
 
 import { withBreaker } from '../shared/breaker.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
@@ -443,7 +443,7 @@ export function createDistributedSession(client, options = {}) {
 	async function indexOwner(owner, token) {
 		const idxKey = qualified ? byIdentityKey(owner) : byUserKey(owner);
 		let result;
-		guardBreaker(breaker);
+		const admission = guardBreaker(breaker);
 		try {
 			const perField = await fieldExpiryReady();
 			const tx = redis.multi();
@@ -457,15 +457,15 @@ export function createDistributedSession(client, options = {}) {
 			if (qualified) tx.hget(idxKey, ERASURE_FIELD);
 			result = await tx.exec();
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
 		if (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
-		breaker?.success();
+		admittedBreaker(breaker, admission)?.success();
 		return qualified ? result[result.length - 1][1] ?? null : undefined;
 	}
 
@@ -512,7 +512,7 @@ export function createDistributedSession(client, options = {}) {
 	async function extendIndexField(identity, token) {
 		const idxKey = byIdentityKey(identity);
 		let result;
-		guardBreaker(breaker);
+		const admission = guardBreaker(breaker);
 		try {
 			const perField = await fieldExpiryReady();
 			const tx = redis.multi();
@@ -525,15 +525,15 @@ export function createDistributedSession(client, options = {}) {
 			}
 			result = await tx.exec();
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
 		if (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
-		breaker?.success();
+		admittedBreaker(breaker, admission)?.success();
 		const first = result[0][1];
 		return Number(Array.isArray(first) ? first[0] : first) === 1;
 	}
@@ -622,18 +622,18 @@ export function createDistributedSession(client, options = {}) {
 	async function establishMarker() {
 		const since = wallEpoch();
 		const scanning = JSON.stringify({ since, state: 'scanning', id: randomBytes(8).toString('hex') });
-		guardBreaker(breaker);
+		const admission = guardBreaker(breaker);
 		try {
 			if (await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS, 'NX') === null) {
 				const current = readMarker(await redis.get(markerKey()));
 				// Another purge is establishing it, or did: use its answer.
-				if (current) { breaker?.success(); return current; }
+				if (current) { admittedBreaker(breaker, admission)?.success(); return current; }
 				// An unreadable marker is replaced.
 				await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS);
 			}
-			breaker?.success();
+			admittedBreaker(breaker, admission)?.success();
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw err;
 		}
 		let state;
@@ -646,17 +646,9 @@ export function createDistributedSession(client, options = {}) {
 			throw err;
 		}
 		const marker = { since, state };
-		guardBreaker(breaker);
-		try {
-			// Kept only while it is still this scan's marker: a legacy write
-			// that deleted it meanwhile may have added a session the scan missed.
-			const settled = Number(await evalCached(redis, SETTLE_MARKER, 1, markerKey(), scanning, JSON.stringify(marker))) === 1;
-			breaker?.success();
-			return settled ? marker : { since, state: 'residue' };
-		} catch (err) {
-			breaker?.failure(err);
-			throw err;
-		}
+		// Only replace this scan's own marker. A legacy write can remove it.
+		const settled = await withBreaker(breaker, () => evalCached(redis, SETTLE_MARKER, 1, markerKey(), scanning, JSON.stringify(marker)));
+		return Number(settled) === 1 ? marker : { since, state: 'residue' };
 	}
 
 	// One pass over the session keyspace: 'residue' at the first record in the
@@ -780,7 +772,7 @@ export function createDistributedSession(client, options = {}) {
 		const started = monotonicNow();
 		const wall = wallEpoch();
 		const key = coverageKey();
-		guardBreaker(breaker);
+		const admission = guardBreaker(breaker);
 		try {
 			const created = redis.set(key, COVERAGE_VALUE, 'NX', 'PX', COVERAGE_TTL);
 			let inserted;
@@ -797,12 +789,12 @@ export function createDistributedSession(client, options = {}) {
 				}
 			}
 			if (gtUnsupported && inserted !== 'OK') await extendLegacy(key);
-			breaker?.success();
+			admittedBreaker(breaker, admission)?.success();
 			coveredUntil = started + COVERAGE_TTL;
 			renewedMono = started;
 			renewedWall = wall;
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			failedAt = monotonicNow();
 			throw err;
 		}
@@ -872,7 +864,7 @@ export function createDistributedSession(client, options = {}) {
 		const epoch = identity !== null ? await indexOwner(identity, token) : null;
 		const raw = record === '' ? '' : wrapQualified(identity, record);
 		let result;
-		guardBreaker(breaker);
+		const admission = guardBreaker(breaker);
 		try {
 			const tx = redis.multi();
 			tx.get(key);
@@ -880,15 +872,15 @@ export function createDistributedSession(client, options = {}) {
 			else tx.set(key, raw, 'PX', ttlMs);
 			result = await tx.exec();
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw err;
 		}
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: write transaction discarded');
 		if (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, admission)?.failure(err);
 			throw err;
 		}
-		breaker?.success();
+		admittedBreaker(breaker, admission)?.success();
 		if (result[1][1] == null) {
 			// The record vanished before the conditional write: the field just
 			// written must not outlive it.
@@ -1105,18 +1097,13 @@ export function createDistributedSession(client, options = {}) {
 		// CROSSSLOT). On standalone it batches into a single SCAN loop with
 		// batched UNLINK, preserving the original throughput shape.
 		const pattern = escapeScanLiteral(client.key(keyPrefix)) + '*';
-		guardBreaker(breaker);
-		try {
+		await withBreaker(breaker, async () => {
 			// The coverage key is put back: stores without forgetIdentity that
 			// still run rely on it until it expires.
 			const left = Number(await redis.pttl(coverageKey()));
 			await scanAndUnlink(redis, pattern);
 			if (left > 0) await redis.set(coverageKey(), COVERAGE_VALUE, 'PX', left, 'NX');
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
-			throw err;
-		}
+		});
 	}
 
 	// --- Lifecycle layer: create() token mint + WS hook wiring ----------------
@@ -1316,7 +1303,8 @@ export function createDistributedSession(client, options = {}) {
 	// against the breaker.
 	async function batch(commands) {
 		if (!commands.length) return [];
-		try { guardBreaker(breaker); }
+		let admission;
+		try { admission = guardBreaker(breaker); }
 		catch (err) { return commands.map(() => [err, undefined]); }
 		let results;
 		try {
@@ -1325,8 +1313,8 @@ export function createDistributedSession(client, options = {}) {
 			results = commands.map(() => [err, undefined]);
 		}
 		const err = firstCommandError(results);
-		if (err) breaker?.failure(err);
-		else breaker?.success();
+		if (err) admittedBreaker(breaker, admission)?.failure(err);
+		else admittedBreaker(breaker, admission)?.success();
 		return results;
 	}
 
