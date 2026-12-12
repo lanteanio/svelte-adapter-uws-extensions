@@ -1404,9 +1404,11 @@ presence: purgeUser user id must not contain NUL or glob metacharacters`, or
 nominally tenant-scoped call.
 
 **Action.** Call `clear()` with no argument for the deliberate global sweep.
-`createForgetStore` tenant ids are `null` or up to 64 characters of
-`[a-zA-Z0-9_.:-]` - domains and namespaced ids are fine, `/` is not, and a
-non-string throws rather than being coerced.
+`createForgetStore` and direct dead-letter purges accept `null` or 1 to 64
+characters from `[a-zA-Z0-9_.:-]`. For svelte-realtime tenant resolution,
+use only letters, digits, `_` and `-`. If a Redis or PostgreSQL dead-letter
+caller passed `purgeUser('', userId)` for the untenanted scope, change it to
+`purgeUser(null, userId)`. An empty tenant id now throws a `TypeError`.
 
 ### Postgres boundary inputs are bounded
 
@@ -1882,8 +1884,8 @@ a user id reject.
 `add()` now resolves `null` instead of an id for a record of the purged user,
 in the purged scope, whose delivery started before the purge, the same
 contract as the Redis and in-memory stores. Code that reads the result of
-`add()` handles `null`. The fence window is fixed at 10 minutes. A tenant id
-containing `/` or `~` makes `purgeUser` throw a `TypeError`, as on Redis.
+`add()` handles `null`. The fence window is fixed at 10 minutes. As on Redis,
+`purgeUser` requires `null` or 1 to 64 characters from `[a-zA-Z0-9_.:-]`.
 
 Writers of an earlier release do not take the erasure lock or read fences:
 stop them before writers of this release start, and stop writers of this

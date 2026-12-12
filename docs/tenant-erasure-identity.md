@@ -16,8 +16,11 @@ interface ForgetIdentity {
 }
 ```
 
-`tenantId` is server-trusted and follows svelte-realtime's tenant id rule: 1 to
-64 ASCII letters, digits, `_` or `-`, or exactly `null`. `userId` is a nonempty
+`tenantId` is server-trusted. For apps using svelte-realtime, choose 1 to
+64 ASCII letters, digits, `_` or `-`. Direct store calls also accept `.` and
+`:` within the same length limit, so identifiers such as `acme.com` and
+`acme:eu` remain erasable. Use exactly `null` for the untenanted scope.
+An empty string is invalid. `userId` is a nonempty
 string, kept exactly as given, without coercion, trimming or case folding.
 `null` or `undefined` instead of an object is the absent identity. In an object,
 `{ tenantId: null, userId }` is a user in the untenanted scope; it never means

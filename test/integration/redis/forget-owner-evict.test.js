@@ -64,6 +64,24 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 		expect(await redis.ttl('__live-room-owner:other')).toBe(-1);
 	});
 
+	it('ignores corrupt sequence values and preserves similarly named tenant scopes', async () => {
+		const topic = '@t/acme.com:eu/room';
+		const sibling = '@t/acme.com:eu2/room';
+		const fields = {
+			o: 'u1', q: 7, 'j:u1': 1, 'n:u1': 1, 'j:u2': 7, 'n:u2': 1,
+			'j:a': 'NaN', 'j:b': '1e309', 'j:c': '-1e309', 'j:d': 'corrupt'
+		};
+		await seedOwnerRoom(topic, fields);
+		await seedOwnerRoom(sibling, fields);
+		expect(await store.purgeUser('acme.com:eu', '')).toEqual({
+			rowsAffected: {}, ownerSuccessions: [], presenceTopics: [], cursorTopics: []
+		});
+		const result = await store.purgeUser('acme.com:eu', 'u1');
+		expect(result.ownerSuccessions).toEqual([{ topic, owner: 'u2', reason: 'succeeded' }]);
+		expect(await redis.hget('__live-room-owner:' + topic, 'o')).toBe('u2');
+		expect(await redis.hget('__live-room-owner:' + sibling, 'o')).toBe('u1');
+	});
+
 	it('vacates an emptied room: role and allocator cleared, key gone', async () => {
 		await seedOwnerRoom('solo', { o: 'u1', q: 1, 'j:u1': 1, 'n:u1': 1 });
 
