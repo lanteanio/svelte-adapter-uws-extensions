@@ -10,20 +10,21 @@
  * `createWebhookBreaker` from `svelte-adapter-uws/plugins/webhooks`), with the
  * fleet in place of the instance wherever the state lives in Redis, and
  * answers asynchronously where the adapter's answers at once.
- * svelte-realtime takes the budget and the breaker:
+ * svelte-realtime forwards all three controls from 0.6.0-next.93 onward:
  *
+ *   import { configureWebhooks } from 'svelte-realtime/server';
  *   import { createWebhookAdmission, createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws-extensions/redis/webhook-controls';
  *   configureWebhooks({
+ *     admission: createWebhookAdmission(redisClient),
  *     budget: createRetryBudget(redisClient),
  *     breaker: createWebhookBreaker(redisClient)
  *   });
  *
- * and the adapter's `deliverWebhook` takes the gate as `hooks.admission`:
+ * For direct calls, the adapter takes the gate as `hooks.admission`:
  *
  *   deliverWebhook(config, topic, event, data, { admission: createWebhookAdmission(redisClient), key });
  *
- * Needs svelte-realtime >= 0.6.0-next.72 / svelte-adapter-uws >= 0.6.0-next.61,
- * which added the delivery-control hooks. The budget and the breaker are keyed
+ * The budget and the breaker are keyed
  * by the webhook registration id so each endpoint's state is isolated; the
  * admission gate is keyed by the destination address the delivery pinned.
  *
