@@ -39,6 +39,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.
 - Count reads that skip malformed Redis dead-letter records without exposing their payloads.
 - Separate upgrade bucket rate and capacity rejections by reason, and evict idle replay ASK sockets in least recently used order.
 - Use the support matrix service images for local integration runs and include declared odd Node releases in CI.

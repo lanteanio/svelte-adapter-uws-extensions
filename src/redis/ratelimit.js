@@ -605,6 +605,13 @@ export function createRateLimit(client, options) {
 		return client.key(bucketPrefix + JSON.stringify([scope, stored]));
 	}
 
+	function tenantBucketKey(scope) {
+		// UTF-8 replaces unpaired surrogates with U+FFFD. NUL is forbidden
+		// in tenant IDs, so no existing raw ID can equal this escaped form.
+		const suffix = scope.isWellFormed() ? scope : '\0' + JSON.stringify(scope);
+		return client.key(bucketPrefix + suffix);
+	}
+
 	function bucketKey(principal, tenantId) {
 		const scope = normalizePrincipalTenant(tenantId);
 		if (budget === 'tenant') {
@@ -616,7 +623,7 @@ export function createRateLimit(client, options) {
 					"the config can only describe one global bucket, which budget 'tenant' does not mean."
 				);
 			}
-			return client.key(bucketPrefix + scope);
+			return tenantBucketKey(scope);
 		}
 		return principalBucketKey(scope, principal);
 	}
@@ -631,7 +638,7 @@ export function createRateLimit(client, options) {
 					'Pass the tenant id to name the bucket to act on.'
 				);
 			}
-			return client.key(bucketPrefix + scope);
+			return tenantBucketKey(scope);
 		}
 		const principal = typeof key === 'string'
 			? key
@@ -792,7 +799,7 @@ export function createRateLimit(client, options) {
 			}
 			const scope = normalizePrincipalTenant(tenantId, 'passed to clear');
 			if (budget === 'tenant' && scope !== null) {
-				const bk = client.key(bucketPrefix + scope);
+				const bk = tenantBucketKey(scope);
 				await withBreaker(b, () => redis.del(bk));
 				return;
 			}

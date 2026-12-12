@@ -6,7 +6,9 @@ import { ratelimitIdentityContract } from '../helpers/ratelimit-identity-contrac
 
 let client;
 beforeEach(() => { client = mockRedisClient('identity:'); });
-ratelimitIdentityContract(() => client);
+// Redis receives UTF-8 bytes. A Map keyed by the original UTF-16 strings
+// would hide collisions between lone surrogates and the replacement character.
+ratelimitIdentityContract(() => ({ ...client, key: k => client.key(Buffer.from(k).toString()) }));
 
 it('validates an erasure tenant before consulting the backend breaker', async () => {
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });

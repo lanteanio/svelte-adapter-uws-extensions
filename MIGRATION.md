@@ -602,7 +602,13 @@ slice stops counting after `staleAfter`.
 
 `createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Keyless allowances and bans start fresh, as do the single limiter's literal `'\0no-key'` bucket and composite buckets for NUL-leading strings. Ordinary string buckets retain their storage keys. During a rolling upgrade from 0.6.0-next.65, the literal key `__conn:<number>` can still share a Redis bucket with a connection on an older worker. In the composite limiter, literal `'null'` and `'undefined'` can still share buckets with keyless calls on an older worker. Those counters and bans follow the existing Redis expiry even after the last older worker stops writing them. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
 
-Composite rate limiters now encode keys and tenant IDs containing lone surrogates separately from well-formed Unicode. These buckets start fresh. Previously merged counters and bans remain under the literal Unicode replacement character, where Redis stored them. Avoid sending keys or tenant IDs containing lone surrogates to a mixed-version fleet. Reapply any active bans for those identities after the fleet upgrades.
+Composite rate limiters and single limiters using `budget: 'tenant'` now
+encode lone UTF-16 surrogates separately from well-formed Unicode. A single
+limiter keeps well-formed tenant IDs unchanged and prefixes the JSON encoding
+of a malformed ID with a NUL byte. Only malformed IDs start fresh. Previously
+merged counters and bans remain under the literal replacement character
+(U+FFFD), where Redis stored them. Reapply active bans for the affected IDs
+after upgrading every worker.
 
 ### Rate-limit principal identities use version-2 tuples
 
@@ -617,8 +623,8 @@ under `v2:ratelimit:`, `v2:ratelimits:` and `v2:ratelimitg:`. The `v1:` keys
 joined tenant and key with NUL and sent them as raw UTF-8, so an unscoped key
 containing NUL could share a tenant principal's bucket, and keys that differed
 only in lone UTF-16 surrogates shared one. Old buckets cannot be translated,
-because the tenant and key cannot be recovered from them. Tenant budgets,
-composite limits, upgrade buckets and the emergency controls keep their keys.
+because the tenant and key cannot be recovered from them. This tuple change
+only affects principal buckets.
 
 **Action.** Grant `v2:ratelimit:*`, `v2:ratelimits:*` and `v2:ratelimitg:*`
 under the client prefix, and keep `v1:ratelimit-control:*` plus the exact key

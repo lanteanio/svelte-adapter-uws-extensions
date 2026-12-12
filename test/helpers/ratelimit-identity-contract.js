@@ -11,6 +11,27 @@ const joined = 'tenant-a\0user';
 
 export function ratelimitIdentityContract(getClient) {
 	for (const refill of ['window', 'sliding', 'gcra']) {
+		it(refill + ' keeps tenant budgets and administrative calls distinct after UTF-8 encoding', async () => {
+			const limiter = createRateLimit(getClient(), { ...options, budget: 'tenant', refill });
+			const id = 'org-\uD800';
+			const target = socket(id);
+			const others = ['org-\uFFFD', 'org-\uDC00', JSON.stringify(id)].map(value => socket(value));
+			for (const other of others) expect((await limiter.consume(other, 2)).allowed).toBe(true);
+			expect((await limiter.consume(target, 2)).allowed).toBe(true);
+			await limiter.reset(null, id);
+			// A ban on an unused bucket seeds an exhausted allowance. Spend
+			// one point first so unban must preserve the other point.
+			expect((await limiter.consume(target)).allowed).toBe(true);
+			await limiter.ban(null, 60000, id);
+			expect((await limiter.peek(target)).allowed).toBe(false);
+			await limiter.unban(null, id);
+			expect((await limiter.consume(target)).allowed).toBe(true);
+			expect((await limiter.peek(target)).allowed).toBe(false);
+			await limiter.clear(id);
+			expect((await limiter.peek(target)).allowed).toBe(true);
+			for (const other of others) expect((await limiter.peek(other)).allowed).toBe(false);
+		});
+
 		describe(`${refill} principal tuple identity`, () => {
 			it('treats an empty tenant as the unscoped bucket across request, admin and erasure paths while refusing clear(\'\')', async () => {
 				const limiter = createRateLimit(getClient(), { ...options, refill });
