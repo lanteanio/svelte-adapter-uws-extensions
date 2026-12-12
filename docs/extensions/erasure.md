@@ -146,10 +146,14 @@ Protect storage and backups as sensitive data. Pending requests include the raw 
 
 `live.forget` runs on ONE instance, but svelte-realtime's clustered room state lives in Redis for every instance: `__live-room-owner:<topic>` hashes (the owner role, the join order that decides succession, per-identity connection counts) and `__live-presence:<topic>` rosters. An erased user who owned a room through ANOTHER instance - or was merely a member there - is invisible to the forgetting instance's local purge: the room would keep the erased user as owner both live and on resume, and a leftover join-sequence field could even elect the erased user as a LATER succession's winner.
 
-Pass the same client to `platform.redis` and `createForgetStore`. With
-`createRedisClient({ keyPrefix: 'app:' })`, pass the wrapper to both so room
-writes and erasures use `app:`. If your rooms use a raw ioredis instance,
-pass that instance to both. Its own `keyPrefix` still applies.
+Pass the same client to `platform.redis` and `createForgetStore`. If your
+Realtime version expects raw ioredis on `platform.redis`, pass the raw
+instance to both. Only its own `keyPrefix` applies. Passing the wrapper
+to a raw-only version can leave room state local to one worker.
+
+On Realtime versions that support the `key()` wrapper on `platform.redis`,
+pass the wrapper to both. With `createRedisClient({ keyPrefix: 'app:' })`,
+room writes and erasures then use `app:` in addition to the driver's prefix.
 
 Changing the prefix selects a different set of rooms. Stop the old workers
 and handle any outstanding erasures in the old namespace before switching.

@@ -50,7 +50,8 @@ export interface ForgetStoreOptions {
 	/**
 	 * The same Redis client the app stashes on `platform.redis` (a raw ioredis
 	 * instance, or a client wrapper exposing one on `.redis`). Pass the wrapper
-	 * to preserve its `key()` prefix on room keys. Opts the purge
+	 * to both only if Realtime supports the `key()` prefix on room keys.
+	 * With raw-only Realtime versions, pass the raw instance to both. Opts the purge
 	 * into the cluster-wide room-owner force-evict (atomic per-room script
 	 * mirroring the realtime leave transition's successor rule, ownership
 	 * checked in-script) and the presence-roster field erasure, both scoped to

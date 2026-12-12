@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The erasure guide explains how to select the same Redis client for room writes and erasure on Realtime versions that expect raw ioredis.
 - Topic broadcasts wait for the Redis subscription before timing peer discovery and ignore breaker results from expired probes.
 - Topic broadcasts leave time for `requestTopic` to return successful replies alongside individual subscriber timeouts.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
