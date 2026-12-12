@@ -28,12 +28,29 @@ async function setup(count, options = {}) {
 	return { client, platform, tracker, sockets };
 }
 
-function positions(platform) {
-	return platform.published.filter(frame => frame.topic === '__cursor:room' && ['update', 'bulk'].includes(frame.event))
+function positions(platform, topic = 'room') {
+	return platform.published.filter(frame => frame.topic === '__cursor:' + topic && ['update', 'bulk'].includes(frame.event))
 		.flatMap(frame => frame.event === 'bulk' ? frame.data : [frame.data]).map(entry => entry.data.x);
 }
 
 describe('cursor mover admission', () => {
+	it.each([1, 2])('gives each topic its own allowance of %i movers per tick', async maxMovers => {
+		const { platform, tracker, sockets } = await setup(3, { maxMovers });
+		for (const socket of sockets) await tracker.attach(socket, 'other', platform);
+		await vi.advanceTimersByTimeAsync(0);
+		platform.reset();
+		for (const [index, socket] of sockets.entries()) {
+			tracker.update(socket, 'room', { x: index }, platform);
+			tracker.update(socket, 'other', { x: index + 10 }, platform);
+		}
+		await vi.advanceTimersByTimeAsync(0);
+		expect(positions(platform)).toEqual([0, 1, 2].slice(0, maxMovers));
+		expect(positions(platform, 'other')).toEqual([10, 11, 12].slice(0, maxMovers));
+		await vi.advanceTimersByTimeAsync(32);
+		expect(positions(platform)).toEqual([0, 1, 2]);
+		expect(positions(platform, 'other')).toEqual([10, 11, 12]);
+	});
+
 	it.each([undefined, null])('defaults %s to 64 movers and drains the remainder on the next tick', async maxMovers => {
 		const { platform, tracker, sockets } = await setup(66, { maxMovers });
 		for (let index = 0; index < sockets.length; index++) tracker.update(sockets[index], 'room', { x: index, y: 0 }, platform);
