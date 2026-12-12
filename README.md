@@ -1192,7 +1192,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 | `identify` | (required unless `identifyIdentity`) | `(ws) => userId | null`. Anonymous connections are skipped. `identifyIdentity: (ws) => ({ tenantId, userId }) | null` replaces it (configuring both throws): users are keyed by the exact tenant-qualified identity and `lookup`, `send`, `sendCoalesced` and `request` take that object ([tenant-qualified erasure identity](docs/tenant-erasure-identity.md)). |
 | `attributes` | - | `(ws) => Record<string, string | number | boolean>`. Required for `sendTo(...)`. Captures per-user attributes at registration time for tenant- / role- / cohort-scoped broadcasts. Numbers and booleans are coerced to strings for index-key consistency; nested objects, arrays, and `null` values are dropped (shallow values only). |
 | `keyPrefix` | `''` | Prefix prepended to all registry keys and channels. Stacks with the underlying client's `keyPrefix`. |
-| `ttl` | `90` | Expiry on registry entries in seconds. Should be > `heartbeat * 3` so a missed beat doesn't drop a live user. |
+| `ttl` | `90` | Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three 30-second intervals. After two missed beats the next refresh is due at expiry, so add headroom for delays. |
 | `heartbeat` | `30000` | TTL refresh interval in ms. Each tick `EXPIRE`s every locally-owned entry. |
 | `requestTimeoutMs` | `5000` | Default timeout for `request(...)` calls. Overridable per call via `options.timeoutMs`. |
 | `breaker` | - | Optional circuit breaker for Redis ops. |

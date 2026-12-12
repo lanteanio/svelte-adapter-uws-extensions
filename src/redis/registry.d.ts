@@ -54,8 +54,9 @@ export interface RegistryOptions {
 	keyPrefix?: string;
 
 	/**
-	 * Expiry on registry entries in seconds. Should be greater than
-	 * `heartbeat * 3` so a missed beat doesn't drop a live user.
+	 * Expiry in seconds. Allow at least `3 * heartbeat / 1000`.
+	 * The default covers three intervals with no margin for a delayed
+	 * third refresh.
 	 * @default 90
 	 */
 	ttl?: number;
