@@ -22,19 +22,19 @@ const MAX_TABLE_NAME_BYTES = 42; // 63 - 21 (the longest generated suffix)
  *   (e.g. `'postgres tasks'`).
  */
 export function assertSafeTableName(table, mod) {
-	if (!TABLE_NAME_PATTERN.test(table)) {
-		throw new Error(`${mod}: invalid table name "${table}"`);
+	if (typeof table !== 'string' || !TABLE_NAME_PATTERN.test(table)) {
+		throw new Error(`${mod}: invalid table name`);
 	}
 	if (table.length > MAX_TABLE_NAME_BYTES) {
 		throw new Error(
-			`${mod}: table name "${table}" is ${table.length} bytes; the maximum is ` +
+			`${mod}: table name is ${table.length} bytes; the maximum is ` +
 			`${MAX_TABLE_NAME_BYTES} so generated index names stay unique within ` +
 			`Postgres's 63-byte identifier limit`
 		);
 	}
 	const lower = table.toLowerCase();
 	if (lower.startsWith('pg_') || lower.startsWith('information_schema')) {
-		throw new Error(`${mod}: table name "${table}" is in a reserved Postgres schema`);
+		throw new Error(`${mod}: table name is in a reserved Postgres schema`);
 	}
 }
 

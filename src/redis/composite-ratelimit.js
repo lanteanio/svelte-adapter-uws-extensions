@@ -348,7 +348,7 @@ export function createCompositeRateLimit(client, options) {
 	const dimList = [];
 	for (const name of names) {
 		if (!DIM_NAME_RE.test(name)) {
-			throw new Error(`redis composite ratelimit: dimension name '${name}' must match ${DIM_NAME_RE}`);
+			throw new Error(`redis composite ratelimit: dimension name must match ${DIM_NAME_RE}`);
 		}
 		const d = dims[name];
 		if (!d || typeof d !== 'object') {

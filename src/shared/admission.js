@@ -122,7 +122,7 @@ export function createAdmissionControl(options) {
 			for (const r of rule) {
 				if (!VALID_REASONS.has(r)) {
 					throw new Error(
-						`admission control: invalid reason "${r}" in class "${name}". ` +
+						`admission control: invalid reason in classes. ` +
 						`Expected one of: ${REASONS_FOR_DOC}`
 					);
 				}
@@ -134,7 +134,7 @@ export function createAdmissionControl(options) {
 			const cfg = rule.clusterTopPublisher;
 			if (!cfg || typeof cfg.threshold !== 'number' || !Number.isFinite(cfg.threshold) || cfg.threshold < 0) {
 				throw new Error(
-					`admission control: class "${name}" clusterTopPublisher rule requires a non-negative numeric threshold`
+					`admission control: class clusterTopPublisher rule requires a non-negative numeric threshold`
 				);
 			}
 			compiled.set(name, { kind: 'clusterTopPublisher', threshold: cfg.threshold });
@@ -144,7 +144,7 @@ export function createAdmissionControl(options) {
 			needsClock = true;
 		} else {
 			throw new Error(
-				`admission control: class "${name}" rule must be an array of reasons, a predicate function, ` +
+				`admission control: class rule must be an array of reasons, a predicate function, ` +
 				'a {clusterTopPublisher: {threshold}} object, or a {clockTripped: true} object'
 			);
 		}

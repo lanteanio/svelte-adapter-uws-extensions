@@ -184,7 +184,7 @@ describe('credential options', () => {
 		['an instance of URL', new URL(URL_TEXT), 'an instance of URL'],
 		['an array', [URL_TEXT], 'an array'],
 		['a wrapper object', { href: URL_TEXT }, 'an object'],
-		['a class instance', new Wrapper(), 'an instance of Wrapper'],
+		['a class instance', new Wrapper(), 'an object'],
 		['a Buffer', Buffer.from(URL_TEXT), 'an instance of Buffer'],
 		['a function', () => URL_TEXT, 'a function'],
 		['a symbol', Symbol(URL_TEXT), 'a symbol'],

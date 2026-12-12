@@ -277,7 +277,7 @@ describe('composite ratelimit', () => {
 		it('rejects a dimension name that would not survive the key layout', () => {
 			expect(() => createCompositeRateLimit(client, {
 				dimensions: { 'a b': { points: 1, interval: 1000, keyBy: 'ip' }, c: { points: 1, interval: 1000, keyBy: 'ip' } }
-			})).toThrow("dimension name 'a b'");
+			})).toThrow('dimension name must match');
 		});
 
 		it('rejects tenant ids carrying key-layout delimiters', async () => {

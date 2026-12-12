@@ -21,16 +21,16 @@ const LABEL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 function validateMetricName(name) {
 	if (!METRIC_NAME_RE.test(name)) {
-		throw new Error(`invalid Prometheus metric name "${name}" (must match [a-zA-Z_:][a-zA-Z0-9_:]*)`);
+		throw new Error(`invalid Prometheus metric name (must match [a-zA-Z_:][a-zA-Z0-9_:]*)`);
 	}
 }
 
 function validateLabelName(name) {
-	if (!LABEL_NAME_RE.test(name)) {
-		throw new Error(`invalid Prometheus label name "${name}" (must match [a-zA-Z_][a-zA-Z0-9_]*)`);
+	if (typeof name !== 'string' || !LABEL_NAME_RE.test(name)) {
+		throw new Error(`invalid Prometheus label name (must match [a-zA-Z_][a-zA-Z0-9_]*)`);
 	}
 	if (name.startsWith('__')) {
-		throw new Error(`invalid Prometheus label name "${name}" (__ prefix is reserved)`);
+		throw new Error(`invalid Prometheus label name (__ prefix is reserved)`);
 	}
 }
 
@@ -154,7 +154,7 @@ class Counter {
 			for (let i = 0; i < labelNames.length; i++) {
 				validateLabelName(labelNames[i]);
 				if (seen.has(labelNames[i])) {
-					throw new Error(`metric "${name}": duplicate label name "${labelNames[i]}"`);
+					throw new Error(`metric "${name}": duplicate label name`);
 				}
 				seen.add(labelNames[i]);
 			}
@@ -218,7 +218,7 @@ class Gauge {
 			for (let i = 0; i < labelNames.length; i++) {
 				validateLabelName(labelNames[i]);
 				if (seen.has(labelNames[i])) {
-					throw new Error(`metric "${name}": duplicate label name "${labelNames[i]}"`);
+					throw new Error(`metric "${name}": duplicate label name`);
 				}
 				seen.add(labelNames[i]);
 			}
@@ -337,7 +337,7 @@ class Histogram {
 			for (let i = 0; i < labelNames.length; i++) {
 				validateLabelName(labelNames[i]);
 				if (seen.has(labelNames[i])) {
-					throw new Error(`metric "${name}": duplicate label name "${labelNames[i]}"`);
+					throw new Error(`metric "${name}": duplicate label name`);
 				}
 				seen.add(labelNames[i]);
 			}
@@ -647,10 +647,7 @@ export function createMetrics(options = {}) {
 		let same = a.length === b.length;
 		for (let i = 0; same && i < a.length; i++) same = a[i] === b[i];
 		if (!same) {
-			throw new Error(
-				`metric "${fullName}" already registered with different labels ` +
-				`(existing: ${a.join(',') || '<none>'}; requested: ${b.join(',') || '<none>'})`
-			);
+			throw new Error(`metric "${fullName}" already registered with different labels`);
 		}
 	}
 

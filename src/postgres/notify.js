@@ -150,18 +150,18 @@ export function createNotifyBridge(client, options) {
 	// before any LISTEN / NOTIFY query goes out.
 	if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(channel)) {
 		throw new Error(
-			`notify bridge: channel name "${channel}" must match [a-zA-Z_][a-zA-Z0-9_]* ` +
+			`notify bridge: channel name must match [a-zA-Z_][a-zA-Z0-9_]* ` +
 			`(no spaces, dashes, dots, quotes, or non-ASCII characters).`
 		);
 	}
 	if (channel.length > 63) {
 		throw new Error(
-			`notify bridge: channel name "${channel}" exceeds PostgreSQL's 63-byte identifier limit`
+			`notify bridge: channel name exceeds PostgreSQL's 63-byte identifier limit`
 		);
 	}
 	const lowerChannel = channel.toLowerCase();
 	if (lowerChannel.startsWith('pg_') || lowerChannel.startsWith('information_schema')) {
-		throw new Error(`notify bridge: channel name "${channel}" is in a reserved Postgres namespace`);
+		throw new Error(`notify bridge: channel name is in a reserved Postgres namespace`);
 	}
 	const quotedChannel = '"' + channel.replace(/"/g, '""') + '"';
 	const autoReconnect = options.autoReconnect !== false;

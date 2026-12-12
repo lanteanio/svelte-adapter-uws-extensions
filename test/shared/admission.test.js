@@ -27,7 +27,7 @@ describe('admission control', () => {
 		it('rejects invalid reason strings', () => {
 			expect(() => createAdmissionControl({
 				classes: { critical: ['MEMOR'] }
-			})).toThrow('invalid reason "MEMOR"');
+			})).toThrow('invalid reason in classes');
 		});
 
 		it('rejects rules that are neither array nor function', () => {

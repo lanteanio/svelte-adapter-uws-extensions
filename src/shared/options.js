@@ -545,12 +545,16 @@ export function describeValue(value, { min, max } = {}) {
 	return 'a value of type ' + typeof value;
 }
 
-/** A class name that is safe to print: an identifier of ordinary length. */
-const CLASS_NAME = /^[A-Za-z_$][\w$]{0,63}$/;
+// Never read caller-controlled constructor names or accessors to label a value.
+const BUILTIN_KINDS = new Map([
+	URL, Buffer, Date, Error, Map, Set, RegExp, DataView, ArrayBuffer, SharedArrayBuffer,
+	Int8Array, Int16Array, Int32Array, Uint8Array, Uint8ClampedArray, Uint16Array,
+	Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array
+].map(type => [type.prototype, 'an instance of ' + type.name]));
 
 /**
  * Name the kind of a value and nothing of its content: its type, or for an
- * object its class. For a value that can carry a credential or a user's data,
+ * object a recognized built-in class. For a value that can carry a credential or a user's data,
  * where even a masked or truncated rendering could hand a reader of the log
  * something to work with.
  *
@@ -562,15 +566,9 @@ export function describeKind(value) {
 	if (value === undefined) return 'undefined';
 	const type = typeof value;
 	if (type !== 'object') return `a ${type}`;
-	let name;
-	try {
-		if (Array.isArray(value)) return 'an array';
-		// A proxy or an accessor may throw here; the kind is then just "an object".
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== null && proto !== Object.prototype) name = proto.constructor?.name;
-	} catch { /* named below */ }
-	if (typeof name !== 'string' || name === 'Object' || !CLASS_NAME.test(name)) return 'an object';
-	return `an instance of ${name}`;
+	if (types.isProxy(value)) return 'an object';
+	if (Array.isArray(value)) return 'an array';
+	return BUILTIN_KINDS.get(Object.getPrototypeOf(value)) ?? 'an object';
 }
 
 /**

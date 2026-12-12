@@ -599,6 +599,37 @@ describe('a refused credential option names the kind of value, never the value',
 		}
 	});
 
+	it('keeps refused names and nested values out of custom validation errors', () => {
+		const secret = 'DO_NOT_SHOW';
+		const raw = 'postgres://app:' + secret + '@db.internal/app';
+		const reserved = 'pg_' + secret;
+		const oversized = secret.repeat(7);
+		const toString = vi.fn(() => raw);
+		const constructor = vi.fn(() => ({ name: secret }));
+		const forged = Object.create(Object.defineProperty({}, 'constructor', { get: constructor }));
+		for (const build of [
+			() => createPgClient({ connectionString: forged }),
+			() => createPgClient({ connectionString: Object.create({ constructor: { name: secret } }) }),
+			...[raw, reserved, oversized, { toString }].flatMap(value => [
+				() => createJobQueue(mockPgClient(), { table: value }),
+				() => createNotifyBridge(mockPgClient(), { channel: value })
+			]),
+			() => createAdmissionControl({ classes: { normal: [raw] } }),
+			() => createAdmissionControl({ classes: { normal: [{ toString }] } }),
+			() => createMetrics({ prefix: raw }).counter('events', 'example'),
+			...[raw, '__' + secret, { toString }].map(value =>
+				() => createMetrics().counter('events', 'example', { labelNames: [value] })),
+			() => createMetrics().counter('events', 'example', { labelNames: [secret, secret] }),
+			() => createCompositeRateLimit(mockRedisClient(), { dimensions: { [raw]: {}, other: {} } })
+		]) {
+			const { thrown, text } = refusal(build);
+			expect(thrown).toBeInstanceOf(Error);
+			expect(text).not.toContain(secret);
+		}
+		expect(toString).not.toHaveBeenCalled();
+		expect(constructor).not.toHaveBeenCalled();
+	});
+
 	it('omits strings and binary data even on non-credential options', () => {
 		const bare = `app:${PASSWORD}@cache.internal:6379/0?db=1`;
 		const tagForged = new String(bare);
