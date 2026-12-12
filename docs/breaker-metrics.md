@@ -32,5 +32,5 @@ idle healthy backend is distinguishable from absent instrumentation.
 Wiring reads state and subscribes to transitions; it does not wrap `guard`,
 `success` or `failure`. Scrapes aggregate current state on demand. Pair this with
 [PostgreSQL pool metrics](postgres-support.md#pool-metrics) and
-[extension operation metrics](../README.md#prometheus-metrics) to distinguish dependency health from
+[extension operation metrics](reference/metrics.md) to distinguish dependency health from
 operation outcomes and local delivery without a confirmed relay.

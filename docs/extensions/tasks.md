@@ -1,0 +1,360 @@
+# Task runner
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Wraps an effectful operation in a state machine that survives process crashes and naturally fans across cluster instances. Use it for background work that needs durable retry and result tracking: charging a customer, sending a transactional email, posting to a webhook, or kicking off a long-running pipeline. Handler execution is at least once after a lease expires, so externally visible effects must be idempotent or fenced.
+
+Uses the PostgreSQL baseline in the [supported subpath matrix](../postgres-support.md#postgresql-support). Run the version preflight and await schema readiness before starting task workers.
+
+**Task names must match `/^[a-zA-Z][a-zA-Z0-9_-]*$/`** - start with a letter, then letters/digits/underscores/hyphens. Names starting with `_` or a digit are rejected at `register()` time. Trips test fixtures most often (`__noop` -> `noop`).
+
+> **Authorization:** `run(taskName, args)` executes the registered handler with whatever args the caller passes. If your message handler forwards a wire payload straight to `run(...)` without validating that the caller is allowed to invoke this task and own the inputs, an attacker can drive arbitrary registered tasks with arbitrary inputs - charge an account they don't own, send a webhook on someone else's behalf. The handler is server-trusted; the args are not. Validate at the handler boundary, treat args server-side as untrusted input. See [Authorize every extension call](../operations/authorization.md).
+
+Three guarantees:
+
+- **Caller-retry idempotency.** Pair the runner with the idempotency store via the `idempotency` option. For `run()`, repeating the same task name and `idempotencyKey` within the store TTL returns the cached result. `enqueue()` does not use this result cache.
+  Include trusted tenant and user identifiers in the key when sharing a store. The cache matches on task name and key alone. Erasure metadata does not partition cache hits.
+  If the cache write fails after commit, `run()` returns the committed result and reports `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`. The runner tries to save a receipt pointing to the committed row. While the slot is pending a retry gets `TaskInFlightError`. After the lease expires, a matching retry can recover the result from that receipt until `rowTtl` expires or the row is erased. With `forgetUserId`, a tenant-specific purge also clears the paired store's untenanted slots for that globally unique user. Use `forgetIdentity` for tenant-local ids.
+- **Worker-crash recovery.** Every attempt holds a fence UUID and a `fence_expires_at` timestamp. The conditional commit `UPDATE ... WHERE fence = $current_fence` is atomic, so a stuck attempt that comes back from the dead cannot overwrite a completed attempt's result. A periodic recovery sweep reclaims rows whose fence has expired and re-drives the handler on a live instance where that name is registered.
+- **External-service idempotency.** The `idempotencyKey` is forwarded to the handler, where you pass it on to Stripe / SendGrid / S3 so the side-effect target de-duplicates retries too.
+
+**Guarantee:** exactly one fenced attempt can commit the canonical task result;
+expired attempts are reclaimed and retried. **Requires:** the handler observes its
+abort signal, and every external effect uses the stable `idempotencyKey` or an
+equivalent downstream fence. An expired or paused handler may overlap its
+successor, so handler execution itself is not exactly once. **Verified:** run
+`npm exec vitest -- run test/postgres/tasks.test.js
+test/postgres/tasks-fence-lost.test.js`; the reclaim and stale-commit cases bind
+the result-state guarantee, not downstream effect uniqueness.
+
+### Setup
+
+```js
+// src/lib/server/tasks.js
+import { pg } from './pg.js';
+import { idempotency } from './idempotency.js';
+import { createTaskRunner } from 'svelte-adapter-uws-extensions/postgres/tasks';
+
+export const tasks = createTaskRunner(pg, {
+  idempotency,           // optional but recommended
+  fenceTtl: 60,          // seconds; per-attempt fence lifetime
+  recoveryInterval: 30000,
+  cleanupInterval: 3600000,
+  rowTtl: 7 * 24 * 3600  // keep terminal rows for 7 days
+});
+
+tasks.register('charge-customer', async ({ input, idempotencyKey, requestId, traceContext, signal }) => {
+  log.info({ requestId, traceContext, customerId: input.customerId }, 'charging customer');
+  return await stripe.paymentIntents.create(
+    { amount: input.amount, customer: input.customerId },
+    { idempotencyKey, signal }
+  );
+}, {
+  retry: {
+    maxAttempts: 5,
+    backoff: (attempt) => Math.min(1000 * 2 ** (attempt - 1), 60000),
+    on: (err) => err.type === 'StripeAPIError'
+  }
+});
+```
+
+### Usage
+
+```js
+// In a form action, RPC handler, anywhere with an awaited result
+import { tasks } from '#lib/server/tasks.js';
+
+export const actions = {
+  pay: async ({ request, locals, platform }) => {
+    const { amount } = Object.fromEntries(await request.formData());
+    const result = await tasks.run('charge-customer', {
+      input: { amount, customerId: locals.user.stripeCustomerId },
+      idempotencyKey: `charge-${locals.user.id}-${request.headers.get('idempotency-key')}`,
+      platform   // captures requestId + live trace context onto the durable row
+    });
+    return { success: true, paymentIntentId: result.id };
+  }
+};
+```
+
+Pass `platform` (the SvelteKit `event.platform`) to capture the
+originating request id and live W3C trace context automatically. They land on the durable task row and surface as `ctx.requestId` and
+`ctx.traceContext` in every handler attempt, including dispatch and
+recovery on another instance. Override explicitly via `requestId` or
+`traceContext`; explicit `traceContext: null` suppresses Platform
+fallback. Configure a default `platform` on `createTaskRunner` when
+background dispatch/recovery should start structural consumer operations.
+Attempts without a valid stored parent start in a cleared context, so their
+consumer operation and nested work never inherit the worker timer's context.
+
+### Schema
+
+Automatic migration creates the base table below and its versioned constraints/indexes. Use `migrate()` for the complete schema when managing DDL separately:
+
+```sql
+CREATE TABLE IF NOT EXISTS svti_tasks (
+  svti_tasks_id        UUID         PRIMARY KEY,
+  name                 TEXT         NOT NULL,
+  input                JSONB,
+  svti_idempotency_key TEXT,
+  user_id              TEXT,                    -- application erasure identity, or null
+  request_id           TEXT,                    -- originating platform.requestId, or null
+  traceparent          TEXT,                    -- validated W3C context, or null
+  tracestate           TEXT,
+  status               TEXT         NOT NULL,  -- 'pending' | 'running' | 'committed' | 'failed'
+  result               JSONB,
+  error                JSONB,
+  fence                UUID         NOT NULL,
+  fence_expires_at     TIMESTAMPTZ  NOT NULL,
+  attempts             INT          NOT NULL DEFAULT 1,
+  created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_svti_tasks_running_fence
+    ON svti_tasks (fence_expires_at) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_svti_tasks_terminal_updated
+    ON svti_tasks (updated_at) WHERE status IN ('committed', 'failed');
+```
+
+With `autoMigrate: false`, run `migrate(client, { store: 'tasks' })` with the deployment role before deploying. It adds the nullable trace and erasure columns, the user index, and the versioned CHECK constraints and indexes that `ready()` requires; the nullable columns alone do not pass readiness. `postgresMigrations({ store: 'tasks' })` lists the exact SQL; see [schema transitions and readiness](../postgres-support.md#schema-transitions-and-readiness). Old rows retain null trace context and erasure identity; backfill `user_id` from trusted application identity when historical task erasure is required. The [pending queue limits](../../MIGRATION.md#postgresql-task-enqueue-capacity) cover global and trusted identity counts, retained bytes, and capacity refusals.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `table` | `'svti_tasks'` | Table name |
+| `idempotency` | - | An idempotency store ([above](idempotency.md)). Caches `run()` results per task name and `idempotencyKey`; `enqueue()` does not consult it. |
+| `fenceTtl` | `60` | Per-attempt fence lifetime in seconds. Heartbeat extends it while the handler runs. |
+| `heartbeatInterval` | `fenceTtl * 1000 / 3` | Positive integer ms below the fence lifetime; zero uses the default, slow renewals coalesce and a missed confidence deadline aborts the handler |
+| `recoveryInterval` | `30000` | ms between recovery sweeps. 0 disables. |
+| `recoveryBatchSize` | `10` | Max rows reclaimed per sweep |
+| `dispatchInterval` | `5000` | ms between dispatch sweeps that claim `enqueue`d pending rows. 0 disables. |
+| `dispatchBatchSize` | `10` | Max pending rows claimed per dispatch sweep |
+| `awaitPollInterval` | `500` | ms between row reads while `await()` waits |
+| `awaitTimeout` | `60000` | ms after which `await()` rejects if the task is still not terminal. 0 = no timeout. |
+| `cleanupInterval` | `3600000` | Maximum jitter delay between bounded cleanup passes in ms. 0 disables; [retention limits](../postgres-retention.md). |
+| `rowTtl` | `604800` (7 days) | Seconds to keep terminal rows before deletion |
+| `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)). Migration is kicked off at construction; `await tasks.ready()` to block until it lands. |
+| `serializeErrorCause` | `false` | Persist `error.cause` alongside name/message/stack/code on a failed task. Off by default: handlers routinely attach config-bearing causes (a connection error carries its DSN) and the stored row is re-served by `await()`, `list({ includeStack: true })`, and `onStateChange` when `includeStack: true` is set. |
+| `includeStack` | `false` | Include the stored `stack` (and any saved `cause`) on failed `onStateChange` events instead of the default safe summary. Does not change `list()`, which takes its own `{ includeStack: true }`. |
+| `maxPayloadBytes` | `262144` (256KB) | Byte ceiling on an encoded task `input` and `result`, and the point at which a persisted error is truncated to fit. Minimum 80 bytes, so a failed row can retain a valid terminal error shape. Worth setting deliberately, because the two sides fail differently - see below. |
+| `onStateChange` | - | Local-worker callback fired AFTER each state-machine transition commits. See [Live observation](#live-observation) below. |
+| `platform` | - | Default structural Platform request/tracing surface for background dispatch and recovery. Per-call `platform` wins. |
+| `breaker` | - | Circuit breaker; bypassed when broken |
+| `metrics` | - | Prometheus registry; emits `tasks_*_total` counters |
+
+**On `maxPayloadBytes`.** The input and result sides of the bound fail in different places, and only one of them is free:
+
+- An oversized **input** is refused by `enqueue` / `run` before a row exists. Nothing has happened yet; the caller gets an error and can retry smaller.
+- An oversized **result** is **terminal and not retried**. The result is
+  deterministic, so a retry would produce the same bytes and the recovery sweep
+  would hand the handler back to a worker once per fence expiry forever. By the
+  time the cap is met the handler has already run and its side effects have
+  landed, so the task reports failure for work that actually happened.
+
+That asymmetry is why the default is a starting point rather than a setting to leave alone. A task that returns a report, an export, or a batch of rows can sit under 256KB on an ordinary run and pass it on a large one - the failure arrives in production, on the big customer, after the work is done. Either raise the bound to cover the largest result the task can produce, or return a **reference** (an object-store key, a row id) and keep the bytes out of the task row. The refusal message names the option so the lever is findable from the error alone. Values below 80 bytes are rejected: no smaller ceiling can retain the required `name` / `message` fields on a terminal error row.
+
+### Live observation
+
+The runner owns every state-machine transition; expose what it knows via the `onStateChange` callback or read directly with `list()` / `counts()`. Both work without standing up `postgres/notify`.
+
+<!-- doc-code: ambient names="bus,createTaskRunner,metrics,pg" -->
+```js
+const tasks = createTaskRunner(pg, {
+  onStateChange(event) {
+    // event.{ taskId, name, oldStatus, newStatus, attempt, requestId, traceContext, result?, error? }
+    metrics.inc(`tasks.${event.name}.${event.newStatus}`);
+    if (event.newStatus === 'committed') {
+      bus.publish(`task:${event.taskId}`, 'committed', { result: event.result });
+    }
+  }
+});
+
+// Wait for migration before polling.
+await tasks.ready();
+
+// Dashboard / admin polling tick.
+const recent = await tasks.list({ limit: 30 });
+const summary = await tasks.counts({ name: 'charge-customer' });
+// summary = { pending, running, committed, failed, total }
+```
+
+Transitions fired:
+
+- `null -> pending` - `enqueue()` inserts the row.
+- `null -> running` - `run()` inserts the first attempt directly.
+- `pending -> running` - the dispatch sweep claims the row.
+- `running -> running` - retry rearm (within the same `run()` loop) OR recovery sweep (a sibling instance reclaims an expired fence). `attempt` bumps either way.
+- `running -> committed` - handler succeeded. `event.result` carries the value.
+- `running -> failed` - handler errored past `retry.maxAttempts`. `event.error` (like `tasks.list()`) carries the summary `{ name, message, code?, truncated?, unserialisable? }` (string or finite numeric `code`, no `stack` or `cause`) by default; pass `includeStack: true` to `createTaskRunner` (for `onStateChange`) or `tasks.list({ includeStack: true })` to include the stored `stack` and any saved `cause`.
+
+Errors thrown from the callback (sync or via promise rejection) are caught and `console.warn`ed; they do NOT roll back the state machine. Listeners run on the same tick as the SQL commit but are awaited fire-and-forget; the runner never blocks on them.
+
+Cluster-wide fan-out is a separate concern: `onStateChange` fires on the worker that performed the transition, not across the cluster. Use `postgres/notify` if every instance needs to react.
+
+### Operator force-takeover
+
+<!-- doc-code: ambient names="taskId,tasks" -->
+```js
+// Drain this instance: kick its in-flight tasks off so the recovery sweep
+// on a healthy instance picks them up faster than waiting for the
+// fence_expires_at deadline.
+const took = await tasks.takeover(taskId);
+// took === true if a row was running and got taken over.
+```
+
+`takeover(taskId)` expires the Postgres fence AND (when a Redis fence provider is configured) releases the Redis mirror key, cutting abort latency from O(`heartbeatInterval`) to one tick. The recovery sweep then reclaims the row and re-drives the handler under the registered retry policy.
+
+### Per-handler retry config
+
+Retry is declared at registration so the policy travels with the handler, not with each call site:
+
+<!-- doc-code: ambient names="PermanentError,handler,tasks" -->
+```js
+tasks.register('flaky-webhook', handler, {
+  retry: {
+    maxAttempts: 5,
+    backoff: (attempt, err) => Math.min(1000 * 2 ** (attempt - 1), 60000),
+    on: (err) => !(err instanceof PermanentError)
+  }
+});
+```
+
+Default is no retry on handler-thrown errors - safe for non-idempotent tasks. Stuck recovery (fence-expired-while-running) is always on; it is not the same thing as retry-on-failure.
+
+### Handler context
+
+<!-- doc-code: ambient names="context" -->
+```ts
+import type { TaskHandlerContext } from 'svelte-adapter-uws-extensions/postgres/tasks';
+declare const context: TaskHandlerContext<{ userId: string }>;
+context.input;           // typed input passed to run()
+context.idempotencyKey;  // string | undefined; forward to external services
+context.requestId;       // string | null; originating request correlation
+context.traceContext;    // TraceContext | null; restored for this attempt
+context.fence;           // string; this attempt's fence UUID
+context.signal;          // AbortSignal; aborts when the fence is lost
+context.attempt;         // number; 1-based attempt counter
+```
+
+The `signal` fires when the heartbeat detects another worker has reclaimed the row (your fence_expires_at passed and the recovery sweep took over). Pass it to `fetch`, Stripe, anything that supports cancellation - the handler should bail gracefully when it fires rather than racing the new owner.
+
+### Errors
+
+`enqueue()` and `enqueueOnce()` reject with `TaskEnqueueCapacityError` (`TASK_ENQUEUE_CAPACITY`) when a new task would exceed a pending count or byte limit. Check `error.limit` and `pendingStats()` before retrying. The rejected submission creates no task or receipt. You can still recover an existing matching receipt with `enqueueOnce()`.
+
+`run()` throws four error shapes:
+
+- `UnknownTaskError` - no handler registered for that name in this process. Dispatch and recovery skip unknown names before claiming because the handler may live on a different deployment.
+- `TaskInFlightError` - `run()` reports that the idempotency store holds the slot as pending (another caller is mid-flight for the same key). Caller may surface a 409 to the upstream HTTP request or retry after a backoff.
+- `TaskFenceLostError` (`err.code === 'TASK_FENCE_LOST'`) - this worker's fence was superseded by another worker before it could record its outcome, and the canonical result did not become terminal within `awaitTimeout`. `run()` reports the durable outcome the winning worker commits, never this worker's stale local attempt; if that outcome is not yet available it throws this rather than the local value (which the idempotency store would otherwise cache). Retry, or `await(taskId)`, to read the canonical result once it lands. On a lost fence `run()` polls the durable row up to `awaitTimeout` (default 60s) - the same bound as `await()`; `awaitTimeout: 0` polls until the winning worker's outcome lands rather than giving up.
+- The handler's own thrown error, after retries are exhausted. Errors are serialised to `{name, message, stack, code, cause}` for the failed-row record and reconstructed as a plain `Error` if a sibling caller reads the row.
+
+### Async path: `enqueue` + `await`
+
+`run()` blocks the calling process until the handler finishes. Two more verbs let you decouple submission from completion:
+
+- **`enqueue(name, opts)`** - inserts a fresh pending row and resolves after insertion with its new `taskId`. Reusing `idempotencyKey` still creates another task, even with an idempotency store configured: the key is persisted and forwarded to the handler for downstream deduplication only. A dispatch sweep runs each row independently. Keep the returned task ID to inspect or await that submission; a lost insert reply leaves its outcome unknown, so blindly retrying can duplicate work. **`enqueueOnce(name, { tenantId, idempotencyKey, input?, dedupTtlMs?, ... })`** - inserts at most one pending task per tenant, task name and key while its receipt is live, and resolves `{ taskId, dedupExpiresAt }`. A retry with the same input bytes returns the original receipt; different input rejects with `TaskEnqueueConflictError` (`TASK_ENQUEUE_CONFLICT`); a lost reply the primary cannot settle rejects with `TaskEnqueueOutcomeUnknownError` (`TASK_ENQUEUE_OUTCOME_UNKNOWN`), after which you retry the same submission. Both errors carry `tenantId`, `taskName` and `idempotencyKey`, never a task id. `dedupTtlMs` defaults to 24 hours, at most 30 days, fixed at first insertion. `lookupEnqueueReceipt(name, { tenantId, idempotencyKey })` reads the live receipt or null. Pass `tenantId` from trusted server context, never from the request ([durable enqueue receipts](../durable-enqueue-receipts.md)).
+- **`await(taskId, opts?)`** - block until the task reaches a terminal status. Returns the committed result, throws the stored error, or rejects with a timeout if the task is still pending/running past `awaitTimeout`.
+
+```js
+import { tasks } from '#lib/server/tasks.js';
+
+// Submit a job that will be processed elsewhere
+const taskId = await tasks.enqueue('send-welcome-email', {
+  input: { userId: locals.user.id },
+  idempotencyKey: `welcome-${locals.user.id}` // forwarded to the handler; enqueue does not deduplicate
+});
+
+// Optionally block on completion (or fire-and-forget by skipping this)
+const result = await tasks.await(taskId, { timeout: 30000 });
+```
+
+Use cases:
+
+- **HTTP handler returns 202 quickly**: `enqueue` and respond with the `taskId`. The client polls a status endpoint that reads the row.
+- **Cross-instance work distribution**: enqueue from a web tier; a worker tier with the handlers registered picks the row up via dispatch.
+- **Decoupling submission from result**: dispatch and recovery select only locally registered names before applying the batch limit. Unsupported rows keep their status, fence and attempt count, so a missing handler cannot repeatedly consume another worker's recovery slots.
+
+The dispatch loop runs every `dispatchInterval` ms (default 5000) and claims up to `dispatchBatchSize` pending rows per sweep via `FOR UPDATE SKIP LOCKED`, taking the oldest row of each tenant scope before a second row of any scope, so one tenant's backlog does not delay the others ([fair dispatch](../task-workers.md#fair-dispatch-across-tenants)). Set `dispatchInterval: 0` to disable dispatch entirely (use only `run()` paths). Neither sweep queries for work when this runner has no registered handlers. Inspect stranded work with `list({ name, status: 'pending' })` or `list({ name, status: 'running' })` and `counts({ name })`; an expired `fenceExpiresAt` distinguishes abandoned running attempts. Restore or register the intended handler under its persisted name on a compatible worker to resume those same task IDs on the next sweep, without re-enqueueing or changing their input. A permanently removed handler requires an explicit operator retention decision; unrelated workers do not fail its rows.
+
+`await` polls the task row every `awaitPollInterval` ms (default 500) until terminal or `awaitTimeout` ms (default 60000). For most use cases the runner-level defaults are fine; per-call overrides are available:
+
+<!-- doc-code: ambient names="taskId,tasks" -->
+```js
+await tasks.await(taskId, { pollInterval: 100, timeout: 10000 });
+```
+
+Errors thrown by the handler are reconstructed from the stored row (`name`, `message`, `stack`, `code`, `cause`) when `await` reads a `failed` row. The reconstructed error is a plain `Error`; the original prototype chain does not survive the JSON round-trip.
+
+### Worker thread execution
+
+By default the handler runs in the current process. For CPU-bound work that would otherwise block the event loop - image resize, hashing, large JSON parse, anything that genuinely consumes a CPU core for long enough to matter - you can opt in to running the handler in a worker thread.
+
+The handler lives in a separate file whose default export is the handler. Pass the handler's file URL to `worker.path`, either as a `URL` object or as its `file://` href. To use a filesystem path, convert it with Node's `pathToFileURL`. The runner spawns a thread pool per task; each thread imports the handler file once at startup and reuses the import across runs. Database and Redis clients cannot be shared across worker threads (native handles do not cross thread boundaries), so the worker file boots its own.
+
+```js
+// src/lib/server/workers/resize.js
+import sharp from 'sharp';
+
+export default async function resize({ input, signal }) {
+  return await sharp(input.imageBuffer, { signal })
+    .resize(input.width, input.height)
+    .toBuffer();
+}
+```
+
+```js
+// src/lib/server/tasks.js
+import { tasks } from './tasks.js';
+
+tasks.register('resize-image', null, {
+  worker: new URL('./workers/resize.js', import.meta.url)
+});
+
+// Or with explicit pool config:
+tasks.register('resize-image', null, {
+  worker: {
+    path: new URL('./workers/resize.js', import.meta.url),
+    pool: { size: 4, idleTimeout: 30000 }
+  }
+});
+```
+
+When `worker` is set, the `handler` argument to `register` must be `null` or omitted - the handler argument exists in the worker file, not at the registration site. Pool defaults: `size: 1`, `idleTimeout: 30000` ms (set to `0` to keep workers warm forever). Workers spawn lazily on first run; idle workers past `idleTimeout` are terminated. Admission has finite job/byte limits and a 30-second queue deadline; saturated inline calls reject before insertion, while durable sweeps wait for capacity. See [task worker admission](../task-workers.md) for cancellation, retries and metrics.
+
+The `signal` in the handler context fires when the runner detects a fence loss, exactly as for in-process handlers. The runner forwards an abort message to the worker; the worker translates it into a local `AbortController.abort()` so the handler can bail.
+
+When *not* to use this:
+
+- I/O-bound tasks (HTTP, database, Stripe). Workers add startup cost (~10ms cold, ~50MB memory) and connection-pool duplication; the event loop already handles I/O concurrency natively.
+- Anything that needs to share in-memory state with the main process. Workers have separate memory.
+
+When this *is* the right tool: a single handler that synchronously consumes the event loop for tens of milliseconds or more, where blocking the cluster instance's other work is unacceptable.
+
+### Redis fence provider (force-takeover detection)
+
+Pass an optional `fence` provider to add a second source of truth for "is this attempt's fence still alive". The Postgres row remains the canonical record of task state; the provider mirrors the fence value to an external store with a short TTL refreshed by heartbeat. On every heartbeat tick the runner consults both sources - either reporting "lost" aborts the handler.
+
+The primary value is force-takeover detection. If an operator manually deletes the fence key (or another instance forcibly releases it), the heartbeat sees the divergence and bails immediately, even if the Postgres `fence_expires_at` would still pass. Useful for ops scenarios like "drain this instance, kick its in-flight tasks off so the recovery sweep on a healthy instance picks them up faster than waiting for the Postgres deadline."
+
+<!-- doc-code: ambient names="idempotency,pg,redis" -->
+```js
+import { createRedisFence } from 'svelte-adapter-uws-extensions/redis/fence';
+import { createTaskRunner } from 'svelte-adapter-uws-extensions/postgres/tasks';
+
+export const tasks = createTaskRunner(pg, {
+  idempotency,
+  fence: createRedisFence(redis, { keyPrefix: 'fence:' })
+});
+```
+
+The provider exposes `acquire`/`heartbeat`/`release`. The runner pairs each with the matching Postgres operation: `acquire` runs after the row is inserted/rearmed; `heartbeat` runs before the Postgres heartbeat each tick and short-circuits the abort path on its own; `release` is best-effort after a terminal commit/fail.
+
+`createRedisFence` options:
+
+| Option | Default | Description |
+|---|---|---|
+| `keyPrefix` | `'fence:'` | Prefix prepended (after the client keyPrefix) to every fence key |
+
+The Redis side uses two atomic Lua scripts: heartbeat is `if get == fence then pexpire end`, release is `if get == fence then del end`. No fence held by another owner can be released or refreshed by accident.

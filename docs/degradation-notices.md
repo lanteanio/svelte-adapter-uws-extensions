@@ -1,6 +1,6 @@
 # Localized and accessible degradation notices
 
-[Package overview](../README.md) | [Proactive degradation policy](../README.md#proactive-degradation-policy) | [Release history](../CHANGELOG.md)
+[Package overview](../README.md) | [Proactive degradation policy](extensions/pubsub.md#proactive-degradation-policy) | [Release history](../CHANGELOG.md)
 
 A degradation policy emits one shared machine event for every display language. The server supplies stable localization metadata and a source-English fallback; the application selects and renders the client's language. Extensions does not negotiate locales or ship a user-interface catalog.
 
@@ -70,7 +70,7 @@ This Svelte reference uses the resolver above with realtime's `degradation` stor
 ```svelte
 <script>
   import { degradation } from 'svelte-realtime/client';
-  import { resolveNotice } from '$lib/notice.js';
+  import { resolveNotice } from '#lib/notice.js';
 
   let { locale = 'en' } = $props();
   let announced = $state('');
@@ -112,4 +112,4 @@ This Svelte reference uses the resolver above with realtime's `degradation` stor
 {/if}
 ```
 
-The realtime fixture exercises transition-only announcements, catalog switching and unknown-key fallback, control gating, focus-preserving recovery, stable retry deadlines, and automated accessibility checks. See [Notifying clients of degradation](../README.md#notifying-clients-of-degradation) for the backend-capability versus WebSocket-transport distinction and timestamp semantics.
+The realtime fixture exercises transition-only announcements, catalog switching and unknown-key fallback, control gating, focus-preserving recovery, stable retry deadlines, and automated accessibility checks. See [Notifying clients of degradation](operations/failure-handling.md#notifying-clients-of-degradation) for the backend-capability versus WebSocket-transport distinction and timestamp semantics.

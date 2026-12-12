@@ -1,6 +1,6 @@
 # Tenant namespaces and shared rate budgets
 
-[Package overview](../README.md#rate-limiting) | [Authorization](../README.md#authorize-every-extension-call)
+[Package overview](extensions/ratelimit.md) | [Authorization](operations/authorization.md)
 
 A tenant namespace prevents two tenants from sharing state. A tenant budget also bounds how much all of one tenant's principals can consume together. Ten separate per-principal allowances of three points still permit thirty actions; a shared tenant allowance of three permits three across every connection and server instance using the same Redis namespace.
 

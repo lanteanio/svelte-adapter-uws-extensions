@@ -1,0 +1,140 @@
+# LISTEN/NOTIFY bridge
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+With a tracing provider, notifications carrying a valid trace context start a
+consumer operation under that parent. Notifications without one clear the
+listener's inherited context for delivery and any bus relay or async work.
+
+Listens on a Postgres channel for notifications and forwards them to `platform.publish()`. You provide the trigger on your table - this module handles the listening side.
+
+Uses a dedicated session outside the pool. Await initialization and shutdown; use a direct or session-pooled DSN. Startup confirms the session with a probe notification sent through the client's query route, and rejects with code `PG_NOTIFY_SESSION_UNSTABLE` behind transaction or statement pooling, or when the query route reaches a different database or a read-only standby. See [notification lifecycle and session budgets](../postgres-support.md#notification-sessions-and-shutdown).
+
+> **Authorization:** the bridge forwards every NOTIFY payload from Postgres straight to `platform.publish()`. The trigger that emits the NOTIFY is the trust boundary - if your trigger fires on every row mutation regardless of tenant, the published topic must encode the tenant so subscribers see only their own data, AND your subscribe gate must enforce that tenants only subscribe to their own topics. Treating a NOTIFY payload as "already authenticated because it came from the DB" is incorrect; the DB does not know who is subscribing. See [Authorize every extension call](../operations/authorization.md).
+
+### Setup
+
+```js
+// src/lib/server/notify.js
+import { pg } from './pg.js';
+import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
+
+export const bridge = createNotifyBridge(pg, {
+  channel: 'table_changes',
+  parse: (payload) => {
+    const row = JSON.parse(payload);
+    return { topic: row.table, event: row.op, data: row.data };
+  }
+});
+```
+
+### Usage
+
+```js
+// src/hooks.ws.js
+import { bridge } from '#lib/server/notify.js';
+
+export async function init({ platform }) {
+  await bridge.activate(platform);
+}
+```
+
+### Setting up the trigger
+
+Create a trigger function and attach it to your table:
+
+```sql
+CREATE OR REPLACE FUNCTION notify_table_change() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('table_changes', json_build_object(
+    'table', TG_TABLE_NAME,
+    'op', lower(TG_OP),
+    'data', CASE TG_OP
+      WHEN 'DELETE' THEN row_to_json(OLD)
+      ELSE row_to_json(NEW)
+    END
+  )::text);
+  RETURN COALESCE(NEW, OLD);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER messages_notify
+  AFTER INSERT OR UPDATE OR DELETE ON messages
+  FOR EACH ROW EXECUTE FUNCTION notify_table_change();
+```
+
+Now any INSERT, UPDATE, or DELETE on the `messages` table will fire a notification. The bridge parses it and calls `platform.publish()`, which reaches all connected WebSocket clients subscribed to the topic.
+
+The client side needs no changes - the core `crud('messages')` store already handles `created`, `updated`, and `deleted` events.
+
+### Distributed tracing
+
+The default parser accepts top-level W3C `traceparent` and optional
+`tracestate` fields beside `topic`, `event`, and `data`. A
+custom parser may return those carrier fields or an explicit
+`traceContext`. When the activated Platform has a tracing provider, the
+bridge validates the carrier and publishes inside a
+`postgres.notify.receive` consumer operation parented on it; without one the
+carrier is ignored. Invalid carriers are ignored without dropping the
+notification. Transport fields never become part of `data`.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `channel` | *required* | Postgres LISTEN channel matching `^[a-zA-Z_][a-zA-Z0-9_]*$`, at most 63 bytes. Prefixes `pg_` and `information_schema` are reserved regardless of case. |
+| `parse` | JSON with `{ topic, event, data }` | Parse notification payload into a publish call. Return null to skip. |
+| `autoReconnect` | `true` | Reconnect on connection loss |
+| `reconnectInterval` | `3000` | Reconnect baseline in ms; jittered retries wait from this value up to twice it. |
+| `multiListener` | `'all'` | `'all'`: every replica opens its own LISTEN (current default). `'advisory'`: leader-elected via `pg_try_advisory_lock`. See [Single-listener mode](#single-listener-mode). |
+| `lockId` | - | Advisory lock id. Required when `multiListener: 'advisory'`. |
+| `gapTopics` | - | Exact application topics this channel can affect (array or async/sync provider). Required when `multiListener: 'advisory'`. Optional in `'all'` mode (falls back to up to 8192 recently observed topics). |
+| `pollInterval` | `5000` | ms between leader-election polls (advisory mode only). |
+| `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound `NOTIFY` payloads larger than this before `JSON.parse` runs. Defends against a buggy or hostile trigger flooding the bridge with oversized payloads. Must be a positive integer; an invalid value throws at construction. |
+| `allowSystemTopics` | `false` | When `false` (default), parsed envelopes addressed to `__`-prefixed topics are dropped before the publish call. Closes the NOTIFY-injection class where a foreign publisher (or hostile DBA) could inject forged `__signal:*` / `__rpc` / plugin-internal frames via `pg_notify`. Apps that legitimately bridge user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
+
+### Single-listener mode
+
+By default each replica in an N-replica deployment opens its own LISTEN connection. `multiListener: 'advisory'` elects a single leader via Postgres advisory locks: one replica wins `pg_try_advisory_lock(lockId)` and holds the LISTEN connection; every contender still owns one dedicated session and polls for the lock every `pollInterval` ms. This reduces LISTEN consumers, not database session count. If the leader's connection drops, the session-scoped lock auto-releases and another replica picks it up on its next poll.
+
+<!-- doc-code: ambient names="pg,redis" -->
+```js
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
+
+const bus = createPubSubBus(redis);
+
+const bridge = createNotifyBridge(pg, {
+  channel: 'table_changes',
+  multiListener: 'advisory',
+  lockId: 0x6e6f7466,  // any stable 32-bit id; e.g. CRC32 of the channel name
+  gapTopics: ['orders'] // concrete topics this channel can affect (or () => [...])
+});
+
+export async function init({ platform }) {
+  await bus.activate(platform);
+  await bridge.activate(bus.wrap(platform));
+}
+```
+
+**Requires a cross-instance pub/sub bus.** In `'all'` mode the bridge passes `relay: false` because every replica's local LISTEN already delivers the notification. In `'advisory'` mode only the leader has LISTEN active, so the leader publishes *with* relay - the bus fans out to non-leader replicas via Redis. Without a bus the leader's local clients receive notifications but other replicas' clients don't. A notification carries no seq: a single worker stamps its own counter on it, and a multi-worker adapter, which refuses that counter, delivers it with `seq: false`.
+
+**Choosing a `lockId`.** Pick a stable 32-bit signed integer that's unique per channel within your deployment. CRC32 of the channel name is a reasonable hash; multiple channels in the same database need distinct ids.
+
+### API
+
+| Method | Description |
+|---|---|
+| `activate(platform)` | Await session setup; resolves for a healthy advisory follower, rejects connection/setup failures and an unstable (transaction-pooled) session. Concurrent calls share startup. |
+| `deactivate()` | Await timer cancellation and dedicated session closure. Owned `pg.end()` calls this before closing the pool. |
+
+### Limitations
+
+- **Payload is hard-limited to ~8000 bytes by Postgres.** Above it `pg_notify` raises `payload string too long`, which aborts the transaction that sent it: with the trigger above, the application's own INSERT or UPDATE fails. This is a Postgres constraint, not a library limitation. The bridge warns at 7500 bytes. For large rows, send the row ID in the notification and let the client fetch the full row via an API call.
+- **Recovery after a delivery gap.** PostgreSQL delivers notifications only to sessions listening at commit. Once LISTEN resumes, the bridge publishes an unsequenced `__realtime.gap` notice on each affected application topic. Compatible svelte-realtime clients discard resume offsets and load a fresh snapshot. Older clients may ignore this notice. Load authoritative state on initial subscribe and resume, too. Set `gapTopics` to the exact tenant-qualified topics this channel can affect, including peer-only topics, or a function returning that list or a promise for it. In advisory mode every leader acquisition, including the first, sends a notice for the required catalog. In `'all'` mode without a catalog, only the 8192 most recently observed topics get notices. All-listener bridges publish locally and advisory leaders relay. A gap notice admitted to the Redis relay queue counts as a successful publish even without local subscribers. Each refused topic is offered up to five times with backoff. A failed provider reports `EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS` after five attempts and keeps retrying with backoff capped at 30 seconds while the bridge listens.
+- Only fires from triggers. Changes made outside your app (manual SQL, migrations) are invisible unless you add triggers for those tables too.
+- This is not logical replication. It is simpler, works on every Postgres provider, and needs no extensions or superuser access.
+
+### When to use this instead of Redis pub/sub
+
+If your real-time events are driven by database writes and you do not need Redis for other extensions (presence, rate limiting, groups, cursors), the LISTEN/NOTIFY bridge is a simpler deployment: no Redis infrastructure, no separate pub/sub channel management, and your notifications are inherently tied to committed transactions. Use the Redis pub/sub bus when you need to broadcast events that do not originate from database writes, or when you are already running Redis for other extensions.

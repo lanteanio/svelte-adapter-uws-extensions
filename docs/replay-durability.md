@@ -1,6 +1,6 @@
 # Replicated replay durability
 
-[Redis replay](../README.md#replicated-durability) | [Migration guide](../MIGRATION.md)
+[Redis replay](extensions/redis-replay.md#replicated-durability) | [Migration guide](../MIGRATION.md)
 
 `durability: 'replicated'` on the Redis replay buffers (sorted-set and stream) confirms every publish with `WAIT minReplicas replicationTimeoutMs` before the local broadcast. This page describes how a publish is confirmed, what each outcome means, and what the mode costs.
 

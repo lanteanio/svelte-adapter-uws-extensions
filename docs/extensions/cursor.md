@@ -1,0 +1,129 @@
+# Cursor
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Redis-backed counterpart to the core `createCursor` plugin. Await `attach(ws, topic, platform)` before sending updates so subscription admission and the shared snapshot complete. Cursor positions are shared across instances via Redis. Each worker renews its stationary members every 30 seconds. Clients with roster expiry release a member after three missed renewals. Legacy workers and projections that cannot fit a single renewal frame (16 KiB or the configured Redis envelope limit, whichever is smaller) retain the join/remove lifecycle. Each instance throttles locally (same leading/trailing edge logic as the core), then relays broadcasts through Redis pub/sub so subscribers on other instances see cursor updates. Hash entries have a TTL so stale cursors from crashed instances get cleaned up automatically. A mover idle for that TTL announces its identity again before its next position update.
+
+Out of the box the broadcast path is a 60Hz world-state tick: each topic delivers at most `maxMovers` (default 64) movers per `topicThrottle` window, each at its latest position. The cap counts local and peer movers together on each receiving instance, so adding instances does not raise what a subscriber receives per tick. Movers over the cap go out on later ticks in arrival order; a newer position for a waiting mover replaces the old one without losing its place, and `stats().moversDeferred` counts the mover-ticks held back. Set `maxMovers: Infinity` to send every mover each tick, or raise `topicThrottle` to 33 (30Hz) for a slower cadence. Each instance applies the cap to its own subscribers; it is separate from Redis relay limits and tenant budgets.
+
+After the relay reconnects, each instance restores its local mover snapshots and reads each watched topic once to send a catalog and positions without resetting the client clock. This includes connections with an existing server-granted cursor subscription that request a snapshot. A live peer missing from the hash stays provisional for two snapshot intervals (100 ms with immediate snapshot writes); a confirming read removes it only if the hash still lacks it and no newer relay event arrived. Redis read failures retry without removing the peer. Failed local snapshot writes retry without waiting for more movement.
+
+> **Authorization:** cursors broadcast whatever the caller publishes to whoever is subscribed. Gate topic-subscribe and topic-publish in your handler. See [Authorize every extension call](../operations/authorization.md).
+
+With no `select`, a cursor's identity is only its own `id` (a string or finite number), in both the catalog/join frame and the Redis cursor snapshot. An explicit `select` defines the identity your UI needs and is used as-is, as described in [Presence](presence.md).
+
+### Setup
+
+```js
+// src/lib/server/cursors.js
+import { redis } from './redis.js';
+import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
+
+export const cursors = createCursor(redis, {
+  select: (userData) => ({ id: userData.id, name: userData.name, color: userData.color }),
+  ttl: 30
+});
+```
+
+### Usage
+
+Cursor publishes go to the internal `__cursor:{topic}` channel. Clients receive those frames only if the extension has subscribed them server-side - the adapter's wire-level `__`-prefix gate intentionally denies client-sent `__cursor:` subscribe frames. Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (mirroring `presence.join`); without it, every `update` fans out to an empty subscriber set.
+
+`attach` validates the name first and throws a `TypeError` for one `update()` would reject (empty, longer than `maxTopicLength`, `__`-prefixed, or carrying a double quote, backslash or control character). It then authorizes: it runs the same `platform.checkSubscribe(ws, topic)` a wire subscribe would, and throws `SubscribeDeniedError` (`err.code === 'SUBSCRIBE_DENIED'`, `err.reason` carrying the platform's denial reason) without subscribing or emitting anything, also with `FORBIDDEN` when the socket held the room as authorization began and no longer holds it when it resolves. The live `__cursor:` subscription that `attach` (or an authorized `hooks.subscribe`) installs is also what gates the high-frequency `cursor` / `cursor-viewport` frames, so a socket that never attached, or whose subscription `detach` or `platform.unsubscribe` of the room withdrew, cannot write into a room, and the roster reads and catch-up bound to that subscription stop. That gate lives in `cursors.hooks.message`, so route inbound frames through it rather than calling `cursors.update()` yourself - see the handler below.
+
+```js
+// src/lib/server/rpc.js (or wherever you handle joinBoard / leaveBoard)
+import { cursors } from '#lib/server/cursors.js';
+
+export async function joinBoard(ws, { topic, platform }) {
+  try {
+    await cursors.attach(ws, topic, platform); // authorizes, subscribes ws, sends snapshot
+  } catch (err) {
+    if (err.code === 'SUBSCRIBE_DENIED') return { error: err.reason };
+    throw err;
+  }
+}
+
+export function leaveBoard(ws, { topic, platform }) {
+  cursors.detach(ws, topic, platform);          // unsubscribes (only needed if the user stays connected)
+}
+```
+
+```js
+// src/hooks.ws.js
+import { cursors } from '#lib/server/cursors.js';
+
+export function message(ws, { data, platform }) {
+  const msg = JSON.parse(Buffer.from(data).toString());
+  // Route the frame through the plugin's own handler. That is where the
+  // membership gate lives: it drops a `cursor` / `cursor-viewport` frame
+  // for a topic this socket never attached to. Calling `cursors.update()`
+  // directly skips the gate, and any connected socket can then write its
+  // identity and position into any room. It also handles the client's
+  // `cursor-snapshot` reconnect frame for free.
+  cursors.hooks.message(ws, { data: msg, platform });
+}
+
+export function close(ws, { platform }) {
+  cursors.remove(ws, platform); // uWS releases every subscription on disconnect; no per-topic detach
+}
+```
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `throttle` | `16` | Minimum ms between broadcasts per user per topic. 60Hz default matches the world-state tick so an individual cursor stays smooth at the per-peer wire rate. |
+| `maxDataBytes` | `8192` | Maximum cursor data JSON size in UTF-8 bytes. Invalid JSON values, data deeper than 64 levels, and oversized updates are silently dropped. Must be a positive integer. |
+| `maxTopicLength` | `256` | Positive maximum topic length in UTF-16 code units. `update()` drops longer names and `attach()` throws a `TypeError`. For `maxConnections` and `maxTopics`, see [Redis cursor capacity](../factory-options.md#redis-cursor-capacity). |
+| `topicThrottle` | `16` | World-state tick rate in ms. Each topic emits at most one bulk frame per window, carrying the latest position of up to `maxMovers` movers. Raise to 33 (30Hz) for high-density rooms; 0 disables the tick. |
+| `maxMovers` | `64` | Maximum movers, local and peer combined, delivered per topic per tick on this instance. Movers over the cap go out on later ticks in arrival order, at their latest position. `null` uses the default; `Infinity` removes the cap. No effect with `topicThrottle: 0`. |
+| `minMove` | `0` (off) | Drop a move at ingest when the cursor has not moved at least this far (Chebyshev distance) from the position the subscriber last saw, so sub-pixel wobble is never fanned out or relayed across instances. A debounced settle delivers the final resting position once when movement stops, so a still cursor is never stranded at a stale point. Measured against the last broadcast position, so a slow drift still delivers every `minMove` units. |
+| `position` | reads `data.x` / `data.y` | Extract the `{ x, y }` coordinate from cursor `data` for `minMove` and `viewport`. A frame with no extractable finite coordinate is always delivered. |
+| `viewport` | off | `true`, or `{ enabled, padding, cell }`. Per-subscriber viewport culling: a subscriber that reports a viewport rect receives only the cursors inside it (plus `padding` overscan, default `256`, widened when zoomed out); `cell` (default `256`) sizes the spatial index. Off by default, and a viewport-enabled topic stays on the shared fan-out until a subscriber actually reports a rect (so enabling it globally is free on rooms with no reporters). Each instance culls its own subscribers over the combined local + peer cursor set, so a cursor that originated on another instance is culled exactly like a local one; no viewport rect ever crosses Redis. |
+| `backpressure` | off | `true`, or `{ enabled, maxBufferedBytes }`. Skip a subscriber whose socket write buffer exceeds `maxBufferedBytes` (default `1048576` = 1 MiB) for the current tick; cursors are latest-value so a skipped subscriber catches up on the next tick. Bounds a slow or stalled consumer's send queue. Off by default. |
+| `binary` | `true` | Send cursor frames as compact binary `0x03` frames to clients that negotiated `cursor.protocol:2`, and JSON to everyone else. Data that is not a numeric `{ x, y }` position falls back to JSON per frame. `false` forces JSON for every client, for example to keep the browser's WebSocket inspector readable. Same codec as the in-memory cursor plugin. |
+| `dictionary` | `true` | Send `cursor.protocol:3` clients the short-id form: each cursor key is announced once, then referenced by a 1-2 byte per-connection id. Each capable subscriber's frame is encoded separately; on a single worker with hundreds of subscribers per topic, `false` keeps the one shared full-string encode. Ignored when `binary` is `false`. |
+| `select` | the `id` field only | Extract user data to broadcast and persist alongside position. The default copies only an own `id` that is a string or finite number. An explicit `select` is used as-is, so make it an allowlist. |
+| `ttl` | `30` | Per-entry TTL in seconds (auto-refreshed on each broadcast). Stale entries from crashed instances are filtered out individually, even if other instances are still active on the same topic. |
+| `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound cursor envelopes larger than this before `JSON.parse` runs. The inner topic is always validated against the `__` denylist (the module constructs its own `__cursor:` wrapper prefix), so no `allowSystemTopics` knob is needed here. Must be a positive integer; an invalid value throws at construction. |
+
+### API
+
+| Method | Description |
+|---|---|
+| `attach(ws, topic, platform)` | Opt the connection into receiving cursor updates for `topic` (subscribes to `__cursor:{topic}` server-side and sends a snapshot). Required for any client to see cursor frames. |
+| `detach(ws, topic, platform)` | Stop the connection from receiving updates for `topic`. Only needed for explicit leave; uWS handles disconnect cleanup. |
+| `update(ws, topic, data, platform)` | Broadcast cursor position (throttled per user per topic). Throws `TypeError`, before retaining state, for a topic containing double quotes, backslashes or control characters; `snapshot()` ignores such a topic before authorization or reads. |
+| `viewport(ws, topic, rect)` | Record a subscriber's viewport rect `{ x, y, w, h, zoom }` so viewport culling delivers only the cursors inside it. Auto-handled when you route a `{ type: 'cursor-viewport', topic, rect }` frame through `cursor.hooks.message`, or call it directly. |
+| `viewportFor(ws, topic)` | The subscriber's last reported viewport rect for a topic, or `null`. |
+| `remove(ws, platform, topic?)` | Remove from a specific topic, or all topics if omitted |
+| `list(topic)` | Get current positions across all instances |
+| `clear()` | Reset all local and Redis state |
+| `destroy()` | Stop the Redis subscriber and clear timers |
+
+### Reducing cursor volume
+
+For high-density boards, three opt-in reducers cut the per-peer wire volume without touching the zero-config path:
+
+- **`minMove`** drops sub-threshold jitter at ingest (see Options).
+- **`viewport`** culls each subscriber's frame to the cursors inside its reported rect. The client reports its rect with a `{ type: 'cursor-viewport', topic, rect }` frame (routed through `cursor.hooks.message`) or you call `cursors.viewport(ws, topic, rect)`; a subscriber that never reports a rect is never culled. On a cluster each instance culls its own subscribers over the combined local + peer cursor set, so a cursor from another instance is culled identically to a local one.
+- **`backpressure`** skips a subscriber whose write buffer is over the cap for a tick, bounding a slow consumer's queue.
+
+All three are off by default and combine; with none enabled the broadcast path is byte-identical to the shared world-state tick.
+
+### Stats
+
+`cursors.stats()` returns a scheduler-health snapshot for operators:
+
+| Field | Meaning |
+|---|---|
+| `flushes` | Total world-state ticks emitted. |
+| `driftMeanMs` / `driftMaxMs` | Mean / max scheduling drift of the tick, in ms. |
+| `dirtyTopicsCurrent` | Topics with pending moves awaiting the next tick. |
+| `activeTopicsTotal` | Topics with at least one tracked cursor. |
+| `jitterDropped` | Moves dropped by the `minMove` filter. |
+| `viewportsReported` | Subscribers currently reporting a viewport rect. |
+| `perSubscriberFlushes` | Ticks delivered via the per-subscriber walk (viewport or backpressure engaged). |
+| `bpSkips` | Per-subscriber sends skipped because the socket buffer was over `maxBufferedBytes`. |
+| `culledEntriesDropped` | Cursor entries withheld from a subscriber by viewport culling. |

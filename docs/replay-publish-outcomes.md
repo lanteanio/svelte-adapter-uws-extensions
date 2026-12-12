@@ -15,4 +15,4 @@ The result includes `phase`, `persisted` and `broadcasted`. A null value means t
 
 Durability-first is the default. With `localFanoutOnStorageFailure: true`, the outcome companion performs local-only delivery after confirmed storage rejection. It leaves ambiguous writes for reconciliation. The original operational error is available through `error` for internal diagnostics. Keep backend details out of application responses.
 
-[Redis replay](../README.md#replay-buffer-redis) | [PostgreSQL replay](../README.md#replay-buffer-postgres)
+[Redis replay](extensions/redis-replay.md) | [PostgreSQL replay](extensions/postgres-replay.md)

@@ -1,0 +1,164 @@
+# Upgrade admission
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Two composable defenses for the WebSocket upgrade path, wired inside your `upgrade` hook. Both take a posture **string** you pass in, so they gate harder when the server is under pressure and stay relaxed when it is quiet. They are independent of any backend state machine - you forward whatever live posture your app has (commonly `'normal'` / `'elevated'` / `'siege'`).
+
+The adapter already ships an in-process per-IP limiter and a concurrent-upgrade gate (the zero-config defaults, which stay). These modules add cluster-wide per-IP accounting and a page-load proof-of-work credential on top.
+
+<a id="per-ip-token-bucket"></a>
+
+## Per-IP upgrade limits
+
+`createUpgradeBucket` (`svelte-adapter-uws-extensions/redis/upgrade-bucket`) shares one upgrade budget per IP across all workers. It uses the [rate limiter](ratelimit.md)'s atomic fixed-window script with a one-minute window. The [circuit breaker](breaker.md) **fails open** during a Redis outage so clients can still connect.
+
+```js
+// src/lib/server/upgrade-bucket.js
+import { redis } from './redis.js';
+import { createUpgradeBucket } from 'svelte-adapter-uws-extensions/redis/upgrade-bucket';
+
+export const bucket = createUpgradeBucket(redis, {
+  // Budget when posture is 'normal'. NAT/CGNAT deployments raise this or skip
+  // the gate, since NAT-shared IPs share a bucket.
+  perMinute: 60,
+  // Posture overrides. An omitted state inherits the next-looser state's budget.
+  elevated: { perMinute: 20 },
+  siege:    { perMinute: 5 }
+});
+```
+
+```js
+// src/hooks.ws.js
+import { bucket } from '#lib/server/upgrade-bucket.js';
+
+export async function upgrade({ remoteAddress, platform }) {
+  // One Redis roundtrip. Returns false to reject; the adapter maps false to a
+  // clean rejection, so this composes with your auth.
+  if (!(await bucket.admit(remoteAddress, platform.protection))) return false;
+  // ... normal auth / session work ...
+}
+```
+
+For deployments without Redis, `createLocalUpgradeBucket` is a pure in-process bucket with the same posture-keyed budgets, a hard map-size cap (default `100000` IPs) and LRU eviction among IPs with tokens left, so the bucket map itself cannot become a memory-exhaustion vector under a spoofed-IP flood. When only spent or banned entries remain, new IPs are refused until an expired slot is found.
+
+```js
+import { createLocalUpgradeBucket } from 'svelte-adapter-uws-extensions/redis/upgrade-bucket';
+
+export const bucket = createLocalUpgradeBucket({ perMinute: 60, maxEntries: 100000 });
+```
+
+### Options (`createUpgradeBucket` / `createLocalUpgradeBucket`)
+
+| Option | Default | Description |
+|---|---|---|
+| `perMinute` | *required* | Upgrades permitted per IP per minute in the `normal` posture. Positive integer. |
+| `blockDuration` | `0` | Auto-ban duration in ms once a budget is spent. 0 = no ban. |
+| `elevated` | inherits `normal` | `{ perMinute, blockDuration? }` for the `elevated` posture. |
+| `siege` | inherits `elevated` | `{ perMinute, blockDuration? }` for the `siege` posture. |
+| `breaker` | - | Fail-open circuit breaker wrapping the Redis call (`createUpgradeBucket` only). |
+| `maxEntries` | `100000` | Local IP map cap. The least recently used eligible entry can be evicted. If all slots are spent or banned, new IPs are refused until a slot expires. |
+| `metrics` | - | Prometheus metrics registry. |
+
+### API
+
+| Method | Description |
+|---|---|
+| `admit(ip, posture?)` | `true` to admit, `false` to reject. The Redis variant fails open (admits) when the backend is unavailable. |
+| `reset(ip)` | Clear the bucket for one IP. |
+| `clear()` | Reset all per-IP state. |
+
+An unknown posture string degrades to the `normal` budget, so forwarding an unexpected posture never throws on the upgrade hot path.
+
+## Capability cookie
+
+`capabilityCookie` (`svelte-adapter-uws-extensions/capability-cookie`) issues a
+short-lived signed cookie on a page response. The upgrade hook can require it
+before a backend lookup. Anyone who can fetch the page can obtain a cookie.
+Keep application authentication in the upgrade hook. Each issue or refresh
+signs a fresh random nonce with HMAC and carries no application session ID.
+
+The default `__Host-sauws_cap` cookie is secure, has path `/` and omits the
+Domain attribute. In browsers that enforce the prefix, a sibling domain cannot
+plant a matching cookie that remains after the host cookie expires. A custom
+name without `__Host-`, an insecure cookie or a narrower path loses this
+protection. See the [migration steps](../../MIGRATION.md#capability-cookie-name-and-browser-requirements)
+before rolling out the new name.
+
+Generate the secret once and keep it out of the repo. Both current and previous secrets require at least 16 characters with at least 8 distinct characters. These startup checks detect common placeholders; they cannot measure entropy. Generate a random key because an observer holds both the cookie's message and its signature and can guess a weak key offline:
+
+```sh
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+<!-- doc-code: no-run reason="app-context: CAP_SECRET and the HTTP framework event are supplied by the application" -->
+```js
+// src/hooks.server.js - set the cookie on the HTML page response.
+import { capabilityCookie } from 'svelte-adapter-uws-extensions/capability-cookie';
+
+export const cap = capabilityCookie({ secret: process.env.CAP_SECRET, ttlSeconds: 300 });
+
+export const handle = async ({ event, resolve }) => {
+  const response = await resolve(event);
+  cap.issue(event, response); // adds the Set-Cookie
+  return response;
+};
+```
+
+```js
+// src/hooks.ws.js - verify before any backend work.
+import { cap } from '#lib/server/cap.js';
+
+export function upgrade({ headers, platform }) {
+  // Optional in 'normal' (verify if present, never reject on absence) so a
+  // fresh first-time visitor is never locked out; required under pressure.
+  if (!cap.verify(headers.cookie, { required: platform.protection !== 'normal' })) {
+    return false;
+  }
+  // ... normal auth ...
+}
+```
+
+`required` keys off the live posture you pass: optional in `normal` so the zero-config first-visit case never breaks, required only when the server is actually under pressure.
+
+### Secret rotation
+
+To keep reconnects working across key rotation and expiry, refresh on page responses and allow a short overlap between keys.
+
+- `cap.refresh(event, response)` issues a fresh nonce under the current secret. Existing cookies remain verifiable until expiry, but their payload is never copied into a refreshed cookie.
+- The verifier accepts cookies signed by either the current **or** the immediately-previous secret during a rotation window. Configure the old secret as `previousSecret` for the duration of the window, then drop it.
+
+<!-- doc-code: ambient names="capabilityCookie" -->
+```js
+const cap = capabilityCookie({
+  secret: process.env.CAP_SECRET,          // current
+  previousSecret: process.env.CAP_SECRET_PREV, // accepted during the window
+  ttlSeconds: 300
+});
+```
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `secret` | *required* | HMAC secret. At least 16 characters with at least 8 distinct ones - length is not entropy, and a padded placeholder is the shape a weak secret takes. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
+| `ttlSeconds` | `300` | Cookie lifetime in seconds, at least 1. Server-side expiry retains fractions. The cookie's `Max-Age` rounds down. An expired cookie is invalid even under the current secret. |
+| `previousSecret` | - | Immediately-previous secret, accepted during a rotation window. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
+| `cookieName` | `'__Host-sauws_cap'` when secure at `/`, otherwise `'sauws_cap'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
+| `secure` | `true` | Set the `Secure` attribute. |
+| `sameSite` | `'Lax'` | SameSite policy (`'Strict'` / `'Lax'` / `'None'`). Matched case-insensitively and normalized. `'None'` requires `secure: true`. |
+| `path` | `'/'` | Cookie path. Must start with `/` and contain only printable ASCII other than whitespace, `;`, `,` and `"`. Percent-encode anything outside that set: a header value is bytes, and a raw NUL or non-ASCII path makes the header layer throw on every issued cookie. |
+| `metrics` | - | Prometheus registry. Registers `capability_cookie_misses_total{reason}`: `missing` counts an absent cookie only when `required` (a first visit in normal posture is not a miss), `invalid` counts every presented cookie that fails to verify, required or not. Expired cookies land under `invalid`, sharing the same admission failure signal as unauthentic cookies; `refresh()` on page responses keeps live users out of that bucket. |
+
+### API
+
+| Method | Description |
+|---|---|
+| `issue(event, response)` | Set the capability cookie on a fresh page response. |
+| `refresh(event, response)` | Issue a new nonce under the current secret, independent of the presented cookie. |
+| `verify(cookieHeader, { required })` | Validate a presented `Cookie` header. Accepts the current or previous secret. Returns `true` to admit. |
+
+Verification checks up to eight well-formed candidates against every configured
+key using constant-time signature comparison until one succeeds. Malformed or
+oversized values do not consume those slots. A header containing only malformed
+matches incurs one dummy check per key. A missing cookie passes unless required.
+If matching cookies are present and none verifies, admission fails in either mode.

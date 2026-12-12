@@ -1,0 +1,133 @@
+# Pub/sub bus
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Distributes `platform.publish()` calls across multiple server instances via Redis pub/sub. Each instance publishes locally AND to Redis. Incoming Redis messages are forwarded to the local platform with echo suppression (messages originating from the same instance are dropped on receive, keyed by an instance ID each bus picks when it is created, so every worker of a multi-worker adapter is an instance of its own).
+
+Multiple `publish()` calls within the same event-loop tick are coalesced into a single Redis pipeline via microtask batching. This means a form action that publishes to three topics results in one pipelined round trip, not three independent commands.
+
+> **Authorization:** the bus delivers whatever publishes arrive to whoever is subscribed. It does not gate topic-subscribe or topic-publish. If a topic should be limited to a subset of users, enforce that in your subscribe / message handler. See [Authorize every extension call](../operations/authorization.md).
+
+### Setup
+
+```js
+// src/lib/server/bus.js
+import { redis } from './redis.js';
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+
+export const bus = createPubSubBus(redis);
+```
+
+### Usage
+
+```js
+// src/hooks.ws.js
+import { bus } from '#lib/server/bus.js';
+
+let distributed;
+
+export async function open(ws, ctx) {
+  // Activates the Redis subscriber (idempotent) AND subscribes the
+  // connection to the bus's systemChannel so degraded / recovered
+  // events reach it. One line, zero ceremony.
+  await bus.hooks.open(ws, ctx);
+  // Wrapped platform: publish() reaches local clients AND every other instance.
+  distributed = bus.wrap(ctx.platform);
+}
+
+export function message(ws, { data, platform }) {
+  const msg = JSON.parse(Buffer.from(data).toString());
+  distributed.publish('chat', 'message', msg);
+}
+```
+
+If your open hook does nothing else, drop the ceremony entirely:
+
+```js
+// src/hooks.ws.js
+import { bus } from '#lib/server/bus.js';
+
+export const { open } = bus.hooks;
+```
+
+The platform returned by `bus.wrap()` on either bus also has `relayCoalesced(topic, event, data?, coalesceKey?)`, which sends a latest-value update to other instances and workers without delivering it on this worker. It returns `true` when the relay queue accepts the value and `false` when the envelope cap or the queue refuses it. Names are validated like `publish`, nullish data is sent as `null`, and data with no JSON form throws `TypeError`.
+
+### Multi-worker adapters
+
+Both buses reach the other workers of a process through Redis, as they reach other instances. The wrapped platform exposes the adapter's `platform.processId` when it has one, and the buses drop incoming envelopes stamped with this process's id. A multi-worker adapter refuses a publish that would draw its per-worker sequence counter, so pass `{ seq: false }` for volatile events or the seq an ordered source allocated. See [worker and process delivery](../worker-delivery.md) for batching, oversized envelopes, replay and the presence, cursor and groups modules.
+
+<!-- doc-code: ambient names="distributed,pos,todo" -->
+```js
+distributed.publish('cursor:42', 'move', pos, { seq: false });
+distributed.topic('todos').created(todo, { seq: false });
+```
+
+### Wire-batched publish (`publishBatched`)
+
+When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch, and receivers fan out via `platform.publishBatched` so each subscriber sees **one** WebSocket frame per call.
+
+<!-- doc-code: ambient names="a,b,c,distributed" -->
+```js
+distributed.publishBatched([
+  { topic: 'org:42:items', event: 'updated', data: a },
+  { topic: 'org:42:items', event: 'updated', data: b },
+  { topic: 'org:42:audit',  event: 'created', data: c }
+]);
+```
+
+Trade-offs vs `wrapped.publish` in a tight loop:
+
+- **Redis publish count drops linearly with batch size.** A 50-message batch is one PUBLISH on the wire instead of 50 - around 50x reduction on the bulk-import profile, ~3x on small disjoint batches (measured in `bench/01-publish-batched-bus.mjs`).
+- **Per-subscriber wire frames drop too.** A subscriber receives one frame containing N events instead of N frames containing one event each.
+- **Per-message `relay: false` is honored.** Flagged messages still publish locally but are excluded from the Redis envelope.
+
+`publishBatched(messages, { compress: true })` opts the whole batch into compression locally and on peers; omitted or false stays uncompressed, including individual-publish fallbacks. The last occurrence of each `coalesceKey` survives at its original position before relay filtering or shard splitting. Before any local delivery or Redis publish, the call serializes and size-checks every relay envelope: oversized envelopes throw `RangeError`, and serialization errors propagate. Either rejection leaves the batch undelivered; messages all marked `relay: false` bypass this relay cap. The call then reserves room for its envelope in the relay queue before delivering locally; when queued relays leave too little room it throws `RangeError` and delivers nothing, so a call is either delivered locally and relayed or refused whole, and can be retried once the queue drains. Rejections increment `pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
+
+`wrapped.batch(messages)` keeps N independent publishes and each entry's compression choice, as ordinary `publish` does. Upgrade all receivers before relying on cross-instance `compress: false`. Use `publishBatched` for wire batching.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `channel` | `'uws:pubsub'` | Redis channel name |
+| `systemChannel` | `'__realtime'` | Topic for auto-emitted `degraded` / `recovered` events. `null` or `false` to disable. Requires a `breaker` |
+| `onDegraded` | - | Server-side handler invoked once when the breaker leaves the healthy state |
+| `onRecovered` | - | Server-side handler invoked once when the breaker returns to the healthy state |
+| `degradationPolicy` | - | A `createDegradationPolicy()` result (from `svelte-adapter-uws-extensions/degradation`). When the breaker degrades, the bus ships the policy's precomputed client mitigation alongside the `degraded` event and de-herds the push, so clients act on the recommendation spread across the cooldown instead of all retrying at t+0. See [Proactive degradation policy](#proactive-degradation-policy) |
+| `maxEnvelopeBytes` | `1048576` (1 MB) | Bound inbound bus envelopes before `JSON.parse` and outbound relays after encoding. Oversized ordinary outbound relays are withheld and reported; local delivery remains intact. `publishBatched` preflights every relay envelope and throws `RangeError` before any delivery if one exceeds the cap or the relay queue cannot admit the call. Also available on `createConnectionRegistry`, `createGroup` and `createPresence`, where it bounds both directions: registry and groups throw; presence warns and drops. Must be a positive integer; an invalid value throws at construction. |
+| `allowSystemTopics` | `false` | When `false` (default), inbound envelopes addressed to `__`-prefixed topics are dropped; the configured `systemChannel` (default `__realtime`) remains in an explicit allowlist so the bus's own degraded / recovered events still flow. Closes the bus-injection class in shared-Redis deployments where a foreign publisher could otherwise inject forged `__signal:*` / `__rpc` / plugin-internal frames into the local platform. Apps that legitimately bus-relay user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
+
+See [Notifying clients of degradation](../operations/failure-handling.md#notifying-clients-of-degradation) for the full pattern.
+
+### API
+
+| Method | Description |
+|---|---|
+| `bus.wrap(platform)` | Returns a new Platform whose `publish()`, `batch()`, and `publishBatched()` send to Redis + local. Other Platform methods (`send`, `sendCoalesced`, `request`, `pressure`, etc.) pass through unchanged, and a method the platform does not have is `undefined` on the wrapped platform too. App-stashed convention slots (`platform.replay` for svelte-realtime's auto-replay routing) are forwarded as live getters so framework discovery survives the wrap on the cron seam |
+| `bus.hooks` | Ready-made WebSocket hooks. `open(ws, ctx)` activates the Redis subscriber (idempotent) AND subscribes `ws` to the bus's `systemChannel` so `degraded` / `recovered` events are delivered. That server-side tracked subscribe bypasses application authorization and charges the adapter's registry, cap, codec cohort and subscription counter; on a bus with a `breaker` a refusal is reported once as `EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED`. When the bus cannot activate (Redis refuses the SUBSCRIBE, or the breaker is open) the hook still resolves and the connection stays open with local delivery; the failure is reported once per failure streak as `EXTENSIONS-ERR-PUBSUB-SUBSCRIBE`. Destructure for one-line `hooks.ws.js` wiring: `export const { open } = bus.hooks;` |
+| `bus.activate(platform)` | Start the Redis subscriber (idempotent; overlapping calls share one activation). Rejects when the activation fails, which the bus then retries until `deactivate()`: on a timer that backs off from 1 to 30 seconds, on the next call, and as soon as its breaker admits a probe or recovers. Equivalent to the subscriber half of `bus.hooks.open`; prefer `bus.hooks.open` for new code |
+| `bus.deactivate()` | Stop the subscriber. Closes its connection at once, without waiting for Redis, and an activation still in flight rejects instead of activating the bus |
+
+## Proactive degradation policy
+
+When the breaker trips, the bus already emits a `degraded` event - but on its own each client just learns "something is degraded" and typically retries immediately, the worst response under load. A degradation policy precomputes the recommended client action for the failure and ships it WITH the event, de-herded so the resulting client retries spread across the cooldown:
+
+<!-- doc-code: ambient names="breaker,redis" -->
+```js
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+import { createDegradationPolicy } from 'svelte-adapter-uws-extensions/degradation';
+
+const bus = createPubSubBus(redis, {
+  breaker,
+  degradationPolicy: createDegradationPolicy({
+    mitigation: {
+      rpcs: ['orders/create'],     // treat these as unavailable while degraded
+      retryAfterMs: 8000,          // how long the client should hold off
+      messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }, bannerCopy: 'Saving orders is temporarily unavailable.'
+    }
+    // jitterMs defaults to min(retryAfterMs / 4, 5000); override to tune the spread
+  })
+});
+```
+
+The `degraded` event carries the mitigation to the svelte-realtime `degradation` store. Preserving `messageKey` and `messageParams` requires `svelte-realtime >= 0.6.0-next.92`. Mitigation and recovery notices accept bounded `messageKey` and `messageParams` for application-owned display-language catalogs; `bannerCopy` remains the source-English fallback. See [Localized and accessible degradation notices](../degradation-notices.md) for bounds, catalog fallback, live-region, control-mapping, focus and retry semantics. The application renders the affected capability and follows the supplied retry guidance. `mitigation` may be a function `(transition) => envelope` for dynamic policies, and an optional `recovery` envelope + `recoveryJitterMs` staggers the recovery wave. A throwing policy never breaks the degraded/recovered emit, and with no policy the event is unchanged.

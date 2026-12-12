@@ -1,0 +1,76 @@
+# Replay buffer (Postgres)
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+The Redis replay buffer's methods, backed by a Postgres table, with three differences: it adds `publishBatch(platform, messages)`, which stores a burst of counter-numbered messages for one or more topics in a single round trip, and the store lifecycle `ready()` / `status()` / `destroy()`; it has no `publishIdempotent`; and it has no `durability` option. The `_seq` table updates a topic's sequence in the same statement that inserts its event. Concurrent counter-numbered publishes have no gaps or duplicates. `publish(..., { seq })` can write a higher caller-owned sequence with gaps, as on Redis.
+
+Buffer trimming runs after a publish. Counter-numbered topics delete rows with `seq <= currentSeq - maxSize`. Caller-numbered topics count the retained rows and advance their retention floor to the highest sequence removed. If a trim fails, periodic cleanup (`cleanupInterval`) catches any excess rows later.
+
+Gap detection is the Redis buffer's: any seq between the client's last-seen sequence and the sequence counter that the read cannot deliver - a trimmed head, a row removed in the middle of the range or at its newest end (including rows `purgeUser` erased), or an empty buffer - fires a `truncated` event before replay. Position 0 is owed seq 1, as on the Redis buffer. The rows and the counter come from one statement, so the check costs no extra round trip. The standalone `gap(topic, lastSeenSeq)` probe is also available with the same `{ truncated, missingFrom }` shape and the same scope (only the next seq; always clean at 0); the gap query uses the `(topic, seq)` index for an O(log n) seek rather than scanning the buffer.
+
+> **Authorization:** same as the Redis replay buffer - `replay()` runs `platform.checkSubscribe(ws, topic, { requireGrant: true })` per topic, which with `authorizeWireSubscribe` armed passes only for a topic the connection holds (unless an app `subscribe` hook decides in legacy mode), and fails closed when the platform cannot authorize; a denied topic emits `denied` on `__replay:{topic}` and yields no history. See [Authorize every extension call](../operations/authorization.md).
+
+The aggregate-vs-broadcast guidance from the [Redis replay section](redis-replay.md#aggregate-vs-broadcast-topics) applies equally here - one topic per aggregate keeps the buffer size budget meaningful and gap detection actionable.
+
+`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with a `ttl` the cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
+
+### Setup
+
+```js
+// src/lib/server/replay.js
+import { pg } from './pg.js';
+import { createReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
+
+export const replay = createReplay(pg, {
+  table: 'svti_replay',
+  size: 1000,
+  ttl: 86400,       // 24 hours
+  autoMigrate: true  // apply versioned migrations
+});
+```
+
+### Schema
+
+Automatic migration creates the base table below and its versioned constraints/indexes. Use `migrate()` for the complete schema when managing DDL separately:
+
+```sql
+CREATE TABLE IF NOT EXISTS svti_replay (
+  svti_replay_id BIGSERIAL PRIMARY KEY,
+  topic TEXT NOT NULL,
+  seq BIGINT NOT NULL,
+  event TEXT NOT NULL,
+  data JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_svti_replay_topic_seq ON svti_replay (topic, seq);
+CREATE INDEX IF NOT EXISTS idx_svti_replay_created_at ON svti_replay (created_at);
+CREATE TABLE IF NOT EXISTS svti_replay_seq (
+  topic TEXT PRIMARY KEY,
+  seq BIGINT NOT NULL DEFAULT 0,
+  epoch BIGINT NOT NULL DEFAULT 0
+);
+```
+
+The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` and `read()`. Schema versions 1 through 5 add `epoch` and `user_id` (v1), the unique `(topic, seq)` identity index (v2), `last_used_at` for `maxTopics` LRU eviction (v3), `vacant_until` for vacant topic generations (v4), and `caller_floor` plus `<table>_next_seq` for caller-numbered topics (v5). `postgresMigrations({ store: 'replay' })` returns the exact SQL, and [schema transitions](../postgres-support.md#schema-transitions-and-readiness) lists the full additions.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `table` | `'svti_replay'` | Table name |
+| `size` | `1000` | Max messages per topic |
+| `ttl` | `0` | Row expiry in seconds (0 = never). A topic not published for longer also loses its `svti_replay_seq` row. |
+| `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; the least recently used topic (publishes and reads count) is evicted past it ([topic limit](../replay-topics.md)) |
+| `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
+| `cleanupInterval` | `60000` | Maximum jitter delay between bounded cleanup passes in ms (0 disables); [retention limits](../postgres-retention.md) |
+
+### API
+
+Same as [Replay buffer (Redis)](redis-replay.md#api) - including `currentEpoch(topic)` / `cachedEpoch(topic)` and the per-topic reset detection - plus `publishBatch(platform, messages)` (one atomic statement for `[{ topic, event, data }]`, per-topic seqs in caller order, rejected whole with nothing stored when one payload cannot be serialized), `ready()` / `status()`, and:
+
+| Method | Description |
+|---|---|
+| `recheck()` | Re-validate the live PostgreSQL schema against the expected contract |
+| `destroy()` | Stop the cleanup timer |
+
+`clearTopic(topic)` deletes the topic's data rows and resets the `svti_replay_seq` row to `0`. A written topic receives a new epoch. Repeated clears of an empty topic keep its current epoch, and the next publish continues under it. `seq(topic)` returns `0` for a cleared topic. The Redis backends behave the same way. `clear()` deletes every row of both tables; a republished topic draws a new epoch.

@@ -9,9 +9,16 @@ import { analyzeModule, checkExamples, inventoryMarkdown } from '../scripts/chec
 import { npmCli } from './helpers/npm-cli.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+const pages = { 'README.md': readFileSync(join(root, 'README.md'), 'utf8') };
+for (const directory of ['extensions', 'reference', 'operations']) {
+	for (const file of readdirSync(join(root, 'docs', directory))) {
+		if (!file.endsWith('.md')) continue;
+		const name = `docs/${directory}/${file}`;
+		pages[name] = readFileSync(join(root, name), 'utf8');
+	}
+}
 const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
-const executed = checkExamples({ 'README.md': readme }).filter(block => block.classification === 'executed');
+const executed = checkExamples(pages).filter(block => block.classification === 'executed');
 
 describe('packed README examples', () => {
 	let temp;
@@ -49,12 +56,12 @@ describe('packed README examples', () => {
 	});
 
 	it('runs the documented Vitest examples against the packed package', () => {
-		const examples = inventoryMarkdown(readme).filter(block =>
+		const examples = Object.entries(pages).flatMap(([name, text]) => inventoryMarkdown(text, name)).filter(block =>
 			['js', 'ts'].includes(block.language) && analyzeModule(block).imports?.includes('vitest')
 		);
 		expect(examples.length, 'No README Vitest example detected').toBeGreaterThan(0);
-		for (const { line, language, content } of examples) {
-			writeFileSync(join(consumer, `readme-${line}.test.${language}`), content);
+		for (const [index, { language, content }] of examples.entries()) {
+			writeFileSync(join(consumer, `readme-${index}.test.${language}`), content);
 		}
 		execFileSync(process.execPath, [join(root, 'node_modules/vitest/vitest.mjs'), 'run', '--no-cache'], {
 			cwd: consumer, encoding: 'utf8', timeout: 60_000, windowsHide: true
@@ -77,7 +84,7 @@ describe('packed README examples', () => {
 				});
 			} catch (error) {
 				const detail = (error.stderr || error.message || '').toString().split('\n').slice(0, 6).join('\n');
-				failures.push(`README.md:${block.line} (${block.section}) failed:\n${detail}`);
+				failures.push(`${block.document}:${block.line} (${block.section}) failed:\n${detail}`);
 			}
 		}
 		expect(failures, failures.join('\n\n')).toEqual([]);

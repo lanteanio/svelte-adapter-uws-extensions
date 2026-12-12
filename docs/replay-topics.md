@@ -1,6 +1,6 @@
 # Replay topic limit and epochs
 
-[Redis replay](../README.md#replay-buffer-redis) | [Postgres replay](../README.md#replay-buffer-postgres) | [Migration guide](../MIGRATION.md)
+[Redis replay](extensions/redis-replay.md) | [Postgres replay](extensions/postgres-replay.md) | [Migration guide](../MIGRATION.md)
 
 The Redis (sorted-set and stream) and Postgres replay buffers bound the topics that hold replay state with `maxTopics`, and give every seq space an opaque random epoch. This page describes both, what they cost and what they delete.
 

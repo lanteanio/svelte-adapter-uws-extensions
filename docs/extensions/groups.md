@@ -1,0 +1,65 @@
+# Broadcast groups
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Redis-backed counterpart to the core `createGroup` plugin. Await membership changes; use `localMembers()` for sockets owned by this instance instead of the core group's `members()`. Shared membership makes groups work across multiple server instances. Local WebSocket tracking is maintained per-instance, and cross-instance events are relayed via Redis pub/sub.
+
+> **Authorization:** the synchronous `onJoin` hook decides admission before subscriber creation, roster writes or event publication; the plugin itself does not authorize. Return `false` to refuse, a valid role to admit with that role, or `undefined` to admit with the requested role. Throwing rejects. Returning a Promise also rejects with the synchronous-hook error, so perform asynchronous authorization before calling `join()`. See [Authorize every extension call](../operations/authorization.md).
+
+### Setup
+
+```js
+// src/lib/server/lobby.js
+import { redis } from './redis.js';
+import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
+
+export const lobby = createGroup(redis, 'lobby', {
+  maxMembers: 50,
+  meta: { game: 'chess' }
+});
+```
+
+Note: the API signature is `createGroup(client, name, options)` instead of `createGroup(name, options)` - the Redis client is the first argument.
+
+### Usage
+
+```js
+// src/hooks.ws.js
+import { lobby } from '#lib/server/lobby.js';
+
+export async function subscribe(ws, topic, { platform }) {
+  if (topic === 'lobby') await lobby.join(ws, platform);
+}
+
+export async function close(ws, { platform }) {
+  await lobby.leave(ws, platform);
+}
+```
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `maxMembers` | `1_000_000` | Maximum members allowed (enforced atomically); `Infinity` disables the cap |
+| `meta` | `{}` | Initial group metadata |
+| `memberTtl` | `120` | Member entry TTL in seconds. |
+| `closedRetentionMs` | Permanent | Keep the closure for at least this long after closing. Across handles the longest requested deadline wins, including permanent closure. Use a unique name per room lifetime. Retire admission before closing and drain live handles on every worker before the deadline. |
+| `onJoin` | - | Called after a member joins |
+| `onLeave` | - | Called after a member leaves |
+| `onFull`, `onClose` | - | `onFull` receives the requested role on capacity refusal. `onClose` runs when the group closes. |
+
+### API
+
+| Method | Description |
+|---|---|
+| `join(ws, platform, role?)` | Add a member (returns false if full/closed). The join event is `{ role, count }`, where `count` is the cluster-wide live roster size returned by the atomic join script |
+| `leave(ws, platform)` | Remove a member. The leave event is `{ role, count }`; after a successful atomic removal, `count` is the cluster-wide roster size. The local membership ends at once even when Redis cannot be reached; in that case the event reports the remaining local count, and the roster entry is retried by the heartbeat and otherwise expires after `memberTtl`. A second `leave()` for the same ws waits for a leave in progress; a `join()` waits for it for at most one heartbeat interval, so while Redis is slow enough that a leave outlasts that interval, `onLeave` for the old membership can fire after `onJoin` for the new one |
+| `publish(platform, event, data, role?)` | Broadcast to all or filter by role |
+| `send(platform, ws, event, data)` | Send to a single member |
+| `localMembers()` | Members on this instance |
+| `count()` | Total members across all instances |
+| `has(ws)` | Check membership on this instance |
+| `maxMembers` | The resolved member cap (read-only), including the default |
+| `getMeta()` / `setMeta(meta)` | Read/write group metadata |
+| `close(platform)` | Dissolve the group |
+| `destroy()` | Stop the Redis subscriber |

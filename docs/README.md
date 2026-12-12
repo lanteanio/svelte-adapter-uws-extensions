@@ -2,6 +2,11 @@
 
 [Package overview](../README.md) | [Migration guide](../MIGRATION.md)
 
+Find [an extension by capability](../README.md#what-is-in-the-box) or check
+the [public import paths](public-entries.md). For deployment, start with
+[authorization](operations/authorization.md), [tenant isolation](operations/multi-tenant.md),
+[capacity planning](reference/capacity.md) and [failure handling](operations/failure-handling.md).
+
 ## Tutorial
 
 [Run the first example](./getting-started.md) with a mock backend, then repeat

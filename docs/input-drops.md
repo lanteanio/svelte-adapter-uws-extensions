@@ -1,6 +1,6 @@
 # Redis input-drop diagnostics
 
-[Metrics overview](../README.md#prometheus-metrics) | [Error reference](errors.md)
+[Metrics overview](reference/metrics.md) | [Error reference](errors.md)
 
 Replay and cursor failures use the existing operational event sink, or the default console when no sink is installed. They emit diagnostics even when metrics are disabled. Each component instance emits once per fixed reason/stage pair; counters continue incrementing. Records contain only these finite labels, never topics, connection or user IDs, payloads, or caught error fields.
 

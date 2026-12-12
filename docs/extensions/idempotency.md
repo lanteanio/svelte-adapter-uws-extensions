@@ -1,0 +1,147 @@
+# Idempotency store
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+Both durable stores honor `acquire(key, ttlSec)`: omit `ttlSec` to use the store's default retention, or pass a non-negative integer number of seconds. Zero retains the pending lease while work runs, then `commit()` releases it without caching the result. A stale owner cannot release or overwrite its successor's lease.
+
+Caches the result of an effectful operation under a stable key so retries within `ttl` return the original outcome rather than re-executing. Use it for HTTP/RPC retries, webhook redeliveries, and any handler where the caller may legitimately repeat a request that must execute at most once - charge-customer, send-email, create-order.
+
+The store exposes three states via `acquire(key)`:
+
+- **acquired** - you own the slot. Run the work, then call `commit(result)` on success or `abort()` on failure.
+- **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
+- **result** - a previous run committed. The cached value is returned.
+
+A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttl` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds.
+
+The Redis and Postgres idempotency stores share the same contract: pick whichever your stack already runs. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
+
+> **Authorization:** the idempotency key is whatever the caller passes. If your handler builds the key from a wire field without prefixing the trusted userId (e.g. `key: payload.clientOrderId`), one user can collide with another's slot and block their next legitimate request - or read their cached result if `acquire` returns the prior commit. Always encode trusted identity and validated input as separate key components - e.g. `JSON.stringify(['order', userId, payload.clientOrderId])`. See [Authorize every extension call](../operations/authorization.md).
+
+### Setup (Redis)
+
+```js
+// src/lib/server/idempotency.js
+import { redis } from './redis.js';
+import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idempotency';
+
+export const idempotency = createIdempotencyStore(redis, {
+  keyPrefix: 'idem:',
+  ttl: 48 * 3600,    // result cache lifetime (48h)
+  acquireTtl: 60     // pending-slot lifetime (60s)
+});
+```
+
+Backed by a single Redis string per key. The acquire path is one Lua-script round trip.
+
+### Setup (Postgres)
+
+```js
+// src/lib/server/idempotency.js
+import { pg } from './pg.js';
+import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/postgres/idempotency';
+
+export const idempotency = createIdempotencyStore(pg, {
+  table: 'svti_idempotency',
+  ttl: 48 * 3600,
+  acquireTtl: 60,
+  autoMigrate: true
+});
+```
+
+The Postgres backend drains expired rows in bounded, jittered passes (maximum delay `cleanupInterval`, default 60s, 0 to disable). Stale pending rows clear over successive passes without manual intervention; [ownership, budgets and metrics](../postgres-retention.md).
+
+Automatic migration creates the base table below; the versioned migrations add its constraints and later columns:
+
+```sql
+CREATE TABLE IF NOT EXISTS svti_idempotency (
+  svti_idempotency_key TEXT        PRIMARY KEY,
+  status               TEXT        NOT NULL,
+  result               JSONB,
+  expires_at           TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svti_idempotency_expires_at ON svti_idempotency (expires_at);
+```
+
+The migration also adds `owner_token` (lease-token safety, below) and `user_id` / `tenant_id` (right-to-erasure) via `ADD COLUMN IF NOT EXISTS`, so an existing table forward-migrates on next boot.
+
+### Usage
+
+<!-- doc-code: ambient names="db,idempotency" -->
+```js
+// Wrap an effectful handler.  The caller passes a stable key per logical
+// operation; identical retries return the cached result.
+export async function placeOrder(input, ctx) {
+  const idempotencyKey = `order:${ctx.user.id}:${input.clientOrderId}`;
+
+  const slot = await idempotency.acquire(idempotencyKey);
+  if (slot.acquired) {
+    try {
+      const order = await db.createOrder(input);
+      await slot.commit(order);
+      return order;
+    } catch (err) {
+      await slot.abort();
+      throw err;
+    }
+  }
+  if (slot.pending) {
+    throw new Error('duplicate request in flight');
+  }
+  return slot.result;
+}
+```
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `keyPrefix` (Redis) | `'idem:'` | Prepended to every Redis key after the client keyPrefix; caller keys starting with `byuser:` are reserved ([key rules and existing data](../idempotency-keys.md) and [ownership migration](../idempotency-erasure.md)) |
+| `table` (Postgres) | `'svti_idempotency'` | Table name |
+| `ttl` | `172800` (48h) | Result cache lifetime in seconds |
+| `acquireTtl` | `60` | Pending-slot lifetime in seconds (anti-deadlock) |
+| `autoMigrate` (Postgres) | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
+| `cleanupInterval` (Postgres) | `60000` | Maximum jitter delay between bounded expired-row passes in ms (0 disables); [retention limits](../postgres-retention.md) |
+| `breaker` | - | Circuit breaker; bypassed when broken |
+| `metrics` | - | Prometheus registry; emits `idempotency_*_total` counters |
+
+### API
+
+| Method | Description |
+|---|---|
+| `acquire(key)` | Returns `{acquired, commit, abort}` or `{acquired: false, pending: true}` or `{acquired: false, result}` |
+| `purge(key)` | Drop a single cached result |
+| `clear()` | Drop every key under the configured prefix / table |
+| `destroy()` (Postgres only) | Stop the cleanup timer |
+
+### Choosing acquireTtl
+
+`acquireTtl` is the upper bound on how long a single execution of the wrapped operation can run before retries see the slot as available again. Set it longer than your worst expected latency for the wrapped handler, but short enough that a crashed instance does not block retries for too long. The default (60 seconds) suits most HTTP and RPC handlers; bump it for long-running tasks (large file uploads, multi-step workflows) and trim it for tight read-heavy paths.
+
+### Lease loss (commit after expiry)
+
+If a handler runs past its `acquireTtl`, the pending slot expires and a **successor** retry can re-acquire the same key. The original owner must not then overwrite the successor's slot on `commit` or delete it on `abort` - that would re-run an at-most-once effect or resurface a stale result. Each `acquire` mints a distinct owner token (stored in the pending slot on Redis, an `owner_token` column on Postgres), and:
+
+- **`commit()` compare-and-sets against it.** If the lease was lost, it rejects with `IdempotencyLeaseLostError` (`err.code === 'IDEMPOTENCY_LEASE_LOST'`) and writes nothing, leaving the successor's slot intact.
+- **`abort()` compare-and-deletes against it.** If the lease was lost, it is a silent no-op - there is nothing of this owner's left to release.
+
+A handler that finishes within `acquireTtl` (the common case) never sees the error. Catch it on the `code` - it is identical across the Redis and Postgres backends:
+
+<!-- doc-code: fragment reason="Handler body: slot and result come from the surrounding idempotent operation; return exits that handler." -->
+```js
+try {
+  await slot.commit(result);
+} catch (err) {
+  if (err.code === 'IDEMPOTENCY_LEASE_LOST') {
+    // Our lease expired and a retry took over; it owns the outcome now.
+    return;
+  }
+  throw err;
+}
+```
+
+Keeping `acquireTtl` comfortably above the handler's worst-case latency makes lease loss rare; the token guarantee is the safety net for the tail that exceeds it.
+
+### Pairing with the Dedup plugin
+
+The adapter's in-memory `createDedup` plugin (`svelte-adapter-uws/plugins/dedup`) synchronously claims message IDs and exposes `claim` / `has` / `delete` / `size` / `clear`. This distributed idempotency store has a different contract: await `acquire` and handle its pending, cached-result, or acquired slot; acquired slots require `commit` or `abort`. Moving between them requires adapting the caller's control flow. Use the bundled plugin for process-local message deduplication and this store for cross-instance operation results.

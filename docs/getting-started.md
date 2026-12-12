@@ -26,7 +26,7 @@ if PowerShell refuses `npm.ps1`, use `npm.cmd` in place of `npm`.
 These commands exercise the current development checkout. Its committed lock
 selects the dependencies; it may contain fixes beyond the published package.
 For installation into an existing application, use the version tuple in the
-[README installation section](../README.md#installation).
+[README installation section](../README.md#quick-start).
 
 ```sh
 git clone --branch dev --single-branch https://github.com/lanteanio/svelte-adapter-uws-extensions.git
@@ -104,6 +104,6 @@ Inspect the runnable [smoke source](https://github.com/lanteanio/svelte-adapter-
 for the public calls: `createCursor`, `attach`, `update`, `list` and `remove`.
 Replace the testing platform and sockets with your adapter's platform and real
 connections, and configure topic authorization before exposing them to users.
-Continue with [Redis client setup](../README.md#redis-client) and
-[cursor tracking](../README.md#cursor). To contribute a change,
+Continue with [Redis client setup](extensions/redis.md) and
+[cursor tracking](extensions/cursor.md). To contribute a change,
 follow the [change-to-test map](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/CONTRIBUTING.md#change-to-test-map).

@@ -2,7 +2,7 @@
 
 [Package overview](../README.md) | [Public entry points](public-entries.md)
 
-This guide describes how `createDistributedLock` holds its lease, what it guarantees when a holder stalls, the opt-in monotonic fence, and the shared lease scripts. Setup, options, errors and metrics are in the [Distributed lock](../README.md#distributed-lock) section of the package overview.
+This guide describes how `createDistributedLock` holds its lease, what it guarantees when a holder stalls, the opt-in monotonic fence, and the shared lease scripts. Setup, options, errors and metrics are in the [Distributed lock](extensions/lock.md) section of the package overview.
 
 ## Lease protocol
 

@@ -666,12 +666,13 @@ export function classifyBlock(block, rootDirectory = root) {
 			}
 		};
 	}
-	if (block.document === 'README.md' || marker?.directive === 'ambient') {
+	const examplePage = block.document === 'README.md' || /^docs\/(extensions|reference|operations)\//.test(block.document);
+	if (examplePage || marker?.directive === 'ambient') {
 		const provided = new Set(ambientNamesOf(block));
 		const missing = analysis.free.filter(name => !provided.has(name));
 		if (missing.length) return { errors: [where + ': missing import or declaration for ' + missing.join(', ')] };
 	}
-	if (analysis.free.length || block.document !== 'README.md') return { record: { classification: 'syntax', channel: compiler } };
+	if (analysis.free.length || !examplePage) return { record: { classification: 'syntax', channel: compiler } };
 	if (!analysis.hasRuntimeCode) {
 		return {
 			record: {
@@ -731,7 +732,8 @@ export function checkExamples(sources, rootDirectory = root) {
 
 function main() {
 	const documents = ['README.md', 'MIGRATION.md', 'CONTRIBUTING.md', 'CHANGELOG.md',
-		...readdirSync(join(root, 'docs')).filter(name => name.endsWith('.md')).map(name => 'docs/' + name)];
+		...readdirSync(join(root, 'docs'), { recursive: true })
+			.filter(name => name.endsWith('.md')).map(name => 'docs/' + name.replaceAll('\\', '/'))];
 	const sources = Object.fromEntries(documents.map(name => [name, readFileSync(join(root, name), 'utf8')]));
 	const blocks = checkExamples(sources);
 	console.log('check-doc-code: checked ' + blocks.length + ' examples across ' + documents.length + ' documents');

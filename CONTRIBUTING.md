@@ -89,6 +89,90 @@ usually take 1-5 minutes each, and each cluster lane 3-10 minutes. These are pla
 ranges, not deadlines or pass criteria; record actual elapsed time with results.
 A cold image pull, slow Docker storage or a large stress case can take longer.
 
+## Testing
+
+For seeded cross-instance faults, import `runRedisSim` or `runPgSim` from
+`svelte-adapter-uws-extensions/sim`. The simulation backend controls delivery
+loss, duplication, corruption and delay without a live server. Use it for
+repeatable protocol tests, then run the real-backend lanes before deploying; simulation is not evidence for Redis or Postgres command behavior. See the [simulation declarations](src/sim.d.ts) for scenario and result shapes.
+
+This repo runs tests in two layers; the integration layer additionally mirrors the Redis suites against a real Redis Cluster. All stay green; you can run each independently.
+
+```bash
+npm test                                  # mock layer (no services needed)
+npm run test:integration                  # loopback UDP plus real storage backends in Docker
+npm run test:integration:cluster-mirror   # the same Redis suites against a real 3-master Redis Cluster
+```
+
+### Mock layer (`test/`)
+
+In-memory mocks for Redis and Postgres that mirror the public APIs closely enough to drive the extensions through their happy paths and edge cases. Fast feedback (~15s for the full suite), no Docker required.
+
+The mocks live at `testing/mock-redis.js` and `testing/mock-pg.js` and are exported as `svelte-adapter-uws-extensions/testing` so consumers of this package can use them too. See [Testing your own code](docs/extensions/testing.md) below.
+
+### Integration layer (`test/integration/`)
+
+Exercises the same modules against real services in `docker compose`, plus NTP against ephemeral loopback UDP responders. Picks up cases the mocks can only approximate: Lua atomicity inside Redis EVAL, Postgres LISTEN/NOTIFY cross-connection delivery, real TTL/EXPIRE behaviour, partial-index plans on the job queue.
+
+Each storage command runs one backend suite. The Redis-backed plugins (`redis/**`) and the Postgres-backed plugins (`postgres/**`) are independent - neither suite opens the other's connection - so they have separate commands and start only the container they need; NTP uses no container:
+
+| Command | Suite | Backend |
+| --- | --- | --- |
+| `npm run test:integration:ntp` | `ntp-source.test.js` | loopback UDP |
+| `npm run test:integration:redis` | `redis/**` | standalone Redis |
+| `npm run test:integration:postgres` | `postgres/**` | standalone Postgres |
+| `npm run test:integration:pgbouncer` | `pgbouncer/**` | Postgres through PgBouncer |
+| `npm run test:integration:valkey` | `redis/**` | standalone Valkey |
+| `npm run test:integration:cluster` | `redis-cluster/**` | Redis Cluster (native) |
+| `npm run test:integration:cluster-mirror` | `redis/**` | Redis Cluster |
+| `npm run test:integration:valkey-cluster` | `redis-cluster/**` | Valkey Cluster (native) |
+| `npm run test:integration:valkey-cluster-mirror` | `redis/**` | Valkey Cluster |
+| `npm run test:integration` | umbrella - runs every integration tier | loopback UDP and all storage backends |
+
+The Redis-backed plugins are tested across `{Redis, Valkey} x {solo, cluster}` for backend parity; Postgres also runs through PgBouncer. Storage commands use the appropriate Compose stack under [`test/integration/`](https://github.com/lanteanio/svelte-adapter-uws-extensions/tree/dev/test/integration), starting only the services needed for that tier (standalone Redis on `26379`, Postgres on `25432` by default). Each storage tier's `global-setup-*.js` starts its stack, exports its connection variables, and tears the stack down with `docker compose down -v` afterwards. The NTP suite binds and closes its own loopback sockets without contacting public servers.
+
+The host ports and compose project name are env-var overridable for running multiple stacks side-by-side on the same machine. The Redis and Postgres tiers use `INTEGRATION_COMPOSE_PROJECT` as given; the Valkey, Redis Cluster, Valkey Cluster and PgBouncer stacks append `-valkey`, `-cluster`, `-valkey-cluster` and `-pgbouncer`, so one exported value never names two compose projects:
+
+```bash
+INTEGRATION_REDIS_HOST_PORT=26380 \
+INTEGRATION_COMPOSE_PROJECT=my-slice \
+npm run test:integration:redis
+```
+
+Project name auto-derives from the port when overridden, so unique ports also mean unique container names.
+
+#### Adding a new integration test
+
+1. Drop a `*.test.js` file under `test/integration/redis/` or `test/integration/postgres/`.
+2. In `beforeAll`, build a client. For a Redis suite use `createBackendClient` (from `test/integration/helpers/backend.js`) so the suite also runs against the cluster mirror; it is a drop-in for `createRedisClient` that resolves the standalone URL or the cluster node list from the active backend:
+
+   ```js
+   import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+   // Postgres suites: import { createPgClient } from '../../../postgres/index.js';
+
+   beforeAll(() => {
+     client = createBackendClient({ keyPrefix: 'inttest-yourmodule:' }); // namespace per file
+   });
+   ```
+3. In `beforeEach`, wipe state under your prefix. For Redis, call `await resetBackendKeys(client)` (a cluster-aware SCAN+UNLINK that also works on standalone); for Postgres, `TRUNCATE` your test tables or use distinct LISTEN/NOTIFY channels.
+4. In `afterAll`, `await client.quit()` / `await client.end()`.
+
+The integration layer is additive: the mock-based test for a module stays in place when you add the integration counterpart. They cover different failure modes.
+
+### Cluster mirror (`test:integration:cluster-mirror`)
+
+The Redis integration suites run a second time against a real 3-master + 3-replica Redis Cluster, through a DRY env-switched backend ([`test/integration/helpers/backend.js`](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/test/integration/helpers/backend.js)): the same test bodies, with `createBackendClient` resolving to an `ioredis.Cluster` when `INTEGRATION_BACKEND=cluster`. This keeps an honest, continuously-verified map of cluster behaviour, and **every Redis-backed plugin is exercised on the mirror**. The [CI support matrix](docs/ci-support.md) records server lines, feature floors, client profiles and scheduled cross-products.
+
+Getting there took a key-layout pass so a cluster routes each operation correctly:
+
+- **Single-key / broadcast plugins** (`fence`, `lock`, `leader`, `idempotency`, `ratelimit`, `pubsub`, `publish-rate`) were cluster-safe from the start - single-key lease/bucket operations or broadcast pub/sub.
+- **Multi-key plugins** (`presence`, `groups`, `replay`, `replay-stream`, `cursor`) co-locate each entity's keys on one slot via a `{hash-tag}`, so their multi-key Lua scripts no longer `CROSSSLOT`; cross-entity pipelines fan out per owning node via `execMultiSlot`.
+- **Node-scoped plugins** load/subscribe per node: `functions` loads the library on every master, `sharded-pubsub` keeps a subscriber per master (and `SSUBSCRIBE`s each channel on its slot owner), and the `presence` keyspace-cleanup `psubscribe`s the del keyevent on every master (keyspace events are node-local).
+
+A handful of timing-band assertions (a tight PTTL/refill/lease window, an acquire-order race) use backend-adaptive bounds on the cluster, where per-command latency variance is higher; the behaviour itself is asserted on every tier.
+
+Every plugin works on a single Redis, a primary with replicas, and a Redis or Valkey Cluster; this mirror is how that stays true as the code evolves.
+
 ## Leak lane
 
 `npm run test:leak` asks whether a Redis-backed deployment grows under a

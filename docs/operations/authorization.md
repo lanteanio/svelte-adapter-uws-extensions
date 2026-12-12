@@ -1,0 +1,64 @@
+# Authorize every extension call
+
+[All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
+
+<a id="authorization-model"></a>
+
+Authorize the caller before invoking an extension. These primitives do not define your application's user, role, or tenant policy. Replay additionally calls `platform.checkSubscribe(ws, topic, { requireGrant: true })` and fails closed, but that check still depends on the policy your application installs. An identity-shaped key does not prove the caller owns the resource.
+
+Your message handler is the gate. Identity is established at connect time by the adapter's [`upgrade()` hook](https://github.com/lanteanio/svelte-adapter-uws#authentication) and stashed on the socket via `ws.getUserData()`. Your `message()` handler reads that identity, decides whether the action is allowed, and **only then** invokes the extension:
+
+```js
+// src/hooks.ws.js
+import { idempotency } from './lib/server/idempotency.js';
+import { canPlaceOrders, isValidOrderInput, persistOrder } from './lib/server/orders.js';
+
+export async function message(ws, { data, platform }) {
+  const { action, input } = JSON.parse(Buffer.from(data).toString());
+  const { userId, role } = ws.getUserData() ?? {};
+
+  // 1. Read the identity established by upgrade().
+  if (!userId) return;
+
+  // 2. Authorization: this handler decides. The extension does not.
+  if (action !== 'place-order' || !canPlaceOrders(userId, role)) return;
+  if (!isValidOrderInput(input)) return; // Application schema and size limits.
+
+  // 3. Only now is the extension invoked. A structured tuple keeps the
+  //    trusted userId separate from the validated order ID, even when
+  //    either contains a delimiter.
+  const key = JSON.stringify(['order', userId, input.clientOrderId]);
+  const slot = await idempotency.acquire(key, undefined, { user: userId });
+  let order;
+  if (slot.acquired) {
+    try {
+      order = await persistOrder(userId, input);
+      await slot.commit(order);
+    } catch (error) {
+      await slot.abort();
+      throw error;
+    }
+  } else if (slot.pending) {
+    return platform.send(ws, 'orders', 'pending', { clientOrderId: input.clientOrderId });
+  } else {
+    order = slot.result;
+  }
+  platform.send(ws, 'orders', 'placed', order);
+}
+```
+
+Use the [idempotency store](../extensions/idempotency.md) setup below. Your application's `orders.js` supplies the policy, validation and storage functions. Have `persistOrder` enforce uniqueness on the user and client order ID in the database, too. The write can succeed even if saving the cached reply fails.
+
+Higher-level frameworks built on this adapter (e.g. [`svelte-realtime`](https://github.com/lanteanio/svelte-realtime)) wrap this pattern: `ctx.user` is the same identity object the adapter's `upgrade()` hook returned, and the framework's `_guard` / `live.public()` / `// realtime-allow-public` machinery is the authorization layer at the RPC seam. The framework supplies that policy; any additional replay check uses the platform's configured policy.
+
+Apply these checks at the handler boundary:
+
+| Risk | Action before calling the extension |
+| --- | --- |
+| A caller guesses another user's lock or idempotency key | Check resource ownership, then derive the key from trusted identity and resource IDs. Never accept a complete backend key from the wire. |
+| Tenants share a Redis or Postgres backend | Derive topics and keys from an authorized tenant. Use a per-tenant Redis client prefix where appropriate; see [shared-Redis tenancy notes](multi-tenant.md#operational-notes-for-shared-redis-tenancy). |
+| A subscriber receives another tenant's live or replayed messages | Authorize topic subscriptions and publishes. Supply the platform subscribe policy that replay checks before reading history. |
+| A queued task or webhook receives a caller-supplied URL or payload | Validate the payload, authorize its target, and enforce the application's outbound destination policy before enqueueing or dispatching. |
+| A caller invokes an operator or control-plane operation | Restrict route access and require explicit operator authorization before clears, erasure, task controls, or administrative broadcasts. |
+
+The same pattern applies to every extension in this README: read identity, decide, derive keys/topics from trusted identity prefixes, **then** invoke. An extension that "looks like an auth gate" by virtue of accepting an identity-shaped key is just substituting whatever string the caller hands it.

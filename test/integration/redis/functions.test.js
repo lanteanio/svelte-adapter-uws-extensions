@@ -82,8 +82,8 @@ describeIntegration('redis function library (integration)', () => {
 	});
 
 	it('loads and calls the example libraries on the server', async () => {
-		const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
-		const examples = inventoryMarkdown(readme).filter(({ language, content }) =>
+		const guide = readFileSync(new URL('../../../docs/extensions/functions.md', import.meta.url), 'utf8');
+		const examples = inventoryMarkdown(guide).filter(({ language, content }) =>
 			language === 'js' && content.includes('svelte-adapter-uws-extensions/redis/functions')
 		);
 		expect(examples.length, 'No Redis Functions example found').toBeGreaterThan(0);

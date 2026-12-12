@@ -23,7 +23,7 @@ steps before you start any new workers, even if construction succeeds.
 ## Prerequisites and upgrade order
 
 Use Node.js 22 or later, the adapter's matching native addon, and the versions
-one dist-tag names for your series in the [README compatibility table](./README.md#version-compatibility).
+one dist-tag names for your series in the [README compatibility table](README.md#compatibility-and-requirements).
 The three packages of a series are qualified and published together; a peer
 range alone is the floor npm enforces, not a jointly qualified set. PostgreSQL 16 is the tested database baseline. Use the
 Redis/Valkey backend tier you actually deploy when rehearsing the upgrade. The
@@ -36,8 +36,14 @@ drain active task/job handlers before the idempotency transition below. Follow
 the [ecosystem upgrade sequence](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/migrations/ecosystem-0.5-to-0.6.md).
 Apply the [adapter changes for 0.5.x to 0.6.x](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/migrations/0.5-to-0.6.md)
 first, then this guide, then the [svelte-realtime guide](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/0.6-upgrade.md).
-Install the selected packages together in one command, save the resulting
-lockfile and test the application build.
+That order applies to source edits and verification. Install all three peers
+in one transaction so npm can resolve their new ranges together.
+
+```sh
+npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next svelte-realtime@next
+```
+
+Save the resulting lockfile and test the application build.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,
@@ -1035,8 +1041,8 @@ strict and allowlist modes, including an empty `@`. An unknown mode returns
 `invalid-mode`. Some previously accepted hosts and address ranges are blocked.
 
 **Action.** Remove credentials from the URL. Supply authentication separately
-only for the intended destination. Check the [blocked ranges](./README.md#url-safety-ssrf)
-and [pin resolved addresses](./README.md#resolved-destinations-the-check-names-the-address-you-connect-to)
+only for the intended destination. Check the [blocked ranges](docs/extensions/safe-url.md)
+and [pin resolved addresses](docs/extensions/safe-url.md#resolved-destinations-the-check-names-the-address-you-connect-to)
 on each request and redirect.
 
 ### WebSocket arguments
@@ -1660,7 +1666,7 @@ and attached trackers, so the same user on two topics counts twice.
 each mapped class. Update dashboards that assumed a series represented one
 raw topic. Purging payloads does not erase previously scraped series; apply
 your monitoring backend's retention or deletion policy to historical labels.
-See [cardinality control](./README.md#cardinality-control) for a bounded mapper.
+See [cardinality control](docs/reference/metrics.md#cardinality-control) for a bounded mapper.
 
 ### Malformed relay envelopes are parse errors, not assertion violations
 

@@ -41,4 +41,4 @@ Use a durable Redis configuration and a stable unique `workerId` for every worke
 
 Size `maxEvents` for both the peak rate over `windowMs` and the longest expected worker outage. A full stream whose oldest event is still needed refuses a new revocation with `stream_capacity`. Retry after readers catch up and the window elapses. Size `maxWorkers` for registered slots and `maxTracked` for each worker's live and held identities. Workers sharing a namespace must use the same secret, window, worker limit and stream limit. Drain and migrate to a fresh namespace when changing these settings. A transport error can follow a committed append. Retry with the same reason and keep socket, and handle repeated presence cleanup.
 
-[Connection registry](../README.md#connection-registry)
+[Connection registry](extensions/registry.md)
