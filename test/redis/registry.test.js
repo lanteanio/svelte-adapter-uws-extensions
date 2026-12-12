@@ -971,19 +971,33 @@ describe('redis connection registry', () => {
 			expect(publish).not.toHaveBeenCalled();
 		});
 
-		it('does not register or publish a request once its reply subscriber has shut down', async () => {
+		it.each([true, false])('does not publish after shutdown while subscribing (success: %s)', async (success) => {
 			await client.redis.hset(client.key('conns:remote'), 'instanceId', 'peer', 'sessionId', 'remote');
 			const sub = client.redis.duplicate();
 			vi.spyOn(client.redis, 'duplicate').mockReturnValue(sub);
 			const publish = vi.spyOn(client.redis, 'publish');
 			let release;
-			const ready = new Promise(resolve => { release = resolve; });
+			const ready = new Promise((resolve, reject) => { release = () => success ? resolve() : reject(new Error('connection closed')); });
 			const subscribe = vi.spyOn(sub, 'subscribe').mockReturnValue(ready);
 			const request = registry.request('remote', 'ping', null, { timeoutMs: 100 });
 			await vi.waitFor(() => expect(subscribe).toHaveBeenCalled());
 			await registry.destroy();
 			release();
 			await expect(request).rejects.toMatchObject({ code: 'REGISTRY_DESTROYED' });
+			expect(publish).not.toHaveBeenCalled();
+		});
+
+		it.each(['request', 'requestSession', 'send', 'sendCoalesced'])('does not publish if %s payload encoding shuts the registry down', async method => {
+			await client.redis.hset(client.key('conns:remote'), 'instanceId', 'peer', 'sessionId', 'remote');
+			await client.redis.hset(client.key('regsess:remote'), 'instanceId', 'peer');
+			const publish = vi.spyOn(client.redis, 'publish');
+			let stopped;
+			const data = { toJSON() { stopped = registry.destroy(); return {}; } };
+			const call = method === 'send' ? registry.send('remote', 'room', 'ping', data)
+				: method === 'sendCoalesced' ? registry.sendCoalesced('remote', { key: 'k', topic: 'room', event: 'ping', data })
+				: registry[method]('remote', 'ping', data, { timeoutMs: 100 });
+			await expect(call).rejects.toMatchObject({ code: 'REGISTRY_DESTROYED' });
+			await stopped;
 			expect(publish).not.toHaveBeenCalled();
 		});
 

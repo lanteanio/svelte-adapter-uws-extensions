@@ -701,6 +701,14 @@ export function createConnectionRegistry(client, options) {
 		if (destroyed) throw operationError('REGISTRY_DESTROYED', 'registry: destroyed');
 	}
 
+	// Serializing application data can run a getter or toJSON that shuts
+	// us down. Check again before creating a pending request or publishing.
+	function encodeRoute(envelope) {
+		const raw = encodeEnvelope(envelope);
+		requireActive();
+		return raw;
+	}
+
 	function tryGuardBreaker() {
 		try { return guardBreaker(breaker); } catch { return null; }
 	}
@@ -1065,7 +1073,13 @@ export function createConnectionRegistry(client, options) {
 	 */
 	async function requireSubscriber() {
 		const ready = startSubscriber(activePlatform);
-		if (ready) return ready;
+		if (ready) {
+			try { return await ready; }
+			catch (error) {
+				requireActive();
+				throw error;
+			}
+		}
 		requireActive();
 		// Only the retry backoff returns no attempt, and it is set together
 		// with the refusal that started it.
@@ -1618,7 +1632,7 @@ export function createConnectionRegistry(client, options) {
 		// and a timer that nothing then clears: the request occupies the
 		// pending bound until it fires and reports a `timeout` outcome for a
 		// request that was never sent.
-		const raw = encodeEnvelope(envelope);
+		const raw = encodeRoute(envelope);
 
 		return new Promise((resolve, reject) => {
 			const timer = setTimer(() => {
@@ -1720,7 +1734,7 @@ export function createConnectionRegistry(client, options) {
 
 		// Encoded before the pending slot and timer exist, for the reason
 		// spelled out in `request`.
-		const raw = encodeEnvelope(envelope);
+		const raw = encodeRoute(envelope);
 
 		return new Promise((resolve, reject) => {
 			const timer = setTimer(() => {
@@ -1798,7 +1812,7 @@ export function createConnectionRegistry(client, options) {
 		// Encoded outside the try, for the reason spelled out in `send`: an
 		// over-cap envelope caught by the Redis handler is a silent drop the
 		// caller is told nothing about.
-		const raw = encodeEnvelope(envelope);
+		const raw = encodeRoute(envelope);
 		try {
 			await redis.publish(pushChannel(entry.instanceId), raw);
 			breaker?.success();
@@ -1860,7 +1874,7 @@ export function createConnectionRegistry(client, options) {
 		// the message was never published, and the breaker is told Redis failed
 		// when it is perfectly healthy. Refusing a payload is the sender's own
 		// contract (see encodeEnvelope), so it belongs to the caller.
-		const raw = encodeEnvelope(envelope);
+		const raw = encodeRoute(envelope);
 		try {
 			await redis.publish(pushChannel(entry.instanceId), raw);
 			breaker?.success();
@@ -2006,6 +2020,7 @@ export function createConnectionRegistry(client, options) {
 					throw err;
 				}
 			}
+			requireActive();
 			remotePublishes.push(
 				redis.publish(pushChannel(owner), raw)
 					.then(() => {
