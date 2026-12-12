@@ -2713,6 +2713,35 @@ describe('redis presence purgeUser failures', () => {
 		expect(await tracker.purgeUser(null, 'u1')).toBe(1);
 	});
 
+	it('finds a surviving public row after every other deletion succeeded', async () => {
+		const client = mockRedisClient('purge-retry:');
+		const tracker = createPresence(client);
+		cleanup.push(tracker);
+		await tracker.join(mockWs({ id: 'u1' }), 'room', mockPlatform());
+		const topic = client.key('presence:topic:{room}');
+		const member = client.key('presence:user:{room}:u1');
+		const pending = client.key('presence:pending:{room}');
+		const grace = client.key('presence:grace:{room}:u1');
+		await client.redis.hset(grace, 'instance', '1');
+		const hdel = client.redis.hdel.bind(client.redis);
+		const refuse = vi.spyOn(client.redis, 'hdel').mockImplementation(async (key, ...fields) => {
+			if (key === topic) throw new Error('refused');
+			return hdel(key, ...fields);
+		});
+		await expect(tracker.purgeUser(null, 'u1')).rejects.toMatchObject({
+			code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0
+		});
+		expect(await client.redis.hget(topic, 'u1')).not.toBeNull();
+		expect(await client.redis.exists(member)).toBe(0);
+		expect(await client.redis.exists(grace)).toBe(0);
+		expect(await client.redis.hget(pending, 'u1')).toBeNull();
+		refuse.mockRestore();
+		expect(await tracker.purgeUser(null, 'u1')).toBe(1);
+		expect(await client.redis.hget(topic, 'u1')).toBeNull();
+		expect(await tracker.list('room')).toEqual([]);
+		expect(await tracker.purgeUser(null, 'u1')).toBe(0);
+	});
+
 	it('reports confirmed removals on partial delete failure and surfaces them to createForgetStore', async () => {
 		const client = mockRedisClient('purge-partial:');
 		const platform = mockPlatform();

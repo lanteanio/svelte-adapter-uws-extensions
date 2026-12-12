@@ -2094,6 +2094,7 @@ export function createPresence(client, options = {}) {
 			const prefix = client.key('presence:user:{');
 			const leasePrefix = client.key('presence:grace:{');
 			const pendingPrefix = client.key('presence:pending:{');
+			const topicPrefix = client.key('presence:topic:{');
 			const suffix = '}:' + presenceKey;
 			const incompleteErasure = (removed, cause) => Object.assign(
 				operationError('ERASURE_INCOMPLETE', 'redis presence: purgeUser could not confirm complete erasure'),
@@ -2102,7 +2103,10 @@ export function createPresence(client, options = {}) {
 			let keys;
 			try {
 				keys = await withBreaker(b, async () => {
-					const pendingKeys = await scanKeys(redis, escapeScanLiteral(pendingPrefix) + '*}');
+					// The public row can survive a refused HDEL even when every
+					// private membership key was deleted. Search both kinds of
+					// roster so a retry can find the row on any worker.
+					const rosters = await scanKeys(redis, escapeScanLiteral(client.key('presence:')) + '[pt]*:{*}');
 					const scanned = await scanKeys(redis, escapeScanLiteral(prefix) + '*' + escapeScanLiteral(suffix));
 					const leaseScanKeys = await scanKeys(redis, escapeScanLiteral(leasePrefix) + '*' + escapeScanLiteral(suffix));
 					const seen = new Set(scanned);
@@ -2111,16 +2115,29 @@ export function createPresence(client, options = {}) {
 						const topic = lk.slice(leasePrefix.length, lk.length - suffix.length);
 						if (!topicInTenant(tenantId, topic)) continue;
 						const member = userHashKey(topic, presenceKey);
-						if (!seen.has(member)) { seen.add(member); scanned.push(member); }
+						seen.add(member);
 					}
-					for (const pending of pendingKeys) {
-						if (!pending.startsWith(pendingPrefix) || !pending.endsWith('}')) continue;
-						const topic = pending.slice(pendingPrefix.length, -1);
-						if (!topicInTenant(tenantId, topic) || !(await redis.hget(pending, presenceKey))) continue;
-						const member = userHashKey(topic, presenceKey);
-						if (!seen.has(member)) { seen.add(member); scanned.push(member); }
+					for (let start = 0; start < rosters.length; start += 128) {
+						const reads = [], members = [];
+						for (const key of rosters.slice(start, start + 128)) {
+							const head = key.startsWith(topicPrefix) ? topicPrefix : pendingPrefix;
+							if (!key.startsWith(head) || !key.endsWith('}')) continue;
+							const topic = key.slice(head.length, -1);
+							if (!topicInTenant(tenantId, topic)) continue;
+							const member = userHashKey(topic, presenceKey);
+							if (seen.has(member)) continue;
+							reads.push(['hget', key, presenceKey]);
+							members.push(member);
+						}
+						const replies = await execMultiSlot(redis, reads);
+						const error = firstCommandError(replies);
+						if (error) throw error;
+						if (replies?.length !== reads.length) throw new Error('redis presence: missing erasure scan replies');
+						for (let i = 0; i < replies.length; i++) {
+							if (replies[i][1] !== null) seen.add(members[i]);
+						}
 					}
-					return scanned;
+					return seen;
 				});
 			} catch (err) {
 				throw incompleteErasure(0, err);
@@ -2135,13 +2152,15 @@ export function createPresence(client, options = {}) {
 					// A refused DEL or HDEL resolves as a per-command error; the user's
 					// data is still there, so the topic is not counted as erased.
 					await withBreaker(b, async () => {
-						const err = firstCommandError(await execMultiSlot(redis, [
+						const replies = await execMultiSlot(redis, [
 							['del', userHashKey(topic, presenceKey)],
 							['del', leaseHashKey(topic, presenceKey)],
 							['hdel', topicHashKey(topic), presenceKey],
 							['hdel', pendingHashKey(topic), presenceKey]
-						]));
+						]);
+						const err = firstCommandError(replies);
 						if (err) throw err;
+						if (replies?.length !== 4) throw new Error('redis presence: missing erasure delete replies');
 					});
 				} catch (err) {
 					firstFailure ??= { cause: err };

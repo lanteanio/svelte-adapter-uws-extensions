@@ -45,6 +45,10 @@ it('discovers and erases presence rows through both prefixes', async () => {
 	const tracker = createPresence(client);
 	try {
 		await tracker.join(mockWs({ id: 'alice' }), 'room', mockPlatform());
+		// A partial deletion can leave only the public hash behind.
+		await client.redis.del(client.key('presence:user:{room}:alice'));
+		await client.redis.hdel(client.key('presence:pending:{room}'), 'alice');
+		expect(await tracker.list('room')).toEqual([{ id: 'alice' }]);
 		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
 		expect(await tracker.list('room')).toEqual([]);
 	} finally { tracker.destroy(); }

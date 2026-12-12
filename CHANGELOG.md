@@ -90,6 +90,7 @@ links to individual options and examples.
 - Redis and PostgreSQL connection strings in diagnostic text now mask credentials across escaped JSON, driver-specific delimiters and formatted messages.
 - Redis forget job stores sharing a client now use a single shutdown listener, released when the last store is destroyed.
 - Redis presence and registry erasure report refused leave and forget announcements with ERASURE_INCOMPLETE and the confirmed removal count.
+- Redis presence erasure retries find a surviving public roster entry even when Redis already removed every private membership key.
 - Fallback receipts for failed task cache writes distinguish stamped owners even when callers reuse a key.
 - A failing Prometheus gauge collector reports one diagnostic per failure streak and leaves the rest of the scrape intact. A returned promise is treated as an incomplete collection.
 - **Application close codes share a Prometheus series.** Codes 3000 through 4999 now contribute to `ws_connection_close_total{code="app"}`. Update selectors such as `code="4001"` to match the aggregate.

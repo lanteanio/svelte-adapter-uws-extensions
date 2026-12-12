@@ -81,6 +81,9 @@ export interface RedisDeadLetterStore {
 	summary(): Promise<{ total: number; byTopic: Record<string, number>; oldest: number | null; newest: number | null }>;
 	/**
 	 * Right-to-erasure: drop every record belonging to a user (needs `forgetUserId`).
+	 * An unreadable record, a throwing extractor or a failed Redis operation
+	 * rejects with `code: 'ERASURE_INCOMPLETE'`, `erasureIncomplete: true` and
+	 * the number of confirmed removals in `removed`. Repair the cause and retry.
 	 * Throws `TypeError` unless `tenantId` is `null` or 1-64 characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;
