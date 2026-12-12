@@ -773,6 +773,10 @@ export function createCursor(client, options = {}) {
 		}
 	}
 
+	// SCAN can see a reservation before its position is submitted. Suppress
+	// local admissions and queued writes until the last overlapping clear
+	// finishes so they cannot create a generation behind the scan cursor.
+	let clearing = 0;
 	const redisIo = createRedisIo({
 		inputDropped,
 		client,
@@ -784,8 +788,9 @@ export function createCursor(client, options = {}) {
 		cursorTtl,
 		snapshotIntervalMs,
 		activeTopics,
-		localEntry: (topic, field) => topics.get(topic)?.get(field),
+		localEntry: (topic, field) => clearing ? undefined : topics.get(topic)?.get(field),
 		activationOf(topic, field) {
+			if (clearing) return undefined;
 			const entry = topics.get(topic)?.get(field);
 			return entry?.removing ? undefined : entry?.activation;
 		},
@@ -1826,12 +1831,15 @@ export function createCursor(client, options = {}) {
 
 		async clear() {
 			guardBreaker(b);
+			clearing++;
 			try {
 				await scanAndUnlink(redis, client.key('cursor:*'));
 				b?.success();
 			} catch (err) {
 				b?.failure(err);
 				throw err;
+			} finally {
+				clearing--;
 			}
 
 			for (const [, topicMap] of topics) {

@@ -6,7 +6,7 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 import { createCursor, WsClosedError } from '../../src/redis/cursor.js';
-import { REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
+import { PREPARE_SNAPSHOT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -1154,6 +1154,35 @@ describe('redis cursor', () => {
 			const list = await c.list('canvas');
 			expect(list).toEqual([]);
 			c.destroy();
+		});
+
+		it('keeps a reservation observed by SCAN from adding a generation behind it', async () => {
+			const tracker = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const evaluate = client.redis.eval.bind(client.redis), scan = client.redis.scan.bind(client.redis);
+			const reserved = Promise.withResolvers(), proceed = Promise.withResolvers();
+			vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				const reply = await evaluate(script, ...args);
+				if (script === PREPARE_SNAPSHOT) {
+					reserved.resolve();
+					await proceed.promise;
+				}
+				return reply;
+			});
+			vi.spyOn(client.redis, 'scan').mockImplementation(async (...args) => {
+				const page = await scan(...args);
+				proceed.resolve();
+				await new Promise(resolve => setImmediate(resolve));
+				return page;
+			});
+			try {
+				tracker.update(mockWs({ id: 'mover' }), 'canvas', { x: 1 }, platform);
+				await reserved.promise;
+				const hash = client.key('cursor:{canvas}'), lane = await storageKey(client.redis, hash);
+				expect(lane).not.toBe(hash);
+				await tracker.clear();
+				expect(await client.redis.exists(lane)).toBe(0);
+				expect(await tracker.list('canvas')).toEqual([]);
+			} finally { proceed.resolve(); tracker.destroy(); }
 		});
 
 		it('clears all pending timers', async () => {
