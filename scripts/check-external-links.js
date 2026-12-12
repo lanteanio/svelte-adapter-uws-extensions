@@ -164,6 +164,16 @@ export function looksLikeSoft404(html) {
 	return candidates.some((candidate) => notFound.test(candidate));
 }
 
+function isFormLogin(redirects) {
+	if (redirects.length !== 1) return false;
+	const { from, to } = redirects[0];
+	const form = new URL(from);
+	const login = new URL(to);
+	return form.origin === 'https://github.com' && login.origin === form.origin &&
+		/^\/lanteanio\/svelte-adapter-uws-extensions\/(?:issues\/new(?:\/choose)?|security\/advisories\/new)$/.test(form.pathname) &&
+		login.pathname === '/login' && login.searchParams.get('return_to') === from;
+}
+
 /** Crawl one URL with manual, bounded redirect handling. */
 export async function crawlUrl(startUrl, options = {}) {
 	const fetchImpl = options.fetchImpl || globalThis.fetch;
@@ -184,6 +194,7 @@ export async function crawlUrl(startUrl, options = {}) {
 	const allowPrivate = options.allowPrivate === true;
 	const redirects = [];
 	const seen = new Set();
+	let registryPackage;
 	let current = markdownSource ?? normalizedHttpUrl(startUrl);
 	if (!current) return { ok: false, kind: 'invalid-url', url: startUrl, redirects, detail: 'URL is not HTTP(S)' };
 
@@ -243,6 +254,16 @@ export async function crawlUrl(startUrl, options = {}) {
 			return { ok: false, kind: 'network-error', url: startUrl, finalUrl: current, status: response.status, redirects, detail: error?.message || String(error) };
 		}
 		clearTimeout(timer);
+		// npm's web frontend can deny a crawler while the package is public.
+		// Check the registry entry independently and report the access limit.
+		if (response.status === 403 && !redirects.length) {
+			const match = /^https:\/\/www\.npmjs\.com\/package\/([a-z0-9._-]+)\?activeTab=versions$/.exec(current);
+			if (match) {
+				registryPackage = match[1];
+				current = 'https://registry.npmjs.org/' + registryPackage + '/latest';
+				continue;
+			}
+		}
 		if (response.status >= 400) {
 			return { ok: false, kind: 'http-error', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `HTTP ${response.status}` };
 		}
@@ -251,8 +272,18 @@ export async function crawlUrl(startUrl, options = {}) {
 		if (html && looksLikeSoft404(body)) {
 			return { ok: false, kind: 'soft-404', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `HTTP ${response.status} page title/heading reports not found` };
 		}
+		if (isFormLogin(redirects)) {
+			return { ok: true, kind: 'login', url: startUrl, finalUrl: current, status: response.status, redirects, detail: 'GitHub requires sign-in for this form' };
+		}
 		if (redirects.length) {
 			return { ok: false, kind: 'redirect', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `redirects to ${current}` };
+		}
+		if (registryPackage) {
+			let manifest;
+			try { manifest = JSON.parse(body); } catch { /* an HTML error page cannot confirm a package */ }
+			const ok = manifest?.name === registryPackage && !!manifest.version;
+			return { ok, kind: 'registry', url: startUrl, finalUrl: current, status: response.status, redirects,
+				detail: ok ? 'npm page returned 403, registry confirms ' + manifest.name + '@' + manifest.version : 'npm page returned 403 and registry did not confirm the package' };
 		}
 		if (fragment && (html || !anchorsOf(body).has(fragment))) return { ok: false, kind: 'missing-fragment', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `no heading or anchor in ${current} produces #${fragment} within the ${bodyLimit}-byte inspection limit` };
 		return { ok: true, kind: 'ok', url: startUrl, finalUrl: current, status: response.status, redirects, detail: `HTTP ${response.status}` };
@@ -296,6 +327,9 @@ async function main() {
 		maxRedirects: numberFlag('max-redirects', DEFAULT_MAX_REDIRECTS)
 	});
 	const failed = results.filter((result) => !result.ok);
+	for (const result of results) {
+		if (result.ok && result.kind !== 'ok') console.warn(`  ? ${result.url} - ${result.detail}`);
+	}
 	console.log(`check-external-links: ${documents.length} documents, ${urls.size} unique HTTP(S) targets`);
 	for (const entry of invalid) console.error(`  x ${entry.relative}:${entry.line} ${entry.target} - ${entry.failure}`);
 	for (const result of failed) {
@@ -308,7 +342,7 @@ async function main() {
 		console.error(`check-external-links FAILED: ${invalid.length} invalid and ${failed.length} unreachable/redirected/soft-404 target(s)`);
 		process.exit(1);
 	}
-	console.log('  OK - every external documentation target resolves directly without a soft 404.');
+	console.log('  OK - no broken external targets detected.');
 }
 
 if (isMain(import.meta)) {

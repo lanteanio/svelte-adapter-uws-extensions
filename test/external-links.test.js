@@ -21,6 +21,29 @@ describe('scheduled external documentation checks', () => {
 		expect((await crawlUrl('https://example.com/gone', { fetchImpl: async () => new Response('<title>404 - Page not found</title>', { headers: { 'content-type': 'text/html' } }) })).ok).toBe(false);
 		expect(looksLikeSoft404('<h1>How to handle 404 responses</h1>')).toBe(false);
 	});
+	it('recognizes only an exact sign-in redirect for an authenticated GitHub form', async () => {
+		const form = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/issues/new?template=bug_report.yml';
+		const fetchImpl = url => url === form
+			? new Response('', { status: 302, headers: { location: '/login?return_to=' + encodeURIComponent(form) } })
+			: new Response('Sign in');
+		expect(await crawlUrl(form, { fetchImpl })).toMatchObject({ ok: true, kind: 'login' });
+		for (const url of [form + '&other=1', form.replace('issues/new', 'docs')]) {
+			expect((await crawlUrl(url, { fetchImpl: value => fetchImpl(value === url ? form : value) })).kind).toBe('redirect');
+		}
+	});
+
+	it('requires the matching registry manifest when npm denies a versions page', async () => {
+		const url = 'https://www.npmjs.com/package/example?activeTab=versions';
+		const check = name => crawlUrl(url, { fetchImpl: target => {
+			if (target === url) return new Response('', { status: 403 });
+			expect(target).toBe('https://registry.npmjs.org/example/latest');
+			return Response.json({ name, version: '1.0.0' });
+		} });
+		expect(await check('example')).toMatchObject({ ok: true, kind: 'registry' });
+		expect(await check('another')).toMatchObject({ ok: false, kind: 'registry' });
+		expect((await crawlUrl(url, { fetchImpl: () => new Response('', { status: 404 }) })).ok).toBe(false);
+	});
+
 	it('bounds concurrent requests and retains input order', async () => {
 		let active = 0, peak = 0;
 		const urls = Array.from({ length: 7 }, (_, i) => 'https://example.com/' + i);
