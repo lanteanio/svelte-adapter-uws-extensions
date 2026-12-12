@@ -13,7 +13,8 @@
  * @module svelte-adapter-uws-extensions/shared/ws-subscriptions
  */
 
-import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
+import { adapterModule } from './adapter.js';
+const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions');
 
 export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
 

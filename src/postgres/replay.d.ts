@@ -1,7 +1,7 @@
-import type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
-export type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
+import type { ReplayPublishOutcome } from '#adapter/plugins/replay';
+export type { ReplayPublishOutcome } from '#adapter/plugins/replay';
 import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
-import type { Platform, WebSocket } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from '#adapter';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';

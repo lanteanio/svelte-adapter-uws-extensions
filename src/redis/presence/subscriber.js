@@ -185,7 +185,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	// Redis subscriber for cross-instance join/leave events
 	/** @type {import('ioredis').Redis | null} */
 	let subscriber = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	/** @type {Set<string>} - channels we have subscribed to */
 	const subscribedChannels = new Set();

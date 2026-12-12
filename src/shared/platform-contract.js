@@ -1,17 +1,18 @@
-import {
+import { adapterModule } from './adapter.js';
+const {
 	assertPlatformContract,
 	definePlatformContract,
 	INVALID_PLATFORM_CONTRACT,
 	PLATFORM_CONTRACT,
 	PLATFORM_ACTIVATION_FAILED
-} from 'svelte-adapter-uws/platform-contract';
+} = await adapterModule('platform-contract');
 
 export { PLATFORM_ACTIVATION_FAILED };
 
 /**
  * Resolve an adapter platform contract once at factory creation time.
  *
- * Defaults to the production uWS `PLATFORM_CONTRACT` when omitted. Explicit
+ * Defaults to the active adapter's production contract when omitted. Explicit
  * contracts (such as `TEST_PLATFORM_CONTRACT` for `createTestServer` or an
  * alternate adapter's declaration) are validated and frozen once, and every
  * required worker-scoped member for this coordinator is checked up front before
@@ -21,7 +22,7 @@ export { PLATFORM_ACTIVATION_FAILED };
  * `sendTo`) are derived from worker-scoped declarations in the contract rather
  * than probed on hot paths.
  *
- * @param {import('svelte-adapter-uws/platform-contract').PlatformContract | undefined} input
+ * @param {import('#adapter/platform-contract').PlatformContract | undefined} input
  * @param {string} label
  * @param {ReadonlyArray<string | readonly [string, string]>} [required=[]]
  */
@@ -44,7 +45,7 @@ export function resolvePlatformContract(input, label, required = []) {
 		}
 	}
 	return {
-		commitReceipts: contract.adapter === 'svelte-adapter-uws' || contract.adapter === 'svelte-adapter-uws/testing',
+		commitReceipts: /^svelte-adapter-(?:uws|ws|bunserve)(?:\/testing)?$/.test(contract.adapter),
 		receive: hasWorkerFunction('deliverReceived') ? 'deliverReceived' : 'publish',
 		publishWire: hasWorkerFunction('publishWire'),
 		batch: hasWorkerFunction('publishBatched'),

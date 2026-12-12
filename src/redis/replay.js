@@ -70,12 +70,12 @@ export { migrateReplayToStream } from './replay-migrate.js';
 
 /**
  * @typedef {Object} RedisReplayBuffer
- * @property {(platform: import('svelte-adapter-uws').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<boolean>} publish
+ * @property {(platform: import('#adapter').Platform, topic: string, event: string, data?: unknown, options?: { seq?: number | bigint } | null) => Promise<boolean>} publish
  * @property {(topic: string) => Promise<number>} seq
  * @property {(topic: string, lastSeenSeq: number) => Promise<{truncated: boolean, missingFrom: number | null}>} gap
  * @property {(topic: string, since: number, epoch?: number | null) => Promise<Array<{seq: number, topic: string, event: string, data: unknown}> | null>} since
  * @property {(topic: string, sinceSeq: number, epoch?: number | null) => Promise<{events: Array<{seq: number, topic: string, event: string, data: unknown}>, seq: number, epoch: number, complete: boolean}>} read
- * @property {(ws: any, topic: string, sinceSeq: number, platform: import('svelte-adapter-uws').Platform, reqId?: string | number, epoch?: number | null) => Promise<number | undefined>} replay
+ * @property {(ws: any, topic: string, sinceSeq: number, platform: import('#adapter').Platform, reqId?: string | number, epoch?: number | null) => Promise<number | undefined>} replay
  * @property {() => Promise<void>} clear
  * @property {(topic: string) => Promise<void>} clearTopic
  * @property {(topic: string) => Promise<number>} currentEpoch - Stored or newly drawn vacant generation; changes on reset

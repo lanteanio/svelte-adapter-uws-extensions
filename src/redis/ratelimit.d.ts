@@ -1,4 +1,4 @@
-import type { WebSocket } from 'svelte-adapter-uws';
+import type { WebSocket } from '#adapter';
 
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';

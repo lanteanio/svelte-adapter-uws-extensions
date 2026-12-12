@@ -17,13 +17,14 @@
 //
 // Public subpath: `svelte-adapter-uws-extensions/sim`.
 
-import {
+import { adapterModule } from './shared/adapter.js';
+const {
 	createScheduler, createSeededRng, createFaultEngine, createInMemoryApp,
-	createInMemoryUwsHelpers, setRuntimeEnv as adapterSetRuntimeEnv,
-	resetRuntimeEnv as adapterResetRuntimeEnv, resetProcessEpoch, FIXED_EPOCH
-} from 'svelte-adapter-uws/sim';
-import { createTestServer } from 'svelte-adapter-uws/testing';
-import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+	createInMemoryUwsHelpers, setRuntimeEnv: adapterSetRuntimeEnv,
+	resetRuntimeEnv: adapterResetRuntimeEnv, resetProcessEpoch, FIXED_EPOCH
+} = await adapterModule('sim');
+const { createTestServer } = await adapterModule('testing');
+const { TEST_PLATFORM_CONTRACT } = await adapterModule('platform-contract');
 import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv } from './shared/runtime.js';
 import { checkSubscriptionBookkeeping, checkRedisReplaySeqRegression, checkSharedStoreConvergence } from './shared/invariants.js';
 import { runSteadyState, faultClasses } from './shared/steadystate.js';

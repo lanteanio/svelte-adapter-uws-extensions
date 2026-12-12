@@ -1,12 +1,12 @@
-import type { Platform, WebSocket } from 'svelte-adapter-uws';
-import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
+import type { Platform, WebSocket } from '#adapter';
+import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
 import type { DegradationPolicy } from '../shared/degradation.js';
 
 export interface PubSubBusOptions {
-	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
+	/** Receiving adapter's worker capabilities. Defaults to the active adapter's production contract. */
 	platformContract?: PlatformContract;
 	/** Redis channel name for pub/sub messages. @default 'uws:pubsub' */
 	channel?: string;

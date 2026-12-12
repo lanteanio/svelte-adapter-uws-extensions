@@ -16,6 +16,28 @@
 		"url": "https://github.com/lanteanio/svelte-adapter-uws-extensions/issues"
 	},
 	"type": "module",
+	"imports": {
+		"#adapter": {
+			"svelte-adapter-bunserve": "svelte-adapter-bunserve",
+			"svelte-adapter-uws": "svelte-adapter-uws",
+			"svelte-adapter-ws": "svelte-adapter-ws",
+			"types": [
+				"svelte-adapter-uws",
+				"svelte-adapter-ws",
+				"svelte-adapter-bunserve"
+			]
+		},
+		"#adapter/*": {
+			"svelte-adapter-bunserve": "svelte-adapter-bunserve/*",
+			"svelte-adapter-uws": "svelte-adapter-uws/*",
+			"svelte-adapter-ws": "svelte-adapter-ws/*",
+			"types": [
+				"svelte-adapter-uws/*",
+				"svelte-adapter-ws/*",
+				"svelte-adapter-bunserve/*"
+			]
+		}
+	},
 	"exports": {
 		"./sim": {
 			"types": "./src/sim.d.ts",
@@ -286,10 +308,15 @@
 	},
 	"peerDependencies": {
 		"fengari": "0.1.5",
-		"svelte-adapter-uws": "^0.6.0-next.98"
+		"svelte-adapter-bunserve": "^0.0.4-next.0",
+		"svelte-adapter-uws": "^0.6.0-next.98",
+		"svelte-adapter-ws": "^0.0.2-next.0"
 	},
 	"peerDependenciesMeta": {
-		"fengari": { "optional": true }
+		"fengari": { "optional": true },
+		"svelte-adapter-bunserve": { "optional": true },
+		"svelte-adapter-uws": { "optional": true },
+		"svelte-adapter-ws": { "optional": true }
 	},
 	"dependencies": {
 		"@types/pg": "8.23.1",

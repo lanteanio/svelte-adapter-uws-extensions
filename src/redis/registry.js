@@ -29,7 +29,8 @@ import { operationError } from '../shared/errors.js';
  */
 
 import { registerClusterHealth, redisConnectionState } from '../shared/cluster-dashboard.js';
-import { connectionSessionId } from 'svelte-adapter-uws/connection';
+import { adapterModule } from '../shared/adapter.js';
+const { connectionSessionId } = await adapterModule('connection');
 import { EXTENSIONS_ERROR_IDS, extensionsError } from '../error-registry.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import {
@@ -156,7 +157,7 @@ return 1
  * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} request - Cluster-routed request/reply by userId. Resolves with the reply, rejects on timeout / offline / handler error.
  * @property {<T = unknown>(target: string, event: string, data?: unknown, options?: { timeoutMs?: number }) => Promise<T>} requestSession - Cluster-routed request/reply by app session id (resume-aware). Requires the `sessionIdentify` option. Resolves with the reply, rejects on timeout / offline / handler error.
  * @property {() => number} size - Count of users registered to THIS instance (local view, scrape-time).
- * @property {{ open: (ws: any, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void> }} hooks
+ * @property {{ open: (ws: any, ctx: { platform: import('#adapter').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('#adapter').Platform }) => Promise<void> }} hooks
  * @property {() => Promise<void>} destroy - Stop the heartbeat and Redis subscriber.
  */
 

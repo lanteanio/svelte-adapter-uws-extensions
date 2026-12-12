@@ -15,7 +15,8 @@ export { mockPlatform, PLATFORM_KEYS } from './mock-platform.js';
 export { mockWs } from './mock-ws.js';
 export { mockPgClient } from './mock-pg.js';
 
-export {
+import { adapterModule } from '../shared/adapter.js';
+export const {
 	esc,
 	completeEnvelope,
 	wrapBatchEnvelope,
@@ -31,7 +32,7 @@ export {
 	WS_STATS,
 	WS_PLATFORM,
 	WS_CAPS
-} from 'svelte-adapter-uws/testing';
+} = await adapterModule('testing');
 
 /** @deprecated Read request IDs through userData[WS_PLATFORM].requestId. */
-export { WS_REQUEST_ID_KEY } from 'svelte-adapter-uws/testing';
+export const { WS_REQUEST_ID_KEY } = await adapterModule('testing');

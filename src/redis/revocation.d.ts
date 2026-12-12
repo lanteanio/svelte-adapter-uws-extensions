@@ -1,6 +1,6 @@
 import type {
 	RevocationOptions, RevocationRegistry, RevocationErrorCode as LocalRevocationErrorCode
-} from 'svelte-adapter-uws/plugins/revocation';
+} from '#adapter/plugins/revocation';
 import type { RedisClient } from './index.js';
 
 export interface RedisRevocationOptions<UserData> extends RevocationOptions<UserData> {

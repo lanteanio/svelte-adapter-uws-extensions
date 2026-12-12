@@ -1,9 +1,10 @@
 import { isNativeError, isArrayBuffer } from 'node:util/types';
 import { recordedReceiptData } from '../shared/receipt-data.js';
 import { throwUncarryableSeq } from '../shared/replay-sequence.js';
-import { extractTraceContext } from 'svelte-adapter-uws/observability';
-import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
-import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
+import { adapterModule } from '../shared/adapter.js';
+const { extractTraceContext } = await adapterModule('observability');
+const { PLATFORM_MEMBERS } = await adapterModule('platform-contract');
+const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions');
 import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { assertEnvelopeName, isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';

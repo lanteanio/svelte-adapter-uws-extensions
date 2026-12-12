@@ -28,6 +28,20 @@ imports below and skip the uWS preflight. For Bun, use
 `svelte-adapter-bunserve`. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter)
 for configuration, platform APIs and plugin contracts.
 
+With one supported adapter installed, extensions select it automatically.
+If several are installed, set `SVELTE_REALTIME_ADAPTER` to the active package
+name (for example `svelte-adapter-ws`) for the build and every server process.
+Use that same name in TypeScript's `compilerOptions.customConditions` for
+provider-specific declarations. Before building, run
+`node --input-type=module -e "import 'svelte-adapter-uws-extensions/redis/pubsub'"`
+to check that the choice is installed and unambiguous. The server validates
+the platform contract again when the bus starts.
+
+The `/safe-url` entry uses the selected provider's URL checks. For DNS
+pinning and redirect validation choose a provider that exports
+`createPinnedLookup` and `validateRedirectHop`. The ws adapter at
+`0.0.2-next.0` lacks these helpers.
+
 In a SvelteKit 3 app with `"#lib/*": "./src/lib/*"` in `package.json` imports,
 use these files. On SvelteKit 2 replace `#lib/` with `$lib/` and follow the
 [adapter setup](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start-websocket).

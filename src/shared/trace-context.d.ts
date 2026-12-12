@@ -1,4 +1,4 @@
-import type { TraceContext } from 'svelte-adapter-uws/observability';
+import type { TraceContext } from '#adapter/observability';
 
 export type { TraceContext };
 

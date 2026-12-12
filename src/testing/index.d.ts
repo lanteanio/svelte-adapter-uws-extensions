@@ -12,7 +12,7 @@
 
 import type { RedisClient } from '../redis/index.js';
 import type { PgClient } from '../postgres/index.js';
-import type { Platform, TopicPublishRate, WebSocket } from 'svelte-adapter-uws';
+import type { Platform, TopicPublishRate, WebSocket } from '#adapter';
 
 export {
 	esc,
@@ -30,7 +30,7 @@ export {
 	WS_STATS,
 	WS_PLATFORM,
 	WS_CAPS
-} from 'svelte-adapter-uws/testing';
+} from '#adapter/testing';
 
 /** @deprecated Read request IDs through userData[WS_PLATFORM].requestId. */
 export const WS_REQUEST_ID_KEY: '__adapter_uws_request_id__';
@@ -180,7 +180,7 @@ export interface MockPlatform extends Omit<Platform, keyof MockPlatformState>, M
  */
 export function mockPlatform(options?: { sockets?: Iterable<MockWs> }): MockPlatform;
 
-/** Every public Platform member name: the adapter's `PLATFORM_MEMBERS` from `svelte-adapter-uws/platform-contract`. */
+/** Every public Platform member name: the active adapter's `PLATFORM_MEMBERS`. */
 export const PLATFORM_KEYS: ReadonlyArray<string>;
 
 // - Mock WebSocket -----------------------------------------------------------

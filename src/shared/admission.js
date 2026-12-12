@@ -15,7 +15,8 @@
  * @module svelte-adapter-uws-extensions/admission
  */
 
-import { PRESSURE_REASON_CODES } from 'svelte-adapter-uws/observability';
+import { adapterModule } from './adapter.js';
+const { PRESSURE_REASON_CODES } = await adapterModule('observability');
 import { admissionRateReader } from './_publish-rate-admission.js';
 import { defineOptions, option } from './options.js';
 

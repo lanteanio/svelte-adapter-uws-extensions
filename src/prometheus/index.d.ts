@@ -1,4 +1,4 @@
-import type { WebSocket } from 'svelte-adapter-uws';
+import type { WebSocket } from '#adapter';
 
 export interface MetricsOptions {
 	/** Prefix for all metric names. @default '' */

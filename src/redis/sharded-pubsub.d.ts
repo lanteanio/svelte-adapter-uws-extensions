@@ -1,5 +1,5 @@
-import type { Platform, SubscribeContext, WebSocket } from 'svelte-adapter-uws';
-import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
+import type { Platform, SubscribeContext, WebSocket } from '#adapter';
+import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -9,7 +9,7 @@ export interface SubscribersAggregatorLike {
 }
 
 export interface ShardedBusOptions {
-	/** Receiving adapter's worker capabilities. Defaults to the production uWS contract. */
+	/** Receiving adapter's worker capabilities. Defaults to the active adapter's production contract. */
 	platformContract?: PlatformContract;
 	/**
 	 * Prefix for sharded pub/sub channels. Each topic maps to

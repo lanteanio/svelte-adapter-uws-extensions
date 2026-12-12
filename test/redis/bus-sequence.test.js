@@ -75,9 +75,9 @@ const BUSES = [
 // Each bus with and without a tracing provider: wrap() picks the traced or the
 // untraced publish paths once, from the platform it wraps.
 describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name + ', traced', ...rest, true]]))('the %s on a single worker', (_name, createBus, follow, inject, traced) => {
-	async function pair(prefix, makePlatform = mockPlatform, peerOptions = {}) {
+	async function pair(prefix, makePlatform = mockPlatform, peerOptions = {}, senderOptions = {}) {
 		const client = mockRedisClient(prefix);
-		const busA = createBus(client);
+		const busA = createBus(client, senderOptions);
 		const busB = createBus(client, peerOptions);
 		const a = makePlatform();
 		const b = makePlatform();
@@ -247,10 +247,17 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); await server.close(); }
 	});
 
-	it.each(['publish', 'publishWire'])('keeps a committed %s relay when its caller callback throws', async lane => {
+	it.each([
+		['publish', TEST_PLATFORM_CONTRACT.adapter],
+		['publishWire', TEST_PLATFORM_CONTRACT.adapter],
+		['publish', 'svelte-adapter-ws/testing'],
+		['publish', 'svelte-adapter-bunserve/testing']
+	])('keeps a committed %s relay on %s when its caller callback throws', async (lane, adapter) => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
-		const { b, busA, close } = await pair('single-receipts:');
+		const { b, busA, close } = await pair('single-receipts:', mockPlatform, {}, {
+			platformContract: { ...TEST_PLATFORM_CONTRACT, adapter }
+		});
 		const platform = Object.create(server.platform);
 		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
 		platform.trace.enabled = traced;

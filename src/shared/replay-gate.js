@@ -1,4 +1,5 @@
-import { authorizeReplay } from 'svelte-adapter-uws/plugins/replay';
+import { adapterModule } from './adapter.js';
+const { authorizeReplay } = await adapterModule('plugins/replay');
 
 /**
  * Trust token for the resume path.

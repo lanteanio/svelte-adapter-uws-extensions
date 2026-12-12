@@ -324,14 +324,14 @@ return count
  * @property {string} name
  * @property {() => Promise<Record<string, any>>} getMeta
  * @property {(meta: Record<string, any>) => Promise<void>} setMeta
- * @property {(ws: any, platform: import('svelte-adapter-uws').Platform, role?: GroupRole) => Promise<boolean>} join
- * @property {(ws: any, platform: import('svelte-adapter-uws').Platform) => Promise<void>} leave
- * @property {(platform: import('svelte-adapter-uws').Platform, event: string, data?: any, role?: GroupRole) => Promise<void>} publish
- * @property {(platform: import('svelte-adapter-uws').Platform, ws: any, event: string, data?: any) => void} send
+ * @property {(ws: any, platform: import('#adapter').Platform, role?: GroupRole) => Promise<boolean>} join
+ * @property {(ws: any, platform: import('#adapter').Platform) => Promise<void>} leave
+ * @property {(platform: import('#adapter').Platform, event: string, data?: any, role?: GroupRole) => Promise<void>} publish
+ * @property {(platform: import('#adapter').Platform, ws: any, event: string, data?: any) => void} send
  * @property {() => Array<{ws: any, role: GroupRole}>} localMembers - Members on this instance
  * @property {() => Promise<number>} count - Total members across all instances
  * @property {(ws: any) => boolean} has
- * @property {(platform: import('svelte-adapter-uws').Platform) => Promise<void>} close
+ * @property {(platform: import('#adapter').Platform) => Promise<void>} close
  * @property {() => void} destroy - Stop subscriber
  */
 
@@ -568,7 +568,7 @@ export function createGroup(client, name, options = {}) {
 	// Subscriber for cross-instance events
 	/** @type {import('ioredis').Redis | null} */
 	let subscriber = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let subscribedPlatform = null;
 
 	// Inbound events are applied strictly in arrival order through this
@@ -837,7 +837,7 @@ export function createGroup(client, name, options = {}) {
 	 * writes it back and no reference to it is kept.
 	 * @param {any} ws
 	 * @param {{ role: GroupRole, memberId: string }} entry
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 */
 	async function runLeave(ws, entry, platform) {
 		localMembers.delete(ws);

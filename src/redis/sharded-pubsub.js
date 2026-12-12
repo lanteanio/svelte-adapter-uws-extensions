@@ -99,7 +99,7 @@ const GAP_SOURCE = 'redis-sharded-pubsub';
 
 /**
  * @typedef {Object} ShardedBusOptions
- * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
+ * @property {import('#adapter/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the active adapter's production contract.
  * @property {string} [channelPrefix='uws:sharded:'] - Prefix for sharded pub/sub channels.
  * @property {(topic: string) => string} [shardKey] - Map a topic to a shard label. The channel name is `channelPrefix + shardKey(topic)`. Default: identity (one channel per topic).
  * @property {{ subscribersOf(topic: string): number }} [subscribersAggregator] - Optional aggregator (typically from `redis/publish-rate`) wired with this bus's `localSubjects` as its `subjects` source. When present, `bus.subscribers(topic)` returns the cluster-wide count. When absent, `bus.subscribers(topic)` returns the local count only.
@@ -107,8 +107,8 @@ const GAP_SOURCE = 'redis-sharded-pubsub';
 
 /**
  * @typedef {Object} ShardedBus
- * @property {(platform: import('svelte-adapter-uws').Platform) => import('svelte-adapter-uws').Platform} wrap
- * @property {(platform: import('svelte-adapter-uws').Platform) => Promise<void>} activate
+ * @property {(platform: import('#adapter').Platform) => import('#adapter').Platform} wrap
+ * @property {(platform: import('#adapter').Platform) => Promise<void>} activate
  * @property {() => Promise<void>} deactivate
  * @property {(topic: string) => Promise<void>} follow
  * @property {(topic: string) => Promise<void>} unfollow
@@ -308,7 +308,7 @@ export function createShardedBus(client, options = {}) {
 	let activation = null;
 	/** @type {{ cancelled: boolean, cancel: () => void } | null} */
 	let attempt = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	// Whether activePlatform has a tracing provider, read once at activate.
 	let activeTracing = false;
@@ -2059,7 +2059,7 @@ export function createShardedBus(client, options = {}) {
 	 * `ws.subscribe` bypass) are not enumerated; they will not propagate
 	 * cluster-wide via this path.
 	 *
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 * @returns {Array<{topic: string, count: number}>}
 	 */
 	function localSubjects(platform) {

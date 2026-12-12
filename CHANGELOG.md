@@ -114,6 +114,7 @@ links to individual options and examples.
 
 ### Changed
 
+- Install one of `svelte-adapter-uws`, `svelte-adapter-ws` or `svelte-adapter-bunserve` alongside extensions. Each is an optional peer. If several are installed, set `SVELTE_REALTIME_ADAPTER` to the active package name at build and startup. Redis publish callbacks now preserve committed deliveries with ws and Bunserve.
 - Maintainers can publish from `dev` with `npm publish` after testing. Release tags verify package contents and run the suite without publishing.
 - The adapter peer range now accepts compatible 0.6 releases from `0.6.0-next.98` and excludes 0.7 and later. You can run the tests against a newer compatible adapter without changing the development pin.
 

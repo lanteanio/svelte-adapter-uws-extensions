@@ -48,7 +48,7 @@ import { defineOptions, option, timerCeiling } from '../shared/options.js';
 
 /**
  * @typedef {Object} PublishRateAggregatorOptions
- * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
+ * @property {import('#adapter/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the active adapter's production contract.
  * @property {string} [channel='uws:pressure:rates'] - Redis pub/sub channel for slice broadcasts.
  * @property {number} [publishInterval=5000] - How often this instance broadcasts its slice (ms).
  * @property {number} [staleAfter=12000] - Drop a remote instance's slice from the merge if no fresher one arrives within this window (ms). Should be at least 2x `publishInterval` to tolerate a missed beat.

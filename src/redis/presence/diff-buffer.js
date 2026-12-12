@@ -55,7 +55,7 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 	const pendingDiffs = new Map();
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let diffFlushTimer = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let diffFlushPlatform = null;
 
 	function armDiffFlush(platform) {
@@ -92,7 +92,7 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 	 * @param {string} topic
 	 * @param {string} key
 	 * @param {Record<string, any>} changed - durable + transient changed fields
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 */
 	function bufferUpdate(topic, key, changed, platform) {
 		let entries = pendingDiffs.get(topic);

@@ -59,7 +59,7 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusOptions
- * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
+ * @property {import('#adapter/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the active adapter's production contract.
  * @property {string} [channel='uws:pubsub'] - Redis channel name for pub/sub messages
  * @property {string | null | false} [systemChannel='__realtime'] - Topic used for auto-emitted `degraded` / `recovered` events on the local platform. Set to `null` or `false` to disable auto-emission.
  * @property {() => void} [onDegraded] - Called once when the breaker leaves the healthy state. Requires a `breaker` to be passed.
@@ -70,7 +70,7 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusHooks
- * @property {(ws: import('svelte-adapter-uws').WS, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>} open -
+ * @property {(ws: import('#adapter').WS, ctx: { platform: import('#adapter').Platform }) => Promise<void>} open -
  *   Drop-in `hooks.ws.open` that subscribes `ws` to the bus's `systemChannel`
  *   (so `degraded` / `recovered` events reach this connection) and activates
  *   the Redis subscriber. Both calls are idempotent: per-connection subscribe
@@ -82,10 +82,10 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBus
- * @property {(platform: import('svelte-adapter-uws').Platform) => import('svelte-adapter-uws').Platform} wrap -
+ * @property {(platform: import('#adapter').Platform) => import('#adapter').Platform} wrap -
  *   Returns a new Platform whose publish() sends to Redis + local.
  *   Use this wrapped platform everywhere you call publish().
- * @property {(platform: import('svelte-adapter-uws').Platform) => Promise<void>} activate -
+ * @property {(platform: import('#adapter').Platform) => Promise<void>} activate -
  *   Start the Redis subscriber. Incoming messages are forwarded to the
  *   original platform.publish(). Call this once at startup (e.g. in your open hook).
  * @property {() => Promise<void>} deactivate -
@@ -225,7 +225,7 @@ export function createPubSubBus(client, options = {}) {
 	/** @type {{ cancelled: boolean, cancel: () => void } | null} */
 	let attempt = null;
 
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	let platformActivationFailing = false;
 	// Whether activePlatform has a tracing provider, read once at activate.

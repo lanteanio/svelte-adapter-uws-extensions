@@ -35,7 +35,7 @@ import { defineOptions, option } from '../shared/options.js';
 
 /**
  * @typedef {Object} NotifyBridgeOptions
- * @property {import('svelte-adapter-uws/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the production uWS contract.
+ * @property {import('#adapter/platform-contract').PlatformContract} [platformContract] - The receiving adapter's worker capabilities. Defaults to the active adapter's production contract.
  * @property {string} channel - Postgres LISTEN channel name (1 to 63 ASCII identifier bytes, required)
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
@@ -57,7 +57,7 @@ import { defineOptions, option } from '../shared/options.js';
 
 /**
  * @typedef {Object} NotifyBridge
- * @property {(platform: import('svelte-adapter-uws').Platform) => Promise<void>} activate -
+ * @property {(platform: import('#adapter').Platform) => Promise<void>} activate -
  *   Start listening. Forwards notifications to platform.publish(). Rejects with
  *   code `PG_NOTIFY_SESSION_UNSTABLE` when the session does not stay attached
  *   to one backend (a transaction- or statement-pooling proxy).
@@ -214,7 +214,7 @@ export function createNotifyBridge(client, options) {
 	let deactivating = null;
 	let unsubscribeShutdown = null;
 	const closing = new Set();
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	// Whether activePlatform has a tracing provider, read once at activate.
 	let activeTracing = false;

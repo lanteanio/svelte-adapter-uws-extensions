@@ -61,8 +61,9 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/errors.js';
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
-import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
-import { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } from 'svelte-adapter-uws/subscriptions';
+import { adapterModule } from '../shared/adapter.js';
+const { createCursorWireCodec } = await adapterModule('plugins/cursor');
+const { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions');
 import { ERASE_FIELD, parseSnapshot, readSnapshot } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { createRenewals } from './cursor/renewals.js';
@@ -152,12 +153,12 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
 
 /**
  * @typedef {Object} RedisCursorTracker
- * @property {(ws: any, topic: string, platform: import('svelte-adapter-uws').Platform) => Promise<void>} attach
- * @property {(ws: any, topic: string, platform?: import('svelte-adapter-uws').Platform) => void} detach
- * @property {(ws: any, topic: string, data: any, platform: import('svelte-adapter-uws').Platform) => void} update
+ * @property {(ws: any, topic: string, platform: import('#adapter').Platform) => Promise<void>} attach
+ * @property {(ws: any, topic: string, platform?: import('#adapter').Platform) => void} detach
+ * @property {(ws: any, topic: string, data: any, platform: import('#adapter').Platform) => void} update
  * @property {(ws: any, topic: string, rect: any) => void} viewport - Record a subscriber's viewport rect for a topic (viewport culling)
  * @property {(ws: any, topic: string) => ({ x: number, y: number, w: number, h: number, zoom: number } | null)} viewportFor - The subscriber's last reported viewport rect for a topic, or null
- * @property {(ws: any, platform: import('svelte-adapter-uws').Platform, topic?: string) => Promise<void>} remove
+ * @property {(ws: any, platform: import('#adapter').Platform, topic?: string) => Promise<void>} remove
  * @property {(topic: string) => Promise<CursorEntry[]>} list
  * @property {() => Promise<void>} clear
  * @property {() => void} destroy - Stop the Redis subscriber
@@ -313,7 +314,7 @@ export function createCursor(client, options = {}) {
 	 * @param {string} fullTopic
 	 * @param {string} event
 	 * @param {any} data
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 */
 	function emit(fullTopic, event, data, platform) {
 		if (wireCodec && typeof platform.publishWire === 'function') {
@@ -329,7 +330,7 @@ export function createCursor(client, options = {}) {
 	 * @param {string} fullTopic
 	 * @param {string} event
 	 * @param {any} data
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 */
 	function emitTo(ws, fullTopic, event, data, platform) {
 		if (wireCodec && typeof platform.sendWire === 'function') {

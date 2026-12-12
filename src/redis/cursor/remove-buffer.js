@@ -18,7 +18,7 @@ const REMOVE_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false
 
 /**
  * @typedef {Object} RemoveBuffer
- * @property {(topic: string, key: string, platform: import('svelte-adapter-uws').Platform) => void} queueRemove
+ * @property {(topic: string, key: string, platform: import('#adapter').Platform) => void} queueRemove
  * @property {(topic: string, key: string) => void} cancelRemove - A rejoin supersedes the pending removal.
  * @property {() => void} clear - Cancel any pending flush and drop all buffered removes (teardown).
  */
@@ -53,7 +53,7 @@ export function createRemoveBuffer() {
 	const pendingRemoves = new Map();
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let removeFlushTimer = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let removeFlushPlatform = null;
 
 	function queueRemove(topic, key, platform) {

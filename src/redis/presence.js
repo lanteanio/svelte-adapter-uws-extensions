@@ -72,7 +72,8 @@ import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
-import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
+import { adapterModule } from '../shared/adapter.js';
+const { createPresenceWireCodec } = await adapterModule('plugins/presence');
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
@@ -160,16 +161,16 @@ export { WsClosedError };
 
 /**
  * @typedef {Object} RedisPresenceTracker
- * @property {(ws: any, topic: string, platform: import('svelte-adapter-uws').Platform) => Promise<void>} join
- * @property {(ws: any, platform: import('svelte-adapter-uws').Platform, topic?: string) => Promise<void>} leave
- * @property {(ws: any, topic: string, platform: import('svelte-adapter-uws').Platform) => Promise<void>} sync
- * @property {(ws: any, topic: string, fields: Record<string, any>, platform: import('svelte-adapter-uws').Platform) => Promise<void>} update
+ * @property {(ws: any, topic: string, platform: import('#adapter').Platform) => Promise<void>} join
+ * @property {(ws: any, platform: import('#adapter').Platform, topic?: string) => Promise<void>} leave
+ * @property {(ws: any, topic: string, platform: import('#adapter').Platform) => Promise<void>} sync
+ * @property {(ws: any, topic: string, fields: Record<string, any>, platform: import('#adapter').Platform) => Promise<void>} update
  * @property {(topic: string) => Promise<Array<Record<string, any>>>} list
  * @property {(topic: string) => Promise<number>} count
  * @property {() => PresenceMetricsSnapshot} metrics
  * @property {() => Promise<void>} clear
  * @property {() => void} destroy - Stop heartbeat and subscriber
- * @property {{ subscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, unsubscribe: (ws: any, topic: string, ctx: { platform: import('svelte-adapter-uws').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('svelte-adapter-uws').Platform, code?: number, leave?: boolean, recovery?: boolean }) => Promise<void> }} hooks
+ * @property {{ subscribe: (ws: any, topic: string, ctx: { platform: import('#adapter').Platform }) => Promise<void>, unsubscribe: (ws: any, topic: string, ctx: { platform: import('#adapter').Platform }) => Promise<void>, close: (ws: any, ctx: { platform: import('#adapter').Platform, code?: number, leave?: boolean, recovery?: boolean }) => Promise<void> }} hooks
  */
 
 const validateOptions = defineOptions({

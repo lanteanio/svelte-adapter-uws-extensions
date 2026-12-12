@@ -17,7 +17,8 @@
 import { randomBytes } from '../../shared/runtime.js';
 import { isSensitiveFieldName, isStructurallyUnsafeFieldName } from '../../shared/sensitive-names.js';
 import { hashFieldTTLSupport } from '../../shared/redis-version.js';
-import { createPresenceWireCodec } from 'svelte-adapter-uws/plugins/presence';
+import { adapterModule } from '../../shared/adapter.js';
+const { createPresenceWireCodec } = await adapterModule('plugins/presence');
 import { makeKeys } from './keys.js';
 import { parseEntries, makePublicData, makeDefaultPresenceSelect } from './data.js';
 import { createFieldNameRule, createReservedFieldWarner } from './field-policy.js';
@@ -108,7 +109,7 @@ export function createPresenceState(client, options = {}) {
 	 * @param {string} fullTopic
 	 * @param {string} event
 	 * @param {any} data
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 * @param {{ relay?: boolean }} [opts]
 	 */
 	function emit(fullTopic, event, data, platform, opts) {
@@ -126,7 +127,7 @@ export function createPresenceState(client, options = {}) {
 	 * @param {string} fullTopic
 	 * @param {string} event
 	 * @param {any} data
-	 * @param {import('svelte-adapter-uws').Platform} platform
+	 * @param {import('#adapter').Platform} platform
 	 */
 	function emitTo(ws, fullTopic, event, data, platform) {
 		if (wireCodec && typeof platform.sendWire === 'function') {

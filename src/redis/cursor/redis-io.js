@@ -124,7 +124,7 @@ export function createRedisIo({
 
 	/** @type {import('ioredis').Redis | null} */
 	let subscriber = null;
-	/** @type {import('svelte-adapter-uws').Platform | null} */
+	/** @type {import('#adapter').Platform | null} */
 	let activePlatform = null;
 	let subscriberReady = null;
 	/** Pending subscription relays in send order, with a bound on retained UTF-8 bytes. */

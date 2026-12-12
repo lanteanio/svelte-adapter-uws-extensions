@@ -4,7 +4,7 @@ import type {
 	DiagnosticRecord,
 	OperationalEventSink,
 	TelemetryLevel
-} from 'svelte-adapter-uws/observability';
+} from '#adapter/observability';
 
 export type { DataClass, DiagnosticInput, DiagnosticRecord, OperationalEventSink, TelemetryLevel };
 
