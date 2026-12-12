@@ -1604,15 +1604,16 @@ export function createShardedBus(client, options = {}) {
 			if (attempt === self) attempt = null;
 			throw err;
 		}
-		const failed = (err, thrown = err) => {
-			b?.failure(err);
+		const failed = (err, localRefusal = false) => {
+			if (localRefusal) release();
+			else b?.failure(err);
 			if (self.cancelled) throw deactivatedError();
 			activationFailed = true;
 			attempt = null;
 			activePlatform = null;
 			activeTracing = false;
 			clearIncomingContext = null;
-			throw thrown;
+			throw err;
 		};
 		let info;
 		try {
@@ -1626,10 +1627,10 @@ export function createShardedBus(client, options = {}) {
 		}
 		const major = parseRedisVersion(info);
 		if (major === null) {
-			failed(operationError('SHARDED_REDIS_VERSION_INVALID', 'could not parse Redis version'), operationError('SHARDED_REDIS_VERSION_INVALID', 'sharded bus: could not parse Redis version from INFO server'));
+			failed(operationError('SHARDED_REDIS_VERSION_INVALID', 'sharded bus: could not parse Redis version from INFO server'), true);
 		}
 		if (major < 7) {
-			failed(operationError('SHARDED_REDIS_VERSION_UNSUPPORTED', `Redis ${major} too old`), operationError('SHARDED_REDIS_VERSION_UNSUPPORTED', `sharded bus: requires Redis 7 or newer (server reports ${major}). Use createPubSubBus for older servers.`));
+			failed(operationError('SHARDED_REDIS_VERSION_UNSUPPORTED', `sharded bus: requires Redis 7 or newer (server reports ${major}). Use createPubSubBus for older servers.`), true);
 		}
 		if (self.cancelled) {
 			b?.success();

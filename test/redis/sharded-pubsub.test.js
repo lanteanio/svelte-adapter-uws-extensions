@@ -884,6 +884,28 @@ describe('redis sharded bus', () => {
 	});
 
 	describe('breaker accounting', () => {
+		it.each(['# Server\nredis_version:6.2.7\n', 'missing version'])('returns the activation probe on a local version refusal %j', async info => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+			const bus = createShardedBus(client, { breaker });
+			try {
+				breaker.failure(new Error('offline'));
+				vi.advanceTimersByTime(100);
+				client.redis._info = info;
+				for (let i = 0; i < 5; i++) {
+					await expect(bus.activate(platform)).rejects.toThrow(/Redis 7|parse Redis version/);
+					expect(breaker.state).toBe('probing');
+				}
+				client.redis._info = '# Server\nredis_version:7.4.0\n';
+				await bus.activate(platform);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				await bus.deactivate();
+				breaker.destroy();
+				vi.useRealTimers();
+			}
+		});
+
 		it('records breaker failure when activate INFO query throws', async () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 5 });
 			client.redis.info = async () => { throw new Error('connection lost'); };

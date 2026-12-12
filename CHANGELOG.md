@@ -41,6 +41,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
 - Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
