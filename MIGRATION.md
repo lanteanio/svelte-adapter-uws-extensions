@@ -305,6 +305,17 @@ upgrade. The ecosystem packages move together (see the version table in the
 README).
 <!-- compatibility-migration-action:end -->
 
+### PostgreSQL client options require a connection source
+
+**Symptom.** TypeScript rejects `createPgClient({})` and interfaces that extend
+`PgClientOptions`. The client needs a connection string or an existing pool
+at runtime, and its options now express those alternatives as a union.
+
+**Action.** Supply `connectionString`, `pool` or both. To add application fields,
+replace `interface AppOptions extends PgClientOptions { label: string }` with
+`type AppOptions = PgClientOptions & { label: string }`. Keep application
+fields separate when passing the options to the factory.
+
 ### PostgreSQL custom table names are limited to 42 bytes
 
 **Symptom.** A PostgreSQL store factory rejects a custom `table` name longer
