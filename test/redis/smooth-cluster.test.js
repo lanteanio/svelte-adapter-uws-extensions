@@ -450,13 +450,16 @@ describe('createSmoothCluster ownership lease', () => {
 	it('guarantees 98% of leaseMs and the whole of a small one', async () => {
 		const c = createSmoothCluster(client, { leaseMs: 1000 });
 		const d = createSmoothCluster(client, { leaseMs: 40 });
+		// Read both stored TTLs at the instant of the grants.
+		setRuntimeEnv({ clock: { wallEpoch: () => 1000, monotonic: () => 0 } });
 		try {
 			expect((await c.acquireOwner('__smooth:room:c')).leaseMs).toBe(980);
 			expect((await d.acquireOwner('__smooth:room:d')).leaseMs).toBe(40);
 			const ttl = await client.redis.pttl(client.key('smooth:lease:{__smooth:room:c}'));
-			expect(ttl).toBeGreaterThan(980);
-			expect(ttl).toBeLessThanOrEqual(1000);
+			expect(ttl).toBe(1000);
+			expect(await client.redis.pttl(client.key('smooth:lease:{__smooth:room:d}'))).toBe(40);
 		} finally {
+			resetRuntimeEnv();
 			c.destroy();
 			d.destroy();
 		}
