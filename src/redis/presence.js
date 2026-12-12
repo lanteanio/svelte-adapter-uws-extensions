@@ -60,7 +60,7 @@ import {
 	clearIntervalTimer
 } from '../shared/runtime.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
@@ -2102,9 +2102,9 @@ export function createPresence(client, options = {}) {
 			let keys;
 			try {
 				keys = await withBreaker(b, async () => {
-					const pendingKeys = await scanKeys(redis, pendingPrefix + '*}');
-					const scanned = await scanKeys(redis, prefix + '*' + suffix);
-					const leaseScanKeys = await scanKeys(redis, leasePrefix + '*' + suffix);
+					const pendingKeys = await scanKeys(redis, escapeScanLiteral(pendingPrefix) + '*}');
+					const scanned = await scanKeys(redis, escapeScanLiteral(prefix) + '*' + escapeScanLiteral(suffix));
+					const leaseScanKeys = await scanKeys(redis, escapeScanLiteral(leasePrefix) + '*' + escapeScanLiteral(suffix));
 					const seen = new Set(scanned);
 					for (const lk of leaseScanKeys) {
 						if (!lk.startsWith(leasePrefix) || !lk.endsWith(suffix)) continue;
@@ -2178,7 +2178,7 @@ export function createPresence(client, options = {}) {
 		},
 
 		async clear() {
-			await withBreaker(b, () => scanAndUnlink(redis, client.key('presence:*')));
+			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
 
 			for (const [ws, connTopics] of wsTopics) {
 				for (const topic of connTopics.keys()) {

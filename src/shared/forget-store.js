@@ -194,19 +194,6 @@ async function mapBounded(items, limit, fn) {
 }
 
 /**
- * An ioredis `keyPrefix` applies transparently to command keys but NOT to a
- * SCAN MATCH pattern, and scanned keys come back raw (prefix included). Scan
- * with the prefix prepended and strip it from each hit, so the stripped key
- * round-trips through prefixed commands correctly.
- * @param {any} redis
- * @returns {string}
- */
-function clientKeyPrefix(redis) {
-	const p = redis && redis.options && redis.options.keyPrefix;
-	return typeof p === 'string' ? p : '';
-}
-
-/**
  * Enumerate the realtime cluster keys under `keyPrefix` (cluster-aware: one
  * SCAN per master) and return `{ key, topic, cursor }` entries for the topics
  * inside the tenant scope, with `key` ready for prefixed command use. With
@@ -219,14 +206,11 @@ function clientKeyPrefix(redis) {
  * @returns {Promise<Array<{ key: string, topic: string, cursor: boolean }>>}
  */
 async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
-	const raw = clientKeyPrefix(redis);
-	const physical = raw + keyPrefix;
-	const found = await scanKeys(redis, escapeScanLiteral(physical) + '*');
+	const found = await scanKeys(redis, escapeScanLiteral(keyPrefix) + '*');
 	const out = [];
-	for (const rawKey of found) {
-		if (!rawKey.startsWith(physical)) throw new Error('forget-store: unexpected Redis key outside the room prefix');
-		const key = rawKey.slice(raw.length);
-		let topic = rawKey.slice(physical.length);
+	for (const key of found) {
+		if (!key.startsWith(keyPrefix)) throw new Error('forget-store: unexpected Redis key outside the room prefix');
+		let topic = key.slice(keyPrefix.length);
 		const cursor = controlPrefix !== undefined && topic.startsWith(controlPrefix);
 		if (cursor) topic = topic.slice(controlPrefix.length);
 		if (topicInTenant(tenantId, topic)) out.push({ key, topic, cursor });

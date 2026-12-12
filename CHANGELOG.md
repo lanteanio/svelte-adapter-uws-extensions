@@ -65,6 +65,7 @@ links to individual options and examples.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
+- Redis rate limit, presence and cursor clears treat application and driver prefixes literally. Presence, cursor and room erasure now find stored keys under those prefixes even when they contain glob characters.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.

@@ -33,7 +33,7 @@
  */
 
 import { needsClusterTag } from '../shared/cluster.js';
-import { scanAndUnlink } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { monotonicNow, randomBytes } from '../shared/runtime.js';
@@ -753,9 +753,8 @@ export function createCompositeRateLimit(client, options) {
 			if (tenantId != null && /[*?[\]\\]/.test(tenantId)) {
 				throw new Error('redis composite ratelimit: clear tenant id must not contain glob metacharacters (* ? [ ] \\)');
 			}
-			const pattern = tenantId != null
-				? client.key(SCRIPT_VERSION + ':ratelimitc:' + tag.replace(/[\\*?\[\]]/g, '\\$&') + ':*')
-				: client.key(SCRIPT_VERSION + ':ratelimitc:*');
+			const prefix = SCRIPT_VERSION + ':ratelimitc:' + (tenantId != null ? tag + ':' : '');
+			const pattern = escapeScanLiteral(client.key(prefix)) + '*';
 			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		},
 

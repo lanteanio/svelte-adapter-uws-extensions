@@ -54,7 +54,7 @@ import {
 } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { READ_REDIS_NOW } from '../shared/scripts.js';
-import { scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
 import { MAX_CURSOR_WS, MAX_CURSOR_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
@@ -1795,7 +1795,7 @@ export function createCursor(client, options = {}) {
 			let incomplete = false;
 			const prefix = client.key('cursor:{');
 			let keys = [];
-			try { keys = await scanKeys(redis, hashKey('*')); }
+			try { keys = await scanKeys(redis, escapeScanLiteral(prefix) + '*}'); }
 			catch { inputDropped('scan_failed', 'erase'); incomplete = true; }
 			for (const fullKey of keys) {
 				if (!fullKey.startsWith(prefix) || !fullKey.endsWith('}')) continue;
@@ -1834,7 +1834,7 @@ export function createCursor(client, options = {}) {
 			guardBreaker(b);
 			clearing++;
 			try {
-				await scanAndUnlink(redis, client.key('cursor:*'));
+				await scanAndUnlink(redis, escapeScanLiteral(client.key('cursor:')) + '*');
 				b?.success();
 			} catch (err) {
 				b?.failure(err);

@@ -1,0 +1,69 @@
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createPresence } from '../../../src/redis/presence.js';
+import { createCursor } from '../../../src/redis/cursor.js';
+import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
+import { createForgetStore } from '../../../src/shared/forget-store.js';
+import { mockWs } from '../../helpers/mock-ws.js';
+import { mockPlatform } from '../../helpers/mock-platform.js';
+
+const root = 'int-scan-literal:';
+const driver = root + 'db[1]?\\*:';
+const app = 'tenant*:';
+let client, raw;
+beforeAll(async () => {
+	raw = createBackendClient({ keyPrefix: root });
+	client = createBackendClient({ keyPrefix: app, options: { keyPrefix: driver } });
+	await resetBackendKeys(raw);
+});
+afterAll(async () => {
+	try { await resetBackendKeys(raw); }
+	finally { await Promise.all([client.quit(), raw.quit()]); }
+});
+
+it.each([
+	['v2:ratelimit:', () => createRateLimit(client, { points: 2, interval: 1000 })],
+	['v1:ratelimitc:', () => createCompositeRateLimit(client, { dimensions: {
+		ip: { points: 2, interval: 1000, keyBy: 'ip' },
+		socket: { points: 1, interval: 1000, keyBy: 'connection' }
+	} })],
+	['presence:', () => createPresence(client)],
+	['cursor:', () => createCursor(client)]
+])('clears only the literal application and driver namespace for %s', async (namespace, create) => {
+	const instance = create();
+	const key = namespace + 'entry';
+	try {
+		await client.redis.set(client.key(key), 'mine');
+		await raw.redis.set(driver + 'tenantX:' + key, 'sibling');
+		await instance.clear();
+		expect(await client.redis.get(client.key(key))).toBeNull();
+		expect(await raw.redis.get(driver + 'tenantX:' + key)).toBe('sibling');
+	} finally { await instance.destroy?.(); }
+});
+
+it('discovers and erases presence rows through both prefixes', async () => {
+	const tracker = createPresence(client);
+	try {
+		await tracker.join(mockWs({ id: 'alice' }), 'room', mockPlatform());
+		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
+		expect(await tracker.list('room')).toEqual([]);
+	} finally { tracker.destroy(); }
+});
+
+it('discovers a persisted cursor without local movement', async () => {
+	const tracker = createCursor(client);
+	try {
+		const key = client.key('cursor:{room}');
+		await client.redis.hset(key, 'key', JSON.stringify({ user: 'alice', data: { x: 1 }, ts: Date.now() }));
+		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
+		expect(await client.redis.hget(key, 'key')).toBeNull();
+	} finally { tracker.destroy(); }
+});
+
+it('discovers realtime roster keys with a literal driver prefix', async () => {
+	const key = '__live-presence:room';
+	await client.redis.hset(key, 'c:alice', '1', 'd:alice', '{}');
+	const store = createForgetStore({}, { redis: client.redis });
+	expect((await store.purgeUser(null, 'alice')).rowsAffected.presenceRoster).toBe(2);
+	expect(await client.redis.exists(key)).toBe(0);
+});

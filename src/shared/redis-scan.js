@@ -64,7 +64,8 @@ export function scanNodes(redis) {
  * Collect every key matching `pattern` across the keyspace without modifying
  * anything - the read-only counterpart of `scanAndUnlink`. Same cluster-aware
  * enumeration (one SCAN per master). Returns the matched keys in no particular
- * order; on a standalone the order is the server's SCAN order.
+ * order. Both the pattern and returned keys are relative to the driver's
+ * keyPrefix, so the results can be passed directly to Redis commands.
  *
  * @param {import('ioredis').Redis | import('ioredis').Cluster} redis
  * @param {string} pattern
@@ -72,7 +73,10 @@ export function scanNodes(redis) {
  */
 export async function scanKeys(redis, pattern) {
 	const found = [];
-	await scanEach(redis, pattern, (keys) => { found.push(...keys); });
+	const outer = redis.options?.keyPrefix || '';
+	await scanEach(redis, escapeScanLiteral(outer) + pattern, (keys) => {
+		for (const key of keys) found.push(withoutScanPrefix(key, outer));
+	});
 	return found;
 }
 

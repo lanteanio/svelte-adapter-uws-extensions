@@ -13,7 +13,7 @@
 
 import { adapterModule } from '../shared/adapter.js';
 const { attribution } = await adapterModule('connection');
-import { scanAndUnlink } from '../shared/redis-scan.js';
+import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
 import { isPrivateOrLoopbackAddress, isAddressHeaderConfigured } from '../shared/client-ip.js';
@@ -805,8 +805,7 @@ export function createRateLimit(client, options) {
 			// JSON quoting can add backslashes even when the tenant itself has
 			// no glob metacharacters. Escape the entire encoded literal prefix.
 			const prefix = scope === null ? '' : JSON.stringify([scope]).slice(0, -1) + ',';
-			const escaped = prefix.replace(/[\\*?\[\]]/g, '\\$&');
-			const pattern = client.key(bucketPrefix + escaped + '*');
+			const pattern = escapeScanLiteral(client.key(bucketPrefix + prefix)) + '*';
 			await withBreaker(b, () => scanAndUnlink(redis, pattern));
 		},
 
