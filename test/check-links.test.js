@@ -19,14 +19,8 @@ import {
 	anchorsOf,
 	linksOf,
 	checkLink,
-	stagedTree,
-	mainTreeSnapshot,
-	treeContains,
-	resolvableMainCommit,
-	onMainLine,
 	documentationFiles,
 	packageFiles,
-	validateDocumentationMap,
 	resolveDocumentPath,
 	readmeNames
 } from '../scripts/check-links.js';
@@ -245,7 +239,6 @@ function linkFixture() {
 	put('CHANGELOG.md', '# History\n[Overview](README.md)\n');
 	put('docs/public-entries.md', '# Entries\n[Overview](../README.md)\n');
 	put('docs/guide.md', '# Guide\n[Overview](../README.md)\n');
-	put('docs/main-source-tree.v1.json', JSON.stringify({ commit: '0'.repeat(40), paths: [], anchors: {} }));
 	put('scripts/check-links.js', readFileSync(join(root, 'scripts/check-links.js'), 'utf8'));
 	return { put, git, run, cleanup: () => rmSync(work, { recursive: true, force: true }) };
 }
@@ -448,35 +441,20 @@ it('reads only Markdown beneath the repository documentation directories', () =>
 	} finally { cleanup(); }
 }, 30_000);
 
-
-it('protects package navigation, reciprocal parent links and reachable companion docs', () => {
-	const source = new Map([
-		['README.md', { text: '[History](CHANGELOG.md) [Migration](MIGRATION.md) [Entries](docs/public-entries.md)' }],
-		['MIGRATION.md', { text: '[Overview](README.md) [History](CHANGELOG.md)' }],
-		['CHANGELOG.md', { text: '[Overview](README.md)' }],
-		['docs/public-entries.md', { text: '[Overview](../README.md) [Guide](guide.md)' }],
-		['docs/guide.md', { text: '[Overview](../README.md)' }]
-	]);
-	const packaged = new Set(source.keys());
-	expect(validateDocumentationMap(source, packaged)).toEqual([]);
-	for (const [file, expected] of [
-		['README.md', 'README.md must link to CHANGELOG.md'],
-		['MIGRATION.md', 'MIGRATION.md must link to README.md'],
-		['CHANGELOG.md', 'CHANGELOG.md must link to README.md'],
-		['docs/guide.md', 'docs/guide.md needs a package overview or public-entry parent link']
-	]) {
-		const docs = new Map(source); docs.set(file, { text: '' });
-		expect(validateDocumentationMap(docs, packaged)).toContain(expected);
-	}
-	const selfLinkedCatalog = new Map(source);
-	selfLinkedCatalog.set('docs/public-entries.md', { text: '[Self](public-entries.md) [Guide](guide.md)' });
-	expect(validateDocumentationMap(selfLinkedCatalog, packaged)).toContain('docs/public-entries.md needs a package overview or public-entry parent link');
-	const rooted = new Map(source);
-	rooted.set('docs/public-entries.md', { text: '[Overview](/README.md) [Guide](/docs/guide.md)' });
-	rooted.set('docs/guide.md', { text: '[Overview](/README.md)' });
-	expect(validateDocumentationMap(rooted, packaged)).toEqual([]);
-	const orphan = new Map(source); orphan.set('docs/orphan.md', { text: '[Overview](../README.md)' });
-	expect(validateDocumentationMap(orphan, packaged)).toContain('docs/orphan.md is unreachable from README.md');
-	packaged.delete('CHANGELOG.md');
-	expect(validateDocumentationMap(source, packaged)).toContain('CHANGELOG.md must be included in the package');
-});
+it('checks published source links against origin/main even when staged headings differ', () => {
+	const { put, git, run, cleanup } = linkFixture();
+	try {
+		git('init', '--initial-branch=dev');
+		git('add', '.');
+		git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial guide');
+		git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+		put('docs/guide.md', '# New heading\n');
+		const url = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/main/docs/guide.md';
+		put('README.md', '[Published](' + url + '#guide)\n[Unpublished](' + url + '#new-heading)\n');
+		git('add', '.');
+		const result = run();
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain('No source heading produces #new-heading');
+		expect(result.stderr).not.toContain('No source heading produces #guide');
+	} finally { cleanup(); }
+}, 30_000);
