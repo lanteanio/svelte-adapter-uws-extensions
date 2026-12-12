@@ -217,7 +217,7 @@ export function createTopicBroadcast(client, options = {}) {
 	const waitingPublishes = new Set();
 
 	let envelopeOversized = false;
-	function publish(obj, msg = JSON.stringify(obj), deadline = Infinity) {
+	function publish(msg, deadline = Infinity, encodeRequest = null) {
 		if (destroyed) return;
 		if (!validator.acceptRaw(msg)) {
 			if (!envelopeOversized) {
@@ -240,10 +240,11 @@ export function createTopicBroadcast(client, options = {}) {
 		};
 		const send = () => {
 			waitingPublishes.delete(cancel);
-			if (destroyed || settled || monotonicNow() >= deadline) { cancel(); return; }
+			const left = deadline - monotonicNow();
+			if (destroyed || settled || left <= 0) { cancel(); return; }
 			settled = true;
 			try {
-				redis.publish(channel, msg).then(
+				redis.publish(channel, encodeRequest ? encodeRequest(left) : msg).then(
 					() => admittedBreaker(b, release)?.success(),
 					err => admittedBreaker(b, release)?.failure(err)
 				);
@@ -341,7 +342,7 @@ export function createTopicBroadcast(client, options = {}) {
 		}
 		mServed?.inc();
 		// `to: origin` targets the reply at the asking instance.
-		publish({ i: instanceId, k: KIND_REPLY, ref, to: origin, r: replies });
+		publish(JSON.stringify({ i: instanceId, k: KIND_REPLY, ref, to: origin, r: replies }));
 	}
 
 	/** A remote instance answered one of our broadcasts. */
@@ -400,8 +401,11 @@ export function createTopicBroadcast(client, options = {}) {
 			const timeoutMs = positive(opts && opts.timeoutMs, defaultTimeoutMs);
 			validateTimeout('topic-broadcast: timeoutMs', timeoutMs);
 			const ref = randomBytes(12).toString('hex');
-			const request = { i: instanceId, k: KIND_REQUEST, ref, t: topic, e: event, d: data, ms: subscriberBudget(timeoutMs) };
-			const encodedRequest = JSON.stringify(request);
+			// Only the numeric budget can shrink while SUBSCRIBE is pending.
+			// Check the largest envelope now and project user data exactly once.
+			const body = JSON.stringify({ i: instanceId, k: KIND_REQUEST, ref, t: topic, e: event, d: data });
+			const encodeRequest = left => body.slice(0, -1) + ',"ms":' + subscriberBudget(left) + '}';
+			const encodedRequest = encodeRequest(timeoutMs);
 			if (!validator.acceptRaw(encodedRequest)) {
 				throw new RangeError('topic-broadcast: request exceeds maxEnvelopeBytes (' + validator.maxBytes + ')');
 			}
@@ -462,7 +466,7 @@ export function createTopicBroadcast(client, options = {}) {
 			if (overflow) return done;
 
 			pending.set(ref, { collect, finish: () => finish('complete') });
-			cancelPublish = publish(request, encodedRequest, deadline);
+			cancelPublish = publish(encodedRequest, deadline, encodeRequest);
 			// send() waits on the same subscription. An unlisted peer cannot
 			// respond until the publish has been submitted.
 			Promise.all([liveInstances(), subscriberReady]).then(([live]) => {

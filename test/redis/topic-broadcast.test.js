@@ -201,6 +201,30 @@ describe('redis topic-broadcast coordinator', () => {
 			expect(await result).toEqual(['local', 'peer']);
 		});
 
+		it('deducts the subscription delay from the peer budget without re-encoding user data', async () => {
+			const peer = make();
+			peer.onRequest(async (topic, event, data, { timeoutMs }) => {
+				await new Promise(resolve => setTimeout(resolve, timeoutMs));
+				return [data, 'timeout'];
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const duplicate = client.duplicate.bind(client);
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				const subscribe = sub.subscribe.bind(sub);
+				sub.subscribe = async (...channels) => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return subscribe(...channels);
+				};
+				return sub;
+			};
+			const toJSON = vi.fn(() => 'ok');
+			const result = make().broadcast('room', 'ping', { toJSON }, { timeoutMs: 400 });
+			await vi.advanceTimersByTimeAsync(400);
+			expect(await result).toEqual(['ok', 'timeout']);
+			expect(toJSON).toHaveBeenCalledOnce();
+		});
+
 		it('cancels a request waiting on subscribe and releases its breaker probe', async () => {
 			const subscribe = Promise.withResolvers();
 			const duplicate = client.duplicate.bind(client);
