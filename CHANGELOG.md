@@ -65,6 +65,7 @@ links to individual options and examples.
 - The [distributed lock guide](docs/extensions/lock.md#errors) distinguishes direct acquisition timeouts from the error Realtime sends to clients.
 - The bus comparison and functions guide now give the supported Redis and Valkey versions for each feature.
 - PostgreSQL replay reports a full `maxInFlight` limit as a storage rejection. Availability-first delivery can send once without a sequence. A lost write acknowledgement still prevents fallback. The initial topic count no longer takes the last slot away from the first write.
+- The CRDT, smooth and failure handling guides separate relay limits, retry behavior and recovery steps.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.

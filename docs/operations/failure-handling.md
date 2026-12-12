@@ -22,7 +22,32 @@ A relay, snapshot, heartbeat or erasure batch that Redis answers with a refused 
 
 Every subscriber connection a module opens through the client's `duplicate()` restores its own channels after a reconnect instead of leaving that to ioredis. Redis disconnects a client that loses access to a channel it is subscribed to, so an ACL change is itself a reconnect, and the re-subscribe that follows is refused with `NOPERM`; left to ioredis, that refusal is an unhandled rejection, which ends a Node process in the default mode. Here the channels Redis still accepts come back at once, the refusal is reported once per failure streak as `redis.subscriber.resubscribe.failed` with the owning module and a count (never a channel name), and refused channels are retried with a backoff from 1 to 30 seconds while the connection stays up, so restoring the grant restores delivery without waiting for another reconnect. Connections you open yourself with `redis.duplicate()` keep ioredis's own behaviour.
 
-On a Redis Cluster the client's `duplicate()` returns a Cluster, and the module keeps that Cluster (quitting it closes everything), but its subscriptions live on a connection the package opens to one cluster node instead of on ioredis's cluster subscriber, which re-subscribes each kind as one command when it moves to another node and drops a refusal without reporting or retrying it. A classic publish reaches every node, so any node serves; when that connection ends (an ACL change ends it too), or the Cluster refreshes its slot map and no longer lists the node, the subscriptions move to a new connection to a sampled node and are restored there exactly as above. The per-master connections of the sharded bus and of presence keyspace cleanup never reconnect (ioredis gives cluster node connections no retry strategy), so one the master drops is replaced: the sharded bus subscribes its channels again on whichever master owns each slot now, and presence opens a fresh keyspace subscriber. A master that refuses the keyspace subscription is retried with a backoff from 1 to 30 seconds, and each kind of failure is reported once per streak; a keyspace subscriber is dropped only once a refreshed slot map no longer lists its master. A subscriber connection that ends for good, because the client's `retryStrategy` (or a Cluster's `clusterRetryStrategy`) gave up or the connection was closed, is replaced by the pub/sub and sharded buses rather than left silent. The pub/sub bus reports itself inactive and activates again with a fresh connection after 1 second, backing off to 30 seconds while activations fail; the sharded bus opens a fresh subscriber on the same backoff and subscribes every channel it holds there. The end is reported once per streak (`redis.pubsub.subscriber.ended`, `redis.sharded-pubsub.subscriber.ended`, the latter also for a cluster master connection that held channels), and on a bus with a `breaker` the clients get a `recovered` event asking them to refetch once the channels are held again.
+#### Cluster subscriptions
+
+On Redis Cluster, `duplicate()` returns a Cluster. The package keeps it so
+quitting the duplicate closes all its connections. It manages subscriptions
+on individual nodes because ioredis can drop a refused resubscription
+without reporting or retrying it when its cluster subscriber changes nodes.
+
+| Subscriber | Recovery |
+| --- | --- |
+| Classic pub/sub | A publish reaches every node. If the connection ends, including after an ACL change, or a refreshed slot map drops its node, the package samples a new node and restores the channels there. |
+| Sharded pub/sub | Per-master connections have no retry strategy. When one ends, the bus replaces it and subscribes on the current master of each slot. |
+| Presence cleanup | Opens a fresh keyspace subscriber after disconnect. A refused subscription retries with backoff from 1 to 30 seconds. Each failure kind is reported once per streak. The subscriber is retired when a refreshed slot map drops its master. |
+
+#### When a subscriber stops reconnecting
+
+If a connection closes or `retryStrategy` or `clusterRetryStrategy` gives
+up, both buses replace the subscriber. The pub/sub bus becomes inactive
+and tries to activate again after one second. The sharded bus opens a fresh
+subscriber and restores every channel it holds. Both back off to 30 seconds
+on repeated failures.
+
+The bus reports `redis.pubsub.subscriber.ended` or
+`redis.sharded-pubsub.subscriber.ended` once per streak. The latter also
+covers a cluster master connection that held channels. With a `breaker`,
+clients receive a `recovered` event asking them to refetch once the channels
+are held again.
 
 ### Notifying clients of degradation
 
@@ -72,4 +97,31 @@ Both the topic name and the auto-emission are configurable:
 | `onDegraded` | - | Server-side handler invoked once on the healthy -> non-healthy transition |
 | `onRecovered` | - | Server-side handler invoked once on the non-healthy -> healthy transition |
 
-Auto-emission is local-only - Redis is what's degraded, so the event reaches local clients via the underlying platform without attempting a relay. Each instance reports its own breaker state to its own clients. If you need different semantics (cross-instance forwarding, custom payload, filtering by failure type), use `breaker.subscribe(handler)` to register your own listener and emit through whichever channel you prefer. Nothing lost during an outage is replayed. When messages may have been lost, on this instance or, through one relayed request, on others, a `recovered` event carries `recovery: { refetch: true }` so clients reload the affected state; the sharded bus does the same on `__realtime` when it has a breaker. Buses on one platform and topic announce together: one `degraded` when the first of their breakers opens, one `recovered` when the last is healthy, shaped by the most recently activated bus's degradation policy. See [Refetch after lost pub/sub delivery](../redis-outages.md#refetch-after-lost-pubsub-delivery). With or without a breaker, both buses also raise the adapter's `__realtime.gap` event on each application topic whose subscribers may have missed frames: on this instance after its subscriber reconnected (`reason: 'reconnected'`), and on the other instances for the topics whose relay this one could not get to Redis (`reason: 'relay-dropped'`); svelte-realtime streams on those topics load their state again on their own. See [Gap notices after lost pub/sub delivery](../redis-outages.md#gap-notices-after-lost-pubsub-delivery).
+Each worker uses the underlying platform to notify its own clients, so
+notifications work even while Redis is unavailable. For cross-instance
+delivery, custom payloads or failure filtering, register a listener with
+`breaker.subscribe(handler)` and choose the delivery channel.
+
+### Refetching after recovery
+
+Pub/sub does not replay messages lost during an outage. If messages may
+have been lost locally or on other instances, `recovered` carries
+`recovery: { refetch: true }`. The sharded bus with a breaker sends the same
+notice on `__realtime`.
+
+Buses on one platform and topic announce `degraded` when the first breaker
+opens and `recovered` when the last becomes healthy. The most recently
+activated bus supplies the degradation policy. See
+[Refetch after lost pub/sub delivery](../redis-outages.md#refetch-after-lost-pubsub-delivery).
+
+### Topic-level gaps
+
+Both buses also raise `__realtime.gap` on affected application topics,
+even without a breaker. Realtime streams on those topics reload automatically.
+
+| Reason | Where the notice appears |
+| --- | --- |
+| `reason: 'reconnected'` | Locally, after this instance's subscriber reconnects. |
+| `reason: 'relay-dropped'` | On other instances when this worker could not relay their topics to Redis. |
+
+See [Gap notices after lost pub/sub delivery](../redis-outages.md#gap-notices-after-lost-pubsub-delivery).

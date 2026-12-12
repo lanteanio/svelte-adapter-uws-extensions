@@ -44,7 +44,23 @@ export const { subscribe, unsubscribe, close } = bus.hooks;
 // await bus.unfollow('chat:room-7');
 ```
 
-Activate in `init`, which the adapter runs once at startup, so an activation failure fails startup. In the WebSocket `open` hook, the adapter closes every connection with 1011 for as long as activation fails, and the sharded bus does not retry on its own. `bus.hooks` is the recommended subscription path - it tracks per-`ws` subscription state and refcounts so the bus only `SSUBSCRIBE`s on the first follower per channel and `SUNSUBSCRIBE`s on the last one out. The exported `subscribe` and `subscribeBatch` follow a channel and never decide a topic. Both are marked as plugin side effects, so they do not disarm an armed `authorizeWireSubscribe` server-grant gate: with the gate armed, a client subscribe to an application topic the server did not grant is refused before the hook runs, and a `resume` frame is served only for topics the connection holds. The hooks run, and follow the channel, for the topics the server grants with `platform.subscribe`. A wrapper function such as `(ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx)` is app code: the gate steps aside for it, and that function then decides every topic.
+Activate in `init` so an activation failure stops startup. If you activate
+in the WebSocket `open` hook, the adapter closes each connection with 1011
+while activation fails. The sharded bus does not retry startup on its own.
+
+**Subscriptions.** Use `bus.hooks` to track subscriptions per `ws` and
+maintain reference counts. The first follower triggers `SSUBSCRIBE` and
+the last departure triggers `SUNSUBSCRIBE`.
+
+**Authorization.** The exported `subscribe` and `subscribeBatch` follow
+channels as plugin side effects. An armed `authorizeWireSubscribe` gate
+still refuses ungranted topics before the hook runs. A `resume` frame
+covers only held topics. The hooks follow channels granted through
+`platform.subscribe`.
+
+A wrapper such as `(ws, topic, ctx) => bus.hooks.subscribe(ws, topic, ctx)`
+is application code. The gate steps aside, so that function must authorize
+every topic.
 
 ### Bulk follow (`followBatch`, `bus.hooks.subscribeBatch`)
 
@@ -80,7 +96,23 @@ distributed.publishBatched([
 // (one to the 'chat' shard channel, one to 'audit') instead of three.
 ```
 
-Options are the unsharded bus's: compression defaults off, `{ compress: true }` applies to all peers, and `coalesceKey` selects the last value across the whole call before shard splitting or `relay: false` filtering. Use `publishBatched` for bulk operations; `wrapped.batch(messages)` keeps N separate publishes and their individual compression choices. Every shard envelope is serialized and size-checked before any local delivery or Redis publish; an oversized envelope throws `RangeError` atomically and serialization errors propagate. All-local `relay: false` batches bypass the relay cap. The call then reserves relay queue room for all of its shard envelopes at once before delivering locally. It also throws `RangeError`, before any delivery, when the bus's relay queue cannot admit the whole call: when queued work leaves too little of the queue's 8,192 envelopes or 8 MiB for it, or, even on an idle queue, when its envelopes together exceed `max(8 MiB, maxEnvelopeBytes)` or number more than 8,192. The first kind clears once the queue drains; the second repeats on every attempt, so split such a call. Rejections increment `sharded_pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
+Use `publishBatched` for bulk operations. Compression defaults off and
+`{ compress: true }` applies to all peers. `coalesceKey` selects the last
+value across the whole call before shard splitting or `relay: false`
+filtering. `wrapped.batch(messages)` keeps separate publishes and
+individual compression choices.
+
+The bus serializes and checks every shard envelope and reserves room for
+the whole call before local or Redis delivery. Serialization errors
+propagate. A call with only `relay: false` messages bypasses the relay cap.
+
+| Reason for `RangeError` | What to do |
+| --- | --- |
+| A shard envelope exceeds `maxEnvelopeBytes`. | Reduce that envelope's payload. |
+| Queued work leaves too little of the 8192 envelopes or 8 MiB. | Retry after the queue drains. |
+| The call alone exceeds 8192 envelopes or `max(8 MiB, maxEnvelopeBytes)`. | Split the call. Retrying unchanged also fails on an idle queue. |
+
+Rejections increment `sharded_pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
 
 ### Options
 
@@ -104,9 +136,36 @@ Options are the unsharded bus's: compression defaults off, `{ compress: true }` 
 
 If you don't have a concrete cluster + fine-grained-topics use case, `createPubSubBus` is simpler and sufficient.
 
-**Binary wire across the cluster.** Both buses forward the adapter's binary wire methods (`publishWire` / `sendWire` / `registerWireCodec`), so the cluster-backed cursor and presence plugins keep their compact binary frames instead of falling back to JSON. A stateless codec marked `shared: true` (the byte-identical world-snapshot tier, where every binary subscriber gets the same frame) additionally fans out cluster-wide automatically: a shared `publishWire` relays only the logical `{capability, event, data}` as JSON over the bus, and each receiving instance re-derives the codec by capability and runs its own native fan-out locally with its own per-process wire-id - the binary frame never crosses the bus. Register the codec on every instance through the bus-wrapped platform (`bus.wrap(platform).registerWireCodec(codec)`) at activate, so a relay-receiving instance can re-encode; one that registered it only on the bare platform, or not at all, delivers a correct JSON frame instead. On a multi-worker adapter every worker is such an instance. A registered codec whose `encode` throws on a relayed frame, or returns something other than a `Uint8Array`, `null` or `undefined`, does not lose the frame: every subscriber on that instance receives its JSON envelope, the next frame is encoded again, and the failure is reported as `EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED` (`EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED` on the sharded bus) once per codec and failure kind per minute, with the rest of that minute counted in one summary event. Each bus tracks up to 1,024 active codec and failure-kind pairs. Further pairs receive JSON with failure reports dropped until a window opens. With that one registration a `shared: true` codec behaves the same on a single instance, across worker threads, and across a Redis-bus cluster, with no per-codec relay wiring. `publishWireBatch`, `sendWireBatch` and `publishGame` pass straight to the adapter, with the adapter's semantics, and are not relayed over Redis, so other instances do not receive them.
+### Binary wire across the cluster
 
-**Adapter platform contracts.** `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, and `createPublishRateAggregator` validate the worker platform against an explicit capability contract during `activate(platform)` before opening any Redis subscriber or PostgreSQL `LISTEN` connection. Production uWS uses the default `PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract`. For `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT`. For `svelte-adapter-bunserve` or another adapter, pass its declared contract. If a required capability is missing or has the wrong kind, `activate()` rejects with one `PLATFORM_ACTIVATION_FAILED` `TypeError` listing all failures. On the buses, batched, binary-wire, and coalesced receive lanes follow the declared contract instead of per-frame method probes, and relays for undeclared lanes fall back to plain publishes. `wrap()` preserves available methods and provides its own `topic()`, clock, RNG, HLC, `protection`, `closedWsAborts`, and `traceContext` fallbacks (plus `topicEpoch` when a replay tracker is attached before wrapping).
+Both buses forward `publishWire`, `sendWire` and `registerWireCodec`.
+Clustered cursor and presence plugins keep their compact binary frames.
+
+Mark a stateless codec `shared: true` when all binary subscribers receive
+the same frame. A shared `publishWire` sends only `{capability, event, data}`
+as JSON over the bus. Each receiver looks up its codec by capability and
+encodes locally with its own process wire ID.
+
+At activation, call `bus.wrap(platform).registerWireCodec(codec)` on every
+worker. A worker that registered the codec only on the bare platform or
+skipped registration delivers JSON instead.
+
+**Encoding failures.** If `encode` throws or returns anything other than
+`Uint8Array`, `null` or `undefined`, every local subscriber receives JSON.
+The next frame gets another encoding attempt.
+
+The regular bus reports `EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED` and
+the sharded bus reports `EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED`.
+Each reports once per codec and failure kind per minute and summarizes
+the rest. A bus tracks up to 1024 active pairs. Additional pairs still
+receive JSON, with failure reports dropped until a window opens.
+
+`publishWireBatch`, `sendWireBatch` and `publishGame` pass straight to
+the adapter. Redis does not relay them to other instances.
+
+### Adapter platform contracts
+
+`createPubSubBus`, `createShardedBus`, `createNotifyBridge`, and `createPublishRateAggregator` validate the worker platform against an explicit capability contract during `activate(platform)` before opening any Redis subscriber or PostgreSQL `LISTEN` connection. Production uWS uses the default `PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract`. For `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT`. For `svelte-adapter-bunserve` or another adapter, pass its declared contract. If a required capability is missing or has the wrong kind, `activate()` rejects with one `PLATFORM_ACTIVATION_FAILED` `TypeError` listing all failures. On the buses, batched, binary-wire, and coalesced receive lanes follow the declared contract instead of per-frame method probes, and relays for undeclared lanes fall back to plain publishes. `wrap()` preserves available methods and provides its own `topic()`, clock, RNG, HLC, `protection`, `closedWsAborts`, and `traceContext` fallbacks (plus `topicEpoch` when a replay tracker is attached before wrapping).
 
 ### Distributed tracing
 

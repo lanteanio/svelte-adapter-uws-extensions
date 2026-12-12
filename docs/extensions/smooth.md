@@ -12,14 +12,95 @@ import { createSmoothCluster } from 'svelte-adapter-uws-extensions/redis/smooth'
 platform.smooth = createSmoothCluster(redis);   // bus.wrap forwards it; realtime picks it up
 ```
 
-Why it is a single-owner relay (and not a converge-everywhere one like documents): the smooth authority's `apply(state, command)` step is single-writer, order-dependent, and NOT idempotent (it reseeds per command and fires one-shot events), so a naive N-instance fan-out would double-apply and double-fire. The coordinator implements `svelte-realtime`'s `SmoothCluster` contract with `ownershipVersion: 1`. Roll it out to every instance together: a coordinator that predates `ownershipVersion: 1` used other key names, so it neither sees nor respects these leases; stop the old instances before the new ones take traffic. What it does:
+The smooth authority applies commands in order. `apply(state, command)`
+reseeds per command and fires one-shot events, so running it on each
+replica would repeat effects.
 
-- **One owner per topic, numbered by epoch.** Tick ownership is a per-topic Redis lease (`smooth:lease:{<topic>}`, holding `<epoch> <instanceId>`). Each tenure gets an epoch, a decimal string minted in the same Lua call that takes the lease and greater than every earlier epoch of the topic: the larger of the topic's last epoch (`smooth:epoch:{<topic>}`) plus one and the Redis server time in microseconds, so the order holds even when Redis loses the counter (eviction, a restart without persistence, a failover that drops recent writes, as long as the servers' clocks agree to within the time a failover takes). The current holder ticks the topic, renews while it holds live entities and releases when its last local subscriber leaves. A tick already running when the holder stalls can resume after a successor takes over. The two processes can execute application code for the same topic. Redis checks the epoch on relayed output and snapshot writes. Keep external effects in `apply` idempotent if they can run twice. Renew and release name the epoch, so neither ever touches a successor's lease. Pass the held epoch to `acquireOwner(topic, heldEpoch)` to keep the matching live lease without extending it. After local demotion, expiry, forgetting a topic, or hot reload, realtime passes `null` and gets a new epoch even when its old Redis lease is still live. The one-argument form infers the tenure from the coordinator's local deadline. On owner death the lease expires, another instance acquires a fresh authority under a greater epoch, and clients re-sync - the same outcome as a single-instance server restart.
-- **Commands forward; sync correlates.** A non-owner relays a client's command batch to the owner as one envelope (fire-and-forget, intra-batch order preserved). A cold-joining client's sync is a correlation-id request the owner answers with a targeted catalog reply.
-- **Broadcasts fan out, acks target, Redis fences relayed owner output.** The owner publishes each update, event and removal once. Upgraded peers receive acknowledgements and sync replies through their own inbox. The coordinator uses the legacy channel for older recipients. See the [smooth channel rollout](../../MIGRATION.md#smooth-room-and-inbox-channels) for per-room routing with `roomTopics` and Redis 7+ shard routing with `shardedRooms`. Broadcasts, acks, sync replies and snapshot writes run as one Lua call that checks the live lease's epoch and instance when Redis executes it, so an owner that stalled past its lease, or whose writes waited in the ioredis offline queue through a disconnect, cannot publish stale output through Redis. A paused local tick can still resume after a handoff. The lease does not fence local side effects. A cell topic (`__smoothcell:<name>#<cell>`) uses the lease of `__smooth:<name>`, so base and cell frames share one epoch, key slot and ordered stream. Every owner frame carries its epoch and a per-topic sequence, so a receiving instance also drops frames from a replaced tenure and redelivered or regressing ones (author-exclusion alone is insufficient across instances). A topic has one script call in flight at a time, carrying every frame queued since the previous one (up to 1024 frames or 512 KiB), so a call that ioredis resends after a failover cannot be overtaken. While a call is stalled a topic queues at most 64 calls behind it and then drops the oldest, reported as [`EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG`](../errors.md#extensions-err-smooth-relay-backlog).
+The coordinator implements Realtime's `SmoothCluster` contract with
+`ownershipVersion: 1`. Earlier coordinators use different keys and cannot
+see the current leases. Stop every old instance before new ones take traffic.
+
+## Ownership and epochs
+
+Each topic has one Redis lease at `smooth:lease:{<topic>}` holding
+`<epoch> <instanceId>`. The Lua call that grants it assigns a decimal-string
+epoch. It takes the larger of the last epoch (`smooth:epoch:{<topic>}`)
+plus one and Redis time in microseconds.
+
+The clock helps preserve ordering if Redis loses the counter through
+eviction, restart without persistence or failover. After failover this
+depends on clock differences being smaller than the time failover takes.
+
+The owner ticks the topic, renews while it holds live entities and releases
+when its last local subscriber leaves. Renewal and release require the
+matching epoch. When the owner dies, its lease expires. A successor acquires
+a new epoch and clients resynchronize.
+
+| Acquisition | Result |
+| --- | --- |
+| `acquireOwner(topic, heldEpoch)` | Keep a matching live lease without extending it. |
+| `acquireOwner(topic, null)` | Request a fresh epoch even if the caller's prior lease is still live. Realtime uses this after demotion, expiry, forgetting a topic or hot reload. |
+| `acquireOwner(topic)` | Infer ownership from the coordinator's local deadline. |
+
+A stalled tick can resume after another worker takes over. Redis checks
+epochs for relayed output and snapshot writes. Both processes can still
+execute local application code. Keep external effects in `apply` idempotent.
+
+## Routing commands and replies
+
+A non-owner forwards a client's command batch to the owner in one envelope without waiting
+for a reply. This preserves order within the batch. A joining client's
+sync request carries a correlation ID for the owner's targeted catalog reply.
+
+The owner publishes each update, event and removal once. Upgraded peers
+receive acknowledgements and sync replies through their own inbox. The
+coordinator uses the legacy channel for older recipients. See the
+[smooth channel rollout](../../MIGRATION.md#smooth-room-and-inbox-channels)
+for per-room routing with `roomTopics` and Redis 7+ shard routing with
+`shardedRooms`.
+
+### Ordering and backlog
+
+For broadcasts, acknowledgements, sync replies and snapshot writes, a
+single Lua call checks the lease epoch and instance at execution time.
+This rejects stale output even when an owner stalls or ioredis queues
+a write through a disconnect.
+
+A cell topic (`__smoothcell:<name>#<cell>`) uses the lease of
+`__smooth:<name>`. Base and cell frames share one epoch, key slot and
+ordered stream. Receivers use the epoch and per-topic sequence on each
+owner frame to drop duplicates, older frames and output from replaced owners.
+
+| Per-topic limit | Behavior |
+| --- | --- |
+| One script call in flight | A resend after failover cannot be overtaken. |
+| 1024 frames or 512 KiB per call | A call carries queued frames since the previous call up to these limits. |
+| 64 calls waiting behind a stalled call | Further arrivals drop the oldest queued call and report [`EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG`](../errors.md#extensions-err-smooth-relay-backlog). |
 
 > **Trust model (read this before a shared-Redis deployment):** the relay channel carries **entity state and client commands in cleartext** between trusted instances - the same trust boundary the pub/sub bus and the cursor / presence / document relays already assume. A forwarded command is enqueued without re-running the per-topic guard (the forwarding peer authorized its client's command first), so anyone who can publish forged frames can drive an authority; anyone who can subscribe can read entity state, and a forged sync request pulls a topic's catalog on demand. The coordinator hardens the channel with a pre-parse size cap and an envelope-shape check and namespaces it under your key prefix, but it cannot make a shared Redis private. **Run the relay on a Redis you control** (dedicated instance, ACL, or network isolation) - exactly as you would for any bus carrying application data.
 
-Options: `leaseMs` (per-topic ownership-lease TTL, default 10000ms; a grant guarantees the caller 98% of it, the rest absorbs clock rate differences between Redis and the instance; the realtime layer renews at most every three seconds or a third of the grant while it holds live entities), `maxEnvelopeBytes` (relay size cap, default 1 MB), `snapshotTtlMs` (warm-handoff snapshot TTL, default 3x `leaseMs`), `breaker`, `onError`. The realtime layer detects `platform.smooth` and routes through it automatically. An older `svelte-realtime` that calls it without epochs gets every such call refused, reported once as [`EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`](../errors.md#extensions-err-smooth-epoch-missing). The acquire script calls `TIME`, so a Redis ACL user needs `+time` besides script permission and the `smooth:*` keys; a failing acquire or renew is reported once per failure streak as [`EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`](../errors.md#extensions-err-smooth-lease-failed). Redis replicates asynchronously: a failover can lose a lease Redis had just granted, and another instance can then take the topic while the first still holds it for up to one renewal interval (at most three seconds). Its relays are refused by the new primary, but its own local clients see its frames until its next renewal fails.
+## Options
 
-**Warm handoff (opt-in).** `createSmoothCluster` also exposes `writeSnapshot(topic, catalog, epoch)` / `readSnapshot(topic)`, the persistence behind `svelte-realtime`'s `live.smooth({ snapshot: true })`. With the opt-in on, the topic owner debounce-writes its catalog to `smooth:snap:{<topic>}` while it ticks, and the instance that takes over after the owner dies reads it on acquire and resumes each entity from its last state instead of resetting to `initial`. A write lands only while the tenure its epoch names holds the lease, so a replaced owner cannot overwrite its successor's state. Best-effort (breaker-guarded) and self-expiring via `snapshotTtlMs` - a live owner's snapshot never lapses because each write refreshes the TTL, and a dead topic's clears itself. Off unless the realtime layer enables it; the default `live.smooth` path never calls these.
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `leaseMs` | `10000` | Per-topic lease duration in milliseconds. A full grant reserves about 2% for clock rate differences. |
+| `maxEnvelopeBytes` | `1048576` | Maximum relay message size. |
+| `snapshotTtlMs` | `3 * leaseMs` | Warm handoff snapshot lifetime in milliseconds. |
+| `breaker` and `onError` | Optional | Circuit breaker and error callback. |
+
+Realtime detects `platform.smooth` automatically. The coordinator refuses
+calls without epochs and reports [`EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING`](../errors.md#extensions-err-smooth-epoch-missing)
+once. Grant `+time` alongside scripting and `smooth:*` access because
+acquisition calls `TIME`. Failed acquisition or renewal reports
+[`EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`](../errors.md#extensions-err-smooth-lease-failed)
+once per failure streak.
+
+**Failover.** Realtime renews a live owner's lease within a third of its
+grant or three seconds, whichever comes first. Redis replicates
+asynchronously, so failover can lose a recent grant and allow another
+owner. The new primary refuses the first owner's relays. Its local clients
+can still see frames until the next renewal fails.
+
+## Warm handoff (opt-in)
+
+`createSmoothCluster` also exposes `writeSnapshot(topic, catalog, epoch)` / `readSnapshot(topic)`, the persistence behind `svelte-realtime`'s `live.smooth({ snapshot: true })`. With the opt-in on, the topic owner debounce-writes its catalog to `smooth:snap:{<topic>}` while it ticks, and the instance that takes over after the owner dies reads it on acquire and resumes each entity from its last state instead of resetting to `initial`. A write lands only while the tenure its epoch names holds the lease, so a replaced owner cannot overwrite its successor's state. Best-effort (breaker-guarded) and self-expiring via `snapshotTtlMs` - a live owner's snapshot never lapses because each write refreshes the TTL, and a dead topic's clears itself. Off unless the realtime layer enables it; the default `live.smooth` path never calls these.

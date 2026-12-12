@@ -12,15 +12,162 @@ import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
 platform.crdt = createCrdtCluster(redis);   // bus.wrap forwards it; realtime picks it up
 ```
 
-What it does:
+## How replicas converge
 
-- **Per-instance replicas, no extra hop.** Every instance keeps its own replica of each locally-subscribed document and serves its own subscribers directly. There is no per-document owner that every edit round-trips through, and no single point of failure for serving reads.
-- **Relay everything, converge everywhere.** Each applied update relays over a Redis channel (`{prefix}crdt:events`); every other instance applies the opaque bytes to its own replica and fans them out to its own subscribers. The merge is commutative and idempotent, so order and overlap do not matter - every replica converges. **Repair after a lost relay:** Pub/sub delivers at most once: a relay the breaker refused or Redis failed, and an update published while an instance's subscriber was reconnecting, never arrive by themselves. The coordinator records each such topic and, once the relay carries traffic again (the breaker closes or probes, the subscriber restores its channel, or a backoff retry starting at 1s and capped at 30s gets through), runs a two-way resync: it broadcasts the replica's full state when peers may lack local edits and asks every peer for its full state. The request carries a sha256 digest of the asking replica's full state, and a peer whose state matches answers empty, so a resync between converged replicas moves no document bytes. Because Redis accepts publishes made while peer subscribers are down without failing them, a round whose peers reported a different digest broadcasts the final merged state once when the round ends, and a non-empty resync reply arriving after its round closed can prompt a follow-up push when the merged state differs from what the peer sent. After a confirmed full-state push, a late reply to that round or an earlier one prompts another push only if it adds missing edits. The merge is idempotent, so a resync never harms a replica that lost nothing.
-- **Snapshot writes use a cooperative lease.** Redis selects a writer per topic for `persistLeaseMs`. If that writer stalls after the lease check, its `persist.store` can finish after a successor's store and replace a newer snapshot. A cold join can recover missing edits by state-vector sync with a peer that still has them. If the overwritten snapshot held the last copy, sync cannot recover it. For durable protection against stale writes, have the backing store merge updates atomically or reject stale writes at commit time. Documents past the relay limit also follow the rules below. **Sync before the first write.** A replica holds only what reached it, so a newly acquired lease, or one renewed while a resync of the topic is running, first waits for a sync round with the peers, at most a third of `persistLeaseMs`. A round ends early once every peer answered on a standalone Redis, where PUBLISH reports how many instances received the request; on a Redis Cluster it waits the full window, except for a document past the relay limit (below). An instance whose own edits have not reached the peers rejects the write with code `CRDT_RELAY_PENDING` (the persistence schedule retries and the replica stays loaded) until Redis confirmed the relay or the resync that delivers them, so an instance leaving a document never discards the only copy of an edit. The same code rejects the write while the replica has not synced with the peers after the relay lost traffic (the breaker refused the round, or its request failed or Redis did not confirm it within the window), so a write never runs on a replica that could not ask its peers. A round whose request reached the peers ends when every peer answered or the window closed; a reply that is lost or arrives late does not hold up the write, and the replica merges it when it arrives or in the next resync. The holder renews its lease only when it stores, so the lease is newly acquired, with its sync round, after every gap between two stores of a document longer than `persistLeaseMs`: a document edited in bursts with idle pauses runs one round per burst. `acquirePersist()` keeps its boolean result; `acquirePersistDetailed()` resolves to `{ acquired, fresh }`: a new lease stays pending as fresh through rejected barriers and boolean `acquirePersist()` calls, and the first `acquirePersistDetailed()` result that acquires it reports `fresh: true` and clears it, so the document layer can merge the persisted snapshot before replacing it. The flag clears when that call returns, not when the write succeeds, so a caller that can still abort or fail its store keeps its own merge-pending flag until a store succeeds. **During a long Redis outage** a document that every local subscriber left stays in memory with its unstored edits: each store attempt fails, the document authority reports it through its `onError` once per attempt and topic and retries every `max(1s, debounceMaxWait)`, and the document is released after the first store that succeeds once Redis is back. Size memory and alerting for every document that can be left during an outage.
-- **Cold-join freshness.** A persisted snapshot is only as fresh as the last debounced store, so a cold-loading instance loads the snapshot AND broadcasts a state-vector sync request; any instance holding the topic replies with exactly the structs the joiner lacks. Applying both is safe (idempotent merge), closing the staleness gap whenever a live peer exists.
+Each worker holds a replica of every document with local subscribers. It
+serves reads and applies edits locally. Each update travels over
+`{prefix}crdt:events` to the other workers, which merge the bytes into their
+replicas and notify their subscribers. Merging is commutative and idempotent,
+so delivery order and repeated updates do not affect the result.
 
-> **Trust model (read this before a shared-Redis deployment):** the relay channel carries **document content in cleartext** between trusted instances. Two consequences, both the same trust boundary the pub/sub bus and the cursor/presence relays already assume - but documents raise the stakes because they are persistent collaborative state, not ephemeral cursors: (1) a relayed update is applied without re-running the per-document guard (a peer authorized its client's write before relaying), so anyone who can publish forged frames on the channel can inject edits; (2) anyone who can subscribe to the channel can read document updates, and a forged sync request pulls a document's full state on demand. The coordinator hardens the channel with a pre-parse size cap and an envelope-shape check and namespaces it under your key prefix, but it cannot make a shared Redis private. **Run the document relay on a Redis you control** (dedicated instance, ACL, or network isolation) - exactly as you would for any bus carrying application data.
+**Cold joins.** The stored snapshot can lag behind live edits. A joining
+worker loads it and broadcasts a state vector. Peers that hold the document
+respond with the missing structures. The worker can safely merge both sources.
+
+### Recovery after a lost update
+
+Redis pub/sub delivers at most once. Redis can accept a publish while a peer
+is disconnected. Updates can also fail at the publisher when Redis is down
+or the circuit breaker refuses the call.
+
+The coordinator records affected topics and resynchronizes them when a
+subscriber rejoins, the breaker starts probing or closes, or a retry succeeds.
+Retries back off from 1 to 30 seconds.
+
+1. The worker asks every peer for its state. If peers may lack local edits,
+   it also broadcasts its own state.
+2. The request includes a SHA-256 digest of the worker's full state. A peer
+   with the same digest sends an empty reply. A peer with a different digest
+   sends its full state.
+3. When digests differ, the worker broadcasts the merged state at the end of
+   the round. A late reply can trigger another broadcast if the merged state
+   differs from the reply. After a confirmed full-state broadcast, a late
+   reply from that round or an earlier one triggers another only if it adds
+   missing edits.
+
+## Persisting snapshots
+
+Redis grants a cooperative write lease per topic. A stalled `persist.store`
+call can finish after the lease expires and overwrite a successor's snapshot.
+A live peer with the missing edits can restore them on a cold join. Losing
+the last copy makes recovery impossible. Have the backing store merge updates
+atomically or check the writer's generation at commit.
+
+### When a write can proceed
+
+The holder renews the lease only when storing. After a pause longer than
+`persistLeaseMs` it must acquire a new lease. A new holder waits for a sync
+round before writing. A renewal also waits if a round is already running.
+
+The sync window is one third of `persistLeaseMs`, rounded down to at least
+1 ms. Standalone Redis reports the recipient count through `PUBLISH`, so the
+round can finish early when all peers reply. Redis Cluster waits the full
+window for ordinary documents. [Oversized documents](#documents-past-the-relay-limit)
+require a reply from every peer.
+
+For ordinary documents, a confirmed request lets the round finish when the
+window closes. A lost or late reply does not block the write. The worker
+merges the reply when it arrives or during another sync.
+
+The coordinator rejects the write with `CRDT_RELAY_PENDING` while either
+condition holds.
+
+- Redis has yet to confirm a publish of local edits through the relay or a
+  resync.
+- After lost traffic, the worker could not ask its peers for updates. This
+  covers an open breaker, a failed request and a missing Redis confirmation
+  within the window.
+
+### Checking the lease
+
+`acquirePersist()` returns a boolean. `acquirePersistDetailed()` returns
+`{ acquired, fresh }`. A new lease stays fresh across rejected sync attempts
+and boolean calls. The first detailed call that acquires it returns
+`fresh: true` so the document layer can merge the persisted snapshot before
+replacing it.
+
+Returning that result clears the flag. If the write can still fail or be
+cancelled, track the pending merge until a store succeeds.
+
+### Redis outages
+
+Even after all subscribers leave, the worker retains the replica and its
+unstored edits. The document layer reports each failed write through `onError`
+and retries every `max(1s, debounceMaxWait)`. It releases the replica after
+the first successful store. Budget memory for every document that users can
+leave during an outage and monitor failed writes.
+
+## Protecting the relay
+
+Use a Redis deployment you control. Isolate the channel with a dedicated
+instance, ACLs or network access controls. The coordinator limits message
+size before parsing, checks the envelope shape and namespaces the channel
+with the key prefix. Those checks do not provide confidentiality.
+
+- Subscribers can read document updates in cleartext.
+- Peers trust the originating worker to authorize each edit. A publisher
+  can inject updates or request the full document through a sync request.
 
 Use the same prerelease on all workers. The bus carries updates in version 2 envelopes with base64 payloads. See [the CRDT upgrade steps](../../MIGRATION.md#redis-crdt-bus-envelopes).
 
-Options: `persistLeaseMs` (default 6000ms; keep it above the document's `debounceWait`), `maxEnvelopeBytes` (relay message size cap, default 1 MB; a larger update or document state travels as base64 parts that each fit and are reassembled on the receiver, so use the same value on every instance; a receiver buffers 64 MiB of parts and 256 envelopes, at most 48 MiB from one peer, and when it is full the peer most over its fair share (the buffer split evenly between the peers with parts in it) gives way, the peer whose part is arriving included: an earlier peer with its least complete envelope, the arriving peer with the arriving envelope; a receiver that drops an envelope resyncs its topic), `breaker` (while open no relay is published; the refused topics resync once it closes), `onError` (relay-subscriber failures, and an envelope too large even for parts, code `RELAY_ENVELOPE_TOO_LARGE`, once per held document). **Documents past the relay limit.** A document the relay cannot carry even in parts (its part count times the part size passes 48 MiB of base64, a little under 36 MiB of state, or its topic name leaves no room for a part header) requires a synchronization check before persistence because each write replaces the stored snapshot. A stalled store call can outlive its lease. To reject stale writes after a handoff, the storage backend must enforce a generation check at commit or merge the incoming state. An instance whose local state cannot be pushed to the peers runs a resync round before each write and writes only when every peer answered that it holds the same state or nothing. The peers are the subscribers of the relay channel other than the instance itself, counted once its own subscriber received the request: on a standalone Redis as PUBLISH reports them, on a Redis Cluster as the sum of `PUBSUB NUMSUB` over every node, taken before and after the request, the larger one counting; a node that does not answer leaves the count unknown and the write rejects until the next attempt. Every counted subscriber has to answer, so a client subscribed to `{prefix}crdt:events` that is not a coordinator, holds the write back (it rejects and is retried) for as long as it stays subscribed. When a peer answers with a different state, or a sync request or reply for the document cannot be sent at all, the replicas can no longer be kept in sync. The instance that could not send, and the instance whose request it was answering, then reject `acquirePersist` for the document with `CRDT_RELAY_PENDING` (its `cause` the `RELAY_ENVELOPE_TOO_LARGE` error) until they restart. The requester is told even when its own replica already holds everything, since only a peer with the same state can say so. The coordinator's `onError` reports each such document once; the document layer's own `onError` reports every failed store attempt, every `max(1s, debounceMaxWait)`. The replica and its unstored edits stay in memory until the instance restarts, even if the state shrinks or every subscriber leaves, so count them when sizing memory; edits that were never stored are gone at that restart. Raising `maxEnvelopeBytes` (the same value on every instance) helps only when the topic name leaves no room; the part limit is fixed, so keep a document's state below it, for example by splitting it across documents. During a partial restart, an instance not yet restarted still answers a restarted one with the same report and stops it again. A resync sends a full document state only from a replica whose state differs from the one asking, and runs only after the relay lost traffic and on a newly acquired lease.
+## Coordinator options
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `persistLeaseMs` | `6000` | Lease duration in milliseconds. Keep it above the document's `debounceWait`. |
+| `maxEnvelopeBytes` | `1048576` | Maximum size of each relay message. Use the same value on all workers. |
+| `breaker` | Optional | While open, blocks publishing. Refused topics resync on recovery. |
+| `onError` | Optional | Reports subscriber failures and `RELAY_ENVELOPE_TOO_LARGE` once per affected document while held. |
+
+### Multipart delivery
+
+Updates and full document states larger than one envelope travel as base64
+parts. The receiver reassembles them under these limits.
+
+| Resource | Limit |
+| --- | --- |
+| Buffered parts across senders | 64 MiB |
+| Envelopes in progress | 256 |
+| Buffered parts from one sender | 48 MiB |
+
+When full, the receiver divides the available space evenly among senders with
+buffered parts. The sender furthest above its share gives up an envelope.
+For the arriving sender, the receiver drops the incoming envelope. For
+another sender, it drops that sender's least complete envelope. The receiver
+resyncs the affected topic.
+
+## Documents past the relay limit
+
+A document exceeds the limit if the part count times the part size exceeds
+48 MiB of base64 (a little under 36 MiB of state), or the topic name leaves
+no room for a part header. Split large documents to stay below the fixed
+part limit. Raising `maxEnvelopeBytes` on all workers helps only when the
+topic name leaves too little room.
+
+A worker that cannot send its local state must check **before every write**
+that all peers hold the same state or no state. It counts all subscribers
+other than itself once it receives its own request.
+
+| Backend | How the coordinator counts subscribers |
+| --- | --- |
+| Standalone Redis | Uses the recipient count from `PUBLISH`. |
+| Redis Cluster | Sums `PUBSUB NUMSUB` across every node before and after the request and uses the larger total. |
+
+A missing node count or peer reply prevents that write. The coordinator
+retries on the next attempt. An unrelated subscriber on `{prefix}crdt:events`
+blocks writes for as long as it stays subscribed.
+
+### When a restart is necessary
+
+If peers report different states or a sync request or reply cannot fit, the
+affected workers cannot reconcile the document. The sender and the requester
+it was answering reject `acquirePersist` with `CRDT_RELAY_PENDING` until
+restart. The `cause` is `RELAY_ENVELOPE_TOO_LARGE`. This also applies if the
+requester already has every edit, because the peer cannot confirm equality.
+
+The coordinator reports the document once through `onError`. The document
+layer still reports every failed store attempt. Shrinking the document or
+disconnecting all subscribers does not release its memory. **Restarting
+loses edits that were never stored.** A worker still holding the failure
+can send it to a restarted worker and block that worker again. Coordinate
+restarts across all affected workers.
