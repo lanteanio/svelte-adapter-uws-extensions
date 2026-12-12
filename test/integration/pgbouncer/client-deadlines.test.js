@@ -17,9 +17,9 @@ for (const mode of ['session', 'transaction']) {
 	const url = () => process.env['INTEGRATION_PGBOUNCER_' + mode.toUpperCase() + '_URL'];
 	it(mode + ' proxy rejects the owned startup statement_timeout by default', async () => {
 		const client = create(url());
-		await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: '08P01', message: expect.stringContaining('statement_timeout') });
+		await expect(client.query('SELECT 1')).rejects.toMatchObject({ code: 'CONNECTION_FAILED', cause: { code: '08P01', message: expect.stringContaining('statement_timeout') } });
 		const standalone = client.createClient();
-		await expect(standalone.connect()).rejects.toMatchObject({ code: '08P01', message: expect.stringContaining('statement_timeout') });
+		await expect(standalone.connect()).rejects.toMatchObject({ code: 'CONNECTION_FAILED', cause: { code: '08P01', message: expect.stringContaining('statement_timeout') } });
 	});
 	it(mode + ' proxy honors the server role deadline with the startup parameter omitted', async () => {
 		const deployment = create(process.env.INTEGRATION_POSTGRES_URL);
@@ -35,13 +35,13 @@ for (const mode of ['session', 'transaction']) {
 		await expect(jobs.enqueue('work', { mode })).resolves.toBeDefined();
 		await expect.poll(() => metrics.serialize(), { timeout: 8000 }).toContain('svelte_realtime_background_queued{kind="job"} 1');
 		jobs.destroy();
-		await expect(runtime.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: '57014' });
+		await expect(runtime.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { code: '57014' } });
 		await expect(runtime.query('SELECT 1')).resolves.toHaveProperty('rowCount', 1);
 		const standalone = runtime.createClient();
 		await standalone.connect();
 		try {
 			expect((await standalone.query('SHOW statement_timeout')).rows[0].statement_timeout).toBe('125ms');
-			await expect(standalone.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: '57014' });
+			await expect(standalone.query('SELECT pg_sleep(1)')).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT', cause: { code: '57014' } });
 		} finally { await standalone.end(); }
 	});
 }
