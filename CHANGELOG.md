@@ -48,6 +48,7 @@ links to individual options and examples.
 
 ### Added
 
+- Redis integration tests exercise same-process echo suppression in two workers for both the standard and sharded buses.
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
 
