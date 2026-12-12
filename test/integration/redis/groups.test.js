@@ -181,6 +181,31 @@ describeIntegration('redis groups (integration)', () => {
 	});
 
 	describe('member TTL and stale cleanup inside JOIN_SCRIPT', () => {
+		it('rebuilds and cleans more entries than Lua can unpack in one call', async () => {
+			const name = 'large-room';
+			const key = client.key('group:{large-room}:members');
+			const exp = client.key('group:{large-room}:exp');
+			const group = makeGroup(name, { maxMembers: 9002 });
+			const now = Number((await client.redis.time())[0]) * 1000;
+			const live = JSON.stringify({ role: 'member', instanceId: 'peer', ts: now });
+			const stale = JSON.stringify({ role: 'member', instanceId: 'peer', ts: now - 240_000 });
+			for (let start = 0; start < 9000; start += 500) {
+				const fields = [];
+				for (let i = start; i < start + 500; i++) fields.push('live:' + i, live, 'stale:' + i, stale);
+				await client.redis.hset(key, ...fields);
+			}
+			expect(await group.join(mockWs(), platform)).toBe(true);
+			expect(await client.redis.hlen(key)).toBe(9001);
+			expect(await client.redis.zcard(exp)).toBe(9001);
+			expect(await client.redis.hget(key, 'stale:8999')).toBeNull();
+
+			await client.redis.zadd(exp, now - 240_000, 'live:8999');
+			expect(await group.join(mockWs(), platform)).toBe(true);
+			expect(await client.redis.zscore(exp, 'live:8999')).toBe(String(now));
+			expect(await group.join(mockWs(), platform)).toBe(false);
+			expect(await group.count()).toBe(9002);
+		});
+
 		it('a stale member field does NOT count toward maxMembers and is HDELed by the script', async () => {
 			const group = makeGroup('stale-room', { maxMembers: 2, memberTtl: 1 });
 			await group.join(mockWs(), platform);

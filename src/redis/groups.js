@@ -65,11 +65,8 @@ const EVENTS = Object.freeze({
 
 // The `ts` in a member's roster entry decides whether it is live. The expiry
 // index mirrors it as the member's score, so expiry is found in O(log N + K)
-// without reading the hash, and every write of this module updates both. A
-// writer that refreshes the hash alone leaves the score behind: the
-// 0.6.0-next.65 heartbeat rewrites an entry with a new ts and no ZADD, so
-// during a rolling upgrade a member an older worker keeps alive has an old
-// score while HLEN still equals ZCARD. A score past the cutoff is therefore
+// without scanning the hash. A restored index can have stale scores even
+// while HLEN equals ZCARD, so a score past the cutoff is
 // only a candidate. Its entry is read (HMGET); a live entry is re-scored
 // from its own ts, and only an expired entry is deleted. Candidates go 512
 // at a time, under Lua 5.1's LUAI_MAXCSTACK unpack limit. A candidate the
