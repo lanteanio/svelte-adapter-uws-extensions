@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRelayQueue } from '../../src/redis/_relay-queue.js';
@@ -356,6 +357,25 @@ it('only confirms pipeline envelopes with a complete Redis reply', async () => {
 		expect(counts).toContain('pubsub_relay_attempts_total{outcome="error"} 1');
 		expect(counts).toContain('pubsub_messages_local_only_total{reason="backend_error"} 1');
 		expect(platform.published).toHaveLength(2);
+	} finally { await bus.deactivate(); }
+});
+
+it('excludes final gap notices from deactivated application messages during Cluster discovery', async () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const client = mockRedisClient(), metrics = createMetrics();
+	const cluster = Object.assign(new EventEmitter(), { status: 'connecting', nodes: () => [] });
+	client.redis = cluster;
+	const bus = createPubSubBus(client, { metrics }), wrapped = bus.wrap(mockPlatform());
+	try {
+		wrapped.publish('room', 'event', 'submitted');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(cluster.listenerCount('ready')).toBeGreaterThan(0);
+		for (let i = 0; i < 8192; i++) wrapped.publish('room', 'event', i);
+		await bus.deactivate();
+		await vi.advanceTimersByTimeAsync(1);
+		const counts = metrics.serialize();
+		expect(counts).toContain('pubsub_messages_local_only_total{reason="queue_full"} 1');
+		expect(counts).toContain('pubsub_messages_local_only_total{reason="deactivated"} 8192');
 	} finally { await bus.deactivate(); }
 });
 

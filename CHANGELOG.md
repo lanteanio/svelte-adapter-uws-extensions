@@ -41,6 +41,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
 - Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.

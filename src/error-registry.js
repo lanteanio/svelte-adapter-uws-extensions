@@ -104,6 +104,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBLISH_RATE_REMOTE_CAP: 'EXTENSIONS-ERR-PUBLISH-RATE-REMOTE-CAP',
 	REGISTRY_INDEX_BUCKET: 'EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET',
 	REGISTRY_USER_INDEX: 'EXTENSIONS-ERR-REGISTRY-USER-INDEX',
+	RELAY_EXPIRED: 'EXTENSIONS-ERR-RELAY-EXPIRED',
 	PUBSUB_RELAY_BURST: 'EXTENSIONS-ERR-PUBSUB-RELAY-BURST',
 	PUBSUB_SYSTEM_CHANNEL_REFUSED: 'EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED',
 	SHARDED_RELAY_BURST: 'EXTENSIONS-ERR-SHARDED-RELAY-BURST',
@@ -930,6 +931,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None; the index shrinks as users disconnect.',
 		nextAction: 'Stop registering identities that are unique per connection (anonymous or random ids), or split the cluster.',
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-user-index', link: 'https://svti.me/registry-index'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.RELAY_EXPIRED,
+		event: 'redis.relay.expired', component: 'runtime.redis.relay', severity: 'warn',
+		problemPrefix: 'Queued Redis relays expired before submission.',
+		cause: 'An earlier Redis request held the queue beyond the pending time limit.',
+		consequence: 'Other instances can miss messages. Without metrics each bus reports at most once per minute.',
+		automaticRecovery: 'Fresh messages proceed when the pending request settles. The bus schedules gap notices for affected topics.',
+		nextAction: 'Inspect Redis latency and restore missed events from durable state.',
+		sources: ['src/redis/_relay-queue.js'], anchor: 'extensions-err-relay-expired'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PUBSUB_RELAY_BURST,

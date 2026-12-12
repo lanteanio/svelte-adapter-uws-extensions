@@ -685,7 +685,9 @@ export function createPubSubBus(client, options = {}) {
 		for (let i = 0; i < topics.length; i++) {
 			const msg = JSON.stringify({ instanceId, topic: topics[i], event: GAP_EVENT, data, s: false, j: jitterMs });
 			// These notices are best-effort and do not owe another notice on loss.
-			if (validator.acceptRaw(msg)) relayQueue.push(msg, 1);
+			// A final notice is a control envelope. No application message
+			// was delivered locally for it, even if discovery gets cancelled.
+			if (validator.acceptRaw(msg)) relayQueue.push(msg, 0);
 		}
 	}
 

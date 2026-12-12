@@ -10,7 +10,7 @@ What Redis does not carry misses the other workers as it misses the other instan
 
 The one exception is a frame the bus never carries by rule, because its receivers refuse the envelope (a `__` topic the bus does not admit, see `allowSystemTopics`): the bus leaves the adapter's relay on for it, so the other workers of this process still get it, unless it has an authoritative seq, which the adapter refuses to relay.
 
-On a single worker the options you pass reach the platform untouched, and on either the bus returns what the platform's `publish` returns. Both buses behave the same way.
+On a single worker, the platform gets the options unchanged. Both buses return the local publish result unless the Redis relay accepted a multi-worker publish or a gap notice. In those cases the bus returns true even without local subscribers. Queue admission does not confirm delivery.
 
 A multi-worker adapter refuses any publish that would draw its per-worker sequence counter, and publishes through the bus follow the same rule: pass `{ seq: false }` for volatile events, or the seq an ordered source allocated, as the [replay buffer](extensions/redis-replay.md) does. Through the bus, `relay: false` keeps a publish on this worker, so it is not the way to reach the other workers. The bus carries `seq: false` and `seq: null` as an unsequenced choice, and an authoritative number or bigint as a safe integer, so the frame is stamped the same everywhere. A counter-stamped frame arrives with no choice attached: a single worker stamps its own counter on it, a multi-worker one delivers it unsequenced. Scoped helpers take the options as their last argument, as on the adapter's platform.
 

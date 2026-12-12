@@ -115,6 +115,22 @@ for (const [name, factory, prefix, method] of [
 		expect(count('_relay_attempts_total', 'outcome="error"')).toBe(0);
 		expect(count('_relay_duration_seconds_count')).toBe(0);
 	});
+	it('reports expiry without metrics once per minute and never logs message data', async () => {
+		const pending = Promise.withResolvers();
+		client.redis[method] = () => pending.promise;
+		const wrapped = setup({ metrics: undefined });
+		try {
+			wrapped.publish('room', 'event', 1);
+			await flush();
+			for (let i = 0; i < 2; i++) {
+				wrapped.publish('room', 'event', 'private payload');
+				clock += 5000;
+				await vi.advanceTimersByTimeAsync(5000);
+			}
+			expect(diagnostics.ids().filter(id => id === 'EXTENSIONS-ERR-RELAY-EXPIRED')).toHaveLength(1);
+			expect(JSON.stringify(diagnostics.records)).not.toContain('private payload');
+		} finally { pending.resolve(1); await flush(); }
+	});
 	it('reads only the queue expiry clock when metrics are disabled', async () => {
 		const monotonic = vi.fn(() => 0);
 		setRuntimeEnv({ clock: { monotonic } });

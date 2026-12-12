@@ -1,3 +1,5 @@
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { clearImmediateTimer, clearTimer, monotonicNow, setImmediateTimer, setTimer } from '../shared/runtime.js';
 
 const MAX_ENTRIES = 8192;
@@ -26,7 +28,7 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 	let entries = [];
 	let head = 0, normalizationHead = 0, retainedBytes = 0, retained = 0;
 	let timer = null, expiryTimer = null, flight = null, warned = false;
-	let reportedAt = null, suppressedEpisodes = 0;
+	let reportedAt = null, suppressedEpisodes = 0, lastExpiryReportAt = null;
 	let drainScheduledAt = 0;
 	// An uninstrumented coalesced burst shares its timer turn's stamp. Once a
 	// submission is pending, stamp each later arrival so fresher work can survive
@@ -105,6 +107,12 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 		if (retained === 0) warned = false;
 		dropped('expired', removed.length, messages);
 		expired?.(removed);
+		if (!metrics && messages && (lastExpiryReportAt === null || cutoff - lastExpiryReportAt >= OVERLOAD_REPORT_INTERVAL_MS)) {
+			lastExpiryReportAt = cutoff;
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RELAY_EXPIRED, {
+				attributes: { bus: prefix, envelopes: removed.length, messages, maxPendingMs }
+			});
+		}
 	}
 	function settled() {
 		retained -= flight.batch.length;

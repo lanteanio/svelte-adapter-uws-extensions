@@ -98,6 +98,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBLISH-RATE-REMOTE-CAP](#extensions-err-publish-rate-remote-cap) | `redis.publish-rate.remote-instances-capped` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.publish-rate event=redis.publish-rate.remote-instances-capped severity=warn] The publish-rate aggregator reached its sibling-instance bound; stale entries are evicted and envelopes past the bound are dropped.` |
 | [EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET](#extensions-err-registry-index-bucket) | `redis.registry.index-bucket.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.index-bucket.large severity=warn] A registry secondary-index bucket is very large and keeps growing.` |
 | [EXTENSIONS-ERR-REGISTRY-USER-INDEX](#extensions-err-registry-user-index) | `redis.registry.user-index.large` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.registry event=redis.registry.user-index.large severity=warn] The cluster-wide registry user index is very large and keeps growing.` |
+| [EXTENSIONS-ERR-RELAY-EXPIRED](#extensions-err-relay-expired) | `redis.relay.expired` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.relay event=redis.relay.expired severity=warn] Queued Redis relays expired before submission.` |
 | [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst) | `redis.pubsub.relay-batch.burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.relay-batch.burst severity=warn] The Redis relay queue refused a new envelope at its retained entry or byte bound.` |
 | [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused) | `redis.pubsub.system-channel.refused` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.system-channel.refused severity=warn] A connection was not subscribed to the bus's systemChannel, so it gets no degraded or recovered events.` |
 | [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst) | `redis.sharded-pubsub.relay-batch.channel-burst` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.relay-batch.channel-burst severity=warn] The sharded Redis relay queue refused a new envelope at its retained entry or byte bound.` |
@@ -1058,6 +1059,18 @@ The adapter ships its own reference for its runtime at
 - **Operator shortlink:** `https://svti.me/registry-index`
 - **Runtime help:** `docs/errors.md#extensions-err-registry-user-index`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
+
+<a id="extensions-err-relay-expired"></a>
+## `EXTENSIONS-ERR-RELAY-EXPIRED`
+
+- **Code/event:** `redis.relay.expired`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.relay event=redis.relay.expired severity=warn] Queued Redis relays expired before submission.`
+- **Cause:** An earlier Redis request held the queue beyond the pending time limit.
+- **Consequence:** Other instances can miss messages. Without metrics each bus reports at most once per minute.
+- **Automatic recovery:** Fresh messages proceed when the pending request settles. The bus schedules gap notices for affected topics.
+- **Next action:** Inspect Redis latency and restore missed events from durable state.
+- **Runtime help:** `docs/errors.md#extensions-err-relay-expired`
+- **Runtime sources:** [src/redis/_relay-queue.js](../src/redis/_relay-queue.js)
 
 <a id="extensions-err-pubsub-relay-burst"></a>
 ## `EXTENSIONS-ERR-PUBSUB-RELAY-BURST`
