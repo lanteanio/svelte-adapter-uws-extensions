@@ -49,6 +49,7 @@
 
 import { now, monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { guardBreaker } from './breaker-admission.js';
+import { snapshotPolicyEnvelope } from './health-envelope.js';
 
 // Frames about this worker's own breakers go to this worker's subscribers
 // only, and they make no monotonic promise.
@@ -195,7 +196,13 @@ function createAnnouncer(platform, topic, forget) {
 	function policyOut(kind, transition) {
 		const p = policy();
 		if (!p) return null;
-		try { return kind === 'degraded' ? p.onDegraded(transition) : p.onRecovered(transition); } catch { return null; /* a policy must never break the emit */ }
+		try {
+			const degraded = kind === 'degraded';
+			const out = degraded ? p.onDegraded(transition) : p.onRecovered(transition);
+			const key = degraded ? 'mitigation' : 'recovery';
+			const detail = snapshotPolicyEnvelope(out?.[key], key);
+			return detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
+		} catch { return null; /* a policy must never break the emit */ }
 	}
 	const frameOptions = (out) => (out && out.jitterMs ? { ...SYSTEM_FRAME, jitterMs: out.jitterMs } : SYSTEM_FRAME);
 

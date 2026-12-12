@@ -52,8 +52,11 @@ for (const kind of ['pubsub', 'sharded']) {
 					breaker.reset();
 					expect(local.published).toHaveLength(2);
 					expect(local.published.map(frame => frame.event)).toEqual(['degraded', 'recovered']);
-					expect(local.published[0].data.mitigation).toBe(mitigation);
-					expect(local.published[1].data.recovery).toBe(recovery);
+					// The platform receives detached JSON, even when the policy reuses its objects.
+					for (const [frame, key, original] of [[local.published[0], 'mitigation', mitigation], [local.published[1], 'recovery', recovery]]) {
+						expect(frame.data[key]).not.toBe(original);
+						expect(frame.data[key]).toStrictEqual(JSON.parse(JSON.stringify(original)));
+					}
 					for (const frame of local.published) expect(frame.options).toEqual({ relay: false, seq: false });
 					expect(relayed).not.toHaveBeenCalled();
 					// Replay the producer's JSON as a peer publish.

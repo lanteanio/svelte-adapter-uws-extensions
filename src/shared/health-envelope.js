@@ -102,6 +102,18 @@ function checkEnvelope(env, label) {
  * @returns {any}
  */
 export function validatePolicyEnvelope(env, label) {
+	snapshotPolicyEnvelope(env, label);
+	return env ?? null;
+}
+
+/**
+ * Capture the checked wire value once. A callback can reuse its object while
+ * the bus is waiting to announce a recovery.
+ * @param {any} env
+ * @param {string} label
+ * @returns {any}
+ */
+export function snapshotPolicyEnvelope(env, label) {
 	if (env == null) return null;
 	checkEnvelope(env, label);
 	const serialized = serializedEnvelope(env, label);
@@ -111,7 +123,7 @@ export function validatePolicyEnvelope(env, label) {
 		}
 		checkEnvelope(serialized, label);
 	}
-	return env;
+	return serialized ?? null;
 }
 
 /**
