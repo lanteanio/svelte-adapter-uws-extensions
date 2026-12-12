@@ -60,6 +60,7 @@ links to individual options and examples.
 - The [PostgreSQL grants table](docs/postgres-support.md#runtime-grants) includes both cluster erasure tables and the request sequence needed by runtime workers.
 - The [shared helpers reference](docs/public-entries.md#shared-helpers) describes `isAddressSafe` alongside `classifyAddress`.
 - Realtime integration guides now use the package peer range instead of obsolete per-feature minimum versions.
+- The [distributed lock guide](docs/extensions/lock.md#errors) distinguishes direct acquisition timeouts from the error Realtime sends to clients.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.

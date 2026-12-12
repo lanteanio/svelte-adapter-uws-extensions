@@ -91,8 +91,15 @@ The resource must store that integer atomically with the write and reject any va
 
 ### Errors
 
-- **`LockAcquireTimeoutError`** - thrown by `withLock` when `maxWaitMs` elapses without a successful acquire. Properties: `key`, `waitedMs`.
+- **`LockAcquireTimeoutError`** - a direct `withLock` call rejects with `code: 'LOCK_ACQUIRE_TIMEOUT'` when acquisition times out. The error carries `key` and the actual delay in `waitedMs`. Keep the key and message server-side.
 - **`LockLostError`** - surfaced via `signal.reason` (and `controller.abort(...)` on the user fn's signal) when a heartbeat or release detects loss, or the local renewal deadline expires. The user fn keeps running through this; it must react to prevent further effects. An otherwise successful `withLock()` rejects with this error after confirmed loss or an expired renewal deadline, including uncertainty at release. Property: `key`.
+
+When you supply this lock to Realtime's `live.lock`, an acquisition timeout
+before the handler starts reaches the client as `LOCK_TIMEOUT`. The client
+receives `params.maxWaitMs` only if you configured `maxWaitMs` on `live.lock`.
+Otherwise the distributed lock's wait budget applies (5000 ms by default),
+and the message reports the elapsed time. Waiters retry with jitter, so
+they can acquire the lock out of arrival order.
 
 ### Metrics
 
