@@ -150,6 +150,17 @@ describe('counter-topic replay parity with the lead replay server', () => {
 			const truncatedFrames = followerPlatform.sent.filter((s) => s.event === 'truncated');
 			expect(truncatedFrames).toHaveLength(expectTruncatedEvent ? 1 : 0);
 			expect(leaderPlatform.sent.filter((s) => s.event === 'truncated')).toHaveLength(0);
+			// Epoch numbers are scoped to a store. A stale cursor must report
+			// the generation that owns the next read, even after a clear.
+			if (leaderEpoch !== undefined && leaderEpoch !== leader.currentEpoch(topic)) {
+				const terminal = epoch => [{ topic: '__replay:' + topic, event: 'rehydrate', data: { reqId, epoch } }];
+				expect(wire(followerPlatform)).toEqual(terminal(await follower.currentEpoch(topic)));
+				// The pinned adapter predates the rehydrate terminal for direct reads.
+				expect([terminal(leader.currentEpoch(topic)), [
+					{ topic: '__replay:' + topic, event: 'end', data: { reqId, truncated: true } }
+				]]).toContainEqual(wire(leaderPlatform));
+				return;
+			}
 			expect(wire(followerPlatform, expectTruncatedEvent)).toEqual(wire(leaderPlatform));
 		};
 		try {

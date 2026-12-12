@@ -701,7 +701,7 @@ export function createReplay(client, options = {}) {
 		if (read.stale) {
 			b?.success();
 			mTruncations?.inc(topicLabels(mt(topic)));
-			send('end', { reqId: reqId ?? undefined, truncated: true });
+			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
 		}
 		const { events: missed, seq: currentSeq } = read;

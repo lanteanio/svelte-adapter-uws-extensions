@@ -29,6 +29,8 @@ links to individual options and examples.
 
 ### Breaking Changes
 
+- Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. Missing history in the same generation still reports truncation.
+
 - Replace degradation and recovery `bannerCopy` with `messageKey` and optional `messageParams`. Applications provide all display text.
 
 - [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.

@@ -234,7 +234,7 @@ All methods except `cachedEpoch` are async (they hit Redis). The core plugin's `
 | `gap(topic, lastSeenSeq)` | Probe for a buffer gap. Returns `{ truncated, missingFrom }` |
 | `read(topic, sinceSeq, epoch?)` | Atomic `{ events, seq, epoch, complete }` snapshot; establishes an expiring vacant generation when empty (pass validated topic names) |
 | `since(topic, seq, epoch?)` | Messages after a sequence, or `null` when `epoch` does not match the topic's generation |
-| `replay(ws, topic, sinceSeq, platform, reqId?, epoch?)` | Send missed messages to one client; a stale `epoch` emits a single `end` with `truncated: true` |
+| `replay(ws, topic, sinceSeq, platform, reqId?, epoch?)` | Send missed messages to one client; a stale `epoch` emits a single `rehydrate` with the current epoch and optional request ID |
 | `currentEpoch(topic)` | Stored seq-space generation, an opaque random 32-bit integer; an empty topic receives an expiring vacant generation adopted by its first publish |
 | `cachedEpoch(topic)` | Sync read of the epoch from the in-process cache (`0` until observed in this process) |
 | `clear()` | Delete all replay data, epochs and the topic registry; a republished topic draws a new epoch |

@@ -66,7 +66,7 @@ export function replayGenerationCases(fixture) {
 		await replay.replay(subscribedWs(topic), topic, 5, platform, 'stale', previous);
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([
 			{ event: 'end', data: { reqId: 'legacy' } },
-			{ event: 'end', data: { reqId: 'stale', truncated: true } }
+			{ event: 'rehydrate', data: { reqId: 'stale', epoch: vacant.epoch } }
 		]);
 	});
 
@@ -110,7 +110,7 @@ export function replayGenerationCases(fixture) {
 		expect(await replay.since(topic, 0, String(epoch))).toBeNull();
 		platform.reset();
 		expect(await replay.replay(subscribedWs(topic), topic, 0, platform, 'req', empty.epoch)).toBeUndefined();
-		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'req', truncated: true } }]);
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'rehydrate', data: { reqId: 'req', epoch } }]);
 	});
 	it('adopts an empty generation through a clear and reports retained history after trimming', async () => {
 		const { replay, platform } = fixture();
@@ -164,7 +164,7 @@ export function replayGenerationCases(fixture) {
 		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'empty' } }]);
 		platform.reset();
 		await replay.replay(subscribedWs(name), name, base, platform, 'stale', epoch);
-		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'end', data: { reqId: 'stale', truncated: true } }]);
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([{ event: 'rehydrate', data: { reqId: 'stale', epoch: await replay.currentEpoch(name) } }]);
 
 		await replay.publish(platform, name, 'msg', 1);
 		await expect(replay.publish(platform, name, 'msg', 1, { seq: 9 })).rejects.toMatchObject({ code: 'REPLAY_SEQ_MODE' });

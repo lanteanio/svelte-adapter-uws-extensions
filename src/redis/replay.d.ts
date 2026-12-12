@@ -295,6 +295,7 @@ export interface RedisReplayBuffer {
 	 * includes `truncated: true`. Position 0 has seen nothing, so it is owed
 	 * seq 1: a buffer trimmed past seq 1 truncates a replay from 0, as in the
 	 * core replay plugin.
+	 * A stale epoch instead produces a single rehydrate frame with the current epoch and optional reqId.
 	 * Every message and the end marker echo a supplied `reqId`, so concurrent
 	 * requests can filter both history and truncation by their correlation ID.
 	 *

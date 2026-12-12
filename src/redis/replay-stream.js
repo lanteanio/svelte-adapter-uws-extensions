@@ -487,7 +487,7 @@ export function createStreamReplay(client, options = {}) {
 			// read: replaying the new one from its offset would splice a
 			// foreign history onto the client's view, so report the gap.
 			mTruncations?.inc({ topic: mt(topic) });
-			send('end', { reqId: reqId ?? undefined, truncated: true });
+			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
 		}
 
