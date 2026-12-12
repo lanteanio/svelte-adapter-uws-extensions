@@ -4562,7 +4562,7 @@ Stop accepting new work, close sockets while their hooks can still reach the sto
 
 Redis clients and Postgres clients with an owned pool listen for `sveltekit:shutdown` by default. For manual shutdown, create both clients with `autoShutdown: false` and await your shutdown routine before exiting. For example, a service with presence and a connection registry can shut down like this:
 
-<!-- doc-code: ambient names="pg,presence,redis" -->
+<!-- doc-code: ambient names="pg,presence,redis,registry" -->
 ```js
 presence.destroy();
 await registry.destroy();
