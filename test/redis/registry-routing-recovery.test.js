@@ -155,11 +155,19 @@ for (const action of ['close', 'purge', 'replace', 'destroy']) {
 }
 
 
-it('cannot restore a replaced transport when the new connection attributes reject registration', async () => {
+it('keeps the active transport until close when replacement attributes throw', async () => {
 	const a = registry({ attributes: ws => { if (ws.getUserData().attrs.reject) throw new Error('invalid attributes'); return { role: 'reader' }; } });
-	await a.hooks.open(socket('first'), { platform: mockPlatform() });
-	await expect(a.hooks.open(socket('replacement', { reject: true }), { platform: mockPlatform() })).rejects.toThrow('invalid attributes');
+	const first = socket('first'), replacement = socket('replacement', { reject: true }), platform = mockPlatform();
+	await a.hooks.open(first, { platform });
+	await expect(a.hooks.open(replacement, { platform })).rejects.toThrow('invalid attributes');
+	expect(a.size()).toBe(1);
+	await reach(a, platform, first);
+	await a.hooks.close(replacement);
 	await client.redis.del(client.key('conns:user'));
+	await tick();
+	expect(await a.lookup('user')).toMatchObject({ sessionId: 'first' });
+	await reach(a, platform, first);
+	await a.hooks.close(first);
 	await tick();
 	expect(await a.lookup('user')).toBeNull();
 });

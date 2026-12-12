@@ -304,6 +304,7 @@ it('leaves local maps clean when attributes(ws) throws in hooks.open and guards 
 	try {
 		const badWs = mockWs({ userId: 'bad-user', sessionId: 'bad-s', badAttrs: true });
 		await expect(reg.hooks.open(badWs, { platform })).rejects.toThrow('bad attrs');
+		expect(reg.size()).toBe(0);
 		// Socket must NOT have been inserted into localUsers/sessionToWs before attributes() threw.
 		expect(await reg.lookup('bad-user')).toBeNull();
 		await expect(reg.request('bad-user', 'ping', {})).rejects.toThrow();

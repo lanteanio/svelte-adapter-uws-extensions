@@ -63,6 +63,7 @@ links to individual options and examples.
 - The [distributed lock guide](docs/extensions/lock.md#errors) distinguishes direct acquisition timeouts from the error Realtime sends to clients.
 - The bus comparison and functions guide now give the supported Redis and Valkey versions for each feature.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
+- The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.

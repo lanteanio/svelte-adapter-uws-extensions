@@ -2175,16 +2175,6 @@ export function createConnectionRegistry(client, options) {
 				const sessionId = sessionIdOf(ws, ud);
 				if (!sessionId) return;
 
-				// If this user was previously local with a different sessionId,
-				// drop the stale local entry first so the new session wins
-				// cleanly on the local sessionToWs map.
-				const prevSession = localUsers.get(userId);
-				if (prevSession && prevSession !== sessionId) {
-					sessionToWs.delete(prevSession);
-					localRefresh.delete(userId);
-					localUsers.delete(userId);
-				}
-
 				// Per-instance state cap. Skip registration past the cap so a
 				// runaway connection storm or an identify() returning unique
 				// per-call values can't exhaust process memory. The user is
@@ -2194,10 +2184,14 @@ export function createConnectionRegistry(client, options) {
 					return;
 				}
 
-				// Evaluate attributes before populating local maps so a throwing
-				// extractor cannot leave a half-registered socket behind.
+				// A rejected replacement must leave the live socket and its
+				// heartbeat intact.
 				const attrs = normalizeAttrs(attributes ? attributes(ws) : undefined);
-
+				const prevSession = localUsers.get(userId);
+				if (prevSession && prevSession !== sessionId) {
+					sessionToWs.delete(prevSession);
+					localRefresh.delete(userId);
+				}
 				localUsers.set(userId, sessionId);
 				sessionToWs.set(sessionId, ws);
 				socketUsers.set(ws, userId);
