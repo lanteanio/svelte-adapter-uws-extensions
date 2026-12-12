@@ -12,7 +12,11 @@ import { LEASE_HELPERS } from './lease.js';
 
 // Keep only a nonce in the private roster until a purge's LEAVE succeeds.
 // An older publisher must not acknowledge a newer purge of the same member.
+// Redis does not roll back HSET on script errors. Check field expiry before
+// writing so a server without HPEXPIRE cannot retain a permanent receipt.
+// NX leaves an existing expiring receipt alone. HSET clears its TTL.
 export const PREPARE_ERASURE_LEAVE = `
+redis.call('HPEXPIRE', KEYS[1], ARGV[3], 'NX', 'FIELDS', 1, ARGV[1])
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 return redis.call('HPEXPIRE', KEYS[1], ARGV[3], 'FIELDS', 1, ARGV[1])
 `;

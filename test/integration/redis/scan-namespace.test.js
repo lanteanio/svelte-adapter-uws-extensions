@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
+import { hashFieldTtl } from '../helpers/capabilities.js';
 import { ACTIVE_FIELD, generationKey } from '../../../src/redis/cursor/erase.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createCursor } from '../../../src/redis/cursor.js';
@@ -42,7 +43,7 @@ it.each([
 	} finally { await instance.destroy?.(); }
 });
 
-it('discovers and erases presence rows through both prefixes', async () => {
+it.runIf(hashFieldTtl)('discovers and erases presence rows through both prefixes', async () => {
 	const tracker = createPresence(client);
 	try {
 		await tracker.join(mockWs({ id: 'alice' }), 'room', mockPlatform());
@@ -55,7 +56,7 @@ it('discovers and erases presence rows through both prefixes', async () => {
 	} finally { tracker.destroy(); }
 });
 
-it('keeps only an expiring receipt until another worker retries a failed leave', async () => {
+it.runIf(hashFieldTtl)('keeps only an expiring receipt until another worker retries a failed leave', async () => {
 	const options = isClusterBackend() ? { keyPrefix: driver, scaleReads: 'slave' } : { keyPrefix: driver };
 	const worker = createBackendClient({ keyPrefix: app, options });
 	const original = createPresence(client), retry = createPresence(worker);
@@ -95,7 +96,7 @@ it('discovers a persisted cursor without local movement', async () => {
 	} finally { tracker.destroy(); }
 });
 
-it('erases public membership and cursor generations even when replica reads lag', async () => {
+it('uses primary membership and cursor generations even when replica reads lag', async () => {
 	const options = { keyPrefix: driver };
 	if (isClusterBackend()) {
 		// Let ioredis decide which commands can use a replica. Model a
@@ -111,9 +112,17 @@ it('erases public membership and cursor generations even when replica reads lag'
 		await client.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
 		await client.redis.hset(hash, ACTIVE_FIELD, token);
 		await client.redis.hset(position, 'key', JSON.stringify({ user: 'survivor', data: { x: 1 }, ts: Date.now() }));
-		expect.soft(await presence.purgeUser(null, 'survivor')).toBe(1);
+		if (hashFieldTtl) {
+			expect(await presence.purgeUser(null, 'survivor')).toBe(1);
+			expect(await client.redis.hget(roster, 'survivor')).toBeNull();
+		} else {
+			// A downgraded server may hold older rows but cannot expire a
+			// receipt. Fail before mutating either hash and keep the row retriable.
+			await expect(presence.purgeUser(null, 'survivor')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			expect(await client.redis.hexists(roster, 'survivor')).toBe(1);
+			expect(await client.redis.exists(client.key('presence:pending:{lag}'))).toBe(0);
+		}
 		expect.soft(await cursor.purgeUser(null, 'survivor')).toBe(1);
-		expect.soft(await client.redis.hget(roster, 'survivor')).toBeNull();
 		expect.soft(await client.redis.hget(hash, 'key')).toBeNull();
 		expect(await client.redis.type(position)).not.toBe('hash');
 	} finally {
