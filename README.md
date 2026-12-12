@@ -1089,7 +1089,7 @@ export async function subscribe(ws, topic, ctx) {
   // Return a REASON to deny. A bare `return` yields `undefined`, which the
   // adapter reads as ALLOW - so a gate written that way lets every
   // unauthenticated socket straight through.
-  if (!ctx.platform.getUserData(ws).authenticated) return 'UNAUTHENTICATED';
+  if (!ws.getUserData()?.authenticated) return 'UNAUTHENTICATED';
   // RETURN the hook's result. It resolves to the platform's denial reason
   // when the topic is refused; discarding it subscribes the socket to a topic
   // the platform said no to and withholds only the roster.

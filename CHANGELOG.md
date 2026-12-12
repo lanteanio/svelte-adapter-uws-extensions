@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The presence subscription example reads the authenticated identity with `ws.getUserData()` and denies guests.
 - Both Postgres setup alternatives export `pg` for the store examples. The shared-pool variant imports its SvelteKit environment.
 - The install command uses the Redis driver supplied by the package. Installing a separate major is unnecessary.
 - Correct the replay storage error example and use Svelte 5 runes for degradation notices. Documentation checks now compile examples directly from Markdown.
