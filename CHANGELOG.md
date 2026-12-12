@@ -54,6 +54,7 @@ links to individual options and examples.
 ### Fixed
 
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
+- Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
 - `createForgetStore` now uses the Redis wrapper's key prefix for room owners, presence and cursor publishers. Pass the same client as `platform.redis` to erase only that app's rooms.

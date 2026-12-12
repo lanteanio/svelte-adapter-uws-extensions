@@ -11,7 +11,7 @@ Every Redis and Postgres extension accepts an optional `breaker` option - a shar
 | **Replay buffer** | `publish()` / `replay()` / `seq()` throw `CircuitBrokenError` | - |
 | **Rate limiting** | `consume()` throws `CircuitBrokenError` (fail-closed - requests are blocked, not allowed through) | - |
 | **Broadcast groups** | `join()` throws `CircuitBrokenError`; `leave()` ends the local membership and leaves the roster removal to the heartbeat after recovery | Heartbeat refresh is skipped |
-| **Cursor** | - | Hash writes and cross-instance relay are skipped; local throttle continues |
+| **Cursor** | `purgeUser()` can finish pending deletions even when the circuit is open. It leaves breaker state unchanged and reports unconfirmed erasure as `ERASURE_INCOMPLETE`. | Hash writes and cross-instance relay are skipped; local throttle continues |
 | **LISTEN/NOTIFY** | `activate()` throws; auto-reconnect retries on its own interval | - |
 
 A **healthy** breaker admits requests. After `failureThreshold` consecutive failures, it becomes **broken** and throws `CircuitBrokenError` on new requests. After `resetTimeout`, it starts **probing** with up to `probeConcurrency` concurrent requests (default 1). A successful probe restores normal traffic. See [Circuit breaker](../extensions/breaker.md) for configuration.

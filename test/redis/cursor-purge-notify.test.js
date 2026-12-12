@@ -2,6 +2,7 @@ import { refuseEraseCommand, snapshotRows, storageKey } from '../helpers/cursor-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ERASE_FIELD, ERASE_SCRIPT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { CLEANUP_SCRIPT } from '../../src/shared/scripts.js';
 import { execMultiSlot, keySlot } from '../../src/shared/cluster.js';
 import { MAX_REDIS_INFLIGHT_BATCHES } from '../../src/shared/caps.js';
@@ -19,6 +20,34 @@ afterEach(async () => {
 });
 
 describe('cursor erasure state keys', () => {
+	it.each(['broken', 'probing'])('keeps erasure independent of a %s shared breaker', async state => {
+		const client = mockRedisClient(); clients.push(client);
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+		const tracker = createCursor(client, { breaker }); trackers.push(tracker);
+		const hash = client.key('cursor:{board}');
+		const record = JSON.stringify({ user: 'mover', ts: Date.now() });
+		await client.redis.hset(hash, 'abc', record);
+		breaker.failure();
+		if (state === 'probing') {
+			await vi.advanceTimersByTimeAsync(100);
+			breaker.guard();
+		}
+		const success = vi.spyOn(breaker, 'success');
+		const failure = vi.spyOn(breaker, 'failure');
+		const refused = refuseEraseCommand(client, 'HDEL');
+		try {
+			await expect(tracker.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 0 });
+			expect(await client.redis.hget(hash, 'abc')).toEqual(record);
+			refused.mockRestore();
+			expect(await tracker.purgeUser(null, 'mover')).toBe(1);
+			expect(await client.redis.hget(hash, 'abc')).toBeNull();
+			expect(success).not.toHaveBeenCalled();
+			expect(failure).not.toHaveBeenCalled();
+			expect(breaker.state).toBe(state);
+			expect(() => breaker.guard()).toThrow();
+		} finally { breaker.destroy(); }
+	});
+
 	it.each([
 		'cursor:{room}',
 		'prefix{fixed}:cursor:{room}',

@@ -270,6 +270,8 @@ export interface RedisCursorTracker {
 	 * entries removed.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
 	 * outside the tenant namespace.
+	 * Erasure runs independently of the shared circuit breaker so it can
+	 * finish a pending deletion while the circuit is open.
 	 * A failed scan, deletion or relay rejects with code ERASURE_INCOMPLETE and
 	 * a removed count for confirmed deliveries. Retry with the same identity.
 	 */

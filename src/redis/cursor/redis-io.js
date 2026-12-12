@@ -810,6 +810,8 @@ export function createRedisIo({
 		}
 	}
 
+	// Like the erasure scan, always try to complete a pending deletion.
+	// It has no breaker admission and cannot settle another caller's probe.
 	async function eraseKey(topic, key, subject, userId, selected) {
 		if (clustered) flushClusterMoves();
 		if (erasureApplies(topic, key, selected.activation)) discardParked(topic, key);
@@ -834,9 +836,8 @@ export function createRedisIo({
 			}
 			const result = Array.isArray(reply) ? Number(reply[0]) : Number(reply);
 			finishErasure(eraseId, result === 1, Array.isArray(reply) ? reply[1] : undefined);
-			b?.success();
 			return result;
-		} catch (error) {
+		} catch {
 			if (erasureEchoes.has(eraseId)) {
 				// Keep a bounded window for a subscriber acknowledgement after a lost reply.
 				if (unconfirmedEchoes.size >= MAX_REDIS_QUEUED_COMMANDS) {
@@ -847,7 +848,6 @@ export function createRedisIo({
 				pending.timer?.unref?.();
 			}
 			inputDropped('redis_failure', 'remove');
-			b?.failure(error);
 			return pending.delivered ? 1 : -1;
 		}
 	}
