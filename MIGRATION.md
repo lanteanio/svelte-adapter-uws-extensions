@@ -1856,9 +1856,20 @@ RPC or a granted application topic.
 
 PostgreSQL dead-letter migration 6 adds global and topic ordering indexes and a cursor identity in `<table>_pages`. With `autoMigrate: false`, run `migrate(client, { store: 'dead-letter' })` before serving pages. Grant the runtime role SELECT on this companion and restore it with the queue. An ordinary clear keeps the PostgreSQL sequence and identity. Recreating the collection requires a fresh identity before it accepts page requests.
 
-Upgrade every Redis writer and await `store.ready()` before serving pages or topic counts for a queue created by an earlier release. Readiness prunes page entries for removed records, then scans the existing order in batches to resume an interrupted index build. It reads one legacy record at a time to recover its topic. A record whose stored JSON does not parse is indexed in the global order only, and pages skip it as `get()` and `list()` do. If page indexes remain incomplete after the scan, upgrade any remaining writers and call `ready()` again. Only Redis command failures count against the store's `breaker`. New captures index themselves atomically. Redis clear and quiet-key expiry reset the ID sequence and invalidate earlier continuations. Restore all `dlq:*` collection keys together.
+Stop all Redis writers before the upgrade. Restore all `dlq:*` collection keys
+together. Await `store.ready()` before serving pages or topic counts for an
+existing queue. Preparation checks that the index sequence belongs to the
+current queue generation. It rebuilds untrusted indexes in bounded groups from
+the retained records and order, refreshing known payload sizes. Preparation can
+resume after an interruption. Only Redis command failures count against the
+store's circuit breaker. A record whose JSON does not parse is indexed in the
+global order only. Pages skip it as `get()` and `list()` do.
 
-With svelte-realtime 0.6.0-next.92, the application calls `store.ready()` before enabling the admin listing on an upgraded queue. The svelte-realtime admin route that supports durable-store readiness can do this on the first authorized listing after the writers have been upgraded. If an earlier writer changes the collection after preparation, a listing can fail until readiness repairs the indexes. Once every writer is upgraded, rerun `ready()` or let the admin route that supports readiness prepare the next request.
+An index rebuild, `clear()` or idle expiry invalidates outstanding cursors.
+Restart the listing with no `after` value. New captures index themselves
+atomically. Incomplete indexes cause page and topic count requests to reject.
+Call `ready()` again before retrying. The svelte-realtime admin route shares
+preparation across concurrent requests and retries it after a failed listing.
 
 Both stores return a legacy payload with unknown byte length alone. A full or byte-limited page can have a continuation whose next page is empty. Continue until `next === null`.
 

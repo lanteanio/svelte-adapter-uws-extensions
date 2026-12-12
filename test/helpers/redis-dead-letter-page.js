@@ -118,6 +118,50 @@ export function redisPageCases(connections) {
 		expect(ids(await a.page())).toEqual(['3']);
 	});
 
+	it('keeps pages bounded at capacity while another connection captures', async () => {
+		const [client, other] = connections();
+		const store = createDeadLetter(client, { max: 3 }), writer = createDeadLetter(other, { max: 3 });
+		for (let i = 1; i <= 3; i++) await writer.add(capture('t', i, i));
+		await store.ready();
+		const own = Object.hasOwn(client.redis, 'zscan');
+		const zscan = client.redis.zscan;
+		client.redis.zscan = () => { throw new Error('page read scanned the order set'); };
+		try {
+			for (let i = 4; i <= 6; i++) await writer.add(capture('t', i, i));
+			expect(await walk(store, 't')).toEqual(['6', '5', '4']);
+			expect(await store.count({ topic: 't' })).toBe(3);
+		} finally {
+			if (own) client.redis.zscan = zscan;
+			else delete client.redis.zscan;
+		}
+	});
+
+	it('rebuilds stale topic and ordering metadata after a restore reuses every id', async () => {
+		const [client, other] = connections();
+		const previous = createDeadLetter(client);
+		await previous.add(capture('removed', 30, 0));
+		await previous.add(capture('removed', 40, 0));
+		const cursor = (await previous.page({ limit: 1 })).next;
+		// The retained rows have the same ids, count and sequence as the
+		// restored indexes. Only the authoritative record and order keys agree.
+		await legacy(client, [
+			['1', 60, JSON.stringify(capture('restored', 60, 'larger payload'))],
+			['2', 40, JSON.stringify(capture('restored', 40, 'other'))]
+		]);
+		await client.redis.set(key(client, 'page-seq'), '2');
+		const store = createDeadLetter(other);
+		await Promise.all([store.ready(), previous.ready()]);
+		expect(await walk(store, 'restored')).toEqual(['1', '2']);
+		expect(await walk(previous)).toEqual(['1', '2']);
+		expect(await store.count({ topic: 'removed' })).toBe(0);
+		expect(await store.count({ topic: 'restored' })).toBe(2);
+		expect(ids(await store.page({ maxBytes: 2 }))).toEqual(['1']);
+		await expect(store.page({ after: cursor })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		const next = (await store.page({ limit: 1 })).next;
+		await store.ready();
+		expect(ids(await previous.page({ after: next }))).toEqual(['2']);
+	});
+
 	it('preserves the full ordered Redis double scores accepted by legacy writers', async () => {
 		const [client, other] = connections();
 		const a = createDeadLetter(client), b = createDeadLetter(other);
@@ -187,7 +231,7 @@ export function redisPageCases(connections) {
 		// Put the last orphan beyond the first pruning window.
 		for (let i = 0; i < 100; i++) await a.add(capture('other', 25, i));
 		gone.push(await a.add(capture('u', 30, 'gone')));
-		// That writer removes records from the keys it knows and adds unindexed ones.
+		// Simulate incomplete indexes after restoring the collection.
 		for (const id of gone) {
 			await client.redis.hdel(key(client, 'recs'), id);
 			await client.redis.zrem(key(client, 'order'), id);
@@ -199,8 +243,9 @@ export function redisPageCases(connections) {
 			rows.push([second, 45, JSON.stringify(capture('other', 45, 'added'))]);
 		}
 		await legacy(client, rows);
-		// Counts and pages index the changed collection again before reading.
-		expect(await b.count({ topic: 't' })).toBe(2);
+		// Reads stay bounded. Only preparation traverses the collection.
+		await expect(b.count({ topic: 't' })).rejects.toThrow('ready()');
+		await expect(b.page()).rejects.toThrow('ready()');
 		await b.ready();
 		for (const name of ['page', 'topic-page']) {
 			expect(await client.redis.zcard(key(client, name))).toBe(balanced ? 103 : 102);
@@ -212,7 +257,7 @@ export function redisPageCases(connections) {
 		expect(await walk(a)).toContain(added);
 	});
 
-	it('rejects a preparation that an earlier writer raced, without a breaker failure, and completes once it stops', async () => {
+	it('rejects an incomplete index after an interrupted restore without a breaker failure', async () => {
 		const [client] = connections();
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const store = createDeadLetter(client, { breaker });
@@ -220,14 +265,14 @@ export function redisPageCases(connections) {
 		await client.redis.set(key(client, 'seq'), 1);
 		const own = Object.hasOwn(client.redis, 'zscan');
 		const zscan = client.redis.zscan;
-		// The earlier writer captures behind the scan of the order set.
+		// An incomplete restore leaves an unindexed row behind the scan.
 		client.redis.zscan = async (...args) => {
 			const reply = await zscan.apply(client.redis, args);
 			await legacy(client, [['2', 20, JSON.stringify(capture('t', 20, 'two'))]]);
 			return reply;
 		};
 		try {
-			await expect(store.ready()).rejects.toThrow('upgrade every writer, then call ready() again');
+			await expect(store.ready()).rejects.toThrow('call ready() again');
 		} finally {
 			if (own) client.redis.zscan = zscan;
 			else delete client.redis.zscan;

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis dead-letter readiness rebuilds page indexes when restored ids match stale entries. It refreshes known byte charges and invalidates cursors from the previous collection. Page and topic count reads stay bounded during preparation.
 - The webhook example configures Redis admission, budget and breaker together on svelte-realtime 0.6.0-next.93 and later.
 - Redis and PostgreSQL connection strings in diagnostic text now mask credentials across escaped JSON, driver-specific delimiters and formatted messages.
 - Redis forget job stores sharing a client now use a single shutdown listener, released when the last store is destroyed.

@@ -36,75 +36,69 @@ local function index_page(id, at, topic)
 end
 `;
 
-// Every retained record with an ID up to the marker (KEYS[16]) is indexed.
-// A capture moves the marker to its own ID only from the ID before it, or
-// into an empty collection, so an ID taken by a writer of an earlier release,
-// which does not index, stays above the marker until ready() or page()
-// indexes it. Equal counts then also rule out page entries whose record that
-// writer removed.
+// Bind the indexed-through sequence to this collection's cursor generation.
+// A bare sequence or matching counts alone cannot distinguish reused ids.
 const PAGE_TRUST = `
 local function page_trusted()
 	local total = redis.call('ZCARD', KEYS[3])
-	if total ~= redis.call('ZCARD', KEYS[11]) then return false end
-	if total > 0 and not redis.call('GET', KEYS[14]) then return false end
-	return redis.call('GET', KEYS[16]) == redis.call('GET', KEYS[1])
+	if total ~= redis.call('ZCARD', KEYS[11]) or total ~= redis.call('HLEN', KEYS[13]) then return false end
+	if total == 0 then return redis.call('ZCARD', KEYS[12]) == 0 end
+	local generation, seq = redis.call('GET', KEYS[14]), redis.call('GET', KEYS[1])
+	return generation and seq and redis.call('GET', KEYS[16]) == generation .. ':' .. seq
 end
 `;
 
+// Only ready() supplies a proposed generation. Competing preparations share
+// one rebuild. A clear or expiry retires its generation and fences late writes.
 export const PAGE_STATE = `-- DLQ_PAGE_STATE
 ${PAGE_TRUST}
-return { redis.call('GET', KEYS[14]) or '', page_trusted() and 1 or 0, redis.call('GET', KEYS[16]) or '',
-	redis.call('GET', KEYS[1]) or '', redis.call('ZCARD', KEYS[3]) }
+local generation = redis.call('GET', KEYS[14]) or ''
+if page_trusted() then return { generation, 1 } end
+if ARGV[1] and redis.call('GET', KEYS[16]) ~= 'building:' .. generation then
+	generation = ARGV[1]
+	redis.call('UNLINK', KEYS[11], KEYS[12], KEYS[13])
+	redis.call('SET', KEYS[14], generation)
+	redis.call('SET', KEYS[16], 'building:' .. generation)
+	local ttl = redis.call('PTTL', KEYS[3])
+	if ttl >= 0 then
+		redis.call('PEXPIRE', KEYS[14], ttl)
+		redis.call('PEXPIRE', KEYS[16], ttl)
+	end
+end
+return { generation, 0 }
 `;
 
-// Move the marker to the sequence once every ID up to it is indexed. ARGV:
-// the sequence the caller indexed through ('' for none). Returns { 1 }, or
-// { 0, current sequence } when IDs were taken since.
+// Current captures update the record and both indexes atomically. If a
+// scan raced a deletion, the order check in BACKFILL_PAGE skips that id.
 export const ADVANCE_PAGES = `-- DLQ_PAGE_ADVANCE
-local seq = redis.call('GET', KEYS[1]) or ''
-if seq ~= ARGV[1] then return { 0, seq } end
-if seq == '' then redis.call('DEL', KEYS[16]) else redis.call('SET', KEYS[16], seq) end
+${PAGE_TRUST}
+if page_trusted() then return 1 end
+if redis.call('GET', KEYS[14]) ~= ARGV[1] then return 0 end
+local total = redis.call('ZCARD', KEYS[3])
+local seq = redis.call('GET', KEYS[1])
+if not seq or redis.call('ZCARD', KEYS[11]) ~= total or redis.call('HLEN', KEYS[13]) ~= total then return 0 end
+redis.call('SET', KEYS[16], ARGV[1] .. ':' .. seq)
 local ttl = redis.call('PTTL', KEYS[3])
 if ttl >= 0 then redis.call('PEXPIRE', KEYS[16], ttl) end
-return { 1 }
-`;
-
-// One old record's metadata is added only if a current writer has not already
-// indexed it. A clear, deletion or a reuse of its ID cannot replace new metadata.
-export const BACKFILL_PAGE = `-- DLQ_PAGE_BACKFILL
-${PAGE_INDEX}
-local id = ARGV[1]
-local at = redis.call('ZSCORE', KEYS[3], id)
-if not at or redis.call('HEXISTS', KEYS[13], id) == 1 then return 0 end
-if not redis.call('GET', KEYS[14]) then redis.call('SET', KEYS[14], ARGV[3]) end
-index_page(id, tonumber(at), ARGV[2])
-local ttl = redis.call('PTTL', KEYS[3])
-if ttl >= 0 then for i = 11, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end end
 return 1
 `;
 
-// A writer of an earlier release removes a record from the keys it knows and
-// leaves the record's page entries behind. Remove the page members whose ID
-// has no order score, with their topic member and mapping, so the index can
-// match the order set again. ARGV: the last member the previous call examined
-// ('' at first) and how many members to examine. Returns the last member
-// examined, or '' when none follows.
-export const PRUNE_PAGES = `-- DLQ_PAGE_PRUNE
-local limit = tonumber(ARGV[2])
-local members = redis.call('ZRANGEBYLEX', KEYS[11], ARGV[1] == '' and '-' or '(' .. ARGV[1], '+', 'LIMIT', 0, limit)
-for _, member in ipairs(members) do
-	local id = string.match(member, '/0*(%d+)$')
-	if not (id and redis.call('ZSCORE', KEYS[3], id)) then
-		redis.call('ZREM', KEYS[11], member)
-		local scoped = id and redis.call('HGET', KEYS[13], id)
-		if scoped then
-			redis.call('ZREM', KEYS[12], scoped)
-			redis.call('HDEL', KEYS[13], id)
-		end
-	end
+export const BACKFILL_PAGE = `-- DLQ_PAGE_BACKFILL
+${PAGE_INDEX}
+local id = ARGV[1]
+if redis.call('GET', KEYS[14]) ~= ARGV[3] then return 0 end
+local at = redis.call('ZSCORE', KEYS[3], id)
+if not at or redis.call('HEXISTS', KEYS[13], id) == 1 then return 0 end
+index_page(id, tonumber(at), ARGV[2])
+-- Reused ids can also inherit a stale payload size. Keep unknown charges
+-- unknown so that these records continue to travel one per page.
+if redis.call('HEXISTS', KEYS[10], id) == 1 then
+	if ARGV[4] == '' then redis.call('HDEL', KEYS[10], id)
+	else redis.call('HSET', KEYS[10], id, ARGV[4]) end
 end
-if #members < limit then return '' end
-return members[#members]
+local ttl = redis.call('PTTL', KEYS[3])
+if ttl >= 0 then for i = 11, 14 do redis.call('PEXPIRE', KEYS[i], ttl) end end
+return 1
 `;
 
 export const READ_PAGE = `-- DLQ_READ_PAGE

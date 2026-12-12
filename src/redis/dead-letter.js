@@ -29,7 +29,7 @@
  *   - `{prefix}dlq:page-member:{dlq}`   - HASH id -> topic page member for atomic removal
  *   - `{prefix}dlq:page-generation:{dlq}` - logical cursor identity until sequence reset
  *   - `{prefix}dlq:repair:{dlq}`        - short-lived token fencing legacy index repair
- *   - `{prefix}dlq:page-seq:{dlq}`      - sequence value through which every retained record is indexed
+ *   - `{prefix}dlq:page-seq:{dlq}`      - cursor generation and indexed sequence
  *
  * The literal `{dlq}` braces are a Redis Cluster hash tag, so every key shares
  * one slot and each mutation is one Lua script over all of them: a record can
@@ -78,7 +78,7 @@ import { execMultiSlot, firstCommandError, needsClusterTag } from '../shared/clu
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
 import { createHash } from 'node:crypto';
-import { PAGE_INDEX, PAGE_STATE, ADVANCE_PAGES, BACKFILL_PAGE, PRUNE_PAGES, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
+import { PAGE_INDEX, PAGE_STATE, ADVANCE_PAGES, BACKFILL_PAGE, READ_PAGE, pageTopic, validScoreKey } from './dead-letter-page.js';
 import { pageRequest, decodeBoundary, encodeBoundary } from '../shared/dead-letter-page.js';
 import { withBreaker } from '../shared/breaker.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
@@ -102,10 +102,6 @@ const FORGET_TOMBSTONE_MS = 10 * 60 * 1000;
 
 // Members examined per round trip while ready() builds the page index.
 const PREPARE_BATCH = 100;
-
-// Attempts to index IDs taken while the index is built, and to page after an
-// earlier writer changed the collection, before giving up.
-const PREPARE_ROUNDS = 3;
 
 // Maximum record ids dropped per DROP_SCRIPT call during purgeUser.
 const PURGE_DROP_BATCH = 512;
@@ -358,7 +354,10 @@ local empty = redis.call('ZCARD', KEYS[3]) == 0 and redis.call('ZCARD', KEYS[11]
 local previous = redis.call('GET', KEYS[1])
 redis.call('INCR', KEYS[1])
 local id = redis.call('GET', KEYS[1])
-if empty or (previous and redis.call('GET', KEYS[16]) == previous) then redis.call('SET', KEYS[16], id) end
+local generation = redis.call('GET', KEYS[14])
+if empty or (previous and redis.call('GET', KEYS[16]) == generation .. ':' .. previous) then
+	redis.call('SET', KEYS[16], generation .. ':' .. id)
+end
 redis.call('HSET', KEYS[2], id, json)
 redis.call('HSET', KEYS[10], id, ARGV[9])
 if ARGV[6] ~= '' then
@@ -512,15 +511,6 @@ export function createDeadLetter(client, options = {}) {
 	}
 	const live = (rec, cutoff) => rec !== null && !(rec.failedAt <= cutoff);
 
-	// A pre-index collection is upgraded by ready() at startup. Afterwards a
-	// writer of an earlier release can still capture or remove records without
-	// updating the page index; page and count then index it again before
-	// reading, so they never skip a retained record.
-	async function pageState() {
-		const [generation, trusted, marker, seq, total] = await evalCached(redis, PAGE_STATE, keys.length, ...keys);
-		return { generation, trusted: Number(trusted) === 1, prepared: marker !== '' || Number(total) === 0, seq };
-	}
-
 	// Index the given record ids that exist without a page entry.
 	async function backfill(ids, generation) {
 		for (let i = 0; i < ids.length; i += PREPARE_BATCH) {
@@ -530,53 +520,34 @@ export function createDeadLetter(client, options = {}) {
 			if (!missing.length) continue;
 			const jsons = await withBreaker(b, () => redis.hmget(recsKey, ...missing));
 			const command = evalCachedName(redis, BACKFILL_PAGE);
+			const commands = missing.map((id, j) => {
+				const record = parseRecord(id, jsons[j]);
+				let charge = '';
+				try {
+					if (record) charge = String(Buffer.byteLength(JSON.stringify(record.data) ?? ''));
+				} catch { /* An unknown payload size forces a single-record page. */ }
+				return [command, keys.length, ...keys, id, pageTopic(record?.topic), generation, charge];
+			});
 			await withBreaker(b, async () => {
-				const results = await execMultiSlot(redis, missing.map((id, j) => [
-					command, keys.length, ...keys, id, pageTopic(parseRecord(id, jsons[j])?.topic), generation
-				]));
+				const results = await execMultiSlot(redis, commands);
 				const error = firstCommandError(results);
 				if (error) throw error;
 			});
 		}
 	}
 
-	// Only the Redis calls run through the breaker: a record that does not
-	// parse and a collection changed by an older writer are not Redis failures.
-	// Resolves whether the index is trusted afterwards.
+	// Preparation alone may traverse retained rows. A page read must never
+	// trigger a scan, even if a restored collection has incomplete indexes.
 	async function preparePages() {
-		const initial = await withBreaker(b, pageState);
-		if (initial.trusted) return true;
-		const generation = randomUuid();
-		// Every record with an ID up to this sequence existed before the scan,
-		// so the scan reaches each one that is still retained when it ends.
-		let through = initial.seq;
+		const [generation, trusted] = await withBreaker(b, () => evalCached(redis, PAGE_STATE, keys.length, ...keys, randomUuid()));
+		if (Number(trusted) === 1) return true;
 		let cursor = '0';
 		do {
 			const [next, entries] = await withBreaker(b, () => redis.zscan(orderKey, cursor, 'COUNT', PREPARE_BATCH));
 			await backfill(entries.filter((_, j) => j % 2 === 0), generation);
 			cursor = String(next);
 		} while (cursor !== '0');
-		// IDs taken while the scan ran are indexed by ID before the marker moves.
-		let advanced = false;
-		for (let round = 0; round < PREPARE_ROUNDS; round++) {
-			const [done, current] = await withBreaker(b, () => evalCached(redis, ADVANCE_PAGES, keys.length, ...keys, through));
-			if (Number(done) === 1) { advanced = true; break; }
-			const from = through === '' ? 0n : BigInt(through);
-			const to = current === '' ? 0n : BigInt(current);
-			if (to < from || to - from > BigInt(PREPARE_BATCH * PREPARE_ROUNDS)) return false;
-			const taken = [];
-			for (let id = from + 1n; id <= to; id++) taken.push(String(id));
-			await backfill(taken, generation);
-			through = current;
-		}
-		if (!advanced) return false;
-		// An earlier writer removes records and leaves their page entries.
-		let after = '';
-		do {
-			const from = after;
-			after = await withBreaker(b, () => evalCached(redis, PRUNE_PAGES, keys.length, ...keys, from, PREPARE_BATCH));
-		} while (after);
-		return (await withBreaker(b, pageState)).trusted;
+		return Number(await withBreaker(b, () => evalCached(redis, ADVANCE_PAGES, keys.length, ...keys, generation))) === 1;
 	}
 	let preparing;
 	function prepare() {
@@ -585,28 +556,14 @@ export function createDeadLetter(client, options = {}) {
 	}
 
 	async function readPage(request, mode) {
-		for (let attempt = 0; ; attempt++) {
-			const state = await withBreaker(b, pageState);
-			if (!state.prepared) throw new Error('redis dead-letter: call ready() to index the existing collection before paging');
-			if (state.trusted) {
-				const result = await readIndexed(request, mode, state.generation);
-				if (result !== undefined) return result;
-			}
-			if (attempt === PREPARE_ROUNDS) {
-				throw new Error('redis dead-letter: a writer of an earlier release kept changing the collection while it was indexed; upgrade every writer');
-			}
-			await prepare();
-		}
-	}
-
-	// Resolves undefined when the index stopped being trusted after pageState.
-	async function readIndexed(request, mode, generation) {
+		const [generation, trusted] = await withBreaker(b, () => evalCached(redis, PAGE_STATE, keys.length, ...keys));
+		if (Number(trusted) !== 1) throw new Error('redis dead-letter: call ready() to index the existing collection before paging');
 		const namespace = 'redis:' + createHash('sha256').update(JSON.stringify([seqKey, generation])).digest('base64url');
 		const boundary = decodeBoundary(request.after, namespace, request.topic, validScoreKey);
 		const [status, result, next] = await withBreaker(b, () => evalCached(redis, READ_PAGE, keys.length, ...keys,
 			generation, request.topic === undefined ? '-' : pageTopic(request.topic),
 			boundary?.failedAt ?? '', boundary?.id ?? '', request.limit, request.maxBytes, ttlMs, mode));
-		if (Number(status) === -2) return undefined;
+		if (Number(status) === -2) throw new Error('redis dead-letter: call ready() to rebuild incomplete page indexes');
 		if (Number(status) === -1) {
 			// A clear or initial capture changed the collection between our two reads.
 			// Recheck the namespace of an old cursor. A fresh traversal can use the
@@ -759,7 +716,7 @@ export function createDeadLetter(client, options = {}) {
 	return {
 		async ready() {
 			if (!(await prepare())) {
-				throw new Error('redis dead-letter: the collection changed while ready() indexed it, as a writer of an earlier release does; upgrade every writer, then call ready() again');
+				throw new Error('redis dead-letter: the collection changed during preparation, call ready() again');
 			}
 		},
 
