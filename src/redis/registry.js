@@ -45,6 +45,7 @@ import { assert } from '../shared/assert.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
+import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -783,6 +784,18 @@ export function createConnectionRegistry(client, options) {
 		} catch {
 			return Object.create(null);
 		}
+	}
+
+	// Erasure also has to reach peers. A missed forget can leave a remote
+	// owner refreshing the very row that was deleted.
+	async function announceForget(userId) {
+		const raw = encodeEnvelope(userEvent('forget', userId));
+		await withBreaker(breaker, () => evalCached(redis, ANNOUNCE_EVENT, 1, userKey(userId), eventsChannel, raw));
+	}
+
+	function incompleteErasure(removed, cause) {
+		const error = operationError('ERASURE_INCOMPLETE', 'registry: purgeUser could not confirm complete erasure');
+		return Object.assign(error, { cause: withoutCommandData(cause), erasureIncomplete: true, removed });
 	}
 
 	async function publishEvent(envelope, userId) {
@@ -2053,31 +2066,27 @@ export function createConnectionRegistry(client, options) {
 		const userId = identityKey(identity);
 		applyForgetEvent(userId);
 		let removed = 0;
-		let failure = null;
+		let failure;
 		let residue = false;
-		if (!tryGuardBreaker()) failure = operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure');
-		else {
-			try {
-				const [row, legacy] = await Promise.allSettled([
-					redis.del(userKey(userId)),
-					redis.exists(client.key(keyPrefix + 'conns:' + identity.userId))
-				]);
-				if (row.status === 'rejected') failure = row.reason;
-				else removed = Number(row.value) > 0 ? 1 : 0;
-				if (legacy.status === 'rejected') failure ??= legacy.reason;
-				else residue = Number(legacy.value) > 0;
-				if (failure) breaker?.failure(failure);
-				else breaker?.success();
-			} catch (err) {
-				failure = err;
-				breaker?.failure(err);
-			}
+		if (!tryGuardBreaker()) throw incompleteErasure(0, operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure'));
+		try {
+			const [row, legacy] = await Promise.allSettled([
+				redis.del(userKey(userId)),
+				redis.exists(client.key(keyPrefix + 'conns:' + identity.userId))
+			]);
+			if (row.status === 'rejected') failure = incompleteErasure(removed, row.reason);
+			else removed = Number(row.value) > 0 ? 1 : 0;
+			if (legacy.status === 'rejected') failure ??= incompleteErasure(removed, legacy.reason);
+			else residue = Number(legacy.value) > 0;
+			if (failure) breaker?.failure(failure.cause);
+			else breaker?.success();
+		} catch (err) {
+			failure = incompleteErasure(removed, err);
+			breaker?.failure(err);
 		}
-		await publishEvent(userEvent('forget', userId), userId);
-		if (failure) {
-			const error = operationError('ERASURE_INCOMPLETE', 'registry: purgeUser could not confirm the routing row was removed');
-			throw Object.assign(error, { cause: withoutCommandData(failure), erasureIncomplete: true, removed });
-		}
+		try { await announceForget(userId); }
+		catch (err) { failure ??= incompleteErasure(removed, err); }
+		if (failure) throw failure;
 		if (residue) throw legacyResidueError('ERASURE_INCOMPLETE', 'registry: a registration written by identify() names no tenant and may hold this user id', removed);
 		return removed;
 	}
@@ -2123,28 +2132,14 @@ export function createConnectionRegistry(client, options) {
 			if (qualified) return purgeIdentityUser(purgeIdentity(tenantId, userId, 'registry: purgeUser'));
 			applyForgetEvent(userId);
 			let removed = 0;
-			let failure = null;
 			try {
-				guardBreaker(breaker);
-			} catch (err) {
-				failure = err;
-			}
-			if (!failure) {
-				try {
-					const deleted = await redis.del(userKey(userId));
-					removed = Number(deleted) > 0 ? 1 : 0;
-					breaker?.success();
-				} catch (err) {
-					failure = err;
-					breaker?.failure(err);
-				}
-			}
-			if (!failure) {
-				await publishEvent({ type: 'forget', userId, instanceId }, userId);
+				const deleted = await withBreaker(breaker, () => redis.del(userKey(userId)));
+				removed = Number(deleted) > 0 ? 1 : 0;
+				await announceForget(userId);
 				return removed;
+			} catch (err) {
+				throw incompleteErasure(removed, err);
 			}
-			const error = operationError('ERASURE_INCOMPLETE', 'registry: purgeUser could not confirm the routing row was removed');
-			throw Object.assign(error, { cause: withoutCommandData(failure), erasureIncomplete: true, removed });
 		},
 		hooks: {
 			async open(ws, ctx) {

@@ -2557,10 +2557,33 @@ describe('redis connection registry', () => {
 		});
 	});
 
-	describe('purgeUser failure handling in default identify mode', () => {
+	describe('purgeUser failure handling', () => {
 		afterEach(() => {
 			vi.useRealTimers();
 			vi.restoreAllMocks();
+		});
+
+		it.each([false, true])('reports a refused forget announcement after durable removal (qualified %s)', async qualified => {
+			const breaker = createCircuitBreaker({ failureThreshold: 2 });
+			const r = createConnectionRegistry(client, {
+				...(qualified
+					? { identifyIdentity: () => ({ tenantId: null, userId: 'u-1' }) }
+					: { identify: () => 'u-1' }),
+				breaker
+			});
+			try {
+				await r.hooks.open(wsWithSession({}, 's-1'), { platform });
+				const refusal = Object.assign(new Error('NOPERM'), { command: { name: 'eval', args: ['secret'] } });
+				vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(refusal);
+				const error = await r.purgeUser(null, 'u-1').catch(e => e);
+				expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
+				expect(error.cause.command).toEqual({ name: 'eval' });
+				expect(breaker.failures).toBe(1);
+				expect(await r.purgeUser(null, 'u-1')).toBe(0);
+			} finally {
+				await r.destroy();
+				breaker.destroy();
+			}
 		});
 
 		it('throws ERASURE_INCOMPLETE with redacted cause when redis.del fails', async () => {

@@ -308,6 +308,8 @@ export interface RedisPresenceTracker {
 	 * cluster (DEL the per-user hash + HDEL the topic hash + broadcast a leave).
 	 * Matches the configured selected key against userId, including any
 	 * reserved-prefix escaping. Returns the number of topics removed.
+	 * Failed removals and leave announcements reject with `ERASURE_INCOMPLETE`
+	 * and the confirmed count in `removed`.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
 	 * outside the tenant namespace.
 	 */

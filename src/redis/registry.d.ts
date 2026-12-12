@@ -133,7 +133,9 @@ export interface ConnectionRegistry<Target = string> {
 	/**
 	 * Right-to-erasure: delete a user's connection entry (conns:{userId})
 	 * unconditionally, clear this instance's in-memory maps, and broadcast a
-	 * forget event so every replica drops the user. With `identify` it is
+	 * forget event so every replica drops the user. Both modes reject with
+	 * `ERASURE_INCOMPLETE` if deletion or the announcement fails. The
+	 * `removed` count includes confirmed deletions. With `identify` it is
 	 * keyed by raw userId, so `tenantId` is accepted for the uniform store
 	 * contract but does not scope. With `identifyIdentity` it removes exactly
 	 * `(tenantId, userId)` (`null` is only the untenanted scope) and rejects

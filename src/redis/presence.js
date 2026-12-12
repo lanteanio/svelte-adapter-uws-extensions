@@ -2073,7 +2073,7 @@ export function createPresence(client, options = {}) {
 				throw incompleteErasure(0, err);
 			}
 			let n = 0;
-			let firstFailure = null;
+			let firstFailure;
 			for (const k of keys) {
 				if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
 				const topic = k.slice(prefix.length, k.length - suffix.length);
@@ -2091,7 +2091,7 @@ export function createPresence(client, options = {}) {
 						if (err) throw err;
 					});
 				} catch (err) {
-					if (firstFailure === null) firstFailure = err;
+					firstFailure ??= { cause: err };
 					if (err?.code === 'CIRCUIT_BROKEN') break;
 					continue;
 				}
@@ -2110,10 +2110,17 @@ export function createPresence(client, options = {}) {
 				if (wasHeld && !channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
 				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
 				// not per-user state - purging a user must leave it untouched.
-				try { await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null }); } catch { /* leave broadcast best-effort */ }
 				n++;
+				try {
+					const msg = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null });
+					if (!msg) throw new Error('redis presence: erasure leave exceeds maxEnvelopeBytes');
+					await withBreaker(b, () => redis.publish(eventChannel(topic), msg));
+				} catch (err) {
+					firstFailure ??= { cause: err };
+					if (err?.code === 'CIRCUIT_BROKEN') break;
+				}
 			}
-			if (firstFailure !== null) throw incompleteErasure(n, firstFailure);
+			if (firstFailure) throw incompleteErasure(n, firstFailure.cause);
 			return n;
 		},
 

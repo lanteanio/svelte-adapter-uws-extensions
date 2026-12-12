@@ -2648,6 +2648,21 @@ describe('redis presence purgeUser failures', () => {
 		vi.restoreAllMocks();
 	});
 
+	it('reports a refused leave announcement after durable removal', async () => {
+		const client = mockRedisClient('purge-leave:');
+		const breaker = createCircuitBreaker({ failureThreshold: 2 });
+		const tracker = createPresence(client, { heartbeat: 60000, ttl: 180, breaker });
+		cleanup.push(tracker, breaker);
+		await tracker.join(mockWs({ id: 'u1' }), 'room', mockPlatform());
+		const refusal = Object.assign(new Error('NOPERM'), { command: { name: 'publish', args: ['secret'] } });
+		vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(refusal);
+		const error = await tracker.purgeUser(null, 'u1').catch(e => e);
+		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
+		expect(error.cause.command).toEqual({ name: 'publish' });
+		expect(breaker.failures).toBe(1);
+		expect(await tracker.list('room')).toEqual([]);
+	});
+
 	it('throws ERASURE_INCOMPLETE with redacted cause when SCAN fails', async () => {
 		const client = mockRedisClient('purge-scan:');
 		const platform = mockPlatform();
