@@ -153,9 +153,12 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 		const crdt = createCrdtCluster(client, { persistLeaseMs: 300, onError: () => {} });
 		stoppers.push(() => crdt.destroy());
 		crdt.onMessage({ onUpdate() {}, onSyncRequest(declKey, topic, sv, from) { crdt.sendSyncReply(declKey, topic, DOC, from); }, onSyncReply() {} });
-		await sleep(200);
+		// A publish still awaiting a reply can legitimately block persistence
+		// without a cause. Wait for the server's actual refusal first.
+		const publish = vi.spyOn(client.redis, 'publish');
 		crdt.relayUpdate('decl', 'doc-' + token, DOC);
-		await sleep(300);
+		await vi.waitFor(() => expect(publish).toHaveBeenCalled(), { timeout: 5000 });
+		await expect(publish.mock.results[0].value).rejects.toThrow(/^NOPERM/);
 		const pending = await crdt.acquirePersist('doc-' + token).catch((e) => e);
 		expect(pending.code).toBe('CRDT_RELAY_PENDING');
 		expect(pending.cause.message).toMatch(/^NOPERM/);

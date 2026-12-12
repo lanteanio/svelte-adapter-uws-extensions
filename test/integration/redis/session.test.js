@@ -116,21 +116,19 @@ describe('redis distributed session (integration)', () => {
 
 	describe('sliding TTL', () => {
 		it('get refreshes the PEXPIRE while the entry is alive (default)', async () => {
-			const sessions = createDistributedSession(client, { ttlMs: 600 });
+			const sessions = createDistributedSession(client, { ttlMs: 30_000 });
+			const key = client.key('sess:tok');
 			await sessions.set('tok', { v: 1 });
 
-			// Read repeatedly across what would otherwise be the original
-			// expiry window. Each get refreshes; final PTTL is still positive.
-			// The gaps elapse on Redis's OWN clock (TIME) - where the PX
-			// deadline decays - so the window genuinely burns down between
-			// reads regardless of host/VM clock drift.
+			// Shorten the live TTL on the primary. Every read must extend it
+			// again, even if a busy worker paused between round trips.
 			for (let i = 0; i < 6; i++) {
-				await waitRedisMs(client, 150);
+				expect(await client.redis.pexpire(key, 10_000)).toBe(1);
 				expect(await sessions.get('tok')).toEqual({ v: 1 });
+				const pttl = await client.redis.pttl(key);
+				expect(pttl).toBeGreaterThan(10_000);
+				expect(pttl).toBeLessThanOrEqual(30_000);
 			}
-			const pttl = await client.redis.pttl(client.key('sess:tok'));
-			expect(pttl).toBeGreaterThan(0);
-			expect(pttl).toBeLessThanOrEqual(600);
 		});
 
 		it('get does not refresh when refreshOnGet: false', async () => {
