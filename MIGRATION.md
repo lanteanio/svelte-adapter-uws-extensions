@@ -300,7 +300,7 @@ sequence authority contract for explicit `null` and `bigint` choices, keeping
 local and relayed publications consistent.
 
 <!-- compatibility-migration-action:start -->
-**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.98` or a compatible 0.6 release in the same
+**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.98` or another version in the peer range in the same
 upgrade. The ecosystem packages move together (see the version table in the
 README).
 <!-- compatibility-migration-action:end -->
@@ -2374,10 +2374,6 @@ ALTER TABLE svti_tasks RENAME COLUMN idempotency_key TO svti_idempotency_key;
 **How to migrate.** Update destructuring:
 
 ```js
-// before
-export const { subscribe, close } = presence.hooks;
-
-// after
 export const { subscribe, unsubscribe, close } = presence.hooks;
 ```
 
@@ -2425,12 +2421,6 @@ export async function open(ws, ctx) {
 **How to migrate.** Call `cursors.attach(ws, topic, platform)` from your "join room" RPC (the same place you call `presence.join`), and `cursors.detach` from your "leave room" RPC if the user stays connected:
 
 ```js
-// before - publishes went into an empty subscriber set on adapter next.21+
-export async function joinBoard(ws, { topic, platform }) {
-  await presence.join(ws, topic, platform);
-}
-
-// after
 export async function joinBoard(ws, { topic, platform }) {
   await presence.join(ws, topic, platform);
   await cursors.attach(ws, topic, platform);
@@ -2459,13 +2449,7 @@ The public JS API on `createPresence` is unchanged (`join`, `leave`, `sync`, `li
 **How to migrate.** Apps with a custom WebSocket client decoding presence frames must swap their decoder from the four legacy event names to `state` / `diff`:
 
 ```js
-// before
-case 'list':    setAll(payload); break;
-case 'join':    add(payload.key, payload.data); break;
-case 'leave':   remove(payload.key); break;
-case 'updated': set(payload.key, payload.data); break;
-
-// after
+switch (event) {
 case 'state':
   state.clear();
   for (const k of Object.keys(payload)) state.set(k, payload[k]);
@@ -2474,6 +2458,7 @@ case 'diff':
   for (const k of Object.keys(payload.joins)) state.set(k, payload.joins[k]);
   for (const k of Object.keys(payload.leaves)) state.delete(k);
   break;
+}
 ```
 
 Apps using `svelte-realtime` get the new shape automatically. Apps using only the adapter's bundled in-memory `createPresence` plugin are unaffected; that plugin already used the new shape.
@@ -2510,7 +2495,7 @@ These change observable runtime behavior. Most apps are unaffected; a few will n
 
 ```js
 try {
-  await replay.publish(topic, event, data);
+  await replay.publish(platform, topic, event, data);
 } catch (err) {
   if (err instanceof ReplayStorageError) {
     const root = err.cause;

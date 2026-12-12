@@ -73,7 +73,7 @@ describe('installed adapter compatibility declaration', () => {
 		const blocks = renderBlocks(parsed, pkg, adapter);
 		expect(blocks.table).toContain('| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0.');
 		expect(blocks.table).toContain('| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |');
-		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
+		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version);
 		// A file read under the wrong schema is refused rather than guessed at.
 		expect(() => validateCompatibility(parsed, pkg, adapter, { schema: '1' })).toThrow('Unsupported compatibility schema');
 	});

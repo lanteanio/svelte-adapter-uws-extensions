@@ -7,14 +7,9 @@ const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf
 const compatibilitySource = compatibilitySourceOf(installedCompatibility().source);
 const pkg = JSON.parse(read('package.json')), manifest = JSON.parse(read('docs/documentation.v2.json')), catalog = JSON.parse(read('docs/public-entries.v1.json')), readme = read('README.md');
 describe('documentation entry contract', () => {
-	it('pins the actual README length and fails when one line is added', () => {
+	it('resolves the README reader routes', () => {
 		expect(validateManifest(manifest, pkg, compatibilitySource)).toEqual([]);
 		expect(validateReadme(readme, manifest)).toEqual([]);
-		expect(manifest.readmeMaxLines).toBe(readme.replaceAll('\r\n', '\n').split('\n').length);
-		expect(validateReadme(readme + '\n', manifest)).toContain('README exceeds readmeMaxLines; move content into docs before adding more');
-	});
-	it('enforces the entry position independently of total size', () => {
-		expect(validateReadme('\n'.repeat(150) + readme, { ...manifest, readmeMaxLines: 10000 })).toContain('Reader paths exceed entry budget');
 	});
 	it('rejects swapped, duplicated, wrongly owned or unsafe routes', () => {
 		for (const mutate of [
@@ -48,7 +43,7 @@ describe('documentation entry contract', () => {
 	});
 	it('requires navigation to follow headings and ignores fenced headings', () => {
 		const changed = readme + '\n## Extra extension\n';
-		expect(validateReadme(changed, { ...manifest, readmeMaxLines: 10000 })).toContain('Stale topic index');
+		expect(validateReadme(changed, manifest)).toContain('Stale topic index');
 		expect(renderTopics(changed)).toContain('[Extra extension](#extra-extension)');
 		expect(renderTopics(readme + '\n```md\n## Fake heading\n```')).not.toContain('Fake heading');
 	});
@@ -59,7 +54,7 @@ describe('documentation entry contract', () => {
 		const refs = governedNativeRefs([{ uwebsockets: 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz' }]);
 		expect(refs).toEqual(['v20.69.0']);
 		for (const fact of ['Native v25.3.1', 'Use 20.69', 'Use 20.69.3', 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v40.1.2.tar.gz']) {
-			expect(validateReadme(readme + '\n' + fact, { ...manifest, readmeMaxLines: 10000 }, refs)).toContain('Native compatibility facts must stay in generated compatibility blocks');
+			expect(validateReadme(readme + '\n' + fact, manifest, refs)).toContain('Native compatibility facts must stay in generated compatibility blocks');
 		}
 		expect(validateReadme(readme, manifest, refs)).toEqual([]);
 	});

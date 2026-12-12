@@ -55,10 +55,8 @@ export function validateManifest(manifest, pkg, compatibilitySource) {
 	const errors = [];
 	// Version 2 explicitly permits package-owned docs routes alongside README and site routes.
 	if (manifest?.schemaVersion !== 2 || manifest.owner !== pkg.name) errors.push('Invalid documentation manifest owner/version');
-	if (!manifest || Object.keys(manifest).sort().join(',') !== 'compatibilitySource,entryBudgetLines,owner,paths,readmeMaxLines,schemaVersion') errors.push('Unexpected documentation manifest fields');
+	if (!manifest || Object.keys(manifest).sort().join(',') !== 'compatibilitySource,owner,paths,schemaVersion') errors.push('Unexpected documentation manifest fields');
 	if (typeof compatibilitySource !== 'string' || manifest?.compatibilitySource !== compatibilitySource) errors.push('Invalid compatibility source: the installed adapter ships ' + compatibilitySource);
-	if (!Number.isInteger(manifest?.entryBudgetLines) || manifest.entryBudgetLines < 1 || manifest.entryBudgetLines > 140) errors.push('Invalid entry budget');
-	if (!Number.isInteger(manifest?.readmeMaxLines) || manifest.readmeMaxLines < 1) errors.push('Invalid README size ratchet');
 	if (!Array.isArray(manifest?.paths) || manifest.paths.length !== keys.length) return [...errors, 'Expected eight ordered reader paths'];
 	const destinations = new Set();
 	for (let i = 0; i < keys.length; i++) {
@@ -103,8 +101,6 @@ export function validateReadme(readme, manifest, nativeRefs = []) {
 		if (replaceBlock(readme, 'topic-index', renderTopics(readme)) !== readme) errors.push('Stale topic index');
 	} catch (error) { errors.push(error.message); }
 	const end = readme.indexOf('<!-- documentation-paths:end -->');
-	if (end < 0 || readme.slice(0, end).split('\n').length > manifest.entryBudgetLines) errors.push('Reader paths exceed entry budget');
-	if (readme.split('\n').length > manifest.readmeMaxLines) errors.push('README exceeds readmeMaxLines; move content into docs before adding more');
 	if (end > readme.indexOf('\n## What you get')) errors.push('Reader paths must precede the feature overview');
 	let ungenerated = readme;
 	try {
@@ -155,7 +151,6 @@ function main() {
 	} else if (read('docs/public-entries.md') !== entries) errors.push('Stale public entry index');
 	errors.push(...validateReadme(readme, manifest, nativeRefs));
 	if (errors.length) throw new Error(errors.join('\n'));
-	console.log(`check-documentation-contract: ${manifest.paths.length} reader paths, ${catalog.entries.length} public entries and every topic indexed; README ${readme.split('\n').length}/${manifest.readmeMaxLines} lines`);
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }

@@ -72,23 +72,24 @@ This Svelte reference uses the resolver above with realtime's `degradation` stor
   import { degradation } from 'svelte-realtime/client';
   import { resolveNotice } from '$lib/notice.js';
 
-  let locale = 'en';
-  let announced = '';
+  const locale = 'en';
+  let announced = $state('');
   let wasActive = false;
-  let retryAt = null;
+  let retryAt = $state(null);
 
-  $: visibleCopy = $degradation.active
+  const visibleCopy = $derived($degradation.active
     ? resolveNotice($degradation.mitigation, locale)
-    : resolveNotice($degradation.recovery, locale, 'restored');
-  $: savingUnavailable = $degradation.active &&
-    Boolean($degradation.mitigation?.rpcs?.includes('orders/create'));
-  $: if ($degradation.active !== wasActive) {
+    : resolveNotice($degradation.recovery, locale, 'restored'));
+  const savingUnavailable = $derived($degradation.active &&
+    Boolean($degradation.mitigation?.rpcs?.includes('orders/create')));
+  $effect(() => {
+    if ($degradation.active === wasActive) return;
     wasActive = $degradation.active;
     announced = visibleCopy;
     retryAt = wasActive && Number.isFinite($degradation.mitigation?.retryAfterMs)
       ? Date.now() + $degradation.mitigation.retryAfterMs
       : null;
-  }
+  });
 
   function saveOrder() {
     if (savingUnavailable) return;
@@ -104,7 +105,7 @@ This Svelte reference uses the resolver above with realtime's `degradation` stor
   type="button"
   aria-disabled={savingUnavailable}
   aria-describedby={savingUnavailable ? 'degradation-reason' : undefined}
-  on:click={saveOrder}
+  onclick={saveOrder}
 >Save order</button>
 {#if retryAt !== null}
   <p>Retry at <time datetime={new Date(retryAt).toISOString()}>{new Date(retryAt).toISOString()}</time></p>

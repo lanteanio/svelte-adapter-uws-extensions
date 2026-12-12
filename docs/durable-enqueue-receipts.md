@@ -9,6 +9,8 @@ from `enqueue()`, which inserts a fresh task ID on every call and only forwards
 ## Surface and scope
 
 ```ts
+import type { TaskRunOptions } from 'svelte-adapter-uws-extensions/postgres/tasks';
+
 interface TaskEnqueueReceipt {
   taskId: string;
   dedupExpiresAt: number; // database epoch milliseconds
@@ -22,9 +24,10 @@ interface TaskEnqueueReceiptQuery {
   tenantId: string | null;
   idempotencyKey: string;
 }
-// Methods on the task runner:
-enqueueOnce(name: string, options: TaskEnqueueOnceOptions): Promise<TaskEnqueueReceipt>;
-lookupEnqueueReceipt(name: string, query: TaskEnqueueReceiptQuery): Promise<TaskEnqueueReceipt | null>;
+interface ReceiptMethods {
+  enqueueOnce(name: string, options: TaskEnqueueOnceOptions): Promise<TaskEnqueueReceipt>;
+  lookupEnqueueReceipt(name: string, query: TaskEnqueueReceiptQuery): Promise<TaskEnqueueReceipt | null>;
+}
 ```
 
 A key is scoped by the task table (and so its database and schema), the exact

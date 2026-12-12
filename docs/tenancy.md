@@ -25,8 +25,11 @@ const limiter = createRateLimit(redis, {
   budget: 'tenant'
 });
 
-const verdict = await limiter.consume(ws);
-if (!verdict.allowed) return;
+export async function handleRequest(ws, run) {
+  const verdict = await limiter.consume(ws);
+  if (!verdict.allowed) return;
+  return run();
+}
 ```
 
 `budget: 'principal'` remains the default and gives each `keyBy` result its own allowance inside the tenant namespace. Both modes use the adapter's frozen attribution when `tenant` is omitted and cache that immutable answer per connection. An explicit `tenant: ws => id` resolver overrides that source, including a null answer. Without attribution or a resolver, principal mode retains its unscoped keys; tenant mode rejects `consume` and `peek` because an unidentified connection cannot name a tenant allowance. Tenant ids must be non-empty strings without NUL bytes in tenant mode.

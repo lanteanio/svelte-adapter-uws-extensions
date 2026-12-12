@@ -138,7 +138,7 @@ For mixed-version reports, first capture the adapter boot banner package tuple (
 
 <!-- compatibility-install:start -->
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.66 ioredis
+npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.66
 npm exec -- svelte-adapter-uws-preflight
 ```
 <!-- compatibility-install:end -->
@@ -377,6 +377,7 @@ The platform returned by `bus.wrap()` on either bus also has `relayCoalesced(top
 
 Both buses reach the other workers of a process through Redis, as they reach other instances. The wrapped platform exposes the adapter's `platform.processId` when it has one, and the buses drop incoming envelopes stamped with this process's id. A multi-worker adapter refuses a publish that would draw its per-worker sequence counter, so pass `{ seq: false }` for volatile events or the seq an ordered source allocated. See [worker and process delivery](./docs/worker-delivery.md) for batching, oversized envelopes, replay and the presence, cursor and groups modules.
 
+<!-- doc-code: ambient names="distributed,pos,todo" -->
 ```js
 distributed.publish('cursor:42', 'move', pos, { seq: false });
 distributed.topic('todos').created(todo, { seq: false });
@@ -386,6 +387,7 @@ distributed.topic('todos').created(todo, { seq: false });
 
 When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch, and receivers fan out via `platform.publishBatched` so each subscriber sees **one** WebSocket frame per call.
 
+<!-- doc-code: ambient names="a,b,c,distributed" -->
 ```js
 distributed.publishBatched([
   { topic: 'org:42:items', event: 'updated', data: a },
@@ -431,6 +433,7 @@ See [Notifying clients of degradation](#notifying-clients-of-degradation) for th
 
 When the breaker trips, the bus already emits a `degraded` event - but on its own each client just learns "something is degraded" and typically retries immediately, the worst response under load. A degradation policy precomputes the recommended client action for the failure and ships it WITH the event, de-herded so the resulting client retries spread across the cooldown:
 
+<!-- doc-code: ambient names="breaker,redis" -->
 ```js
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createDegradationPolicy } from 'svelte-adapter-uws-extensions/degradation';
@@ -464,6 +467,7 @@ The mitigation rides the `degraded` event; svelte-realtime (`>= 0.6.0-next.47`) 
 
 #### Setup
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 
@@ -500,6 +504,7 @@ Activate in `init`, which the adapter runs once at startup, so an activation fai
 
 `bus.followBatch(topics)` groups the input topics by shard channel and `SSUBSCRIBE`s any new channels in one round trip. Pairs with the adapter's `subscribeBatch` hook (`hooks.ws.subscribeBatch`) so an N-topic subscribe batch lands as one round-trip-per-channel rather than one round-trip-per-topic. With the adapter's client-side coalescing (next.7+), the win covers initial-mount subscribes too, not just reconnect resubscribes.
 
+<!-- doc-code: ambient names="bus" -->
 ```js
 // Sequential calls use one round trip per topic:
 const subscribeIndividually = async (ws, topics) => {
@@ -518,6 +523,7 @@ Single `follow` / `unfollow` keep their existing semantics; `followBatch` is pur
 
 `distributed.publishBatched(messages)` ships **one** SPUBLISH envelope per shard channel per call. Receivers fan out via `platform.publishBatched` so each follower sees **one** WebSocket frame per call.
 
+<!-- doc-code: ambient names="a,b,c,distributed" -->
 ```js
 distributed.publishBatched([
   { topic: 'chat:room1', event: 'msg',     data: a },
@@ -618,6 +624,7 @@ export const replay = createReplay(redis, {
 
 #### Usage
 
+<!-- doc-code: ambient names="db,replay" -->
 ```js
 // In a form action or API route
 export const actions = {
@@ -631,6 +638,7 @@ export const actions = {
 
 The buffer publishes the sequence and generation from the same durable write. Clients that advertise `seq.epoch:1` receive both on numbered live frames, including the first frame after a topic reset. Older clients receive the sequence alone. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` sends while storage is down, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
 
+<!-- doc-code: ambient names="db,replay" -->
 ```js
 // In +page.server.js
 export async function load() {
@@ -639,6 +647,7 @@ export async function load() {
 }
 ```
 
+<!-- doc-code: ambient names="replay" -->
 ```js
 // In hooks.ws.js - replay() authorizes the topic and answers `denied` itself
 export async function message(ws, { data, platform }) {
@@ -654,6 +663,7 @@ export async function message(ws, { data, platform }) {
 
 The adapter's WebSocket `resume` hook fires on reconnect when the client presents per-topic `lastSeenSeqs` from `sessionStorage`. `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
 
+<!-- doc-code: ambient names="createReplay,redis" -->
 ```js
 // src/lib/server/replay.js
 export const replay = createReplay(redis);
@@ -673,6 +683,7 @@ The hook resolves the **covered watermark** - `{ [topic]: highestSeqCovered }` f
 
 For finer control - custom truncation handling, gathering several gap-fills before flushing, mixing in other resume work - compose by hand. A custom hook also assumes responsibility for bounding the hostile wire map; iterate and stop instead of materializing all entries with `Object.entries`. Keep returning the per-topic watermark so the cutover dedup stays exact:
 
+<!-- doc-code: ambient names="replay" -->
 ```js
 export async function resume(ws, { lastSeenSeqs, platform }) {
   const covered = Object.create(null);
@@ -712,6 +723,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 - Listpack encoding is more compact than sorted-set encoding for typical message shapes - meaningfully smaller memory for buffers in the thousands of entries per topic.
 - Stream IDs are `<seq>-0` where `seq` is the same INCR counter the sorted-set backend uses. `XRANGE` against `(seq-0` filters natively by sequence number, so range queries skip the app-side scan the sorted-set backend does for some paths.
 
+<!-- doc-code: ambient names="createReplay,redis" -->
 ```js
 const replay = createReplay(redis, {
   storage: 'stream',
@@ -731,6 +743,7 @@ The stream backend works on Redis 5+; listpack encoding is the Redis 7+ default 
 
 `migrateReplayToStream(client, options?)` copies an existing topic's buffer from the default sorted-set storage to the stream storage. Because both backends share the `replay:seq:{topic}` and `replay:epoch:{topic}` keys, it copies only the message buffer - the seq high-water and the reset epoch are already correct for the stream backend, so resume-by-seq and resume-by-epoch keep working across the switch.
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 import { createReplay, migrateReplayToStream } from 'svelte-adapter-uws-extensions/redis/replay';
 
@@ -758,6 +771,7 @@ A run that crashes mid-topic leaves a partial target stream; re-run with `force`
 
 For producers that need at-most-once semantics under retry, the stream backend exposes `publishIdempotent`:
 
+<!-- doc-code: ambient names="createReplay,order,platform,redis" -->
 ```js
 const replay = createReplay(redis, { storage: 'stream' });
 
@@ -779,6 +793,7 @@ This pairs with the durable task runner (`postgres/tasks`): a task that publishe
 
 For loss-sensitive flows (audit logs, financial events) opt in with `durability: 'replicated'`. `publish()` confirms each write with `WAIT minReplicas replicationTimeoutMs` on the master that took it: the write and its WAIT go out in one pipeline on a connection of the store's own, so the confirmation holds on a Redis Cluster too, and a burst shares one WAIT per master ([how a publish is confirmed](docs/replay-durability.md)). Call `replay.destroy()` to close the buffer's replication sockets during teardown. If fewer than `minReplicas` replicas ack within the timeout, `publish()` throws `ReplicationTimeoutError` and skips the local broadcast - the data is on the master only, and broadcasting would commit live consumers to state that could be lost if the master fails before replicas catch up.
 
+<!-- doc-code: ambient names="order,platform,redis" -->
 ```js
 import { createReplay, ReplicationTimeoutError } from 'svelte-adapter-uws-extensions/redis/replay';
 
@@ -925,6 +940,7 @@ export async function close(ws, context) {
 
 `update(ws, topic, fields, platform)` sets dynamic fields on the present user (typing, a selection range, a lock map) as a field-level delta - only fields whose value actually changed are merged and broadcast, in the next `diff` under `updates[key]`. The update applies to the *user* (per dedup key), so any of a multi-tab user's connections, on any instance, may call it; a connection that is not present on the topic is a silent no-op.
 
+<!-- doc-code: ambient names="platform,presence,ws" -->
 ```js
 // typing on
 await presence.update(ws, 'room', { typing: true }, platform);
@@ -937,6 +953,7 @@ Fields split into two kinds:
 - **Durable** (the default) - persisted into the per-topic hash value (`{data, fields, ts}`), so a client that joins or reconnects later reconstructs them from the `state` snapshot, and the heartbeat roster carries them. Survives across instances; cleared only when the user fully leaves the topic.
 - **Transient** (listed in the `transient` option) - broadcast live in the `updates` diff but NEVER persisted and NEVER included in the `state` snapshot or heartbeat. A (re)joining or swept-then-readded client therefore never inherits a stale transient value - a disconnected typer leaves no stuck `typing: true` anywhere in the fleet.
 
+<!-- doc-code: ambient names="createPresence,redis" -->
 ```js
 const presence = createPresence(redis, {
   key: 'id',
@@ -947,6 +964,7 @@ const presence = createPresence(redis, {
 
 A client sends its own field updates as `{ type: 'presence-update', topic, fields }` frames; `hooks.message` routes a parsed frame to `update()`. Such a frame writes nothing unless the app lists the names clients may write:
 
+<!-- doc-code: ambient names="createPresence,redis" -->
 ```js
 const presence = createPresence(redis, {
   key: 'id',
@@ -998,6 +1016,7 @@ never reconnects is evicted for real when its hold expires (**`holdMaxMs`**,
 default 90000). Individually-dying sockets below the threshold evict
 immediately, exactly as before.
 
+<!-- doc-code: ambient names="createPresence,log,redis" -->
 ```js
 const presence = createPresence(redis, {
   key: 'id',
@@ -1027,6 +1046,7 @@ By default a sync-only observer (a connection that called `presence.sync()` to w
 
 `keyspaceNotifications: true` closes that gap by `psubscribe`-ing to `__keyevent@*__:del`. The per-topic hash carries only per-field TTLs (no whole-key TTL), so the server removes the key the moment its last field's TTL lapses - i.e. once no instance is heartbeating the topic anymore (typically because the only tracker crashed). On that deletion this instance emits an empty `state` event on `__presence:<topic>` so local subscribers can replace their entire local map with "no one here." A deletion can race a fresh join that re-creates the key, so the handler re-checks that the key is still gone before emitting - a re-populated topic is never wrongly cleared.
 
+<!-- doc-code: ambient names="createPresence,redis" -->
 ```js
 const presence = createPresence(redis, {
   key: 'id',
@@ -1107,6 +1127,7 @@ The `identify` function returns the user identity for a WebSocket (return `null`
 
 #### Cluster-routed request/reply
 
+<!-- doc-code: ambient names="actuallyDelete,registry" -->
 ```js
 // From any instance:
 const reply = await registry.request('user-123', 'confirm-action', { op: 'delete' }, {
@@ -1175,6 +1196,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 
 `registry.send(target, topic, event, data)` is the cluster-routed counterpart to the adapter's `platform.send(ws, topic, event, data)`. Lookup resolves the owning instance, self-targeting short-circuits to a local `platform.send`, otherwise a fire-and-forget envelope `{type:'send', sessionId, topic, event, data}` ships on the owner's push channel.
 
+<!-- doc-code: ambient names="registry" -->
 ```js
 registry.send('user-123', 'notifications', 'incoming', { id: 42 });
 ```
@@ -1187,6 +1209,7 @@ Fire-and-forget: no Promise<reply>, no acknowledgement. Callers who need a deliv
 
 `registry.sendCoalesced(target, { key, topic, event, data })` is the cluster-routed counterpart to the adapter's `platform.sendCoalesced(ws, ...)` - one slot per `(connection, key)` tuple, latest-value-wins. Fire-and-forget; no reply path, no `Promise<reply>`.
 
+<!-- doc-code: ambient names="registry" -->
 ```js
 registry.sendCoalesced('user-123', {
   key: 'cursor:doc-7',
@@ -1208,6 +1231,7 @@ Best fit: targeted latest-value streams where the target is a *user*, not a topi
 
 `registry.sendTo(criteria, topic, event, data)` is the cluster-routed counterpart to the adapter's `platform.sendTo(filter, ...)`. Captures per-user attributes at registration time via the `attributes(ws)` option, indexes them in memory on every instance, and resolves a match into one envelope per owning instance. Keys are entirely user-defined - whatever you return from `attributes(ws)` is what `sendTo` can match against. Own scalar keys named `__proto__`, `constructor` and `prototype` work like any other key; inherited keys are ignored. `lookup().attrs` is a null-prototype record, including when empty, so inspect it with `Object.keys`, `Object.entries` or `Object.hasOwn`. The adapter's `platform.sendTo` examples use `userData.role === 'admin'`; the cluster version follows the same shape:
 
+<!-- doc-code: ambient names="payload,redis" -->
 ```js
 import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
 
@@ -1278,6 +1302,7 @@ For exact targeting (audit log, billing, transactional broadcasts), use `request
 
 Pass a `sessionIdentify(ws)` option and the registry also tracks a `sessionId -> instance` owner map (a `regsess:{sessionId}` hash beside `conns:{userId}`, apart from the session store's `sess:` keys, so a `sessionIdentify` that returns the session-store token is safe), so `requestSession(sessionId, ...)` routes to whichever instance currently owns that session - the resume-aware counterpart of `request(userId, ...)`. It backs svelte-realtime's `live.push({ sessionId })` cluster routing.
 
+<!-- doc-code: ambient names="createConnectionRegistry,redis" -->
 ```js
 export const registry = createConnectionRegistry(redis, {
   identify: (ws) => ws.getUserData()?.userId,
@@ -1369,6 +1394,7 @@ All methods are async (they hit Redis). The API otherwise matches the core plugi
 
 `peek` plus `consume` compose into a failure limiter - admit every request, but charge a point only when the request actually fails (e.g. a rejected auth probe). Successful requests never spend budget; a burst of failures exhausts it and the gate closes:
 
+<!-- doc-code: ambient names="handle,limiter" -->
 ```js
 export async function message(ws, { data, platform }) {
   // Gate on the read-only verdict - this spends nothing.
@@ -1387,6 +1413,7 @@ One shared factor retunes EVERY limiter on the same Redis - the application
 limiters, the composite limiter below, and the upgrade-admission bucket - within
 about a second, with no config rollout and no restart:
 
+<!-- doc-code: ambient names="limiter" -->
 ```js
 // During an incident: tighten every limit to 20% of its configured budget.
 await limiter.emergency.set(0.2);            // expires after 1h by default
@@ -1397,6 +1424,7 @@ await limiter.emergency.get();               // currently stored factor (1 = neu
 
 The factor lives at `v1:ratelimit-control:emergency` under the client prefix, outside every limiter's bucket keyspace, so any bucket name (including `emergency`) is an ordinary bucket and limiter `clear()` never touches the factor; clear it explicitly with `emergency.clear()`. A factor stored by an earlier version at `v1:ratelimit:emergency` keeps applying while no current factor is set, until it expires or `emergency.set()`/`emergency.clear()` replaces it; limiter `clear()` leaves it in place.
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 // Ops script without a limiter instance: same shared key.
 import { createRateLimitEmergency } from 'svelte-adapter-uws-extensions/redis/ratelimit';
@@ -1418,6 +1446,7 @@ limiters races: a burst can pass one check on every in-flight request before
 the other counters increment. The composite limiter consults every dimension
 in ONE atomic script, most-strict-wins:
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 import { createCompositeRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 
@@ -1514,6 +1543,7 @@ export async function close(ws, { platform }) {
 
 `createCrdtCluster` makes `svelte-realtime`'s `live.doc` / `live.map` / `live.array` documents work across a cluster. On a single process documents are correct without it; behind a load balancer two editors of one document land on different instances, and without coordination the instances never converge and each overwrites the others' persisted snapshot. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
 
+<!-- doc-code: ambient names="platform,redis" -->
 ```js
 // hooks.server.js (or wherever you wire the Redis bus)
 import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
@@ -1538,6 +1568,7 @@ Options: `persistLeaseMs` (default 6000ms; keep it above the document's `debounc
 
 `createSmoothCluster` makes `svelte-realtime`'s server-authoritative `live.smooth` entities (prediction / reconciliation) work across a cluster. On a single process they are correct without it; behind a load balancer the clients of one topic land on different instances, and without coordination each instance ticks its own authority - double-applying commands and double-firing one-shot events. Wire the coordinator onto the platform the same way as the other Redis plugins and the realtime layer detects it and routes through it automatically:
 
+<!-- doc-code: ambient names="platform,redis" -->
 ```js
 // hooks.server.js (or wherever you wire the Redis bus)
 import { createSmoothCluster } from 'svelte-adapter-uws-extensions/redis/smooth';
@@ -1561,6 +1592,7 @@ Options: `leaseMs` (per-topic ownership-lease TTL, default 10000ms; a grant guar
 
 `createTopicBroadcast` makes `svelte-realtime`'s `live.push({ topic })` / `live.notify({ topic })` work across a cluster. The adapter's `platform.requestTopic` fans a request out to every LOCAL subscriber of a topic and aggregates the replies; behind a load balancer a topic's subscribers span instances, so a single-instance fan-out reaches only the subscribers on the calling worker. This coordinator fans the request out to every instance, has each serve its own subscribers, and aggregates all replies back at the origin. Wire it onto the platform like the other Redis plugins and the realtime layer detects it automatically:
 
+<!-- doc-code: ambient names="platform,redis" -->
 ```js
 // hooks.server.js (or wherever you wire the Redis bus)
 import { createTopicBroadcast } from 'svelte-adapter-uws-extensions/redis/topic-broadcast';
@@ -1755,6 +1787,7 @@ Retention never trusts the producer's `failedAt` stamp: eviction clocks off Redi
 
 A Postgres variant backs the same store in a `svti_dead_letter` table for deployments that keep durable state in Postgres:
 
+<!-- doc-code: ambient names="configureWebhooks,pgClient" -->
 ```js
 import { createDeadLetter } from 'svelte-adapter-uws-extensions/postgres/dead-letter';
 configureWebhooks({ deadLetter: createDeadLetter(pgClient, { max: 1000 }) });
@@ -1940,6 +1973,7 @@ notification. Transport fields never become part of `data`.
 
 By default each replica in an N-replica deployment opens its own LISTEN connection. `multiListener: 'advisory'` elects a single leader via Postgres advisory locks: one replica wins `pg_try_advisory_lock(lockId)` and holds the LISTEN connection; every contender still owns one dedicated session and polls for the lock every `pollInterval` ms. This reduces LISTEN consumers, not database session count. If the leader's connection drops, the session-scoped lock auto-releases and another replica picks it up on its next poll.
 
+<!-- doc-code: ambient names="pg,redis" -->
 ```js
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
@@ -2005,6 +2039,7 @@ export const jobs = createJobQueue(pg, {
 
 #### Producer
 
+<!-- doc-code: ambient names="jobs,platform" -->
 ```js
 // In a request handler:
 const id = await jobs.enqueue(
@@ -2025,6 +2060,7 @@ claimed, so a worker can correlate logs and continue the distributed trace.
 
 #### Consumer (worker loop)
 
+<!-- doc-code: ambient names="jobs,logToDeadLetter,running,sendEmail" -->
 ```js
 // In a separate worker process or background loop:
 async function workerLoop() {
@@ -2187,6 +2223,7 @@ The migration also adds `owner_token` (lease-token safety, below) and `user_id` 
 
 #### Usage
 
+<!-- doc-code: ambient names="db,idempotency" -->
 ```js
 // Wrap an effectful handler.  The caller passes a stable key per logical
 // operation; identical retries return the cached result.
@@ -2323,6 +2360,7 @@ The [lease protocol](docs/distributed-locks.md#lease-protocol) describes acquisi
 
 Set `fence: true` on the factory or an individual call to receive a monotonically increasing integer as the callback's second argument:
 
+<!-- doc-code: ambient names="createDistributedLock,redis,saveOrderWithFence" -->
 ```js
 const fencedLock = createDistributedLock(redis, { fence: true }); // fence: number
 await fencedLock.withLock('order-42', async (signal, fence) => {
@@ -2536,6 +2574,7 @@ Measurement alone leaves a drifted clock free to keep corrupting whatever it sta
 
 Set `fence: true` or supply a fence configuration object. `attachClockFence` throws if the sampler has fencing disabled, leaving any existing platform fence in place.
 
+<!-- doc-code: ambient names="metrics,platform,redis" -->
 ```js
 import { createClockSkewSampler, attachClockFence } from 'svelte-adapter-uws-extensions/redis/clock-skew';
 
@@ -2588,6 +2627,7 @@ The first sample runs at construction - the automatic startup drift check: a loc
 
 In clustered mode each instance's wall clock drifts independently, so "worker A stamped 12:00:00.001, worker B stamped 12:00:00.000, A's event was earlier" bugs are structural. With a leader handle, one instance owns the timestamp domain:
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
 import { createClusterClock } from 'svelte-adapter-uws-extensions/redis/clock';
@@ -2602,6 +2642,7 @@ The leader publishes its clock as an *offset relative to the shared Redis refere
 
 #### NTP third source
 
+<!-- doc-code: ambient names="createClusterClock,redis" -->
 ```js
 import { createNtpSource } from 'svelte-adapter-uws-extensions/redis/ntp-source';
 
@@ -2740,6 +2781,7 @@ Every `set` resets the TTL to `ttl`. By default `get` and `touch` also extend th
 
 The methods above are the low-level token API. For the common case - load the session on connect, read/write it per message, persist on disconnect - wire it into the adapter `hooks.ws` and skip the boilerplate:
 
+<!-- doc-code: ambient names="cookies,createDistributedSession,redis" -->
 ```js
 // session store
 export const sessions = createDistributedSession(redis, {
@@ -2980,6 +3022,7 @@ That asymmetry is why the default is a starting point rather than a setting to l
 
 The runner owns every state-machine transition; expose what it knows via the `onStateChange` callback or read directly with `list()` / `counts()`. Both work without standing up `postgres/notify`.
 
+<!-- doc-code: ambient names="bus,createTaskRunner,metrics,pg" -->
 ```js
 const tasks = createTaskRunner(pg, {
   onStateChange(event) {
@@ -3015,6 +3058,7 @@ Cluster-wide fan-out is a separate concern: `onStateChange` fires on the worker 
 
 #### Operator force-takeover
 
+<!-- doc-code: ambient names="taskId,tasks" -->
 ```js
 // Drain this instance: kick its in-flight tasks off so the recovery sweep
 // on a healthy instance picks them up faster than waiting for the
@@ -3029,6 +3073,7 @@ const took = await tasks.takeover(taskId);
 
 Retry is declared at registration so the policy travels with the handler, not with each call site:
 
+<!-- doc-code: ambient names="PermanentError,handler,tasks" -->
 ```js
 tasks.register('flaky-webhook', handler, {
   retry: {
@@ -3043,6 +3088,7 @@ Default is no retry on handler-thrown errors - safe for non-idempotent tasks. St
 
 #### Handler context
 
+<!-- doc-code: ambient names="context" -->
 ```ts
 import type { TaskHandlerContext } from 'svelte-adapter-uws-extensions/postgres/tasks';
 declare const context: TaskHandlerContext<{ userId: string }>;
@@ -3096,6 +3142,7 @@ The dispatch loop runs every `dispatchInterval` ms (default 5000) and claims up 
 
 `await` polls the task row every `awaitPollInterval` ms (default 500) until terminal or `awaitTimeout` ms (default 60000). For most use cases the runner-level defaults are fine; per-call overrides are available:
 
+<!-- doc-code: ambient names="taskId,tasks" -->
 ```js
 await tasks.await(taskId, { pollInterval: 100, timeout: 10000 });
 ```
@@ -3153,6 +3200,7 @@ Pass an optional `fence` provider to add a second source of truth for "is this a
 
 The primary value is force-takeover detection. If an operator manually deletes the fence key (or another instance forcibly releases it), the heartbeat sees the divergence and bails immediately, even if the Postgres `fence_expires_at` would still pass. Useful for ops scenarios like "drain this instance, kick its in-flight tasks off so the recovery sweep on a healthy instance picks them up faster than waiting for the Postgres deadline."
 
+<!-- doc-code: ambient names="idempotency,pg,redis" -->
 ```js
 import { createRedisFence } from 'svelte-adapter-uws-extensions/redis/fence';
 import { createTaskRunner } from 'svelte-adapter-uws-extensions/postgres/tasks';
@@ -3234,6 +3282,7 @@ export const cursors = createCursor(redis, { metrics });
 
 In SvelteKit, wire the registry into the adapter so its own upgrade-path counters (`upgrade_admitted_total`, `upgrade_rejected_total{reason}`, `upgrade_inflight`, ...) register into the same registry, then scrape it from a route via `platform.metrics`:
 
+<!-- doc-code: ambient names="adapter" -->
 ```js
 // svelte.config.js -- point the adapter at the metrics MODULE by path (a string),
 // not an inline registry object: adapter options are serialized into the build, so
@@ -3255,6 +3304,7 @@ The module-path `websocket.metrics` wiring (and `platform.metrics`) requires `sv
 
 On a standalone uWebSockets.js server you hold the raw `app`, so mount the bundled handler directly:
 
+<!-- doc-code: ambient names="app,metrics" -->
 ```js
 app.get('/metrics', metrics.handler);
 ```
@@ -3265,6 +3315,7 @@ Or use `metrics.serialize()` to get the raw text and serve it however you like. 
 
 When same-listener mount is unavoidable (the metrics endpoint shares its port with public traffic), use `metrics.authedHandler(predicate)`:
 
+<!-- doc-code: ambient names="app,metrics" -->
 ```js
 // Token-based auth, token from env. Compare with `metrics.tokenEquals`,
 // never `===`: comparing a secret with `===` exits at the first differing
@@ -3297,6 +3348,7 @@ Use `gauge.remove(labels?)` when a sample becomes unavailable. It removes only t
 
 Identifier labels default to `all`. To distinguish a bounded set of non-identifying classes, use `mapTopic` with a safe fallback for every unmatched topic:
 
+<!-- doc-code: ambient names="createMetrics" -->
 ```js
 const metrics = createMetrics({
   mapTopic: (topic) => {
@@ -3311,6 +3363,7 @@ const metrics = createMetrics({
 
 Two drop-in wirers for adapter telemetry:
 
+<!-- doc-code: ambient names="platform" -->
 ```js
 import {
   createMetrics,
@@ -3331,6 +3384,7 @@ export const close = connectionMetricsHook(metrics);
 
 `connectionMetricsHook(metrics, userClose?)` returns a close-hook that emits per-connection histograms (`ws_connection_duration_seconds`, `ws_connection_messages_in` / `_out`, `ws_connection_bytes_in` / `_out`) plus a `ws_connection_close_total{code}` counter from the close-ctx fields the adapter populates. Compose with your own close logic by passing a function as the second argument; it runs after the metrics are recorded:
 
+<!-- doc-code: ambient names="connectionMetricsHook,metrics" -->
 ```js
 export const close = connectionMetricsHook(metrics, async (ws, ctx) => {
   // your own teardown - runs after metrics, with the same ctx
@@ -3487,6 +3541,7 @@ Three helpers in [`shared/sensitive.js`](src/shared/sensitive.js) (re-exported f
 
 Recursively strips sensitive and adapter-internal keys from a user-supplied object, returning a clone you can hand to `Object.assign`, `JSON.stringify`, or `console.log` without leaking credentials or polluting the prototype chain.
 
+<!-- doc-code: ambient names="req,target" -->
 ```js
 import { stripInternal } from 'svelte-adapter-uws-extensions/sensitive';
 
@@ -3533,6 +3588,7 @@ console.error('connect failed:', redactConnectionUrl(url));
 
 Returns a function that scans a userData object (up to depth 3) and calls `console.warn` once if it finds a key matching `/token|secret|password|passwd|passphrase|key|auth|session|cookie|jwt|credential/i`. After the first warning the function latches and is a no-op. It skips binary views (`Buffer`, any `TypedArray`, `DataView`, raw `ArrayBuffer`) and stops after visiting 1000 objects, keys and array entries, so a large payload costs a bounded scan. Meant for an app's own broadcast surfaces: wire one warner per surface and it gives a one-time hint when a developer forgets to strip credentials from the data. The presence and cursor trackers do not use it; their default `select` copies only an identity field.
 
+<!-- doc-code: ambient names="userData" -->
 ```js
 import { createSensitiveWarner } from 'svelte-adapter-uws-extensions/sensitive';
 const warn = createSensitiveWarner('chat-roster');
@@ -3555,6 +3611,7 @@ The warner uses the broader pattern (the bare substring `"key"` is included) bec
 
 A server-side handler that fetches a user-supplied URL -- an outbound webhook, a link preview, an avatar-from-URL import -- is a classic server-side request forgery (SSRF) target. An attacker submits a URL that points back inside the trust boundary: the cloud instance-metadata endpoint (`169.254.169.254`, which hands out IAM credentials), a loopback admin panel, or an RFC1918 service. `isSafeUrl` in [`shared/safe-url.js`](src/shared/safe-url.js) (re-exported from `svelte-adapter-uws-extensions/safe-url`) answers "is it safe to fetch this URL" with a single boolean, with a zero-config strict default.
 
+<!-- doc-code: ambient names="userWebhookUrl" -->
 ```js
 import { isSafeUrl } from 'svelte-adapter-uws-extensions/safe-url';
 
@@ -3595,6 +3652,7 @@ A naive validator that matches on the raw string is bypassed by the many ways an
 
 When you need to log or branch on *why*, `checkUrl` returns `{ safe, reason }` with the same checks:
 
+<!-- doc-code: ambient names="log,userWebhookUrl" -->
 ```js
 import { checkUrl } from 'svelte-adapter-uws-extensions/safe-url';
 
@@ -3606,6 +3664,7 @@ if (!result.safe) {
 
 ### Modes
 
+<!-- doc-code: ambient names="isSafeUrl,url" -->
 ```js
 // Allowlist: only these hosts pass; everything else is blocked even if public.
 // The SSRF ranges still win, so an allowlist of `localhost` does NOT re-open loopback.
@@ -3621,6 +3680,7 @@ isSafeUrl(url, { mode: 'off' });
 
 The synchronous `isSafeUrl` / `checkUrl` classify the URL's **literal** host. A numeric IP (in any encoding) is normalised and range-checked; a DNS name is classified on its literal text only, so a public-looking name that **resolves** to a private address (DNS rebinding) passes the literal check. The validator imports no `node:dns` on purpose - it stays pure, synchronous, and isomorphic - and resolution belongs to the caller, which owns the connection. Resolve once, check every address with `isAddressSafe`, and connect to a checked address while the URL's hostname still sets `Host` and TLS SNI, so no second lookup can answer differently:
 
+<!-- doc-code: ambient names="userWebhookUrl" -->
 ```js
 import { checkUrl, isAddressSafe } from 'svelte-adapter-uws-extensions/safe-url';
 import { lookup } from 'node:dns/promises';
@@ -3799,6 +3859,7 @@ On a Redis Cluster the client's `duplicate()` returns a Cluster, and the module 
 
 When Redis pub/sub fails, live streams on other replicas stop receiving updates. Connected clients continue showing stale data with no indication that the stream is degraded. The pub/sub bus emits this directly: when the shared breaker leaves the healthy state, a `degraded` event fires on the bus's `systemChannel` (default `'__realtime'`); when it returns to healthy, a `recovered` event fires.
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 // src/lib/server/bus.js
 import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
@@ -3911,6 +3972,7 @@ Receivers merge into a per-`instanceId` map keyed on the broadcasting instance; 
 
 The aggregator's `subjects` option is the channel for cluster-wide subscriber counts. Wire the sharded bus's `localSubjects(platform)` helper as the contributor; the bus exposes a matching `bus.subscribers(topic)` that delegates to `aggregator.subscribersOf(topic)`:
 
+<!-- doc-code: ambient names="platform,redis" -->
 ```js
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import { createPublishRateAggregator } from 'svelte-adapter-uws-extensions/redis/publish-rate';
@@ -4020,6 +4082,7 @@ Fire-and-forget operations (heartbeat refresh, relay flush, cursor broadcast) ar
 
 #### Error handling
 
+<!-- doc-code: ambient names="data,platform,replay" -->
 ```js
 import { CircuitBrokenError } from 'svelte-adapter-uws-extensions/breaker';
 
@@ -4111,6 +4174,7 @@ Valid reason strings: `'NONE'`, `'SUBSCRIBERS'`, `'PUBLISH_RATE'`, `'PSI'`, `'CP
 
 Admission control and the circuit breaker check independent signals. Use them together:
 
+<!-- doc-code: ambient names="CircuitBrokenError,ac,data,replay" -->
 ```js
 export async function POST({ platform, request }) {
   // Local pressure check first - cheaper, no Redis call.
@@ -4318,6 +4382,7 @@ If the HMAC secret rotates or the cookie expires mid-session, a WS reconnect wou
 - `cap.refresh(event, response)` issues a fresh nonce under the current secret. Existing cookies remain verifiable until expiry, but their payload is never copied into a refreshed cookie.
 - The verifier accepts cookies signed by either the current **or** the immediately-previous secret during a rotation window. Configure the old secret as `previousSecret` for the duration of the window, then drop it.
 
+<!-- doc-code: ambient names="capabilityCookie" -->
 ```js
 const cap = capabilityCookie({
   secret: process.env.CAP_SECRET,          // current
@@ -4377,6 +4442,7 @@ Session erasure reads only the purged user's reverse index. Every session write 
 - **Connection registry, idempotency, rate-limit, presence, cursor** are keyed by (or derive) the userId directly, so `purgeUser` works with no extra configuration. Registry deletes `conns:{userId}` unconditionally and broadcasts a `forget` event so every replica drops the user (a replica that held the user also deletes any row it still owns, so a restore racing the erasure does not survive it); presence and cursor scan their per-topic keys cluster-correctly (per-node scans, `execMultiSlot`), restricting erasure to `@t/<tenantId>/` topics for a tenant or to topics outside `@t/` for null.
 - **Stores whose payload is app-defined** - the distributed session, the dead-letter DLQ, the replay buffer, and the Postgres task runner - cannot see the userId inside your value, so each takes an optional `forgetUserId(payload) => userId`:
 
+<!-- doc-code: ambient names="createDeadLetter,createDistributedSession,createReplay,createTaskRunner,pg,redis" -->
 ```js
 const session = createDistributedSession(redis, { forgetUserId: (data) => data.userId });
 const dlq     = createDeadLetter(redis,         { forgetUserId: (rec) => rec.data?.userId });
@@ -4411,6 +4477,7 @@ Each room's eviction is independent and retry-safe: if one room hands off but a 
 
 Use letters, digits and underscores for the library name. The library code is plain Lua and must start with `#!lua name=<libname>` - the wrapper parses the name from the shebang. Inside the library, declare functions via `redis.register_function(...)`. Function names are global on the Redis server (not namespaced by library), which is why `call(funcName, ...)` keys on function name only.
 
+<!-- doc-code: ambient names="redis" -->
 ```js
 import { createFunctionLibrary } from 'svelte-adapter-uws-extensions/redis/functions';
 
@@ -4466,6 +4533,7 @@ Requires Redis 7+. There is no built-in fallback to `EVALSHA` for older servers 
 
 All clients listen for the `sveltekit:shutdown` event and disconnect cleanly by default. You can disable this with `autoShutdown: false` and manage the lifecycle yourself. Calling `quit()` or `end()` yourself removes that listener, so clients created again on every development reload do not accumulate listeners.
 
+<!-- doc-code: ambient names="pg,presence,redis" -->
 ```js
 // Manual shutdown
 await redis.quit();
@@ -4487,6 +4555,7 @@ The package gives you the knobs to fix this, but the defaults are tuned for the 
 
 Every Redis extension that stores state in keys honors a `keyPrefix` option that stacks on top of the underlying client's `keyPrefix`. Setting the client's prefix once isolates **all** key-based extensions for that client at the same time:
 
+<!-- doc-code: ambient names="createConnectionRegistry,createDistributedLock,createDistributedSession,createIdempotencyStore,tenantId" -->
 ```js
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 
@@ -4516,6 +4585,7 @@ The three extensions that default to a globally-named channel must be overridden
 | `createShardedBus` | `channelPrefix: 'uws:sharded:'` | `channelPrefix: \`tenant-${tenantId}:uws:sharded:\`` |
 | `createPublishRateAggregator` | `channel: 'uws:pressure:rates'` | `channel: \`tenant-${tenantId}:uws:pressure:rates\`` |
 
+<!-- doc-code: ambient names="createPubSubBus,createShardedBus,redis,tenantId" -->
 ```js
 const bus = createPubSubBus(redis, {
   channel: `tenant-${tenantId}:uws:pubsub`
@@ -4708,7 +4778,7 @@ Every plugin works on a single Redis, a primary with replicas, and a Redis or Va
 
 ### Testing your own code
 
-The `svelte-adapter-uws-extensions/testing` entry point exports the same in-memory mocks used by the extensions' own test suite. Use them to test your extension-consuming code without running Redis or Postgres:
+The `svelte-adapter-uws-extensions/testing` entry point exports the same in-memory mocks used by the extensions' own test suite. Install the test runner and Lua interpreter with `npm install -D vitest fengari@0.1.5` to run these examples without Redis or Postgres.
 
 ```js
 import { mockRedisClient, mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';

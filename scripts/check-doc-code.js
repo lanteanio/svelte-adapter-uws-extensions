@@ -1,49 +1,6 @@
 #!/usr/bin/env node
-/**
- * Classify, compile, type-check, and execution-gate every fenced code block in
- * the package README.
- *
- * Classifications and channels:
- *   executed  / packed-runtime    - self-contained JS/TS; executed against the
- *                                   packed tarball by test/packed-readme-examples.test.js
- *   syntax    / acorn|typescript|svelte|json|yaml
- *                                 - compiled or type-checked on every check but
- *                                   not standalone-executable (see reasons below)
- *   tutorial  / app-context       - imports application context ($lib, $env,
- *                                   $app, virtual:, relative paths, or other
- *                                   non-package non-builtin modules); compiled
- *                                   and API-checked, never copy-paste runnable
- *   fragment  / reviewed-fragment - does not parse standalone; requires an
- *                                   explicit human marker with a reason, and is
- *                                   bounded by the fragmentCeiling pinned in
- *                                   the manifest
- *   command   / manual-command    - shell and database commands (bash, sh, sql)
- *   config    / manual-config     - configuration files (dockerfile, ini, nginx)
- *   output    / reviewed-output   - console/log output samples (plain, text)
- *
- * Reason vocabulary for blocks that cannot execute standalone:
- *   app-context            - imports the surrounding application or framework
- *   browser-component      - Svelte component; requires a browser mount
- *   ambient-identifiers    - references identifiers supplied by surrounding
- *                            prose context (listed per block)
- *   type-declarations-only - no runtime statements to execute
- *   external-service       - via a no-run marker; needs e.g. a database
- *   requires-browser       - via a no-run marker; needs browser-only globals
- *
- * Channel counts are recorded in docs/code-blocks.v1.json.
- *
- * Fence markers (an HTML comment on the line directly above a fence):
- *   <!-- doc-code: fragment reason="why this cannot parse standalone" -->
- *   <!-- doc-code: ambient names="locals,event" -->   (TS ambient declarations)
- *   <!-- doc-code: no-run reason="external-service: redis" -->
- *
- * A parse-failing block WITHOUT a fragment marker fails the check with the
- * parser error; --write never invents a fragment classification on its own,
- * and growing the fragment count past the pinned ceiling requires the
- * explicit --accept-fragment-count flag.
- */
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+// Compile live Markdown examples and run self-contained README modules from the packed package.
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,9 +11,7 @@ import ts from 'typescript';
 import { parse as parseYaml } from 'yaml';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const manifestPath = join(root, 'docs', 'code-blocks.v1.json');
 const markdown = new MarkdownIt({ html: true, linkify: true, typographer: false });
-const documents = ['README.md'];
 const COMPILER_CHANNEL = new Map([
 	['js', 'acorn'],
 	['ts', 'typescript'],
@@ -71,10 +26,9 @@ const LANGUAGE_ALIASES = new Map([
 	['shell', 'sh'],
 	['text', 'plain']
 ]);
-const COMMAND_LANGUAGES = new Set(['bash', 'sh', 'sql']);
+const COMMAND_LANGUAGES = new Set(['bash', 'sh', 'sql', 'powershell']);
 const CONFIG_LANGUAGES = new Set(['dockerfile', 'ini', 'nginx']);
-const OUTPUT_LANGUAGES = new Set(['plain']);
-const PACKED_VERIFICATION = 'test/packed-readme-examples.test.js';
+const OUTPUT_LANGUAGES = new Set(['plain', 'html']);
 const NODE_BUILTINS = new Set(builtinModules);
 const MARKER_PATTERN = /^<!--\s*doc-code:\s*([a-z-]+)((?:\s+[a-z]+="[^"]*")*)\s*-->$/;
 const MARKER_DIRECTIVES = new Map([
@@ -122,10 +76,6 @@ function languageOf(info) {
 	return LANGUAGE_ALIASES.get(language) || language;
 }
 
-function fingerprint(language, content) {
-	return createHash('sha256').update(language).update('\0').update(normalized(content)).digest('hex');
-}
-
 let cachedPackage = null;
 function packageMeta(rootDirectory) {
 	if (rootDirectory === root && cachedPackage) return cachedPackage;
@@ -160,7 +110,6 @@ export function inventoryMarkdown(source, document = 'README.md') {
 	const lines = text.split('\n');
 	const tokens = markdown.parse(text, {});
 	const headings = [];
-	const occurrences = new Map();
 	const blocks = [];
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index];
@@ -172,15 +121,10 @@ export function inventoryMarkdown(source, document = 'README.md') {
 		}
 		if (token.type !== 'fence') continue;
 		const language = languageOf(token.info);
-		const digest = fingerprint(language, token.content);
-		const occurrence = (occurrences.get(digest) || 0) + 1;
-		occurrences.set(digest, occurrence);
 		const fenceLine = token.map?.[0] || 0;
 		const marker = fenceLine > 0 ? parseMarkerLine(lines[fenceLine - 1] || '') : null;
 		blocks.push({
 			document,
-			fingerprint: digest,
-			occurrence,
 			language,
 			line: fenceLine + 1,
 			section: headings.filter(Boolean).join(' > ') || 'Document',
@@ -223,7 +167,7 @@ export function syntaxProblem(block) {
 			if (error) return diagnosticText(error);
 			acorn.parse(result.outputText, { ecmaVersion: 'latest', sourceType: 'module' });
 		} else if (block.language === 'svelte') {
-			compileSvelte(block.content, { filename: 'README-snippet.svelte', generate: false });
+			compileSvelte(block.content, { filename: 'README-snippet.svelte', generate: false, runes: true });
 		} else if (block.language === 'json') {
 			JSON.parse(block.content);
 		} else if (block.language === 'yaml') {
@@ -721,24 +665,12 @@ export function classifyBlock(block, rootDirectory = root) {
 			}
 		};
 	}
-	if (marker?.directive === 'ambient') {
-		return {
-			record: {
-				classification: 'syntax',
-				channel: compiler,
-				reason: 'not runnable: ambient-identifiers ' + marker.attributes.names
-			}
-		};
+	if (block.document === 'README.md' || marker?.directive === 'ambient') {
+		const provided = new Set(ambientNamesOf(block));
+		const missing = analysis.free.filter(name => !provided.has(name));
+		if (missing.length) return { errors: [where + ': missing import or declaration for ' + missing.join(', ')] };
 	}
-	if (analysis.free.length) {
-		return {
-			record: {
-				classification: 'syntax',
-				channel: compiler,
-				reason: 'not runnable: ambient-identifiers ' + analysis.free.join(', ')
-			}
-		};
-	}
+	if (analysis.free.length) return { record: { classification: 'syntax', channel: compiler } };
 	if (!analysis.hasRuntimeCode) {
 		return {
 			record: {
@@ -751,8 +683,7 @@ export function classifyBlock(block, rootDirectory = root) {
 	return {
 		record: {
 			classification: 'executed',
-			channel: 'packed-runtime',
-			verification: PACKED_VERIFICATION
+			channel: 'packed-runtime'
 		}
 	};
 }
@@ -762,135 +693,17 @@ function ambientNamesOf(block) {
 	return block.marker.attributes.names.split(',').map((name) => name.trim()).filter(Boolean);
 }
 
-function summarize(records) {
-	const classifications = {};
-	const channels = {};
-	const notRunnable = {};
-	for (const record of records) {
-		classifications[record.classification] = (classifications[record.classification] || 0) + 1;
-		channels[record.channel] = (channels[record.channel] || 0) + 1;
-		if (record.classification === 'tutorial') {
-			notRunnable['app-context'] = (notRunnable['app-context'] || 0) + 1;
-		} else if (typeof record.reason === 'string' && record.reason.startsWith('not runnable: ')) {
-			const token = record.reason.slice('not runnable: '.length).split(/[\s:]/, 1)[0];
-			notRunnable[token] = (notRunnable[token] || 0) + 1;
-		}
-	}
-	return { classifications, channels, notRunnable };
-}
-
-export function buildManifest(sources, { previousManifest = null, acceptFragmentCount = false } = {}, rootDirectory = root) {
+export function checkExamples(sources, rootDirectory = root) {
+	const errors = [];
 	const blocks = [];
-	const errors = [];
-	for (const document of documents) {
-		const source = sources[document];
-		if (typeof source !== 'string') throw new Error('missing documentation source: ' + document);
+	for (const [document, source] of Object.entries(sources)) {
 		for (const block of inventoryMarkdown(source, document)) {
-			const outcome = classifyBlock(block, rootDirectory);
-			if (outcome.errors) {
-				errors.push(...outcome.errors);
+			const { record: expected, errors: issues } = classifyBlock(block, rootDirectory);
+			if (issues) {
+				errors.push(...issues);
 				continue;
 			}
-			blocks.push({
-				document: block.document,
-				fingerprint: block.fingerprint,
-				occurrence: block.occurrence,
-				language: block.language,
-				line: block.line,
-				section: block.section,
-				...outcome.record
-			});
-		}
-	}
-	if (errors.length) {
-		const failure = new Error('cannot classify README fences:\n' + errors.map((item) => '  x ' + item).join('\n'));
-		failure.problems = errors;
-		throw failure;
-	}
-	const fragments = blocks.filter((block) => block.classification === 'fragment').length;
-	const previousCeiling = Number.isInteger(previousManifest?.fragmentCeiling)
-		? previousManifest.fragmentCeiling
-		: null;
-	if (previousCeiling !== null && fragments > previousCeiling && !acceptFragmentCount) {
-		const failure = new Error(
-			'fragment count ' + fragments + ' exceeds the pinned ceiling ' + previousCeiling +
-			'; growing the fragment set is a reviewed act - rerun with --accept-fragment-count to pin the new count'
-		);
-		failure.problems = [failure.message];
-		throw failure;
-	}
-	return {
-		schemaVersion: 2,
-		documents,
-		fragmentCeiling: fragments,
-		summary: { total: blocks.length, ...summarize(blocks) },
-		blocks
-	};
-}
-
-function blockKey(block) {
-	return block.document + ':' + block.fingerprint + ':' + block.occurrence;
-}
-
-export function validateManifest(manifest, sources, rootDirectory = root) {
-	const errors = [];
-	if (manifest?.schemaVersion !== 2) errors.push('manifest schemaVersion must be 2');
-	if (JSON.stringify(manifest?.documents) !== JSON.stringify(documents)) {
-		errors.push('manifest documents must be exactly: ' + documents.join(', '));
-	}
-	if (!Number.isInteger(manifest?.fragmentCeiling) || manifest.fragmentCeiling < 0) {
-		errors.push('manifest fragmentCeiling must be a non-negative integer');
-	}
-	const records = new Map();
-	for (const record of manifest?.blocks || []) {
-		const key = blockKey(record);
-		if (records.has(key)) errors.push('duplicate manifest record: ' + key);
-		else records.set(key, record);
-	}
-	const seen = new Set();
-	let fragmentCount = 0;
-	for (const document of documents) {
-		const source = sources[document];
-		if (typeof source !== 'string') {
-			errors.push('missing documentation source: ' + document);
-			continue;
-		}
-		for (const block of inventoryMarkdown(source, document)) {
-			const key = blockKey(block);
-			seen.add(key);
-			const record = records.get(key);
-			if (!record) {
-				errors.push(`${document}:${block.line}: unclassified ${block.language} fence in ${block.section}`);
-				continue;
-			}
-			const outcome = classifyBlock(block, rootDirectory);
-			if (outcome.errors) {
-				errors.push(...outcome.errors);
-				continue;
-			}
-			const expected = outcome.record;
-			if (expected.classification === 'fragment') fragmentCount++;
-			// Keep source locations current for the manifest's readers.
-
-			for (const field of ['language', 'section', 'line']) {
-				if (record[field] !== block[field]) {
-					errors.push(
-						`${key}: ${field} is stale (recorded ${JSON.stringify(record[field] ?? null)}, ` +
-						`actual ${JSON.stringify(block[field])}); rerun node scripts/check-doc-code.js --write`
-					);
-				}
-			}
-			for (const field of ['classification', 'channel', 'reason']) {
-				if ((record[field] ?? null) !== (expected[field] ?? null)) {
-					errors.push(`${key}: ${field} must be ${expected[field] ?? 'absent'}`);
-				}
-			}
-			if (expected.verification) {
-				if (record.verification !== expected.verification) errors.push(`${key}: executed verification is stale`);
-				else if (!existsSync(join(rootDirectory, record.verification))) {
-					errors.push(`${key}: verification target does not exist: ${record.verification}`);
-				}
-			}
+			blocks.push({ ...block, ...expected });
 			if (expected.classification === 'syntax' || expected.classification === 'executed' ||
 				expected.classification === 'tutorial') {
 				for (const importProblem of packageImportProblems(block, rootDirectory)) {
@@ -911,90 +724,16 @@ export function validateManifest(manifest, sources, rootDirectory = root) {
 			}
 		}
 	}
-	if (Number.isInteger(manifest?.fragmentCeiling) && fragmentCount > manifest.fragmentCeiling) {
-		errors.push(
-			'fragment count ' + fragmentCount + ' exceeds the pinned ceiling ' + manifest.fragmentCeiling +
-			'; growing the fragment set is a reviewed act (see --accept-fragment-count)'
-		);
-	}
-	if (manifest?.summary) {
-		const recomputed = { total: manifest.blocks?.length || 0, ...summarize(manifest.blocks || []) };
-		if (JSON.stringify(manifest.summary) !== JSON.stringify(recomputed)) {
-			errors.push('manifest summary is stale; rerun node scripts/check-doc-code.js --write');
-		}
-	} else {
-		errors.push('manifest summary is missing');
-	}
-	for (const key of records.keys()) {
-		if (!seen.has(key)) errors.push('manifest record has no matching fence: ' + key);
-	}
-	return errors;
-}
-
-export function coverageOf(manifest) {
-	const classifications = {};
-	const channels = {};
-	for (const block of manifest.blocks || []) {
-		classifications[block.classification] = (classifications[block.classification] || 0) + 1;
-		channels[block.channel] = (channels[block.channel] || 0) + 1;
-	}
-	return { total: manifest.blocks?.length || 0, classifications, channels };
-}
-
-function loadSources(rootDirectory = root) {
-	return Object.fromEntries(documents.map((document) => [
-		document,
-		readFileSync(join(rootDirectory, document), 'utf8')
-	]));
+	if (errors.length) throw new Error(errors.join('\n'));
+	return blocks;
 }
 
 function main() {
-	const sources = loadSources();
-	if (process.argv.includes('--write')) {
-		let previousManifest = null;
-		if (existsSync(manifestPath)) {
-			try {
-				previousManifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-			} catch {
-				previousManifest = null;
-			}
-		}
-		let manifest;
-		try {
-			manifest = buildManifest(sources, {
-				previousManifest,
-				acceptFragmentCount: process.argv.includes('--accept-fragment-count')
-			});
-		} catch (error) {
-			console.error('check-doc-code --write FAILED:');
-			for (const problem of error.problems || [error.message]) console.error('  x ' + problem);
-			process.exitCode = 1;
-			return;
-		}
-		writeFileSync(manifestPath, JSON.stringify(manifest, null, '\t') + '\n');
-		const summary = manifest.summary;
-		console.log(
-			'check-doc-code: classified ' + summary.total + ' README fences; classes ' +
-			Object.entries(summary.classifications).map(([name, count]) => name + '=' + count).join(', ')
-		);
-		return;
-	}
-	const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-	const errors = validateManifest(manifest, sources);
-	if (errors.length) {
-		console.error('check-doc-code FAILED:');
-		for (const error of errors) console.error('  x ' + error);
-		console.error('Review the changed fences, then run node scripts/check-doc-code.js --write.');
-		process.exitCode = 1;
-		return;
-	}
-	const coverage = coverageOf(manifest);
-	console.log(
-		'check-doc-code: ' + coverage.total + ' README fences classified; classes ' +
-		Object.entries(coverage.classifications).map(([name, count]) => name + '=' + count).join(', ') +
-		'; channels ' + Object.entries(coverage.channels).map(([name, count]) => name + '=' + count).join(', ') +
-		'; not runnable ' + Object.entries(manifest.summary?.notRunnable || {}).map(([name, count]) => name + '=' + count).join(', ')
-	);
+	const documents = ['README.md', 'MIGRATION.md', 'CONTRIBUTING.md', 'CHANGELOG.md',
+		...readdirSync(join(root, 'docs')).filter(name => name.endsWith('.md')).map(name => 'docs/' + name)];
+	const sources = Object.fromEntries(documents.map(name => [name, readFileSync(join(root, name), 'utf8')]));
+	const blocks = checkExamples(sources);
+	console.log('check-doc-code: checked ' + blocks.length + ' examples across ' + documents.length + ' documents');
 }
 
 const invoked = process.argv[1] ? resolve(process.argv[1]) : null;

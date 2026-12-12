@@ -5,21 +5,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { analyzeModule, inventoryMarkdown } from '../scripts/check-doc-code.js';
+import { analyzeModule, checkExamples, inventoryMarkdown } from '../scripts/check-doc-code.js';
 import { npmCli } from './helpers/npm-cli.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-const manifest = JSON.parse(readFileSync(new URL('../docs/code-blocks.v1.json', import.meta.url), 'utf8'));
 const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
-const fences = new Map(inventoryMarkdown(readme).map(block => [`${block.fingerprint}:${block.occurrence}`, block]));
-const executed = manifest.blocks.filter(block => block.classification === 'executed');
-
-function fenceBody(block) {
-	const fence = fences.get(`${block.fingerprint}:${block.occurrence}`);
-	if (!fence) throw new Error(`Missing README fence ${block.fingerprint}:${block.occurrence}; run node scripts/check-doc-code.js --write`);
-	return fence.content.endsWith('\n') ? fence.content : fence.content + '\n';
-}
+const executed = checkExamples({ 'README.md': readme }).filter(block => block.classification === 'executed');
 
 describe('packed README examples', () => {
 	let temp;
@@ -74,7 +66,7 @@ describe('packed README examples', () => {
 		const failures = [];
 		for (const block of executed) {
 			const path = join(consumer, `readme-${block.line}.mjs`);
-			const source = fenceBody(block);
+			const source = block.content;
 			writeFileSync(path, block.language === 'ts' ? ts.transpileModule(source, {
 				compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
 			}).outputText : source);

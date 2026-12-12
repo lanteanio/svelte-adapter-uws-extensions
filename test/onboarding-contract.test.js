@@ -15,7 +15,7 @@ const current = installedCompatibility().rows.find(row => row.current === 'true'
 
 describe('newcomer prerequisite route', () => {
 	it('installs this version beside the minimum adapter and that adapter\'s own uWebSockets.js build', () => {
-		expect(readme).toContain(`npm install svelte-adapter-uws@${adapterFloor(pkg)} svelte-adapter-uws-extensions@${pkg.version} ioredis`);
+		expect(readme).toContain(`npm install svelte-adapter-uws@${adapterFloor(pkg)} svelte-adapter-uws-extensions@${pkg.version}`);
 		// An adapter that bundles its native addon needs no install line for it;
 		// yarn users are sent to the adapter's package manager table instead.
 		if (bundlesNative(adapter)) {

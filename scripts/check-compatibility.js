@@ -89,7 +89,7 @@ export function renderBlocks(rows, pkg, adapter) {
 	table.push('', 'Each row is one release series, read from the installed adapter\'s compatibility file. Within a series the three packages are published together: install the versions one dist-tag (`next` or `latest`) names, and npm checks this package\'s peer range on `svelte-adapter-uws`.');
 	return {
 		table: table.join('\n'),
-		install: ['```bash', 'npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis', ...(bundlesNative(adapter) ? [] : ['npm install ' + current.uwebsockets]), 'npm exec -- svelte-adapter-uws-preflight', '```'].join('\n'),
+		install: ['```bash', 'npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version, ...(bundlesNative(adapter) ? [] : ['npm install ' + current.uwebsockets]), 'npm exec -- svelte-adapter-uws-preflight', '```'].join('\n'),
 		floor: 'Requires `svelte-adapter-uws@' + pkg.peerDependencies[ADAPTER] + '` as a peer dependency.'
 	};
 }
@@ -108,7 +108,7 @@ export function renderMigrationBlocks(pkg) {
 	const floor = adapterFloor(pkg);
 	return {
 		'migration-floor': '### The adapter peer range is `svelte-adapter-uws@' + pkg.peerDependencies[ADAPTER] + '`',
-		'migration-action': '**Action.** Bump `svelte-adapter-uws` to `' + floor + '` or a compatible 0.6 release in the same\nupgrade. The ecosystem packages move together (see the version table in the\nREADME).'
+		'migration-action': '**Action.** Bump `svelte-adapter-uws` to `' + floor + '` or another version in the peer range in the same\nupgrade. The ecosystem packages move together (see the version table in the\nREADME).'
 	};
 }
 
