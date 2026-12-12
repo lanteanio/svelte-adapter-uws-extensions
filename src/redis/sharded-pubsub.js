@@ -1038,6 +1038,21 @@ export function createShardedBus(client, options = {}) {
 		}));
 	}
 
+	// A timeout alone leaves SSUBSCRIBE pending in the driver's command queue.
+	// Retire that socket before opening another batch. Other slots on the same
+	// socket will be restored by the usual subscriber-loss reconciliation.
+	async function subscribeOnConnection(ownerId, conn, channels, label) {
+		try {
+			await withSubTimeout(conn.ssubscribe(...channels), label);
+		} catch (error) {
+			if (error?.code === 'SHARDED_OPERATION_TIMEOUT' && subByNodeId.get(ownerId) === conn) {
+				masterEnded(ownerId, conn);
+				closeConnection(conn);
+			}
+			throw error;
+		}
+	}
+
 	// Subscribe one or more same-slot channels on the master that currently owns
 	// their slot, recording the owner so a later reshard can be detected and
 	// reconciled. A stale cache would resolve the old owner, where ssubscribe
@@ -1055,7 +1070,7 @@ export function createShardedBus(client, options = {}) {
 		let conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 		if (!conn) throw noOwner(slot);
 		try {
-			await withSubTimeout(conn.ssubscribe(...channels), 'ssubscribe on slot ' + slot);
+			await subscribeOnConnection(ownerId, conn, channels, 'ssubscribe on slot ' + slot);
 		} catch {
 			if (generation !== subGeneration) return;
 			await subRefreshTopology();
@@ -1063,7 +1078,7 @@ export function createShardedBus(client, options = {}) {
 			ownerId = ownerIdForSlot(slot);
 			conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 			if (!conn) throw noOwner(slot);
-			await withSubTimeout(conn.ssubscribe(...channels), 'ssubscribe on slot ' + slot + ' (retry)');
+			await subscribeOnConnection(ownerId, conn, channels, 'ssubscribe on slot ' + slot + ' (retry)');
 		}
 		if (generation !== subGeneration) return;
 		if (subByNodeId.get(ownerId) !== conn) {

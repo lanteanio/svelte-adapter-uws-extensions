@@ -728,17 +728,28 @@ describe('cluster-only failure paths', () => {
 			cluster.setOwner('node-b');
 			const owner = cluster.conns.get('node-b');
 			owner.hang = true;
+			const master = cluster.masters[1];
+			const duplicate = master.duplicate;
+			master.duplicate = () => {
+				const conn = duplicate();
+				conn.hang = true;
+				return conn;
+			};
 			sink = captureRegistered();
 			cluster.conns.get('node-a').emit('error', new Error('MOVED'));
 			await vi.advanceTimersByTimeAsync(0);
 
-			// Each attempt has its own five seconds. Only the retry timeout is reported.
-			for (const attempt of [1, 2]) {
+			// Each attempt has its own five seconds. Retire the parked command
+			// before starting the retry so the previous pool cannot pile up.
+			for (let attempt = 1; attempt <= 2; attempt++) {
+				const connection = cluster.conns.get('node-b');
+				if (attempt === 2) expect(connection).not.toBe(owner);
 				await vi.advanceTimersByTimeAsync(4999);
-				expect(owner.attempts).toBe(attempt);
+				expect(connection.attempts).toBe(1);
+				expect(connection.closes).toBe(0);
 				expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER]);
 				await vi.advanceTimersByTimeAsync(1);
-				expect(owner.attempts).toBe(2);
+				expect(connection.closes).toBe(1);
 			}
 			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER, EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE]);
 			expect(sink.records[1].attributes.error.message).toBe(
