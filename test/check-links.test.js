@@ -208,19 +208,6 @@ describe('resolving one link', () => {
 	});
 });
 
-it('validates GitHub Markdown fragments against the named tree', () => {
-	const base = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/';
-	expect(checkLink('README.md', base + 'dev/README.md#not-a-real-heading', new Map())).toContain('No source heading');
-	expect(checkLink('README.md', base + 'dev/README.md#what-you-get', new Map())).toBeNull();
-	expect(checkLink('README.md', base + 'main/README.md#not-a-real-heading', new Map())).toContain('No source heading');
-});
-
-
-
-/**
- * A throwaway git checkout holding a copy of the checker, so the CLI runs
- * against a real index, package allowlist and directory layout.
- */
 function linkFixture() {
 	const root = fileURLToPath(new URL('..', import.meta.url));
 	const workRoot = join(root, '.cross-repo-gate');
@@ -448,14 +435,19 @@ it('checks published source links against origin/main even when staged headings 
 		git('init', '--initial-branch=dev');
 		git('add', '.');
 		git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial guide');
-		git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+
 		put('docs/guide.md', '# New heading\n');
 		const url = 'https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/main/docs/guide.md';
-		put('README.md', '[Published](' + url + '#guide)\n[Unpublished](' + url + '#new-heading)\n');
+		const dev = url.replace('/main/', '/dev/');
+		put('README.md', '[Published](' + url + '#guide)\n[Unpublished](' + url + '#new-heading)\n[Staged](' + dev + '#new-heading)\n[Missing](' + dev + '#missing)\n');
 		git('add', '.');
+		const shallow = run();
+		expect(shallow.stderr).toContain('No source heading produces #missing in dev/');
+		expect(shallow.stderr).not.toContain('No source heading produces #new-heading');
+		git('update-ref', 'refs/remotes/origin/main', 'HEAD');
 		const result = run();
 		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('No source heading produces #new-heading');
+		expect(result.stderr).toContain('No source heading produces #new-heading in main/');
 		expect(result.stderr).not.toContain('No source heading produces #guide');
 	} finally { cleanup(); }
 }, 30_000);
