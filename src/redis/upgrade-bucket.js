@@ -20,7 +20,7 @@
  * new Lua and no new race surface. A Redis outage fails OPEN (admits)
  * through the shared circuit breaker, so a backend blip never locks out every
  * client. The local variant is a pure in-process bucket with a hard size cap and
- * LRU eviction, so the bucket map cannot itself become a memory-exhaustion vector.
+ * LRU eviction of entries with tokens left. Bans and spent windows stay protected.
  *
  * @module svelte-adapter-uws-extensions/redis/upgrade-bucket
  */
@@ -180,7 +180,7 @@ export function createUpgradeBucket(client, options) {
 	const b = options.breaker;
 	const m = options.metrics;
 	const mAdmitted = m?.counter('upgrade_bucket_admitted_total', 'Upgrades admitted by the per-IP bucket');
-	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
+	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket', ['reason']);
 	const mFailOpen = m?.counter('upgrade_bucket_fail_open_total', 'Upgrades admitted because the Redis bucket was unavailable');
 
 	function bucketKey(ip) {
@@ -218,7 +218,7 @@ export function createUpgradeBucket(client, options) {
 			if (allowed) {
 				mAdmitted?.inc();
 			} else {
-				mRejected?.inc();
+				mRejected?.inc({ reason: 'rate' });
 			}
 			return allowed;
 		},
@@ -261,8 +261,10 @@ const validateLocalOptions = defineOptions({
  * Create a local (no-Redis) per-IP upgrade-admission bucket.
  *
  * An in-process fixed-window counter with the same posture-keyed budgets, backed by a
- * `Map<ip, entry>` with a hard size cap (default 100000) and LRU eviction so the
- * map itself cannot become a memory-exhaustion vector under a spoofed-IP flood.
+ * `Map<ip, entry>` with a hard size cap (default 100000). LRU eviction applies only
+ * to entries with tokens left. If all slots are spent or banned, new IPs are
+ * refused until a window or ban expires. With a budget of one, a burst of
+ * distinct IPs can fill every slot for up to 60 seconds.
  * For deployments without Redis, or as the in-process floor beneath the Redis
  * bucket.
  *
@@ -280,7 +282,7 @@ export function createLocalUpgradeBucket(options) {
 
 	const m = options.metrics;
 	const mAdmitted = m?.counter('upgrade_bucket_admitted_total', 'Upgrades admitted by the per-IP bucket');
-	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
+	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket', ['reason']);
 	const mEvicted = m?.counter('upgrade_bucket_evicted_total', 'IP entries evicted from the local bucket by the size cap');
 
 	// Only buckets with spare tokens take part in ordinary LRU eviction.
@@ -338,7 +340,7 @@ export function createLocalUpgradeBucket(options) {
 			let e = entries.get(key);
 			if (!e) {
 				if (!makeRoom()) {
-					mRejected?.inc();
+					mRejected?.inc({ reason: 'capacity' });
 					return false;
 				}
 				e = { key, tokens: 0, resetAt: 0, bannedUntil: 0, prev: null, next: null };
@@ -349,7 +351,7 @@ export function createLocalUpgradeBucket(options) {
 			const nowTs = monotonicNow();
 			if (e.bannedUntil !== 0) {
 				if (e.bannedUntil > nowTs) {
-					mRejected?.inc();
+					mRejected?.inc({ reason: 'rate' });
 					return false;
 				}
 				e.bannedUntil = 0;
@@ -377,7 +379,7 @@ export function createLocalUpgradeBucket(options) {
 			if (budget.blockDuration > 0) {
 				e.bannedUntil = nowTs + budget.blockDuration;
 			}
-			mRejected?.inc();
+			mRejected?.inc({ reason: 'rate' });
 			return false;
 		},
 

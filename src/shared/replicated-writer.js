@@ -382,8 +382,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			keepCommandDataOutOfErrors(node);
 			node.on('error', reportConnectionError);
 			node.on('ready', connectionReady);
-			askConnections.set(key, node);
 		}
+		// Map iteration visits the least recently used idle target first.
+		askConnections.delete(key);
+		askConnections.set(key, node);
 		return { node, prefix: clusterPrefix(conn) };
 	}
 

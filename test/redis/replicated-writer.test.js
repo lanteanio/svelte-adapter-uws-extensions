@@ -72,10 +72,17 @@ describe('replicated writer admission across cluster owners', () => {
 		});
 		const redis = Object.assign(new EventEmitter(), { nodes: () => [], duplicate: () => owner });
 		const writer = createReplicatedWriter({ redis }, { minReplicas: 1, timeoutMs: 100 });
-		for (; port < 7040; port++) {
+		for (let next = 7000; next < 7040; next++) {
+			if (next === 7032) {
+				port = 7000;
+				await writer.run(undefined, 'return 1', ['one'], [], () => true);
+			}
+			port = next;
 			await writer.run(undefined, 'return 1', ['one'], [], () => true);
 		}
 		expect(targets).toHaveLength(40);
+		expect(targets[0].disconnect).not.toHaveBeenCalled();
+		expect(targets[1].disconnect).toHaveBeenCalledOnce();
 		expect(targets.filter(node => !node.disconnect.mock.calls.length)).toHaveLength(32);
 		writer.destroy();
 		for (const target of targets) expect(target.disconnect).toHaveBeenCalledOnce();

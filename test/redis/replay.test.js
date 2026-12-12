@@ -1063,6 +1063,20 @@ describe('redis replay', () => {
 	});
 
 	describe('replicated durability', () => {
+		it.each(['sortedset', 'stream'])('closes the %s writer once and refuses subsequent publishes', async storage => {
+			const waits = stubReplicatedConnections(client);
+			const store = createReplay(client, { storage, durability: 'replicated' });
+			const publish = () => store.publish(platform, 'chat', 'change', 1);
+			await publish();
+			expect(waits.connections).toHaveLength(1);
+			const close = vi.spyOn(waits.connections[0].conn, 'disconnect');
+			store.destroy();
+			store.destroy();
+			expect(close).toHaveBeenCalledOnce();
+			await expect(publish()).rejects.toThrow();
+			expect(platform.published).toHaveLength(1);
+			expect(waits.connections).toHaveLength(1);
+		});
 		it('rejects unknown durability values', () => {
 			expect(() => createReplay(client, { durability: 'strong' }))
 				.toThrow("durability must be 'replicated' or undefined");

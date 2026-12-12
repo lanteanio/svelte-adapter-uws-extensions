@@ -56,6 +56,6 @@ export function createUpgradeBucket(client: RedisClient, options: UpgradeBucketO
 
 /**
  * Create a local (no-Redis) per-IP upgrade-admission bucket with a hard size cap
- * and LRU eviction. For deployments without Redis or as an in-process floor.
+ * and LRU eviction of buckets with spare tokens. For deployments without Redis or as an in-process floor.
  */
 export function createLocalUpgradeBucket(options: LocalUpgradeBucketOptions): UpgradeBucket;

@@ -262,7 +262,7 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `upgrade_bucket_admitted_total` | counter | | Upgrades admitted by the per-IP bucket |
-| `upgrade_bucket_rejected_total` | counter | | Upgrades rejected by the per-IP bucket |
+| `upgrade_bucket_rejected_total` | counter | `reason` | Per-IP rate or ban refusal (`rate`), or no eligible local slot (`capacity`) |
 | `upgrade_bucket_fail_open_total` | counter | | Upgrades admitted because the Redis bucket was unavailable |
 | `upgrade_bucket_evicted_total` | counter | | LRU evictions under the entry cap (local variant) |
 

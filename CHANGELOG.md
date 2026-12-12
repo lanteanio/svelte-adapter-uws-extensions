@@ -39,6 +39,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Separate upgrade bucket rate and capacity rejections by reason, and evict idle replay ASK sockets in least recently used order.
 - Use the support matrix service images for local integration runs and include declared odd Node releases in CI.
 - Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.
 - Use the ioredis 5 AUTH handshake directly and document the cause of authentication refusals.

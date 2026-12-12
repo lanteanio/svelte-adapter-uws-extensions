@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createMetrics } from '../../src/prometheus/index.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from '../helpers/runtime-clock.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
@@ -398,6 +399,20 @@ describe('createLocalUpgradeBucket', () => {
 		await bucket.admit('1.2.3.4');
 		await bucket.admit('1.2.3.4');
 		expect(await bucket.admit('1.2.3.4')).toBe(false);
+	});
+
+	it('separates rate and capacity refusals in a shared metrics registry', async () => {
+		const metrics = createMetrics();
+		const local = createLocalUpgradeBucket({ perMinute: 1, maxEntries: 1, metrics });
+		const remote = createUpgradeBucket(mockRedisClient(), { perMinute: 1, metrics });
+		for (const bucket of [local, remote]) {
+			expect(await bucket.admit('one')).toBe(true);
+			expect(await bucket.admit('one')).toBe(false);
+		}
+		expect(await local.admit('two')).toBe(false);
+		const out = metrics.serialize();
+		expect(out).toContain('upgrade_bucket_rejected_total{reason="rate"} 2');
+		expect(out).toContain('upgrade_bucket_rejected_total{reason="capacity"} 1');
 	});
 
 	it('counts evictions via metrics', async () => {
