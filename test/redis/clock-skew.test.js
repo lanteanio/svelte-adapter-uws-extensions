@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { createMetrics } from '../../src/prometheus/index.js';
-import { createClockSkewSampler } from '../../src/redis/clock-skew.js';
+import { attachClockFence, createClockSkewSampler } from '../../src/redis/clock-skew.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
@@ -295,13 +295,34 @@ describe('clock-skew fence', () => {
 });
 
 describe('attachClockFence', () => {
+	it.each([undefined, false])('keeps the existing fence when the sampler uses fence: %s', async (fence) => {
+		const sampler = createClockSkewSampler(fakeClient(async () => timeReplyFor(LOCAL_MS)), {
+			fence, immediate: false
+		});
+		const previous = { fenced: () => true };
+		const platform = { clockFence: previous };
+		try {
+			expect(() => attachClockFence(platform, sampler)).toThrow(/fence: true/);
+			expect(platform.clockFence).toBe(previous);
+			expect(sampler.fenced()).toBe(false);
+		} finally { await sampler.stop(); }
+	});
+
+	it('accepts a healthy sampler with fencing enabled', async () => {
+		const sampler = createClockSkewSampler(fakeClient(async () => timeReplyFor(LOCAL_MS)), {
+			fence: true, immediate: false
+		});
+		try {
+			expect(attachClockFence({}, sampler).clockFence.fenced()).toBe(false);
+		} finally { await sampler.stop(); }
+	});
+
 	it('attaches the fence surface as platform.clockFence', async () => {
 		pinLocalClock(LOCAL_MS);
 		const sampler = createClockSkewSampler(
 			fakeClient(async () => timeReplyFor(LOCAL_MS - 900)),
 			{ samples: 1, immediate: false, fence: { tripSamples: 1 } }
 		);
-		const { attachClockFence } = await import('../../src/redis/clock-skew.js');
 		const platform = {};
 		attachClockFence(platform, sampler);
 		expect(platform.clockFence.fenced()).toBe(false);

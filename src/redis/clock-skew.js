@@ -313,13 +313,19 @@ export function createClockSkewSampler(client, options = {}) {
 		return stopPromise;
 	}
 
+	// Mark the accessor itself so a copied sampler retains the setting.
+	const readFence = () => fenced;
+	if (!fenceEnabled) Object.defineProperty(readFence, FENCE_DISABLED, { value: true });
 	return {
 		current: () => lastSkew,
-		fenced: () => fenced,
+		fenced: readFence,
 		sample,
 		stop
 	};
 }
+
+// Bundlers may load the factory and attachment helper from separate module instances.
+const FENCE_DISABLED = Symbol.for('svelte-adapter-uws-extensions.clock-skew.fence-disabled');
 
 /**
  * Attach a sampler's fence surface to the platform as the `clockFence`
@@ -335,9 +341,13 @@ export function attachClockFence(platform, sampler) {
 	if (!platform || typeof platform !== 'object') {
 		throw new Error('clock-skew: attachClockFence requires a platform object');
 	}
-	if (!sampler || typeof sampler.fenced !== 'function') {
+	const readFence = sampler?.fenced;
+	if (typeof readFence !== 'function') {
 		throw new Error('clock-skew: attachClockFence requires a sampler with a fenced() surface (set the fence option)');
 	}
-	platform.clockFence = { fenced: sampler.fenced };
+	if (readFence[FENCE_DISABLED]) {
+		throw new Error('clock-skew: attachClockFence requires a sampler created with fence: true or a fence configuration object');
+	}
+	platform.clockFence = { fenced: readFence };
 	return platform;
 }

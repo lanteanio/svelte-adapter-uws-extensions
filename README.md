@@ -2534,7 +2534,7 @@ It reads the exact wall clock through the package's runtime seam - not the coars
 
 Measurement alone leaves a drifted clock free to keep corrupting whatever it stamps. With `fence` set, the sampler holds a FENCED state with hysteresis: it enters after `tripSamples` (default 2) **consecutive** trip-level samples - one bad sample never sheds authority - and releases after `releaseSamples` (default 3) consecutive below-warn samples; a warn-level sample holds the current state, so the warn..trip band is the deliberate hysteresis gap. A failed sample never changes fence state (losing the measurement is not evidence of drift).
 
-Wire it to the platform once and the framework consumes it:
+Set `fence: true` or supply a fence configuration object. `attachClockFence` throws if the sampler has fencing disabled, leaving any existing platform fence in place.
 
 ```js
 import { createClockSkewSampler, attachClockFence } from 'svelte-adapter-uws-extensions/redis/clock-skew';
