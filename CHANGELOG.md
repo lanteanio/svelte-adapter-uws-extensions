@@ -107,6 +107,7 @@ links to individual options and examples.
 - Redis forget job stores sharing a client now use a single shutdown listener, released when the last store is destroyed.
 - Redis presence and registry erasure report refused leave and forget announcements with ERASURE_INCOMPLETE and the confirmed removal count.
 - Redis presence erasure retries find a surviving public roster entry even when Redis already removed every private membership key.
+- Redis Cluster presence and cursor erasure check the primary even when application reads can use lagging replicas.
 - Presence observers arriving after a local erasure or peer leave read the updated roster even when an older read is still pending.
 - Cursor lists and snapshots requested after a local or remote removal no longer reuse Redis reads from before that removal.
 - Topic broadcasts collect available replies under one deadline, including Redis presence discovery and local subscriber callbacks. A slow lookup no longer delays publication.

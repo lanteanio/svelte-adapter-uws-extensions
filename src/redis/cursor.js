@@ -65,7 +65,7 @@ import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectH
 import { adapterModule } from '../shared/adapter.js';
 const { createCursorWireCodec } = await adapterModule('plugins/cursor');
 const { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions');
-import { ERASE_FIELD, parseSnapshot, readSnapshot } from './cursor/erase.js';
+import { ERASE_FIELD, erasureReader, parseSnapshot, readSnapshot } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { createRenewals } from './cursor/renewals.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
@@ -1804,6 +1804,7 @@ export function createCursor(client, options = {}) {
 				for (const [field, entry] of entries) if (matches(entry.user)) selectField(topic, field, { local: true, activation: entry.activation });
 			}
 			const subject = createHash('sha256').update(JSON.stringify([tenantId, userId])).digest('hex');
+			const reader = erasureReader(redis);
 			let incomplete = false;
 			const prefix = client.key('cursor:{');
 			let keys = [];
@@ -1814,7 +1815,7 @@ export function createCursor(client, options = {}) {
 				const topic = fullKey.slice(prefix.length, fullKey.length - 1);
 				if (!topicInTenant(tenantId, topic)) continue;
 				let all;
-				try { all = await readSnapshot(redis, fullKey, await redis.hgetall(fullKey)); }
+				try { all = await readSnapshot(reader, fullKey, await reader.hgetall(fullKey)); }
 				catch { inputDropped('read_failed', 'erase'); incomplete = true; continue; }
 				for (const [field, raw] of Object.entries(all || {})) {
 					let parsed;

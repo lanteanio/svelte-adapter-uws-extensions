@@ -17,6 +17,11 @@ export function isCluster(redis) {
 	return redis !== null && typeof redis === 'object' && typeof (/** @type {any} */ (redis).nodes) === 'function';
 }
 
+/** ioredis can select a replica for read-only commands, including via a custom selector. */
+export function usesReplicaReads(redis) {
+	return isCluster(redis) && (redis.options?.scaleReads ?? 'master') !== 'master';
+}
+
 /**
  * Check the bytes before a store's hash tag at construction. A complete
  * outer tag pins every key to one slot. Without one, the key builder must

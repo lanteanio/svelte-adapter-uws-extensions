@@ -1,4 +1,6 @@
 import { REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
+import { usesReplicaReads } from '../../shared/cluster.js';
+import { evalCached } from '../../shared/eval-cached.js';
 
 // Connection keys start with an instance id. The reserved field stays on the
 // cursor slot, including when a prefix or topic contains an empty hash tag.
@@ -26,6 +28,20 @@ export function parseSnapshot(value) {
 export function generationKey(hash, token) {
 	if (!/^[\w-]{22}$/.test(token)) throw new Error('Invalid cursor generation');
 	return hash + ':' + token;
+}
+
+// Erasure scans the primaries. Keep the anchor, generation and recheck on
+// their primary too: ioredis routes EVAL there even when scaling reads.
+export function erasureReader(redis) {
+	if (!usesReplicaReads(redis)) return redis;
+	return {
+		async hgetall(key) {
+			const fields = await evalCached(redis, "return redis.call('HGETALL', KEYS[1])", 1, key);
+			const rows = Object.create(null);
+			for (let i = 0; i < fields.length; i += 2) rows[fields[i]] = fields[i + 1];
+			return rows;
+		}
+	};
 }
 
 // An erasure can retire the generation between either read. Retry against

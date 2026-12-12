@@ -62,7 +62,7 @@ import {
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
-import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
+import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner, usesReplicaReads } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -2123,6 +2123,9 @@ export function createPresence(client, options = {}) {
 						const member = userHashKey(topic, presenceKey);
 						seen.add(member);
 					}
+					// SCAN sees primary state. A lagging replica cannot confirm
+					// absence, so route these probes through EVAL when needed.
+					const probe = usesReplicaReads(redis) ? evalCachedName(redis, "return redis.call('HGET', KEYS[1], ARGV[1])") : null;
 					for (let start = 0; start < rosters.length; start += 128) {
 						const reads = [], members = [];
 						for (const key of rosters.slice(start, start + 128)) {
@@ -2132,7 +2135,7 @@ export function createPresence(client, options = {}) {
 							if (!topicInTenant(tenantId, topic)) continue;
 							const member = userHashKey(topic, presenceKey);
 							if (seen.has(member)) continue;
-							reads.push(['hget', key, presenceKey]);
+							reads.push(probe ? [probe, 1, key, presenceKey] : ['hget', key, presenceKey]);
 							members.push(member);
 						}
 						const replies = await execMultiSlot(redis, reads);

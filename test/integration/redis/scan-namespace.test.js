@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
+import { ACTIVE_FIELD, generationKey } from '../../../src/redis/cursor/erase.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { createRateLimit, createCompositeRateLimit } from '../../../src/redis/ratelimit.js';
@@ -62,6 +63,34 @@ it('discovers a persisted cursor without local movement', async () => {
 		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
 		expect(await client.redis.hget(key, 'key')).toBeNull();
 	} finally { tracker.destroy(); }
+});
+
+it('erases public membership and cursor generations even when replica reads lag', async () => {
+	const options = { keyPrefix: driver };
+	if (isClusterBackend()) {
+		// Let ioredis decide which commands can use a replica. Model a
+		// replica that has not received the primary's latest hash writes.
+		const lagging = { status: 'ready', sendCommand(cmd) { cmd.resolve(cmd.name === 'hget' ? null : []); } };
+		options.scaleReads = (nodes, cmd) => ['hget', 'hgetall'].includes(cmd.name) ? lagging : nodes[0];
+	}
+	const worker = createBackendClient({ keyPrefix: app, options });
+	const presence = createPresence(worker), cursor = createCursor(worker);
+	const roster = client.key('presence:topic:{lag}'), hash = client.key('cursor:{lag}');
+	const token = 'a'.repeat(22), position = generationKey(hash, token);
+	try {
+		await client.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
+		await client.redis.hset(hash, ACTIVE_FIELD, token);
+		await client.redis.hset(position, 'key', JSON.stringify({ user: 'survivor', data: { x: 1 }, ts: Date.now() }));
+		expect.soft(await presence.purgeUser(null, 'survivor')).toBe(1);
+		expect.soft(await cursor.purgeUser(null, 'survivor')).toBe(1);
+		expect.soft(await client.redis.hget(roster, 'survivor')).toBeNull();
+		expect.soft(await client.redis.hget(hash, 'key')).toBeNull();
+		expect(await client.redis.type(position)).not.toBe('hash');
+	} finally {
+		presence.destroy();
+		cursor.destroy();
+		await worker.quit();
+	}
 });
 
 it('discovers realtime roster keys with a literal driver prefix', async () => {
