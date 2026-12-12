@@ -26,7 +26,7 @@ The sequence table carries no index on `last_used_at`, so a publish's row update
 
 ## Waits
 
-- **An ordinary Postgres publish** serializes with simultaneous publishes to the same topic. TTL and size cleanup use a key-share lock for counter-numbered topics, which permits the counter update while protecting against topic eviction. Caller-numbered topics use an exclusive sequence-row lock while raising the retention floor. A sweep skips a caller-numbered topic when a publish holds that lock and revisits it on a later pass.
+- **An ordinary Postgres publish** serializes with simultaneous publishes to the same topic. TTL and size cleanup use a key-share lock for counter-numbered topics, which permits the counter update while protecting against topic eviction. Caller-numbered topics use an exclusive sequence-row lock to raise the retention floor. The lock lasts until the cleanup pass commits, with a work budget of about a second. A sweep skips a caller-numbered topic when a publish holds that lock and revisits it on a later pass.
 - **A Postgres read that carries the use stamp** (at most once a minute per topic per process) can wait on a sequence-row write, including a publish to the same topic. A read without the stamp uses the committed snapshot directly.
 - **Creating a Redis topic before the deployment is seeded** waits up to two seconds for the seed scan, so the cap counts the existing topics. After the one-time scan, topic creation proceeds directly.
 

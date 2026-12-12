@@ -446,7 +446,7 @@ export function createReplay(client, options = {}) {
 	const policies = [trimExpired, trimSizes, trimTopics, trimVacancies];
 	let turn = 0;
 	const cleanup = scheduleCleanup({
-		client, table, kind: 'replay', interval: cleanupInterval, metrics: m,
+		client, table, kind: 'replay', interval: cleanupInterval, metrics: m, isolation: 'read committed',
 		ready: ensureTable, healthy: () => !b || b.isHealthy,
 		success: () => b?.success(), failure: (error) => pgFailure(b, error),
 		async work(budget) {

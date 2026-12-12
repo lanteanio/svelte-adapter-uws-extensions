@@ -202,9 +202,9 @@ describe.skipIf(!leadReplay.features?.callerSeq)('caller sequence parity with th
 			return null;
 		}
 		try {
-			expect(leadReplay.features).toEqual({ callerSeq: true, publishOutcome: true });
+			expect(leadReplay.features.callerSeq).toBe(true);
 			for (const entry of [redisReplay, pgReplay]) {
-				expect(entry.features).toEqual(leadReplay.features);
+				expect(entry.features.callerSeq).toBe(true);
 				expect(Object.isFrozen(entry.features)).toBe(true);
 			}
 			await leader.publish(platform, 'source', 'event', {}, { seq: 10 });

@@ -39,6 +39,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.
 - Use the ioredis 5 AUTH handshake directly and document the cause of authentication refusals.
 - Document Redis Cluster prefix migration and verify idempotent replay slot routing and assembled group scripts on Redis 6.
 - The Redis pub/sub open hook now reports a platform mismatch as `EXTENSIONS-ERR-PUBSUB-ACTIVATION` so it can be distinguished from a Redis subscription failure.
