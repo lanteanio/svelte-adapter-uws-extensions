@@ -150,9 +150,11 @@ At activation, call `bus.wrap(platform).registerWireCodec(codec)` on every
 worker. A worker that registered the codec only on the bare platform or
 skipped registration delivers JSON instead.
 
-**Encoding failures.** If `encode` throws or returns anything other than
-`Uint8Array`, `null` or `undefined`, every local subscriber receives JSON.
-The next frame gets another encoding attempt.
+**Encoding failures on a receiving worker.** When a worker re-encodes a
+Redis frame, its local subscribers receive JSON if `encode` throws or returns
+anything other than `Uint8Array`, `null` or `undefined`. The next frame gets
+another encoding attempt. On the originating worker, `publishWire` can
+throw before the bus queues a Redis message.
 
 The regular bus reports `EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED` and
 the sharded bus reports `EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED`.
