@@ -73,6 +73,7 @@ Use these suffixes after `svelte-adapter-uws-extensions/`.
 | `sensitive` | `SENSITIVE_WARN_RE` | Identify additional names containing `key` for warnings, including legitimate identifiers. |
 | `sensitive` | `STRIP_MAX_DEPTH` and `STRIP_MAX_NODES` | Read the depth and traversal limits for `stripInternal`. The corresponding placeholders are `[deep]` and `[truncated]`. |
 | `safe-url` | `classifyAddress(ip, options?)` | Get a rejection reason for a blocked or invalid IP address. An allowed address returns `null`. For instance, `example.com` returns `not-an-ip`. |
+| `safe-url` | `isAddressSafe(ip, options?)` | Check a bare IP address without DNS resolution. Returns `true` when `classifyAddress(ip, options)` returns `null`. Hostnames return `false`. |
 | `safe-url` | `createPinnedLookup(addresses, options?)` | Create a Node lookup function for the addresses approved by `checkUrlResolved`. Use a fresh connection for the request. |
 | `safe-url` | `validateRedirectHop(fromUrl, location, options?)` | Check each redirect before following it. With resolution enabled, use the approved addresses for that hop. |
 
