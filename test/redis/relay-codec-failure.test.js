@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { installedCompatibility } from '../../scripts/check-compatibility.js';
 import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -21,6 +22,18 @@ const describeUWS = uWS ? describe : describe.skip;
 
 const CAPABILITY = 'test.shared:1';
 const TOPIC = 'world';
+// The oldest supported adapter forwards the sequence alone to JSON clients.
+// Check the Redis delivery boundary on every version, including that one.
+const legacyJson = installedCompatibility().adapter.version === '0.6.0-next.98';
+
+function expectSnapshot(c, tick, seq, epoch) {
+	expect(c.generations).toEqual([{ seq, epoch }]);
+	const frame = { topic: TOPIC, event: 'snapshot', data: { tick }, seq };
+	for (const client of [c.capable, c.plain]) {
+		expect(client.events()).toEqual([legacyJson ? frame : { ...frame, epoch }]);
+		expect(client.binary).toEqual([]);
+	}
+}
 
 const cleanups = [];
 afterEach(async () => {
@@ -86,7 +99,14 @@ async function cluster(kind, codec) {
 	const server = await createTestServer({ handler: {} });
 	const receiver = buses[kind].create(redis);
 	receiver.wrap(server.platform).registerWireCodec(codec);
-	await receiver.activate(server.platform);
+	const generations = [];
+	const receiving = Object.create(server.platform, {
+		deliverReceived: { value(topic, event, data, options) {
+			generations.push({ seq: options.seq, epoch: options.epoch });
+			return server.platform.deliverReceived(topic, event, data, options);
+		} }
+	});
+	await receiver.activate(receiving);
 	await buses[kind].follow(receiver);
 
 	const peer = buses[kind].create(redis);
@@ -106,7 +126,7 @@ async function cluster(kind, codec) {
 	const capable = await connect(server.wsUrl, [CAPABILITY]);
 	const plain = await connect(server.wsUrl, null);
 	const reports = () => diagnostics.records.filter((r) => r.event === buses[kind].event);
-	return { server, receiver, send, capable, plain, reports, diagnostics };
+	return { server, receiver, send, capable, plain, reports, diagnostics, generations };
 }
 
 for (const kind of Object.keys(buses)) {
@@ -126,13 +146,10 @@ for (const kind of Object.keys(buses)) {
 			const c = await cluster(kind, sharedCodec((event, data) => {
 				throw new Error('cannot encode tick ' + data.tick + ' for user-a');
 			}));
-			c.send({ tick: 41 }, { seq: 9 });
+			c.send({ tick: 41 }, { seq: 9, epoch: 17001 });
 			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
-			for (const client of [c.capable, c.plain]) {
-				expect(client.events()).toEqual([{ topic: TOPIC, event: 'snapshot', data: { tick: 41 }, seq: 9 }]);
-				expect(client.binary).toEqual([]);
-			}
+			expectSnapshot(c, 41, 9, 17001);
 
 			const reports = c.reports();
 			expect(reports).toHaveLength(1);
@@ -258,13 +275,10 @@ for (const kind of Object.keys(buses)) {
 				}
 			};
 			const c = await cluster(kind, stateful);
-			c.send({ tick: 99 }, { seq: 4 });
+			c.send({ tick: 99 }, { seq: 4, epoch: 17002 });
 			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
-			for (const client of [c.capable, c.plain]) {
-				expect(client.events()).toEqual([{ topic: TOPIC, event: 'snapshot', data: { tick: 99 }, seq: 4 }]);
-				expect(client.binary).toEqual([]);
-			}
+			expectSnapshot(c, 99, 4, 17002);
 			expect(called).toBe(0);
 			expect(c.reports()).toEqual([]);
 		});
