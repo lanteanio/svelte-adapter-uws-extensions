@@ -24,6 +24,7 @@ const describeUWS = uWS ? describe : describe.skip;
 /** A name ending in a lone high surrogate, at index 4. */
 const LONE = 'lone' + String.fromCharCode(0xd800);
 const UNPAIRED = 'Topic/event name contains an unpaired surrogate at index 4. Names must be well-formed Unicode.';
+const batchShapeError = index => 'platform.batch requires messages[' + index + '] to have string topic and event fields. Pass an object such as { topic, event, data } at that index.';
 
 // The same calls on the adapter's test platform (a real server with one
 // connected client that subscribes to ROOM and takes batch frames) and on the
@@ -222,17 +223,31 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		expect(mock).toEqual(adapter);
 	});
 
-	it.each(Object.keys(MEMBERS))('%s refuses the names the adapter refuses, in its order', async (name) => {
+	it.each(Object.keys(MEMBERS))('%s refuses invalid names with the expected delivery count and error', async (name) => {
 		const member = MEMBERS[name];
 		const adapter = {};
 		const mock = {};
+		const batchShapes = [];
 		for (const [label, [topic, event, data = 1]] of Object.entries(refusalCases().names)) {
 			const sides = await both(member, topic, event, () => data, member.namesCall);
-
+			if (name === 'batch' && (typeof topic !== 'string' || typeof event !== 'string')) {
+				batchShapes.push(sides);
+				continue;
+			}
 			adapter[label] = sides.adapter;
 			mock[label] = sides.mock;
 		}
 		expect(mock).toEqual(adapter);
+		if (name === 'batch') {
+			// Older adapters checked types at delivery. Require one consistent
+			// contract across all malformed destinations, including mixed faults.
+			const refusal = { ended: 'threw', type: 'TypeError', serialized: 0 };
+			const legacy = batchShapes.map(() => ({ ...refusal, count: 1, message: 'Topic/event names must be strings.' }));
+			const upfront = batchShapes.map(() => ({ ...refusal, count: 0, message: batchShapeError(1) }));
+			expect(batchShapes.length).toBeGreaterThan(0);
+			expect(batchShapes.map(sides => sides.mock)).toEqual(upfront);
+			expect([legacy, upfront]).toContainEqual(batchShapes.map(sides => sides.adapter));
+		}
 	});
 
 	it('the oracle sees the refusals it compares', async () => {
@@ -574,6 +589,22 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		} finally { wsClient.close(); await local.close(); }
 	});
 
+	it('captures the batch sequence and callback before reading the next options getter', () => {
+		for (const target of [server.platform, mockPlatform()]) {
+			const seen = [];
+			const options = { seq: 17, relay: false, onCommit: receipt => seen.push(receipt.seq) };
+			target.batch([
+				{ topic: 'snapshot', event: 'first', data: 1, options },
+				{ topic: 'snapshot', event: 'second', data: 2, get options() {
+					options.seq = 0;
+					options.onCommit = () => seen.push('replacement');
+					return undefined;
+				} }
+			]);
+			expect(seen).toEqual([17]);
+		}
+	});
+
 	it.each(['batch', 'publishBatched'])('retains caller %s options and matches adapter getter-seq validation', async (method) => {
 		const p = mockPlatform();
 		const validOptions = { seq: 17, relay: false, annotation: Symbol('caller') };
@@ -761,6 +792,37 @@ describe('mockPlatform.authorizeDelivery', () => {
 });
 
 describe('mockPlatform topic and event names', () => {
+	it('checks batch destinations before reading any options or data or committing a prefix', () => {
+		const p = mockPlatform();
+		const first = {
+			topic: 'room', event: 'first',
+			get options() { throw new Error('read options too soon'); },
+			get data() { throw new Error('read data too soon'); }
+		};
+		expect(() => p.batch({ length: 1 })).toThrow(/requires messages to be an array/);
+		for (const tail of [null, { topic: 'room' }, { topic: 1, event: 'bad' }]) {
+			expect(() => p.batch([first, tail])).toThrow(/messages\[1\].*string topic and event/);
+		}
+		const sparse = [first];
+		sparse.length = 2;
+		expect(() => p.batch(sparse)).toThrow(/messages\[1\]/);
+		expect(p.published).toEqual([]);
+	});
+
+	it('uses each batch destination and payload once, including in the commit receipt', () => {
+		const p = mockPlatform();
+		let topics = 0, events = 0, bodies = 0;
+		const receipts = [];
+		p.batch([{
+			get topic() { return ++topics === 1 ? 'room' : null; },
+			get event() { return ++events === 1 ? 'event' : null; },
+			get data() { return ++bodies; }
+		}], { onCommit: receipt => receipts.push(receipt) });
+		expect([topics, events, bodies]).toEqual([1, 1, 1]);
+		expect(p.published[0]).toMatchObject({ topic: 'room', event: 'event', data: 1 });
+		expect(receipts).toMatchObject([{ index: 0, topic: 'room', event: 'event', data: 1 }]);
+	});
+
 	const ws = {};
 	it.each([
 		['publish', (p, t, e) => p.publish(t, e, 1)],
@@ -775,9 +837,10 @@ describe('mockPlatform topic and event names', () => {
 		['sendTo', (p, t, e) => p.sendTo(() => true, t, e, 1)]
 	])('%s refuses what the adapter cannot frame and records nothing', (member, call) => {
 		const p = mockPlatform();
-		const topicError = member === 'publishWire' ? new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.') : new TypeError('Topic/event names must be strings.');
+		const nameError = new TypeError(member === 'batch' ? batchShapeError(0) : 'Topic/event names must be strings.');
+		const topicError = member === 'publishWire' ? new Error('Text and data can only be passed by String, ArrayBuffer or ArrayBufferView.') : nameError;
 		expect(() => call(p, 5, 'event')).toThrow(topicError);
-		expect(() => call(p, 'topic', undefined)).toThrow(new TypeError('Topic/event names must be strings.'));
+		expect(() => call(p, 'topic', undefined)).toThrow(nameError);
 		expect(() => call(p, 'say "hi"', 'event')).toThrow('Names must not contain quotes, backslashes, or control characters.');
 		expect(() => call(p, 'topic', LONE)).toThrow(UNPAIRED);
 		expect([p.published, p.publishedBatches, p.sent, p.sentCoalesced]).toEqual([[], [], [], []]);

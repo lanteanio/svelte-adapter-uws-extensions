@@ -101,9 +101,7 @@ function commitHook(options, method) {
 	throw new TypeError(method + ' options.onCommit must be a function');
 }
 
-function batchReporter(entries, options, method) {
-	const report = commitHook(options, method);
-	const callbacks = entries.map(entry => commitHook(entry.options, method));
+function batchReporter(report, callbacks) {
 	const errors = [];
 	return {
 		forEntry(entry, index) {
@@ -463,7 +461,8 @@ export function mockPlatform({ sockets } = {}) {
 				return;
 			}
 			const retained = collapseByCoalesceKey(messages);
-			const reporter = batchReporter(retained, options, 'publishBatched');
+			const reporter = batchReporter(commitHook(options, 'publishBatched'),
+				retained.map(entry => commitHook(entry.options, 'publishBatched')));
 			if (retained.length === 0) return;
 			const seqOptions = retained.map(m => publishSequence(m.options?.seq));
 			assertNativeTopic(retained[0].topic);
@@ -672,10 +671,33 @@ export function mockPlatform({ sockets } = {}) {
 			return Promise.resolve(undefined);
 		},
 		batch(messages, options) {
-			const reporter = batchReporter(messages, options, 'batch');
-			const seqs = messages.map(m => publishSequence(m.options?.seq));
-			const result = messages.map((m, index) =>
-				recordPublish(m.topic, m.event, m.data, m.options, seqs[index], reporter.forEntry(m, index)));
+			if (!Array.isArray(messages)) {
+				throw new TypeError('platform.batch requires messages to be an array. Wrap even one message in [{ topic, event, data }].');
+			}
+			// Snapshot each destination once, including sparse entries. Data
+			// stays on the original message until its turn to publish.
+			const entries = new Array(messages.length);
+			for (let i = 0; i < entries.length; i++) {
+				const message = messages[i];
+				const topic = message?.topic, event = message?.event;
+				if (typeof topic !== 'string' || typeof event !== 'string') {
+					throw new TypeError('platform.batch requires messages[' + i + '] to have string topic and event fields. Pass an object such as { topic, event, data } at that index.');
+				}
+				entries[i] = { topic, event, message };
+			}
+			const report = commitHook(options, 'batch');
+			const callbacks = [];
+			for (const entry of entries) {
+				entry.options = entry.message.options;
+				const seq = entry.options?.seq;
+				callbacks.push(commitHook(entry.options, 'batch'));
+				entry.seq = publishSequence(seq);
+			}
+			const reporter = batchReporter(report, callbacks);
+			const result = entries.map(({ topic, event, message, options, seq }, index) => {
+				const data = message.data;
+				return recordPublish(topic, event, data, options, seq, reporter.forEntry({ topic, event, data }, index));
+			});
 			reporter.finish();
 			return result;
 		},

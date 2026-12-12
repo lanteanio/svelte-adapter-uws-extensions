@@ -55,6 +55,8 @@ describe('rate limiting', () => {
 | `mockWs(userData?)` | uWS WebSocket | Tracks subscriptions. Sends, fragments and pings report success. No other peers receive `publish()`, which returns false. The remote address is 127.0.0.1 with port 0. Both `end()` and `close()` close the socket. |
 | `mockPgClient()` | `createPgClient()` | SQL parsing for replay buffer operations, sequence counters |
 
+`mockPlatform().batch()` checks every entry for a string topic and event before it records any publishes. Older adapters may publish earlier entries before rejecting a non-string name. A payload that fails serialization still leaves earlier entries recorded.
+
 The circuit breaker (`createCircuitBreaker()`) is pure logic with no I/O - use it directly in tests, no mock needed.
 
 ### Adapter wire-shape helpers
