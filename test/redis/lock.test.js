@@ -235,6 +235,19 @@ describe('redis distributed lock', () => {
 			expect(ranFn).toBe(false);
 		});
 
+		it('rounds only the displayed wait when acquisition times out', async () => {
+			let now = 0;
+			setRuntimeEnv({ clock: { monotonic: () => now } });
+			try {
+				client.redis.set = async () => { now += 301.75; return null; };
+				const lock = createDistributedLock(client, { maxWaitMs: 300 });
+				await expect(lock.withLock('held', () => {})).rejects.toMatchObject({
+					message: expect.stringMatching(/\b302ms\b/),
+					waitedMs: 301.75
+				});
+			} finally { resetRuntimeEnv(); }
+		});
+
 		it('exposes key + waitedMs on the timeout error', async () => {
 			const lock = createDistributedLock(client, { retryDelayMs: 5, maxWaitMs: 30 });
 			await client.redis.set(client.key('lock:k'), 'foreign', 'NX', 'PX', 60000);

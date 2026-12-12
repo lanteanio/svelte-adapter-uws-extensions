@@ -65,7 +65,7 @@ const DEFAULT_MAX_WAIT_MS = 5000;
 
 export class LockAcquireTimeoutError extends Error {
 	constructor(key, waitedMs) {
-		super(`lock: failed to acquire "${key}" within ${waitedMs}ms`);
+		super(`lock: failed to acquire "${key}" within ${Math.round(waitedMs)}ms`);
 		this.name = 'LockAcquireTimeoutError';
 		this.code = 'LOCK_ACQUIRE_TIMEOUT';
 		this.key = key;
