@@ -204,19 +204,23 @@ Factory that wraps [pg](https://github.com/brianc/node-postgres) Pool with lifec
 // src/lib/server/pg.js
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 
-// (1) Owned-pool: the client constructs and owns its own pg.Pool.
+// The client creates and closes its own pool.
 export const pg = createPgClient({
-  connectionString: 'postgres://localhost:5432/mydb'
+  connectionString: process.env.DATABASE_URL ?? 'postgres://localhost:5432/mydb'
 });
+```
 
-// (2) Wrapped-pool: pass an existing pg.Pool to share with raw `pg` use
-//     elsewhere, another framework integration, or a different module
-//     in the same app - single connection footprint against the database.
+To share a pool with other SvelteKit server modules, use this file instead. Set `DATABASE_URL` in the server environment. The module that owns the pool must close it after all consumers stop using it.
+
+```js
+// src/lib/server/pg.js
+import { env } from '$env/dynamic/private';
 import PgDriver from 'pg';
-const pool = new PgDriver.Pool({ connectionString: env.DATABASE_URL });
+import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 
-export const wrapped = createPgClient({ pool });
-// wrapped.end() never closes `pool` - the caller owns its lifecycle.
+export const pool = new PgDriver.Pool({ connectionString: env.DATABASE_URL });
+export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
+// pg.end() leaves pool open. await pool.end() when the last user has stopped.
 ```
 
 #### Options
