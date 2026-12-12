@@ -15,6 +15,31 @@ const validateOptions = defineOptions({
 }, { max: option.known, breaker: option.collaborator });
 const statuses = new Set(['pending', 'failed', 'exhausted', 'completed', 'abandoned']);
 const active = new Set();
+const owners = new WeakMap();
+
+// Several stores can use one command connection. Keep a single terminal
+// listener on it and detach when the last store releases its timer.
+function trackStore(redis, store) {
+	let owner = owners.get(redis);
+	if (!owner) {
+		const stores = new Set();
+		owner = { stores, end() { for (const item of stores) item.destroy(); } };
+		owners.set(redis, owner);
+		redis.on?.('end', owner.end);
+	}
+	owner.stores.add(store);
+}
+
+function untrackStore(redis, store) {
+	const owner = owners.get(redis);
+	if (!owner) return;
+	owner.stores.delete(store);
+	if (owner.stores.size === 0) {
+		redis.off?.('end', owner.end);
+		owners.delete(redis);
+	}
+}
+
 function shutdown() { for (const store of [...active]) store.destroy(); }
 const names = value => Array.isArray(value) ? value.filter(name => typeof name === 'string').map(encode) : [];
 // JSON strings are injective even for lone UTF-16 surrogates, unlike an UTF-8
@@ -116,7 +141,7 @@ export function createForgetJobStore(client, options = {}) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true; clearIntervalTimer(timer);
-			redis.off?.('end', store.destroy);
+			untrackStore(redis, store);
 			active.delete(store);
 			if (active.size === 0) process.removeListener('sveltekit:shutdown', shutdown);
 		}
@@ -132,7 +157,7 @@ export function createForgetJobStore(client, options = {}) {
 	timer?.unref?.();
 	if (active.size === 0) process.once('sveltekit:shutdown', shutdown);
 	active.add(store);
-	redis.on?.('end', store.destroy);
+	trackStore(redis, store);
 	if (redis.status === 'end') { store.destroy(); throw new Error('forget job store: Redis client has ended'); }
 	return store;
 }

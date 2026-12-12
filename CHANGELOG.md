@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis forget job stores sharing a client now use a single shutdown listener, released when the last store is destroyed.
 - Redis presence and registry erasure report refused leave and forget announcements with ERASURE_INCOMPLETE and the confirmed removal count.
 - Fallback receipts for failed task cache writes distinguish stamped owners even when callers reuse a key.
 - A failing Prometheus gauge collector reports one diagnostic per failure streak and leaves the rest of the scrape intact. A returned promise is treated as an incomplete collection.

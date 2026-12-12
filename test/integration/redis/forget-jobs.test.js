@@ -63,9 +63,15 @@ describe('durable Redis erasure jobs', () => {
 	});
 
 	it('atomically admits only one concurrent replacement run', async () => {
+		const listeners = client.redis.listenerCount('end');
 		const store = make(); await store.begin(intent('job'));
 		await store.fail(failure('job'));
 		const answers = await Promise.all(Array.from({ length: 16 }, (_, n) => make().claim({ id: 'job', runId: 'replacement:' + n, leaseMs: 60000 })));
+		expect(client.redis.listenerCount('end')).toBe(listeners + 1);
+		store.destroy();
+		expect(client.redis.listenerCount('end')).toBe(listeners + 1);
+		for (const item of stores.splice(0)) item.destroy();
+		expect(client.redis.listenerCount('end')).toBe(listeners);
 		expect(answers.filter(Boolean)).toHaveLength(1);
 		expect(answers.find(Boolean)).toEqual({ userId: 'user', userIdHash: 'audit', tenantId: 'tenant', cascade: { crdt: ['notes'] }, attempts: 2, shared: ['store', 'deadLetter'] });
 	});
