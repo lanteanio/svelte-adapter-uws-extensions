@@ -674,8 +674,8 @@ Redis or Valkey role only allows the original room hash.
 
 **Action.** Grant the cursor role access to `<keyPrefix>cursor:*`, including
 `cursor:{<topic>}`, its `:erase` companion and its generation keys with a
-random suffix. Permit `GET`, `SET`, `EXPIRE`, `EXISTS`, `RENAME`, `DEL`, `HMGET`
-and `TIME` alongside the existing hash, scripting and relay commands. Upgrade
+random suffix. Permit `GET`, `SET`, `EXPIRE`, `EXISTS`, `RENAME`, `DEL`, `HMGET`,
+`PTTL`, `PEXPIRE` and `TIME` alongside the existing hash, scripting and relay commands. Upgrade
 all workers together. Keep the existing hashes and receipts in place.
 
 New rooms with a nonempty first Cluster hash tag store the active generation in
