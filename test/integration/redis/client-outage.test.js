@@ -101,7 +101,7 @@ it('keeps an individual command deadline despite unrelated pubsub traffic', asyn
 	const admin = createBackendClient();
 	await admin.redis.ping();
 	const source = typeof admin.redis.nodes === 'function' ? admin.redis.nodes('master')[0] : admin.redis;
-	const client = createRedisClient({ url: 'redis://' + source.options.host + ':' + source.options.port, autoShutdown: false, options: { commandTimeout: 150 } });
+	const client = createRedisClient({ url: 'redis://' + source.options.host + ':' + source.options.port, autoShutdown: false });
 	const topic = 'inttest-outage:deadline-traffic';
 	const publishes = [];
 	let timer;
@@ -115,17 +115,27 @@ it('keeps an individual command deadline despite unrelated pubsub traffic', asyn
 	});
 
 	await client.redis.subscribe(topic);
+	// Stage real Redis traffic on the subscribed socket before starting the
+	// short deadline. Slow startup or cluster propagation must not consume
+	// the time in which the pending PING should see unrelated messages.
+	client.redis.stream.pause();
+	for (let i = 0; i < 3; i++) await source.publish(topic, 'staged');
+	await vi.waitFor(() => expect(client.redis.stream.readableLength).toBeGreaterThan(0));
 	let messages = 0;
 	client.redis.on('message', () => { messages++; });
+	client.redis.options.commandTimeout = 150;
 	const write = client.redis.stream.write.bind(client.redis.stream);
 	client.redis.stream.write = (chunk, ...args) => chunk.toString().toLowerCase().includes('\r\nping\r\n') ? true : write(chunk, ...args);
 	timer = setInterval(() => {
 		// Capture refusals immediately, even when the next timer tick precedes the reply.
-		publishes.push(admin.redis.publish(topic, 'traffic').then(() => null, error => error));
+		publishes.push(source.publish(topic, 'traffic').then(() => null, error => error));
 	}, 10);
 	const started = Date.now();
 	const closed = new Promise(resolve => client.redis.once('close', resolve));
-	await expect(client.redis.ping()).rejects.toThrow(/timed out/);
+	const pending = client.redis.ping();
+	expect(messages).toBe(0);
+	client.redis.stream.resume();
+	await expect(pending).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
 	await closed;
 	expect(Date.now() - started).toBeLessThan(500);
 	expect(messages).toBeGreaterThan(2);
