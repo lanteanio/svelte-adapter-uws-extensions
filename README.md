@@ -2330,7 +2330,7 @@ The adapter's in-memory `createDedup` plugin (`svelte-adapter-uws/plugins/dedup`
 
 Cluster-wide **cooperative** locking primitive. The adapter ships an in-memory `Lock` plugin that serializes `withLock(key, fn)` per key on a single instance via a `Map<string, Promise>`; the Redis implementation coordinates multiple instances. Both implementations return promises from `withLock` and can fail acquisition. Redis additionally uses `ttlMs` leases, can lose a lease, and passes an `AbortSignal` to the callback. It does not expose the in-memory `held`, `size`, or `clear` operations. Distinct from `redis/fence`: the fence module is task-runner-specific (one fence per `taskId`, paired with the Postgres state machine); this is a general-purpose cooperative lock any user code can grab. It gives mutual exclusion while every holder stays responsive to its lease - but it is a TTL lease with cooperative release, not a hard fencing mutex under a process stall. See [Cooperative, not a hard mutex](#cooperative-not-a-hard-mutex).
 
-> **Authorization:** `withLock(key, fn)` serializes whoever calls it under that key; it does not check whether the caller owns the resource the key represents. A wire-supplied lock key lets an attacker grab a lock on a resource they don't own and stall any legitimate owner. Derive lock keys from a trusted prefix - e.g. `\`account:${assertedAccountId(ctx, payload.accountId)}\``. See [Authorize every extension call](#authorize-every-extension-call).
+> **Authorization:** `withLock(key, fn)` serializes whoever calls it under that key; it does not check whether the caller owns the resource the key represents. A wire-supplied lock key lets an attacker grab a lock on a resource they don't own and stall any legitimate owner. Derive lock keys from a trusted prefix - e.g. `` `account:${assertedAccountId(ctx, payload.accountId)}` ``. See [Authorize every extension call](#authorize-every-extension-call).
 
 #### Setup
 
@@ -4632,9 +4632,9 @@ The three extensions that default to a globally-named channel must be overridden
 
 | Extension | Default | Multi-tenant override |
 |---|---|---|
-| `createPubSubBus` | `channel: 'uws:pubsub'` | `channel: \`tenant-${tenantId}:uws:pubsub\`` |
-| `createShardedBus` | `channelPrefix: 'uws:sharded:'` | `channelPrefix: \`tenant-${tenantId}:uws:sharded:\`` |
-| `createPublishRateAggregator` | `channel: 'uws:pressure:rates'` | `channel: \`tenant-${tenantId}:uws:pressure:rates\`` |
+| `createPubSubBus` | `channel: 'uws:pubsub'` | `` channel: `tenant-${tenantId}:uws:pubsub` `` |
+| `createShardedBus` | `channelPrefix: 'uws:sharded:'` | `` channelPrefix: `tenant-${tenantId}:uws:sharded:` `` |
+| `createPublishRateAggregator` | `channel: 'uws:pressure:rates'` | `` channel: `tenant-${tenantId}:uws:pressure:rates` `` |
 
 <!-- doc-code: ambient names="createPubSubBus,createShardedBus,redis,tenantId" -->
 ```js
@@ -4647,7 +4647,7 @@ const sharded = createShardedBus(redis, {
 });
 ```
 
-The `createConnectionRegistry` extension is the exception in this category: its channels are built via `client.key(keyPrefix + '__registry-events')` at the application layer, so a registry-level `keyPrefix` option DOES isolate registry channels too. Pass `createConnectionRegistry(redis, { identify: ws => ws.getUserData()?.userId, keyPrefix: \`tenant-${tenantId}:\` })` if you mount it on a shared client without a client-level prefix.
+The `createConnectionRegistry` extension is the exception in this category: its channels are built via `client.key(keyPrefix + '__registry-events')` at the application layer, so a registry-level `keyPrefix` option DOES isolate registry channels too. Pass `` createConnectionRegistry(redis, { identify: ws => ws.getUserData()?.userId, keyPrefix: `tenant-${tenantId}:` }) `` if you mount it on a shared client without a client-level prefix.
 
 ### Topic-name collisions on the sharded bus
 
@@ -4655,7 +4655,7 @@ The `createConnectionRegistry` extension is the exception in this category: its 
 
 ### Postgres LISTEN/NOTIFY
 
-The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg, { channel: '...' })`). It is NOT auto-prefixed. Multi-tenant deployments must either run one channel per tenant (`channel: \`tenant_${tenantKey}_changes\``, where `tenantKey` is a short key of letters, digits and underscores, because a channel name takes nothing else) or have the trigger emit a payload that carries the tenant id and gate the forward path on the subscriber side. The former is cleaner; the latter is necessary only when a single trigger has to fan out to multiple subscribers AND the trigger cannot encode the tenant in the channel name.
+The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg, { channel: '...' })`). It is NOT auto-prefixed. Multi-tenant deployments must either run one channel per tenant (`` channel: `tenant_${tenantKey}_changes` ``, where `tenantKey` is a short key of letters, digits and underscores, because a channel name takes nothing else) or have the trigger emit a payload that carries the tenant id and gate the forward path on the subscriber side. The former is cleaner; the latter is necessary only when a single trigger has to fan out to multiple subscribers AND the trigger cannot encode the tenant in the channel name.
 
 ### Per-database isolation (alternative)
 
