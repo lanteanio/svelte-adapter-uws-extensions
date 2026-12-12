@@ -48,7 +48,7 @@
  */
 
 import { now, monotonicNow, setTimer, clearTimer } from './runtime.js';
-import { guardBreaker } from './breaker-admission.js';
+import { admittedBreaker, guardBreaker } from './breaker-admission.js';
 import { snapshotPolicyEnvelope } from './health-envelope.js';
 
 // Frames about this worker's own breakers go to this worker's subscribers
@@ -289,12 +289,12 @@ function createAnnouncer(platform, topic, forget) {
 		entry.retryMs = 0;
 		let reply;
 		try { reply = Promise.resolve(pinger.source.probe()); } catch (err) { reply = Promise.reject(err); }
-		reply.then(() => { /** @type {any} */ (b).success?.(); }, (err) => {
+		reply.then(() => { admittedBreaker(b, releaseAdmission)?.success?.(); }, (err) => {
 			if (pinger.source.probeCancelled?.(err)) {
 				releaseAdmission();
 				if (b.state === 'probing') probeSoon(b);
 			} else {
-				/** @type {any} */ (b).failure?.(err);
+				admittedBreaker(b, releaseAdmission)?.failure?.(err);
 			}
 		});
 	}

@@ -14,7 +14,7 @@
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import { onPgShutdown } from './_client-lifecycle.js';
 import { resolvePlatformContract } from '../shared/platform-contract.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { pgFailure } from './_breaker.js';
 import { createNotifyGaps } from './_notify-gaps.js';
 import { GAP_EVENT } from '../shared/source-gap.js';
@@ -489,12 +489,12 @@ export function createNotifyBridge(client, options) {
 				if (listened) gaps.recovered('reconnected');
 				listened = true;
 			}
-			if (current(entry)) b?.success();
+			if (current(entry)) admittedBreaker(b, cancelAdmission)?.success();
 		} catch (error) {
 			// Local admission refusals and an unconfirmable session (a routing
 			// configuration error that repeats on every reconnect) are not a
 			// dependency verdict; the finally block returns a half-open lease.
-			if (!entry?.failed && active && generation === epoch && error?.code !== 'PG_NOTIFY_SESSION_UNSTABLE') pgFailure(b, error);
+			if (!entry?.failed && active && generation === epoch && error?.code !== 'PG_NOTIFY_SESSION_UNSTABLE') pgFailure(admittedBreaker(b, cancelAdmission), error);
 			if (conn === entry) { gaps.cancel(); conn = null; isLeader = false; }
 			await closeEntry(entry);
 			throw error;

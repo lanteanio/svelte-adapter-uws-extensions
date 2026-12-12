@@ -34,7 +34,6 @@ import { createLruMap } from '../shared/lru-map.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
 import { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError, parseReplayOptions, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
 import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
@@ -355,15 +354,7 @@ export function createReplay(client, options = {}) {
 			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
-		guardBreaker(b);
-		let read;
-		try {
-			read = await readGeneration(topic, sinceSeq, epoch, false);
-			b?.success();
-		} catch (err) {
-			b?.failure(err);
-			throw err;
-		}
+		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a

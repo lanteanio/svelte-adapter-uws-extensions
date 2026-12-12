@@ -32,7 +32,6 @@ import { replayPublisher, reportedFanout, storageOutcome } from '../shared/repla
 export { features };
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
@@ -473,15 +472,7 @@ export function createStreamReplay(client, options = {}) {
 			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
-		guardBreaker(b);
-		let read;
-		try {
-			read = await readGeneration(topic, sinceSeq, epoch, false);
-			b?.success();
-		} catch (err) {
-			b?.failure(err);
-			throw err;
-		}
+		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a

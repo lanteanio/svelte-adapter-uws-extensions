@@ -55,6 +55,7 @@ links to individual options and examples.
 ### Fixed
 
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
+- `withBreaker()` ignores late successes and failures from expired or superseded probes. The caller still receives its original result or error.
 - Destroying a PostgreSQL task runner stops late dispatch and recovery claims from starting handlers. A live runner can pick up the returned rows without spending a retry.
 - Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
 

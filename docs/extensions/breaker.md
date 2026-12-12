@@ -46,6 +46,12 @@ Failures from any extension contribute to the same breaker. When one trips it, a
 
 ### API
 
+For an asynchronous backend call, use `await withBreaker(breaker, operation, key)`
+from the same module. It admits the operation and records the result for that
+key. If the probe times out or another probe decides the window first, the
+original caller still gets its result or error. Its late verdict cannot settle
+the replacement probe. A timeout does not cancel the underlying work.
+
 | Method / Property | Description |
 |---|---|
 | `breaker.state` | `'healthy'`, `'broken'`, or `'probing'` |
@@ -63,18 +69,17 @@ Awaited operations (join, consume, publish) call `guard()` before the Redis/Post
 
 Fire-and-forget operations (heartbeat refresh, relay flush, cursor broadcast) are skipped entirely while the circuit is broken. This prevents piling up commands on a dead connection. While it is probing, the presence and registry heartbeats, cursor snapshot flushes, relay flushes and cursor broadcasts take a probe through `guard()` like awaited operations, so that work can close the circuit by itself; a heartbeat or snapshot flush that reaches no Redis owner returns its probe. The groups heartbeat waits until the circuit is healthy.
 
-### Error handling
+### Replay publish outcomes
+
+The replay buffer reports an open circuit as a confirmed storage rejection.
+With `localFanoutOnStorageFailure: true`, the buffer can try one unsequenced
+local delivery itself. Check the [publish outcome](../replay-publish-outcomes.md)
+before retrying a write or delivering the event again.
 
 <!-- doc-code: ambient names="data,platform,replay" -->
 ```js
-import { CircuitBrokenError } from 'svelte-adapter-uws-extensions/breaker';
-
-try {
-  await replay.publish(platform, 'chat', 'msg', data);
-} catch (err) {
-  if (err instanceof CircuitBrokenError) {
-    // Backend is down - degrade gracefully
-    platform.publish('chat', 'msg', data); // local-only delivery
-  }
+const result = await replay.publish(platform, 'chat', 'msg', data);
+if (result.outcome !== 'committed') {
+  console.warn('Replay publish', result.outcome, result.phase, result.persisted);
 }
 ```

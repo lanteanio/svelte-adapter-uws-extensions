@@ -49,7 +49,7 @@ function drawEpoch() {
 	return (randomU32() % 4294967295) + 1;
 }
 import { createLruMap } from '../shared/lru-map.js';
-import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
+import { withBreaker, pgFailure } from './_breaker.js';
 import { poolAtCapacity, refusedBeforeAdmission } from './_pool-operations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
@@ -685,23 +685,11 @@ export function createReplay(client, options = {}) {
 			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
-		const cancelProbe = guardBreaker(b);
-		try {
+		const read = await withBreaker(b, async () => {
 			await ensureTable();
-		} catch (err) {
-			pgFailure(b, err, cancelProbe);
-			throw err;
-		}
-
-		let read;
-		try {
-			read = await readGeneration(topic, sinceSeq, epoch, false);
-		} catch (err) {
-			pgFailure(b, err, cancelProbe);
-			throw err;
-		}
+			return readGeneration(topic, sinceSeq, epoch, false);
+		});
 		if (read.stale) {
-			b?.success();
 			mTruncations?.inc(topicLabels(mt(topic)));
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
 			return undefined;
@@ -713,7 +701,6 @@ export function createReplay(client, options = {}) {
 		// delete) or a missing tail truncates. Position 0 is owed seq 1.
 		const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) mTruncations?.inc(topicLabels(mt(topic)));
-		b?.success();
 		if (truncated && !send('truncated', null)) return undefined;
 
 		// `send` refuses once the connection has lost the topic since admission:

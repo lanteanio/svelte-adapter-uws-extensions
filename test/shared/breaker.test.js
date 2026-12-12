@@ -2,9 +2,11 @@ import { subscribedWs } from '../helpers/mock-ws.js';
 import { guardBreaker } from '../../src/shared/breaker-admission.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createCircuitBreaker, CircuitBrokenError, withBreaker } from '../../src/shared/breaker.js';
+import { withBreaker as withPgBreaker } from '../../src/postgres/_breaker.js';
 import { MAX_BREAKER_KEYS } from '../../src/shared/caps.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { interceptReplayRead } from '../helpers/replay-generations.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createPresence } from '../../src/redis/presence.js';
 import { createReplay } from '../../src/redis/replay.js';
@@ -177,6 +179,65 @@ describe('circuit breaker', () => {
 			} finally {
 				vi.useRealTimers();
 			}
+		});
+
+		it.each([
+			['shared', withBreaker, undefined],
+			['tenant', withBreaker, 't1'],
+			['PostgreSQL', withPgBreaker, undefined]
+		])('ignores expired %s probe verdicts while a replacement is running', async (_, run, key) => {
+			vi.useFakeTimers();
+			try {
+				for (const failed of [false, true]) {
+					const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 50, probeTimeout: 40 });
+					breaker.failure(undefined, key);
+					await vi.advanceTimersByTimeAsync(50);
+					const expired = Promise.withResolvers();
+					const original = run(breaker, () => expired.promise, key);
+					await vi.advanceTimersByTimeAsync(90);
+					const pending = Promise.withResolvers();
+					const replacement = run(breaker, () => pending.promise, key);
+					if (failed) {
+						const error = new Error('late rejection');
+						expired.reject(error);
+						await expect(original).rejects.toBe(error);
+					} else {
+						expired.resolve('late reply');
+						await expect(original).resolves.toBe('late reply');
+					}
+					expect(breaker.stateOf(key)).toBe('probing');
+					await expect(run(breaker, async () => true, key)).rejects.toThrow(CircuitBrokenError);
+					await vi.advanceTimersByTimeAsync(40);
+					expect(breaker.stateOf(key)).toBe('broken');
+					pending.resolve();
+					await replacement;
+					await vi.advanceTimersByTimeAsync(50);
+					await run(breaker, async () => true, key);
+					expect(breaker.stateOf(key)).toBe('healthy');
+					breaker.destroy();
+				}
+			} finally { vi.useRealTimers(); }
+		});
+
+		it('does not let earlier healthy work or a sibling probe decide a new window', async () => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeConcurrency: 2 });
+			try {
+				const slow = Promise.withResolvers();
+				const earlier = withBreaker(breaker, () => slow.promise);
+				breaker.failure();
+				await vi.advanceTimersByTimeAsync(10);
+				const sibling = Promise.withResolvers();
+				const stale = withBreaker(breaker, () => sibling.promise);
+				slow.resolve();
+				await earlier;
+				expect(breaker.state).toBe('probing');
+				await withBreaker(breaker, async () => true);
+				sibling.reject(new Error('late failure'));
+				await expect(stale).rejects.toThrow('late failure');
+				expect(breaker.state).toBe('healthy');
+				expect(breaker.failures).toBe(0);
+			} finally { breaker.destroy(); vi.useRealTimers(); }
 		});
 
 		it('validates probeTimeout', () => {
@@ -1100,6 +1161,30 @@ describe('cancelled breaker admissions', () => {
 			cursor.destroy();
 			breaker.destroy();
 		}
+	});
+
+	it.each(['sortedset', 'stream'])('keeps late %s replay delivery separate from a replacement probe', async storage => {
+		vi.useFakeTimers();
+		const client = mockRedisClient('late-replay:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeTimeout: 20 });
+		const platform = mockPlatform();
+		const replay = createReplay(client, { storage, breaker });
+		try {
+			await replay.publish(platform, 'room', 'msg', { n: 1 });
+			const read = Promise.withResolvers();
+			interceptReplayRead(client, async next => { await read.promise; return next(); });
+			breaker.failure();
+			await vi.advanceTimersByTimeAsync(10);
+			const delivery = replay.replay(subscribedWs('room'), 'room', 0, platform);
+			await vi.advanceTimersByTimeAsync(30);
+			const replacement = breaker.guard();
+			read.resolve();
+			await expect(delivery).resolves.toBe(1);
+			expect(platform.sent.map(frame => frame.event)).toEqual(['msg', 'end']);
+			expect(breaker.state).toBe('probing');
+			expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			replacement();
+		} finally { replay.destroy(); breaker.destroy(); vi.useRealTimers(); }
 	});
 
 	it('settles a probing breaker on non-stale stream replay reads', async () => {

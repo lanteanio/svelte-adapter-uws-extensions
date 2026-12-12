@@ -68,6 +68,8 @@ export interface CircuitBreaker {
  * Run an async operation through a breaker. Guards before, records
  * success/failure after. Pass null/undefined breaker to skip. The optional `key`
  * partitions the breaker state (default `''` = the global breaker).
+ * A timed-out probe still returns its original result or error to the caller
+ * but cannot decide another probing window.
  */
 export function withBreaker<T>(breaker: CircuitBreaker | null | undefined, fn: () => Promise<T>, key?: string): Promise<T>;
 

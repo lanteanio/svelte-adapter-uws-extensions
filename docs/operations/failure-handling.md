@@ -8,7 +8,7 @@ Every Redis and Postgres extension accepts an optional `breaker` option - a shar
 |---|---|---|
 | **Pub/sub bus** | `wrap().publish()` keeps local delivery | Relay flush is skipped; configured metrics record breaker refusal and affected messages |
 | **Presence** | `join()` / `leave()` throw `CircuitBrokenError` | Heartbeat refresh and stale cleanup are skipped |
-| **Replay buffer** | `publish()` / `replay()` / `seq()` throw `CircuitBrokenError` | - |
+| **Replay buffer** | `replay()` and `seq()` throw `CircuitBrokenError`. `publish()` returns a [storage rejection or local fallback outcome](../replay-publish-outcomes.md). | - |
 | **Rate limiting** | `consume()` throws `CircuitBrokenError` (fail-closed - requests are blocked, not allowed through) | - |
 | **Broadcast groups** | `join()` throws `CircuitBrokenError`; `leave()` ends the local membership and leaves the roster removal to the heartbeat after recovery | Heartbeat refresh is skipped |
 | **Cursor** | `purgeUser()` can finish pending deletions even when the circuit is open. It leaves breaker state unchanged and reports unconfirmed erasure as `ERASURE_INCOMPLETE`. | Hash writes and cross-instance relay are skipped; local throttle continues |

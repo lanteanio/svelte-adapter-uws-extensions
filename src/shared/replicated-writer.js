@@ -23,7 +23,7 @@ import { isCluster, keySlot } from './cluster.js';
 import { setTimer, microtask } from './runtime.js';
 import { MAX_REDIS_PIPELINE_COMMANDS, MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
 import { ConnectionError, operationError } from './errors.js';
-import { guardBreaker } from './breaker-admission.js';
+import { admittedBreaker, guardBreaker } from './breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
@@ -552,7 +552,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				});
 			} catch (err) {
 				if (destroyed || err?.code === REPLICATION_CAPACITY) cancelProbe();
-				else b?.failure(err);
+				else admittedBreaker(b, cancelProbe)?.failure(err);
 				throw withoutCommandData(err);
 			} finally {
 				if (write?.owner) write.owner.retained--;
@@ -560,8 +560,8 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				retainedBytes -= bytes;
 			}
 			const didWrite = wrote(outcome.reply);
-			if (didWrite && outcome.waitError) b?.failure(outcome.waitError);
-			else b?.success();
+			if (didWrite && outcome.waitError) admittedBreaker(b, cancelProbe)?.failure(outcome.waitError);
+			else admittedBreaker(b, cancelProbe)?.success();
 			return { reply: outcome.reply, ack: outcome.ack, waitError: outcome.waitError, wrote: didWrite };
 		},
 

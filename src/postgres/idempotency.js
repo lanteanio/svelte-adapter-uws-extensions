@@ -30,7 +30,7 @@
 
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
-import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
+import { withBreaker, pgFailure } from './_breaker.js';
 import { randomUuid } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
@@ -268,24 +268,13 @@ export function createIdempotencyStore(client, options = {}) {
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
 			const tenantId = meta && typeof meta.tenant === 'string' ? meta.tenant : null;
 
-			const cancelProbe = guardBreaker(b);
-			let outcome;
-			try {
+			const outcome = await withBreaker(b, async () => {
 				await ensureTable();
-				outcome = await attemptAcquire(idempotencyKey, userId, tenantId);
-				if (outcome === null) {
-					// Race: row was deleted between the conflict and the read.
-					// One retry catches it; if it still happens, treat as pending.
-					outcome = await attemptAcquire(idempotencyKey, userId, tenantId);
-					if (outcome === null) {
-						outcome = { acquired: false, pending: true };
-					}
-				}
-				b?.success();
-			} catch (err) {
-				pgFailure(b, err, cancelProbe);
-				throw err;
-			}
+				// Retry once if a row was deleted between the conflict and the read.
+				return await attemptAcquire(idempotencyKey, userId, tenantId)
+					?? await attemptAcquire(idempotencyKey, userId, tenantId)
+					?? { acquired: false, pending: true };
+			});
 
 			if (outcome.acquired) {
 				mAcquired?.inc();

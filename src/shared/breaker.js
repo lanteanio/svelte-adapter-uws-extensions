@@ -1,4 +1,4 @@
-import { guardBreaker, noCancellation } from './breaker-admission.js';
+import { admittedBreaker, admissionCurrent, guardBreaker, noCancellation } from './breaker-admission.js';
 import { breakerStates } from './breaker-observation.js';
 /**
  * Circuit breaker for svelte-adapter-uws-extensions.
@@ -86,13 +86,13 @@ export class CircuitBrokenError extends Error {
  */
 export async function withBreaker(b, fn, key) {
 	if (!b) return fn();
-	guardBreaker(b, key);
+	const release = guardBreaker(b, key);
 	try {
 		const result = await fn();
-		b.success(key);
+		admittedBreaker(b, release, key)?.success(key);
 		return result;
 	} catch (err) {
-		b.failure(err, key);
+		admittedBreaker(b, release, key)?.failure(err, key);
 		throw err;
 	}
 }
@@ -139,6 +139,10 @@ export function createCircuitBreaker(options = {}) {
 	// once healthy with zero failures so healthy keys cannot crowd out broken ones.
 	/** @type {Map<string, { state: string, failures: number, probeBudget: number, resetTimer: any, probeTimers: Set<any> | null, generation: number }>} */
 	const states = new Map();
+	// Healthy admissions share one token, without allocating per operation
+	// or retaining keys. Their replies cannot decide a later probe.
+	const healthyRelease = () => {};
+	healthyRelease[admissionCurrent] = key => !destroyed && (!states.size || (states.get(key || '')?.state ?? 'healthy') === 'healthy');
 
 	function clearProbeTimers(s) {
 		if (!s.probeTimers) return;
@@ -219,7 +223,7 @@ export function createCircuitBreaker(options = {}) {
 		guard(key) {
 			const k = key || '';
 			const s = states.get(k);
-			if (!s || s.state === 'healthy') return noCancellation;
+			if (!s || s.state === 'healthy') return healthyRelease;
 			if (s.state === 'probing' && s.probeBudget > 0) {
 				s.probeBudget--;
 				const generation = s.generation;
@@ -239,16 +243,19 @@ export function createCircuitBreaker(options = {}) {
 					if (probeTimer.unref) probeTimer.unref();
 					s.probeTimers.add(probeTimer);
 				}
-				return () => {
+				const current = () => !released && !destroyed && s.generation === generation && states.get(k) === s;
+				const release = () => {
 					if (released) return;
+					if (current()) s.probeBudget++;
 					released = true;
 					if (probeTimer !== null) {
 						clearTimer(probeTimer);
 						s.probeTimers?.delete(probeTimer);
 						probeTimer = null;
 					}
-					if (!destroyed && s.generation === generation && states.get(k) === s) s.probeBudget++;
 				};
+				release[admissionCurrent] = current;
+				return release;
 			}
 			throw new CircuitBrokenError();
 		},
