@@ -356,5 +356,6 @@ export const INTERNAL_EVENTS = Object.freeze({
 	JOIN: 'join',
 	LEAVE: 'leave',
 	UPDATED: 'updated',
-	FIELDS: 'fields'
+	FIELDS: 'fields',
+	HEARTBEAT: 'heartbeat'
 });

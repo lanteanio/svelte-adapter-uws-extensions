@@ -1360,7 +1360,7 @@ describe('redis presence', () => {
 
 			const beat = heartbeatsOf(platform).find((h) => h.topic === '__presence:room');
 			expect(beat).toBeDefined();
-			expect(beat.options).toEqual({ compress: true, seq: false });
+			expect(beat.options).toEqual({ compress: true, seq: false, relay: false });
 			local.destroy();
 		});
 	});

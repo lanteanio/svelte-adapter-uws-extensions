@@ -290,7 +290,10 @@ describe('presence grace', () => {
 		await vi.advanceTimersByTimeAsync(1000);
 		const heartbeatsA = c.pa.published.filter((frame) => frame.event === 'heartbeat');
 		expect(heartbeatsA.length).toBeGreaterThan(0);
-		expect(heartbeatsA.some((frame) => 'alice' in frame.data)).toBe(false);
+		// Carol's local heartbeat must drop the old hold. Bob's remote
+		// heartbeat carries Alice's resumed identity to this worker.
+		expect(heartbeatsA.filter(frame => frame.data.carol).map(frame => frame.data.alice)).toEqual([undefined, undefined]);
+		expect(heartbeatsA.filter(frame => frame.data.alice).map(frame => frame.data.alice.name)).toEqual(['New', 'New']);
 		const heartbeatsB = c.pb.published.filter((frame) => frame.event === 'heartbeat');
 		expect(heartbeatsB.some((frame) => frame.data.alice?.name === 'New')).toBe(true);
 	});
@@ -304,7 +307,7 @@ describe('presence grace', () => {
 
 		// Past the client's default 90 s maxAge sweep, which only a heartbeat refreshes.
 		await vi.advanceTimersByTimeAsync(100000);
-		const carried = c.pa.published.filter((frame) => frame.event === 'heartbeat').map((frame) => 'alice' in frame.data);
+		const carried = c.pa.published.filter((frame) => frame.event === 'heartbeat' && frame.data.carol).map((frame) => 'alice' in frame.data);
 		expect(carried.length).toBeGreaterThanOrEqual(19);
 		expect(carried.every(Boolean)).toBe(true);
 		expect(await listed(c.b)).toBe(true);

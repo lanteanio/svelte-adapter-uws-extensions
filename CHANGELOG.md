@@ -41,6 +41,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
 - Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.

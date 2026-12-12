@@ -601,6 +601,22 @@ describeIntegration('redis presence (integration)', () => {
 	});
 
 	describe('heartbeat (HPEXPIRE refresh, real Redis 7.4 timing)', () => {
+		it('keeps refreshing a remote observer until the owner stops, without renewing its membership', async () => {
+			const owner = makeTracker({ heartbeat: 100, ttl: 1 });
+			const watcher = makeTracker({ heartbeat: 100, ttl: 1 });
+			const remote = mockPlatform();
+			await watcher.sync(mockWs({ id: 'observer' }), 'room', remote);
+			await owner.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
+			const received = () => remote.published.filter(frame =>
+				frame.event === 'heartbeat' && frame.topic === '__presence:room' && frame.data.alice?.name === 'Alice');
+			await expect.poll(() => received().length, { timeout: 5000 }).toBeGreaterThanOrEqual(3);
+			owner.destroy();
+			await expect.poll(() => watcher.count('room'), { timeout: 5000 }).toBe(0);
+			const last = received().length;
+			await new Promise(resolve => setTimeout(resolve, 300));
+			expect(received()).toHaveLength(last);
+		});
+
 		it('refreshes per-field TTL across every topic a multi-topic connection holds', async () => {
 			// One connection on several topics. The heartbeat refreshes per-field
 			// TTLs across all of them every tick; on a cluster those topics span

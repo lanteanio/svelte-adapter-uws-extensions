@@ -24,7 +24,19 @@ Clients see three event types on `__presence:{topic}`. Mirrors the adapter's bun
 
 `diff` collapses by key per-tick: if the same user joins and leaves in the same microtask, only the latest op survives on the wire. An identity-data change (same user re-joins with different `select()` output) appears as a `joins` entry carrying the new data, since clients overwrite their `Map.set` on the same key. A field-level `update()` (see below) appears under `updates[key]` carrying only the changed fields, which clients merge into the existing user; an `update` that collapses against a same-tick join is folded into the join roster instead (the roster already carries the durable fields).
 
-Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs without retaining a remote roster. After lost or reordered diffs, a fresh authorized `sync()` snapshot returns current membership and durable fields.
+Each replica sends only the members it hosts to the room's presence channel.
+A receiving replica refreshes its own clients using their negotiated codec.
+It never renews the sender's Redis leases or rebroadcasts those entries to
+other replicas. Clients merge each heartbeat into the roster. A missing key
+in one heartbeat does not mean the user left.
+
+Large rooms split at member boundaries under `maxEnvelopeBytes`. A single
+member over that limit is reported and skipped. A pending publish skips the
+next relay for that room while local delivery and TTL renewal continue.
+After worker loss, clients age out that worker's entries and Redis expires
+their fields. Keep the heartbeat interval below the client's `maxAge`.
+
+Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub channel is `{instanceId, topic, event, payload}` with `event` in `'join' | 'leave' | 'updated' | 'fields' | 'heartbeat'` (`fields` carries a field-level `update()` delta as `{key, durable, transient}`). Member-hosting workers use private membership and revision fields on modern relays to keep their heartbeat and durable cache in commit order. A sync-only observer forwards live diffs and heartbeats without retaining a remote roster. After lost or reordered diffs, a fresh authorized `sync()` snapshot returns current membership and durable fields.
 
 Joins are staged with full rollback on failure: local state is set up first, then the Redis hashes are written, then the WebSocket is subscribed. If any step fails (circuit breaker trips, Redis is down, WebSocket closed during an async gap), all prior steps are undone - local maps, the Redis state, and any buffered diff entry are reversed. Compensating join+leave ops on the same key in the same tick collapse to nothing on the wire.
 

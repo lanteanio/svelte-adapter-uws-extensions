@@ -106,6 +106,7 @@ function isRecord(value) {
  * @returns {boolean}
  */
 function isValidPresencePayload(event, payload) {
+	if (event === INTERNAL_EVENTS.HEARTBEAT) return isRecord(payload) && Object.values(payload).every(isRecord);
 	if (!isRecord(payload) || typeof payload.key !== 'string') return false;
 	if (payload.incarnation !== undefined && (typeof payload.incarnation !== 'string' || !payload.incarnation)) return false;
 	if (payload.revision !== undefined && (!payload.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision < 1)) return false;
@@ -131,6 +132,7 @@ function isValidPresencePayload(event, payload) {
  *   keyspaceNotifications: boolean,
  *   bufferDiff: (topic: string, op: string, key: any, data: any, platform: any) => void,
  *   bufferUpdate: (topic: string, key: string, changed: Record<string, any>, platform: any) => void,
+ *   hasRecipients: (topic: string) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   eventChannel: (topic: string) => string,
@@ -140,7 +142,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, key: string) => void
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const publicData = makePublicData(transientFields);
 	const fieldReads = new Map();
 	function reconcileFields(topic, key, entry) {
@@ -669,6 +671,20 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					if (!activePlatform) return;
 					const ev = parsed.event;
 					const payload = parsed.payload;
+					if (ev === INTERNAL_EVENTS.HEARTBEAT) {
+						// A grace hold may keep a channel open after the last viewer leaves.
+						if (!subscribedChannels.has(ch) || !hasRecipients(topic)) return;
+						// Only the owner renews Redis leases. Refresh local clients
+						// using this worker's codec, without adopting peer entries
+						// into the next outbound heartbeat or replacing a local tab.
+						const local = localData.get(topic);
+						const roster = Object.create(null);
+						for (const key of Object.keys(payload)) {
+							if (!local?.has(key)) roster[key] = mergeFields(newFieldMap(), payload[key]);
+						}
+						if (Object.keys(roster).length) emit('__presence:' + topic, 'heartbeat', roster, activePlatform, { relay: false });
+						return;
+					}
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
 					onRemoteMember?.(topic, payload.key);

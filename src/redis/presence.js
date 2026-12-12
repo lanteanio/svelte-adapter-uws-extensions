@@ -500,8 +500,9 @@ export function createPresence(client, options = {}) {
 			// the TTL refresh below for all of them, letting the whole
 			// instance's roster expire. The failure is reported, not dropped.
 			published++;
+			relayHeartbeat(topic, dataMap);
 			try {
-				emit('__presence:' + topic, 'heartbeat', dataMap, subscriberCtx.activePlatform);
+				emit('__presence:' + topic, 'heartbeat', dataMap, subscriberCtx.activePlatform, { relay: false });
 			} catch (err) {
 				if (publishFailed++ === 0) { firstPublishError = err; firstFailedTopic = topic; }
 			}
@@ -540,6 +541,7 @@ export function createPresence(client, options = {}) {
 		bufferDiff,
 		bufferUpdate,
 		localData,
+		hasRecipients: topic => localCounts.has(topic) || syncCounts.has(topic),
 		emit,
 		eventChannel,
 		mKeyspaceCleanups,
@@ -759,6 +761,61 @@ export function createPresence(client, options = {}) {
 	async function publishEvent(topic, event, payload) {
 		const msg = encodeEvent(topic, event, payload);
 		if (msg) await redis.publish(eventChannel(topic), msg).catch(() => {});
+	}
+
+	// A stateful codec cannot be shared through the general publish bus.
+	// Send only the locally owned entries to the topic's presence subscribers.
+	// Never queue another tick behind an outstanding publish for the same room.
+	const pendingHeartbeats = new Set();
+	let relayFailureReported = false;
+	async function relayHeartbeat(topic, data) {
+		if (pendingHeartbeats.has(topic)) return;
+		pendingHeartbeats.add(topic);
+		try {
+			const results = await Promise.allSettled(heartbeatPublishes(topic, data));
+			const failure = results.find(result => result.status === 'rejected');
+			if (failure) throw failure.reason;
+			relayFailureReported = false;
+		} catch (error) {
+			if (!relayFailureReported && !destroyed) {
+				relayFailureReported = true;
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_HEARTBEAT_PUBLISH, {
+					error, redact: [topic, eventChannel(topic)], attributes: { failed: 1, topics: 1 }
+				});
+			}
+		} finally {
+			pendingHeartbeats.delete(topic);
+		}
+	}
+
+	// Submit each part in order on the same connection before a later
+	// leave can be sent. A stalled publish holds back only this topic.
+	function* heartbeatPublishes(topic, data) {
+		const event = INTERNAL_EVENTS.HEARTBEAT;
+		const channel = eventChannel(topic);
+		const head = JSON.stringify({ instanceId, topic, event }).slice(0, -1) + ',"payload":{';
+		const overhead = Buffer.byteLength(head) + 2;
+		let fields = [];
+		let bytes = overhead;
+		// Split at member boundaries, counting UTF-8 bytes after JSON escaping.
+		for (const key of Object.keys(data)) {
+			const field = JSON.stringify(key) + ':' + JSON.stringify(data[key]);
+			const size = Buffer.byteLength(field);
+			if (overhead + size > maxEnvelopeBytes) {
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_ENVELOPE_OVERSIZED, {
+					attributes: { event, bytes: overhead + size, maxEnvelopeBytes }
+				});
+				continue;
+			}
+			if (fields.length && bytes + size + 1 > maxEnvelopeBytes) {
+				yield redis.publish(channel, head + fields.join(',') + '}}');
+				fields = [];
+				bytes = overhead;
+			}
+			bytes += size + (fields.length ? 1 : 0);
+			fields.push(field);
+		}
+		if (fields.length) yield redis.publish(channel, head + fields.join(',') + '}}');
 	}
 
 	/**
