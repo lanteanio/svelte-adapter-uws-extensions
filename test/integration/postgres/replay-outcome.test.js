@@ -5,9 +5,10 @@ import { createReplay } from '../../../src/postgres/replay.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 
 const table = 'svti_replay_outcome';
-let client, durable, available;
+let poolOwner, client, durable, available;
 beforeAll(async () => {
-	client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+	poolOwner = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+	client = createPgClient({ pool: poolOwner.pool, maxInFlight: 1 });
 	await client.query(`DROP TABLE IF EXISTS ${table}, ${table}_seq`);
 	await forgetFixtureMigrations(client, [table]);
 	durable = createReplay(client, { table, size: 1, cleanupInterval: 0 });
@@ -23,6 +24,7 @@ afterAll(async () => {
 	await client.query(`DROP FUNCTION IF EXISTS ${table}_fail_trim()`);
 	await forgetFixtureMigrations(client, [table]);
 	await client.end();
+	await poolOwner.end();
 });
 
 it('forwards sequence authority through an opted-in wrapper', async () => {
@@ -50,6 +52,36 @@ it('distinguishes confirmed storage rejection, fallback and partial transport fa
 	expect((await durable.read('new', 1)).events).toHaveLength(1);
 });
 
+it('distinguishes local admission refusal from an unacknowledged write in both delivery modes', async () => {
+	const platform = { publish: vi.fn(() => true) };
+	const blocker = await client.connect();
+	try {
+		await blocker.query('BEGIN');
+		await blocker.query('SELECT pg_advisory_xact_lock(903171)');
+		const query = vi.spyOn(client.pool, 'query');
+		const occupied = client.query('SELECT pg_advisory_xact_lock(903171)');
+		try {
+			await expect(durable.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
+				outcome: 'storage-rejected', persisted: false, broadcasted: false, error: { code: 'PG_CAPACITY_EXCEEDED' }
+			});
+			expect(platform.publish).not.toHaveBeenCalled();
+			await expect(available.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
+				outcome: 'degraded', persisted: false, broadcasted: true, error: { code: 'PG_CAPACITY_EXCEEDED' }
+			});
+			expect(platform.publish).toHaveBeenCalledExactlyOnceWith('busy', 'ok', 1, { seq: false, relay: false });
+			expect(query).toHaveBeenCalledTimes(1);
+		} finally {
+			query.mockRestore();
+			await blocker.query('ROLLBACK');
+			await occupied;
+		}
+	} finally { blocker.release(); }
+	expect((await durable.read('busy', 0)).events).toEqual([]);
+	await expect(durable.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
+		outcome: 'committed', persisted: true, broadcasted: true, seq: 1
+	});
+});
+
 it('keeps retention failures and combined transport failures distinct from rejection before commit', async () => {
 	const platform = { publish: vi.fn(() => true) };
 	await durable.publish(platform, 'trim', 'ok', 1);
@@ -68,19 +100,19 @@ it('keeps retention failures and combined transport failures distinct from rejec
 	} finally { await client.query(`DROP TRIGGER retention_failure ON ${table}`); }
 });
 
-it('does not repeat a committed PostgreSQL event after a lost response in availability-first mode', async () => {
+it.each(['ECONNRESET', 'PG_CAPACITY_EXCEEDED'])('does not repeat a committed PostgreSQL event after losing a response with %s', async code => {
 	const query = client.query.bind(client);
 	const intercepted = vi.spyOn(client, 'query').mockImplementation(async (...args) => {
 		const result = await query(...args);
-		if (args[0]?.name === 'replay_publish_' + table) throw new Error('connection lost after INSERT');
+		if (args[0]?.name === 'replay_publish_' + table) throw Object.assign(new Error('connection lost after INSERT'), { code });
 		return result;
 	});
 	const platform = { publish: vi.fn() };
 	try {
-		await expect(available.publish(platform, 'lost', 'ok', 1)).resolves.toMatchObject({
+		await expect(available.publish(platform, code, 'ok', 1)).resolves.toMatchObject({
 			outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false
 		});
 		expect(platform.publish).not.toHaveBeenCalled();
-		expect((await durable.read('lost', 0)).events).toHaveLength(1);
+		expect((await durable.read(code, 0)).events).toHaveLength(1);
 	} finally { intercepted.mockRestore(); }
 });

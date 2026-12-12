@@ -4,6 +4,19 @@ import { monotonicNow } from '../shared/runtime.js';
 // Registry facades may return the same gauges. Each gauge owns its collector;
 // scrape each pool once without retaining otherwise unreachable pools.
 const poolCollectors = new WeakMap();
+const atCapacity = Symbol.for('svti.pg.atCapacity');
+const capacityRefusal = Symbol.for('svti.pg.capacityRefusal');
+
+export function poolAtCapacity(client) {
+	return client.query[atCapacity]?.() ?? false;
+}
+
+// A driver or proxy can report a similarly named error after a write.
+// Only a wrapper refusal proves that the query never reached the pool.
+export function refusedBeforeAdmission(error) {
+	return error?.[capacityRefusal] === true;
+}
+
 function labelsForOperation(operation) {
 	return {
 		active: Object.freeze({ operation }),
@@ -48,6 +61,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		rejected?.inc(operationLabels[operation].capacity);
 		const error = new ConnectionError('postgres', 'maximum outstanding pool operations reached');
 		error.code = 'PG_CAPACITY_EXCEEDED';
+		Object.defineProperty(error, capacityRefusal, { value: true });
 		return error;
 	}
 	// Shared settlement callbacks keep the normal bounded path allocation-free
@@ -115,7 +129,7 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 		});
 	}
 
-	return {
+	const operations = {
 		query(text, values, options) {
 			const input = preparedStatements ? text : stripPreparedName(text);
 			if (!metrics && options?.signal === undefined) {
@@ -140,6 +154,8 @@ export function createPoolOperations(pool, maxInFlight, metrics, redactError, pr
 			return run('connect', undefined, undefined, options?.signal);
 		}
 	};
+	if (maxInFlight) Object.defineProperty(operations.query, atCapacity, { value: () => inFlight >= maxInFlight });
+	return operations;
 }
 
 export function isPgTimeout(error) {

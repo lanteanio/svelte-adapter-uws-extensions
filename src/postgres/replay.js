@@ -50,6 +50,7 @@ function drawEpoch() {
 }
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure, guardBreaker } from './_breaker.js';
+import { poolAtCapacity, refusedBeforeAdmission } from './_pool-operations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
@@ -235,18 +236,19 @@ export function createReplay(client, options = {}) {
 
 	const schema = createStoreSchema(client, 'replay', table, autoMigrate);
 	// The first operation after the schema is ready also counts the topic rows
-	// once, without waiting for the count, to report a store already over the
-	// cap (topics kept from before maxTopics existed) once per process.
+	// once to report a store already over the cap. If the count took the
+	// last pool slot, let it finish before admitting the caller's query.
 	async function ensureTable() {
 		await schema.ensure();
-		reportTopicCount();
+		const count = reportTopicCount();
+		if (count && poolAtCapacity(client)) await count;
 	}
 
 	let topicCountReported = false;
 	function reportTopicCount() {
 		if (topicCountReported) return;
 		topicCountReported = true;
-		client.query({ text: `SELECT count(*)::bigint AS n FROM ${seqTable} WHERE vacant_until IS NULL` }).then((res) => {
+		return client.query({ text: `SELECT count(*)::bigint AS n FROM ${seqTable} WHERE vacant_until IS NULL` }).then((res) => {
 			const topics = Number(res.rows[0]?.n);
 			if (topics > maxTopics && firstReportInProcess(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_TOPICS_OVER_CAP)) {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_TOPICS_OVER_CAP, { attributes: { topics, maxTopics } });
@@ -807,7 +809,7 @@ export function createReplay(client, options = {}) {
 					});
 				});
 			} catch (err) {
-				const rejected = !submitted || rejectedStatement(err);
+				const rejected = !submitted || refusedBeforeAdmission(err) || rejectedStatement(err);
 				if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc(topicLabels(mt(topic)));
 				warnStorageFallbackOnce(platform, err);
