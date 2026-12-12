@@ -329,7 +329,7 @@ Follow the [production hardening guide](https://svelte-realtime.dev/guides/produ
 - [Authorize every extension call](#authorize-every-extension-call) using server-established identity and tenant scope before accessing shared state.
 - Configure [capability cookies](#capability-cookie), including `previousSecret` during key rotation, and [clock-skew self-fencing](#self-fencing-fence) (the sampler's `fence` option plus `attachClockFence(platform, skew)`), so a clustered `live.smooth` authority on a drifted clock hands its lease to a healthy sibling instead of stamping skewed time.
 - Combine [composite limits](#composite-limits-createcompositeratelimit), the [emergency scale](#emergency-scale-incident-switch), [message admission](#admission-control) and [upgrade admission](#upgrade-admission) with measured resource pressure and CPU quota.
-- For caller-influenced destinations, [resolve the host once, check every address with `isAddressSafe`, and connect to a checked address](#resolved-destinations-the-check-names-the-address-you-connect-to) while the URL's hostname still sets `Host` and TLS SNI; `checkUrlResolved` returns no address to connect to.
+- For caller-influenced destinations, [pin the addresses returned by `checkUrlResolved`](#resolved-destinations-the-check-names-the-address-you-connect-to) and check each redirect separately.
 
 ---
 
@@ -3644,15 +3644,22 @@ await fetch(userWebhookUrl);
 
 | Class | Range / host | `reason` |
 | --- | --- | --- |
-| Loopback | `127.0.0.0/8`, `::1`, `localhost` | `loopback` |
+| Loopback | `127.0.0.0/8`, `::1`, `localhost`, `*.localhost`, `localhost.localdomain` | `loopback` |
 | Unspecified | `0.0.0.0/8`, `::` | `unspecified` |
 | Link-local IPv4 | `169.254.0.0/16` | `link-local` |
-| Cloud metadata | `169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal` | `metadata` |
+| Cloud metadata | `169.254.169.254`, `fd00:ec2::254`, `metadata`, `metadata.goog`, `metadata.google.internal`, `instance-data`, `instance-data.ec2.internal` | `metadata` |
+| Shared address space | `100.64.0.0/10` | `cgnat` |
+| Benchmarking | `198.18.0.0/15` | `benchmark` |
+| Multicast | `224.0.0.0/4`, `ff00::/8` | `multicast` |
+| Documentation | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` | `reserved` |
+| Other reserved addresses | `192.0.0.0/24`, `240.0.0.0/4`, `100::/64`, `2001::/32` | `reserved` |
+| Embedded user information | Credentials or an empty `@` in the authority | `userinfo` |
+| Unknown mode | Any mode outside `strict`, `allowlist` and `off` | `invalid-mode` |
 | RFC1918 | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `rfc1918` |
 | IPv6 ULA | `fc00::/7` (`fc00::/8` + `fd00::/8`) | `ula` |
 | IPv6 link-local | `fe80::/10` | `link-local` |
 | Non-http(s) scheme | `file:`, `gopher:`, `ftp:`, `data:`, `redis:`, ... | `bad-scheme` |
-| Unparseable | `new URL(url)` throws | `parse-error` |
+| Unparseable | URL parsing fails or the hostname contains only dots | `parse-error` |
 
 IPv4-mapped / IPv4-compatible IPv6 forms (`::ffff:a.b.c.d`, `::a.b.c.d`) are unwrapped to their embedded IPv4 and re-checked against every IPv4 rule, so `::ffff:169.254.169.254` cannot smuggle the metadata IP past an IPv4-only check.
 
@@ -3662,7 +3669,7 @@ A naive validator that matches on the raw string is bypassed by the many ways an
 
 - **Decimal / octal / hex / short-form IPv4.** `http://2130706433/`, `http://0x7f000001/`, `http://0x7f.0.0.1/`, `http://0177.0.0.1/`, `http://127.1/` all classify as loopback.
 - **IPv4-mapped IPv6.** `http://[::ffff:169.254.169.254]/` classifies as `metadata`.
-- **Userinfo smuggling.** `http://expected.com@127.0.0.1/` is classified on the real authority `127.0.0.1`, not the `expected.com` userinfo.
+- **Embedded credentials.** Strict and allowlist modes reject embedded user information even on a public host. A blocked host still reports its range first.
 - **Trailing dot and case.** `http://LOCALHOST./` is loopback.
 
 ### `checkUrl(url, options)` -- the reason a URL was rejected
@@ -3695,20 +3702,40 @@ isSafeUrl(url, { mode: 'off' });
 
 ### Resolved destinations: the check names the address you connect to
 
-The synchronous `isSafeUrl` / `checkUrl` classify the URL's **literal** host. A numeric IP (in any encoding) is normalised and range-checked; a DNS name is classified on its literal text only, so a public-looking name that **resolves** to a private address (DNS rebinding) passes the literal check. The validator imports no `node:dns` on purpose - it stays pure, synchronous, and isomorphic - and resolution belongs to the caller, which owns the connection. Resolve once, check every address with `isAddressSafe`, and connect to a checked address while the URL's hostname still sets `Host` and TLS SNI, so no second lookup can answer differently:
+The synchronous checks inspect only the literal host. For a request, pass a
+resolver to `checkUrlResolved`. In strict mode it checks every address and
+returns a frozen array of approved addresses and the normalized hostname.
+A resolver failure yields `unresolved-host`. IP literals skip DNS. With no
+resolver or in `off` mode, the result has no address snapshot.
+
+For HTTPS, bind a fresh connection to the approved addresses. The URL still
+supplies the hostname for HTTP and TLS.
 
 <!-- doc-code: ambient names="userWebhookUrl" -->
 ```js
-import { checkUrl, isAddressSafe } from 'svelte-adapter-uws-extensions/safe-url';
+import { checkUrlResolved, createPinnedLookup } from 'svelte-adapter-uws-extensions/safe-url';
 import { lookup } from 'node:dns/promises';
-import { request } from 'node:https';
+import { get } from 'node:https';
+
+const resolve = (host) => lookup(host, { all: true });
+const checked = await checkUrlResolved(userWebhookUrl, { resolve });
+if (!checked.safe || !checked.addresses || !checked.hostname) throw new Error('blocked destination');
 const url = new URL(userWebhookUrl);
-const addresses = checkUrl(url.href).safe ? await lookup(url.hostname.replace(/^\[|\]$/g, ''), { all: true }) : [];
-if (addresses.length === 0 || !addresses.every((a) => isAddressSafe(a.address))) throw new Error('blocked destination');
-const pin = addresses[0], req = request(url, { lookup: (_host, options, done) => (options.all ? done(null, [pin]) : done(null, pin.address, pin.family)) });
+if (url.protocol !== 'https:') throw new Error('HTTPS required');
+const pin = createPinnedLookup(checked.addresses, { hostname: checked.hostname });
+await new Promise((done, reject) => {
+	get(url, { lookup: pin, agent: false }, (response) => {
+		response.on('error', reject).on('end', () => done(undefined));
+		response.resume();
+	}).on('error', reject);
+});
 ```
 
-`checkUrlResolved(url, { resolve })` is the check-only form, for validating a URL before it is stored: it runs the literal check first (a private literal short-circuits without a lookup), then resolves a DNS name with the resolver you supply and re-checks every address. A resolver that throws yields `{ safe: false, reason: 'unresolved-host' }`. It returns only `{ safe, reason }`, never an address, so a request that resolves the name again can still land on a different one; connect the way the example does. In `mode: 'off'` the resolver path is skipped entirely, so the opt-out bypasses the range checks uniformly for both IP literals and DNS names.
+This example follows no redirects. To follow one, call
+`await validateRedirectHop(url.href, location, { resolve })` first. The helper
+resolves relative locations and rejects HTTPS downgrades by default. Check
+`safe`, apply your own destination policy, then pin the new `addresses` and
+`hostname` for the returned `url`. Keep a finite redirect limit.
 
 ---
 

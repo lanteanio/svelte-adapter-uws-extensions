@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- The `safe-url` entry rejects embedded credentials in strict and allowlist modes, unknown modes and additional reserved hosts and address ranges. See the [migration guide](./MIGRATION.md#outbound-urls-with-embedded-credentials).
+
 ### Fixed
 
 - PostgreSQL readiness reports missing tables separately from missing columns. Both individual and aggregate errors identify the store and the migration to run.

@@ -10,6 +10,39 @@ describe('svelte-adapter-uws-extensions/safe-url re-export', () => {
 		for (const name of Object.keys(upstream)) expect(entry[name]).toBe(upstream[name]);
 	});
 
+	it.each([
+		['https://./', 'parse-error'],
+		['https://service.localhost/', 'loopback'],
+		['https://metadata.goog/', 'metadata'],
+		['https://user@service.example/', 'userinfo']
+	])('refuses %s before invoking a resolver', async (url, reason) => {
+		const resolve = () => { throw new Error('unexpected lookup'); };
+		expect(entry.checkUrl(url)).toEqual({ safe: false, reason });
+		expect(await entry.checkUrlResolved(url, { resolve })).toEqual({ safe: false, reason });
+	});
+
+	it('rejects unknown policy modes', () => {
+		expect(entry.checkUrl('https://service.example/', { mode: 'typo' }))
+			.toEqual({ safe: false, reason: 'invalid-mode' });
+	});
+
+	it('pins the approved addresses and checks a new snapshot on redirect', async () => {
+		const url = 'https://service.example/';
+		let lookups = 0;
+		const resolve = async () => ++lookups === 1 ? ['8.8.8.8'] : ['127.0.0.1'];
+		const result = await entry.checkUrlResolved(url, { resolve });
+		expect(result.safe).toBe(true);
+		const lookup = entry.createPinnedLookup(result.addresses, { hostname: result.hostname });
+		const pinned = await new Promise((done, reject) => {
+			lookup('service.example', { all: true }, (error, records) => error ? reject(error) : done(records));
+		});
+		expect(pinned).toEqual([{ address: '8.8.8.8', family: 4 }]);
+		expect(lookups).toBe(1);
+		expect(await entry.validateRedirectHop(url, '/next', { resolve }))
+			.toMatchObject({ safe: false, reason: 'loopback' });
+		expect(lookups).toBe(2);
+	});
+
 	it('classifyAddress flags blocked ranges and passes a real public IP', () => {
 		expect(classifyAddress('127.0.0.1')).toBe('loopback');
 		expect(classifyAddress('::1')).toBe('loopback');

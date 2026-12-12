@@ -987,6 +987,17 @@ Redis and PostgreSQL operations report terminal connection failures as `CONNECTI
 
 Missing connection settings and invalid connection URLs no longer produce `CONNECTION_FAILED`. Correct the configuration before starting the service. When an operation loses its reply, check the outcome before retrying a write.
 
+### Outbound URLs with embedded credentials
+
+**Symptom.** The `safe-url` entry now rejects embedded user information in
+strict and allowlist modes, including an empty `@`. An unknown mode returns
+`invalid-mode`. Some previously accepted hosts and address ranges are blocked.
+
+**Action.** Remove credentials from the URL. Supply authentication separately
+only for the intended destination. Check the [blocked ranges](./README.md#url-safety-ssrf)
+and [pin resolved addresses](./README.md#resolved-destinations-the-check-names-the-address-you-connect-to)
+on each request and redirect.
+
 ### WebSocket arguments
 
 TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.
