@@ -250,6 +250,31 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		expect(client._getTaskRows().size).toBe(1);
 	});
 
+	it('keeps fallback receipts separate for reused keys across task owners', async () => {
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 1 });
+		const runner = createTaskRunner(client, { ...quiet, idempotency, forgetIdentity: input => input });
+		const cap = captureRegistered();
+		cleaners.push(cap.stop, () => runner.destroy(), () => idempotency.destroy());
+		let calls = 0;
+		runner.register('work', async ({ input }) => ({ ...input, call: ++calls }));
+		async function run(tenantId, userId) {
+			// A later acquisition after a failed write sees no cached result.
+			await idempotency.purge('task:work:reused');
+			return runner.run('work', { input: { tenantId, userId }, idempotencyKey: 'reused' });
+		}
+		const alice = await run('acme', 'alice');
+		const bob = await run('acme', 'bob');
+		const other = await run('other', 'alice');
+		expect(await run('acme', 'alice')).toEqual(alice);
+		expect(await run('acme', 'bob')).toEqual(bob);
+		expect(await run('other', 'alice')).toEqual(other);
+		expect(calls).toBe(3);
+		expect(await runner.purgeUser('acme', 'alice')).toBe(2);
+		expect(await run('acme', 'alice')).toMatchObject({ call: 4 });
+		expect(await run('other', 'alice')).toEqual(other);
+	});
+
 	it('does not abort the idempotency slot when slot.commit throws IdempotencyLeaseLostError after durable commit', async () => {
 		const client = mockPgClient();
 		const abort = vi.fn(async () => {});

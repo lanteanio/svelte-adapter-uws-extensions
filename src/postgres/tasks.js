@@ -44,6 +44,7 @@
  * @module svelte-adapter-uws-extensions/postgres/tasks
  */
 
+import { createHash } from 'node:crypto';
 import { assertPgOpen } from './_client-lifecycle.js';
 import {
 	randomUuid,
@@ -1170,9 +1171,11 @@ export function createTaskRunner(client, options = {}) {
 				if (slot.acquired) {
 					let result;
 					const taskId = randomUuid();
-					// enqueueOnce scopes are JSON triples. A run receipt must never
-					// turn an independent enqueue into a duplicate.
-					const retryScope = JSON.stringify([name, idempotencyKey]);
+					// Scope fallback receipts to the stamped owner, independently of
+					// enqueueOnce's JSON triples. Bound the indexed key for long ids.
+					const retryScope = createHash('sha256')
+						.update(JSON.stringify([name, idempotencyKey, stamp.version, stamp.tenantId, stamp.userId]))
+						.digest('hex');
 					try {
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId, retryScope);
 					} catch (err) {
