@@ -5,6 +5,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { createReplay, ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError } from '../../src/redis/replay.js';
 import { stubReplicatedConnections } from '../helpers/replicated-connections.js';
+import { keySlot } from '../../src/shared/cluster.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -620,6 +621,36 @@ describe('redis replay (stream backend)', () => {
 	});
 
 	describe('publishIdempotent', () => {
+		it('keeps script keys in one Cluster slot even when producer IDs include hash tags', async () => {
+			const cluster = mockRedisClient('app:');
+			const { redis } = cluster;
+			redis.options = { ...redis.options, keyPrefix: 'driver:' };
+			redis.nodes = () => [redis];
+			const define = redis.defineCommand.bind(redis);
+			const calls = [];
+			redis.defineCommand = (name, options) => {
+				define(name, options);
+				const execute = redis[name].bind(redis);
+				redis[name] = (count, ...args) => {
+					calls.push(args.slice(0, count));
+					return execute(count, ...args);
+				};
+			};
+			const stream = createReplay(cluster, { storage: 'stream', size: 5 });
+			for (const producerId of ['worker-{0}', 'empty{}tag', 'open{', 'same{chat}', '{', '}{x}', 'a{b}c{d}']) {
+				calls.length = 0;
+				const publish = () => stream.publishIdempotent(platform, 'chat', 'msg', 1, { producerId, requestId: 'r' });
+				const first = await publish();
+				expect(first.isDuplicate).toBe(false);
+				expect(await publish()).toEqual({ seq: first.seq, isDuplicate: true });
+				expect(calls.some(keys => keys.length > 1)).toBe(true);
+				for (const keys of calls) {
+					const slots = keys.map(key => keySlot(redis.options.keyPrefix + key));
+					expect(new Set(slots).size, producerId).toBe(1);
+				}
+			}
+		});
+
 		let r;
 
 		beforeEach(() => {

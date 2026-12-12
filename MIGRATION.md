@@ -93,6 +93,15 @@ deploy rather than in production traffic. Fix them before you ship.
 
 **Action.** Production uWS platforms work with no configuration change (default `PLATFORM_CONTRACT`). Under `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract` to the factory. For `svelte-adapter-bunserve` or another adapter, pass that adapter's declared contract.
 
+### Redis Cluster key prefixes
+
+Before creating a group or replay store, check the combined driver and application
+key prefix. If it contains a `{`, its first tag must be closed and nonempty.
+Prefixes like `app{` and `app{}:` now fail at construction, including for groups
+whose keys happened to share a slot. Prefer `app:` for per-entity distribution.
+A fixed tag such as `{app}:` puts all keys on one slot. Changing the prefix changes
+the physical keys, so move existing data before switching clients.
+
 ### Redis authentication during startup
 
 **Symptom.** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.

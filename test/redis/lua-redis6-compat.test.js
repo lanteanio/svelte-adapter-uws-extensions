@@ -1,7 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mockWs } from '../helpers/mock-ws.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
+import { createGroup } from '../../src/redis/groups.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { FORGET_JOBS_SCRIPT } from '../../src/redis/forget-jobs/lua.js';
 
@@ -341,6 +344,24 @@ describe('Redis 6 Lua compatibility', () => {
 		expect(checkedScripts).toContain('src/redis/cursor/erase.js:SNAPSHOT_SCRIPT');
 		expect(checkedScripts).toContain('src/redis/forget-jobs/lua.js:FORGET_JOBS_SCRIPT');
 		expect(violations).toEqual([]);
+	});
+
+	it('checks the assembled group scripts registered for cleanup, join and leave', async () => {
+		const client = mockRedisClient('redis6-groups:');
+		const define = vi.spyOn(client.redis, 'defineCommand');
+		const group = createGroup(client, 'room');
+		try {
+			const ws = mockWs();
+			const platform = mockPlatform();
+			expect(await group.join(ws, platform)).toBe(true);
+			await group.leave(ws, platform);
+			for (const [, { lua }] of define.mock.calls) {
+				expect(checkScriptRedis6Compat(lua).violation).toBeNull();
+			}
+		} finally {
+			group.destroy();
+			define.mockRestore();
+		}
 	});
 
 	it('rejects commented-out or bare replicate_commands and catches HSCAN/TIME before writes', () => {

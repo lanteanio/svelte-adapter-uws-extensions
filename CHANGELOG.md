@@ -39,6 +39,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Document Redis Cluster prefix migration and verify idempotent replay slot routing and assembled group scripts on Redis 6.
 - The Redis pub/sub open hook now reports a platform mismatch as `EXTENSIONS-ERR-PUBSUB-ACTIVATION` so it can be distinguished from a Redis subscription failure.
 - The PostgreSQL notification bridge now reports `reconnected` after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
 - Function-library version refusals now release a circuit-breaker probe without counting a local capability mismatch as an outage. Redis rate limits identify the NUL tenant delimiter consistently with the adapter.
