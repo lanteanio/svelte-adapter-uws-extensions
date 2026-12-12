@@ -10,6 +10,7 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { inventoryMarkdown } from '../../../scripts/check-doc-code.js';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
@@ -80,19 +81,35 @@ describeIntegration('redis function library (integration)', () => {
 		await client.quit();
 	});
 
-	it('loads and calls the example libraries on the server', () => {
+	it('loads and calls the example libraries on the server', async () => {
 		const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
 		for (const { language, content } of inventoryMarkdown(readme)) {
 			if (language !== 'js' || !content.includes('svelte-adapter-uws-extensions/redis/functions')) continue;
+			// Redis library and function names are server-wide, outside keyPrefix.
+			// Keep the names in the example intact after a private prefix so Redis
+			// still rejects illegal characters in either name.
+			const prefix = 'inttest_' + randomUUID().replaceAll('-', '') + '_';
+			const libraries = [];
+			const functions = new Set(Array.from(content.matchAll(/register_function\(\s*['"]([^'"]+)['"]/g), match => match[1]));
+			const example = content.replace(/(#!lua\s+name=)(\S+)/g, (_, header, name) => {
+				libraries.push(prefix + name);
+				return header + prefix + name;
+			}).replace(/(['"])([^'"\n]+)\1/g, (literal, quote, name) =>
+				functions.has(name) ? quote + prefix + name + quote : literal
+			);
 			const source = `
 				import { createBackendClient } from './test/integration/helpers/backend.js';
 				const redis = createBackendClient({ keyPrefix: 'inttest-example:' });
-				${content}
+				${example}
 				await redis.quit();
 			`;
-			execFileSync(process.execPath, ['--input-type=module', '--eval', source], {
-				cwd: new URL('../../../', import.meta.url), timeout: 20_000, windowsHide: true
-			});
+			try {
+				execFileSync(process.execPath, ['--input-type=module', '--eval', source], {
+					cwd: new URL('../../../', import.meta.url), timeout: 20_000, windowsHide: true
+				});
+			} finally {
+				for (const name of libraries) await deleteLib(client, name);
+			}
 		}
 	});
 
