@@ -530,7 +530,10 @@ describe('redis distributed session', () => {
 		});
 
 		it.each([
-			['ordinary application data', () => ({ __upgradeResponse: true, userData: { view: 'nested' }, view: 'account' }), undefined],
+			['untrusted JSON in application data', () => ({
+				...JSON.parse('{"__upgradeResponse":true,"userData":{"view":"nested"},"headers":{"x-session-view":"nested"}}'),
+				view: 'account'
+			}), undefined],
 			['an upgradeResponse wrapper', () => upgradeResponse({ view: 'account' }, { 'x-session-view': 'account' }), 'account']
 		])('attaches the session during the adapter handshake with %s', async (_name, upgrade, header) => {
 			const s = createDistributedSession(client, idOpts);
