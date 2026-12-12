@@ -156,6 +156,23 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 	});
 
 	describe('topic-field trim: MEMORY USAGE before/after', () => {
+		// Each pair shares one Cluster slot. Bound setup round trips and check
+		// every XADD before comparing the allocation of the two complete streams.
+		async function seedPair(oldKey, newKey, topic, event, count, payload) {
+			for (let start = 1; start <= count; start += 32) {
+				const pipe = client.redis.pipeline();
+				const end = Math.min(start + 32, count + 1);
+				for (let i = start; i < end; i++) {
+					const data = JSON.stringify(payload(i));
+					pipe.xadd(oldKey, `${i}-0`, 'topic', topic, 'event', event, 'data', data);
+					pipe.xadd(newKey, `${i}-0`, 'event', event, 'data', data);
+				}
+				const replies = await pipe.exec();
+				expect(replies).toHaveLength(2 * (end - start));
+				for (const [err] of replies) if (err) throw err;
+			}
+		}
+
 		async function memUsage(key) {
 			const v = await client.redis.call('MEMORY', 'USAGE', key);
 			return v == null ? null : Number(v);
@@ -165,11 +182,7 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 			const N = 200;
 			const oldKey = client.key('memcmp:old:{cursors}');
 			const newKey = client.key('memcmp:new:{cursors}');
-			for (let i = 1; i <= N; i++) {
-				const data = JSON.stringify({ x: i, y: i });
-				await client.redis.xadd(oldKey, `${i}-0`, 'topic', 'cursors', 'event', 'move', 'data', data);
-				await client.redis.xadd(newKey, `${i}-0`, 'event', 'move', 'data', data);
-			}
+			await seedPair(oldKey, newKey, 'cursors', 'move', N, i => ({ x: i, y: i }));
 			const oldMem = await memUsage(oldKey);
 			const newMem = await memUsage(newKey);
 			if (oldMem == null || newMem == null) return; // MEMORY USAGE unavailable
@@ -184,11 +197,7 @@ describeIntegration('replay migration (sorted-set -> stream, integration)', () =
 			const big = 'x'.repeat(2000);
 			const oldKey = client.key('memcmp:old:{big}');
 			const newKey = client.key('memcmp:new:{big}');
-			for (let i = 1; i <= N; i++) {
-				const data = JSON.stringify({ i, blob: big });
-				await client.redis.xadd(oldKey, `${i}-0`, 'topic', 'big', 'event', 'm', 'data', data);
-				await client.redis.xadd(newKey, `${i}-0`, 'event', 'm', 'data', data);
-			}
+			await seedPair(oldKey, newKey, 'big', 'm', N, i => ({ i, blob: big }));
 			const oldMem = await memUsage(oldKey);
 			const newMem = await memUsage(newKey);
 			if (oldMem == null || newMem == null) return;
