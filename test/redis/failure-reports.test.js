@@ -690,23 +690,37 @@ describe('cluster-only failure paths', () => {
 		await bus.deactivate();
 	});
 
-	it('a shard subscribe that hangs on its new owner times out naming the slot, not the channel', async () => {
+	it('a shard subscribe that hangs on its new owner times out naming the slot, not the channel', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
 		const { cluster, bus } = await followedCluster();
-		// The 5 s shard-subscribe bound elapses at once; every other timer keeps its delay.
-		setRuntimeEnv({ timers: { set: (cb, ms, ...a) => setTimeout(cb, ms >= 5000 ? 1 : ms, ...a) } });
-		cluster.setOwner('node-b');
-		cluster.conns.get('node-b').hang = true;
-		sink = captureRegistered();
-		cluster.conns.get('node-a').emit('error', new Error('MOVED'));
-		await settle(60);
+		try {
+			cluster.setOwner('node-b');
+			const owner = cluster.conns.get('node-b');
+			owner.hang = true;
+			sink = captureRegistered();
+			cluster.conns.get('node-a').emit('error', new Error('MOVED'));
+			await vi.advanceTimersByTimeAsync(0);
 
-		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER, EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE]);
-		expect(sink.records[1].attributes.error.message).toBe(
-			'sharded bus: ssubscribe on slot ' + keySlot(CHANNEL) + ' (retry) timed out (stale slot owner)'
-		);
-		expect(sink.records[1].attributes.error.code).toBe('SHARDED_OPERATION_TIMEOUT');
-		expect(JSON.stringify(sink.records)).not.toContain('user:42');
-		await bus.deactivate();
+			// Each attempt has its own five seconds. Only the retry timeout is reported.
+			for (const attempt of [1, 2]) {
+				await vi.advanceTimersByTimeAsync(4999);
+				expect(owner.attempts).toBe(attempt);
+				expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER]);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(owner.attempts).toBe(2);
+			}
+			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER, EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE]);
+			expect(sink.records[1].attributes.error.message).toBe(
+				'sharded bus: ssubscribe on slot ' + keySlot(CHANNEL) + ' (retry) timed out (stale slot owner)'
+			);
+			expect(sink.records[1].attributes.error.code).toBe('SHARDED_OPERATION_TIMEOUT');
+			expect(JSON.stringify(sink.records)).not.toContain('user:42');
+		} finally {
+			await bus.deactivate();
+		}
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it('the unsubscribe a slot migration pushes is reported without the channel it names', async () => {
