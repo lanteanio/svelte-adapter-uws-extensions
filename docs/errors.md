@@ -10,7 +10,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and a link to the relevant extension guide.
-- 97 diagnostic events. Each is one canonical line
+- 98 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -117,6 +117,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
+| [EXTENSIONS-ERR-PROMETHEUS-COLLECTOR](#extensions-err-prometheus-collector) | `prometheus.collector.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.collector.failed severity=warn] A gauge collector failed and the scrape omitted that gauge.` |
 | [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap) | `prometheus.series.cap-reached` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.series.cap-reached severity=warn] A metric reached its maxSeries cap; new label sets for it are dropped.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
 | [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample) | `postgres.background.queue.sample.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.background-queue event=postgres.background.queue.sample.failed severity=warn] PostgreSQL background queue sampling failed.` |
@@ -147,7 +148,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 97 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 98 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -228,6 +229,7 @@ Indexed events:
 - `redis.smooth.relay.backlog` - [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog)
 - `replay.resume.topics-truncated` - [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated)
 - `replay.resume.replay-failed` - [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed)
+- `prometheus.collector.failed` - [EXTENSIONS-ERR-PROMETHEUS-COLLECTOR](#extensions-err-prometheus-collector)
 - `prometheus.series.cap-reached` - [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap)
 - `postgres.tasks.sweep.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep)
 - `postgres.background.queue.sample.failed` - [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample)
@@ -1325,6 +1327,18 @@ the stable ID tag on the line):
 - **Next action:** Check connectivity to the replay store and the breaker state; the error code names the failure class.
 - **Runtime help:** `docs/errors.md#extensions-err-resume-replay-failed`
 - **Runtime sources:** [src/shared/replay-helpers.js](../src/shared/replay-helpers.js)
+
+<a id="extensions-err-prometheus-collector"></a>
+## `EXTENSIONS-ERR-PROMETHEUS-COLLECTOR`
+
+- **Code/event:** `prometheus.collector.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.collector.failed severity=warn] A gauge collector failed and the scrape omitted that gauge.`
+- **Cause:** The collector threw or returned a promise instead of completing synchronously.
+- **Consequence:** Other metrics remain available. The first failure in a streak reports the metric name without any samples or exception text.
+- **Automatic recovery:** Each scrape retries collection. A successful collection restores the gauge and resets reporting.
+- **Next action:** Check the named gauge. Fetch remote values outside the collector and publish a synchronous snapshot.
+- **Runtime help:** `docs/errors.md#extensions-err-prometheus-collector`
+- **Runtime sources:** [src/prometheus/index.js](../src/prometheus/index.js)
 
 <a id="extensions-err-prometheus-series-cap"></a>
 ## `EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP`

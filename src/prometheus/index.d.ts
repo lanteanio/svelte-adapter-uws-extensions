@@ -52,7 +52,7 @@ export interface Gauge {
 	/** Decrement the gauge. */
 	dec(labels?: Record<string, string>, n?: number): void;
 	dec(n?: number): void;
-	/** Collect values at scrape time. A synchronous exception omits this gauge for one scrape. */
+	/** Runs synchronously on each scrape. A throw or returned promise omits this gauge and reports a diagnostic. */
 	collect(fn: () => void): void;
 }
 

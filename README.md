@@ -3328,7 +3328,7 @@ On a standalone uWebSockets.js server you hold the raw `app`, so mount the bundl
 app.get('/metrics', metrics.handler);
 ```
 
-Or use `metrics.serialize()` to get the raw text and serve it however you like. If a gauge's synchronous `collect()` callback throws, the scrape omits that gauge and includes the other metrics. The next scrape retries the callback.
+Or use `metrics.serialize()` to get the raw text and serve it however you like. Gauge `collect()` callbacks run synchronously. If one throws or returns a promise, the scrape omits that gauge and includes the other metrics. The next scrape retries the callback. The first failure in a streak reports `EXTENSIONS-ERR-PROMETHEUS-COLLECTOR` with the metric name. Fetch remote values outside the callback and use the latest snapshot during collection.
 
 **Recommended deployment shape:** mount the metrics endpoint behind a network barrier whenever possible - a private scrape-only port, an internal load balancer, or a sidecar scrape target. The default `metrics.handler` does no auth; the assumption is that your scraper is the only thing that can reach the listener.
 

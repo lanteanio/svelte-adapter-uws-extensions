@@ -19,7 +19,7 @@ import { createReplay as createPgReplay } from '../../src/postgres/replay.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
 import { MAX_RESUME_TOPICS } from '../../src/shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
-import { registeredRecord } from '../helpers/diagnostic-line.js';
+import { captureRegistered, registeredRecord } from '../helpers/diagnostic-line.js';
 
 function mockWs(userData = {}) {
 	const subscriptions = new Set();
@@ -603,6 +603,41 @@ describe('prometheus metrics', () => {
 		expect(body).not.toContain('queue_depth');
 		fail = false;
 		expect(registry.serialize()).toContain('queue_depth 17');
+	});
+
+	it('reports a broken collector once per failure streak without exception text or labels', () => {
+		const registry = createMetrics();
+		const gauge = registry.gauge('depth', 'Depth', ['kind']);
+		const cap = captureRegistered();
+		let broken = true;
+		gauge.collect(() => {
+			gauge.set({ kind: 'private-label' }, 12);
+			if (broken) throw new Error('private-error');
+		});
+		try {
+			expect(registry.serialize()).not.toContain('depth');
+			expect(registry.serialize()).not.toContain('depth');
+			expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR]);
+			expect(cap.records[0].attributes).toEqual({ metric: 'depth' });
+			expect(JSON.stringify(cap.records)).not.toContain('private');
+			broken = false;
+			expect(registry.serialize()).toContain('depth{kind="private-label"} 12');
+			broken = true;
+			expect(registry.serialize()).not.toContain('depth');
+			expect(cap.ids()).toHaveLength(2);
+		} finally { cap.stop(); }
+	});
+
+	it('contains rejected async collectors and skips unfinished samples', async () => {
+		const registry = createMetrics();
+		const gauge = registry.gauge('depth', 'Depth');
+		const cap = captureRegistered();
+		try {
+			gauge.collect(async () => { gauge.set(1); throw new Error('private'); });
+			expect(registry.serialize()).not.toContain('depth');
+			await Promise.resolve();
+			expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR]);
+		} finally { cap.stop(); }
 	});
 
 	it('rejects inherited and non-enumerable required labels for all instruments', () => {

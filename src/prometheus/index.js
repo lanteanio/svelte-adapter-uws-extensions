@@ -230,6 +230,7 @@ class Gauge {
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
 		this.collectFn = null;
+		this._collectorFailed = false;
 		this._onDrop = null;
 		this._warned = false;
 	}
@@ -282,6 +283,7 @@ class Gauge {
 
 	collect(fn) {
 		this.collectFn = fn;
+		this._collectorFailed = false;
 	}
 
 	remove(labels) {
@@ -293,10 +295,23 @@ class Gauge {
 		if (this.collectFn) {
 			this.samples.clear();
 			try {
-				this.collectFn();
+				const result = this.collectFn();
+				if (typeof result?.then === 'function') {
+					// A scrape is synchronous. Observe a returned promise's
+					// rejection and omit the unfinished sample set.
+					Promise.resolve(result).catch(() => {});
+					throw new TypeError('gauge.collect requires a synchronous callback');
+				}
+				this._collectorFailed = false;
 			} catch {
 				// A partial gauge would report an incomplete snapshot as current.
 				this.samples.clear();
+				if (!this._collectorFailed) {
+					this._collectorFailed = true;
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR, {
+						attributes: { metric: this.name }
+					});
+				}
 				return '';
 			}
 		}

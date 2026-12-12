@@ -117,6 +117,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
+	PROMETHEUS_COLLECTOR: 'EXTENSIONS-ERR-PROMETHEUS-COLLECTOR',
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
 	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
 	REDIS_CLIENT: 'EXTENSIONS-ERR-REDIS-CLIENT',
@@ -1048,6 +1049,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Yes: the next resume reads the store again, and a configured breaker re-probes on its own.',
 		nextAction: 'Check connectivity to the replay store and the breaker state; the error code names the failure class.',
 		sources: ['src/shared/replay-helpers.js'], anchor: 'extensions-err-resume-replay-failed'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR,
+		event: 'prometheus.collector.failed', component: 'runtime.prometheus', severity: 'warn',
+		problemPrefix: 'A gauge collector failed and the scrape omitted that gauge.',
+		cause: 'The collector threw or returned a promise instead of completing synchronously.',
+		consequence: 'Other metrics remain available. The first failure in a streak reports the metric name without any samples or exception text.',
+		automaticRecovery: 'Each scrape retries collection. A successful collection restores the gauge and resets reporting.',
+		nextAction: 'Check the named gauge. Fetch remote values outside the collector and publish a synchronous snapshot.',
+		sources: ['src/prometheus/index.js'], anchor: 'extensions-err-prometheus-collector'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PROMETHEUS_SERIES_CAP,

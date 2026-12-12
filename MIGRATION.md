@@ -1622,6 +1622,16 @@ or `maxMembers: Infinity` for no cap (which also skips the count read). Code
 that counted joins in `onJoin` should count successful `join()` results, or
 subtract the `onFull` calls, to stay exact under that race.
 
+### Application WebSocket close codes share one series
+
+**Symptom.** A dashboard or alert selecting `ws_connection_close_total{code="4001"}`
+stops seeing new samples. Codes 3000 through 4999 share one series to limit the
+number of values a client can introduce.
+
+**Action.** Select `ws_connection_close_total{code="app"}` and adjust alert
+thresholds for all application closes combined. The aggregate cannot identify
+a specific code. Standard close codes keep their numeric labels.
+
 ### Metric identifiers collapse to bounded classes
 
 **Symptom.** Dashboards and alerts selecting a raw topic, group, tenant or lock
