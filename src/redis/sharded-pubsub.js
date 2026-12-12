@@ -2269,7 +2269,8 @@ export function createShardedBus(client, options = {}) {
 			// topicEpoch its replay tracker) when called.
 			const wrapped = {
 				get processId() { return platform.processId; },
-				deliverReceived: receiving.receive === 'deliverReceived' ? platform.deliverReceived?.bind(platform) : undefined,
+				deliverReceived: receiving.receive === 'deliverReceived' && typeof platform.deliverReceived === 'function'
+					? (...args) => platform.deliverReceived(...args) : undefined,
 				publish(topic, event, data, opts) {
 					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 					// The bus is this publish's fan-out to every other worker and

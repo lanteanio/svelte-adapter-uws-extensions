@@ -11,14 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Lock keys and multi-tenant channel overrides retain their backticks when copied from the rendered README.
+- Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
+- Lock keys and multi-tenant channel overrides render with their backticks intact in the README.
 - The breaker reference explains the per-key `probeConcurrency` limit and its default of one.
 - The shutdown guide lists synchronous and asynchronous teardown calls and closes backend clients last.
 - Session and presence guidance separates per-instance shutdown from cluster-wide `clear()` operations.
 - A destroyed Redis connection registry rejects new requests and sends with `REGISTRY_DESTROYED` before looking up or contacting a target. Shutdown during lookup, subscription or payload encoding also prevents publication.
 - Thrown registry and circuit-breaker errors link directly to the applicable online guide. Their stable IDs still locate each error in the packaged reference.
 - Cluster delivery tests use the test server platform contract. The cluster runner installs its locked adapter by default even when the checkout uses a local build.
-- A destroyed Redis connection registry rejects new requests and sends with `REGISTRY_DESTROYED` before looking up or contacting a target.
 - The order handler acquires and commits a slot, reports pending retries, reuses cached replies and aborts on failure.
 - The tenant setup examples pass the required socket identity function to `createConnectionRegistry`.
 - The presence subscription example reads the authenticated identity with `ws.getUserData()` and denies guests.

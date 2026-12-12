@@ -97,6 +97,28 @@ describe('platform capability activation contracts', () => {
 		expect(published[0][0]).toBe('chat');
 	});
 
+	it.each([['standard', createPubSubBus], ['sharded', createShardedBus]])('%s bus forwards received messages to the current worker method', (_name, factory) => {
+		const worker = mockPlatform();
+		const original = worker.deliverReceived = vi.fn();
+		const bus = factory(mockRedisClient());
+		cleanups.push(() => bus.deactivate());
+		const wrapped = bus.wrap(worker);
+		const receive = wrapped.deliverReceived;
+		const options = { seq: 12 };
+		const result = {};
+		worker.deliverReceived = vi.fn(function () {
+			expect(this).toBe(worker);
+			return result;
+		});
+		expect(receive('chat', 'message', 42, options)).toBe(result);
+		expect(worker.deliverReceived).toHaveBeenCalledWith('chat', 'message', 42, options);
+		expect(original).not.toHaveBeenCalled();
+
+		const fallback = factory(mockRedisClient(), { platformContract: mockPlatformContractWithout('deliverReceived') });
+		cleanups.push(() => fallback.deactivate());
+		expect(fallback.wrap(worker).deliverReceived).toBeUndefined();
+	});
+
 	it('delivers remote messages through the declared receive method', async () => {
 		const redis = mockRedisClient('pc-received:');
 		const fn = { kind: 'function', context: 'worker' };
