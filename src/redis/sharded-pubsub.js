@@ -2061,7 +2061,7 @@ export function createShardedBus(client, options = {}) {
 	 * @returns {Array<{topic: string, count: number}>}
 	 */
 	function localSubjects(platform) {
-		if (!platform || typeof platform.subscribers !== 'function') return [];
+		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
 		const out = [];
 		for (const topic of followCounts.keys()) {
 			const count = platform.subscribers(topic) | 0;
@@ -2313,7 +2313,7 @@ export function createShardedBus(client, options = {}) {
 				// with its own id and subscribers (mirrors the adapter's worker-thread
 				// relay). Stateful codecs (cursor/presence) carry `shared` falsy and drive
 				// their own per-plugin relay, so they never double-relay here. `undefined`
-				// when the underlying platform predates per-frame binary wire, so the
+				// when the underlying platform lacks per-frame binary wire, so the
 				// plugins' typeof guard degrades gracefully.
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, opts) => {
 					if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
@@ -2353,7 +2353,7 @@ export function createShardedBus(client, options = {}) {
 				// cluster-side admission code (per-IP upgrade buckets, capability
 				// cookies) reads the same level as the source platform. Live getter:
 				// a posture transition after wrap propagates. The `?? 'normal'`
-				// fallback degrades gracefully when the underlying platform predates
+				// fallback degrades gracefully when the underlying platform omits
 				// the posture property, mirroring the closedWsAborts `?? 0` guard.
 				get protection() { return platform.protection ?? 'normal'; },
 				// Forward the injectable clock and RNG the adapter projects onto its
@@ -2364,8 +2364,7 @@ export function createShardedBus(client, options = {}) {
 				// functions and the `random` object - rather than rebinding, so a
 				// wrapped platform exposes the same source the adapter installed. The
 				// `?? <native>` fallback degrades gracefully when the underlying
-				// platform predates the projection (the peer-dependency floor admits
-				// such adapters): a cluster handler still gets a working clock / RNG
+				// platform omits the projection. A cluster handler still gets a working clock / RNG
 				// from this package's own runtime seam instead of reading `undefined`,
 				// and that seam stays seedable in a simulation harness. Same
 				// live-getter + nullish-fallback contract the protection forwarder uses.
@@ -2376,7 +2375,7 @@ export function createShardedBus(client, options = {}) {
 				// Platform. Cluster-side handlers that causally stamp an event read
 				// it off the wrapped platform, so the reference must propagate live;
 				// the fallback is a process-local HLC of the same shape for adapters
-				// that predate the projection.
+				// that omit the projection.
 				get hlc() { return platform.hlc ?? fallbackHlc; },
 				onPressure: typeof platform.onPressure === 'function' ? platform.onPressure.bind(platform) : undefined,
 				onPublishRate: typeof platform.onPublishRate === 'function' ? platform.onPublishRate.bind(platform) : undefined,
@@ -2386,8 +2385,8 @@ export function createShardedBus(client, options = {}) {
 				unsubscribe: typeof platform.unsubscribe === 'function' ? platform.unsubscribe.bind(platform) : undefined,
 				checkSubscribe: typeof platform.checkSubscribe === 'function' ? platform.checkSubscribe.bind(platform) : undefined,
 				// Forwarded so a framework arming wire-subscribe authorization at init
-				// reaches the real adapter flag through the wrapped platform. Version-
-				// gated: an older adapter without it degrades to a no-op.
+				// reaches the real adapter flag through the wrapped platform. Alternate
+				// adapters can omit this member.
 				authorizeWireSubscribe: typeof platform.authorizeWireSubscribe === 'function' ? platform.authorizeWireSubscribe.bind(platform) : undefined,
 				// Preserve capability detection and the source platform receiver.
 				authorizeDelivery: typeof platform.authorizeDelivery === 'function' ? platform.authorizeDelivery.bind(platform) : undefined,

@@ -85,7 +85,7 @@ export function createRemoveBuffer() {
 		}
 		for (const [topic, keys] of pendingRemoves) {
 			if (keys.size === 0) continue;
-			// publishBatched (adapter >= 0.5.0-next.5) bundles N events into
+			// publishBatched bundles N events into
 			// one wire frame per subscriber. Each subscriber decodes the
 			// individual REMOVE events from the frame, so no client change
 			// is required. Fall back to per-event publishes when the

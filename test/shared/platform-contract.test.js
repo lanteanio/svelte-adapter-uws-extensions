@@ -238,13 +238,13 @@ describe('platform capability activation contracts', () => {
 
 		await expect(bus.hooks.open(mockWs(), { platform })).resolves.toBeUndefined();
 		await expect(bus.hooks.open(mockWs(), { platform })).resolves.toBeUndefined();
-		expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE]);
+		expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PUBSUB_ACTIVATION]);
 		expect(cap.records[0].attributes.error.code).toBe(PLATFORM_ACTIVATION_FAILED);
 
 		// Deactivating resets the report-once latch so a later bad open reports again.
 		await bus.deactivate();
 		await expect(bus.hooks.open(mockWs(), { platform })).resolves.toBeUndefined();
-		expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE, EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE]);
+		expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PUBSUB_ACTIVATION, EXTENSIONS_ERROR_IDS.PUBSUB_ACTIVATION]);
 
 		// Activating with a valid platform also resets the latch for any later bad platform.
 		await bus.activate(mockPlatform());

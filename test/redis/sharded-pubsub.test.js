@@ -1150,11 +1150,11 @@ describe('redis sharded bus', () => {
 			await bus.deactivate();
 		});
 
-		it('returns an empty array when given a platform without subscribers()', async () => {
+		it('rejects a different platform without the required subscribers() member', async () => {
 			const bus = createShardedBus(client);
 			await bus.activate(platform);
 			await bus.follow('chat:room1');
-			expect(bus.localSubjects({})).toEqual([]);
+			expect(() => bus.localSubjects({})).toThrow();
 			await bus.deactivate();
 		});
 	});

@@ -1,13 +1,9 @@
 /**
  * Native fallbacks for the adapter's projected platform clock/RNG/HLC surface.
  *
- * Recent adapters project an injectable clock and RNG onto their Platform: a
- * `now` / `monotonic` function pair, a `random` object, and an `hlc` function.
- * The bus wraps forward those live so a seeded harness clock reaches
- * cluster-side per-message handlers. But this package's peer-dependency floor
- * also admits older adapters that predate the projection, where those members
- * are `undefined`. A cluster handler that reads `wrapped.random.u32()` or
- * `wrapped.hlc()` off such a platform would throw.
+ * The bus forwards the platform clock, RNG and HLC so a seeded harness
+ * clock reaches cluster-side handlers. Alternate adapters may omit these
+ * projections.
  *
  * These fallbacks assemble the same shapes from this package's OWN runtime seam
  * so the wrapped surface is always populated and stays seedable in a simulation

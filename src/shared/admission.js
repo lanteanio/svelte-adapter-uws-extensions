@@ -185,7 +185,7 @@ export function createAdmissionControl(options) {
 				throw new Error(`admission control: unknown class "${className}"`);
 			}
 			if (!platform || !platform.pressure) {
-				throw new Error('admission control: platform.pressure is required (svelte-adapter-uws >= 0.5.0-next.1)');
+				throw new Error('admission control: platform.pressure is required');
 			}
 			const snap = platform.pressure;
 			let blocked;

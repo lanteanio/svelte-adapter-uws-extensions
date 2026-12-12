@@ -69,12 +69,12 @@ export interface SmoothClusterHandlers {
 /**
  * The cluster coordinator for server-authoritative smooth entities,
  * implementing the realtime `SmoothCluster` contract with
- * `ownershipVersion: 1`. It forwards a topic's commands to the single instance
- * that owns the topic's tick, relays that owner's broadcasts/acks/sync replies
+ * `ownershipVersion: 1`. It forwards a topic's commands to the lease holder,
+ * relays its broadcasts, acknowledgements and sync replies
  * back to every instance's local clients, and grants tick ownership to one
- * instance per topic as an epoch-numbered Redis lease. Authoritative output is
- * published only while the tenure it names is live, checked by Redis when the
- * write executes. A cell topic (`__smoothcell:<name>#<cell>`) shares the lease
+ * instance per topic as an epoch-numbered Redis lease. Redis checks the lease
+ * at execution for relays and snapshots. A stalled local tick can outlive
+ * its lease. A cell topic (`__smoothcell:<name>#<cell>`) shares the lease
  * of `__smooth:<name>`.
  */
 export interface SmoothCluster {

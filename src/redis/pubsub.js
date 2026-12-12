@@ -1236,7 +1236,7 @@ export function createPubSubBus(client, options = {}) {
 				// cross-instance fan-out here): the realtime layer uses this to serve
 				// THIS instance's subscribers, and routes the cluster fan-out through
 				// the `topicBroadcast` coordinator below. `undefined` when the
-				// underlying platform predates requestTopic, so realtime's typeof guard
+				// underlying platform omits requestTopic, so realtime's typeof guard
 				// degrades to single-instance.
 				requestTopic: typeof platform.requestTopic === 'function' ? platform.requestTopic.bind(platform) : undefined,
 				// Binary wire methods. Forwarded for local fan-out. A STATELESS
@@ -1248,7 +1248,7 @@ export function createPubSubBus(client, options = {}) {
 				// subscribers (mirrors the adapter's worker-thread relay). Stateful
 				// codecs (cursor/presence) carry `shared` falsy and drive their own
 				// per-plugin relay, so they never double-relay here. `undefined` when the
-				// underlying platform predates per-frame binary wire, so the plugins'
+				// underlying platform lacks per-frame binary wire, so the plugins'
 				// typeof guard degrades gracefully.
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, options) => {
 					if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
@@ -1288,7 +1288,7 @@ export function createPubSubBus(client, options = {}) {
 				// cluster-side admission code (per-IP upgrade buckets, capability
 				// cookies) reads the same level as the source platform. Live getter:
 				// a posture transition after wrap propagates. The `?? 'normal'`
-				// fallback degrades gracefully when the underlying platform predates
+				// fallback degrades gracefully when the underlying platform omits
 				// the posture property, mirroring the closedWsAborts `?? 0` guard.
 				get protection() { return platform.protection ?? 'normal'; },
 				// Forward the injectable clock and RNG the adapter projects onto its
@@ -1299,8 +1299,7 @@ export function createPubSubBus(client, options = {}) {
 				// functions and the `random` object - rather than rebinding, so a
 				// wrapped platform exposes the same source the adapter installed. The
 				// `?? <native>` fallback degrades gracefully when the underlying
-				// platform predates the projection (the peer-dependency floor admits
-				// such adapters): a cluster handler still gets a working clock / RNG
+				// platform omits the projection. A cluster handler still gets a working clock / RNG
 				// from this package's own runtime seam instead of reading `undefined`,
 				// and that seam stays seedable in a simulation harness. Same
 				// live-getter + nullish-fallback contract the protection forwarder uses.
@@ -1311,7 +1310,7 @@ export function createPubSubBus(client, options = {}) {
 				// Platform. Cluster-side handlers that causally stamp an event read
 				// it off the wrapped platform, so the reference must propagate live;
 				// the fallback is a process-local HLC of the same shape for adapters
-				// that predate the projection.
+				// that omit the projection.
 				get hlc() { return platform.hlc ?? fallbackHlc; },
 				onPressure: typeof platform.onPressure === 'function' ? platform.onPressure.bind(platform) : undefined,
 				onPublishRate: typeof platform.onPublishRate === 'function' ? platform.onPublishRate.bind(platform) : undefined,
@@ -1322,7 +1321,7 @@ export function createPubSubBus(client, options = {}) {
 				checkSubscribe: typeof platform.checkSubscribe === 'function' ? platform.checkSubscribe.bind(platform) : undefined,
 				// Forwarded so a framework that arms wire-subscribe authorization at
 				// init reaches the real adapter flag through the wrapped platform in a
-				// cluster deployment. Version-gated: an older adapter without it
+				// cluster deployment. An adapter without this member
 				// degrades to a no-op (the framework optional-chains the call).
 				authorizeWireSubscribe: typeof platform.authorizeWireSubscribe === 'function' ? platform.authorizeWireSubscribe.bind(platform) : undefined,
 				// Preserve capability detection and the source platform receiver.
@@ -1482,7 +1481,7 @@ export function createPubSubBus(client, options = {}) {
 					// A mismatched platform needs a configuration change.
 					if (error?.code === PLATFORM_ACTIVATION_FAILED && !platformActivationFailing) {
 						platformActivationFailing = true;
-						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE, { error });
+						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_ACTIVATION, { error });
 					}
 				}
 			}

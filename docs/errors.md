@@ -119,6 +119,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent) | `redis.subscriber.silent` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.silent severity=error] A Redis subscriber connection stopped answering and was closed.` |
 | [EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE](#extensions-err-redis-subscriber-unreachable) | `redis.subscriber.unreachable` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.subscriber event=redis.subscriber.unreachable severity=error] No node of the Redis Cluster accepted a subscriber connection.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber) | `redis.pubsub.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.failed severity=error] The pub/sub bus subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-PUBSUB-ACTIVATION](#extensions-err-pubsub-activation) | `redis.pubsub.activation.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.activation.failed severity=error] The pub/sub bus could not activate on this platform.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe) | `redis.pubsub.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended) | `redis.pubsub.subscriber.ended` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
@@ -1311,6 +1312,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
 - **Next action:** Inspect Redis connectivity and verify cross-instance delivery resumes.
 - **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscriber`
+- **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
+
+<a id="extensions-err-pubsub-activation"></a>
+## `EXTENSIONS-ERR-PUBSUB-ACTIVATION`
+
+- **Code/event:** `redis.pubsub.activation.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.activation.failed severity=error] The pub/sub bus could not activate on this platform.`
+- **Cause:** The supplied worker platform does not implement its declared contract.
+- **Consequence:** The open hook leaves the connection open. This platform cannot receive bus traffic until activation succeeds.
+- **Automatic recovery:** The next open hook retries activation. The bus reports a contract mismatch once until a successful activation or deactivation.
+- **Next action:** Check the worker platform against platformContract and supply the missing member or correct the contract.
+- **Runtime help:** `docs/errors.md#extensions-err-pubsub-activation`
 - **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
 
 <a id="extensions-err-pubsub-subscribe"></a>

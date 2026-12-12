@@ -125,6 +125,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	REDIS_SUBSCRIBER_SILENT: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT',
 	REDIS_SUBSCRIBER_UNREACHABLE: 'EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE',
 	PUBSUB_SUBSCRIBER: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER',
+	PUBSUB_ACTIVATION: 'EXTENSIONS-ERR-PUBSUB-ACTIVATION',
 	PUBSUB_SUBSCRIBE: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBE',
 	PUBSUB_SUBSCRIBER_ENDED: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED',
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
@@ -1139,6 +1140,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: REDIS_RECONNECTS,
 		nextAction: 'Inspect Redis connectivity and verify cross-instance delivery resumes.',
 		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscriber'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.PUBSUB_ACTIVATION,
+		event: 'redis.pubsub.activation.failed', component: 'runtime.redis.pubsub', severity: 'error',
+		problemPrefix: 'The pub/sub bus could not activate on this platform.',
+		cause: 'The supplied worker platform does not implement its declared contract.',
+		consequence: 'The open hook leaves the connection open. This platform cannot receive bus traffic until activation succeeds.',
+		automaticRecovery: 'The next open hook retries activation. The bus reports a contract mismatch once until a successful activation or deactivation.',
+		nextAction: 'Check the worker platform against platformContract and supply the missing member or correct the contract.',
+		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-activation'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE,
