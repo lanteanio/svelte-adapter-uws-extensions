@@ -179,9 +179,8 @@ Reconnect and election operations never overlap within one bridge. Failed connec
 
 ## Schema transitions and readiness
 
-The [schema transition manifest](./postgres-schema.v1.json) describes this
-package's 0.6 candidate relative to stable 0.5.10. Retain it with the exact
-tarball digest and application lockfile. Applied migrations are recorded in
+The [schema transition manifest](./postgres-schema.v1.json) describes the
+changes from 0.5.10 to 0.6. Applied migrations are recorded in
 `svti_schema_migrations` in the configured schema. PostgreSQL 16 is the minimum
 server for every store.
 

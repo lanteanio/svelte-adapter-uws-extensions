@@ -113,7 +113,7 @@ per pass and backlog convergence. Compare dead tuples, relation growth, vacuum
 completion and transaction-ID age over multiple retention cycles. Apply the
 host's latency, storage and transaction-age thresholds before admitting traffic.
 
-Keep the candidate tarball/lockfile digest, collector artifact and host workload
-record together. [Retention ownership and budgets](./postgres-retention.md) and
+Compare measurements with the same package version and host workload.
+[Retention ownership and budgets](./postgres-retention.md) and
 [PostgreSQL support and schema readiness](./postgres-support.md) describe the
 runtime guarantees that these measurements exercise.

@@ -25,7 +25,10 @@ runs every Node 22.x/24.x/26.x and service combination with three client profile
 locked, declared range floor, and latest. The scheduled workflow must be present
 on the repository's default branch for GitHub to start scheduled runs.
 
-The floor profile takes the minimum versions of ioredis, pg and the adapter\nfrom their dependency ranges in [package.json](../package.json).\n\nThe latest profile resolves the current stable ioredis and pg
+The floor profile takes the minimum versions of ioredis, pg and the adapter
+from their dependency ranges in [package.json](../package.json).
+
+The latest profile resolves the current stable ioredis and pg
 releases, including a new major, and the newest adapter release satisfying its
 peer range (including prereleases). CI uses temporary installs without rewriting
 the manifest or lockfile. Each job logs the installed versions and image digests.

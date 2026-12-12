@@ -258,7 +258,7 @@
 		"check:format": "node scripts/check-formatting.js",
 		"verify:fast": "npm run check",
 		"verify:docs": "npm run check:links && npm run check:format && node scripts/check-doc-code.js && node node_modules/vitest/vitest.mjs run test/contribution-tooling.test.js test/check-links.test.js test/external-links.test.js test/onboarding-route.test.js test/doc-code-contract.test.js test/packed-readme-examples.test.js --no-cache",
-		"verify:unit": "npm test -- --no-cache",
+		"verify:unit": "vitest run --no-cache",
 		"verify:pr": "npm run preflight && npm run verify:fast && npm run verify:unit && npm run smoke",
 		"verify:redis": "npm run test:integration:redis",
 		"verify:postgres": "npm run test:integration:postgres",
