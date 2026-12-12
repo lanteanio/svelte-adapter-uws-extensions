@@ -2680,19 +2680,51 @@ describe('redis presence purgeUser failures', () => {
 		vi.restoreAllMocks();
 	});
 
-	it('reports a refused leave announcement after durable removal', async () => {
+	it('reports a refused leave announcement and lets a different worker retry it after removal', async () => {
 		const client = mockRedisClient('purge-leave:');
 		const breaker = createCircuitBreaker({ failureThreshold: 2 });
 		const tracker = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, breaker });
 		cleanup.push(tracker, breaker);
 		await tracker.join(mockWs({ id: 'u1' }), 'room', mockPlatform());
 		const refusal = Object.assign(new Error('NOPERM'), { command: { name: 'publish', args: ['secret'] } });
-		vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(refusal);
+		const publish = vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(refusal);
 		const error = await tracker.purgeUser(null, 'u1').catch(e => e);
 		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
 		expect(error.cause.command).toEqual({ name: 'publish' });
 		expect(breaker.failures).toBe(1);
 		expect(await tracker.list('room')).toEqual([]);
+		const retry = createPresence(client);
+		cleanup.push(retry);
+		expect(await retry.purgeUser(null, 'other')).toBe(0);
+		expect(await retry.purgeUser('other', 'u1')).toBe(0);
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(await retry.purgeUser(null, 'u1')).toBe(0);
+		expect(publish).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(publish.mock.calls[1][1])).toMatchObject({ event: 'leave', topic: 'room', payload: { key: 'u1', data: null } });
+		expect(await tracker.purgeUser(null, 'u1')).toBe(0);
+		expect(publish).toHaveBeenCalledTimes(2);
+		expect(await client.redis.hgetall(client.key('presence:pending:{room}'))).toEqual({});
+	});
+
+	it('keeps a newer refused leave when an earlier publish completes late', async () => {
+		const client = mockRedisClient('purge-ack:');
+		const tracker = createPresence(client);
+		cleanup.push(tracker);
+		const roster = client.key('presence:topic:{room}');
+		const sent = Promise.withResolvers(), release = Promise.withResolvers();
+		const publish = vi.spyOn(client.redis, 'publish')
+			.mockImplementationOnce(async () => { sent.resolve(); await release.promise; return 0; })
+			.mockRejectedValueOnce(new Error('refused'));
+		await client.redis.hset(roster, 'u1', '{}');
+		const first = tracker.purgeUser(null, 'u1');
+		try {
+			await sent.promise;
+			await client.redis.hset(roster, 'u1', '{}');
+			await expect(tracker.purgeUser(null, 'u1')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
+		} finally { release.resolve(); }
+		expect(await first).toBe(1);
+		expect(await tracker.purgeUser(null, 'u1')).toBe(0);
+		expect(publish).toHaveBeenCalledTimes(3);
 	});
 
 	it('throws ERASURE_INCOMPLETE with redacted cause when SCAN fails', async () => {

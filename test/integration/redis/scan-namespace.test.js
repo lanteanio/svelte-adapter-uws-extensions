@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createBackendClient, isClusterBackend, resetBackendKeys } from '../helpers/backend.js';
 import { ACTIVE_FIELD, generationKey } from '../../../src/redis/cursor/erase.js';
 import { createPresence } from '../../../src/redis/presence.js';
@@ -53,6 +53,36 @@ it('discovers and erases presence rows through both prefixes', async () => {
 		expect(await tracker.purgeUser(null, 'alice')).toBe(1);
 		expect(await tracker.list('room')).toEqual([]);
 	} finally { tracker.destroy(); }
+});
+
+it('keeps only an expiring receipt until another worker retries a failed leave', async () => {
+	const options = isClusterBackend() ? { keyPrefix: driver, scaleReads: 'slave' } : { keyPrefix: driver };
+	const worker = createBackendClient({ keyPrefix: app, options });
+	const original = createPresence(client), retry = createPresence(worker);
+	const pending = client.key('presence:pending:{withdraw}'), roster = client.key('presence:topic:{withdraw}');
+	const send = vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(new Error('refused'));
+	const resend = vi.spyOn(worker.redis, 'publish');
+	try {
+		await client.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
+		await expect(original.purgeUser(null, 'survivor')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
+		expect(await client.redis.hget(roster, 'survivor')).toBeNull();
+		const fields = await client.redis.hgetall(pending);
+		expect(Object.keys(fields)).toHaveLength(1);
+		expect(JSON.stringify(fields)).not.toContain('survivor');
+		const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, Object.keys(fields)[0]);
+		expect(ttl).toBeGreaterThan(0);
+		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
+		expect(resend).toHaveBeenCalledTimes(1);
+		expect(await client.redis.exists(pending)).toBe(0);
+		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
+		expect(resend).toHaveBeenCalledTimes(1);
+	} finally {
+		send.mockRestore();
+		resend.mockRestore();
+		original.destroy();
+		retry.destroy();
+		await worker.quit();
+	}
 });
 
 it('discovers a persisted cursor without local movement', async () => {

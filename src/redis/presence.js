@@ -23,7 +23,8 @@
  *   - `{prefix}presence:topic:{topic}` - hash, field=userKey, value=JSON{data,ts,fields?}
  *       One entry per unique user on the topic. Backs `list()` / `count()`.
  *   - `{prefix}presence:pending:{topic}` - hash, field=userKey, private identity generations
- *       and committed-identity fence. Per-user expiry, excluded from public roster reads.
+ *       and committed-identity fence. Expiring erasure receipts use a reserved field.
+ *       Neither is included in public roster reads.
  *   - `{prefix}presence:user:{topic}:{userKey}` - hash, field=instanceId (or `instanceId:seq` / `grace:<owner>` when `grace > 0`), value=membership token
  *       One entry per instance presenting, reserving or holding this user. Its live
  *       fields determine final-membership removal; first public identity commit determines JOIN.
@@ -48,6 +49,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence
  */
 
+import { createHash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import {
@@ -74,7 +76,7 @@ import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence');
-import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
+import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS, PREPARE_ERASURE_LEAVE, ACK_ERASURE_LEAVE } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
 import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
@@ -2065,8 +2067,9 @@ export function createPresence(client, options = {}) {
 		 * carries the userKey OUTSIDE the {topic} tag), and for each topic DELetes
 		 * the whole per-user hash (every instance's entry, not just this one) +
 		 * HDELs the topic-hash field + publishes a leave so subscribers drop the
-		 * roster entry. The two keys share the {topic} slot, so the DEL+HDEL is one
-		 * execMultiSlot round trip per topic.
+		 * roster entry. The private roster retains a retry receipt for the roster
+		 * lifetime if LEAVE fails. A retry of the announcement alone counts no
+		 * additional removals.
 		 *
 		 * Matches when the configured `keyField` makes the presence key equal the
 		 * userId (the default `id` case); a custom key that is not the userId is
@@ -2097,6 +2100,9 @@ export function createPresence(client, options = {}) {
 				throw new Error('redis presence: purgeUser user id must not contain NUL or glob metacharacters (* ? [ ] \\)');
 			}
 			const presenceKey = escapeSelectedKey(userId);
+			// Selected keys starting with __conn: are escaped. A generated
+			// connection key has a hexadecimal scope, so neither can collide.
+			const receipt = '__conn:erase:' + createHash('sha256').update(JSON.stringify([tenantId, userId])).digest('hex');
 			const prefix = client.key('presence:user:{');
 			const leasePrefix = client.key('presence:grace:{');
 			const pendingPrefix = client.key('presence:pending:{');
@@ -2135,8 +2141,10 @@ export function createPresence(client, options = {}) {
 							if (!topicInTenant(tenantId, topic)) continue;
 							const member = userHashKey(topic, presenceKey);
 							if (seen.has(member)) continue;
-							reads.push(probe ? [probe, 1, key, presenceKey] : ['hget', key, presenceKey]);
-							members.push(member);
+							for (const field of head === pendingPrefix ? [presenceKey, receipt] : [presenceKey]) {
+								reads.push(probe ? [probe, 1, key, field] : ['hget', key, field]);
+								members.push(member);
+							}
 						}
 						const replies = await execMultiSlot(redis, reads);
 						const error = firstCommandError(replies);
@@ -2157,19 +2165,25 @@ export function createPresence(client, options = {}) {
 				if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
 				const topic = k.slice(prefix.length, k.length - suffix.length);
 				if (!topicInTenant(tenantId, topic)) continue;
+				const pending = pendingHashKey(topic);
+				const nonce = Buffer.from(randomBytes(16)).toString('hex');
+				let removed;
 				try {
 					// A refused DEL or HDEL resolves as a per-command error; the user's
 					// data is still there, so the topic is not counted as erased.
-					await withBreaker(b, async () => {
+					removed = await withBreaker(b, async () => {
+						// Save the retry before deleting the last discoverable row.
+						await evalCached(redis, PREPARE_ERASURE_LEAVE, 1, pending, receipt, nonce, presenceTtlMs);
 						const replies = await execMultiSlot(redis, [
 							['del', userHashKey(topic, presenceKey)],
 							['del', leaseHashKey(topic, presenceKey)],
 							['hdel', topicHashKey(topic), presenceKey],
-							['hdel', pendingHashKey(topic), presenceKey]
+							['hdel', pending, presenceKey]
 						]);
 						const err = firstCommandError(replies);
 						if (err) throw err;
 						if (replies?.length !== 4) throw new Error('redis presence: missing erasure delete replies');
+						return replies.some(([, count]) => count > 0);
 					});
 				} catch (err) {
 					firstFailure ??= { cause: err };
@@ -2195,11 +2209,14 @@ export function createPresence(client, options = {}) {
 				if (wasHeld && !channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
 				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
 				// not per-user state - purging a user must leave it untouched.
-				n++;
+				if (removed) n++;
 				try {
 					const msg = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null });
 					if (!msg) throw new Error('redis presence: erasure leave exceeds maxEnvelopeBytes');
-					await withBreaker(b, () => redis.publish(eventChannel(topic), msg));
+					await withBreaker(b, async () => {
+						await redis.publish(eventChannel(topic), msg);
+						await evalCached(redis, ACK_ERASURE_LEAVE, 1, pending, receipt, nonce);
+					});
 				} catch (err) {
 					firstFailure ??= { cause: err };
 					if (err?.code === 'CIRCUIT_BROKEN') break;

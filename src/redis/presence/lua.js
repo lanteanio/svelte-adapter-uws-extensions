@@ -10,6 +10,18 @@
 
 import { LEASE_HELPERS } from './lease.js';
 
+// Keep only a nonce in the private roster until a purge's LEAVE succeeds.
+// An older publisher must not acknowledge a newer purge of the same member.
+export const PREPARE_ERASURE_LEAVE = `
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return redis.call('HPEXPIRE', KEYS[1], ARGV[3], 'FIELDS', 1, ARGV[1])
+`;
+
+export const ACK_ERASURE_LEAVE = `
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+return redis.call('HDEL', KEYS[1], ARGV[1])
+`;
+
 // Cold-path identity comparison ignores object insertion order. Durable fields
 // and timestamps deliberately do not participate in the legacy-writer fence.
 const IDENTITY_HELPERS = `
