@@ -12,6 +12,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createRateLimit, createRateLimitEmergency, createCompositeRateLimit } from '../../src/redis/ratelimit.js';
 import { createUpgradeBucket } from '../../src/redis/upgrade-bucket.js';
 import { _parseScale } from '../../src/redis/emergency-scale.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 function mockWs(userData = {}) {
 	return { getUserData: () => userData };
@@ -36,6 +37,24 @@ describe('ratelimit emergency scale', () => {
 	});
 
 	describe('operator surface', () => {
+		it('refreshes the emergency factor by elapsed time across wall-clock steps', async () => {
+			let wall = 1000000, elapsed = 0;
+			setRuntimeEnv({ clock: { now: () => wall, wallEpoch: () => wall, monotonic: () => elapsed } });
+			try {
+				const limiter = createRateLimit(client, { points: 10, interval: 60000, emergency: { refreshMs: 1000 } });
+				await limiter.emergency.set(0.5, { ttlMs: 0 });
+				await warmScale(limiter);
+				await limiter.emergency.set(0.2, { ttlMs: 0 });
+				wall += 10000;
+				await warmScale(limiter);
+				expect((await limiter.consume(mockWs({ ip: '4.4.4.4' }))).remaining).toBe(4);
+				wall -= 20000;
+				elapsed += 1001;
+				await warmScale(limiter);
+				expect((await limiter.consume(mockWs({ ip: '4.4.4.5' }))).remaining).toBe(1);
+			} finally { resetRuntimeEnv(); }
+		});
+
 		it('treats a bucket named emergency as an ordinary bucket', async () => {
 			const limiter = createRateLimit(client, { points: 10, interval: 60000, keyBy: () => 'emergency' });
 			await limiter.emergency.set(0.5);

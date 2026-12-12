@@ -147,6 +147,22 @@ describe('composite ratelimit peek', () => {
 	});
 
 	describe('floor peek while the store is down', () => {
+		it('holds the account limit across wall-clock jumps until the interval elapses', async () => {
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { now: () => wallMs, wallEpoch: () => wallMs, monotonic: () => elapsed } });
+			const composite = createCompositeRateLimit(client, { dimensions: DIMS, localFloorOnStorageFailure: true });
+			vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('down'));
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const ws = mockWs({ user: 'erin', ip: '4.4.4.4' });
+			expect((await composite.consume(ws, 2)).allowed).toBe(true);
+			wallMs += 120000;
+			expect((await composite.peek(ws)).tripped).toBe('account');
+			expect((await composite.consume(ws)).tripped).toBe('account');
+			wallMs -= 240000;
+			elapsed += 60001;
+			expect((await composite.consume(ws)).allowed).toBe(true);
+		});
+
 		it('decides read-only on the in-process floor without mutating it', async () => {
 			const composite = createCompositeRateLimit(client, { dimensions: DIMS, localFloorOnStorageFailure: true });
 			vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('down'));

@@ -401,9 +401,8 @@ export function createPresence(client, options = {}) {
 				// hold the leave storm while the users behind a correlated
 				// mass drop reconnect on new sockets. The activation test is
 				// per-tick simultaneity - a slow trickle of individual deaths
-				// never reads as a network event. Hold timing runs on the
-				// wall clock (the operator-facing axis the hold window is
-				// specified in), not the tick-latency monotonic read.
+				// never reads as a network event. Measure holds on the monotonic
+				// clock and expose their start to operators as an epoch time.
 				const heldNow = monotonicNow();
 				if (!spActive
 					&& total >= selfPreservation.minPopulation

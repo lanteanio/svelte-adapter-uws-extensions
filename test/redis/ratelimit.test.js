@@ -838,6 +838,21 @@ describe('redis ratelimit', () => {
 			expect((await lim.consume(mockWs({ ip: '1.1.1.1' }))).allowed).toBe(false);
 		});
 
+		it.each(['window', 'sliding', 'gcra'])('refills the %s floor on elapsed time across wall-clock steps', async refill => {
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { now: () => wallMs, wallEpoch: () => wallMs, monotonic: () => elapsed } });
+			const lim = createRateLimit(downClient(), { points: 1, interval: 1000, refill, localFloorOnStorageFailure: true });
+			const ws = mockWs({ ip: '1.2.3.4' });
+			expect((await lim.consume(ws)).allowed).toBe(true);
+			wallMs += 60000;
+			expect((await lim.peek(ws)).allowed).toBe(false);
+			expect((await lim.consume(ws)).allowed).toBe(false);
+			wallMs -= 120000;
+			elapsed += 2001;
+			expect((await lim.peek(ws)).allowed).toBe(true);
+			expect((await lim.consume(ws)).allowed).toBe(true);
+		});
+
 		it('refills the floor bucket after the interval', async () => {
 			const lim = createRateLimit(downClient(), { points: 1, interval: 60000, localFloorOnStorageFailure: true });
 			const ws = mockWs({ ip: '1.2.3.4' });

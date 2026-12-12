@@ -59,6 +59,17 @@ describe('redis dead-letter store', () => {
 		});
 	});
 
+	it('bounds HMGET width while looking for the newest matching failures', async () => {
+		await seedPurgeRecords(client, store, 351);
+		const reads = vi.spyOn(client.redis, 'hmget');
+		expect(await store.list({ limit: 10 })).toHaveLength(10);
+		expect(reads).toHaveBeenCalledOnce();
+		expect(reads.mock.calls[0].length - 1).toBe(10);
+		expect(await store.list({ limit: 10, topic: 'absent' })).toEqual([]);
+		expect(reads.mock.calls.length).toBeGreaterThan(2);
+		for (const [, ...ids] of reads.mock.calls) expect(ids.length).toBeLessThanOrEqual(100);
+	});
+
 	it('adds and retrieves a record (id merged in, data preserved)', async () => {
 		const id = await store.add(rec({ data: { n: 7 } }));
 		expect(typeof id).toBe('string');

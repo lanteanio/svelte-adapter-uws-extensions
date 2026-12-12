@@ -95,6 +95,22 @@ describe('presence self-preservation guard', () => {
 	});
 
 	describe('mass-disconnect hold', () => {
+		it('times the hold independently of the wall-clock start shown to operators', async () => {
+			let wall = 1000000;
+			setRuntimeEnv({ clock: { now: () => wall, wallEpoch: () => wall, monotonic: () => performance.now() } });
+			const p = makePresence({ selfPreservation: { holdMaxMs: 3000 } });
+			const sockets = await joinMany(p, 10);
+			for (const ws of sockets.slice(0, 5)) ws.close();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(p.selfPreservation()).toMatchObject({ held: 5, since: wall });
+			wall += 10000;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(p.selfPreservation().held).toBe(5);
+			wall -= 20000;
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(p.selfPreservation()).toMatchObject({ active: false, held: 0 });
+		});
+
 		it('holds a correlated mass death: no leaves, roster intact, guard active', async () => {
 			const p = makePresence({ selfPreservation: { threshold: 0.15, minPopulation: 8, holdMaxMs: 5000 } });
 			const sockets = await joinMany(p, 10);
