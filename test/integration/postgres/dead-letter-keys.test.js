@@ -9,7 +9,13 @@ const record = (over = {}) => ({ webhookId: 'hook', topic: 'room', event: 'event
 
 describe('postgres dead-letter capture keys', () => {
 	let client, other, stores = [];
-	const open = (options = {}, on = client) => { const store = createDeadLetter(on, { table, cleanupInterval: 0, ...options }); stores.push(store); return store; };
+	async function open(options = {}, on = client) {
+		const store = createDeadLetter(on, { table, cleanupInterval: 0, ...options });
+		stores.push(store);
+		// Prepare the fresh schema outside each capture's five-second deadline.
+		await store.ready();
+		return store;
+	}
 	const column = async (id, name) => (await client.query(`SELECT ${name} FROM ${table} WHERE ${table}_id = $1`, [id])).rows[0]?.[name];
 	beforeAll(() => {
 		client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
@@ -25,8 +31,7 @@ describe('postgres dead-letter capture keys', () => {
 	afterAll(async () => { await client.end(); await other.end(); });
 
 	it('stores one row for concurrent identical keyed captures from two pools', async () => {
-		const a = open(), b = open({}, other);
-		await a.ready();
+		const a = await open(), b = await open({}, other);
 		const ids = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? a : b).add(record({ key: 'k1', data: { author: 'u1', n: i } }))));
 		expect(new Set(ids).size).toBe(1);
 		expect(await a.count()).toBe(1);
@@ -54,9 +59,8 @@ describe('postgres dead-letter capture keys', () => {
 				};
 			}
 		});
-		const a = open({ ttlMs: 1000 }, withoutCleanup(client));
-		const b = open({ ttlMs: 1000 }, withoutCleanup(other));
-		await a.ready();
+		const a = await open({ ttlMs: 1000 }, withoutCleanup(client));
+		const b = await open({ ttlMs: 1000 }, withoutCleanup(other));
 		await client.query(`CREATE FUNCTION svti_dlq_pause_keyed() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.data->>'author' = 'slow' THEN
@@ -101,7 +105,7 @@ describe('postgres dead-letter capture keys', () => {
 	});
 
 	it('keeps keys apart by webhook and tenant, and returns the receipt without comparing content', async () => {
-		const store = open();
+		const store = await open();
 		const ids = new Set();
 		for (const over of [{}, { webhookId: 'other' }, { topic: '@t/a/room' }, { topic: '@t/~/room' }, { topic: '@t//room' }]) ids.add(await store.add(record({ key: 'shared', ...over })));
 		expect(ids.size).toBe(5);
@@ -111,7 +115,7 @@ describe('postgres dead-letter capture keys', () => {
 	});
 
 	it('keeps keys with NUL and lone surrogates exact', async () => {
-		const store = open();
+		const store = await open();
 		const keys = ['a\u0000b', 'a\ud800', 'a\ufffd', 'a\udc00'];
 		const ids = [];
 		for (const key of keys) ids.push(await store.add(record({ key })));
@@ -123,7 +127,7 @@ describe('postgres dead-letter capture keys', () => {
 	});
 
 	it('releases a key with its record on remove, purge, expiry and eviction', async () => {
-		const store = open({ forgetUserId: byAuthor, max: 2, ttlMs: 60000 });
+		const store = await open({ forgetUserId: byAuthor, max: 2, ttlMs: 60000 });
 		const removed = await store.add(record({ key: 'k1' }));
 		expect(await store.remove(removed)).toBe(true);
 		const replacement = await store.add(record({ key: 'k1' }));
@@ -134,14 +138,18 @@ describe('postgres dead-letter capture keys', () => {
 		const old = await store.add(record({ key: 'k2', data: { author: 'u2' } }));
 		await client.query(`UPDATE ${table} SET failed_at = failed_at - 3600000 WHERE ${table}_id = $1`, [old]);
 		expect(await store.add(record({ key: 'k2', data: { author: 'u2' } }))).not.toBe(old);
-		for (const key of ['k3', 'k4', 'k5']) await store.add(record({ key, data: { author: 'u2' } }));
-		expect(await store.count()).toBeLessThanOrEqual(2);
+		const newest = [];
+		for (const key of ['k3', 'k4', 'k5']) newest.push(await store.add(record({ key, data: { author: 'u2' } })));
+		// When a bounded pass runs out of time, its queued pass finishes the
+		// eviction even with periodic cleanup disabled.
+		await expect.poll(() => store.count(), { timeout: 5000 }).toBe(2);
+		expect((await store.list()).map(row => row.id).sort()).toEqual(newest.slice(-2).sort());
 		const holders = (await client.query(`SELECT count(*)::int AS n FROM ${table} WHERE capture_hash IS NOT NULL`)).rows[0].n;
 		expect(holders).toBe(await store.count());
 	});
 
 	it('drops a capture of an erased user before the receipt another user holds for the same key', async () => {
-		const store = open({ forgetUserId: byAuthor });
+		const store = await open({ forgetUserId: byAuthor });
 		const keeper = await store.add(record({ key: 'shared', data: { author: 'keeper' } }));
 		const startedAt = monotonicNow();
 		await store.purgeUser(null, 'u1');
@@ -150,7 +158,7 @@ describe('postgres dead-letter capture keys', () => {
 	});
 
 	it('writes the byte length of the data JSON with every new row', async () => {
-		const store = open();
+		const store = await open();
 		const cases = [[{ text: '\u00e9' }, 13], [null, 4], [undefined, 4], [() => {}, 4], [{ toJSON() {} }, 4]];
 		for (const [data, bytes] of cases) {
 			const id = await store.add(record({ data, key: null }));

@@ -22,6 +22,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 	afterAll(async () => { await client.end(); });
 	it('keeps every prototype-named topic in its durable summary', async () => {
 		store = createDeadLetter(client, { table, cleanupInterval: 0 });
+		await store.ready();
 		for (const topic of ['__proto__', '__proto__', 'constructor', 'prototype', 'safe']) {
 			await store.add(record({ topic }));
 		}
@@ -43,6 +44,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 	it.each(['size', 'ttl', 'breaker'])('returns the durable receipt when %s housekeeping fails', async phase => {
 		breaker = phase === 'breaker' ? createCircuitBreaker({ failureThreshold: 1 }) : undefined;
 		store = createDeadLetter(client, { table, max: 1, ttlMs: 60000, cleanupInterval: 0, breaker });
+		await store.ready();
 		await store.add(record());
 		await client.query(`TRUNCATE ${table}`);
 		// One stored record puts the capture over the cap, so the size trim deletes.
@@ -66,6 +68,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 	});
 	it('refuses expired captures without discarding a live keyed receipt', async () => {
 		store = createDeadLetter(client, { table, ttlMs: 60000, cleanupInterval: 0 });
+		await store.ready();
 		const expiredAt = Date.now() - 120000;
 		expect(await store.add(record({ failedAt: expiredAt }))).toBeNull();
 		expect(await store.add(record({ key: 'expired', failedAt: expiredAt }))).toBeNull();
@@ -76,6 +79,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 	});
 	it('rejects an insert that PostgreSQL refuses without returning a capture receipt', async () => {
 		store = createDeadLetter(client, { table, cleanupInterval: 0 });
+		await store.ready();
 		await expect(store.add({ ...record(), topic: null })).rejects.toMatchObject({ code: '23502' });
 		expect((await client.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n).toBe(0);
 	});
@@ -102,6 +106,7 @@ describe('dead-letter capture survives database housekeeping errors', () => {
 		const valid = { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', tracestate: 'vendor=1' };
 		const other = { traceparent: '00-11111111111111111111111111111111-2222222222222222-01' };
 		store = createDeadLetter(client, { table, cleanupInterval: 0 });
+		await store.ready();
 		const id1 = await store.add(record({ key: 'k1', traceContext: valid }));
 		expect(await store.add(record({ key: 'k1', traceContext: other }))).toBe(id1);
 		const id2 = await store.add(record({ traceContext: other }));
