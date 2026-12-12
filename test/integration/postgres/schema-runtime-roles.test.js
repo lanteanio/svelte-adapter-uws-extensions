@@ -7,12 +7,19 @@ import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
 import { createAlarmStore } from '../../../src/postgres/alarm-store.js';
 import { createDeadLetter } from '../../../src/postgres/dead-letter.js';
+import { createForgetJobStore, createForgetClusterStore } from '../../../src/postgres/forget-jobs.js';
+import { createAggregateGenerationStore } from '../../../src/postgres/aggregate-generations.js';
 import { getRuntimeEnv, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 
 let admin, deployment, runtime, schema, owner, role;
 const stores = [];
-const definitions = ['replay', 'jobs', 'tasks', 'idempotency', 'alarm-store', 'dead-letter'];
-const tables = ['svti_replay', 'svti_replay_seq', 'svti_jobs', 'svti_tasks', 'svti_tasks_receipts', 'svti_tasks_pending', 'svti_idempotency', 'svti_alarms', 'svti_dead_letter', 'svti_dead_letter_purges', 'svti_dead_letter_scopes', 'svti_dead_letter_pages', 'svti_alarms_generations', 'svti_alarms_executions', 'svti_alarms_counts', 'svti_jobs_sampler', 'svti_tasks_sampler', 'svti_dead_letter_sampler'];
+const definitions = ['replay', 'jobs', 'tasks', 'idempotency', 'alarm-store', 'dead-letter', 'forget-jobs', 'forget-cluster', 'aggregate-generations'];
+const tables = [
+	'svti_replay', 'svti_replay_seq', 'svti_jobs', 'svti_jobs_sampler', 'svti_forget_jobs',
+	'svti_tasks', 'svti_tasks_receipts', 'svti_tasks_pending', 'svti_tasks_sampler', 'svti_idempotency',
+	'svti_dead_letter', 'svti_dead_letter_purges', 'svti_dead_letter_scopes', 'svti_dead_letter_sampler',
+	'svti_alarms', 'svti_alarms_generations', 'svti_alarms_executions', 'svti_alarms_counts'
+];
 const connect = (name, options = {}) => {
 	const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
 	if (name) { url.username = name; url.password = 'schema-role-fixture'; }
@@ -28,8 +35,9 @@ beforeEach(async () => {
 	for (const store of definitions) await migrate(deployment, { store });
 	await deployment.query(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
 	await deployment.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(', ')} TO ${role}`);
-	await deployment.query(`GRANT SELECT, INSERT, UPDATE ON svti_alarms_floors TO ${role}`);
-	await deployment.query(`GRANT SELECT ON svti_schema_migrations TO ${role}`);
+	await deployment.query(`GRANT SELECT, INSERT, UPDATE ON svti_alarms_floors, svti_forget_cluster,
+		svti_forget_cluster_requests, svti_aggregate_generations, svti_aggregate_generations_marks TO ${role}`);
+	await deployment.query(`GRANT SELECT ON svti_schema_migrations, svti_dead_letter_pages TO ${role}`);
 	await deployment.query(`GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${schema} TO ${role}`);
 	runtime = connect(role, { options: `-c search_path=${schema}` });
 });
@@ -51,7 +59,15 @@ it.each([['replay', 'svti_replay'], ['dead-letter', 'svti_dead_letter']])('rejec
 	await validateSchema(runtime, { store });
 });
 
-it('runs all six stores and maintenance using a real non-owner login with only declared grants', async () => {
+it('requires access to the cluster request sequence even with both table grants', async () => {
+	await deployment.query(`REVOKE USAGE ON SEQUENCE svti_forget_cluster_requests_sequence_seq FROM ${role}`);
+	const options = { store: 'forget-cluster' };
+	await expect(validateSchema(runtime, options)).rejects.toThrow('missing sequence privilege for svti_forget_cluster_requests.sequence');
+	await deployment.query(`GRANT UPDATE ON SEQUENCE svti_forget_cluster_requests_sequence_seq TO ${role}`);
+	await validateSchema(runtime, options);
+});
+
+it('runs stores and maintenance using a real non-owner login with only declared grants', async () => {
 	const timers = new Map(), intervals = new Map();
 	const native = getRuntimeEnv().timers;
 	setRuntimeEnv({ rng: { float: () => 1 }, timers: {
@@ -70,12 +86,27 @@ it('runs all six stores and maintenance using a real non-owner login with only d
 	const idempotencyCleanup = timers.get(1012);
 	const alarms = createAlarmStore(runtime, { autoMigrate: false });
 	const deadLetter = createDeadLetter(runtime, { autoMigrate: false, cleanupInterval: 0, max: 2, ttlMs: 60000 });
-	stores.push(replay, jobs, tasks, idempotency, alarms, deadLetter);
+	const forget = createForgetJobStore(runtime, { autoMigrate: false });
+	const cluster = createForgetClusterStore(runtime, { autoMigrate: false, namespace: 'main', workers: ['east', 'west'] });
+	const generations = createAggregateGenerationStore(runtime, { autoMigrate: false, namespace: 'main' });
+	stores.push(replay, jobs, tasks, idempotency, alarms, deadLetter, forget, cluster, generations);
 	await postgresReadiness(runtime, stores);
+	await postgresReadiness(runtime, stores, { recheck: true });
 	const identity = (await runtime.query('SELECT current_user AS name, session_user AS login, has_schema_privilege($1, $2) AS ddl', [schema, 'CREATE'])).rows[0];
 	expect(identity).toEqual({ name: role, login: role, ddl: false });
 	await expect(runtime.query('CREATE TABLE forbidden (id int)')).rejects.toMatchObject({ code: '42501' });
 	await expect(runtime.query('UPDATE svti_schema_migrations SET checksum = checksum')).rejects.toMatchObject({ code: '42501' });
+
+	const run = { userId: 'member', tenantId: null, cascade: true };
+	const id = randomUUID(), runId = randomUUID();
+	await forget.begin({ ...run, id, runId, userIdHash: 'hash', shared: ['store'], leaseMs: 60000 });
+	expect(await forget.get({ id })).toMatchObject({ id, status: 'pending' });
+	await cluster.join('east', runId);
+	const request = { id, origin: 'east', shared: ['store'], run };
+	await cluster.begin('east', runId, request);
+	expect(await cluster.pending('east', runId, 1)).toEqual([request]);
+	const token = await generations.issueErasure();
+	expect(await generations.advanceGeneration('room', token)).toEqual(token);
 
 	const platform = { publish() {} };
 	await replay.publish(platform, 'room', 'event', { kept: true });

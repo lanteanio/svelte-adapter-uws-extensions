@@ -192,6 +192,9 @@ server for every store.
 | Tasks | Adds nullable trace columns, `user_id` and user index, the identity stamp, the `<table>_receipts` table for `enqueueOnce()` receipts, and `<table>_pending` with statement triggers and the deferred release trigger for atomic queue limits under concurrent claims. | Starts at construction. | Await `runner.ready()` before producers and handlers. |
 | Dead letter | New PostgreSQL store in this release series. | First store operation or `ready()`. | Await `store.ready()`. |
 | Alarms | New PostgreSQL store in this release series. | Starts at construction. | Await `store.ready()` before scheduling. |
+| Erasure jobs | Stores durable erasure intents and progress. | First store operation or `ready()`. | Await `store.ready()`. |
+| Cluster erasure | Stores worker ownership, pending requests and receipts. | First store operation or `ready()`. | Await `store.ready()` before [starting workers](extensions/erasure.md#confirm-erasure-on-every-worker). |
+| Aggregate generations | Stores the shared erasure counter and per-topic marks. | First store operation or `ready()`. | Await `store.ready()`. |
 
 Every durable store exposes `ready()` and `status()`. With automatic migration
 enabled, readiness migrates and validates the schema. With `autoMigrate: false`,
@@ -254,8 +257,13 @@ const jobs = createJobQueue(runtime, { autoMigrate: false });
 await postgresReadiness(runtime, [jobs]);
 ```
 
-`store` is one of `replay`, `idempotency`, `jobs`, `tasks`, `forget-jobs`, `aggregate-generations`, `dead-letter` or
-`alarm-store`; `table` defaults to the documented store table. Keep the same
+Choose a `store` from `replay`, `idempotency`, `jobs`, `tasks`, `forget-jobs`,
+`forget-cluster`, `aggregate-generations`, `dead-letter` or `alarm-store`.
+The `postgres/forget-jobs` import provides both erasure stores. Migrate
+`forget-jobs` for `createForgetJobStore` and `forget-cluster` for
+`createForgetClusterStore`.
+
+`table` defaults to the documented store table. Keep the same
 table names and `search_path` in deployment and runtime. Grant the runtime role
 schema USAGE and required table DML, plus USAGE or UPDATE on serial sequences;
 grant SELECT on an existing migration ledger, without DDL ownership. Use a direct/session-pooled
@@ -277,6 +285,7 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Jobs `svti_jobs` and sampler `svti_jobs_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Aggregate counters `svti_aggregate_generations` and marks `svti_aggregate_generations_marks` | SELECT, INSERT, UPDATE |
 | Erasure intents `svti_forget_jobs` | SELECT, INSERT, UPDATE, DELETE |
+| Cluster worker ownership `svti_forget_cluster` and requests `svti_forget_cluster_requests` | SELECT, INSERT, UPDATE |
 | Tasks `svti_tasks`, enqueue receipts `svti_tasks_receipts`, capacity counters `svti_tasks_pending` and sampler `svti_tasks_sampler` | SELECT, INSERT, UPDATE, DELETE |
 | Idempotency `svti_idempotency` | SELECT, INSERT, UPDATE, DELETE |
 | Dead letters `svti_dead_letter`, erasure fences `svti_dead_letter_purges`, scope counts `svti_dead_letter_scopes` and sampler `svti_dead_letter_sampler` | SELECT, INSERT, UPDATE, DELETE |
@@ -287,8 +296,11 @@ start stores with `autoMigrate: false`. Readiness requires these privileges:
 | Alarm executions `svti_alarms_executions` | SELECT, INSERT, UPDATE, DELETE |
 | Migration ledger `svti_schema_migrations` | SELECT |
 
-Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs, erasure intents and
-dead letters. Substitute configured names and grant only the stores in use.
+Grant `USAGE` (or `UPDATE`) on the owned serial sequences for replay, jobs,
+erasure intents, cluster requests and dead letters. For `forget-cluster`, the
+sequence belongs to `svti_forget_cluster_requests.sequence`. Keep both tables
+and the sequence logged, with an ascending sequence, `NO CYCLE` and `CACHE 1`.
+Substitute configured names and grant only the stores in use.
 Readiness checks the sampler privileges even when metrics are disabled.
 
 Replay and dead-letter cleanup select rows with `FOR UPDATE SKIP LOCKED`, so
