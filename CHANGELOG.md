@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The testing example flushes queued presence changes and checks the joined member in the published `diff`.
 - `PgClientOptions` requires a connection string, an existing pool or both in TypeScript, matching `createPgClient` at runtime.
 - `attachClockFence` rejects a Redis clock-skew sampler created without fencing enabled.
 - Redis lock acquisition timeouts show whole milliseconds in the message and preserve full precision in `waitedMs`.

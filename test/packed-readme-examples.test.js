@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { inventoryMarkdown } from '../scripts/check-doc-code.js';
+import { analyzeModule, inventoryMarkdown } from '../scripts/check-doc-code.js';
 import { npmCli } from './helpers/npm-cli.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -55,6 +55,19 @@ describe('packed README examples', () => {
 		for (const path of dependencyLinks) unlinkSync(path);
 		if (temp) rmSync(temp, { recursive: true, force: true });
 	});
+
+	it('runs the documented Vitest examples against the packed package', () => {
+		const examples = inventoryMarkdown(readme).filter(block =>
+			['js', 'ts'].includes(block.language) && analyzeModule(block).imports?.includes('vitest')
+		);
+		if (!examples.length) return;
+		for (const { line, language, content } of examples) {
+			writeFileSync(join(consumer, `readme-${line}.test.${language}`), content);
+		}
+		execFileSync(process.execPath, [join(root, 'node_modules/vitest/vitest.mjs'), 'run', '--no-cache'], {
+			cwd: consumer, encoding: 'utf8', timeout: 60_000, windowsHide: true
+		});
+	}, 90_000);
 
 	it('executes every packed-runtime fence using the packed public exports', () => {
 		expect(executed.length).toBeGreaterThan(0);

@@ -4722,13 +4722,19 @@ describe('presence', () => {
     const ws = mockWs({ id: 'user-1', name: 'Alice' });
     const platform = mockPlatform({ sockets: [ws] });
     const presence = createPresence(client, { key: 'id' });
-    await presence.join(ws, 'room:lobby', platform);
+    try {
+      await presence.join(ws, 'room:lobby', platform);
+      presence.flushDiffs();
 
-    expect(await presence.count('room:lobby')).toBe(1);
-    expect(platform.subscribers('__presence:room:lobby')).toBe(1);
-    expect(platform.published.some(p => p.event === 'join')).toBe(true);
-
-    presence.destroy();
+      expect(await presence.count('room:lobby')).toBe(1);
+      expect(platform.subscribers('__presence:room:lobby')).toBe(1);
+      const diff = platform.published.find(
+        p => p.topic === '__presence:room:lobby' && p.event === 'diff'
+      );
+      expect(diff.data.joins['user-1']).toMatchObject({ id: 'user-1' });
+    } finally {
+      presence.destroy();
+    }
   });
 });
 
