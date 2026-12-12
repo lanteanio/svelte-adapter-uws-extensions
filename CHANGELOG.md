@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A destroyed Redis connection registry rejects new requests and sends with `REGISTRY_DESTROYED` before looking up or contacting a target.
 - The order handler acquires and commits a slot, reports pending retries, reuses cached replies and aborts on failure.
 - The tenant setup examples pass the required socket identity function to `createConnectionRegistry`.
 - The presence subscription example reads the authenticated identity with `ws.getUserData()` and denies guests.

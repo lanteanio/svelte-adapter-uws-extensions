@@ -697,6 +697,10 @@ export function createConnectionRegistry(client, options) {
 	let heartbeatTimer = null;
 	let destroyed = false;
 
+	function requireActive() {
+		if (destroyed) throw operationError('REGISTRY_DESTROYED', 'registry: destroyed');
+	}
+
 	function tryGuardBreaker() {
 		try { return guardBreaker(breaker); } catch { return null; }
 	}
@@ -1062,7 +1066,7 @@ export function createConnectionRegistry(client, options) {
 	async function requireSubscriber() {
 		const ready = startSubscriber(activePlatform);
 		if (ready) return ready;
-		if (destroyed) throw operationError('REGISTRY_DESTROYED', 'registry: destroyed');
+		requireActive();
 		// Only the retry backoff returns no attempt, and it is set together
 		// with the refusal that started it.
 		throw lastSubscribeError;
@@ -1535,6 +1539,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function request(target, event, data, opts = {}) {
+		requireActive();
 		const identity = qualified ? targetIdentity(target, 'registry.request') : null;
 		if (!qualified && (typeof target !== 'string' || target.length === 0)) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_TARGET));
@@ -1546,6 +1551,7 @@ export function createConnectionRegistry(client, options) {
 		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
 		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		requireActive();
 		if (!entry) {
 			mRequests?.inc({ result: 'offline' });
 			throw operationError('REGISTRY_TARGET_OFFLINE', extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_OFFLINE));
@@ -1572,6 +1578,7 @@ export function createConnectionRegistry(client, options) {
 
 		// Cross-instance: publish request, wait for reply on own push channel.
 		await requireSubscriber();
+		requireActive();
 
 		// Per-instance cap on in-flight requests. Mirrors adapter's
 		// `WS_PENDING_REQUESTS` shape, scaled per-instance: a leaking
@@ -1653,6 +1660,7 @@ export function createConnectionRegistry(client, options) {
 	 * @param {{ timeoutMs?: number }} [opts]
 	 */
 	async function requestSession(target, event, data, opts = {}) {
+		requireActive();
 		if (typeof target !== 'string' || target.length === 0) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_TARGET));
 		}
@@ -1663,6 +1671,7 @@ export function createConnectionRegistry(client, options) {
 		validateRequestTimeout('registry: timeoutMs', timeoutMs);
 
 		const entry = await lookupSession(target);
+		requireActive();
 		if (!entry) {
 			mRequests?.inc({ result: 'offline' });
 			throw operationError('REGISTRY_TARGET_OFFLINE', extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_OFFLINE));
@@ -1689,6 +1698,7 @@ export function createConnectionRegistry(client, options) {
 
 		// Cross-instance: publish the request, await the reply on our push channel.
 		await requireSubscriber();
+		requireActive();
 		if (pending.size >= MAX_REGISTRY_PENDING_REQUESTS) {
 			mRequests?.inc({ result: 'error' });
 			throw operationError('REGISTRY_PENDING_LIMIT', extensionsError(
@@ -1738,6 +1748,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function sendCoalesced(target, message) {
+		requireActive();
 		const identity = qualified ? targetIdentity(target, 'registry.sendCoalesced') : null;
 		if (!qualified && (typeof target !== 'string' || target.length === 0)) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SEND_COALESCED_TARGET));
@@ -1751,6 +1762,7 @@ export function createConnectionRegistry(client, options) {
 		const { key, topic, event, data } = message;
 
 		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		requireActive();
 		if (!entry) {
 			mCoalesced?.inc({ result: 'offline' });
 			return;
@@ -1798,6 +1810,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function send(target, topic, event, data) {
+		requireActive();
 		const identity = qualified ? targetIdentity(target, 'registry.send') : null;
 		if (!qualified && (typeof target !== 'string' || target.length === 0)) {
 			throw new Error(extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SEND_TARGET));
@@ -1810,6 +1823,7 @@ export function createConnectionRegistry(client, options) {
 		}
 
 		const entry = await lookupUser(identity ? identityKey(identity) : target);
+		requireActive();
 		if (!entry) {
 			mSends?.inc({ result: 'offline' });
 			return;
@@ -1893,6 +1907,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function sendTo(criteria, topic, event, data) {
+		requireActive();
 		if (!criteria || typeof criteria !== 'object') {
 			throw new Error('registry.sendTo: criteria must be a non-empty object');
 		}

@@ -331,7 +331,10 @@ export interface ConnectionRegistry<Target = string> {
 		close(ws: any, ctx: { platform: Platform }): Promise<void>;
 	};
 
-	/** Stop the heartbeat timer and Redis subscriber. */
+	/**
+	 * Stop the heartbeat timer and Redis subscriber. Once shutdown starts,
+	 * new requests and sends reject with `REGISTRY_DESTROYED`.
+	 */
 	destroy(): Promise<void>;
 }
 

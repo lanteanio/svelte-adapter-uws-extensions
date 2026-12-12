@@ -1210,7 +1210,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 | `size()` | Count of users registered to THIS instance (local view, scrape-time). |
 | `instanceId` | Stable id for this instance, also the name of its push channel. |
 | `hooks.open` / `hooks.close` | Wire as ready-made WebSocket hooks. |
-| `destroy()` | Stop the heartbeat timer and Redis subscriber. |
+| `destroy()` | Stop the heartbeat timer and Redis subscriber. Once shutdown starts, `request`, `requestSession`, `send`, `sendCoalesced` and `sendTo` reject new calls with `REGISTRY_DESTROYED`. |
 
 <a id="registry-targeted-sends"></a>
 

@@ -927,6 +927,66 @@ describe('redis connection registry', () => {
 	});
 
 	describe('destroy', () => {
+		it('refuses routing without Redis access regardless of where a target lives', async () => {
+			const owner = createConnectionRegistry(client, { identify: () => 'remote', sessionIdentify: () => 'remote' });
+			try {
+				await owner.hooks.open(wsWithSession({}, 'r'), { platform });
+				await registry.hooks.open(wsWithSession({ userId: 'local' }, 'l'), { platform: mockPlatform() });
+				await registry.send('remote', 'room', 'ping');
+				await new Promise(resolve => setImmediate(resolve));
+				expect(platform.sent).toHaveLength(1);
+				await registry.destroy();
+				const lookup = vi.spyOn(client.redis, 'hgetall');
+				const publish = vi.spyOn(client.redis, 'publish');
+				const error = { code: 'REGISTRY_DESTROYED' };
+				for (const target of ['missing', 'local', 'remote']) {
+					await expect(registry.request(target, 'ping')).rejects.toMatchObject(error);
+					await expect(registry.requestSession(target, 'ping')).rejects.toMatchObject(error);
+					await expect(registry.send(target, 'room', 'ping')).rejects.toMatchObject(error);
+					await expect(registry.sendCoalesced(target, { key: 'k', topic: 'room', event: 'ping' })).rejects.toMatchObject(error);
+				}
+				await expect(registry.sendTo({ role: 'reader' }, 'room', 'ping')).rejects.toMatchObject(error);
+				expect(lookup).not.toHaveBeenCalled();
+				expect(publish).not.toHaveBeenCalled();
+				expect(platform.sent).toHaveLength(1);
+			} finally { await owner.destroy(); }
+		});
+
+		it('does not publish when shutdown starts during a lookup', async () => {
+			const publish = vi.spyOn(client.redis, 'publish');
+			let release;
+			const result = new Promise(resolve => { release = resolve; });
+			vi.spyOn(client.redis, 'hgetall').mockReturnValue(result);
+			const sends = [
+				registry.request('user', 'ping'),
+				registry.requestSession('session', 'ping'),
+				registry.send('user', 'room', 'ping'),
+				registry.sendCoalesced('user', { key: 'k', topic: 'room', event: 'ping' })
+			];
+			await registry.destroy();
+			release({ instanceId: 'remote', sessionId: 'r' });
+			for (const outcome of await Promise.allSettled(sends)) {
+				expect(outcome).toMatchObject({ status: 'rejected', reason: { code: 'REGISTRY_DESTROYED' } });
+			}
+			expect(publish).not.toHaveBeenCalled();
+		});
+
+		it('does not register or publish a request once its reply subscriber has shut down', async () => {
+			await client.redis.hset(client.key('conns:remote'), 'instanceId', 'peer', 'sessionId', 'remote');
+			const sub = client.redis.duplicate();
+			vi.spyOn(client.redis, 'duplicate').mockReturnValue(sub);
+			const publish = vi.spyOn(client.redis, 'publish');
+			let release;
+			const ready = new Promise(resolve => { release = resolve; });
+			const subscribe = vi.spyOn(sub, 'subscribe').mockReturnValue(ready);
+			const request = registry.request('remote', 'ping', null, { timeoutMs: 100 });
+			await vi.waitFor(() => expect(subscribe).toHaveBeenCalled());
+			await registry.destroy();
+			release();
+			await expect(request).rejects.toMatchObject({ code: 'REGISTRY_DESTROYED' });
+			expect(publish).not.toHaveBeenCalled();
+		});
+
 		it('rejects all in-flight requests', async () => {
 			const local = createConnectionRegistry(client, {
 				identify: (ws) => ws.getUserData()?.userId,
