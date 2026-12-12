@@ -167,9 +167,12 @@ export function registryIdentityContract(getClient) {
 			await getClient().redis.hset(getClient().key('identity:v1:conns:not-an-identity'), 'instanceId', owner.instanceId, 'sessionId', 's-z', 'ts', '1', 'attr:role', 'admin');
 			const late = make({ attributes: () => ({}) });
 			await late.hooks.open(socket({ tenantId: 'tz', userId: 'x' }, 's-l'), { platform: mockPlatform() });
-			await until(async () => expect(await late.sendTo({ role: 'admin' }, 't', 'e')).toBe(2));
+			// A partial SCAN can find one user and send to their owner. The
+			// owner resolves both users, so a readiness probe can deliver too.
+			await until(async () => expect(await late.sendTo({ role: 'admin' }, 't', 'probe')).toBe(2));
+			expect(await late.sendTo({ role: 'admin' }, 't', 'e')).toBe(2);
 			await until(() => {
-				const delivered = platformOwner.sent.map((entry) => entry.ws);
+				const delivered = platformOwner.sent.filter(entry => entry.event === 'e').map(entry => entry.ws);
 				expect(delivered).toHaveLength(2);
 				expect(delivered.includes(a) && delivered.includes(b)).toBe(true);
 			});
