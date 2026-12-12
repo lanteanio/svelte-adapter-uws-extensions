@@ -33,17 +33,6 @@ function defaultUserHasNoPassword(error) {
 	);
 }
 
-// ioredis can map the RESP3 HELLO map to an object or an alternating list.
-function acceptedHello(reply) {
-	if (Array.isArray(reply)) {
-		for (let i = 0; i + 1 < reply.length; i += 2) {
-			if (reply[i] === 'proto') return reply[i + 1] === 3 || reply[i + 1] === '3';
-		}
-		return false;
-	}
-	return reply?.proto === 3 || reply?.proto === '3';
-}
-
 // Before ready ioredis writes its own handshake commands and any user command
 // of the same name (INFO, SELECT, CLIENT, AUTH). Only the handshake's own
 // commands may stay unsettled when that connection drops, so they are told
@@ -155,21 +144,12 @@ function trackHandshake(redis, startQueuedDeadline) {
 		if (redis.status === 'connect' && (inConnect || (inReadyCheck && command.name === 'info'))) own.add(command);
 		if (auth && redis.status === 'connect') {
 			const attempt = auth;
-			const hello = command.name === 'hello' && redis.condition?.protocol === 3 && command.args[1] === 'AUTH';
-			if (!attempt.started && inConnect && (command.name === 'auth' || hello)) {
+			if (!attempt.started && inConnect && command.name === 'auth') {
 				attempt.started = true;
 				const passwordOnly = !Array.isArray(redis.condition.auth);
-				// HELLO AUTH always names a user. Preserve password-only AUTH's
-				// refusal when the default ACL user has no password configured.
-				const passwordCheck = hello && passwordOnly
-					? base.call(this, new Redis.Command('auth', [redis.condition.auth]))
-					: null;
-				const handshakeReply = base.call(this, command, stream);
-				const reply = passwordCheck
-					? Promise.all([passwordCheck, handshakeReply]).then(([ok, handshake]) => String(ok) === 'OK' ? handshake : null)
-					: handshakeReply;
+				const reply = base.call(this, command, stream);
 				reply.then(
-					value => settleAuth(attempt, hello ? acceptedHello(value) : String(value) === 'OK'),
+					value => settleAuth(attempt, String(value) === 'OK'),
 					error => settleAuth(attempt, false, passwordOnly && defaultUserHasNoPassword(error), error)
 				);
 				return reply;

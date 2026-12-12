@@ -104,7 +104,7 @@ the physical keys, so move existing data before switching clients.
 
 ### Redis authentication during startup
 
-**Symptom.** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.
+**Symptom.** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other authentication refusals also reject waiting commands with `ConnectionError`. Inspect `error.cause` for the redacted server refusal.
 
 **Action.** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
 

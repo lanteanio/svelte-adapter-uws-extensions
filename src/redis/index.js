@@ -69,10 +69,8 @@ export function createRedisClient(options = {}) {
 	const keyPrefix = options.keyPrefix || '';
 	const autoShutdown = options.autoShutdown !== false;
 
-	/** @type {import('ioredis').RedisOptions & { protocol?: 2 | 3 }} */
+	/** @type {import('ioredis').RedisOptions} */
 	const redisOpts = {
-		// Preserve RESP2 command replies and standalone AUTH across driver majors.
-		protocol: 2,
 		autoResendUnfulfilledCommands: false,
 		maxRetriesPerRequest: 1,
 		commandTimeout: 5000,
