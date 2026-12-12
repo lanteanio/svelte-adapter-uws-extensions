@@ -209,7 +209,9 @@ async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
 	const found = await scanKeys(redis, escapeScanLiteral(keyPrefix) + '*');
 	const out = [];
 	for (const key of found) {
-		if (!key.startsWith(keyPrefix)) throw new Error('forget-store: unexpected Redis key outside the room prefix');
+		if (!key.startsWith(keyPrefix)) {
+			throw operationError('ERASURE_INCOMPLETE', 'forget-store: unexpected Redis key outside the room prefix');
+		}
 		let topic = key.slice(keyPrefix.length);
 		const cursor = controlPrefix !== undefined && topic.startsWith(controlPrefix);
 		if (cursor) topic = topic.slice(controlPrefix.length);
