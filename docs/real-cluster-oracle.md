@@ -72,33 +72,12 @@ with 130, also when a child process such as `npm install` died of the same
 Ctrl-C first. Windows delivers no SIGTERM; a closed console window gives the
 process only a few seconds there.
 
-## Attesting published packages
+## Comparing published versions
 
-A documentation host that records evidence for published versions runs the
-oracle from a checkout of this repository and names every package by its
-registry version:
-
-```sh
-git clone https://github.com/lanteanio/svelte-adapter-uws-extensions.git
-cd svelte-adapter-uws-extensions
-git checkout dev
-npm ci
-INTEGRATION_COMPOSE_PROJECT=docs-oracle \
-INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE=58600 \
-INTEGRATION_REDIS_CLUSTER_SUBNET=10.249.60 \
-npm run oracle:real-cluster -- \
-  --extensions <version> --adapter <version> --realtime <version> \
-  --work-dir ../oracle-run --out ../oracle-run/result.json
-```
-
-Required services: Docker with Compose v2 able to pull `redis:7.4-alpine`,
-six free host ports from the chosen base, and a free /24 bridge subnet; or an
-external cluster through `ORACLE_CLUSTER_NODES` instead of Docker. Network
-access to the npm registry and to GitHub (the `uWebSockets.js` release archive
-of the version the adapter declares) is required for the install. Keep `result.json` and
-`scenario-stderr.log` together with the host's own claim identifier. The
-scenario itself comes from the checkout, so `source.commit` in the result
-names the scenario revision while `packages` names the attested artifacts.
+Pass `--extensions`, `--adapter` and `--realtime` with exact registry versions
+to compare a published combination. The scenario runs from this checkout.
+The result lists its source revision and the packages installed in the
+consumer separately.
 
 ## Scenario
 

@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readFileSync, readdirSync } from 'node:fs';
 import { checkText, parseEditorConfig, propertiesFor } from '../scripts/check-formatting.js';
-import { checkMap, expandLanes, inventory, workflowLanes } from '../scripts/check-contributor-map.js';
 import { exerciseSharedCursors } from '../scripts/smoke.js';
 import { mockRedisClient } from '../src/testing/mock-redis.js';
 
@@ -26,31 +24,6 @@ describe('format conformance', () => {
 	it('preserves indentation and whitespace inside literal data', () => {
 		const source = 'const sql = `\n  select 1  \n`;\n';
 		expect(checkText('a.js', source, properties, 'lf')).toEqual([]);
-	});
-});
-
-describe('verification inventory', () => {
-	const scripts = { 'verify:pr': 'npm run verify:unit && npm run smoke', 'verify:unit': 'npm test', test: 'vitest run', smoke: 'node scripts/smoke.js', 'verify:cluster': 'npm run backend', backend: 'vitest run --config cluster.js' };
-	const workflow = 'jobs:\n  suite:\n    steps:\n      - run: npm run verify:pr\n';
-	it('expands aggregate lanes and distinguishes the local cluster lane', () => {
-		expect(expandLanes('verify:pr', scripts)).toEqual(['verify:pr', 'verify:unit', 'test', 'smoke']);
-		const result = inventory(scripts, workflow);
-		expect(result).toContain('| `npm run verify:cluster` | `backend` | Local |');
-		expect(result).toContain('| `npm run smoke` | `node scripts/smoke.js` | Hosted |');
-	});
-	it('fails stale prose, unknown scripts and cycles', () => {
-		const source = '<!-- verification-inventory:start -->\n<!-- verification-inventory:end -->';
-		expect(checkMap(source, scripts, workflow).matches).toBe(false);
-		expect(() => checkMap(source + '\nnpm run missing', scripts, workflow)).toThrow('does not exist');
-		expect(() => expandLanes('a', { a: 'npm run b', b: 'npm run a' })).toThrow('Cyclic');
-		expect(() => workflowLanes('run: |\n  npm run smoke')).toThrow('single-line');
-	});
-	it('extracts explicit npm lanes beside closed multiline artifact commands', () => {
-		expect(workflowLanes('jobs:\n  release:\n    steps:\n      - run: npm run verify:pr\n      - run: |\n          npm pack --json\n          Get-FileHash artifact.tgz\n      - run: npm publish artifact.tgz --tag candidate\n')).toEqual(['verify:pr']);
-	});
-	it('matches the checked-in package and hosted workflow', () => {
-		const load = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-		expect(checkMap(load('CONTRIBUTING.md'), JSON.parse(load('package.json')).scripts, readdirSync(new URL('../.github/workflows/', import.meta.url)).filter((name) => /\.ya?ml$/.test(name)).sort().map((name) => load('.github/workflows/' + name)).join('\n---\n')).matches).toBe(true);
 	});
 });
 

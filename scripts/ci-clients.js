@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import semver from 'semver';
 import { support, pkg } from './check-ci-support.js';
-import { runNpm } from './verify-candidate.js';
+import { runNpm } from './npm.js';
 
 export function clientSpecs(profile, table, manifest, published = {}) {
 	if (!['floor', 'latest'].includes(profile)) throw new Error('Expected floor or latest client profile');

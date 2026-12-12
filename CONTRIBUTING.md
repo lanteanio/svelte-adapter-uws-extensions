@@ -67,43 +67,13 @@ A reviewer may accept a named exception when a lane is unrelated
 or unavailable; record the missing claim and who accepted it in the PR. A skipped
 lane is not a passing lane.
 
-## Verification inventory
+## Verification commands
 
-The table below is generated from `package.json` and `.github/workflows/`.
-`npm run check:contributor-map` refuses stale inventory. After changing scripts or
-the workflow, run `node scripts/check-contributor-map.js --write` and inspect the diff.
-
-<!-- verification-inventory:start -->
-Hosted jobs: `dependencies`, `external-links`, `support`, `backend`, `ntp`, `pack`, `verify`, `publish`, `support`, `suite`, `onboarding`.
-
-| Command | Script expansion | Coverage |
-|---|---|---|
-| `npm run check:contributor-map` | `node scripts/check-contributor-map.js` | Hosted |
-| `npm run check:format` | `node scripts/check-formatting.js` | Hosted |
-| `npm run gate:cross-repo` | `node scripts/cross-repo-gate.js` | Local |
-| `npm run oracle:real-cluster` | `node scripts/real-cluster-oracle.js` | Local |
-| `npm run smoke` | `node scripts/smoke.js` | Hosted |
-| `npm run verify:candidate` | `node scripts/verify-candidate.js` | Local |
-| `npm run verify:cluster` | `test:integration:cluster`, `test:integration:cluster-mirror` | Hosted |
-| `npm run verify:dependencies` | `check:lockfile` | Hosted |
-| `npm run verify:docs` | `check:documentation`, `check:links`, `check:format`, `check:contributor-map` | Local |
-| `npm run verify:fast` | `check`, `check:documentation`, `check:links`, `check:format`, `check:contributor-map`, `check:publish` | Hosted |
-| `npm run verify:full` | `verify:pr`, `preflight`, `verify:fast`, `check`, `check:documentation`, `check:links`, `check:format`, `check:contributor-map`, `check:publish`, `verify:unit`, `test`, `smoke`, `test:integration`, `test:integration:ntp`, `test:integration:redis`, `test:integration:postgres`, `test:integration:pgbouncer`, `test:integration:valkey`, `test:integration:cluster`, `test:integration:cluster-mirror`, `test:integration:valkey-cluster`, `test:integration:valkey-cluster-mirror` | Local |
-| `npm run verify:leak` | `test:leak`, `test:leak:cluster` | Local |
-| `npm run verify:ntp` | `test:integration:ntp` | Hosted |
-| `npm run verify:pgbouncer` | `test:integration:pgbouncer` | Hosted |
-| `npm run verify:postgres` | `test:integration:postgres` | Hosted |
-| `npm run verify:pr` | `preflight`, `verify:fast`, `check`, `check:documentation`, `check:links`, `check:format`, `check:contributor-map`, `check:publish`, `verify:unit`, `test`, `smoke` | Hosted |
-| `npm run verify:redis` | `test:integration:redis` | Hosted |
-| `npm run verify:release` | `verify:dependencies`, `check:lockfile`, `verify:pr`, `preflight`, `verify:fast`, `check`, `check:documentation`, `check:links`, `check:format`, `check:contributor-map`, `check:publish`, `verify:unit`, `test`, `smoke`, `test:integration`, `test:integration:ntp`, `test:integration:redis`, `test:integration:postgres`, `test:integration:pgbouncer`, `test:integration:valkey`, `test:integration:cluster`, `test:integration:cluster-mirror`, `test:integration:valkey-cluster`, `test:integration:valkey-cluster-mirror` | Hosted |
-| `npm run verify:unit` | `test` | Hosted |
-| `npm run verify:valkey` | `test:integration:valkey` | Hosted |
-| `npm run verify:valkey-cluster` | `test:integration:valkey-cluster`, `test:integration:valkey-cluster-mirror` | Hosted |
-<!-- verification-inventory:end -->
-
-Hosted coverage means a checked-in workflow invokes the command, directly or
-through an aggregate. Contributors run the local lanes selected by the map,
-including the applicable backend and cross-repository checks before review.
+Run `npm run` for the available commands. For documentation examples, use
+`npm run verify:docs`. To test the adapter in the neighboring checkout,
+run `npm run siblings` before `npm test`. Run `npm ci` to return to the
+locked dependencies. See [Publishing the extensions](docs/releasing.md)
+for release checks.
 
 On pushes and pull requests, `Verify` runs the static, unit and smoke checks on
 the pinned Node version and the latest patch of every supported Node major.

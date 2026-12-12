@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { expandLanes, workflowLanes } from '../scripts/check-contributor-map.js';
 import { validateWorkflows, integrationMatrix, support, pkg } from '../scripts/check-ci-support.js';
 
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
@@ -15,6 +14,30 @@ const tiers = readdirSync(new URL('..', import.meta.url))
 	.filter(Boolean)
 	.sort();
 const tierScripts = tiers.map((tier) => 'test:integration:' + tier);
+
+function expandLanes(name, scripts, seen = new Set()) {
+	if (!(name in scripts)) throw new Error(`Unknown npm script: ${name}`);
+	if (seen.has(name)) throw new Error(`Cyclic npm script: ${name}`);
+	const children = [...scripts[name].matchAll(/npm run ([a-zA-Z0-9:-]+)|npm (test)\b/g)].map((match) => match[1] || match[2]);
+	const chain = new Set(seen).add(name);
+	return [name, ...children.flatMap((child) => expandLanes(child, scripts, chain))];
+}
+
+function workflowLanes(source) {
+	const lanes = [];
+	function visit(value) {
+		if (!value || typeof value !== 'object') return;
+		if (typeof value.run === 'string') {
+			const command = value.run;
+			if (/\bnpm\s+(?:run|test)\b/.test(command)) {
+				for (const script of command.matchAll(/npm run ([a-zA-Z0-9:-]+)|npm (test)\b/g)) lanes.push(script[1] || script[2]);
+			}
+		}
+		for (const child of Object.values(value)) visit(child);
+	}
+	visit(parse(source));
+	return lanes;
+}
 
 function covered(roots) {
 	return new Set(roots.flatMap((name) => expandLanes(name, scripts)));

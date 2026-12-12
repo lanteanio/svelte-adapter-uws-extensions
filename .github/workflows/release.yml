@@ -1,30 +1,4 @@
-name: release
-
-# The hosted form of the publication procedure in docs/releasing.md. The
-# matching npm trusted-publisher identity and protected GitHub environment are
-# external prerequisites documented there. Without either, publication fails
-# closed; there is deliberately no token fallback or manual dispatch path.
-#
-# Three jobs, each with one reason to exist:
-#
-# `pack` packs the tagged tree in a fresh checkout before any dependency is
-# installed, so no third-party code has run in the tree whose bytes become the
-# candidate. It compares every packed file with the blob the tag holds and
-# hands the candidate's npm integrity to the later jobs as an output.
-#
-# `verify` installs dependencies and runs the suite - thousands of third-party
-# lifecycle scripts - and therefore holds no publication identity at all.
-# `id-token: write` is a JOB-scoped grant: any job that can mint an OIDC token
-# grants it to everything that runs there.
-#
-# `publish` holds the identity but never installs a dependency tree or
-# executes repository code. It checks the tag out again, refuses unless that
-# checkout packs to the candidate's integrity, and publishes it with scripts
-# disabled. Publishing the checkout rather than a tarball file is what makes
-# npm record the registry gitHead.
-#
-# A job output reaches a later step through `env:` and is validated by the
-# script that reads it. No `run:` script contains a workflow expression.
+name: Verify release tag
 
 on:
   push:
@@ -39,68 +13,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  pack:
-    name: pack the tagged tree before anything is installed
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      filename: ${{ steps.pack.outputs.filename }}
-      integrity: ${{ steps.pack.outputs.integrity }}
-    steps:
-      - name: Check out immutable tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Set up pinned Node and npm registry
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.13.1'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Install pinned npm
-        run: npm install --global npm@11.8.0
-
-      - name: Pack the candidate
-        id: pack
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force release-artifacts | Out-Null
-          $packJson = npm pack --ignore-scripts --json --pack-destination release-artifacts
-          if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
-          $records = @($packJson | ConvertFrom-Json)
-          if ($records.Count -ne 1) { throw 'npm pack did not return exactly one artifact' }
-          $filename = [IO.Path]::GetFileName([string]$records[0].filename)
-          if ($filename -cnotmatch '^[a-z0-9._-]+\.tgz$') { throw 'npm pack returned an unsafe artifact name' }
-          $tarball = 'release-artifacts/' + $filename
-          if (-not (Test-Path -LiteralPath $tarball -PathType Leaf)) { throw 'retained tarball is missing' }
-          $integrity = [string]$records[0].integrity
-          if ($integrity -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw 'npm pack reported no sha512 integrity' }
-          'tarball=' + $tarball >> $env:GITHUB_OUTPUT
-          'filename=' + $filename >> $env:GITHUB_OUTPUT
-          'integrity=' + $integrity >> $env:GITHUB_OUTPUT
-
-      - name: Compare the packed files with the tagged tree
-        env:
-          CANDIDATE_TARBALL: ${{ steps.pack.outputs.tarball }}
-        run: node scripts/check-packed-tree.js "$CANDIDATE_TARBALL"
-
-      - name: Retain the candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: npm-candidate-${{ github.run_attempt }}
-          path: ${{ steps.pack.outputs.tarball }}
-          if-no-files-found: error
-          retention-days: 90
-
   verify:
-    name: verify tag identity and run the release verification contract
-    needs: pack
+    name: Check the package and run the full suite
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -122,83 +36,11 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@11.8.0
 
-      - name: Install locked root dependencies
-        run: npm ci
-
-      - name: Verify tag, package, and source identity
-        run: node scripts/prepare-release.js
-
-      - name: Reconcile release notes and the public npm registry
-        run: node scripts/check-release-ledger.js --registry
-
-      - name: Run the complete release verification contract
-        run: npm run verify:release
-
-      - name: Hold the publication version to its series
-        run: node scripts/check-compatibility.js --release
-
-      # The suite ran in this tree. If it still packs to the candidate's
-      # integrity, what was verified is what the pack job packed.
-      - name: Confirm the verified tree packs to the candidate bytes
-        shell: pwsh
-        env:
-          CANDIDATE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
+      - name: Check packaged files against the tagged tree
         run: |
-          $ErrorActionPreference = 'Stop'
-          $expected = $env:CANDIDATE_INTEGRITY
-          if ($expected -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw 'the pack job produced no usable integrity' }
-          $packJson = npm pack --dry-run --ignore-scripts --json
-          if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
-          $records = @($packJson | ConvertFrom-Json)
-          if ($records.Count -ne 1) { throw 'npm pack did not describe exactly one artifact' }
-          $actual = [string]$records[0].integrity
-          if ($actual -cne $expected) { throw 'this checkout does not pack to the candidate bytes' }
-          'candidate integrity ' + $actual
+          tarball=$(npm pack --ignore-scripts --silent)
+          node scripts/check-packed-tree.js "$tarball"
+          rm -- "$tarball"
 
-  publish:
-    name: publish the tagged tree with trusted OIDC
-    needs: [pack, verify]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    environment: npm-release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Check out immutable tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Set up pinned Node and npm registry
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24.13.1'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Install OIDC-capable npm
-        run: npm install --global npm@11.8.0
-
-      # Nothing has run in this checkout but npm itself. The comparison is
-      # case-sensitive: an SRI string is base64, and a comparison that folds
-      # case would accept other bytes.
-      - name: Refuse to publish anything but the candidate bytes
-        shell: pwsh
-        env:
-          CANDIDATE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $expected = $env:CANDIDATE_INTEGRITY
-          if ($expected -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw 'the pack job produced no usable integrity' }
-          $packJson = npm pack --dry-run --ignore-scripts --json
-          if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
-          $records = @($packJson | ConvertFrom-Json)
-          if ($records.Count -ne 1) { throw 'npm pack did not describe exactly one artifact' }
-          $actual = [string]$records[0].integrity
-          if ($actual -cne $expected) { throw 'this checkout does not pack to the candidate bytes' }
-          'candidate integrity ' + $actual
-
-      - name: Publish the tagged tree to quarantine with trusted OIDC
-        run: npm publish --tag candidate --provenance --ignore-scripts
+      - run: npm ci
+      - run: npm run verify:release

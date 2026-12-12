@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Maintainers can publish from `dev` with `npm publish` after testing. Release tags verify package contents and run the suite without publishing.
 - The adapter peer range now accepts compatible 0.6 releases from `0.6.0-next.98` and excludes 0.7 and later. You can run the tests against a newer compatible adapter without changing the development pin.
 
 ## [0.6.0-next.66] - 2026-12-11
@@ -1624,7 +1625,7 @@ Historical notes were consolidated under [0.6.0-next.16](#060-next16---2026-06-1
 
 ## [0.5.0] - 2026-05-16
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.5.0-next.16] - 2026-05-16
 
@@ -2125,32 +2126,32 @@ The JS API for `enqueue()` / `claim()` / `await()` results is unchanged (SQL ali
 
 ## [0.1.9] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.8] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.7] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.6] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.5] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.4] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.3] - 2026-03-15
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).
 
 ## [0.1.2] - 2026-03-14
 
-Separate release notes were not retained. The immutable npm source and artifact identity is recorded in the [release manifest](./docs/release-manifest.md).
+Separate release notes were not retained. See [npm package versions](https://www.npmjs.com/package/svelte-adapter-uws-extensions?activeTab=versions).

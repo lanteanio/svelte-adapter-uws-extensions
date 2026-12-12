@@ -151,7 +151,6 @@ const REPOSITORY_DOCS = [
 	'CHANGELOG.md',
 	'CONTRIBUTING.md',
 	'bench',
-	'docs/release-manifest.md',
 	'docs/releasing.md',
 	'SECURITY.md'
 ];

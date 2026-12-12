@@ -15,10 +15,7 @@
  * What each rung actually proves, stated plainly because a rung that overstates
  * its reach is worse than no rung:
  *
- *   pack     every head packs as `npm publish` would. With --candidates
- *            nothing is packed: each tarball the candidates file names must
- *            carry its recorded integrity and shasum, and its package.json
- *            the recorded name and version.
+ *   pack     every head packs as `npm publish` would.
  *   install  the three PACKED heads plus peers install together into one clean
  *            consumer, and the versions that land really are the local ones.
  *            npm resolves peer ranges strictly, so this is where an
@@ -64,12 +61,6 @@
  * The sibling heads are discovered on disk and every flag below is optional.
  * A full run also needs the two delivery-contracts URLs above.
  *
- *   --candidates <path>  Gate the tarballs a candidates.json names instead of
- *                        packing the checkouts: the set that was packed once
- *                        to be qualified and published. The cross-head rungs
- *                        then run on exactly those bytes. The own-tree rungs
- *                        still run in the checkouts, and the output names a
- *                        checkout that is not at its candidate's commit.
  *   --repo <path>        Add or override a repo path (repeatable): a head, or
  *                        the svelte-adapter-bunserve checkout. The package
  *                        name is read from its package.json, so order is free.
@@ -82,9 +73,7 @@
  *                        Default: .cross-repo-gate/ under this repo.
  *   --require-clean      Fail unless every head, and a bunserve checkout when
  *                        one is found, is a clean git checkout. Use in CI,
- *                        where the gate must describe committed SHAs. With
- *                        --candidates every head must also be at the commit
- *                        its candidate was packed from.
+ *                        where the gate must describe committed SHAs.
  *   --strict             Treat SKIPPED rungs as failures. Use in CI, where a
  *                        skipped rung is an untested claim.
  *   --clean              Remove the work dir before starting.
@@ -94,9 +83,7 @@
  *      rung reached the packed heads).
  *   1  a rung failed, or a rung was skipped under --strict, or nothing was
  *      proven at all because every selected rung skipped.
- *   2  the gate could not run: bad usage, a head not found, an unreadable
- *      candidates file, or --require-clean against a tree that is dirty,
- *      unreadable or not at its candidate's commit.
+ *   2  the gate could not run: bad usage, a head not found, or a dirty or unreadable tree under --require-clean.
  *
  * A rung reports PASS only when it can name what it exercised. "Nothing went
  * wrong" is not evidence: an empty failure list from a rung that ran nothing is
@@ -108,8 +95,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { digestMismatches, readCandidates } from './candidates.js';
-import { readTarball } from './check-packed-tree.js';
 import { nativeArchiveVersion, nativeIdentity } from './native-identity.js';
 
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -154,7 +139,7 @@ const TYPESCRIPT_RANGE = '^5.6.0';
 // - argv ------------------------------------------------------------
 
 function parseArgs(argv) {
-	const opts = { repos: [], rungs: null, quick: false, workDir: null, requireClean: false, strict: false, clean: false, candidates: null };
+	const opts = { repos: [], rungs: null, quick: false, workDir: null, requireClean: false, strict: false, clean: false };
 	const value = (i, flag) => {
 		if (i >= argv.length) die(`${flag} needs a value`);
 		return argv[i];
@@ -162,7 +147,6 @@ function parseArgs(argv) {
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--repo') opts.repos.push(resolve(value(++i, '--repo')));
-		else if (a === '--candidates') opts.candidates = resolve(value(++i, '--candidates'));
 		else if (a === '--rungs') opts.rungs = value(++i, '--rungs').split(',').map((s) => s.trim()).filter(Boolean);
 		else if (a === '--work-dir') opts.workDir = resolve(value(++i, '--work-dir'));
 		else if (a === '--quick') opts.quick = true;
@@ -340,7 +324,6 @@ function record(name, status, detail, output) {
  * source tree and 404s for a real consumer, and only a tarball shows that.
  */
 function rungPack() {
-	if (state.candidates) return rungCandidates();
 	const dest = join(state.workDir, 'tarballs');
 	mkdirSync(dest, { recursive: true });
 
@@ -373,45 +356,6 @@ function rungPack() {
 }
 
 /**
- * The pack rung under --candidates. The tarballs already exist: they are the
- * set that is qualified and then published, so packing again would gate other
- * bytes. Each one must hash to the integrity and shasum the candidates file
- * records, and pack the name and version it is recorded as.
- */
-function rungCandidates() {
-	const problems = [];
-	for (const name of HEADS) {
-		const entry = state.candidates.find(name);
-		let manifest;
-		try {
-			const tarball = state.candidates.tarballPath(entry);
-			const bytes = readFileSync(tarball);
-			const mismatches = digestMismatches(bytes, entry, entry.tarball);
-			if (mismatches.length) {
-				problems.push(...mismatches);
-				continue;
-			}
-			manifest = JSON.parse(readTarball(bytes).get('package.json')?.toString('utf8') ?? 'null');
-			state.tarballs[name] = tarball;
-		} catch (error) {
-			problems.push(`${entry.tarball}: ${error.message}`);
-			continue;
-		}
-		if (manifest?.name !== entry.name || manifest?.version !== entry.version) {
-			problems.push(`${entry.tarball} packs ${manifest?.name}@${manifest?.version}, the candidates file records ${entry.name}@${entry.version}`);
-			continue;
-		}
-		state.packed[name] = manifest;
-	}
-	if (problems.length) {
-		record('pack', FAIL, `${problems.length} problem(s) with the candidate tarballs of ${state.candidates.file}`, problems.join('\n'));
-		return false;
-	}
-	record('pack', PASS, 'candidate tarballs carry their recorded integrity: ' + HEADS.map((n) => `${n}@${state.packed[n].version} ${state.candidates.find(n).integrity}`).join(', '));
-	return true;
-}
-
-/**
  * Install the three tarballs into one clean consumer. npm resolves peer ranges
  * strictly, so an unsatisfiable floor between the local heads fails outright.
  */
@@ -421,8 +365,6 @@ function rungInstall() {
 	state.consumer = consumer;
 
 	const deps = { ...CONSUMER_PEERS };
-	// What was packed, not what a checkout holds: under --candidates the two
-	// can differ, and the consumer installs the tarballs.
 	const adapter = state.packed['svelte-adapter-uws'];
 	// An exact version maps to its release archive; an earlier adapter names the archive.
 	const native = nativeIdentity(adapter);
@@ -899,35 +841,15 @@ function main() {
 	mkdirSync(workDir, { recursive: true });
 
 	const repos = discoverRepos(opts.repos);
-	let candidates = null;
-	if (opts.candidates) {
-		try {
-			candidates = readCandidates(opts.candidates);
-		} catch (error) {
-			die(error.message);
-		}
-	}
-	state = { repos, workDir, tarballs: {}, packed: {}, consumer: null, candidates };
-
-	console.log(candidates
-		? `cross-repo gate: the candidate tarballs of ${candidates.file}, installed as one set\n`
-		: 'cross-repo gate: adapter + extensions + realtime, packed and installed as one set\n');
+	state = { repos, workDir, tarballs: {}, packed: {}, consumer: null };
+	console.log('cross-repo gate: adapter + extensions + realtime, packed and installed as one set\n');
 	const unclean = [];
-	// Under --candidates the cross-head rungs gate the tarballs, whatever the
-	// checkouts hold. The own-tree rungs still run in the checkouts, so a
-	// checkout that is not at its candidate's commit is named.
-	const elsewhere = [];
 	for (const name of HEADS) {
 		const g = gitState(repos[name].dir);
 		if (g.unknown) unclean.push(`${name} (git state unreadable)`);
 		else if (g.dirty) unclean.push(`${name} (${g.files} uncommitted file(s))`);
 		const suffix = g.unknown ? ' git state unreadable' : g.dirty ? ` +${g.files} uncommitted` : '';
 		console.log(`  ${name.padEnd(30)} ${String(repos[name].pkg.version).padEnd(16)} ${g.sha}${suffix}`);
-		if (candidates) {
-			const entry = candidates.find(name);
-			console.log(`  ${''.padEnd(30)} candidate ${entry.version} packed from ${entry.commit}`);
-			if (g.commit !== entry.commit) elsewhere.push(`${name} (checkout at ${g.commit ?? 'an unreadable commit'}, candidate packed from ${entry.commit})`);
-		}
 	}
 	// A rung reads these too, so --require-clean holds them to the same rule.
 	for (const name of SITES.filter((n) => repos[n])) {
@@ -941,13 +863,7 @@ function main() {
 		console.error(`cross-repo-gate: --require-clean, but: ${unclean.join(', ')}`);
 		process.exit(2);
 	}
-	if (elsewhere.length && opts.requireClean) {
-		console.error(`cross-repo-gate: --require-clean, but not at the candidate commit: ${elsewhere.join(', ')}`);
-		process.exit(2);
-	}
 	if (unclean.length) console.log(`  note: gating WORKING TREES, not committed SHAs: ${unclean.join(', ')}\n`);
-	if (elsewhere.length) console.log(`  note: the own-tree rungs describe the checkouts, not the candidates: ${elsewhere.join(', ')}\n`);
-
 	let selected = RUNGS;
 	if (opts.rungs) {
 		const known = new Set(RUNGS.map((r) => r.name));
