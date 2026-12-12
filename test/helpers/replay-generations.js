@@ -51,6 +51,26 @@ export function replayGenerationCases(fixture) {
 		});
 	});
 
+	it('rehydrates with a null epoch after clear until a new generation exists', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'deleted-generation';
+		await replay.publish(platform, topic, 'change', 1);
+		const { seq, epoch } = platform.published.at(-1).options;
+		await replay.clear();
+		platform.reset();
+		const request = id => replay.replay(subscribedWs(topic), topic, seq, platform, id, epoch);
+		expect(await request('missing')).toBeUndefined();
+		expect(await request('still-missing')).toBeUndefined();
+		const vacant = await replay.currentEpoch(topic);
+		expect(vacant).toBeGreaterThan(0);
+		expect(await request('vacant')).toBeUndefined();
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([
+			{ event: 'rehydrate', data: { reqId: 'missing', epoch: null } },
+			{ event: 'rehydrate', data: { reqId: 'still-missing', epoch: null } },
+			{ event: 'rehydrate', data: { reqId: 'vacant', epoch: vacant } }
+		]);
+	});
+
 	it('reports a cleared counter to preflight and ends an epoch-less wire replay plainly', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'cleared-counter';

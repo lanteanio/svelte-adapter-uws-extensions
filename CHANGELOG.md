@@ -29,7 +29,7 @@ links to individual options and examples.
 
 ### Breaking Changes
 
-- Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. Missing history in the same generation still reports truncation.
+- Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. The epoch is `null` if no generation exists, for example immediately after `clear()`. Missing history in the same generation still reports truncation.
 
 - Replace degradation and recovery `bannerCopy` with `messageKey` and optional `messageParams`. Applications provide all display text.
 

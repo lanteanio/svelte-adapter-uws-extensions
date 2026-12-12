@@ -44,7 +44,9 @@ On Redis Cluster during a live slot migration, `EVAL` refuses a multi-key script
 
 `await replay.read(topic, sinceSeq, epoch)` returns `{ events, seq, epoch, complete }` from one snapshot. Apply the events and adopt the returned cursor when `complete` is true. Otherwise reload a snapshot. On a counter-numbered topic, omitting the epoch returns the retained run with `complete: false`. A stale epoch on a counter-numbered topic, a malformed position or a position past the counter returns an empty run. A missing event within the requested range makes a counter-numbered run incomplete. `since(topic, seq, epoch)` returns `null` on an epoch mismatch. `replay(ws, topic, since, platform, reqId, epoch)` answers a mismatch with a single `rehydrate` carrying the current epoch and the request ID when supplied. Use a client that handles this terminal event. A gap within the same generation still sets `truncated: true` on the final `end`.
 
-A vacant topic has no current run. When wire replay omits the epoch, it sends a plain `end`, as the adapter does. The server-side `gap(topic, lastSeenSeq)` probe reports truncation when the position is nonzero and the store has no current sequence. Use `read()` with the saved epoch to decide whether to resume the cursor.
+After `clear()`, no generation exists. A direct wire request carrying the old epoch receives `rehydrate` with `epoch: null`. Repeating the request leaves the topic empty. Once a server-side `currentEpoch(topic)` or `read()` establishes a vacant generation, the same stale request receives that generation's numeric epoch. In either case, discard the stale cursor and load a fresh snapshot.
+
+An empty topic has no current run. When wire replay omits the epoch, it sends a plain `end`, as the adapter does. The server-side `gap(topic, lastSeenSeq)` probe reports truncation when the position is nonzero and the store has no current sequence. Use `read()` with the saved epoch to decide whether to resume the cursor.
 
 Because a recreated topic draws anew, its metadata can be deleted:
 

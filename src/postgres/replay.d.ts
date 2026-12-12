@@ -216,14 +216,16 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * the end marker includes `truncated: true`. Position 0 has
 	 * seen nothing, so it is owed seq 1: a buffer trimmed past seq 1
 	 * truncates a replay from 0, as in the core replay plugin.
-	 * A stale epoch instead produces a single rehydrate frame with the current epoch and optional reqId.
+	 * A stale epoch produces a single terminal `rehydrate` with optional
+	 * `reqId` and the stored epoch. The epoch is `null` when no generation
+	 * exists, for example after `clear()`. Wire replay never creates one.
 	 * Every message and the end marker echo a supplied `reqId`, so concurrent
 	 * requests can filter both history and truncation by their correlation ID.
 	 *
 	 * Resolves the covered watermark: the highest seq it delivered, or
 	 * `sinceSeq` itself when nothing newer existed AND the stored seq counter
 	 * confirms the client was current (`sinceSeq` at or below the counter).
-	 * Resolves `undefined` when the replay was denied, the input was
+	 * Resolves `undefined` when the epoch was stale, the replay was denied, the input was
 	 * malformed, or the presented `sinceSeq` exceeds the counter (an
 	 * unverifiable claim is never trusted as a watermark).
 	 *
