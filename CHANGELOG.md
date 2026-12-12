@@ -74,6 +74,7 @@ links to individual options and examples.
 - The CRDT, smooth and failure handling guides separate relay limits, retry behavior and recovery steps.
 - The storage guides separate erasure rules, retention windows and replay recovery from normal reads and writes.
 - The presence guide lists Redis key families and update permissions in tables. Related guides separate subscription, delivery and diagnostic behavior.
+- Admission and metrics examples configure the adapter in Vite for SvelteKit 3. Cursor, group and presence hook examples use the starter's `#lib` imports and explicit JavaScript extensions.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.

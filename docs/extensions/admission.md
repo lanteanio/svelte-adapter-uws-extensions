@@ -127,32 +127,42 @@ The built-in aggregator sums sampled rates and, for an instance that omits the t
 
 ### Two-tier admission (handshake + message)
 
-The adapter ships a separate admission layer at the WebSocket handshake path - before any TLS / header work - via the `upgradeAdmission` option on its `wsOptions` (and on `createTestServer` for test harnesses). The two layers operate at different points in the connection lifecycle and are configured independently:
+The adapter checks `websocket.upgradeAdmission` before accepting a WebSocket
+upgrade. In a test harness pass `upgradeAdmission` to `createTestServer`.
+Use an independent check for messages on an established connection.
 
 | Layer | Where | Sheds | Configured via |
 |---|---|---|---|
-| Handshake | Adapter, before `res.upgrade()` | Concurrent in-flight upgrades and per-tick handshake budget | `wsOptions.upgradeAdmission = { maxConcurrent, perTickBudget }` |
+| Handshake | Adapter, before `res.upgrade()` | Concurrent in-flight upgrades and per-tick handshake budget | `websocket.upgradeAdmission` on the adapter |
 | Message / RPC | Extensions, in your handler | Per-class load-shedding against `platform.pressure` | `createAdmissionControl({ classes })` plus a `shouldAccept(...)` check |
 
-Wire both for full coverage of "new connections under storm" and "established connections under pressure":
+In SvelteKit 3, configure the production handshake limits in the existing
+`sveltekit(...)` call. Keep `uws()` in the Vite plugin list so the build
+includes your WebSocket hooks. The [quick start](../../README.md#quick-start)
+shows the `#lib/*` import map and the SvelteKit 2 alternative.
 
 ```js
-// svelte.config.js (or wherever you configure the adapter)
+// vite.config.js
 import adapter from 'svelte-adapter-uws';
+import { sveltekit } from '@sveltejs/kit/vite';
+import uws from 'svelte-adapter-uws/vite';
 
 export default {
-  kit: {
-    adapter: adapter({
-      websocket: {
-        upgradeAdmission: { maxConcurrent: 200, perTickBudget: 50 }
-      }
-    })
-  }
+  plugins: [
+    sveltekit({
+      adapter: adapter({
+        websocket: {
+          upgradeAdmission: { maxConcurrent: 200, perTickBudget: 50 }
+        }
+      })
+    }),
+    uws()
+  ]
 };
 ```
 
 ```js
-// In your message / RPC handler
+// src/hooks.ws.js
 import { ac } from '#lib/server/admission.js';
 
 export function message(ws, { data, platform }) {

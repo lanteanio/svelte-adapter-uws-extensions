@@ -372,8 +372,9 @@ export interface RedisCursorTracker {
 	 *
 	 * @example
 	 * ```js
-	 * import { cursor } from '$lib/server/cursor';
-	 * export const { message, close } = cursor.hooks;
+	 * // src/hooks.ws.js
+	 * import { cursors } from '#lib/server/cursors.js';
+	 * export const { message, close } = cursors.hooks;
 	 * ```
 	 */
 	hooks: {

@@ -42,20 +42,33 @@ export const cursors = createCursor(redis, { metrics });
 
 ### Mounting the endpoint
 
-In SvelteKit, wire the registry into the adapter so its own upgrade-path counters (`upgrade_admitted_total`, `upgrade_rejected_total{reason}`, `upgrade_inflight`, ...) register into the same registry, then scrape it from a route via `platform.metrics`:
+In SvelteKit 3, pass the metrics module path to the adapter inside
+`sveltekit(...)`. Adapter options are serialized during the build, so
+the registry itself belongs in `src/lib/server/metrics.js`. For SvelteKit 2,
+see the [quick start](../../README.md#quick-start).
 
-<!-- doc-code: ambient names="adapter" -->
 ```js
-// svelte.config.js -- point the adapter at the metrics MODULE by path (a string),
-// not an inline registry object: adapter options are serialized into the build, so
-// a live object passed here never reaches the bundled runtime (silent no-op).
-adapter({ websocket: { metrics: './src/lib/server/metrics.js' } });
+// vite.config.js
+import adapter from 'svelte-adapter-uws';
+import { sveltekit } from '@sveltejs/kit/vite';
+import uws from 'svelte-adapter-uws/vite';
+
+export default {
+  plugins: [
+    sveltekit({
+      adapter: adapter({ websocket: { metrics: './src/lib/server/metrics.js' } })
+    }),
+    uws()
+  ]
+};
 ```
 
+Read the populated registry from `platform.metrics` to include adapter
+metrics such as `upgrade_admitted_total`, `upgrade_rejected_total{reason}`
+and `upgrade_inflight`. Restrict this route to your scraper.
+
 ```js
-// src/routes/metrics/+server.js -- scrape via platform.metrics, the registry the
-// adapter exposes on the platform. Do NOT re-import the metrics module in the route:
-// in a production build that can resolve to a second, empty copy.
+// src/routes/metrics/+server.js
 export const GET = ({ platform }) =>
   new Response(platform.metrics.serialize(), {
     headers: { 'content-type': 'text/plain; version=0.0.4' }

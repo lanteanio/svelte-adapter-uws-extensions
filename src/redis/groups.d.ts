@@ -111,8 +111,9 @@ export interface RedisGroup {
 	 *
 	 * @example
 	 * ```js
-	 * import { group } from '$lib/server/group';
-	 * export const { subscribe, unsubscribe, close } = group.hooks;
+	 * // src/hooks.ws.js
+	 * import { lobby } from '#lib/server/lobby.js';
+	 * export const { subscribe, unsubscribe, close } = lobby.hooks;
 	 * ```
 	 */
 	hooks: {

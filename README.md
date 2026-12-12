@@ -43,9 +43,16 @@ pinning and redirect validation choose a provider that exports
 `createPinnedLookup` and `validateRedirectHop`. The ws adapter at
 `0.0.2-next.0` lacks these helpers.
 
-In a SvelteKit 3 app with `"#lib/*": "./src/lib/*"` in `package.json` imports,
-use these files. On SvelteKit 2 replace `#lib/` with `$lib/` and follow the
+The examples use SvelteKit 3 with `"#lib/*": "./src/lib/*"` in the
+`imports` map in `package.json`. Keep the `.js` extension on JavaScript imports.
+
+**SvelteKit 2 only.** Replace `#lib/` with `$lib/` in application imports.
+On SvelteKit 2.62 and later in the 2.x series, use the Vite setup below.
+On SvelteKit 2.61 and earlier, put the adapter under `kit.adapter` in
+`svelte.config.js` and keep `uws()` after the no-argument `sveltekit()`
+in Vite. See the
 [adapter setup](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start-websocket).
+
 This local example lets anyone on the demo subscribe and send a fixed greeting.
 
 ```sh

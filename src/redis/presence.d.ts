@@ -380,7 +380,8 @@ export interface RedisPresenceTracker {
 	 *
 	 * @example
 	 * ```js
-	 * import { presence } from '$lib/server/presence';
+	 * // src/hooks.ws.js
+	 * import { presence } from '#lib/server/presence.js';
 	 * export const { subscribe, message, unsubscribe, close } = presence.hooks;
 	 * ```
 	 */
