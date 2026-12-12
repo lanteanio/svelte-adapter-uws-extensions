@@ -281,7 +281,7 @@ export async function crawlUrl(startUrl, options = {}) {
 		if (registryPackage) {
 			let manifest;
 			try { manifest = JSON.parse(body); } catch { /* an HTML error page cannot confirm a package */ }
-			const ok = manifest?.name === registryPackage && !!manifest.version;
+			const ok = manifest?.name === registryPackage && typeof manifest.version === 'string' && manifest.version.trim().length > 0;
 			return { ok, kind: 'registry', url: startUrl, finalUrl: current, status: response.status, redirects,
 				detail: ok ? 'npm page returned 403, registry confirms ' + manifest.name + '@' + manifest.version : 'npm page returned 403 and registry did not confirm the package' };
 		}

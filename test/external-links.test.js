@@ -34,13 +34,16 @@ describe('scheduled external documentation checks', () => {
 
 	it('requires the matching registry manifest when npm denies a versions page', async () => {
 		const url = 'https://www.npmjs.com/package/example?activeTab=versions';
-		const check = name => crawlUrl(url, { fetchImpl: target => {
+		const check = (name, version = '1.0.0') => crawlUrl(url, { fetchImpl: target => {
 			if (target === url) return new Response('', { status: 403 });
 			expect(target).toBe('https://registry.npmjs.org/example/latest');
-			return Response.json({ name, version: '1.0.0' });
+			return Response.json({ name, version });
 		} });
 		expect(await check('example')).toMatchObject({ ok: true, kind: 'registry' });
 		expect(await check('another')).toMatchObject({ ok: false, kind: 'registry' });
+		for (const version of [{}, '  ', null]) {
+			expect(await check('example', version)).toMatchObject({ ok: false, kind: 'registry' });
+		}
 		expect((await crawlUrl(url, { fetchImpl: () => new Response('', { status: 404 }) })).ok).toBe(false);
 	});
 
