@@ -31,7 +31,8 @@ services:
     tmpfs:
       - /var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U test -d test"]
+      # The temporary server during initialization only accepts Unix sockets.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U test -d test"]
       interval: 1s
       timeout: 3s
       retries: 30
