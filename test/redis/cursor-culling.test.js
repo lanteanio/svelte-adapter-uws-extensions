@@ -4,6 +4,7 @@ import { mockPlatform } from '../helpers/mock-platform.js';
 import { walkPlatform } from '../helpers/walk-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { createCursor as createCursorRaw } from '../../src/redis/cursor.js';
+import * as spatial from '../../src/redis/cursor/spatial.js';
 
 // Full topic the cursor plugin scopes every wire frame to.
 const CURSOR = '__cursor:board';
@@ -361,6 +362,29 @@ describe('redis cursor viewport culling and backpressure', () => {
 			expect(deliveredPositions(platform, viewer)).toEqual(expected);
 			vi.useRealTimers();
 			c.destroy();
+		});
+
+		it('shares one grid across many viewers at the default mover limit and keeps visibility exact', () => {
+			vi.useFakeTimers();
+			const make = spatial.createViewportCuller;
+			let builds = 0;
+			const factory = vi.spyOn(spatial, 'createViewportCuller').mockImplementation(options => {
+				const culler = make(options);
+				return { ...culler, buildFlushCells(...args) { builds++; return culler.buildFlushCells(...args); } };
+			});
+			try {
+				const c = createCursor(client, { throttle: 0, topicThrottle: 16, viewport: { enabled: true } });
+				const platform = walkPlatform();
+				const { viewer, expected } = gridScenario(c, platform, 64);
+				for (let i = 1; i < 256; i++) {
+					const ws = mockWs({ id: 'viewer-' + i });
+					platform.addSubscriber(ws, CURSOR);
+					c.viewport(ws, 'board', { x: 5000, y: 5000, w: 1, h: 1, zoom: 1 });
+				}
+				vi.advanceTimersByTime(16);
+				expect(deliveredPositions(platform, viewer)).toEqual(expected);
+				expect(builds).toBe(1);
+			} finally { factory.mockRestore(); }
 		});
 
 		it('the indexed path above the crossover matches the same brute-force test', () => {

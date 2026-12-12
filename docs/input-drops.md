@@ -20,13 +20,18 @@ Cursor uses the following additional finite labels:
 | Stage | Reasons |
 | --- | --- |
 | `relay_receive` | `invalid_raw`, `invalid_json`, `invalid_envelope`, `delivery_failed` |
-| `relay_send` | `serialization_failed`, `breaker_open`, `redis_failure` |
+| `relay_send` | `serialization_failed`, `invalid_raw`, `queue_overflow`, `breaker_open`, `redis_failure` |
 | `snapshot_read` | `corrupt_entry`, `breaker_open`, `redis_failure` |
 | `snapshot_write` | `serialization_failed`, `breaker_open`, `redis_failure` |
 | `catch_up` | `breaker_open`, `redis_failure`, `delivery_failed` |
 | `subscribe` | `breaker_open` |
 | `remove` | `breaker_open`, `redis_failure` |
 | `update` | `invalid_envelope`, `data_limit`, `serialization_failed` |
+
+At `relay_send`, `invalid_raw` means the serialized relay failed the raw
+message check. While a subscription is pending, the queue holds up to 4,096
+entries or 8 MiB. A message that would exceed either bound counts as
+`queue_overflow`.
 
 Expiry, own-instance relay echoes, and topics with no local subscribers are normal absence and do not count. Existing subscribe, subscriber, cleanup and scheduler diagnostics retain their own failure reporting.
 

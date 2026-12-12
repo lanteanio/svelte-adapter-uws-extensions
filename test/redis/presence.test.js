@@ -372,11 +372,16 @@ describe('redis presence', () => {
 		it('coalesces overlapping roster reads and isolates nested data for each observer', async () => {
 			await presence.join(mockWs({ id: 'alice', name: { display: 'Alice' } }), 'room', platform);
 			platform.reset();
+			const stored = await client.redis.hget(client.key('presence:topic:{room}'), 'alice');
 			const read = vi.spyOn(client.redis, 'hgetall');
-			await Promise.all([
-				presence.sync(mockWs({ id: 'first' }), 'room', platform),
-				presence.sync(mockWs({ id: 'second' }), 'room', platform)
-			]);
+			const parse = vi.spyOn(JSON, 'parse');
+			try {
+				await Promise.all([
+					presence.sync(mockWs({ id: 'first' }), 'room', platform),
+					presence.sync(mockWs({ id: 'second' }), 'room', platform)
+				]);
+				expect(parse.mock.calls.filter(([raw]) => raw === stored)).toHaveLength(1);
+			} finally { parse.mockRestore(); }
 			expect(read).toHaveBeenCalledTimes(1);
 			const [first, second] = statesOf(platform);
 			first.data.alice.name.display = 'changed';

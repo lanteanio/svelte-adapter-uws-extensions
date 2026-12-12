@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -17,6 +17,20 @@ describe('cursor data limits', () => {
 	it.each([0, -1, 1.5, NaN, Infinity, '8192'])('rejects invalid cap %s', (maxDataBytes) => {
 		expect(() => setup({ maxDataBytes })).toThrow('maxDataBytes must be a positive integer');
 	});
+	it('admits small flat moves without encoding them solely to measure their size', () => {
+		const { tracker, platform, ws } = setup({ maxDataBytes: 128 });
+		const position = { x: 7, y: 9 };
+		const oversized = { x: 7, y: 9, label: 'x'.repeat(128) };
+		const encode = vi.spyOn(JSON, 'stringify');
+		try {
+			tracker.update(ws, 'board', position, platform);
+			tracker.update(ws, 'board', oversized, platform);
+			expect(encode.mock.calls.some(([input]) => input === position)).toBe(false);
+			expect(encode.mock.calls.some(([input]) => input === oversized)).toBe(true);
+		} finally { encode.mockRestore(); }
+		expect(platform.published.filter(frame => frame.event === 'update').map(frame => frame.data.data)).toEqual([position]);
+	});
+
 	it('counts UTF-8 bytes and accepts the exact limit', async () => {
 		const { tracker, platform, ws } = setup({ maxDataBytes: 6 });
 		tracker.update(ws, 'board', '\u00e9\u00e9', platform);
