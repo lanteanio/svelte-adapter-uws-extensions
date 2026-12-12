@@ -43,7 +43,7 @@ export function mockWs(userData = {}) {
 		end: () => { assertOpen(); closed = true; },
 		cork(callback) { assertOpen(); callback(); return this; },
 		getBufferedAmount: () => { assertOpen(); return 0; },
-		close: () => { closed = true; },
+		close: () => { assertOpen(); closed = true; },
 		get _closed() { return closed; },
 		_topics: topics
 	};

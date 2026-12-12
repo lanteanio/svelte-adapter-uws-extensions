@@ -305,6 +305,7 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 		await drained();
 		expect(adapter).toEqual([1, true, 0]);
 		expect(await sample(mockPlatform({ sockets: [peer] }), peer)).toEqual(adapter);
+		expect(await sample(mockPlatform(), mockWs({ id: 'user-2' }))).toEqual(adapter);
 	});
 
 	it('matches observer refusal and the abort count without socket user data', async () => {
@@ -347,6 +348,22 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 			expect(seen).toEqual([]);
 			expect(p.publishGame(null, topic, 'e', 1).seq).toBe(1);
 		}
+	});
+
+	it('reports coalesced publishBatched entries in adapter order', () => {
+		const messages = ['early', 'middle', 'late', 'last'].map((event, index) => ({
+			topic: 'batch-order', event, data: index, coalesceKey: index % 2 === 0 ? 'move' : undefined
+		}));
+		function publish(p) {
+			const seen = [];
+			p.publishBatched(messages, { onCommit: ({ event }) => seen.push(event) });
+			return seen;
+		}
+		const expected = publish(server.platform);
+		const mock = mockPlatform();
+		expect(expected).toHaveLength(3);
+		expect(publish(mock)).toEqual(expected);
+		expect(mock.published.map(entry => entry.event)).toEqual(expected);
 	});
 
 	it('shares one per-topic sequence counter across every publish lane', () => {
@@ -591,6 +608,17 @@ describe('mockPlatform and the adapter test platform contract', () => {
 		expect(() => assertPlatformContract(mockPlatform(), TEST_PLATFORM_CONTRACT, { context })).not.toThrow();
 	});
 
+	it.each(['send', 'checkSubscribe'])('discovers tracked subscriptions from %s before the socket closes', async method => {
+		const platform = mockPlatform(), ws = mockWs();
+		trackedSubscribe(ws, ROOM);
+		if (method === 'send') platform.send(ws, ROOM, 'hi', 1);
+		else await platform.checkSubscribe(ws, ROOM);
+		expect(platform.subscribers(ROOM)).toBe(1);
+		ws.close();
+		expect(platform.subscribers(ROOM)).toBe(0);
+		expect(() => ws.close()).toThrow('closed');
+	});
+
 	it('keeps socket membership when clearing recorded calls', async () => {
 		const seeded = mockWs();
 		const granted = mockWs();
@@ -796,8 +824,9 @@ describe('bus.wrap relayCoalesced and an unpaired surrogate', () => {
 	});
 });
 
-describe('mockPlatform wire members recording through publish', () => {
-	it.each(['publish', 'publishWire'])('validates a separate call from inside a %s spy', method => {
+describe('mockPlatform wire recording', () => {
+	it('validates a separate call from inside a publishWire spy', () => {
+		const method = 'publishWire';
 		const p = mockPlatform();
 		const record = p.publish;
 		const original = p[method];
@@ -815,7 +844,7 @@ describe('mockPlatform wire members recording through publish', () => {
 		expect(p.published).toHaveLength(1);
 	});
 
-	it('hand a spy on publish the four arguments the adapter publish takes, and serialize each value once', async () => {
+	it('records wire sends independently of publish spies and serializes each value once', async () => {
 		const p = mockPlatform();
 		await p.subscribe(mockWs(), 'room');
 		const record = p.publish;
@@ -828,7 +857,7 @@ describe('mockPlatform wire members recording through publish', () => {
 		const codec = { capability: 'test.codec', shared: true, encode: () => new Uint8Array(1) };
 		expect(p.publishWire('room', 'move', value, codec, { compress: true })).toBe(true);
 		expect(p.publishWireBatch('room', 'move', [{ data: value }, { data: 2 }], codec)).toBe(true);
-		expect(calls).toEqual([4, 4, 4]);
+		expect(calls).toEqual([]);
 		expect(value.runs).toBe(2);
 		expect(p.published.map((m) => m.data)).toEqual([value, value, 2]);
 		expect(() => p.publish('room', 'move', 10n)).toThrow();

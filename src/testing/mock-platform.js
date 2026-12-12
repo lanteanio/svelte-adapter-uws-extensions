@@ -187,19 +187,6 @@ export function mockPlatform({ sockets } = {}) {
 		});
 		return found;
 	}
-	/**
-	 * Record through `publish` a value the caller has already serialized.
-	 *
-	 * @param {string} topic @param {string} event @param {unknown} data @param {object} options
-	 */
-	function publishSerialized(topic, event, data, options) {
-		serializedValues.set(options, data);
-		try {
-			return p.publish(topic, event, data, options);
-		} finally {
-			serializedValues.delete(options);
-		}
-	}
 	function recordSend(ws, topic, event, data, options) {
 		assertEnvelopeNames(topic, event);
 		assertJsonData(data);
@@ -207,6 +194,7 @@ export function mockPlatform({ sockets } = {}) {
 			try { ws.getUserData(); } catch { p.closedWsAborts++; return 2; }
 		}
 		if (ws?._closed) { p.closedWsAborts++; return 2; }
+		if (typeof ws?.getUserData === 'function') connected.add(ws);
 		p.sent.push({ ws, topic, event, data, options });
 		return 1;
 	}
@@ -462,7 +450,7 @@ export function mockPlatform({ sockets } = {}) {
 		},
 		publish(topic, event, data, options) {
 			const report = commitHook(options, 'publish');
-			return recordPublish(topic, event, data, options, options?.seq, report, takeSerialized(options, data));
+			return recordPublish(topic, event, data, options, options?.seq, report);
 		},
 		publishBatched(messages, options) {
 			// The entries the adapter would send, after a later value replaced
@@ -507,7 +495,8 @@ export function mockPlatform({ sockets } = {}) {
 			const { seq, compress, excludeWs, ...otherOptions } = options ?? {};
 			if (seq !== undefined) otherOptions.seq = seq;
 			if (excludeWs !== undefined) otherOptions.excludeWs = excludeWs;
-			const delivered = publishSerialized(topic, event, data, { ...otherOptions, compress: compress === true });
+			const delivered = recordPublish(topic, event, data, { ...otherOptions, compress: compress === true },
+				seq, commitHook(otherOptions, 'publishWire'), true);
 			return excludeWs ? hasRecipient(topic, excludeWs) : delivered;
 		},
 		// An empty batch returns before any name is checked, as on the adapter.
@@ -781,6 +770,7 @@ export function mockPlatform({ sockets } = {}) {
 		 * @param {{ requireGrant?: boolean }} [options]
 		 */
 		async checkSubscribe(ws, topic, options) {
+			if (!ws?._closed && typeof ws?.getUserData === 'function') connected.add(ws);
 			p.checkedSubscribe.push({ ws, topic, options });
 			if (!isValidWireTopic(topic, !(options && options.requireGrant))) return 'INVALID_TOPIC';
 			if (options?.requireGrant) {

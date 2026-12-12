@@ -371,7 +371,9 @@ describe('redis cursor', () => {
 			const order = [];
 			const origSend = platform.send;
 			const origPublish = platform.publish;
+			const origWire = platform.publishWire;
 			platform.send = (...args) => { order.push('send:' + args[2]); return origSend(...args); };
+			platform.publishWire = (...args) => { order.push('publish:' + args[1]); return origWire(...args); };
 			platform.publish = (...args) => { order.push('publish:' + args[1]); return origPublish(...args); };
 
 			c.update(ws, 'canvas', { x: 1 }, platform);

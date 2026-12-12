@@ -261,19 +261,21 @@ it('discards parked standalone moves for a key when removeEntriesBatch or eraseK
 	io = createRedisIo({
 		client, redis, channel: 'moves', instanceId: 'publisher', cursorTtl: 30,
 		activeTopics: new Set(), watchedTopics: () => [], inUse: () => false,
-		erasureApplies: () => true, rememberErasure: () => {}, queueRemove: () => {}
+		erasureApplies: (_topic, key) => key !== 'reactivated', rememberErasure: () => {}, queueRemove: () => {}
 	});
 	const ready = io.ensureSubscriber({});
 	io.relay('room', 'join', { key: 'closed' });
 	io.relay('room', 'update', { key: 'closed', data: 'stale-close' });
 	io.relay('room', 'bulk', [{ key: 'keep' }, { key: 'closed' }, { key: 'erased' }]);
 	io.relay('room', 'update', { key: 'erased', data: 'stale-erase' });
+	io.relay('room', 'update', { key: 'reactivated', data: 'fresh' });
 	io.relay('other', 'update', { key: 'closed', data: 'other-room' });
 	const stored = JSON.stringify({ user: 'u1', data: 'stale-erase', activation: 1, ts: Date.now() });
-	await redis.hset(io.hashKey('room'), 'closed', 'stored', 'erased', stored);
+	await redis.hset(io.hashKey('room'), 'closed', 'stored', 'erased', stored, 'reactivated', stored);
 	try {
 		expect(await io.removeEntriesBatch([['room', 'closed']])).toBe(true);
 		expect(await io.eraseKey('room', 'erased', 'subj:u1', 'u1', { observed: stored, local: true, activation: 1 })).toBe(1);
+		expect(await io.eraseKey('room', 'reactivated', 'subj:u1', 'u1', { observed: stored, local: true, activation: 1 })).toBe(1);
 		io.relay('room', 'update', { key: 'closed', data: 'rejoined' });
 	} finally {
 		subscription.resolve(1);
@@ -284,7 +286,9 @@ it('discards parked standalone moves for a key when removeEntriesBatch or eraseK
 	expect(seen.map(e => [e.topic, e.event, e.payload])).toEqual([
 		['room', 'remove', { key: 'closed' }],
 		['room', 'remove', { key: 'erased' }],
+		['room', 'remove', { key: 'reactivated' }],
 		['room', 'bulk', [{ key: 'keep' }]],
+		['room', 'update', { key: 'reactivated', data: 'fresh' }],
 		['other', 'update', { key: 'closed', data: 'other-room' }],
 		['room', 'update', { key: 'closed', data: 'rejoined' }]
 	]);
