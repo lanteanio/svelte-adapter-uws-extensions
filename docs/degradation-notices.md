@@ -72,7 +72,7 @@ This Svelte reference uses the resolver above with realtime's `degradation` stor
   import { degradation } from 'svelte-realtime/client';
   import { resolveNotice } from '$lib/notice.js';
 
-  const locale = 'en';
+  let { locale = 'en' } = $props();
   let announced = $state('');
   let wasActive = false;
   let retryAt = $state(null);

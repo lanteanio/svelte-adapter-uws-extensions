@@ -52,7 +52,7 @@ describe('packed README examples', () => {
 		const examples = inventoryMarkdown(readme).filter(block =>
 			['js', 'ts'].includes(block.language) && analyzeModule(block).imports?.includes('vitest')
 		);
-		if (!examples.length) return;
+		expect(examples.length, 'No README Vitest example detected').toBeGreaterThan(0);
 		for (const { line, language, content } of examples) {
 			writeFileSync(join(consumer, `readme-${line}.test.${language}`), content);
 		}

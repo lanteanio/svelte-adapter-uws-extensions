@@ -14,6 +14,12 @@ describe('documentation examples', () => {
 		expect(() => checkExamples({ 'README.md': marked })).toThrow('createCircuitBreaker');
 	});
 
+	it('compiles reference examples without running database setup commands', () => {
+		const reference = '```js\nimport { migrate } from \'svelte-adapter-uws-extensions/postgres\';\nawait migrate();\n```';
+		expect(checkExamples({ 'docs/setup.md': reference })[0].classification).toBe('syntax');
+		expect(() => checkExamples({ 'docs/setup.md': '```svelte\n<script>$: name = value;</script>\n```' })).toThrow(/runes/);
+	});
+
 	it('distinguishes standalone syntax, intentional fragments, and manual commands', () => {
 		const marker = '<!-- doc-code: fragment reason="deliberate excerpt" -->';
 		const source = [

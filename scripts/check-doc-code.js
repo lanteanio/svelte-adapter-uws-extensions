@@ -670,7 +670,7 @@ export function classifyBlock(block, rootDirectory = root) {
 		const missing = analysis.free.filter(name => !provided.has(name));
 		if (missing.length) return { errors: [where + ': missing import or declaration for ' + missing.join(', ')] };
 	}
-	if (analysis.free.length) return { record: { classification: 'syntax', channel: compiler } };
+	if (analysis.free.length || block.document !== 'README.md') return { record: { classification: 'syntax', channel: compiler } };
 	if (!analysis.hasRuntimeCode) {
 		return {
 			record: {
