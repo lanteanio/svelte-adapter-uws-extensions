@@ -24,7 +24,7 @@ export function sessionTokenContract(getClient) {
 			const client = getClient();
 			const failure = vi.fn();
 			const sessions = createDistributedSession(client, {
-				identify: () => 'byuser:victim', onLoadError, breaker: { failure, success: vi.fn() }
+				identify: () => 'byuser:victim', onLoadError, breaker: { guard: vi.fn(), failure, success: vi.fn() }
 			});
 			const get = vi.spyOn(client.redis, 'get');
 			try {

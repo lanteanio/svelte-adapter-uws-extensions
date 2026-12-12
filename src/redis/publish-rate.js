@@ -26,6 +26,7 @@
  * @module svelte-adapter-uws-extensions/redis/publish-rate
  */
 
+import { withBreaker } from '../shared/breaker.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { assert } from '../shared/assert.js';
 import { randomBytes, wallEpoch, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -250,11 +251,9 @@ export function createPublishRateAggregator(client, options = {}) {
 			: { instanceId, ts: wallEpoch(), slice, publishRate, subs };
 		const envelope = JSON.stringify(payload);
 		try {
-			await redis.publish(channel, envelope);
-			breaker?.success();
+			await withBreaker(breaker, () => redis.publish(channel, envelope));
 			mBroadcasts?.inc();
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			// best-effort: a missed broadcast just means our slice is invisible
 			// to the cluster for one tick; the next one will land.
 		}

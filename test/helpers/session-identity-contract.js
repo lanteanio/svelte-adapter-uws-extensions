@@ -729,7 +729,7 @@ export function sessionIdentityContract(getClient) {
 			const refusal = new Error('READONLY');
 			let restore;
 			try {
-				const breaker = { success() {}, failure(error) { if (error === refusal) failed.resolve(); } };
+				const breaker = { guard() {}, success() {}, failure(error) { if (error === refusal) failed.resolve(); } };
 				const legacy = createDistributedSession(getClient(), { ttlMs, breaker });
 				await legacy.set('warm', { v: 1 });
 				restore = patchSetOf(getClient().redis, coverageKey(), async () => { throw refusal; });

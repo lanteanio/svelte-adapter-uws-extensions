@@ -115,7 +115,7 @@ export function sessionErasureContract(getClient) {
 
 		it('rejects an extractor failure before the record exists, without a breaker failure', async () => {
 			const client = getClient();
-			const breaker = { failure: vi.fn(), success: vi.fn() };
+			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
 			const broken = createDistributedSession(client, { breaker, forgetUserId() { throw new Error('invalid data'); } });
 			await expect(broken.set('tok', { userId: 'target' })).rejects.toMatchObject({ erasureIndexIncomplete: true });
 			const numeric = createDistributedSession(client, { breaker, forgetUserId: () => 42 });
@@ -403,7 +403,7 @@ export function sessionErasureContract(getClient) {
 
 		it('counts one breaker failure per failed Redis operation and none for data errors', async () => {
 			const client = getClient();
-			const breaker = { failure: vi.fn(), success: vi.fn() };
+			const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
 			const sessions = createDistributedSession(client, { ...options, refreshOnGet: true, breaker });
 			await sessions.set('tok', { userId: 'target' });
 			for (const operation of ['set', 'touch', 'get']) {

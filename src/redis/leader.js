@@ -32,6 +32,7 @@
  * @module svelte-adapter-uws-extensions/redis/leader
  */
 
+import { withBreaker } from '../shared/breaker.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -183,8 +184,7 @@ export function createLeader(client, options = {}) {
 		const sentAt = monotonicNow();
 		try {
 			if (_isLeader) {
-				const r = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs);
-				breaker?.success();
+				const r = await withBreaker(breaker, () => evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs));
 				const deadline = sentAt + leaseMs;
 				if (Number(r) === 1) {
 					if (stopped) {
@@ -208,8 +208,7 @@ export function createLeader(client, options = {}) {
 					if (!stopped) mLost?.inc({ key_class: keyClass });
 				}
 			} else {
-				const r = await redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
-				breaker?.success();
+				const r = await withBreaker(breaker, () => redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs));
 				const deadline = sentAt + leaseMs;
 				if (r === 'OK') {
 					if (stopped) {
@@ -226,7 +225,6 @@ export function createLeader(client, options = {}) {
 				}
 			}
 		} catch (err) {
-			breaker?.failure(err);
 			if (_isLeader) {
 				_isLeader = false;
 				leaseDeadline = 0;
@@ -253,11 +251,9 @@ export function createLeader(client, options = {}) {
 
 	async function currentLeader() {
 		try {
-			const v = await redis.get(fullKey);
-			breaker?.success();
+			const v = await withBreaker(breaker, () => redis.get(fullKey));
 			return v;
 		} catch (err) {
-			breaker?.failure(err);
 			if (onError) {
 				try { onError(withoutCommandData(err)); } catch { /* swallow */ }
 			}
@@ -282,13 +278,13 @@ export function createLeader(client, options = {}) {
 
 			if (_isLeader) {
 				try {
+					// A final compare-and-delete must still free an owned lease
+					// during an outage. It reports no shared breaker verdict.
 					await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, fullKey, instanceId);
-					breaker?.success();
 				} catch (err) {
 					// Best-effort: a release failure leaves the key in place
 					// until its TTL elapses. The compare-and-delete shape means
 					// we never accidentally release someone else's lease.
-					breaker?.failure(err);
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
 				}
 				_isLeader = false;

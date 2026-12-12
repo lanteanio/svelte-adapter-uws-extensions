@@ -29,6 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/lock
  */
 
+import { withBreaker } from '../shared/breaker.js';
 import { assert } from '../shared/assert.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -199,6 +200,9 @@ export function createDistributedLock(client, options = {}) {
 		const keyClass = mapKey(key);
 		const leaseToken = randomBytes(16).toString('hex');
 
+		// Compare-and-delete releases bypass the breaker so a failed operation
+		// still frees the lease. They never report a verdict.
+
 		// Acquire loop. Timing uses `monotonicNow()` (a `performance.now()`-backed
 		// counter) so a backward NTP step between successive reads cannot make
 		// elapsed appear negative (extending the timeout indefinitely) or
@@ -208,10 +212,8 @@ export function createDistributedLock(client, options = {}) {
 		while (true) {
 			let result;
 			try {
-				result = await redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs);
-				breaker?.success();
+				result = await withBreaker(breaker, () => redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs));
 			} catch (err) {
-				breaker?.failure(err);
 				// The refused SET carries the lock key and the lease token.
 				throw withoutCommandData(err);
 			}
@@ -222,7 +224,7 @@ export function createDistributedLock(client, options = {}) {
 				if (useFence) {
 					try {
 						const counterKey = counterPrefix + Buffer.from(fullK).toString('base64url');
-						const reply = await redis.incr(counterKey);
+						const reply = await withBreaker(breaker, () => redis.incr(counterKey));
 						// A client created with `stringNumbers: true` replies with a
 						// decimal string; Number() of one past 2^53 is not a safe integer.
 						orderedFence = typeof reply === 'string' && /^[1-9]\d*$/.test(reply) ? Number(reply) : reply;
@@ -231,19 +233,18 @@ export function createDistributedLock(client, options = {}) {
 						// Validate ownership AFTER it, then enforce the conservative
 						// lease deadline below before exposing the fence to user code.
 						// Separate single-key commands also work across Cluster slots.
-						if (await redis.get(fullK) !== leaseToken) throw new LockLostError(key);
+						if (await withBreaker(breaker, () => redis.get(fullK)) !== leaseToken) throw new LockLostError(key);
 					} catch (error) {
 						// Our own verdicts are not backend failures.
 						if (error instanceof LockLostError) mLost?.inc({ key_class: keyClass });
-						else if (!(error instanceof RangeError)) breaker?.failure(error);
-						try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch (releaseError) { breaker?.failure(releaseError); }
+						try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch { /* the TTL releases it */ }
 						throw error;
 					}
 					acknowledgedAt = monotonicNow();
 				}
 				if (acknowledgedAt >= leaseDeadline) {
 					mLost?.inc({ key_class: keyClass });
-					try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch (error) { breaker?.failure(error); }
+					try { await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken); } catch { /* the TTL releases it */ }
 					throw new LockLostError(key);
 				}
 				break;
@@ -284,8 +285,7 @@ export function createDistributedLock(client, options = {}) {
 			try {
 				if (lost || stopped) return;
 				const sentAt = monotonicNow();
-				const r = await evalCached(redis, HEARTBEAT_SCRIPT, 1, fullK, leaseToken, ttlMs);
-				breaker?.success();
+				const r = await withBreaker(breaker, () => evalCached(redis, HEARTBEAT_SCRIPT, 1, fullK, leaseToken, ttlMs));
 				if (lost || (stopped && !finishWaiter)) return;
 				if (Number(r) !== 1 || (settledAt ?? monotonicNow()) >= leaseDeadline) {
 					lost = true;
@@ -294,7 +294,6 @@ export function createDistributedLock(client, options = {}) {
 					controller.abort(lostError);
 				} else leaseDeadline = sentAt + ttlMs;
 			} catch (err) {
-				breaker?.failure(err);
 				// An error does not extend the deadline. A later refresh may still
 				// recover within it; the deadline-capped timer detects expiry.
 			} finally {
@@ -361,7 +360,7 @@ export function createDistributedLock(client, options = {}) {
 			if (!lost && inFlight) {
 				// The callback completed inside its lease, but its refresh never
 				// replied. Release best-effort without delaying completed work.
-				void evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken).catch(err => breaker?.failure(err));
+				void evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken).catch(() => {});
 			} else if (!lost) {
 				try {
 					const released = await evalCached(redis, RELEASE_SCRIPT, 1, fullK, leaseToken);
@@ -374,9 +373,7 @@ export function createDistributedLock(client, options = {}) {
 						mLost?.inc({ key_class: keyClass });
 						controller.abort(lostError);
 					}
-					breaker?.success();
 				} catch (err) {
-					breaker?.failure(err);
 					// Cleanup latency cannot invalidate work completed inside the lease.
 					if (settledAt >= leaseDeadline) {
 						lost = true;

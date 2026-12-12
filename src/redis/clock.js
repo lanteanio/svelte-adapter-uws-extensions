@@ -46,6 +46,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock
  */
 
+import { withBreaker } from '../shared/breaker.js';
 import { monotonicNow, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -305,14 +306,12 @@ export function createClusterClock(client, options = {}) {
 				// clock at the read instant is best estimated by their midpoint
 				// (assumes symmetric RTT, the standard NTP first-order estimate).
 				const t0 = wallEpoch();
-				const redisMs = await readRedisEpochMs(redis);
+				const redisMs = await withBreaker(breaker, () => readRedisEpochMs(redis));
 				const t1 = wallEpoch();
 				estimates.push(t0 + (t1 - t0) / 2 - redisMs);
 			}
-			breaker?.success();
 			redisSkew = median(estimates);
 		} catch (err) {
-			breaker?.failure(err);
 			// Keep the last good state rather than fabricating a zero.
 			if (onError) { try { onError(withoutCommandData(err)); } catch { /* swallow */ } }
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CLOCK_SAMPLE, { error: err });
@@ -366,14 +365,14 @@ export function createClusterClock(client, options = {}) {
 			try {
 				if (leader.isLeader()) {
 					const o = fusedRaw() - (wallEpoch() - redisSkew);
-					await redis.set(leaderKey, JSON.stringify({ o }), 'PX', Math.ceil(leaderTtlMs));
+					await withBreaker(breaker, () => redis.set(leaderKey, JSON.stringify({ o }), 'PX', Math.ceil(leaderTtlMs)));
 					leaderOffset = null; // a (re)elected leader stamps from its own clock
 				} else {
 					// Prefixed key first; the unprefixed legacy key only as a
 					// rolling-upgrade fallback, for as long as a pre-cutover
 					// leader is still the one publishing.
-					let raw = await redis.get(leaderKey);
-					if (raw == null && legacyLeaderKey !== null) raw = await redis.get(legacyLeaderKey);
+					let raw = await withBreaker(breaker, () => redis.get(leaderKey));
+					if (raw == null && legacyLeaderKey !== null) raw = await withBreaker(breaker, () => redis.get(legacyLeaderKey));
 					if (raw != null) {
 						const parsed = JSON.parse(raw);
 						if (parsed && typeof parsed.o === 'number' && Number.isFinite(parsed.o)) {
