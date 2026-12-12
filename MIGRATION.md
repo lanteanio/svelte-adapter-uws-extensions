@@ -552,6 +552,11 @@ needs `+psubscribe` and `&__keyevent@*__:del`. Back up `presence:pending` with
 the other presence keys; [storage recovery](./docs/recovery.md#restore-scope)
 gives each family's restore rule.
 
+When using `createTopicBroadcast`, allow `EVALSHA`, `EVAL`, `TIME`, `PTTL` and
+`PEXPIRE` alongside the sorted-set commands for `{topic-broadcast}:instances`.
+Presence checks and expiry now run on the owning Redis server. If Redis
+refuses discovery, the coordinator uses a short grace period for peer replies.
+
 ### Presence keyspace cleanup listens for `del` events
 
 **Symptom.** With `keyspaceNotifications: true`, a topic whose last instance

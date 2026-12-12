@@ -18,8 +18,8 @@ export interface TopicBroadcastOptions {
 
 	/**
 	 * Default whole-fan-out budget for `broadcast(...)` when the call omits
-	 * `timeoutMs`. The hard ceiling: the call resolves no later than this
-	 * even if a recorded instance never answers.
+	 * `timeoutMs`. Covers presence lookup, local subscribers and remote
+	 * replies together. Values above 2147483647 ms are rejected.
 	 * @default 5000
 	 */
 	requestTimeoutMs?: number;
@@ -78,7 +78,8 @@ export interface TopicBroadcast {
 	 * instance's own subscribers first, then every other live instance's.
 	 * Resolves as soon as every live instance has answered, or at `timeoutMs`,
 	 * whichever comes first; a non-answering subscriber/instance simply does
-	 * not contribute (partial-success).
+	 * not contribute (partial-success). The budget includes discovery and
+	 * local replies. A `timeoutMs` above 2147483647 ms is rejected.
 	 * Rejects with RangeError for an oversized request, or Error for an invalid
 	 * topic or event, before serving local subscribers or publishing to Redis.
 	 */

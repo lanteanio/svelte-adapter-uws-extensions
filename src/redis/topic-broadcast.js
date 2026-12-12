@@ -23,7 +23,7 @@
  *     out the whole `timeoutMs` on every call - a multi-second floor on a
  *     primitive that usually resolves in milliseconds. Instead each coordinator
  *     records itself in a heartbeated Redis sorted set (`{prefix}{...}:instances`,
- *     score = wall clock). The origin ALWAYS publishes the request, and reads the
+ *     score = Redis server time). The origin ALWAYS publishes the request, and reads the
  *     live instance set only to decide WHEN to stop waiting: with known peers it
  *     finishes as soon as every one has answered (or at `timeoutMs`); with no
  *     known peers it still waits a short grace window for a peer whose presence
@@ -50,7 +50,7 @@
  * @module svelte-adapter-uws-extensions/redis/topic-broadcast
  */
 
-import { randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { monotonicNow, randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
@@ -203,15 +203,15 @@ export function createTopicBroadcast(client, options = {}) {
 	let destroyPromise = null;
 
 	/**
-	 * In-flight outbound broadcasts: ref -> { collected, remaining, finish }.
-	 * @type {Map<string, { collected: any[], remaining: Set<string>, received: Set<string>, solePeer: boolean, finish: () => void }>}
+	 * In-flight outbound broadcasts, including discovery and local collection.
+	 * @type {Map<string, { collect: (from: string, replies: any[]) => void, finish: () => void }>}
 	 */
 	const pending = new Map();
 	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
 	const waitingPublishes = new Set();
 
 	let envelopeOversized = false;
-	function publish(obj, msg = JSON.stringify(obj)) {
+	function publish(obj, msg = JSON.stringify(obj), deadline = Infinity) {
 		if (destroyed) return;
 		if (!validator.acceptRaw(msg)) {
 			if (!envelopeOversized) {
@@ -234,7 +234,7 @@ export function createTopicBroadcast(client, options = {}) {
 		};
 		const send = () => {
 			waitingPublishes.delete(cancel);
-			if (destroyed || settled) { cancel(); return; }
+			if (destroyed || settled || monotonicNow() >= deadline) { cancel(); return; }
 			settled = true;
 			try {
 				redis.publish(channel, msg).then(() => b?.success(), (err) => b?.failure(err));
@@ -245,6 +245,7 @@ export function createTopicBroadcast(client, options = {}) {
 		if (subscriberReady) {
 			waitingPublishes.add(cancel);
 			subscriberReady.then(send, () => cancel());
+			return cancel;
 		} else {
 			send();
 		}
@@ -266,8 +267,7 @@ export function createTopicBroadcast(client, options = {}) {
 
 	/**
 	 * Read the live instance ids (those stamped within the TTL window). On a
-	 * Redis error returns `[]`, which makes the origin fall back to the
-	 * `timeoutMs` ceiling for completion rather than finishing prematurely.
+	 * Redis error returns `[]`, so the origin allows a short discovery window.
 	 * @returns {Promise<string[]>}
 	 */
 	async function liveInstances() {
@@ -338,16 +338,7 @@ export function createTopicBroadcast(client, options = {}) {
 		const { ref, to, r: replies, i: from } = env;
 		if (typeof ref !== 'string') return;
 		if (to !== instanceId) return; // targeted: only the origin collects
-		const slot = pending.get(ref);
-		if (!slot || typeof from !== 'string' || !Array.isArray(replies) || slot.received.has(from)) return;
-		slot.received.add(from);
-		for (const item of replies) slot.collected.push(item);
-		mReplies?.inc();
-		slot.remaining.delete(from);
-		// Early-complete only when we had a known peer set to drain. In sole-peer
-		// grace mode the grace timer owns completion (remaining started empty, so a
-		// size check would finish on the first straggler and drop later ones).
-		if (!slot.solePeer && slot.remaining.size === 0) slot.finish();
+		if (typeof from === 'string' && Array.isArray(replies)) pending.get(ref)?.collect(from, replies);
 	}
 
 	return {
@@ -405,56 +396,72 @@ export function createTopicBroadcast(client, options = {}) {
 			}
 			ensureSubscriber();
 
-			// Serve this instance's own subscribers concurrently with the fan-out.
-			const localPromise = handler
-				? Promise.resolve().then(() => handler(topic, event, data, { timeoutMs })).then((r) => (Array.isArray(r) ? r : [])).catch(() => [])
-				: Promise.resolve([]);
-
-			const live = await liveInstances();
-			const remaining = new Set(live.filter((id) => id !== instanceId));
-
-			// Per-instance cap on in-flight broadcasts (mirrors the registry's
-			// pending-request cap): a leaking caller hits the cap before the heap
-			// fills with collectors. Degrade to a local-only result rather than
-			// throwing into the caller's broadcast.
-			if (pending.size >= MAX_REGISTRY_PENDING_REQUESTS) {
-				mBroadcasts?.inc({ result: 'overflow' });
-				return await localPromise;
-			}
-
+			// One deadline covers discovery, local service and peer replies.
+			// Discovery is a completion hint, so a stalled read cannot delay
+			// publication or prevent collecting the replies already available.
+			const deadline = monotonicNow() + timeoutMs;
+			const overflow = pending.size >= MAX_REGISTRY_PENDING_REQUESTS;
+			const received = new Set();
 			const collected = [];
+			let remaining = null;
+			let localReplies = null;
+			let peerResult = overflow ? 'overflow' : null;
 			let finished = false;
-			let resolveDone;
+			let resolveDone, grace, cancelPublish;
 			const done = new Promise((resolve) => { resolveDone = resolve; });
-
-			// Always publish - presence decides WHEN to stop, never WHETHER to ask,
-			// so a peer whose presence write has not landed still receives the
-			// broadcast and can answer. With known peers, wait for all of them up to
-			// the budget; with none, wait a short grace window for a just-joined peer
-			// rather than concluding instantly that we are alone.
-			const solePeer = remaining.size === 0;
-			const waitMs = solePeer ? Math.min(timeoutMs, NO_KNOWN_PEER_GRACE_MS) : timeoutMs;
-			const timer = setTimer(() => finish('timeout'), waitMs);
+			const timer = setTimer(() => finish('timeout'), timeoutMs);
 			if (timer.unref) timer.unref();
 
 			function finish(result) {
 				if (finished) return;
 				finished = true;
 				clearTimer(timer);
-				pending.delete(ref);
-				mBroadcasts?.inc({ result: result || 'complete' });
-				resolveDone();
+				if (grace) clearTimer(grace);
+				cancelPublish?.();
+				if (!overflow) pending.delete(ref);
+				mBroadcasts?.inc({ result: overflow ? 'overflow' : result });
+				resolveDone((localReplies || []).concat(collected));
 			}
 
-			// In sole-peer (grace) mode completion is the grace timer alone: with no
-			// known peer count to drain, an early straggler reply must not finish the
-			// collector, so a second straggler within the window is still gathered.
-			pending.set(ref, { collected, remaining, received: new Set(), solePeer, finish: () => finish('complete') });
-			publish(request, encodedRequest);
+			function peersDone(result) {
+				peerResult = result;
+				if (localReplies) finish(result);
+			}
 
-			await done;
-			const localReplies = await localPromise;
-			return localReplies.concat(collected);
+			function collect(from, replies) {
+				if (peerResult || received.has(from)) return;
+				if (monotonicNow() >= deadline) return finish('timeout');
+				received.add(from);
+				for (const item of replies) collected.push(item);
+				mReplies?.inc();
+				if (remaining?.delete(from) && !remaining.size) peersDone('complete');
+			}
+
+			const serve = handler;
+			Promise.resolve().then(() => finished ? [] : serve?.(topic, event, data, { timeoutMs })).catch(() => []).then(replies => {
+				if (finished) return;
+				if (monotonicNow() >= deadline) return finish('timeout');
+				localReplies = Array.isArray(replies) ? replies : [];
+				if (peerResult) finish(peerResult);
+			});
+			if (overflow) return done;
+
+			pending.set(ref, { collect, finish: () => finish('complete') });
+			cancelPublish = publish(request, encodedRequest, deadline);
+			liveInstances().then(live => {
+				if (finished) return;
+				if (monotonicNow() >= deadline) return finish('timeout');
+				remaining = new Set(live.filter(id => id !== instanceId));
+				if (remaining.size) {
+					for (const id of received) remaining.delete(id);
+					if (!remaining.size) peersDone('complete');
+				} else if (timeoutMs > NO_KNOWN_PEER_GRACE_MS) {
+					// Do not finish on the first reply from an unlisted peer.
+					grace = setTimer(() => peersDone('timeout'), NO_KNOWN_PEER_GRACE_MS);
+					grace.unref?.();
+				}
+			});
+			return done;
 		},
 
 		/** Tear down the subscriber + heartbeat and drop this instance's presence. Idempotent. */

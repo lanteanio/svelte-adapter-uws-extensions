@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
-import { resetRuntimeEnv } from '../../src/shared/runtime.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { installSteppedClock } from '../helpers/stepped-clock.js';
 
 /** Flush pending microtasks + immediates so sync mock-redis pub/sub + async handlers settle. */
@@ -90,6 +91,105 @@ describe('redis topic-broadcast coordinator', () => {
 
 	it('refuses a per-call timeout above the supported timer ceiling', async () => {
 		await expect(make().broadcast('room', 'ping', null, { timeoutMs: 2 ** 31 })).rejects.toThrow();
+	});
+
+	describe('whole broadcast deadline', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => performance.now() } });
+		});
+		afterEach(() => { resetRuntimeEnv(); vi.useRealTimers(); });
+
+		it('keeps peer replies when the local handler misses the deadline', async () => {
+			const origin = make({ requestTimeoutMs: 10 }), peer = make();
+			const local = Promise.withResolvers();
+			origin.onRequest(() => local.promise);
+			peer.onRequest(serve(['peer']));
+			await vi.advanceTimersByTimeAsync(0);
+			const done = vi.fn();
+			const result = origin.broadcast('room', 'ping').then(done);
+			await vi.advanceTimersByTimeAsync(9);
+			expect(done).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(done).toHaveBeenCalledWith(['peer']);
+			local.resolve(['late']);
+			await result;
+			expect(done).toHaveBeenCalledOnce();
+		});
+
+		it('returns available replies at the deadline even during stalled presence discovery', async () => {
+			const origin = make(), peer = make();
+			origin.onRequest(serve(['local']));
+			peer.onRequest(serve(['peer']));
+			await vi.advanceTimersByTimeAsync(0);
+			const lookup = Promise.withResolvers();
+			const read = vi.spyOn(client.redis, 'eval').mockImplementationOnce(() => lookup.promise);
+			const done = vi.fn();
+			origin.broadcast('room', 'ping', null, { timeoutMs: 10 }).then(done);
+			await vi.advanceTimersByTimeAsync(10);
+			expect(read).toHaveBeenCalledOnce();
+			expect(done).toHaveBeenCalledWith(['local', 'peer']);
+			lookup.resolve([]);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(done).toHaveBeenCalledOnce();
+		});
+
+		it('ignores a local reply that arrives after the deadline before the timer runs', async () => {
+			let elapsed = 0;
+			setRuntimeEnv({ clock: { monotonic: () => elapsed } });
+			const origin = make({ requestTimeoutMs: 20 });
+			origin.onRequest(async () => { elapsed += 21; return ['late']; });
+			const result = origin.broadcast('room', 'ping');
+			await vi.advanceTimersByTimeAsync(20);
+			expect(await result).toEqual([]);
+		});
+
+		it('cancels a request waiting on subscribe and releases its breaker probe', async () => {
+			const subscribe = Promise.withResolvers();
+			const duplicate = client.duplicate.bind(client);
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				sub.subscribe = () => subscribe.promise;
+				return sub;
+			};
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+			try {
+				const origin = make({ breaker });
+				origin.onRequest(serve(['local']));
+				await vi.advanceTimersByTimeAsync(0);
+				breaker.failure(new Error('down'));
+				await vi.advanceTimersByTimeAsync(10);
+				const publish = vi.spyOn(client.redis, 'publish');
+				const out = origin.broadcast('room', 'ping', null, { timeoutMs: 10 });
+				expect(() => breaker.guard()).toThrow();
+				await vi.advanceTimersByTimeAsync(10);
+				expect(await out).toEqual(['local']);
+				const release = breaker.guard();
+				subscribe.resolve(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(publish).not.toHaveBeenCalled();
+				release();
+			} finally { breaker.destroy(); }
+		});
+
+		it('leaves a probe held by another operation untouched', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+			try {
+				breaker.failure(new Error('down'));
+				await vi.advanceTimersByTimeAsync(10);
+				const release = breaker.guard();
+				const read = vi.spyOn(client.redis, 'eval'), send = vi.spyOn(client.redis, 'publish');
+				const origin = make({ breaker });
+				origin.onRequest(serve(['local']));
+				const out = origin.broadcast('room', 'ping', null, { timeoutMs: 10 });
+				await vi.advanceTimersByTimeAsync(10);
+				expect(await out).toEqual(['local']);
+				expect(read).not.toHaveBeenCalled();
+				expect(send).not.toHaveBeenCalled();
+				expect(breaker.state).toBe('probing');
+				release();
+			} finally { breaker.destroy(); }
+		});
 	});
 
 	it('early-completes once every live instance answers (does not wait out the timeout)', async () => {
