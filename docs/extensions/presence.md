@@ -8,7 +8,18 @@ Redis-backed counterpart to the core `createPresence` plugin. Backend operations
 
 > **Authorization:** same as the in-memory presence plugin - the plugin shows whoever subscribes to the topic. Gate topic-subscribe in your handler. The `select` callback only chooses which fields of `ws.getUserData()` to publish; it does not gate identity. See [Authorize every extension call](../operations/authorization.md).
 
-With no `select`, presence copies only the configured `key` field into a roster entry, and only when its value is a string or a finite number; cursor copies only an own `id` the same way. Display names, avatars, profiles, the client address and everything else the upgrade hook returned stay on the server until a `select` names them. An explicit `select` is the application's own policy and its result is used as-is, so write it as an allowlist: `select: (ud) => ({ id: ud.id, name: ud.name })`. It receives the connection's userData unchanged, and what it returns is what peers see and what Redis stores. The in-memory plugins follow the same rule, so a roster keeps its shape when an app moves from one process to a cluster. The one exception is presence, which drops top-level `__`-prefixed, `constructor` and `prototype` names from the result: its cross-instance relay and its read-back from Redis drop them too, so the local join does the same and a user looks alike on every instance.
+With no `select`, presence copies only the configured `key` field into a
+roster entry. Cursor copies only an own `id`. Both accept strings and
+finite numbers. Display names, avatars, profiles and the client address
+stay on the server unless you include them explicitly.
+
+An explicit `select` receives the connection's userData unchanged. Peers
+see what it returns and Redis stores it, so use an allowlist such as
+`select: (ud) => ({ id: ud.id, name: ud.name })`.
+
+The in-memory plugins follow the same rule. Presence drops top-level
+`__`-prefixed, `constructor` and `prototype` names from the result at
+local join, across the relay and when reading back from Redis.
 
 The `key` is part of the wire and storage shape: it becomes the property/hash-field name for the roster entry. It is therefore resolved from the selected data. Any selected key starting with `__conn:` is stored and broadcast under `__conn:user:<key>` so it can never equal a generated key. The default `select` never copies a credential-shaped or transport name such as `sessionId`, `email` or `ip`; with one of those as `key`, presence warns at construction and gives each connection its own `__conn:<factory scope>:<counter>` key instead of leaking the value through the roster key. Choose a non-secret identifier for multi-tab dedup, or use an explicit `select` only when the configured key is intentionally public.
 
@@ -40,9 +51,35 @@ Cross-instance traffic on the dedicated `presence:events:{topic}` Redis pub/sub 
 
 Joins are staged with full rollback on failure: local state is set up first, then the Redis hashes are written, then the WebSocket is subscribed. If any step fails (circuit breaker trips, Redis is down, WebSocket closed during an async gap), all prior steps are undone - local maps, the Redis state, and any buffered diff entry are reversed. Compensating join+leave ops on the same key in the same tick collapse to nothing on the wire.
 
-**Storage layout.** `presence:topic:{topic}` is a hash keyed by `userKey` -> JSON `{data, ts}`; one field per unique user on the topic. It backs `list()` and `count()`. `presence:user:{topic}:{userKey}` is a hash keyed by `instanceId` (or generation-specific `instanceId:seq` and `grace:<owner>` fields when `grace > 0`) -> an opaque membership token; one field per live or held generation presenting this user. It is what `LEAVE_SCRIPT` consults to decide whether to broadcast a leave (no live or held field left after the script's `HDEL` means this instance was the last one). `presence:pending:{topic}` is a private hash keyed by `userKey` containing identity generations and committed-identity fences; it is excluded from public roster reads. When `grace > 0`, `presence:grace:{topic}:{userKey}` stores a colocated lease witness per held generation so a late expiry timer can announce the final departure once even after Redis auto-expires the public roster row, and reconnects or intentional leaves on any worker retire held leases atomically. Redis ACL key patterns must permit all four key families (`presence:*`) before upgrading. The per-field TTL on all hashes is set with `HPEXPIRE`, so a crashed instance's entries and expired grace leases auto-expire field-by-field without an application-side cleanup pass. Whole-key TTL is intentionally NOT set; the key implicitly disappears when its last field expires. The `{topic}` segment is a Redis hash tag, so all four hashes for a topic co-locate on one cluster slot and the join / leave / update / grace Lua scripts stay atomic on a Redis Cluster.
+**Storage layout.** Permit all four key families (`presence:*`) in Redis
+ACLs before upgrading. The `{topic}` hash tag places each topic's hashes
+in one Cluster slot so join, leave, update and grace scripts stay atomic.
 
-Leaves use an atomic Lua script (`LEAVE_SCRIPT`) that does `HDEL instanceId` on the per-user hash and counts the live fields left with `HKEYS`, which costs O(instances presenting that user). If none remain, it also `HDEL`s the userKey from the per-topic hash, publishes the leave event on the topic's event channel and returns 1, so peers learn of the leave in the same atomic step. Mass disconnect of N users is therefore O(N) Redis-blocked Lua time, regardless of the topic's total user count. `HLEN` is used neither here nor by `count()`: it keeps counting a field whose TTL has passed until the server's background expiry reclaims it, so a crashed instance's membership could suppress a leave or inflate the count. `count(topic)` counts the live fields of the per-topic hash on the server, O(users on the topic), and returns only the number. A closing connection writes its leaves before its close hook first awaits, outside the Redis client's shared in-flight pipeline budget, so a shutdown that closes every connection at once and exits without waiting still removes each entry and notifies peers.
+| Redis hash | Fields and purpose |
+| --- | --- |
+| `presence:topic:{topic}` | One field per `userKey` holding JSON `{data, ts}`. Backs `list()` and `count()`. |
+| `presence:user:{topic}:{userKey}` | Membership tokens keyed by `instanceId` or, with grace, `instanceId:seq` and `grace:<owner>`. One field per live or held generation. |
+| `presence:pending:{topic}` | Private identity generations and committed-identity fences by `userKey`. Roster reads exclude this hash. |
+| `presence:grace:{topic}:{userKey}` | With `grace > 0`, one lease witness per held generation lets a late timer announce final departure once after the public row expires. Reconnects or intentional leaves on any worker retire held leases atomically. |
+
+`HPEXPIRE` expires fields individually after a crash or a grace period.
+The last field's expiry removes the hash without a whole-key TTL or an
+application cleanup pass.
+
+**Leaving a room.** `LEAVE_SCRIPT` removes the departing field with `HDEL instanceId`
+and counts live fields with `HKEYS`, costing O(instances presenting that user).
+When none remain, the script also removes the user from the topic hash,
+publishes the leave and returns 1 in the same atomic step.
+
+Disconnecting N users takes O(N) Redis-blocked Lua time regardless of
+roster size. `HLEN` can include expired fields until background expiry
+reclaims them. Both the leave script and `count(topic)` count live fields
+instead. `count(topic)` scans O(users on the topic) on the server and
+returns only the number.
+
+The close hook writes leaves before its first await, outside the Redis
+client's shared in-flight pipeline budget, so simultaneous shutdown can
+remove each entry and notify peers.
 
 Crashed-instance cleanup is implicit: the heartbeat refreshes per-field TTLs via `HPEXPIRE` on every tick, so an instance that stops heartbeating loses its presence entries field-by-field as Redis expires them. The previous heartbeat-driven CLEANUP_SCRIPT pass is no longer needed - the server (Redis 7.4+ / Valkey 9.0+) does the work in its background expiry task. Zombie cleanup of locally-dead WebSockets still runs on the heartbeat interval: each tick probes every tracked WebSocket via `getBufferedAmount()` and synchronously purges any whose call throws before the HPEXPIRE refresh runs. The heartbeat timer starts on the tracker's first `join` or `sync`, so a tracker created at startup and never used runs no timer.
 
@@ -148,7 +185,30 @@ const presence = createPresence(redis, {
 });
 ```
 
-A direct `update()` from server code can write any other name except the identity peers see (the key field, `id`, `userId`, `role`, `roles`, `userRole`, in any case or separator spelling; a configured key with no ASCII letters or digits after lowercasing reserves only its exact spelling), `__`-prefixed and prototype names, credential-shaped, personal-data and transport names such as `apiKey`, `email` or `ip`, and names longer than 64 characters. Outside production the first refusal of each identity name logs a warning. When `clientUpdateFields` is set it is the whole rule for server calls too: a server call then writes only listed names, and every listed name is one any client can also write for itself, so there is no way to let only the server write an identity name such as `role`. The identity in `select` is read once per connection, when it joins. A server-owned value that changes during a session, such as a promoted host, goes under a name of its own that is not reserved (`isHost`, say) and is written with `update()`; that works while `clientUpdateFields` is unset, because a server call may then write any unreserved name and a client none. With `clientUpdateFields` set, a server call writes only listed names, and clients can write those too. A dynamic field relayed by another instance or read back from Redis gets the same rule, so a forged relay message or a value written straight into Redis cannot add a dynamic field `update()` refuses. The identity data on those paths is screened like the local join's: only `__`-prefixed, `constructor` and `prototype` names are dropped from it. `list()` returns the same value as the `state` snapshot: the identity plus the durable fields.
+**Updates from server code.** The identity in `select` is read once per
+connection at join. A direct `update()` cannot change it.
+
+| `clientUpdateFields` | Server writes | Client writes |
+| --- | --- | --- |
+| Unset | Any unreserved name, including a server-owned value like `isHost`. | None. |
+| Configured | Only listed names. | The same names for the client's own entry. |
+
+Keep `clientUpdateFields` unset for server-only updates. Every listed
+name is client-writable, so it cannot make `role` a server-only field.
+
+**Reserved names.** The key field, `id`, `userId`, `role`, `roles` and
+`userRole` are reserved regardless of case or separators. A configured
+key without ASCII letters or digits after lowercasing reserves only its
+exact spelling. Outside production, the first refusal of each identity
+name logs a warning.
+
+The store also rejects `__`-prefixed and prototype names, credential,
+personal-data and transport names such as `apiKey`, `email` or `ip`, and
+names longer than 64 characters.
+
+Relayed updates and Redis reads apply the same dynamic field checks.
+Identity data follows the local join rules above. `list()` returns the
+same identity and durable fields as the `state` snapshot.
 
 Additive and wire-compatible: a deployment that never calls `update()` sends the byte-identical `{joins, leaves}` diff as before, and an old client ignores `updates`. The behavior mirrors the bundled in-memory `presence.update` / `transient` in `svelte-adapter-uws`, so the same client store handles both single-instance and clustered deployments.
 

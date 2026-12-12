@@ -52,18 +52,23 @@ determine whether the framework-owned root-cause event exists. A throwing or rej
 sink falls back to console so it cannot erase the original failure. The
 returned disposer unregisters only its own installation: nested registrations
 resume the newest sink that is still active, and disposing an older
-registration out of order can never resurrect it later. Assertion violations
+registration out of order can never resurrect it later.
+
+Assertion violations
 (`event=invariant.violated`) are the exception: as in the adapter, they are
 written straight to the console with `console.error` and never reach an
 installed sink. The three one-shot configuration advisories and the
-diagnostic pipeline's own last-resort lines are console-only too. A caught
-error is reported with its own text, connection-string passwords removed.
+diagnostic pipeline's own last-resort lines are console-only too.
+
+A caught error is reported with its own text, connection-string passwords removed.
 Where a backend error repeats what was sent or received - an unknown
 command's arguments, or a reply ioredis could not match to a command - that
 part is cut, as is a channel or key built from a topic or a client identity
 where the reporting code knows it. A custom NOTIFY parser's error is reported
 by name and code only, since its text can quote the payload. What an application callback
-throws is reported as the application wrote it. Every failure event
+throws is reported as the application wrote it.
+
+Every failure event
 this package can emit is indexed in the [error reference](../errors.md)
 with its cause, consequence, recovery, and next action, and `npm run check`
 fails on a console failure line that is neither indexed nor recorded as a
