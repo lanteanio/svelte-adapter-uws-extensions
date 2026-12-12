@@ -4,6 +4,7 @@ import { createRedisIo } from '../../src/redis/cursor/redis-io.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { keySlot, coalescedByOwner } from '../../src/shared/cluster.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
+import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -91,7 +92,7 @@ it('writes a cursor topic again after its previous snapshot call failed as a who
 		io.queueSnapshot(topic, 'k', {}, { x: 2 });
 		io.flushSnapshot(); await flush();
 		expect(o.execs.A).toBe(2);
-		expect(JSON.parse((await client.redis.hgetall(io.hashKey(topic))).k).data).toEqual({ x: 2 });
+		expect(JSON.parse((await snapshotRows(client.redis, io.hashKey(topic))).k).data).toEqual({ x: 2 });
 	} finally { io.dispose(); }
 });
 
