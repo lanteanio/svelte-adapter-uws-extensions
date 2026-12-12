@@ -2,6 +2,11 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
+Erasure leaves sockets connected. To end access as well, invalidate the credentials
+and explicitly [revoke the identity](../redis-revocation.md#erasure-and-revocation)
+before calling `live.forget`. The revocation registry tracks every matching socket,
+including devices that no longer own the connection registry's routing entry.
+
 svelte-realtime's `live.forget(userId)` erases a user from the framework's in-memory state on its own; to erase the user's DURABLE rows across a cluster, compose the backend stores you already wired into one store via `createForgetStore` and hand it to `configureForget`. Aggregates declared with `forget: 'reset'` also need one reset generation shared by every worker, or each worker re-keys its privacy noise on its own and two workers' values can be differenced: pass `createAggregateGenerationStore(redis, { namespace })` from `svelte-adapter-uws-extensions/redis/aggregate-generations` or its PostgreSQL counterpart from `svelte-adapter-uws-extensions/postgres/aggregate-generations` as `realtime({ aggregateGenerationStore })`, and see [aggregate reset generations](../aggregate-generations.md) for issuing erasure tokens, capacity and durability. Configure `jobs: createForgetJobStore(client)` to retain erasure requests and resume interrupted shared steps. See [Redis erasure jobs](../redis-erasure-jobs.md) or [PostgreSQL erasure jobs](../postgres-erasure-jobs.md).
 
 ```js

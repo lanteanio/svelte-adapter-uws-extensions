@@ -35,6 +35,29 @@ Generate at least 32 cryptographically random secret bytes and distribute the sa
 
 Awaiting `revoke` confirms local close requests and Redis acceptance. Its result counts local sockets. Other workers receive commands on their next poll or reconnect. If erasure requires synchronous access denial, invalidate credentials and gate subsequent operations before starting it. Set `windowMs` at least as long as your maximum upgrade-to-open interval. A disconnected worker refuses new authenticated opens until it has caught up. Anonymous opens continue. A delayed command still closes existing sockets. Fresh opens use the remaining interval measured on Redis at the last read, with a conservative allowance for delivery of that reply.
 
+## Erasure and revocation
+
+A plain `live.forget` call does not request revocation. Neither does deleting a
+connection registry entry. When you need both operations, invalidate credentials
+and block new work first. Then call `await revocations.revoke(identity)` before
+`await live.forget(userId, { tenantId })`. Use the same identity your trusted
+selector returned at open. If user IDs are tenant-local, include the tenant in
+that identity on every worker, for example `JSON.stringify([tenantId, userId])`
+within the 256-byte limit.
+
+For an erasure request over WebSocket, pass `{ keep: ws }` only for the requesting
+socket. Allow just the erasure response, then close that socket with
+`ws.end(4403, 'session_revoked')`. If revocation rejects, handle the error before
+proceeding with erasure. Some sockets may have closed already.
+
+## Recovery
+
+A receiving worker retries a failed close or hold release on its next poll. Later commands
+can still close their own sockets, even across stream pages. Redis keeps the
+worker's acknowledgement behind the first failed command so that a replacement
+worker can recover it. Authenticated opens stay blocked on that worker while
+cleanup fails. Call `ready()` to surface an outstanding failure.
+
 To release presence holds, pass a synchronous `releaseHeld(identity)` that releases matching holds in this worker's rooms. Call the registry close hook after presence has processed close. Set `holdWindowMs` at least as long as the longest local hold and provide `heldIdentities()` when holds may survive restart or predate the hook. This callback enumerates locally held raw identities within `maxTracked`. Redis sees only namespace-scoped HMACs. Both callbacks must tolerate repeated delivery.
 
 Use a durable Redis configuration and a stable unique `workerId` for every worker slot. A restarted slot rebuilds its late-open fences. A previous owner that detects replacement closes its tracked sockets. Finish draining a retiring worker and await `destroy()` to close remaining tracked identities and retire the slot. A crash leaves its slot available for recovery using the same id. Retiring a slot while it still has application-owned presence holds requires application cleanup.

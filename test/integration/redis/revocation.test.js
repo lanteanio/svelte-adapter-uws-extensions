@@ -2,11 +2,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createConnectionRegistry } from '../../../src/redis/registry.js';
+import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { createBackendClient } from '../helpers/backend.js';
 import { createRevocation, RevocationError } from '../../../src/redis/revocation.js';
 
 import { monotonicNow, resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 
+const realtime = process.env.SVELTE_REALTIME_DIR
+	? pathToFileURL(resolve(process.env.SVELTE_REALTIME_DIR, 'src/server.js'))
+	: new URL('../../../../svelte-realtime/src/server.js', import.meta.url);
 const clients = [], registries = [];
 const secret = randomBytes(32);
 function worker(workerId, namespace, options = {}, intercept) {
@@ -62,6 +70,88 @@ describe('durable identity revocation', () => {
 		const late = socket('person');
 		expect(b.hooks.open(late)).toBe(false);
 		expect(late.end).toHaveBeenCalledWith(4403, 'user_banned');
+	});
+
+	it('polls every matching socket after reconnect without an explicit reader refresh', async () => {
+		const n = randomUUID(), a = worker('a', n), b = worker('b', n, { pollIntervalMs: 20 });
+		await Promise.all([a.ready(), b.ready()]);
+		const keep = socket('person'), first = socket('person'), second = socket('person'), other = socket('other');
+		expect(a.hooks.open(keep)).toBe(true);
+		for (const ws of [first, second, other]) expect(b.hooks.open(ws)).toBe(true);
+		const ended = once(b.client.redis, 'end');
+		b.client.redis.disconnect();
+		await ended;
+		await a.revoke('person', { keep });
+		expect(first.end).not.toHaveBeenCalled();
+		await b.client.redis.connect();
+		await vi.waitFor(() => {
+			for (const ws of [first, second]) expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
+		}, { timeout: 5000 });
+		expect(keep.end).not.toHaveBeenCalled();
+		expect(other.end).not.toHaveBeenCalled();
+	});
+
+	it('retries release with the original identity after a synchronous close removes its last socket', async () => {
+		const n = randomUUID(), release = vi.fn().mockImplementationOnce(() => { throw Error('busy'); });
+		const a = worker('a', n), b = worker('b', n, { releaseHeld: release });
+		await Promise.all([a.ready(), b.ready()]);
+		const ws = socket('person');
+		ws.end.mockImplementation(code => b.hooks.close(ws, { code }));
+		expect(b.hooks.open(ws)).toBe(true);
+		await a.revoke('person');
+		await expect(b.ready()).rejects.toMatchObject({ code: 'release_failed' });
+		await b.ready();
+		expect(release.mock.calls).toEqual([['person'], ['person']]);
+		expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
+	});
+
+	it('keeps closing later identities across pages while an earlier close is retried', async () => {
+		const n = randomUUID(), a = worker('a', n), b = worker('b', n);
+		await Promise.all([a.ready(), b.ready()]);
+		const stuck = socket('first'), next = socket('next'), last = socket('last');
+		stuck.end.mockImplementationOnce(() => { throw Error('busy'); });
+		for (const ws of [stuck, next, last]) expect(b.hooks.open(ws)).toBe(true);
+		await a.revoke('first');
+		await a.revoke('next');
+		for (let i = 0; i < 63; i++) await a.revoke('gap-' + i);
+		await a.revoke('last');
+		await expect(b.ready()).rejects.toMatchObject({ code: 'close_failed' });
+		for (const ws of [next, last]) expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
+		const [, readers] = redisKeys(a.client, n);
+		expect((await a.client.redis.zrange(readers, 0, 0, 'WITHSCORES'))[1]).toBe('0');
+		await b.ready();
+		expect(stuck.end).toHaveBeenCalledTimes(2);
+		expect((await a.client.redis.zrange(readers, 0, 0, 'WITHSCORES'))[1]).toBe('66');
+	});
+
+	it('erases registry state without closing sockets until explicitly revoked', async () => {
+		const server = process.env.SVELTE_REALTIME_DIR || existsSync(realtime) ? await import(realtime.href) : null;
+		const n = randomUUID(), a = worker('a', n), b = worker('b', n);
+		await Promise.all([a.ready(), b.ready()]);
+		const registry = createConnectionRegistry(b.client, { identify: ws => ws.getUserData().identity, keyPrefix: n });
+		const ws = socket('person');
+		ws.getUserData = () => ({ identity: 'person', sessionId: 'live' });
+		try {
+			expect(b.hooks.open(ws)).toBe(true);
+			await registry.hooks.open(ws, {});
+			expect(await registry.lookup('person')).not.toBeNull();
+			const store = createForgetStore({ registry });
+			if (server) {
+				server.configureForget({ store });
+				await server.live.forget('person', { tenantId: null });
+			} else {
+				await store.purgeUser(null, 'person');
+			}
+			expect(await registry.lookup('person')).toBeNull();
+			await b.ready();
+			expect(ws.end).not.toHaveBeenCalled();
+			await a.revoke('person');
+			await b.ready();
+			expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
+		} finally {
+			server?.configureForget(null);
+			await registry.destroy();
+		}
 	});
 
 	it('separates scopes and identities on the wire and rejects inconsistent secrets', async () => {

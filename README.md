@@ -135,6 +135,7 @@ see [public entry points](docs/public-entries.md).
 | Measure clock drift | `redis/clock-skew` | Redis | [Sampling](docs/extensions/clock-skew.md) |
 | Share a clock | `redis/clock` | Redis | [Cluster clock](docs/extensions/clock.md) |
 | Store sessions | `redis/session` | Redis | [Sessions](docs/extensions/session.md) |
+| Revoke an identity across workers | `redis/revocation` | Redis | [Identity revocation](docs/redis-revocation.md) |
 | Find user connections | `redis/registry` | Redis | [Registry](docs/extensions/registry.md) |
 | Reuse completed results | `redis/idempotency`, `postgres/idempotency` | Either | [Idempotency](docs/extensions/idempotency.md) |
 | **Background work** | | | |

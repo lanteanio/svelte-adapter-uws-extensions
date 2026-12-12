@@ -63,8 +63,12 @@ local high = last and seq(last) or 0
 if cursor > high then return {'history_gap'} end
 if op == 'read' then
   local limit = math.min(high, tonumber(ARGV[5]))
-  local entries = redis.call('XRANGE', KEYS[1], decimal(cursor + 1) .. '-0', decimal(limit) .. '-0', 'COUNT', 64)
-  if limit > cursor and (#entries == 0 or seq(entries[1]) ~= cursor + 1) then return {'history_gap'} end
+  -- Read past a pending local close without moving the durable cursor.
+  -- On process replacement the reader starts at the durable position again.
+  local scanned = math.max(cursor, tonumber(ARGV[6]) or 0)
+  if scanned > high then return {'history_gap'} end
+  local entries = redis.call('XRANGE', KEYS[1], decimal(scanned + 1) .. '-0', decimal(limit) .. '-0', 'COUNT', 64)
+  if limit > scanned and (#entries == 0 or seq(entries[1]) ~= scanned + 1) then return {'history_gap'} end
   return {'ok', cursor, high, now(), entries}
 end
 if op ~= 'append' then return {'history_gap'} end

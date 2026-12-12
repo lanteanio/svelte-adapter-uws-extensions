@@ -45,6 +45,11 @@ export function createRevocation(client, options) {
 	const signature = digest('configuration', [windowMs, maxWorkers, maxEvents]);
 	const rows = new Map(), enrolled = new WeakMap();
 	const recent = new Map(), pending = new Map();
+	// A synchronous close hook can remove the last socket before releaseHeld
+	// fails. Retain the local identity for that retry. The stream cannot trim
+	// unacknowledged records, so at most maxEvents can be outstanding.
+	const retries = new Map();
+	let scanned = 0;
 	let currentRegistry, inOpen, closing, predecessor, retirement;
 	let attemptedRegistration = false, registrationUncertain = false;
 	let earliestExpiry = Infinity, refuseUnknownUntil = 0, pendingOverflow = 0, acknowledged = 0;
@@ -225,13 +230,31 @@ export function createRevocation(client, options) {
 				retirement = registration[2];
 			}
 		}
-		let through = MAX_SEQUENCE;
+		let through = MAX_SEQUENCE, deliveryError;
+		let retrying = retries.size > 0;
+		function deliver(sequence, id, reason, raw) {
+			try {
+				if (reason) apply(id, reason, undefined, raw);
+				else release(id, raw);
+				retries.delete(sequence);
+			} catch (error) {
+				admitted = false;
+				deliveryError ??= error;
+				retries.set(sequence, { id, reason, raw });
+			}
+		}
 		for (;;) {
 			if (stopped) return;
-			const [, from, high, now, entries] = await command('read', through);
+			const [, from, high, now, entries] = await command('read', through, scanned);
 			const observed = monotonicNow();
 			through = Math.min(through, Number(high));
-			let sequence = Number(from);
+			// Check ownership before retrying. Keep processing later identities
+			// even if a close or presence release keeps failing on this worker.
+			if (retrying) {
+				for (const [seq, record] of retries) deliver(seq, record.id, record.reason, record.raw);
+				retrying = false;
+			}
+			let sequence = Math.max(Number(from), scanned);
 			for (const [streamId, fields] of entries) {
 				sequence++;
 				const [atName, at, digestName, id, reasonName, reason, originName, origin] = fields;
@@ -243,15 +266,20 @@ export function createRevocation(client, options) {
 				const remaining = Number(at) + windowMs - Number(now);
 				remember(id, reason, observed + remaining, observed);
 				if (origin !== owner) {
-					if (!cold || remaining > 0) apply(id, reason);
-					else if (sequence > previouslyAcknowledged) release(id);
+					if (!cold || remaining > 0) deliver(sequence, id, reason, rows.get(id)?.raw);
+					else if (sequence > previouslyAcknowledged) deliver(sequence, id, undefined, undefined);
 				}
 			}
-			if (sequence !== Number(from)) await command('ack', from, sequence);
-			acknowledged = sequence;
+			scanned = sequence;
+			// Retries are inserted in stream order, and a failed retry keeps
+			// its position. Only a contiguous successful prefix can be trimmed.
+			const settled = retries.size ? retries.keys().next().value - 1 : sequence;
+			if (settled !== Number(from)) await command('ack', from, settled);
+			acknowledged = settled;
 			if (sequence >= through) break;
 			if (!entries.length) throw new RevocationError('history_gap');
 		}
+		if (deliveryError) throw deliveryError;
 		cold = false;
 		if (epoch !== transportEpoch) throw new RevocationError('transport_unavailable');
 		admitted = !stopped;
@@ -335,6 +363,7 @@ export function createRevocation(client, options) {
 			rows.clear();
 			currentRegistry = undefined;
 			recent.clear();
+			retries.clear();
 			destroyed = true;
 		}
 	};
