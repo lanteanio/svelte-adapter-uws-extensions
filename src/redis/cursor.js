@@ -1135,6 +1135,8 @@ export function createCursor(client, options = {}) {
 	}
 
 	async function read(topic) {
+		const admission = redisIo.pendingAdmission(topic);
+		if (admission) await admission;
 		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
 			const key = hashKey(topic);

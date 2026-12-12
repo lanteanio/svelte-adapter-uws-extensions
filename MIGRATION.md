@@ -693,8 +693,12 @@ Readers and erasure scans never follow orphan keys. They expire on Redis.
 An existing room hash keeps its positions and checks individual receipts.
 This also applies after an erasure and when the key has no usable hash tag.
 A receipt contains the tenant and user digest, an operation identifier,
-the movement generation, a timestamp and the removal state. It contains no
-position or user projection. The cursor TTL and normal cleanup age it out.
+the movement generation, a timestamp, an expiry and the removal state. It
+contains no position or user projection. Cleanup honors the erasing worker's
+expiry even when a different worker uses a shorter cursor TTL. The first
+write reserves the room and reads primary time before sending positions. A
+reservation that takes a second or longer can miss that update. The next
+movement starts a new reservation.
 The roster and `list()` omit receipts and generation metadata.
 
 After a partial Redis failure, retry `purgeUser` for the same tenant and user.

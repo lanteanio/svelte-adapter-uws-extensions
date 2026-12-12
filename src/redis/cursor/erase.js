@@ -54,6 +54,26 @@ export function erasureStateKey(key) {
 	return close > open + 1 ? key + ':erase' : null;
 }
 
+// A first command has no generation or primary clock yet. Reserve a
+// generation, but store no position until the worker has checked that its
+// command did not outlive the erasure window or lose the local activation.
+export const PREPARE_SNAPSHOT = `
+pcall(redis.replicate_commands)
+${REDIS_NOW}
+local token = ''
+if #KEYS == 3 then
+  local field = '\\0cursor.active'
+  token = redis.call('HGET', KEYS[1], field)
+  if not token and redis.call('EXISTS', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) ~= '1' then
+    token = string.sub(KEYS[3], -22)
+    redis.call('HSET', KEYS[1], field, token)
+    redis.call('EXPIRE', KEYS[1], ARGV[1] * 2)
+    redis.call('SET', KEYS[2], '0', 'EX', ARGV[1] * 2)
+  end
+end
+return {0, token or '', now}
+`;
+
 // Match the activation written by the erasure in the same Redis operation
 // that stores the snapshot. A peer can erase after this worker submits a
 // write but before Redis executes it or before the relay reaches this worker.
@@ -61,30 +81,28 @@ export const SNAPSHOT_SCRIPT = `
 -- CURSOR_SNAPSHOT_V1
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
+local issued = string.match(ARGV[1], '(%d+)$')
+if issued then
+  -- A retained room has no generation fence. Its eraser could use the
+  -- shortest allowed lifetime (one second), even if this writer uses more.
+  if now < tonumber(issued) or (#KEYS == 1 and now - tonumber(issued) >= 1000) then return 0 end
+  ARGV[1] = string.sub(ARGV[1], 1, -1 - #issued)
+  if #KEYS == 1 and redis.call('HGET', KEYS[1], '\\0cursor.active') then return 0 end
+end
 ${STAMP_JSON}
 for i = 4, #ARGV, 2 do ARGV[i] = stamp(ARGV[i]) end
 if #KEYS == 3 then
   local field = '\\0cursor.active'
   local token = redis.call('HGET', KEYS[1], field)
   local proposed = string.sub(KEYS[3], -22)
-  local intent = string.sub(ARGV[1], -1)
-  local fresh = intent == '+'
-  if fresh or intent == '?' then
-    ARGV[1] = string.sub(ARGV[1], 1, -2)
-    if not fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-  elseif token ~= proposed then
+  if token ~= proposed then
     -- A surviving mover may have a renewal in flight during an erasure.
     -- Use the canonical receipt check only within the original retirement
     -- window, while that receipt is guaranteed to remain in the hash.
     if token or redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
     local marker = redis.pcall('GET', KEYS[3])
-    local retired = type(marker) == 'string' and tonumber(string.match(marker, '^retired:(%d+)$'))
-    if not retired or now < retired or now - retired >= ARGV[2] * 1000 then return 0 end
-  end
-  if token and token ~= proposed then return {0, token, now} end
-  if fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) ~= '1' then
-    token = proposed
-    redis.call('HSET', KEYS[1], field, token)
+    local deadline = type(marker) == 'string' and tonumber(string.match(marker, '^retired:(%d+)$'))
+    if not deadline or now >= deadline then return 0 end
   end
   if token then
     redis.call('EXPIRE', KEYS[1], ARGV[2] * 2)
@@ -136,7 +154,7 @@ for first = 3, #ARGV, 256 do
     end
   end
 end
-if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+if stored > 0 and redis.call('PTTL', KEYS[1]) < ARGV[2] * 1000 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return stored
 `;
 
@@ -177,6 +195,8 @@ pcall(redis.replicate_commands)
 ${REDIS_NOW}
 local field, marker, subject = ARGV[1], ARGV[2], ARGV[3]
 local activation = ARGV[12]
+local lifetime = tonumber(ARGV[8]) * 1000
+local deadline = string.format('%.0f', now + lifetime)
 -- Move every other cursor intact. A command in flight cannot HSET into
 -- the retired string, and the active pointer can never select it again.
 local token = redis.call('HGET', KEYS[1], '\\0cursor.active')
@@ -188,7 +208,7 @@ if token then
   else
     redis.call('DEL', KEYS[1])
   end
-  redis.call('SET', KEYS[3], 'retired:' .. string.format('%.0f', now), 'EX', ARGV[8] * 2)
+  redis.call('SET', KEYS[3], 'retired:' .. deadline, 'EX', ARGV[8] * 2)
 end
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
@@ -241,12 +261,11 @@ if value then
 elseif not retry and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.subject == subject and (activation == '' or receipt.activation == activation))) then
   return 0
 end
-local state = {subject=subject, activation=activation, nonce=ARGV[11], state='prepared', ts=string.format('%.0f', now)}
+local state = {subject=subject, activation=activation, nonce=ARGV[11], state='prepared', ts=string.format('%.0f', now), deadline=deadline}
 if #KEYS >= 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[8]) end
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
 -- RENAME carries over the old room's remaining TTL, which can be close
 -- to zero. A receipt must last a full cursor lifetime from this erasure.
-local lifetime = tonumber(ARGV[8]) * 1000
 if redis.call('PTTL', KEYS[1]) < lifetime then redis.call('PEXPIRE', KEYS[1], lifetime) end
 redis.call('HDEL', KEYS[1], field)
 state.state = 'deleted'

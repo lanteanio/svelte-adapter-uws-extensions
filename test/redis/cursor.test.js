@@ -214,6 +214,7 @@ describe('redis cursor', () => {
 				profile: { avatarUrl: '/a.png', sessionToken: 'inner-secret' }
 			}), 'room', { x: 5, y: 5 }, platform);
 			const join = platform.published.find((p) => p.event === 'join');
+			await c.list('room');
 			const storedHash = client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}')));
 			const stored = [...storedHash.values()];
 			c.destroy();
@@ -274,6 +275,7 @@ describe('redis cursor', () => {
 			});
 			const profile = { name: 'Alice', sessionToken: 'shared-by-policy', __note: 'kept' };
 			c.update(mockWs({ id: '1', authorName: 'Ada', profile }), 'room', { x: 1 }, platform);
+			await c.list('room');
 			const stored = JSON.parse([...client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}'))).values()][0]).user;
 			c.destroy();
 
@@ -291,6 +293,7 @@ describe('redis cursor', () => {
 				select: () => JSON.parse('{"id":"1","__role":"mod","constructor":"x"}')
 			});
 			c.update(mockWs({ id: '1' }), 'room', { x: 1 }, platform);
+			await c.list('room');
 			const stored = JSON.parse([...client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}'))).values()][0]).user;
 			c.destroy();
 
@@ -1239,6 +1242,7 @@ describe('redis cursor', () => {
 
 			c.update(ws, 'canvas', { x: 42, y: 99 }, platform);
 
+			await c.list('canvas');
 			// Read directly from Redis hash
 			const all = await snapshotRows(client.redis, 'test:cursor:{canvas}');
 			const keys = Object.keys(all);
@@ -2487,6 +2491,7 @@ describe('redis cursor', () => {
 			const ws = mockWs({ id: '1' });
 
 			c.update(ws, 'canvas', { x: 1 }, platform);
+			expect(await c.list('canvas')).toHaveLength(1);
 
 			breaker.failure();
 			platform.reset();

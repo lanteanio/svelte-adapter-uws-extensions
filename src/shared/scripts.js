@@ -36,7 +36,8 @@ local stale = {}
 for i = 1, #all, 2 do
   local ok, parsed = pcall(cjson.decode, all[i+1])
   local ts = ok and type(parsed) == 'table' and tonumber(parsed.ts or parsed[4]) or nil
-  if not ts or (now - ts) > ttlMs then
+  local deadline = ts and parsed.state and tonumber(parsed.deadline)
+  if not ts or (deadline and now >= deadline) or (not deadline and (now - ts) > ttlMs) then
     stale[#stale + 1] = all[i]
   end
 end

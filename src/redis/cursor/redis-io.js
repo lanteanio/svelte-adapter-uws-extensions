@@ -22,7 +22,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -410,6 +410,7 @@ export function createRedisIo({
 	}
 
 	const generations = new Map();
+	const admissions = new Map();
 
 	// The first write obtains the primary clock and reserves a unique generation.
 	// Renew before half a TTL passes. The anchor outlives every acknowledged
@@ -417,21 +418,22 @@ export function createRedisIo({
 	function snapshotCommand(topic) {
 		const hash = hashKey(topic);
 		const state = erasureStateKey(hash);
-		let current = generations.get(topic);
+		const current = generations.get(topic);
 		const started = monotonicNow();
 		const elapsed = current && started - current.sampled;
-		if (current && Number.isFinite(elapsed) && elapsed >= cursorTtlMs) current = null;
 		if (current && elapsed >= 0 && elapsed < cursorTtlMs / 2) {
 			return { command: ['hset', current.key], ts: current.now + Math.floor(elapsed) };
 		}
-		const write = evalCachedName(redis, SNAPSHOT_SCRIPT);
-		if (!state) return { command: [write, 1, hash, ERASE_FIELD, cursorTtl] };
-		const key = current?.key ?? generationKey(hash, Buffer.from(randomBytes(16)).toString('base64url'));
-		if (!current && activeTopics.has(topic)) generations.set(topic, { key, sampled: -Infinity, now: 0 });
-		// Only a fresh random key may create a generation. Concurrent first
-		// moves can join a pending nomination. Renewals require an exact match.
-		const intent = !current ? '+' : current.sampled === -Infinity ? '?' : '';
-		return { command: [write, 3, hash, state, key, ERASE_FIELD + intent, cursorTtl], started };
+		if (current && elapsed >= 0 && elapsed < cursorTtlMs) {
+			return { command: [evalCachedName(redis, SNAPSHOT_SCRIPT), 3, hash, state, current.key, ERASE_FIELD, cursorTtl], started };
+		}
+		const prepare = evalCachedName(redis, PREPARE_SNAPSHOT);
+		if (!state) return { command: [prepare, 1, hash, cursorTtl], started, prepare: true };
+		// Concurrent reservations must not share a proposal. A delayed second
+		// command must never reselect a generation that already expired.
+		if (current) generations.delete(topic);
+		const key = generationKey(hash, Buffer.from(randomBytes(16)).toString('base64url'));
+		return { command: [prepare, 3, hash, state, key, cursorTtl], started, prepare: true };
 	}
 
 	function observeSnapshot(topic, reply, command, started) {
@@ -442,16 +444,20 @@ export function createRedisIo({
 			return;
 		}
 		const [written, token, now] = reply;
-		const hash = hashKey(topic), key = generationKey(hash, token);
-		if (current && current.key !== command[4] && current.key !== key) return;
+		const hash = hashKey(topic), key = token ? generationKey(hash, token) : null;
 		const sampled = monotonicNow();
-		if (sampled - started >= cursorTtlMs / 2) generations.delete(topic);
-		else if (current && activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
+		// Reject reservations that waited beyond the minimum erasure lifetime
+		// before issuing a write, even if a different worker has a shorter TTL.
+		if (!written && sampled - started >= 1000) return;
+		if (!current || current.key === key || current.key === command[4]) {
+			if (!key || sampled - started >= cursorTtlMs / 2) generations.delete(topic);
+			else if (activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
+		}
 		if (written) return;
-		return retrySnapshot(topic, key, command, 7);
+		return retrySnapshot(topic, key, command, command[1] + 3, now);
 	}
 
-	function retrySnapshot(topic, key, command, first) {
+	function retrySnapshot(topic, key, command, first, issued = '') {
 		// A peer reserved or retired this generation first. Send only entries
 		// still owned by this worker, through the original receipt check.
 		const entries = [];
@@ -463,7 +469,8 @@ export function createRedisIo({
 		}
 		if (!entries.length) return;
 		const hash = hashKey(topic);
-		return evalCached(redis, SNAPSHOT_SCRIPT, 3, hash, erasureStateKey(hash), key, ERASE_FIELD, cursorTtl, ...entries);
+		const keys = key ? [3, hash, erasureStateKey(hash), key] : [1, hash];
+		return evalCached(redis, SNAPSHOT_SCRIPT, ...keys, ERASE_FIELD + issued, cursorTtl, ...entries);
 	}
 
 	function snapshotFailed(error) {
@@ -501,7 +508,7 @@ export function createRedisIo({
 			const key = hashKey(topic);
 			if (writing.has(key)) return;
 			redisPending.delete(topic);
-			const { command, ts, started } = snapshotCommand(topic);
+			const { command, ts, started, prepare } = snapshotCommand(topic);
 			const firstField = command.length;
 			const activations = activationOf ? [] : null;
 			for (const [field, entry] of entries) {
@@ -513,13 +520,14 @@ export function createRedisIo({
 			}
 			if (command.length === firstField) return;
 			writing.add(key);
-			snapshotOwners.set(command, { topic, activations, firstField, started });
-			out.push(command);
+			const sent = prepare ? command.slice(0, firstField) : command;
+			snapshotOwners.set(sent, { topic, activations, firstField, started, command });
+			out.push(sent);
 			if (ts !== undefined) out.push(['expire', command[1], cursorTtl]);
 		},
-		currentCommand: activationOf ? command => {
-			if (command[0] === 'expire') return true;
-			const { topic, activations, firstField } = snapshotOwners.get(command);
+		currentCommand: activationOf ? sent => {
+			if (sent[0] === 'expire') return true;
+			const { topic, activations, firstField, command } = snapshotOwners.get(sent);
 			let kept = 0;
 			for (let i = 0; i < activations.length; i++) {
 				const index = firstField + i * 2;
@@ -540,13 +548,19 @@ export function createRedisIo({
 		},
 		onSettled(commands, results) {
 			for (let i = 0; i < commands.length; i++) {
-				const command = commands[i], owner = snapshotOwners.get(command);
+				const owner = snapshotOwners.get(commands[i]);
 				if (!owner) continue;
-				writing.delete(hashKey(owner.topic));
+				const { topic, command, started } = owner;
 				const result = results?.[i];
-				if (result?.[0]?.message?.startsWith('WRONGTYPE')) void refusedSnapshot(owner.topic, command, result[0]);
-				else if (result?.[0]) generations.delete(owner.topic);
-				else observeSnapshot(owner.topic, result?.[1], command, owner.started)?.catch(snapshotFailed);
+				let pending;
+				if (result?.[0]?.message?.startsWith('WRONGTYPE')) pending = refusedSnapshot(topic, command, result[0]);
+				else if (result?.[0]) generations.delete(topic);
+				else pending = observeSnapshot(topic, result?.[1], command, started);
+				if (pending) pending.catch(snapshotFailed).finally(() => {
+					writing.delete(hashKey(topic));
+					if (redisPending.has(topic) && (!b || b.isHealthy)) flushSnapshot();
+				});
+				else writing.delete(hashKey(topic));
 			}
 		},
 		onComplete(write) {
@@ -573,17 +587,23 @@ export function createRedisIo({
 			let release;
 			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return; }
 			try {
-				const { command, ts, started } = snapshotCommand(topic);
+				const { command, ts, started, prepare } = snapshotCommand(topic);
 				let value;
 				try { value = encodeSnapshot(user, data, activation, renew, ts); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 				command.push(key, value);
 				const result = ts === undefined
-					? redis[command[0]](...command.slice(1)).then(reply => observeSnapshot(topic, reply, command, started))
+					? redis[command[0]](...command.slice(1, prepare ? -2 : undefined)).then(reply => observeSnapshot(topic, reply, command, started))
 					: redis.pipeline().hset(command[1], key, value).expire(command[1], cursorTtl).exec().then(results => {
 						const error = firstCommandError(results);
 						if (error) throw error;
 					});
-				result.then(() => b?.success(), error => refusedSnapshot(topic, command, error));
+				const settled = result.then(() => b?.success(), error => refusedSnapshot(topic, command, error));
+				if (prepare) {
+					// Keep immediate reads ordered behind both steps of the initial
+					// write, as they are for a single pipelined warm write.
+					admissions.set(topic, settled);
+					settled.finally(() => { if (admissions.get(topic) === settled) admissions.delete(topic); });
+				}
 			} catch (err) {
 				snapshotFailed(err);
 			}
@@ -765,6 +785,7 @@ export function createRedisIo({
 	/** Drop a topic's entire pending-snapshot bucket (topic teardown). */
 	function dropTopicPending(topic) {
 		redisPending.delete(topic);
+		admissions.delete(topic);
 		generations.delete(topic);
 	}
 
@@ -925,6 +946,7 @@ export function createRedisIo({
 
 	/** Terminal teardown (tracker destroy()): stop timers, quit the subscriber. */
 	function dispose() {
+		admissions.clear();
 		for (const pending of erasureEchoes.values()) clearTimer(pending.timer);
 		erasureEchoes.clear();
 		unconfirmedEchoes.clear();
@@ -977,6 +999,7 @@ export function createRedisIo({
 		relay,
 		broadcastRemove,
 		getTopicPending,
+		pendingAdmission(topic) { return admissions.get(topic); },
 		dropTopicPending,
 		dropKeyPending,
 		eraseKey,

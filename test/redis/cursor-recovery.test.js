@@ -1,4 +1,4 @@
-import { ERASE_FIELD, SNAPSHOT_SCRIPT, parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { ERASE_FIELD, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, parseSnapshot } from '../../src/redis/cursor/erase.js';
 import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, afterEach, vi } from 'vitest';
@@ -225,7 +225,8 @@ describe('cursor relay recovery', () => {
 		await flush();
 		const hash = client.key('cursor:{board}');
 		const row = JSON.stringify({ user: { id: 'peer' }, activation: 1, data: { x: 7 } });
-		await client.redis.eval(SNAPSHOT_SCRIPT, 3, hash, hash + ':erase', hash + ':abcdefghijklmnopqrstuv', ERASE_FIELD + '+', 30, 'peer:1', row);
+		await client.redis.eval(PREPARE_SNAPSHOT, 3, hash, hash + ':erase', hash + ':abcdefghijklmnopqrstuv', 30);
+		await client.redis.eval(SNAPSHOT_SCRIPT, 3, hash, hash + ':erase', hash + ':abcdefghijklmnopqrstuv', ERASE_FIELD, 30, 'peer:1', row);
 		await vi.advanceTimersByTimeAsync(41);
 		expect(removedPeer(platform)).toBe(false);
 		expect(await cursor.list('board')).toEqual([{ key: 'peer:1', user: { id: 'peer' }, data: { x: 7 } }]);
