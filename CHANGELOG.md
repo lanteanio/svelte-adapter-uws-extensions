@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- The smooth cluster lease test verifies renewal on the Redis primary without assuming a round trip takes less than 100 ms.
 - A timed-out sharded subscription closes its stalled subscriber socket before retrying so abandoned commands cannot accumulate across slot moves.
 - PostgreSQL worker tests check that separate threads run concurrently even on a busy host.
 - Redis peers receive the time left after subscription setup so they can return partial results before a topic broadcast ends.

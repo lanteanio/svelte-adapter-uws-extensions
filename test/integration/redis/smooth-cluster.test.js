@@ -238,16 +238,33 @@ describe('redis smooth cluster coordinator (integration)', () => {
 	it('grants the per-topic ownership lease to exactly one instance and keeps the holder\'s epoch', async () => {
 		const a = track(createSmoothCluster(client));
 		const b = track(createSmoothCluster(client));
+		// Compare absolute deadlines on the owning primary. A separate PTTL
+		// read can arrive well over 100 ms after the renewal on a busy host.
+		const sample = async () => {
+			const [now, lease, epoch] = await client.redis.eval(`
+				local t = redis.call('TIME')
+				return {t[1] * 1000 + math.floor(t[2] / 1000), redis.call('PTTL', KEYS[1]), redis.call('PTTL', KEYS[2])}
+			`, 2, client.key('smooth:lease:{__smooth:room:lease}'), client.key('smooth:epoch:{__smooth:room:lease}'));
+			expect(lease).toBeGreaterThan(0);
+			// Both expiry commands run in the same script. Network latency
+			// subtracts the same time from the two TTLs.
+			expect(Math.abs(epoch - lease - (86400000 - 10000))).toBeLessThanOrEqual(1);
+			return { now, expires: now + lease };
+		};
 		const grant = await a.acquireOwner('__smooth:room:lease');
 		expect(grant).toEqual({ epoch: expect.stringMatching(/^[1-9][0-9]*$/), leaseMs: 9800 });
+		const initial = await sample();
 		expect(await b.acquireOwner('__smooth:room:lease')).toBeNull();           // a owns it
 		await wait(50);
 		const again = await a.acquireOwner('__smooth:room:lease');                // the holder keeps its tenure
 		expect(again.epoch).toBe(grant.epoch);
 		expect(again.leaseMs).toBeLessThan(grant.leaseMs);                       // and the lease was not extended
-		expect(await client.redis.pttl(client.key('smooth:lease:{__smooth:room:lease}'))).toBeLessThan(9990);
+		const before = await sample();
+		expect(Math.abs(before.expires - initial.expires)).toBeLessThanOrEqual(1);
 		expect(await a.renewOwner('__smooth:room:lease', grant.epoch)).toEqual(grant);
-		expect(await client.redis.pttl(client.key('smooth:lease:{__smooth:room:lease}'))).toBeGreaterThan(9900);
+		const after = await sample();
+		expect(after.expires).toBeGreaterThanOrEqual(before.now + 10000 - 1);
+		expect(after.expires).toBeLessThanOrEqual(after.now + 10000 + 1);
 		expect(await b.renewOwner('__smooth:room:lease', grant.epoch)).toBeNull(); // contender cannot
 		expect(await b.currentOwner('__smooth:room:lease')).toBe(a.instanceId);
 		const ttl = await client.redis.pttl(client.key('smooth:epoch:{__smooth:room:lease}'));
