@@ -1,3 +1,4 @@
+import { originalReceiptData } from '../shared/receipt-data.js';
 import { deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts } from './_publish-receipts.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { operationError } from '../shared/errors.js';
@@ -2072,6 +2073,7 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	const bus = {
+		resolvePublishData: originalReceiptData,
 		wrap(platform) {
 			// The relaying methods below are the untraced relay: they read no
 			// trace context and allocate nothing for tracing. When the Platform

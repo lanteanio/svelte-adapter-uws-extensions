@@ -85,6 +85,13 @@ export interface PubSubBusOptions {
 
 export interface PubSubBus {
 	/**
+	 * Recover the exact application input for local observers without
+	 * serializing it. Other values pass through unchanged. Forward the
+	 * received data to the adapter so delivery uses the cached projection.
+	 */
+	resolvePublishData(data: unknown): unknown;
+
+	/**
 	 * Returns a new Platform whose `publish()` / `batch()` / `publishBatched()`
 	 * send to Redis + local. Other Platform methods (`send`, `sendCoalesced`,
 	 * `request`, `pressure`, etc.) pass through unchanged. A method the

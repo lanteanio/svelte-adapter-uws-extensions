@@ -41,6 +41,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.

@@ -7,7 +7,8 @@ export function originalReceiptData(data) {
 // Preserve the first JSON projection. The platform may evaluate it before
 // reporting a commit, or the relay may need it first on a deferred publish.
 export function receiptData(data) {
-	if (data === null || typeof data !== 'object') return data;
+	if (data === null || (typeof data !== 'object' && typeof data !== 'function')) return data;
+	if (receiptInputs.has(data)) return data;
 	const entry = { original: data, captured: false, json: undefined };
 	let value;
 	const body = {

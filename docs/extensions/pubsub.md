@@ -52,6 +52,19 @@ export const { open } = bus.hooks;
 
 The platform returned by `bus.wrap()` on either bus also has `relayCoalesced(topic, event, data?, coalesceKey?)`, which sends a latest-value update to other instances and workers without delivering it on this worker. It returns `true` when the relay queue accepts the value and `false` when the envelope cap or the queue refuses it. Names are validated like `publish`, nullish data is sent as `null`, and data with no JSON form throws `TypeError`.
 
+### Local publish middleware
+
+Both Redis buses expose `bus.resolvePublishData(data)` for middleware on
+the platform passed to `bus.wrap(platform)`. Use the result for local
+observers and authorization checks. It returns the application value by
+identity without calling getters or `toJSON`. Unrecognized inputs pass
+through unchanged.
+
+Forward the incoming `data` unchanged to the adapter. It can carry the
+cached JSON projection shared by local delivery and the Redis relay.
+For batches, resolve each entry's data separately. Use the same bus that
+wrapped the platform, including during nested publications.
+
 ### Multi-worker adapters
 
 Both buses reach the other workers of a process through Redis, as they reach other instances. The wrapped platform exposes the adapter's `platform.processId` when it has one, and the buses drop incoming envelopes stamped with this process's id. A multi-worker adapter refuses a publish that would draw its per-worker sequence counter, so pass `{ seq: false }` for volatile events or the seq an ordered source allocated. See [worker and process delivery](../worker-delivery.md) for batching, oversized envelopes, replay and the presence, cursor and groups modules.

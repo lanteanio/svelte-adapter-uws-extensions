@@ -75,6 +75,13 @@ export interface ShardedBusOptions {
 
 export interface ShardedBus {
 	/**
+	 * Recover the exact application input for local observers without
+	 * serializing it. Other values pass through unchanged. Forward the
+	 * received data to the adapter so delivery uses the cached projection.
+	 */
+	resolvePublishData(data: unknown): unknown;
+
+	/**
 	 * Returns a Platform whose `publish()` / `batch()` / `publishBatched()`
 	 * send to Redis via SPUBLISH (and to the local platform). Other Platform
 	 * methods (`send`, `sendCoalesced`, `request`, `pressure`, etc.) pass

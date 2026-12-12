@@ -188,6 +188,65 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		} finally { await close(); await server.close(); }
 	});
 
+	it.each([false, true])('resolves exact observer inputs across nested publishes (outer commit callback: %s)', async committed => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {} });
+		const { b, busA, close } = await pair('observer-input:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		const seen = [], commits = [], projections = [];
+		const payload = count => Object.freeze({ count, toJSON() {
+			projections.push(count);
+			return { wire: count };
+		} });
+		const outer = payload(1), inner = payload(2);
+		const wrapped = busA.wrap(platform);
+		const nest = () => wrapped.publish('chat', 'inner', inner, { onCommit() { commits.push('inner'); } });
+		platform.publish = (topic, event, data, options) => {
+			const logical = busA.resolvePublishData(data);
+			const result = server.platform.publish(topic, event, data, options);
+			if (event === 'outer' && !committed) nest();
+			seen.push([logical, busA.resolvePublishData(data)]);
+			return result;
+		};
+		try {
+			const foreign = { get toJSON() { throw new Error('unexpected projection'); } };
+			for (const value of [foreign, null, undefined, 0, false, '']) expect(busA.resolvePublishData(value)).toBe(value);
+			wrapped.publish('chat', 'outer', outer, committed ? { onCommit() { commits.push('outer'); nest(); } } : undefined);
+			expect(seen).toHaveLength(2);
+			for (const value of seen[0]) expect(value).toBe(inner);
+			for (const value of seen[1]) expect(value).toBe(outer);
+			expect(commits).toEqual(committed ? ['outer', 'inner'] : ['inner']);
+			await until(() => b.published.length === 2);
+			expect(projections).toEqual([1, 2]);
+			expect(b.published.map(entry => entry.data.wire).sort()).toEqual([1, 2]);
+		} finally { await close(); await server.close(); }
+	});
+
+	it('preserves a callable input and its single projection through batch middleware', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const server = await createTestServer({ handler: {} });
+		const { b, busA, close } = await pair('observer-batch:');
+		const platform = Object.create(server.platform);
+		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
+		platform.trace.enabled = traced;
+		let reads = 0, received, committed;
+		const data = Object.freeze(Object.assign(() => {}, { toJSON: () => ({ value: ++reads }) }));
+		platform.batch = (entries, options) => {
+			received = entries[0].data;
+			return server.platform.batch(entries, options);
+		};
+		try {
+			busA.wrap(platform).batch([{ topic: 'chat', event: 'one', data }], { onCommit(entry) { committed = entry.data; } });
+			await until(() => b.published.length === 1);
+			expect(busA.resolvePublishData(received)).toBe(data);
+			expect(committed).toBe(data);
+			expect(b.published[0].data).toEqual({ value: 1 });
+			expect(reads).toBe(1);
+		} finally { await close(); await server.close(); }
+	});
+
 	it.each(['publish', 'publishWire'])('keeps a committed %s relay when its caller callback throws', async lane => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });

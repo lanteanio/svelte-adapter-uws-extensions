@@ -1,3 +1,4 @@
+import { originalReceiptData } from '../shared/receipt-data.js';
 import { deliverAdmittedBatch, hasBatchReceipts, receiptData, receiptWire, relayBatchWithReceipts } from './_publish-receipts.js';
 import { createClusterPublisher, publisherStartupCancelled } from './_cluster-publisher.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
@@ -1000,6 +1001,7 @@ export function createPubSubBus(client, options = {}) {
 	}
 
 	const bus = {
+		resolvePublishData: originalReceiptData,
 		wrap(platform) {
 			// The relaying methods below are the untraced relay: they read no
 			// trace context and allocate nothing for tracing. When the Platform
