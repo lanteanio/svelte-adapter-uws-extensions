@@ -101,7 +101,7 @@ class AbandonedTaskAttempt {
  * @property {string} name
  * @property {'pending' | 'running' | null} oldStatus - `null` for the initial insert (row didn't exist before).
  * @property {'pending' | 'running' | 'committed' | 'failed'} newStatus
- * @property {number} attempt - 0 for `pending` rows just inserted by `enqueue`, 1+ for `running` and terminal.
+ * @property {number} attempt - 0 for `pending` rows, 1+ for `running` and terminal.
  * @property {string | null} requestId
  * @property {{traceparent: string, tracestate?: string} | null} traceContext
  * @property {unknown} [result] - Present when `newStatus === 'committed'`.
@@ -602,7 +602,7 @@ export function createTaskRunner(client, options = {}) {
 		} catch (error) {
 			// Preserve the caller's original error, but do not fail or rearm a row
 			// after ownership confidence was lost. Recovery owns its next attempt.
-			if (lease.isLost()) throw new AbandonedTaskAttempt(error);
+			if (error !== retiredBeforeStart && lease.isLost()) throw new AbandonedTaskAttempt(error);
 			throw error;
 		} finally {
 			background?.finish(metricsStarted, metricsResult);
@@ -653,6 +653,36 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
+	function fireClaimChange(row, oldStatus, newStatus) {
+		fireStateChange({
+			taskId: row.id, name: row.name, oldStatus, newStatus,
+			attempt: row.attempts, requestId: row.request_id ?? null,
+			traceContext: carriedTraceContext(row)
+		});
+	}
+
+	// Several pending acquisitions can settle together during shutdown. Share
+	// one pool slot across their returns and the untouched tail of any sweep.
+	let returning = Promise.resolve();
+	async function returnClaims(rows, status) {
+		const released = returning.then(() => sql.releaseClaims(rows, status));
+		returning = released.catch(() => {}); // A failed return must not block later ones.
+		const updated = await released;
+		if (onStateChange) for (const row of updated) fireClaimChange(row, 'running', status);
+	}
+
+	async function retireAttempt(taskId, fence, status) {
+		try {
+			await returnClaims([{ id: taskId, fence }], status);
+		} catch (error) {
+			reportSweepFailure(status === 'pending' ? 'dispatch' : 'recovery', error);
+		} finally {
+			if (fenceProvider) {
+				try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
+			}
+		}
+	}
+
 	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, retryScope) {
 		try {
 			const reg = handlers.get(name);
@@ -669,7 +699,7 @@ export function createTaskRunner(client, options = {}) {
 				let rearmLost = false;
 				let priorRun;
 				const leaseStarted = attempt === startingAttempt && claim ? claim.started : monotonicNow();
-				await withBreaker(b, async () => {
+				const acquireAttempt = async () => {
 					if (fence === null || fence === undefined) {
 						// Entry path from run(): row does not exist yet.
 						fence = randomUuid();
@@ -711,7 +741,15 @@ export function createTaskRunner(client, options = {}) {
 					if (fenceProvider) {
 						await fenceProvider.acquire(taskId, fence, fenceTtl);
 					}
-				});
+				};
+				const returnStatus = attempt === startingAttempt ? claim?.status : 'running';
+				try {
+					await withBreaker(b, acquireAttempt);
+				} catch (error) {
+					// The initial claim already committed. A retry owns a new
+					// attempt only once its fenced rearm has succeeded.
+					if (!claim || !destroyed || (attempt > startingAttempt && !firedTransitionThisIter)) throw error;
+				}
 
 				if (priorRun) return priorRun.result;
 				if (rearmLost) {
@@ -730,6 +768,9 @@ export function createTaskRunner(client, options = {}) {
 					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'running', attempt, requestId: requestId ?? null, traceContext });
 				}
 
+				// A stalled acquire can outlive the local lease. The conditional
+				// UPDATE, not the clock, decides whether we can still return it.
+				if (claim && destroyed) return await retireAttempt(taskId, fence, returnStatus);
 				mRunStart?.inc(taskLabels(name));
 
 				const lease = startAttemptLease(name, taskId, fence, leaseStarted);
@@ -739,16 +780,7 @@ export function createTaskRunner(client, options = {}) {
 					} catch (err) {
 						if (err === retiredBeforeStart) {
 							lease.stop();
-							try {
-								await sql.releaseClaims([{ id: taskId, fence }], attempt === startingAttempt ? claim.status : 'running');
-							} catch (error) {
-								reportSweepFailure(claim.status === 'pending' ? 'dispatch' : 'recovery', error);
-							} finally {
-								if (fenceProvider) {
-									try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
-								}
-							}
-							return;
+							return await retireAttempt(taskId, fence, returnStatus);
 						}
 						if (err instanceof AbandonedTaskAttempt) {
 							lease.stop();
@@ -911,27 +943,18 @@ export function createTaskRunner(client, options = {}) {
 			const claim = { started: monotonicNow(), status: dispatch ? 'pending' : 'running' };
 			const rows = await sql[method](count, eligible, destroyController.signal);
 			if (!destroyed) b?.success();
+			if (onStateChange) for (const row of rows) fireClaimChange(row, claim.status, 'running');
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i];
-				const traceContext = carriedTraceContext(row);
-				if (!destroyed) fireStateChange({
-					taskId: row.id,
-					name: row.name,
-					oldStatus: claim.status,
-					newStatus: 'running',
-					attempt: row.attempts,
-					requestId: row.request_id ?? null,
-					traceContext
-				});
 				if (destroyed) {
-					await sql.releaseClaims(rows.slice(i), claim.status);
+					await returnClaims(rows.slice(i), claim.status);
 					return;
 				}
 				if (dispatch) mDispatched?.inc(taskLabels(row.name));
 				else mRecovered?.inc(taskLabels(row.name));
 				runRegisteredTask(
 					row.name, row.input, row.idempotency_key, row.id, row.attempts, row.fence,
-					row.request_id, traceContext, defaultTracePlatform, false, undefined,
+					row.request_id, carriedTraceContext(row), defaultTracePlatform, false, undefined,
 					reserved.get(row.name)?.pop(), claim
 				).catch(() => {
 					// Handler errors are recorded on the row.

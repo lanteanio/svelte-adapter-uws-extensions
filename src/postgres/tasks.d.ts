@@ -73,7 +73,7 @@ export interface TaskStateChangeEvent {
 	/** `null` for the initial insert (the row didn't exist before). */
 	oldStatus: 'pending' | 'running' | null;
 	newStatus: TaskStatus;
-	/** 0 for `pending` rows just inserted by `enqueue`, 1+ for `running` and terminal. */
+	/** 0 for `pending` rows, 1+ for `running` and terminal. */
 	attempt: number;
 	requestId: string | null;
 	/** Durable context associated with this transition. */
@@ -109,7 +109,8 @@ export interface TaskRunnerOptions {
 	 * - `null -> pending` (after `enqueue` inserts the row)
 	 * - `null -> running` (after `run` inserts the first attempt)
 	 * - `pending -> running` (dispatch sweep claims the row)
-	 * - `running -> running` (retry rearm OR recovery sweep, with `attempt` bumped)
+	 * - `running -> pending` (shutdown returns an unstarted dispatch claim)
+	 * - `running -> running` (retry rearm or recovery increments `attempt`, returning an unstarted attempt decrements it)
 	 * - `running -> committed` (handler succeeded)
 	 * - `running -> failed` (handler errored past `retry.maxAttempts`)
 	 */

@@ -347,7 +347,8 @@ describe('postgres tasks fence semantics (integration)', () => {
 			clearInterval: () => {}
 		} });
 		const options = dispatch ? { dispatchInterval: 1000 } : { recoveryInterval: 1000 };
-		const retired = makeRunner(options);
+		const events = [];
+		const retired = makeRunner({ ...options, onStateChange: event => events.push(event) });
 		const handler = vi.fn(async () => 'retired');
 		retired.register('work', handler);
 		const query = client.query.bind(client);
@@ -374,6 +375,11 @@ describe('postgres tasks fence semantics (integration)', () => {
 			spy.mockRestore();
 			expect(claimed).toBe(ids.length);
 			expect(handler).not.toHaveBeenCalled();
+			const status = dispatch ? 'pending' : 'running';
+			for (const taskId of ids) expect(events.filter(e => e.taskId === taskId)).toMatchObject([
+				{ oldStatus: status, newStatus: 'running', attempt: dispatch ? 1 : 2 },
+				{ oldStatus: 'running', newStatus: status, attempt: dispatch ? 0 : 1 }
+			]);
 			const current = makeRunner(options);
 			const live = vi.fn(async () => 'live');
 			current.register('work', live);

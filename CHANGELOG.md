@@ -63,7 +63,8 @@ links to individual options and examples.
 - `withBreaker()` ignores late successes and failures from expired or superseded probes. The caller still receives its original result or error.
 - Redis session transactions and erasure checks preserve the shared breaker's current probe when an older operation finishes late.
 
-- Destroying a PostgreSQL task runner stops late dispatch and recovery claims from starting handlers. A live runner can pick up the returned rows without spending a retry.
+- Destroying a PostgreSQL task runner stops late dispatch and recovery claims from starting handlers. Unstarted claims return through one pool slot even when fence acquisition fails or outlasts the lease. `onStateChange` reports each successful return, and a live runner can pick up the rows without spending a retry.
+
 - Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.

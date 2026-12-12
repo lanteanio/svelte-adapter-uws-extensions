@@ -790,15 +790,17 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// rows even when recovery is disabled. A recovered row gets an expired
 	// fence so the next live sweep can take it immediately.
 	async function releaseClaims(rows, status) {
-		await client.query({
+		const res = await client.query({
 			name: 'tasks_release_claims_' + table,
 			text: `UPDATE ${table} t
 			          SET status = $3, attempts = t.attempts - 1,
 			              fence = gen_random_uuid(), fence_expires_at = 'epoch', updated_at = now()
 			         FROM unnest($1::uuid[], $2::uuid[]) AS c(id, fence)
-			        WHERE t.svti_tasks_id = c.id AND t.fence = c.fence AND t.status = 'running'`,
+			        WHERE t.svti_tasks_id = c.id AND t.fence = c.fence AND t.status = 'running'
+			    RETURNING t.svti_tasks_id AS id, t.name, t.attempts, t.request_id, t.traceparent, t.tracestate`,
 			values: [rows.map(row => row.id), rows.map(row => row.fence), status]
 		});
+		return res.rows;
 	}
 
 	async function deleteOldTerminal(budget, limit) {

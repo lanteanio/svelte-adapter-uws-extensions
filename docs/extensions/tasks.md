@@ -184,7 +184,8 @@ Transitions fired:
 - `null -> pending` - `enqueue()` inserts the row.
 - `null -> running` - `run()` inserts the first attempt directly.
 - `pending -> running` - the dispatch sweep claims the row.
-- `running -> running` - retry rearm (within the same `run()` loop) OR recovery sweep (a sibling instance reclaims an expired fence). `attempt` bumps either way.
+- `running -> pending` - shutdown returns an unstarted dispatch claim and restores its previous attempt count.
+- `running -> running` - retry rearm or a recovery sweep increments `attempt`. If shutdown returns an unstarted recovery or retry attempt, the count goes back down and the fence expires immediately.
 - `running -> committed` - handler succeeded. `event.result` carries the value.
 - `running -> failed` - handler errored past `retry.maxAttempts`. `event.error` (like `tasks.list()`) carries the summary `{ name, message, code?, truncated?, unserialisable? }` (string or finite numeric `code`, no `stack` or `cause`) by default; pass `includeStack: true` to `createTaskRunner` (for `onStateChange`) or `tasks.list({ includeStack: true })` to include the stored `stack` and any saved `cause`.
 

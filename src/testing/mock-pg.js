@@ -915,7 +915,7 @@ export function mockPgClient(options = {}) {
 		// Unstarted task claims returned by a retiring runner.
 		if (sql.startsWith('UPDATE') && sql.includes('attempts = t.attempts - 1') && sql.includes('t.svti_tasks_id = c.id')) {
 			const [ids, fences, status] = values;
-			let rowCount = 0;
+			const rows = [];
 			for (let i = 0; i < ids.length; i++) {
 				const row = taskRows.get(ids[i]);
 				if (row?.status !== 'running' || row.fence !== fences[i]) continue;
@@ -924,9 +924,10 @@ export function mockPgClient(options = {}) {
 				row.fence = randomUuid();
 				row.fence_expires_at = 0;
 				row.updated_at = now();
-				rowCount++;
+				const { name, attempts, request_id, traceparent, tracestate } = row;
+				rows.push({ id: ids[i], name, attempts, request_id, traceparent, tracestate });
 			}
-			return { rows: [], rowCount };
+			return { rows, rowCount: rows.length };
 		}
 
 		// Task erasure. Unqualified: rows with this user id and no identity
