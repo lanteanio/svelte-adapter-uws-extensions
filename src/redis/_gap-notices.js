@@ -292,8 +292,7 @@ export function createGapNotices({ source, platform, localTopics, relay }) {
 		/**
 		 * A peer could not relay this topic. A system topic's consumer is a
 		 * plugin, which cannot act on the notice, so it is not owed one.
-		 * Excess peer-named topics beyond the per-round cap are ignored rather
-		 * than triggering a full-topic sweep.
+		 * The first GAP_MAX_LOST_TOPICS distinct peer-named topics count per round.
 		 * @param {unknown} topic
 		 */
 		peerLost(topic) {

@@ -265,6 +265,14 @@ const validateRetryBudgetOptions = defineOptions({
 	)
 });
 
+// The optional key is a string in all three controls. Never merge an
+// out-of-contract value with another endpoint by coercing it.
+function keyOf(key) {
+	if (!key) return ''; // The adapter routes every falsy key to the default slot.
+	if (typeof key !== 'string') throw new TypeError('webhook control key must be a string');
+	return key;
+}
+
 /**
  * One token bucket per key, shared by the fleet, as the adapter builds both its
  * admission gate and its retry budget from one bucket: `take(key)` consumes one
@@ -315,30 +323,31 @@ function createSharedBuckets(client, label, options, base) {
 	const refillMs = refillPerSec > 0 ? Math.ceil(capacity / refillPerSec * 1000) : 0;
 	const ttlMs = Number.isSafeInteger(refillMs) ? refillMs : 0;
 
-	const keyOf = (key) => (key ? String(key) : '');
-
 	return {
 		async take(key) {
+			const k = keyOf(key);
 			const res = await withBreaker(b, () => evalCached(
 				redis, ADMISSION_TAKE_SCRIPT, 2, tokensKey, fullKey,
-				capacity, refillPerSec, maxKeys, ttlMs, keyOf(key)
+				capacity, refillPerSec, maxKeys, ttlMs, k
 			));
 			return Number(res) === 1;
 		},
 
 		async tokensFor(key) {
+			const k = keyOf(key);
 			const res = await withBreaker(b, () => evalCached(
 				redis, ADMISSION_TOKENS_SCRIPT, 1, tokensKey,
-				capacity, refillPerSec, keyOf(key)
+				capacity, refillPerSec, k
 			));
 			return Number(res);
 		},
 
 		async reset(key) {
 			const all = key === undefined;
+			const k = keyOf(key);
 			await withBreaker(b, () => evalCached(
 				redis, ADMISSION_RESET_SCRIPT, 2, tokensKey, fullKey,
-				all ? '1' : '0', all ? '' : keyOf(key), capacity
+				all ? '1' : '0', k, capacity
 			));
 		}
 	};
@@ -464,7 +473,6 @@ export function createWebhookBreaker(client, options = {}) {
 	 */
 	const states = new Map();
 	let sweepBlockedUntil = 0;
-	const keyOf = (key) => (key ? String(key) : '');
 	const failKey = (k) => client.key('whbreaker:fail:' + k);
 
 	/** An entry that is healthy with no failure since its last success is one a fresh key starts as. */

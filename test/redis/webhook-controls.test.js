@@ -21,6 +21,21 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+it('does not coerce numeric webhook control keys into another endpoint', async () => {
+	const client = mockRedisClient('key-types:');
+	for (const make of [createRetryBudget, createWebhookAdmission]) {
+		const gate = make(client, { capacity: 1, refillPerSec: 0 });
+		await expect(gate.take(1)).rejects.toThrow(TypeError);
+		expect(await gate.take('1')).toBe(true);
+		await expect(gate.reset(1)).rejects.toThrow(TypeError);
+		expect(await gate.take('1')).toBe(false);
+	}
+	const breaker = createWebhookBreaker(client, { failureThreshold: 1 });
+	expect(() => breaker.guard(1)).toThrow(TypeError);
+	expect(() => breaker.failure(new Error('down'), 1)).toThrow(TypeError);
+	expect(breaker.stateOf('1')).toBe('healthy');
+});
+
 describe('redis createRetryBudget', () => {
 	let client;
 	beforeEach(() => { client = mockRedisClient('test:'); });

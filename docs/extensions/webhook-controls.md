@@ -3,7 +3,7 @@
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
 Import `createWebhookAdmission`, `createRetryBudget` and `createWebhookBreaker` from `svelte-adapter-uws-extensions/redis/webhook-controls` to share allowances and endpoint ejection across replicas.
-Each accepts the adapter control's options and a Redis client.
+Each accepts the adapter control's options and a Redis client. Pass a string for each named key. Falsy keys select the default bucket. Other non-string keys throw a TypeError.
 Starting with svelte-realtime 0.6.0-next.93, `configureWebhooks` forwards
 all three controls. Admission limits first attempts by pinned destination
 address. The retry budget and breaker use the webhook registration ID.
