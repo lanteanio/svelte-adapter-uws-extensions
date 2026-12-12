@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The testing platform matches the adapter trace and publish rate signatures. Trace extraction validates carriers, and publish rate fixtures without a delivery count report zero deliveries.
 - Session coverage renewal on older Redis servers now guards authentication on the selected Cluster master and reports private connection errors to the operational event sink.
 - The operational error table covers task and alarm capacity, replicated write limits, replay numbering errors and invalid dead-letter pages.
 - The compatibility table lists the general server requirements. Stream reads need Redis 6.2 or Valkey 7.2 for exclusive `XRANGE` bounds.

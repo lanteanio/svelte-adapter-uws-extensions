@@ -1,6 +1,7 @@
 import { isNativeError, isArrayBuffer } from 'node:util/types';
 import { recordedReceiptData } from '../shared/receipt-data.js';
 import { throwUncarryableSeq } from '../shared/replay-sequence.js';
+import { extractTraceContext } from 'svelte-adapter-uws/observability';
 import { PLATFORM_MEMBERS } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
@@ -254,7 +255,7 @@ export function mockPlatform({ sockets } = {}) {
 		trace: {
 			enabled: false,
 			current: () => p.traceContext,
-			extract: (carrier) => carrier ?? null,
+			extract: extractTraceContext,
 			inject: (carrier, context = p.traceContext) => {
 				if (context?.traceparent) carrier.traceparent = context.traceparent;
 				if (context?.tracestate) carrier.tracestate = context.tracestate;
@@ -333,8 +334,11 @@ export function mockPlatform({ sockets } = {}) {
 			}
 		},
 		_emitPublishRate(events) {
+			// Earlier fixtures omitted deliveries. Keep accepting them and
+			// deliver a complete TopicPublishRate to each subscriber.
+			const rates = events.map(event => ({ ...event, deliveriesPerSec: event.deliveriesPerSec ?? 0 }));
 			for (const cb of publishRateSubscribers) {
-				try { cb(events); } catch { /* swallow */ }
+				try { cb(rates); } catch { /* swallow */ }
 			}
 		},
 		adviseReconnect() { return 0; },

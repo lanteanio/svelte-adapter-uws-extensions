@@ -45,6 +45,14 @@ describe('Platform parity: bus wraps expose every adapter Platform member', () =
 		expect(wrapped.bufferedAmount({ __buffered: 1234 })).toBe(1234);
 	});
 
+	it('mock trace extraction validates a carrier and returns only trace context', () => {
+		const { trace } = mockPlatform();
+		const traceparent = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
+		expect(trace.extract({ traceparent: 'invalid' })).toBeNull();
+		expect(trace.extract({ traceparent, unrelated: 'field' })).toEqual({ traceparent });
+		expect(trace.extract(new Headers({ traceparent }))).toEqual({ traceparent });
+	});
+
 	it('pubsub wrap delegates onPublishRate to the underlying platform', () => {
 		const platform = mockPlatform();
 		const wrapped = createPubSubBus(mockRedisClient('test:')).wrap(platform);
@@ -54,10 +62,13 @@ describe('Platform parity: bus wraps expose every adapter Platform member', () =
 		platform._emitPublishRate([{ topic: 'hot', messagesPerSec: 9999, bytesPerSec: 1024 }]);
 		expect(seen).toHaveLength(1);
 		expect(seen[0][0].topic).toBe('hot');
+		expect(seen[0][0].deliveriesPerSec).toBe(0);
+		platform._emitPublishRate([{ topic: 'hot', messagesPerSec: 2, bytesPerSec: 64, deliveriesPerSec: 8 }]);
+		expect(seen[1][0].deliveriesPerSec).toBe(8);
 
 		unsubscribe();
 		platform._emitPublishRate([{ topic: 'cold', messagesPerSec: 1, bytesPerSec: 1 }]);
-		expect(seen).toHaveLength(1); // unsubscribed
+		expect(seen).toHaveLength(2); // unsubscribed
 	});
 
 	it('pubsub wrap forwards closedWsAborts as a live getter', () => {

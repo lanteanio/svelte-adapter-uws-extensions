@@ -12,7 +12,7 @@
 
 import type { RedisClient } from '../redis/index.js';
 import type { PgClient } from '../postgres/index.js';
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, TopicPublishRate } from 'svelte-adapter-uws';
 
 export {
 	esc,
@@ -111,7 +111,7 @@ interface MockPlatformState {
 	trace: {
 		enabled: boolean;
 		current(): { traceparent: string; tracestate?: string } | null;
-		extract(carrier: unknown): unknown;
+		extract: Platform['trace']['extract'];
 		inject<T>(carrier: T, context?: { traceparent: string; tracestate?: string } | null): T;
 		run<T>(name: string, options: { kind?: string; parent?: unknown; attributes?: Record<string, string | number | boolean> }, fn: (span: null) => T): T;
 		withContext<T>(context: unknown, fn: () => T): T;
@@ -146,9 +146,9 @@ interface MockPlatformState {
 	/** Always returns 0 in the mock. Tests requiring backpressure simulation can override. */
 	bufferedAmount(ws: any): number;
 	/** Register a publish-rate listener. Returns an unsubscribe function. Drive callbacks via `_emitPublishRate(events)`. */
-	onPublishRate(cb: (events: Array<{ topic: string; messagesPerSec: number; bytesPerSec: number }>) => void): () => void;
-	/** Test-only: invoke every registered publish-rate listener with the given events. */
-	_emitPublishRate(events: Array<{ topic: string; messagesPerSec: number; bytesPerSec: number }>): void;
+	onPublishRate: Platform['onPublishRate'];
+	/** Test-only: invoke every registered publish-rate listener. Omitted deliveriesPerSec defaults to zero. */
+	_emitPublishRate(events: Array<Omit<TopicPublishRate, 'deliveriesPerSec'> & { deliveriesPerSec?: number }>): void;
 	topic(t: string): {
 		publish(event: string, data?: any, options?: any): boolean;
 		created(data?: any, options?: any): boolean;

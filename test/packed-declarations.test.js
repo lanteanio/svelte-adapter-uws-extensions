@@ -95,7 +95,7 @@ import { createAggregateGenerationStore as createRedisGenerations, type RedisAgg
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import type { Platform } from 'svelte-adapter-uws';
-import { mockPlatform } from 'svelte-adapter-uws-extensions/testing';
+import { mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';
 import { createMetrics, wireBreakerMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import { createCircuitBreaker, type CircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 import { createDegradationPolicy, type DegradationNotice } from 'svelte-adapter-uws-extensions/degradation';
@@ -113,7 +113,13 @@ const stopBreakerMetrics: () => void = wireBreakerMetrics(legacyBreaker, createM
 stopBreakerMetrics();
 // @ts-expect-error A breaker cannot be replaced by an arbitrary object.
 wireBreakerMetrics({}, createMetrics());
-const platform = mockPlatform();
+const socket = mockWs({ id: 'alice' });
+const platform = mockPlatform({ sockets: [socket] });
+platform.trace.enabled = true;
+const extracted: { traceparent: string } | null = platform.trace.extract({});
+platform.onPublishRate(events => { const rate: number = events[0].deliveriesPerSec; });
+platform._emitPublishRate([{ topic: 'room', messagesPerSec: 1, bytesPerSec: 32 }]);
+platform._emitPublishRate([{ topic: 'room', messagesPerSec: 1, bytesPerSec: 32, deliveriesPerSec: 2 }]);
 platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 'latest' }], { compress: true });
 const compressed: boolean | undefined = platform.publishedBatches[0].options?.compress;
 const coalesceKey: string | undefined = platform.publishedBatches[0].messages[0].coalesceKey;
@@ -122,6 +128,8 @@ platform.publishBatched([], { compress: 'true' });
 // @ts-expect-error Coalescing keys must be strings.
 platform.publishBatched([{ topic: 'room', event: 'changed', coalesceKey: 1 }]);
 declare const redis: RedisClient;
+createPresence(redis).join(socket, 'room:lobby', platform);
+createPubSubBus(redis).activate(platform);
 const erasureJobs: RedisForgetJobStore = createForgetJobStore(redis);
 declare const jobPgClient: PgClient;
 const cappedRunner = createTaskRunner(jobPgClient, { maxPending: 8, maxPendingPerTenant: 4, maxPendingPerUser: 2, maxPendingBytes: 1048576 });
