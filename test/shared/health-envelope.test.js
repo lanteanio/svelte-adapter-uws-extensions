@@ -84,9 +84,9 @@ describe('shared/health-envelope: senders and peers judge an envelope alike', ()
 	}
 
 	const accepted = [
-		['a long custom string', () => ({ bannerCopy: 'Down', detail: 'x'.repeat(2000) })],
-		['deeply nested custom data', () => ({ bannerCopy: 'Down', meta: { a: { b: { c: { d: { e: 1 } } } } } })],
-		['many custom fields', () => ({ bannerCopy: 'Down', ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['f' + i, i])) })],
+		['a long custom string', () => ({ messageKey: 'live.down', detail: 'x'.repeat(2000) })],
+		['deeply nested custom data', () => ({ messageKey: 'live.down', meta: { a: { b: { c: { d: { e: 1 } } } } } })],
+		['many custom fields', () => ({ messageKey: 'live.down', ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['f' + i, i])) })],
 		['custom fields over 4096 serialized bytes', () => ({ a: 'x'.repeat(1024), b: 'x'.repeat(1024), c: 'x'.repeat(1024), d: 'x'.repeat(1024) })],
 		['a long custom key', () => ({ ['k'.repeat(129)]: 'v' })],
 		['a long custom array', () => ({ list: Array.from({ length: 500 }, (_, i) => i) })],

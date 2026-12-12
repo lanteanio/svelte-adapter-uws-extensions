@@ -1533,7 +1533,7 @@ describe('redis pubsub bus', () => {
 		});
 
 		it('builds every hint frame through the degradation policy', async () => {
-			const recovery = { bannerCopy: 'Live updates are back.', messageKey: 'live.restored', clearCache: true };
+			const recovery = { messageKey: 'live.restored', clearCache: true };
 			const policy = () => createDegradationPolicy({ recovery, recoveryJitterMs: 2000 });
 			const expected = { ...recovery, refetch: true };
 			const a = await instance({ bus: { degradationPolicy: policy() } });
@@ -1559,11 +1559,11 @@ describe('redis pubsub bus', () => {
 			expect(frames(b.platform)[1].data.recovery).toEqual(expected);
 			expect(frames(b.platform)[1].options).toEqual({ relay: false, seq: false, jitterMs: 2000 });
 			// The policy's own envelope is left as it was.
-			expect(recovery).toEqual({ bannerCopy: 'Live updates are back.', messageKey: 'live.restored', clearCache: true });
+			expect(recovery).toEqual({ messageKey: 'live.restored', clearCache: true });
 		});
 
 		it('leaves refetch to a policy that sets it', async () => {
-			const decided = { refetch: false, bannerCopy: 'Live updates are back.' };
+			const decided = { refetch: false, messageKey: 'live.restored' };
 			const a = await instance({ bus: { degradationPolicy: createDegradationPolicy({ recovery: decided }) } });
 			a.breaker.failure();
 			restore(a);

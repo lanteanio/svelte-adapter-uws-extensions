@@ -35,9 +35,9 @@ describe('shared health announcer', () => {
 	const hold = () => vi.advanceTimersByTimeAsync(HINT_HOLD_MS + 5);
 	const frames = (p, event) => p.published.filter((f) => f.topic === '__realtime' && f.event === event);
 	const refetches = (p) => frames(p, 'recovered').filter((f) => f.data.recovery?.refetch === true);
-	const policy = (copy) => createDegradationPolicy({
-		mitigation: { retryAfterMs: 4000, bannerCopy: copy + ' unavailable.' }, jitterMs: 0,
-		recovery: { bannerCopy: copy + ' back.' }
+	const policy = (key) => createDegradationPolicy({
+		mitigation: { retryAfterMs: 4000, messageKey: key + '.unavailable' }, jitterMs: 0,
+		recovery: { messageKey: key + '.restored' }
 	});
 
 	/** Both buses on one platform, each subscriber connection reachable. */
@@ -57,29 +57,29 @@ describe('shared health announcer', () => {
 
 	it('publishes one degraded and one recovered, with the policy, for a breaker both buses share', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
-		const { p } = await both([breaker, breaker], { policy: policy('Live updates') });
+		const { p } = await both([breaker, breaker], { policy: policy('live') });
 		breaker.failure();
 		breaker.reset();
 		await hold();
-		expect(frames(p, 'degraded').map((f) => f.data)).toEqual([{ at: expect.any(Number), mitigation: { retryAfterMs: 4000, bannerCopy: 'Live updates unavailable.' } }]);
-		expect(frames(p, 'recovered').map((f) => f.data)).toEqual([{ at: expect.any(Number), recovery: { bannerCopy: 'Live updates back.' } }]);
+		expect(frames(p, 'degraded').map((f) => f.data)).toEqual([{ at: expect.any(Number), mitigation: { retryAfterMs: 4000, messageKey: 'live.unavailable' } }]);
+		expect(frames(p, 'recovered').map((f) => f.data)).toEqual([{ at: expect.any(Number), recovery: { messageKey: 'live.restored' } }]);
 	});
 
 	it('stays degraded until every breaker of the buses is healthy again', async () => {
 		const first = createCircuitBreaker({ failureThreshold: 1 });
 		const second = createCircuitBreaker({ failureThreshold: 1 });
-		const { p } = await both([first, second], { policy: policy('Live updates') });
+		const { p } = await both([first, second], { policy: policy('live') });
 		first.failure();
 		second.failure();
 		expect(frames(p, 'degraded')).toHaveLength(1);
-		expect(frames(p, 'degraded')[0].data.mitigation.bannerCopy).toBe('Live updates unavailable.');
+		expect(frames(p, 'degraded')[0].data.mitigation.messageKey).toBe('live.unavailable');
 		first.reset();
 		await hold();
 		expect(frames(p, 'recovered')).toHaveLength(0);
 		second.reset();
 		await hold();
 		expect(frames(p, 'recovered')).toHaveLength(1);
-		expect(frames(p, 'recovered')[0].data.recovery).toEqual({ bannerCopy: 'Live updates back.' });
+		expect(frames(p, 'recovered')[0].data.recovery).toEqual({ messageKey: 'live.restored' });
 		// The other order, from the sharded bus's breaker first.
 		second.failure();
 		first.failure();
@@ -113,11 +113,11 @@ describe('shared health announcer', () => {
 		await second.activate(p);
 		cleanups.push(async () => { await first.deactivate(); breaker.destroy(); });
 		breaker.failure();
-		expect(frames(p, 'degraded').map((f) => f.data.mitigation.bannerCopy)).toEqual(['Second unavailable.']);
+		expect(frames(p, 'degraded').map((f) => f.data.mitigation.messageKey)).toEqual(['Second.unavailable']);
 		breaker.reset();
 		await second.deactivate();
 		breaker.failure();
-		expect(frames(p, 'degraded').map((f) => f.data.mitigation.bannerCopy)).toEqual(['Second unavailable.', 'First unavailable.']);
+		expect(frames(p, 'degraded').map((f) => f.data.mitigation.messageKey)).toEqual(['Second.unavailable', 'First.unavailable']);
 	});
 
 	it('announces the recovery when the bus whose breaker was open leaves', async () => {
@@ -301,13 +301,13 @@ describe('shared health announcer', () => {
 		cleanups.push(async () => { await bus.deactivate(); await stale.deactivate(); breaker.destroy(); staleBreaker.destroy(); });
 		await vi.advanceTimersByTimeAsync(500);
 		expect(staleBreaker.state).toBe('healthy');
-		expect(frames(p, 'recovered').map((f) => f.data.recovery.bannerCopy)).toEqual(['New back.']);
+		expect(frames(p, 'recovered').map((f) => f.data.recovery.messageKey)).toEqual(['New.restored']);
 		p.reset();
 		breaker.failure();
 		breaker.reset();
 		await hold();
-		expect(frames(p, 'degraded').map((f) => f.data.mitigation.bannerCopy)).toEqual(['New unavailable.']);
-		expect(frames(p, 'recovered').map((f) => f.data.recovery.bannerCopy)).toEqual(['New back.']);
+		expect(frames(p, 'degraded').map((f) => f.data.mitigation.messageKey)).toEqual(['New.unavailable']);
+		expect(frames(p, 'recovered').map((f) => f.data.recovery.messageKey)).toEqual(['New.restored']);
 	});
 
 	it('detaches a bus whose connection ended for good', async () => {
@@ -351,7 +351,7 @@ describe('shared health announcer', () => {
 		const p = mockPlatform();
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const sh = createShardedBus(client, { breaker });
-		const ps = createPubSubBus(client, { breaker, degradationPolicy: policy('Live updates') });
+		const ps = createPubSubBus(client, { breaker, degradationPolicy: policy('live') });
 		await sh.activate(p);
 		await tick();
 		await ps.activate(sh.wrap(p));
@@ -361,7 +361,7 @@ describe('shared health announcer', () => {
 		breaker.failure();
 		breaker.reset();
 		await hold();
-		expect(frames(p, 'degraded').map((f) => f.data.mitigation?.bannerCopy)).toEqual(['Live updates unavailable.']);
+		expect(frames(p, 'degraded').map((f) => f.data.mitigation?.messageKey)).toEqual(['live.unavailable']);
 		expect(frames(p, 'recovered')).toHaveLength(1);
 		// And the other way round.
 		const q = mockPlatform();

@@ -136,11 +136,11 @@ const bus = createPubSubBus(redis, {
     mitigation: {
       rpcs: ['orders/create'],     // treat these as unavailable while degraded
       retryAfterMs: 8000,          // how long the client should hold off
-      messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }, bannerCopy: 'Saving orders is temporarily unavailable.'
+      messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }
     }
     // jitterMs defaults to min(retryAfterMs / 4, 5000); override to tune the spread
   })
 });
 ```
 
-The `degraded` event carries the mitigation to the svelte-realtime `degradation` store. Preserving `messageKey` and `messageParams` requires `svelte-realtime >= 0.6.0-next.92`. Mitigation and recovery notices accept bounded `messageKey` and `messageParams` for application-owned display-language catalogs; `bannerCopy` remains the source-English fallback. See [Localized and accessible degradation notices](../degradation-notices.md) for bounds, catalog fallback, live-region, control-mapping, focus and retry semantics. The application renders the affected capability and follows the supplied retry guidance. `mitigation` may be a function `(transition) => envelope` for dynamic policies, and an optional `recovery` envelope + `recoveryJitterMs` staggers the recovery wave. A throwing policy never breaks the degraded/recovered emit, and with no policy the event is unchanged.
+The `degraded` event carries the mitigation to the svelte-realtime `degradation` store. Preserving `messageKey` and `messageParams` requires `svelte-realtime >= 0.6.0-next.92`. Mitigation and recovery notices accept bounded `messageKey` and `messageParams` for application-owned display-language catalogs. See [Degradation notices](../degradation-notices.md) for field limits and observable transitions. The application renders the affected capability and follows the supplied retry guidance. `mitigation` may be a function `(transition) => envelope` for dynamic policies, and an optional `recovery` envelope + `recoveryJitterMs` staggers the recovery wave. A throwing policy never breaks the degraded/recovered emit, and with no policy the event is unchanged.

@@ -101,7 +101,9 @@ import { mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';
 import { createMetrics, wireBreakerMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import { createCircuitBreaker, type CircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 import { createDegradationPolicy, type DegradationNotice } from 'svelte-adapter-uws-extensions/degradation';
-const notice: DegradationNotice = { messageKey: 'orders.unavailable', messageParams: { service: 'Redis', retry: 30, transient: true, detail: null }, bannerCopy: 'Saving orders is unavailable.' };
+const notice: DegradationNotice = { messageKey: 'orders.unavailable', messageParams: { service: 'Redis', retry: 30, transient: true, detail: null } };
+// @ts-expect-error Applications supply display copy.
+const displayNotice: DegradationNotice = { bannerCopy: 'Saving orders is unavailable.' };
 createDegradationPolicy({ mitigation: { ...notice, rpcs: ['orders/create'] }, recovery: notice });
 // @ts-expect-error Notice parameters are scalar interpolation values.
 createDegradationPolicy({ mitigation: { messageParams: { nested: {} } } });

@@ -29,6 +29,8 @@ links to individual options and examples.
 
 ### Breaking Changes
 
+- Replace degradation and recovery `bannerCopy` with `messageKey` and optional `messageParams`. Applications provide all display text.
+
 - [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.
 - Redis cursor erasure uses a separate generation key in the room slot. Allow the cursor role to rename and retire these keys. See [cursor storage and permissions](MIGRATION.md#redis-cursor-erasure-receipts).
 - Redis cursor snapshots use pipelined `HSET` and `EXPIRE` between primary clock samples in new quiet rooms. Erasure retires the generation so delayed writes cannot restore a position. Existing hashes, rooms with erasure receipts and keys without a usable Cluster hash tag keep the atomic receipt check.

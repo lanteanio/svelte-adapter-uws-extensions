@@ -13,9 +13,9 @@ describe('createDegradationPolicy', () => {
 	const degrade = { from: 'healthy', to: 'broken' };
 
 	it('returns a static mitigation with the default jitter derived from retryAfterMs', () => {
-		const p = createDegradationPolicy({ mitigation: { retryAfterMs: 8000, bannerCopy: 'Read-only mode' } });
+		const p = createDegradationPolicy({ mitigation: { retryAfterMs: 8000, messageKey: 'live.read-only' } });
 		const out = p.onDegraded(degrade);
-		expect(out.mitigation).toEqual({ retryAfterMs: 8000, bannerCopy: 'Read-only mode' });
+		expect(out.mitigation).toEqual({ retryAfterMs: 8000, messageKey: 'live.read-only' });
 		expect(out.jitterMs).toBe(2000); // min(8000/4, 5000)
 	});
 
@@ -30,13 +30,13 @@ describe('createDegradationPolicy', () => {
 	});
 
 	it('no retryAfterMs and no explicit jitter -> 0 (immediate)', () => {
-		const p = createDegradationPolicy({ mitigation: { bannerCopy: 'down' } });
+		const p = createDegradationPolicy({ mitigation: { messageKey: 'live.down' } });
 		expect(p.onDegraded(degrade).jitterMs).toBe(0);
 	});
 
 	it('the function form receives the transition and can return null', () => {
-		const p = createDegradationPolicy({ mitigation: (t) => (t.to === 'broken' ? { bannerCopy: 'down' } : null) });
-		expect(p.onDegraded(degrade).mitigation).toEqual({ bannerCopy: 'down' });
+		const p = createDegradationPolicy({ mitigation: (t) => (t.to === 'broken' ? { messageKey: 'live.down' } : null) });
+		expect(p.onDegraded(degrade).mitigation).toEqual({ messageKey: 'live.down' });
 		expect(p.onDegraded({ from: 'healthy', to: 'probing' })).toBeNull();
 	});
 
@@ -45,34 +45,19 @@ describe('createDegradationPolicy', () => {
 	});
 
 	it('resolves a recovery hint + its own jitter window', () => {
-		const p = createDegradationPolicy({ recovery: { refetch: true, bannerCopy: 'Back online' }, recoveryJitterMs: 3000 });
+		const p = createDegradationPolicy({ recovery: { refetch: true, messageKey: 'live.restored' }, recoveryJitterMs: 3000 });
 		const out = p.onRecovered({ from: 'broken', to: 'healthy' });
-		expect(out.recovery).toEqual({ refetch: true, bannerCopy: 'Back online' });
+		expect(out.recovery).toEqual({ refetch: true, messageKey: 'live.restored' });
 		expect(out.jitterMs).toBe(3000);
 	});
 
 	for (const field of ['mitigation', 'recovery']) {
-		const nonTextNotices = ['\u2800', '\u{1d159}', '\u0301', '\ufffc', '\ue000', '\u0378', '\ud800', '\udc00', '\udc00\ud800', 'Notice\ud800', 'Notice\udc00', '\ud83d\udc69\u200d\u2695\ufe0f', '...', 'Notice\u2028continues', 'Notice\u2029continues'];
-		for (const filler of ['\u115f', '\u1160', '\u3164', '\uffa0']) {
-			for (const nonText of ['\u2800', '\u0301', '\ufffc']) nonTextNotices.push(filler + nonText, nonText + filler);
-		}
-		it.each(nonTextNotices)('rejects malformed or non-text ' + field + ' notice %j', (bannerCopy) => {
-			expect(() => createDegradationPolicy({ [field]: { bannerCopy } })).toThrow(/bannerCopy/);
-			const policy = createDegradationPolicy({ [field]: () => ({ bannerCopy }) });
-			expect(() => policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade)).toThrow(/bannerCopy/);
-		});
-		it.each(['', ' ', '\t', '\n', '\u00a0', 'x'.repeat(2049), '\u00e9'.repeat(1025), 'notice\u0000', 'notice\u007f', 'notice\u0085more', 'notice\u009f', '\u200b', '\u200c', '\u200d', '\u2060', '\u00ad', '\u034f', '\ufe0f', '\u200e', '\u202eNotice', '\u2066Notice\u2069'])('rejects invalid ' + field + ' notice %j', (bannerCopy) => {
-			expect(() => createDegradationPolicy({ [field]: { bannerCopy } })).toThrow(/bannerCopy/);
-			const policy = createDegradationPolicy({ [field]: () => ({ bannerCopy }) });
-			expect(() => policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade)).toThrow(/bannerCopy/);
-		});
-		it('preserves bounded Unicode and literal text for ' + field, () => {
-			for (const bannerCopy of ['\u00e9'.repeat(1024), 'Saving <orders> is unavailable.', '  Saving is unavailable.  ', '\u0645\u06cc\u200c\u0631\u0648\u062f', '\ud83d\udc69\u200d\u2695\ufe0f Saving is unavailable.', 'Cafe\u0301', '0', '\u0663', '\u{10400}']) {
-				for (const envelope of [{ bannerCopy }, () => ({ bannerCopy })]) {
-					const policy = createDegradationPolicy({ [field]: envelope });
-					const result = policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade);
-					expect(result[field].bannerCopy).toBe(bannerCopy);
-				}
+		it('rejects display copy on static, dynamic and serialized ' + field, () => {
+			const copy = { messageKey: 'live.status', bannerCopy: 'Status changed' };
+			for (const envelope of [copy, { toJSON: () => copy }]) {
+				expect(() => createDegradationPolicy({ [field]: envelope })).toThrow(/bannerCopy/);
+				const policy = createDegradationPolicy({ [field]: () => envelope });
+				expect(() => policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade)).toThrow(/bannerCopy/);
 			}
 		});
 	}
@@ -83,10 +68,9 @@ describe('createDegradationPolicy', () => {
 		it('preserves localizable notice metadata for ' + field, () => {
 			const messageKey = 'realtime.orders.unavailable';
 			const messageParams = Object.assign(Object.create(null), { service: 'Redis', retry: 30, transient: true, detail: null });
-			const bannerCopy = 'Saving orders is temporarily unavailable.';
-			for (const envelope of [{ messageKey, messageParams, bannerCopy }, () => ({ messageKey, messageParams, bannerCopy })]) {
+			for (const envelope of [{ messageKey, messageParams }, () => ({ messageKey, messageParams })]) {
 				const result = resolve(createDegradationPolicy({ [field]: envelope }));
-				expect(result[field]).toEqual({ messageKey, messageParams, bannerCopy });
+				expect(result[field]).toEqual({ messageKey, messageParams });
 			}
 		});
 
@@ -183,7 +167,7 @@ describe('createPubSubBus degradationPolicy integration', () => {
 	const find = (platform, event) => platform.published.find((p) => p.topic === '__realtime' && p.event === event);
 
 	it('ships the mitigation + de-herd jitter on the degraded event', () => {
-		const mitigation = { retryAfterMs: 4000, messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }, bannerCopy: 'Read-only', rpcs: ['orders/create'] };
+		const mitigation = { retryAfterMs: 4000, messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }, rpcs: ['orders/create'] };
 		const policy = createDegradationPolicy({ mitigation });
 		const { platform, breaker } = wire({ degradationPolicy: policy });
 		breaker.failure(new Error('down')); // healthy -> broken
@@ -206,7 +190,7 @@ describe('createPubSubBus degradationPolicy integration', () => {
 	it('ships recovery hints + jitter on the recovered event', async () => {
 		vi.useFakeTimers();
 		try {
-			const policy = createDegradationPolicy({ recovery: { refetch: true, bannerCopy: 'Back online' }, recoveryJitterMs: 3000 });
+			const policy = createDegradationPolicy({ recovery: { refetch: true, messageKey: 'live.restored' }, recoveryJitterMs: 3000 });
 			const { platform, breaker } = wire({ degradationPolicy: policy });
 			await vi.advanceTimersByTimeAsync(0);
 			breaker.failure(new Error('down')); // -> broken
@@ -217,7 +201,7 @@ describe('createPubSubBus degradationPolicy integration', () => {
 			await vi.advanceTimersByTimeAsync(HINT_HOLD_MS);
 			const rec = find(platform, 'recovered');
 			expect(rec).toBeDefined();
-			expect(rec.data.recovery).toEqual({ refetch: true, bannerCopy: 'Back online' });
+			expect(rec.data.recovery).toEqual({ refetch: true, messageKey: 'live.restored' });
 			expect(rec.options).toEqual({ relay: false, seq: false, jitterMs: 3000 });
 		} finally {
 			vi.useRealTimers();
@@ -225,12 +209,12 @@ describe('createPubSubBus degradationPolicy integration', () => {
 	});
 
 	it('ships a recovery envelope without refetch on the recovered event at once', () => {
-		const policy = createDegradationPolicy({ recovery: { bannerCopy: 'Back online' }, recoveryJitterMs: 3000 });
+		const policy = createDegradationPolicy({ recovery: { messageKey: 'live.restored' }, recoveryJitterMs: 3000 });
 		const { platform, breaker } = wire({ degradationPolicy: policy });
 		breaker.failure(new Error('down'));
 		breaker.reset();
 		const rec = find(platform, 'recovered');
-		expect(rec.data.recovery).toEqual({ bannerCopy: 'Back online' });
+		expect(rec.data.recovery).toEqual({ messageKey: 'live.restored' });
 		expect(rec.options).toEqual({ relay: false, seq: false, jitterMs: 3000 });
 	});
 

@@ -20,8 +20,8 @@ const shapes = {
 const policyContainers = [
 	['object', () => ({ custom: 'kept', streams: ['application'] })],
 	['null-prototype object', () => Object.assign(Object.create(null), { custom: 'kept', messageKey: 'service.status' })],
-	['object with many custom fields', () => ({ bannerCopy: 'Down', ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['f' + i, i])) })],
-	['object with a long custom field', () => ({ bannerCopy: 'Down', detail: 'x'.repeat(2000) })],
+	['object with many custom fields', () => ({ messageKey: 'live.down', ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['f' + i, i])) })],
+	['object with a long custom field', () => ({ messageKey: 'live.down', detail: 'x'.repeat(2000) })],
 	['object with a CJK stream topic', () => ({ streams: [String.fromCharCode(0x623f).repeat(100)] })]
 ];
 
@@ -195,7 +195,7 @@ describe('pubsub owner control topic', () => {
 		const platform = mockPlatform();
 		const bus = createPubSubBus(client);
 		const policy = createDegradationPolicy({ mitigation: {
-			bannerCopy: 'x'.repeat(2048), messageKey: 'x'.repeat(128),
+			messageKey: 'x'.repeat(128),
 			messageParams: { detail: 'x'.repeat(1024) }, streams: ['application'], retryAfterMs: 1000
 		} });
 		const data = { at: 0, mitigation: policy.onDegraded({ from: 'healthy', to: 'broken' }).mitigation };

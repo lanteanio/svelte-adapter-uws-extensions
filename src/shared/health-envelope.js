@@ -1,5 +1,4 @@
 /** Keep a status notice bounded independently of the enclosing bus frame. */
-const MAX_NOTICE_BYTES = 2048;
 const MAX_MESSAGE_KEY_BYTES = 128;
 const MAX_MESSAGE_PARAMS = 64;
 const MAX_MESSAGE_PARAM_STRING_BYTES = 1024;
@@ -81,11 +80,8 @@ function checkEnvelope(env, label) {
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
 		throw new Error('degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
 	}
-	const notice = env.bannerCopy;
-	// The same code point must be a letter/number and non-ignorable: a blank
-	// symbol beside a default-ignorable letter filler is still not notice text.
-	if (notice !== undefined && (typeof notice !== 'string' || Buffer.byteLength(notice, 'utf8') > MAX_NOTICE_BYTES || !notice.isWellFormed() || !/(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{N}]/u.test(notice) || /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(notice))) {
-		throw new Error('degradation policy: ' + label + '.bannerCopy must be well-formed plain text containing a non-ignorable letter or number, at most 2048 UTF-8 bytes, without control characters or line breaks');
+	if (Object.hasOwn(env, 'bannerCopy')) {
+		throw new Error('degradation policy: ' + label + '.bannerCopy is not supported. Supply messageKey and messageParams and render the notice in the application.');
 	}
 	if (env.messageKey !== undefined && !isMessageKey(env.messageKey)) {
 		throw new Error('degradation policy: ' + label + '.messageKey must contain only ASCII letters, digits, dot, underscore, or hyphen, not be a prototype key, and be at most 128 UTF-8 bytes');
