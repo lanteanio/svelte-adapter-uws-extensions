@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The compatibility table lists the general server requirements. Stream reads need Redis 6.2 or Valkey 7.2 for exclusive `XRANGE` bounds.
 - The README states the adapter peer range once and keeps version requirements for optional realtime integrations.
 - The migration guide links the adapter steps, ecosystem upgrade sequence and realtime guide.
 - The PostgreSQL permissions table includes sampler tables, dead-letter page cursors and alarm authority, counts and watermarks.

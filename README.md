@@ -127,7 +127,7 @@ The three ecosystem packages move together. Bump them as a group:
 |---|---|---|---|
 | `0.4.x` | `0.4.x` | `0.4.x` | No Node range declared |
 | `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |
-| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0. Redis 7+ / Valkey 7.2+ for sharded pub/sub and functions; Redis 7.4+ / Valkey 9.0+ for presence. |
+| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0. Supported backends are Redis 6.2+, Valkey 7.2+ and PostgreSQL 16+. Sharded pub/sub and functions need Redis 7+ or Valkey 7.2+. Presence needs Redis 7.4+ or Valkey 9.0+. |
 
 Each row is one release series, read from the installed adapter's compatibility file. Within a series the three packages are published together: install the versions one dist-tag (`next` or `latest`) names, and npm checks this package's peer range on `svelte-adapter-uws`.
 <!-- compatibility-table:end -->
@@ -757,7 +757,7 @@ Both backends use the same seq-counter key (`{prefix}replay:seq:{topic}`), epoch
 
 Each stream entry stores only the `event` and `data` fields. The topic is not stored per entry - it is already the per-topic stream key, so writing it into every entry would be a redundant value (Redis stream `SAMEFIELDS` dedups field *names* but never *values*). The reader recovers the topic from the key, and entries written by older versions that still carry a `topic` field are read back unchanged.
 
-The stream backend works on Redis 5+; listpack encoding is the Redis 7+ default that delivers the memory win.
+Stream replay requires Redis 6.2+ or Valkey 7.2+. Reads use an exclusive `XRANGE` lower bound to return events after the caller's last sequence number.
 
 **Persisted-envelope versioning:** stored replay entries are self-describing and independent of the frozen binary wire protocol. Redis sorted-set members are `{v: 1, seq, event, data}` JSON, Redis stream entries carry a `v: 1` field next to `event` and `data`, and Postgres stores row columns. A Redis reader treats an absent `v` (entries written before the field existed) as version 1 and drops an entry with any other version as a gap, counted by `replay_corruptions_total`. A schema change raises `v` and upcasts older versions on read, so history persisted with an unbounded `ttl: 0` retention stays readable without migration.
 
