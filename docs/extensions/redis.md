@@ -11,7 +11,7 @@ import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 
 export const redis = createRedisClient({
   url: 'redis://localhost:6379',
-  keyPrefix: 'myapp:'   // optional, prefixes all keys
+  keyPrefix: 'myapp:'   // optional, prefixes keys built by redis.key()
 });
 ```
 
@@ -20,7 +20,7 @@ export const redis = createRedisClient({
 | Option | Default | Description |
 |---|---|---|
 | `url` | `'redis://localhost:6379'` | Redis connection URL |
-| `keyPrefix` | `''` | Prefix for all keys |
+| `keyPrefix` | `''` | Prefix for extension keys and calls to `redis.key(k)`. |
 | `autoShutdown` | `true` | Disconnect on `sveltekit:shutdown` |
 | `options` | One retry; 5s deadlines | Override the [bounded Redis outage policy](../redis-outages.md). By default a sent command whose reply is lost on connection reset rejects with a typed connection error instead of being replayed. |
 
@@ -32,3 +32,8 @@ export const redis = createRedisClient({
 | `redis.key(k)` | Returns `keyPrefix + k` |
 | `redis.duplicate(overrides?)` | New subscriber connection with bounded offline buffering and finite deadlines. Pass ioredis options to override defaults. |
 | `redis.quit()` | Gracefully disconnect all connections and remove the `sveltekit:shutdown` listener |
+
+For Realtime rooms, set `platform.redis = redis` and pass the same wrapper to
+[`createForgetStore`](erasure.md#cluster-room-state-owner-succession-and-presence-rosters).
+The raw handle `redis.redis` bypasses the wrapper's prefix. For direct commands,
+build keys with `redis.key(k)` first.

@@ -3,8 +3,8 @@
  * and presence-roster erasure against a real Redis 7 server.
  *
  * The realtime layer writes `__live-room-owner:<topic>` and
- * `__live-presence:<topic>` hashes RAW through `platform.redis` (no store
- * prefix), so this suite seeds them the same way - standing in for rooms whose
+ * `__live-presence:<topic>` hashes through a raw or wrapped `platform.redis`
+ * client. This suite seeds them the same way - standing in for rooms whose
  * members joined through OTHER instances - and proves the real SCAN
  * enumeration, the real Lua eviction (atomic HDEL + in-script ownership check
  * + successor pick), and the real EXPIRE refresh that the in-memory mock can
@@ -27,9 +27,8 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 	});
 
 	beforeEach(async () => {
-		// The realtime hashes live OUTSIDE the suite's key prefix (they are raw,
-		// exactly as platform.redis writes them), so the default prefix-scoped
-		// reset cannot reach them - wipe both families explicitly.
+		// Raw platform clients write outside the wrapper's key prefix.
+		await resetBackendKeys(client);
 		await resetBackendKeys(client, '__live-room-owner:*');
 		await resetBackendKeys(client, '__live-presence:*');
 	});
@@ -41,6 +40,31 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 			await redis.hset('__live-room-owner:' + topic, f, String(v));
 		}
 	}
+
+	it('purges wrapped room hashes without touching raw rooms on the same backend', async () => {
+		const topic = '@t/team/board';
+		const owner = '__live-room-owner:' + topic;
+		const presence = '__live-presence:' + topic;
+		const cursor = '__live-presence:\0cursors:' + topic;
+		for (const key of [owner, client.key(owner)]) {
+			await redis.hset(key, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
+		}
+		for (const key of [presence, cursor, client.key(presence), client.key(cursor)]) {
+			await redis.hset(key, 'c:u1', '1', 'd:u1', '{}');
+		}
+		const result = await createForgetStore({}, { redis: client }).purgeUser('team', 'u1');
+		expect(result).toEqual({
+			rowsAffected: { roomOwners: 1, presenceRoster: 4 },
+			ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
+			presenceTopics: [topic], cursorTopics: [topic]
+		});
+		expect(await redis.hget(client.key(owner), 'o')).toBe('u2');
+		expect(await redis.hget(owner, 'o')).toBe('u1');
+		for (const key of [presence, cursor]) {
+			expect(await redis.exists(client.key(key))).toBe(0);
+			expect(await redis.hget(key, 'c:u1')).toBe('1');
+		}
+	});
 
 	it('evicts a remotely-owned room via the real Lua: successor, membership removal, TTL refresh', async () => {
 		await seedOwnerRoom('room1', { o: 'u1', q: 3, 'j:u1': 1, 'j:u2': 2, 'j:u3': 3, 'n:u1': 1, 'n:u2': 1, 'n:u3': 1 });

@@ -363,21 +363,50 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(res.rowsAffected.roomOwners).toBe(6); // 5 composed + 1 evicted room
 	});
 
-	it('accepts a client wrapper and unwraps its .redis; rejects a non-redis option', async () => {
+	it('accepts a wrapper without a key builder and rejects a non-redis option', async () => {
 		await seedOwnerRoom('room1', { o: 'u1', q: 1, 'j:u1': 1, 'n:u1': 1 });
-		const store = createForgetStore({}, { redis: client }); // wrapper, not raw
+		const store = createForgetStore({}, { redis: { redis } });
 		const res = await store.purgeUser(null, 'u1');
 		expect(res.ownerSuccessions).toEqual([{ topic: 'room1', owner: null, reason: 'vacated' }]);
 
 		expect(() => createForgetStore({}, { redis: { not: 'redis' } })).toThrow(/ioredis/);
 	});
 
-	it('honors an ioredis-level keyPrefix: scans prefixed keys, commands stay prefix-relative', async () => {
+	it.each(['app:', 'app*:', 'app[1]?\\:'])('erases only the wrapper namespace %s and reports wire topics', async (prefix) => {
+		const wrapper = mockRedisClient(prefix);
+		const db = wrapper.redis;
+		const topic = '@t/team/board';
+		const families = ['__live-room-owner:', '__live-presence:', '__live-presence:\0cursors:'];
+		for (const ns of [prefix, '', 'app2:']) {
+			await db.hset(ns + families[0] + topic, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
+			for (const family of families.slice(1)) {
+				await db.hset(ns + family + topic, 'c:u1', '1', 'd:u1', '{}');
+			}
+		}
+		const other = wrapper.key(families[1] + '@t/team2/board');
+		await db.hset(other, 'c:u1', '1');
+		const result = await createForgetStore({}, { redis: wrapper }).purgeUser('team', 'u1');
+		expect(result).toEqual({
+			rowsAffected: { roomOwners: 1, presenceRoster: 4 },
+			ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
+			presenceTopics: [topic], cursorTopics: [topic]
+		});
+		expect(await db.hget(wrapper.key(families[0] + topic), 'o')).toBe('u2');
+		expect(await db.hget(other, 'c:u1')).toBe('1');
+		for (const ns of ['', 'app2:']) {
+			expect(await db.hget(ns + families[0] + topic, 'o')).toBe('u1');
+			for (const family of families.slice(1)) {
+				expect(await db.hget(ns + family + topic, 'c:u1')).toBe('1');
+			}
+		}
+	});
+
+	it.each(['', 'app:'])('combines ioredis keyPrefix with wrapper prefix "%s" exactly once', async (appPrefix) => {
 		// An app ioredis constructed with { keyPrefix } prepends it to command
 		// keys transparently but NOT to SCAN patterns, and SCAN returns raw
 		// (prefixed) keys. This stand-in reproduces exactly that contract over
 		// the mock so the store's prefix handling is pinned.
-		const prefix = 'p:';
+		const prefix = 'p*:';
 		const raw = redis;
 		const wrap = {
 			options: { keyPrefix: prefix },
@@ -391,20 +420,16 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 				};
 			}
 		};
-		await raw.hset('p:__live-room-owner:room1', 'o', 'u1');
-		await raw.hset('p:__live-room-owner:room1', 'q', '2');
-		await raw.hset('p:__live-room-owner:room1', 'j:u1', '1');
-		await raw.hset('p:__live-room-owner:room1', 'j:u2', '2');
-		await raw.hset('p:__live-room-owner:room1', 'n:u1', '1');
-		await raw.hset('p:__live-room-owner:room1', 'n:u2', '1');
-		await raw.hset('p:__live-presence:room1', 'c:u1', '1');
-		await raw.hset('p:__live-presence:room1', 'd:u1', '{}');
+		const owner = prefix + appPrefix + '__live-room-owner:room1';
+		await raw.hset(owner, 'o', 'u1', 'q', '2', 'j:u1', '1', 'j:u2', '2', 'n:u1', '1', 'n:u2', '1');
+		await raw.hset(prefix + appPrefix + '__live-presence:room1', 'c:u1', '1', 'd:u1', '{}');
+		await raw.hset('px:' + appPrefix + '__live-presence:room1', 'c:u1', '1');
 
-		const store = createForgetStore({}, { redis: wrap });
+		const store = createForgetStore({}, { redis: appPrefix ? { redis: wrap, key: client.key } : wrap });
 		const res = await store.purgeUser(null, 'u1');
 		expect(res.ownerSuccessions).toEqual([{ topic: 'room1', owner: 'u2', reason: 'succeeded' }]);
 		expect(res.rowsAffected.presenceRoster).toBe(2);
-		expect((await raw.hgetall('p:__live-room-owner:room1')).o).toBe('u2');
+		expect((await raw.hgetall(owner)).o).toBe('u2');
 	});
 
 	it('returns an empty erasure envelope for an empty userId with Redis configured', async () => {

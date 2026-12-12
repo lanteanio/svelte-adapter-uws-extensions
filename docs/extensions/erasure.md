@@ -16,7 +16,7 @@ import { configureForget } from 'svelte-realtime/server';
 configureForget({
   store: createForgetStore(
     { registry, idempotency, presence, cursor, session },
-    { redis }  // the same client you stash on platform.redis - opts into the cluster room-state erasure below
+    { redis: platform.redis }
   ),
   platform   // the Redis handle the presence purge needs
 });
@@ -89,7 +89,17 @@ Protect storage and backups as sensitive data. Pending requests include the raw 
 
 `live.forget` runs on ONE instance, but svelte-realtime's clustered room state lives in Redis for every instance: `__live-room-owner:<topic>` hashes (the owner role, the join order that decides succession, per-identity connection counts) and `__live-presence:<topic>` rosters. An erased user who owned a room through ANOTHER instance - or was merely a member there - is invisible to the forgetting instance's local purge: the room would keep the erased user as owner both live and on resume, and a leftover join-sequence field could even elect the erased user as a LATER succession's winner.
 
-Passing `{ redis }` (the same client the app stashes on `platform.redis` - a raw ioredis instance, or a wrapper exposing one on `.redis`) closes this cluster-wide. During `purgeUser` the store scans both key families (cluster-correct: one SCAN per master; an ioredis `keyPrefix` is honored), scoped to the purged tenant, and:
+Pass the same client to `platform.redis` and `createForgetStore`. With
+`createRedisClient({ keyPrefix: 'app:' })`, pass the wrapper to both so room
+writes and erasures use `app:`. If your rooms use a raw ioredis instance,
+pass that instance to both. Its own `keyPrefix` still applies.
+
+Changing the prefix selects a different set of rooms. Stop the old workers
+and handle any outstanding erasures in the old namespace before switching.
+Restart workers together and have members rejoin to populate the new keys.
+
+`purgeUser` scans each Redis master for both key families. It restricts
+both operations to the purged tenant.
 
 - **force-evicts the user from every room-owner hash** with one atomic per-room script: the membership fields are removed unconditionally, and where the user held the owner role the script picks the successor by the same rule as a normal leave (the remaining member with the lowest join sequence) or clears the role when the room emptied. The ownership check runs inside the script, so a room whose owner already changed concurrently is skipped without a conflicting handoff.
 - **removes the user's presence-roster fields** from every roster, so remote-instance refs stop appearing in snapshots. A roster a still-connected remote instance later decrements self-heals to empty. Cursor-only publishers live in the same key family under the reserved control topic `__live-presence:\0cursors:<topic>` and are erased by the same sweep; the tenant scope applies to the wire topic behind the control prefix.

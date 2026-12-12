@@ -56,7 +56,7 @@ links to individual options and examples.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
-
+- `createForgetStore` now uses the Redis wrapper's key prefix for room owners, presence and cursor publishers. Pass the same client as `platform.redis` to erase only that app's rooms.
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.

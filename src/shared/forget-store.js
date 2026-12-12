@@ -57,7 +57,7 @@ import { operationError } from './errors.js';
  * @module svelte-adapter-uws-extensions/forget-store
  */
 
-import { scanKeys } from './redis-scan.js';
+import { escapeScanLiteral, scanKeys } from './redis-scan.js';
 import { evalCached } from './eval-cached.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { topicInTenant, TENANT_TOPIC_NS } from './tenant-topic.js';
@@ -65,8 +65,8 @@ import { isTenantId, MAX_TENANT_ID_LEN } from './forget-identity.js';
 import { defineOptions, describeArgument, option } from './options.js';
 
 // The realtime layer's cluster key shapes (room-owner.js / presence.js /
-// tenant.js). These are wire-frozen: the hashes are written through the raw
-// `platform.redis` client with no store-level prefix, the owner hash carries
+// tenant.js). The client key builder prefixes each family, leaving the
+// wire topic and hash fields unchanged. The owner hash carries
 // 'o' (owner) / 'q' (join-seq allocator) / 'j:<key>' (member join seq) /
 // 'n:<key>' (cluster connection count), the presence roster carries
 // 'c:<key>' (count) / 'd:<key>' (data JSON), and a tenant-scoped wire topic
@@ -213,18 +213,20 @@ function clientKeyPrefix(redis) {
  * `controlPrefix`, a topic carrying it is reported without it and flagged
  * `cursor`, and the tenant scope applies to that unprefixed wire topic.
  * @param {any} redis
- * @param {string} keyPrefix `OWNER_KEY_PREFIX` or `PRESENCE_KEY_PREFIX`
+ * @param {string} keyPrefix The room key family including any wrapper prefix
  * @param {string | null} tenantId
  * @param {string} [controlPrefix]
  * @returns {Promise<Array<{ key: string, topic: string, cursor: boolean }>>}
  */
 async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
 	const raw = clientKeyPrefix(redis);
-	const found = await scanKeys(redis, raw + keyPrefix + '*');
+	const physical = raw + keyPrefix;
+	const found = await scanKeys(redis, escapeScanLiteral(physical) + '*');
 	const out = [];
 	for (const rawKey of found) {
-		const key = raw !== '' && rawKey.startsWith(raw) ? rawKey.slice(raw.length) : rawKey;
-		let topic = key.slice(keyPrefix.length);
+		if (!rawKey.startsWith(physical)) throw new Error('forget-store: unexpected Redis key outside the room prefix');
+		const key = rawKey.slice(raw.length);
+		let topic = rawKey.slice(physical.length);
 		const cursor = controlPrefix !== undefined && topic.startsWith(controlPrefix);
 		if (cursor) topic = topic.slice(controlPrefix.length);
 		if (topicInTenant(tenantId, topic)) out.push({ key, topic, cursor });
@@ -245,14 +247,15 @@ async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
  * in-script owner check) and reports nothing for it - so the committed
  * succession would otherwise never reach the wire.
  * @param {any} redis
+ * @param {string} keyPrefix
  * @param {string | null} tenantId
  * @param {string} userId
  * @returns {Promise<{ touched: number, successions: Array<{ topic: string, owner: string | null, reason: string }>, failures: any[] }>}
  */
-async function evictOwnerUser(redis, tenantId, userId) {
+async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	let rooms;
 	try {
-		rooms = await scanTenantTopics(redis, OWNER_KEY_PREFIX, tenantId);
+		rooms = await scanTenantTopics(redis, keyPrefix, tenantId);
 	} catch (err) {
 		// The enumeration itself failed: nothing was committed, the whole leg
 		// failed. Report it so the erasure is retried.
@@ -294,14 +297,15 @@ async function evictOwnerUser(redis, tenantId, userId) {
  * one field: data rosters land in `presenceTopics`, cursor-publisher rosters
  * (control prefix stripped) in `cursorTopics`.
  * @param {any} redis
+ * @param {string} keyPrefix
  * @param {string | null} tenantId
  * @param {string} userId
  * @returns {Promise<{ removed: number, presenceTopics: string[], cursorTopics: string[], failures: any[] }>} roster fields and wire topics erased + per-roster failures
  */
-async function purgePresenceRoster(redis, tenantId, userId) {
+async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 	let rosters;
 	try {
-		rosters = await scanTenantTopics(redis, PRESENCE_KEY_PREFIX, tenantId, CURSOR_CONTROL_PREFIX);
+		rosters = await scanTenantTopics(redis, keyPrefix, tenantId, CURSOR_CONTROL_PREFIX);
 	} catch (err) {
 		return { removed: 0, presenceTopics: [], cursorTopics: [], failures: [err] };
 	}
@@ -369,15 +373,18 @@ export function createForgetStore(stores, options) {
 		? stores.map((s, i) => [`store${i}`, s])
 		: Object.entries(stores);
 	const entries = raw.filter(([, s]) => s && typeof (/** @type {any} */ (s).purgeUser) === 'function');
-	let redis = (options && options.redis) || null;
-	// Accept a client wrapper: unwrap to the raw ioredis it holds.
-	if (redis && typeof redis.scan !== 'function' && redis.redis && typeof redis.redis.scan === 'function') {
-		redis = redis.redis;
-	}
+	const client = options?.redis;
+	const wrapped = typeof client?.redis?.scan === 'function' &&
+		(typeof client.key === 'function' || typeof client.scan !== 'function');
+	const redis = wrapped ? client.redis : client;
 	if (redis && typeof redis.scan !== 'function') {
 		throw new Error('createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)');
 	}
 	if (redis) keepCommandDataOutOfErrors(redis);
+	// Match platform.redis writes. Only ioredis adds its prefix automatically.
+	const keyed = wrapped && typeof client.key === 'function';
+	const owners = keyed ? client.key(OWNER_KEY_PREFIX) : OWNER_KEY_PREFIX;
+	const rosters = keyed ? client.key(PRESENCE_KEY_PREFIX) : PRESENCE_KEY_PREFIX;
 
 	return {
 		async purgeUser(tenantId, userId, cascade) {
@@ -401,8 +408,8 @@ export function createForgetStore(stores, options) {
 				// its per-room/-roster failures in `legFailures` so a room that
 				// already committed still contributes its succession.
 				jobNames.push('roomOwners', 'presenceRoster');
-				jobs.push(evictOwnerUser(redis, scope, userId).then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures })));
-				jobs.push(purgePresenceRoster(redis, scope, userId).then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })));
+				jobs.push(evictOwnerUser(redis, owners, scope, userId).then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures })));
+				jobs.push(purgePresenceRoster(redis, rosters, scope, userId).then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })));
 			}
 			const settled = await Promise.allSettled(jobs);
 			/** @type {Record<string, number>} */
