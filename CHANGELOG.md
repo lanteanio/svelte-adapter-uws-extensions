@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Topic broadcasts leave time for `requestTopic` to return successful replies alongside individual subscriber timeouts.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
 - `withBreaker()` ignores late successes and failures from expired or superseded probes. The caller still receives its original result or error.
 - Redis session transactions and erasure checks preserve the shared breaker's current probe when an older operation finishes late.

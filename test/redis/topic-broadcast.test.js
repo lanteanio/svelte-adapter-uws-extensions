@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
@@ -52,6 +55,38 @@ describe('redis topic-broadcast coordinator', () => {
 		const replies = out.filter((o) => o.ok).map((o) => o.reply).sort();
 		expect(replies).toEqual(['origin', 'remote-1', 'remote-2']);
 		expect(out.length).toBe(3);
+	});
+
+	it.each(['local', 'remote'])('retains the %s subscriber results when one socket never replies', async where => {
+		const server = await createTestServer();
+		const sockets = [];
+		try {
+			for (const respond of [true, false]) {
+				const socket = new WebSocket(server.wsUrl);
+				sockets.push(socket);
+				await once(socket, 'open');
+				const subscribed = once(socket, 'message');
+				socket.send(JSON.stringify({ type: 'subscribe', topic: 'room', ref: 1 }));
+				expect(JSON.parse((await subscribed)[0]).type).toBe('subscribed');
+				socket.on('message', raw => {
+					const message = JSON.parse(raw);
+					if (respond && message.type === 'request') {
+						socket.send(JSON.stringify({ type: 'reply', ref: message.ref, data: 'ok' }));
+					}
+				});
+			}
+			const origin = make();
+			const host = where === 'local' ? origin : make();
+			host.onRequest((...args) => server.platform.requestTopic(...args));
+			await flush();
+			const replies = await origin.broadcast('room', 'ping', null, { timeoutMs: 300 });
+			expect(replies).toHaveLength(2);
+			expect(replies).toContainEqual({ ok: true, reply: 'ok' });
+			expect(replies).toContainEqual(expect.objectContaining({ ok: false }));
+		} finally {
+			for (const socket of sockets) socket.terminate();
+			await server.close();
+		}
 	});
 
 	it('still reaches a live instance that is absent from the presence set (no cold-start drop)', async () => {

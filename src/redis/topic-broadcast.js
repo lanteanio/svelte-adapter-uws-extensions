@@ -95,6 +95,12 @@ const PRESENCE_TTL_MULT = 3;
  */
 const NO_KNOWN_PEER_GRACE_MS = 50;
 
+// requestTopic resolves the whole array only after the slowest socket settles.
+// Leave up to 50 ms for its timeout results and the return trip through Redis.
+function subscriberBudget(timeoutMs) {
+	return Math.max(1, Math.floor(timeoutMs - Math.min(50, timeoutMs / 5)));
+}
+
 /** Coerce a positive-number option, else the default. */
 function positive(v, fallback) {
 	return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback;
@@ -389,7 +395,7 @@ export function createTopicBroadcast(client, options = {}) {
 			const timeoutMs = positive(opts && opts.timeoutMs, defaultTimeoutMs);
 			validateTimeout('topic-broadcast: timeoutMs', timeoutMs);
 			const ref = randomBytes(12).toString('hex');
-			const request = { i: instanceId, k: KIND_REQUEST, ref, t: topic, e: event, d: data, ms: timeoutMs };
+			const request = { i: instanceId, k: KIND_REQUEST, ref, t: topic, e: event, d: data, ms: subscriberBudget(timeoutMs) };
 			const encodedRequest = JSON.stringify(request);
 			if (!validator.acceptRaw(encodedRequest)) {
 				throw new RangeError('topic-broadcast: request exceeds maxEnvelopeBytes (' + validator.maxBytes + ')');
@@ -438,7 +444,11 @@ export function createTopicBroadcast(client, options = {}) {
 			}
 
 			const serve = handler;
-			Promise.resolve().then(() => finished ? [] : serve?.(topic, event, data, { timeoutMs })).catch(() => []).then(replies => {
+			Promise.resolve().then(() => {
+				const left = deadline - monotonicNow();
+				if (finished || left <= 0) return [];
+				return serve?.(topic, event, data, { timeoutMs: subscriberBudget(left) });
+			}).catch(() => []).then(replies => {
 				if (finished) return;
 				if (monotonicNow() >= deadline) return finish('timeout');
 				localReplies = Array.isArray(replies) ? replies : [];
