@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The Redis webhook breaker omits the endpoint key from circuit errors so URL credentials stay out of logs.
+
 ### Changed
 
 - The adapter peer range now accepts compatible 0.6 releases from `0.6.0-next.98` and excludes 0.7 and later. You can run the tests against a newer compatible adapter without changing the development pin.

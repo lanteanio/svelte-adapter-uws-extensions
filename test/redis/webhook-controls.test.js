@@ -101,6 +101,16 @@ describe('redis createWebhookBreaker', () => {
 		expect(() => br.guard('k')).toThrow(WebhookCircuitOpenError);
 	});
 
+	it('keeps endpoint credentials out of circuit errors', async () => {
+		const br = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 1000 });
+		const key = 'https://bot:secret@hooks.example.org/private-path?token=private-query';
+		await br.failure(new Error('x'), key);
+		expect(() => br.guard(key)).toThrow(expect.objectContaining({
+			code: 'WEBHOOK_CIRCUIT_OPEN',
+			message: expect.not.stringMatching(/secret|hooks\.example|private-/)
+		}));
+	});
+
 	it('heals on success', async () => {
 		const br = createWebhookBreaker(client, { failureThreshold: 1, resetMs: 1000 });
 		await br.failure(new Error('x'), 'k');

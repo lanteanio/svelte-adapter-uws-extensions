@@ -79,8 +79,8 @@ const removed = (message) => () => {
  * (extensions references the adapter for types only).
  */
 export class WebhookCircuitOpenError extends Error {
-	constructor(key) {
-		super('outbound webhook: endpoint circuit open' + (key ? ' (' + key + ')' : ''));
+	constructor() {
+		super('outbound webhook: endpoint circuit open');
 		this.name = 'WebhookCircuitOpenError';
 		/** @type {'WEBHOOK_CIRCUIT_OPEN'} */
 		this.code = 'WEBHOOK_CIRCUIT_OPEN';
@@ -525,7 +525,7 @@ export function createWebhookBreaker(client, options = {}) {
 				s.activeProbe = release;
 				return release;
 			}
-			throw new WebhookCircuitOpenError(key);
+			throw new WebhookCircuitOpenError();
 		},
 
 		success(key) {
