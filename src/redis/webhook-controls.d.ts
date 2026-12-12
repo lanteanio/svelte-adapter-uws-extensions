@@ -9,7 +9,7 @@
  * the unnamed slot until reset() clears all keys. reset('') replenishes its
  * allowance and preserves its slot. Named-only buckets expire when fully refilled.
  *
- * From svelte-realtime 0.6.0-next.93, pass all three directly to
+ * Pass all three controls directly to
  * `configureWebhooks({ admission, budget, breaker })`.
  *
  * @module svelte-adapter-uws-extensions/redis/webhook-controls

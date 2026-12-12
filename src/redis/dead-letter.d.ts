@@ -51,8 +51,7 @@ export interface DeadLetterRecord {
 /**
  * The dead-letter store interface. Matches svelte-realtime's in-memory
  * `DeadLetterStore` but every method is async (Redis I/O). Wire it with
- * `configureWebhooks({ deadLetter: createDeadLetter(client) })` on
- * svelte-realtime >= 0.6.0-next.40.
+ * `configureWebhooks({ deadLetter: createDeadLetter(client) })`.
  */
 export interface RedisDeadLetterStore {
 	/** `add` honors `key`: a repeat of a retained key returns its receipt. */

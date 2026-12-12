@@ -5,8 +5,8 @@
  * `createDeadLetterStore` (`add` / `get` / `remove` / `count` / `list` /
  * `summary` / `clear`), but persists records in Redis so undeliverable webhook
  * events survive restarts and are shared across every instance in a cluster.
- * Wire it with `configureWebhooks({ deadLetter: createDeadLetter(redisClient) })`
- * (needs svelte-realtime >= 0.6.0-next.40, which awaits the store interface).
+ * Wire it with `configureWebhooks({ deadLetter: createDeadLetter(redisClient) })`.
+ * svelte-realtime awaits the asynchronous store methods.
  *
  * Storage layout (one bounded logical collection, NOT sharded by topic):
  *   - `{prefix}dlq:seq:{dlq}`          - INCR counter for record ids

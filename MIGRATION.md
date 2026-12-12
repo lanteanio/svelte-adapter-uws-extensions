@@ -481,8 +481,8 @@ without epochs, and those calls are refused. The lease moved from
 other's leases.
 
 **Action.** If the app uses `live.smooth` with `createSmoothCluster`, upgrade
-`svelte-realtime` to `0.6.0-next.92` or later in the same deployment as this
-package, and stop every old instance before a new one takes traffic. With
+`svelte-realtime` and this package together using the [supported peer
+range](package.json). Stop every old instance before a new one takes traffic. With
 `live.smooth({ snapshot: true })`, the first owner after the upgrade starts
 entities from their declared initial state, because a snapshot under the old key
 is not read. No data conversion is needed; the old `smooth:owner:*` and

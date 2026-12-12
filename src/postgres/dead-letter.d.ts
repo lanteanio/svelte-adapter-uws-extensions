@@ -56,8 +56,7 @@ export interface DeadLetterRecord {
 /**
  * Postgres dead-letter store. Matches svelte-realtime's in-memory
  * `DeadLetterStore` but every method is async. Wire it with
- * `configureWebhooks({ deadLetter: createDeadLetter(client) })` on
- * svelte-realtime >= 0.6.0-next.40.
+ * `configureWebhooks({ deadLetter: createDeadLetter(client) })`.
  */
 export interface PgDeadLetterStore extends PostgresStoreReadiness {
 	recheck(): Promise<PostgresStoreStatus>;

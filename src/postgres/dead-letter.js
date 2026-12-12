@@ -5,8 +5,8 @@
  * `createDeadLetterStore` (`add` / `get` / `remove` / `count` / `list` /
  * `summary` / `clear`), but persists undeliverable webhook events in a Postgres
  * table so they survive restarts and are shared across every instance in a
- * cluster. Wire it with `configureWebhooks({ deadLetter: createDeadLetter(pgClient) })`
- * (needs svelte-realtime >= 0.6.0-next.40, which awaits the store interface).
+ * cluster. Wire it with `configureWebhooks({ deadLetter: createDeadLetter(pgClient) })`.
+ * svelte-realtime awaits the asynchronous store methods.
  *
  * Table schema (migrated automatically when `autoMigrate` is true):
  *   svti_dead_letter (

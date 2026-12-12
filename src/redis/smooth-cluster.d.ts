@@ -146,7 +146,7 @@ export interface SmoothCluster {
  * `platform.smooth = createSmoothCluster(client)` (the same wiring as the other
  * Redis plugins); `bus.wrap` forwards it and the realtime layer detects
  * `platform.smooth` to route ownership / command-forward / broadcast-relay
- * through it. Requires `svelte-realtime >= 0.6.0-next.92`. Without it,
+ * through it. Without a coordinator,
  * `live.smooth` runs single-instance (correct only when every client of a topic
  * lands on one instance).
  */

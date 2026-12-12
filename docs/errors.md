@@ -1167,7 +1167,7 @@ The adapter ships its own reference for its runtime at
 - **Cause:** svelte-realtime older than 0.6.0-next.92 drives the coordinator with boolean leases and epoch-less relays. The method attribute names the first such call.
 - **Consequence:** Each such call is refused: renewals answer null, releases answer false, and broadcasts, acks, sync replies and snapshot writes are not sent, so clustered live.smooth topics do not work. Reported once per coordinator.
 - **Automatic recovery:** None.
-- **Next action:** Upgrade svelte-realtime to 0.6.0-next.92 or later on every instance.
+- **Next action:** Use a supported svelte-realtime version with ownershipVersion 1 on every instance.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-epoch-missing`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 

@@ -10,7 +10,7 @@
  * `createWebhookBreaker` from `svelte-adapter-uws/plugins/webhooks`), with the
  * fleet in place of the instance wherever the state lives in Redis, and
  * answers asynchronously where the adapter's answers at once.
- * svelte-realtime forwards all three controls from 0.6.0-next.93 onward:
+ * svelte-realtime forwards all three controls.
  *
  *   import { configureWebhooks } from 'svelte-realtime/server';
  *   import { createWebhookAdmission, createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws-extensions/redis/webhook-controls';

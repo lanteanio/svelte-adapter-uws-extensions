@@ -1019,7 +1019,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		cause: 'svelte-realtime older than 0.6.0-next.92 drives the coordinator with boolean leases and epoch-less relays. The method attribute names the first such call.',
 		consequence: 'Each such call is refused: renewals answer null, releases answer false, and broadcasts, acks, sync replies and snapshot writes are not sent, so clustered live.smooth topics do not work. Reported once per coordinator.',
 		automaticRecovery: 'None.',
-		nextAction: 'Upgrade svelte-realtime to 0.6.0-next.92 or later on every instance.',
+		nextAction: 'Use a supported svelte-realtime version with ownershipVersion 1 on every instance.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-epoch-missing'
 	}),
 	direct({
