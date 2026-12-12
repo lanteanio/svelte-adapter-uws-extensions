@@ -68,17 +68,23 @@ Each handler name keeps its own rotation over the scopes that have pending rows
 of that name. A claim interleaves the next scopes of its names' rotations, one
 name after another with the name served longest ago first, up to its limit,
 and then moves each name past the scopes of its rotation that the claim chose,
-up to the first one it did not. A claim that chooses nothing, or only other
+up to the first one it did not.
+
+A claim that chooses nothing, or only other
 names' scopes, leaves a name where it was, so neither a busy worker pool, an
 inline-only claim nor another name's work makes a name skip a scope. A name
-counts as served only when its own position moves. Every claim moves the
+counts as served only when its own position moves.
+
+Every claim moves the
 position of the name that has waited longest, by at least one scope, so a name
 with pending work moves within `N` claims that cover it, where `N` is the
 number of names with pending work in those claims (in every claim, when its
 limit is at least `N`). A tenant with pending rows of a name is therefore
 reached within `S * N` claims that cover the name, where `S` is the number of
 scopes with pending rows of that name, however large another tenant's backlog
-is, and however many names that tenant floods. A sweep's first claim has limit
+is, and however many names that tenant floods.
+
+A sweep's first claim has limit
 `dispatchBatchSize`, or the free threads of the scarcest worker pool when that
 is lower; its second claim covers the inline handlers. Rotation state is per
 runner. Only `forgetIdentity` gives a row a tenant: without it every row is in
@@ -93,7 +99,9 @@ claiming reads at most `n * k * (dispatchBatchSize - k + 1)` index entries for
 `k` chosen scopes, 30 per name at the default batch of 10. Neither grows with
 any tenant's backlog of either registered or other names. The first-in,
 first-out claim it replaces read one creation-time index and filtered names as
-it went, so a backlog of other names lay in its path. The rows each read takes
+it went, so a backlog of other names lay in its path.
+
+The rows each read takes
 are locked with `FOR UPDATE SKIP LOCKED`: a claim that overlaps another passes
 over that claim's rows and takes the next ones, and a row another sweep claimed
 meanwhile is re-checked and left alone, so no row is claimed twice. Rows read

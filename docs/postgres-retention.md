@@ -33,9 +33,13 @@ schema separately when startup needs a deployment-controlled migration window.
 Deletes select indexed candidate rows with `FOR UPDATE SKIP LOCKED`. Idempotency
 uses `expires_at`; task cleanup uses the partial terminal-row `updated_at` index
 and never deletes pending or running tasks. Replay TTL selection uses
-`created_at`. Replay size cleanup walks at most 32 sequence-table topics per
+`created_at`.
+
+Replay size cleanup walks at most 32 sequence-table topics per
 pass and resumes from an indexed topic cursor. The cursor advances even when a
-busy topic consumes the row budget, so other topics still progress. Replay topic
+busy topic consumes the row budget, so other topics still progress.
+
+Replay topic
 cleanup removes sequence-table rows, with their events, for topics past
 `maxTopics` (least recently used first) and, with a `ttl`, for topics not used
 for longer than the `ttl`. It reads the eviction cutoff once per pass and then
@@ -43,7 +47,9 @@ removes topics in autocommit statements of about 2,000 event rows each (2,000 /
 `size` topics, between 8 and 256, at most 63 per pass) beside the pass
 transaction, so each removed row stays locked only for its own statement and
 rows other sessions hold are skipped. While a topic backlog remains, the next
-pass follows after 100 ms. TTL, size and topic cleanup take turns
+pass follows after 100 ms.
+
+TTL, size and topic cleanup take turns
 going first. Larger backlogs drain over several passes; cleanup
 is not a hard physical-storage cap or an exact expiry alarm. Replay publish-time
 trimming and logical read-expiry checks keep their existing behavior, and a
@@ -54,17 +60,24 @@ Dead-letter writes use the same bounded maintenance as idle passes. Concurrent
 writes share local cleanup ownership. Writes arriving during a pass queue one
 more bounded pass after it, and so does a pass that exhausts its row budget
 (after 1 ms), finds another replica's pass running or times out on a lock
-(after 100 ms, doubling up to 6.4 s while passes keep failing to run). A write waits only for its own pass, and the chain ends once a
+(after 100 ms, doubling up to 6.4 s while passes keep failing to run).
+
+A write waits only for its own pass, and the chain ends once a
 pass completes with no write arriving meanwhile. `destroy()` cancels a queued pass.
+
 TTL selection uses `failed_at`; size cleanup deletes the oldest ids of the
 tenant scope holding the most records (ties to the scope holding the oldest
 record) until `max` remain. The two policies alternate priority. `get`, `count`, `list` and `summary`
 exclude expired rows using database time, including when physical cleanup has
-not finished. Erasure fences in `<table>_purges` expire after 10 minutes and,
+not finished.
+
+Erasure fences in `<table>_purges` expire after 10 minutes and,
 when `forgetUserId` is set, are deleted in the same bounded passes; capture
 ignores an expired fence before it is deleted. The idle timer runs even when
 TTL is disabled so oversized queues and fence backlogs can drain after
-writes stop. An acknowledged INSERT keeps its returned id when cleanup fails,
+writes stop.
+
+An acknowledged INSERT keeps its returned id when cleanup fails,
 times out or loses ownership to another replica.
 With `cleanupInterval: 0`, the queued passes still drain record backlog after
 writes stop; fences that expire later need another write.

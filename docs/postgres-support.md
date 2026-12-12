@@ -130,11 +130,36 @@ Operation durations declare explicit seconds buckets `[0.001, 0.005, 0.01, 0.025
 
 `createNotifyBridge()` needs a persistent PostgreSQL session. Use a direct database DSN or a PgBouncer pool configured in **session** mode. Transaction and statement pooling cannot preserve `LISTEN` subscriptions or session-scoped advisory locks. A transaction-pooled DSN may still be suitable for ordinary application queries after separate deployment migrations and with runtime stores using `autoMigrate: false`, but it must not be reused for this bridge. Pass a separate direct/session DSN alongside an external query pool when the two routes differ.
 
-Every new session, including each reconnect, is confirmed before it issues `LISTEN` or takes an advisory lock. The bridge listens on a private `svti_notify_probe_*` channel, sends one `pg_notify` through the client's ordinary `query()` route while the session is idle, and waits for that notification to arrive. On a healthy route this costs the probe `LISTEN`, one pool round trip and an `UNLISTEN`. A single five-second deadline covers both sending the probe (pool admission, checkout and the query itself) and receiving it; a send still pending at the deadline is abandoned and the attempt fails with a `ConnectionError`, which counts as a dependency failure like any other unanswered query. Behind transaction or statement pooling the backend that ran `LISTEN` returns to the proxy pool, so the probe never reaches the session; `activate()` then rejects with a `ConnectionError` whose `code` is `PG_NOTIFY_SESSION_UNSTABLE`, and the session closes without holding an advisory lock that could silence correctly configured replicas. The same code covers a `query()` route that reaches a different database or server than the session, and a read-only route such as a hot standby, which cannot send `pg_notify` (the driver error is the `cause`). These are routing errors that repeat on every attempt, so the bridge's breaker does not count them as dependency failures and a breaker shared with the stores is not opened by them; a `PG_CAPACITY_EXCEEDED` refusal of the probe is likewise not counted and returns a half-open probe lease. With `autoReconnect` the bridge keeps retrying at its reconnect interval, so correcting the DSN recovers it without a restart. The refused attempt can leave its private probe `LISTEN` on a pooled backend until the proxy recycles it; nothing sends to that channel. The `query()` route needs one free admission and pool slot during startup.
+The bridge confirms each new session, including reconnects, before listening
+for application traffic or taking an advisory lock. It listens on a private
+`svti_notify_probe_*` channel, sends one `pg_notify` through the ordinary
+`query()` route while the session is idle, and waits for that notification.
+A healthy probe costs a `LISTEN`, one pool round trip and an `UNLISTEN`.
+
+Reserve one free pool slot and one admission on the query route during startup.
+One five-second deadline covers admission, checkout, the query and receipt.
+
+| Probe result | Effect on startup and the breaker |
+| --- | --- |
+| Send still pending at the deadline | The bridge abandons the attempt with a `ConnectionError`. The breaker counts this like any unanswered query. |
+| Notification never arrives or the route is read-only | `activate()` rejects with a `ConnectionError` coded `PG_NOTIFY_SESSION_UNSTABLE`. The bridge closes the session without taking an advisory lock. The breaker ignores this routing failure. |
+| Admission refused with `PG_CAPACITY_EXCEEDED` | The breaker ignores the refusal and returns a half-open probe lease. |
+
+For `PG_NOTIFY_SESSION_UNSTABLE`, check whether transaction or statement pooling
+returned the listening backend to the proxy before delivery. A rejected probe
+can leave its private listener on that backend until recycling. Nothing else
+sends to that channel.
+
+Also check that the query and session routes reach the same database and
+server. A read-only route such as a hot standby cannot send `pg_notify`. The
+driver error is available as `cause`. With `autoReconnect`, the bridge retries
+at its reconnect interval and recovers after you correct the DSN.
 
 Each active bridge consumes one standalone database session outside `pool.max`. In both `multiListener: 'all'` and `'advisory'`, N replicas with B bridges consume N x B additional sessions. Advisory election reduces active LISTEN consumers to one per lock, while every follower retains a session to attempt the lock. Budget pooled connections, these dedicated sessions, administrative access, migrations and other services against the server/proxy connection limits. Reconnects wait for the old session to close before creating its replacement.
 
-Initialize in the adapter's awaited `init({ platform })` hook, before WebSocket traffic is served. Await the Redis bus first when using advisory mode, then await `bridge.activate(bus.wrap(platform))`. Startup resolves once the dedicated session is established and confirmed, and either LISTEN succeeds or another advisory session owns the lock. A connection or setup failure rejects in both modes, including a socket error emitted before the connect, lock or LISTEN promise settles; a healthy follower is not a startup error. Concurrent activation calls share work. Delivery is at-most-once: notifications committed before LISTEN is established, during a disconnection or reconnect, or while an advisory leader hands over are not durable and cannot be replayed by this bridge. Load authoritative state from the tables when a client subscribes or resumes. After restoring LISTEN the bridge publishes the [topic-scoped recovery notice](../README.md#listennotify-bridge). `gapTopics` is required at construction in `multiListener: 'advisory'` mode; configure the same complete catalog on every possible advisory leader.
+Initialize in the adapter's awaited `init({ platform })` hook, before WebSocket traffic is served. Await the Redis bus first when using advisory mode, then await `bridge.activate(bus.wrap(platform))`. Startup resolves once the dedicated session is established and confirmed, and either LISTEN succeeds or another advisory session owns the lock. A connection or setup failure rejects in both modes, including a socket error emitted before the connect, lock or LISTEN promise settles; a healthy follower is not a startup error. Concurrent activation calls share work.
+
+Delivery is at-most-once: notifications committed before LISTEN is established, during a disconnection or reconnect, or while an advisory leader hands over are not durable and cannot be replayed by this bridge. Load authoritative state from the tables when a client subscribes or resumes. After restoring LISTEN the bridge publishes the [topic-scoped recovery notice](../README.md#listennotify-bridge). `gapTopics` is required at construction in `multiListener: 'advisory'` mode; configure the same complete catalog on every possible advisory leader.
 
 The bridge retries a failed topic provider while LISTEN is active, with a delay that grows from 100 ms to 30 seconds. After five consecutive failures it emits `EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS` once for that recovery round. The failure record names the channel and reason and omits the provider's error text. Both Redis buses treat a queued recovery notice as a successful publish when there are no local subscribers.
 
@@ -168,18 +193,26 @@ defaults, primary keys, valid indexes, CHECK expressions, operation privileges
 and serial-sequence privileges must match. When a ledger exists, readiness also
 verifies its selected table's versions and checksums; grant runtime SELECT on
 the ledger. Compatible manually provisioned schemas may have no ledger.
+
 Readiness rejects unknown required columns, CHECK constraints, unique indexes,
 foreign keys and exclusion constraints because they can reject valid store writes.
 This conservative policy also rejects required extra columns with automatic defaults.
 Extra columns must be nullable ordinary columns without defaults, identity or
-generated expressions; ordinary nonunique indexes are allowed. Migration
+generated expressions; ordinary nonunique indexes are allowed.
+
+Migration
 checkpoints permit already installed constraints from this package's later known
 versions, so complete manual provisioning and interrupted upgrades remain adoptable.
 Ordinary operations with automatic migration disabled
 retain their existing behavior; explicitly await readiness before traffic.
 
 `status()` returns `{ state, error }`, where state is `idle`, `checking`, `ready`
-or `failed`. Concurrent readiness calls share work. Schema, data and privilege failures are latched for ordinary operations, including retention ticks; they reject the stored error without repeating DDL. A migration statement (index build, constraint validation or column change) cancelled by the statement deadline is latched the same way: retrying it under the same thirty-second bound would rebuild the same work on every attempt, so run `migrate()` with a measured `statementTimeoutMs` instead. A concurrent index build that has scanned the table and then hits the five-second lock deadline while waiting for older transactions to finish is latched too, since the next attempt would drop and rebuild the index; end the long-running transaction (`pg_stat_activity` shows it) or run `migrate()` with a larger `lockTimeoutMs`. After repairing the cause, explicitly retry `ready()` or recreate the store. Recognized temporary admission, connection (including `EAI_AGAIN` name resolution and `ECONNABORTED`), resource, transaction, shutdown, lock deadline before an index build scans the table, driver read deadline and catalog-query deadline failures return to `idle`; the next operation retries the resumable migration through the same single flight, with exponential backoff from 100 ms to five seconds.
+or `failed`. Concurrent readiness calls share work. Schema, data and privilege failures are latched for ordinary operations, including retention ticks; they reject the stored error without repeating DDL.
+
+A migration statement (index build, constraint validation or column change) cancelled by the statement deadline is latched the same way: retrying it under the same thirty-second bound would rebuild the same work on every attempt, so run `migrate()` with a measured `statementTimeoutMs` instead. A concurrent index build that has scanned the table and then hits the five-second lock deadline while waiting for older transactions to finish is latched too, since the next attempt would drop and rebuild the index; end the long-running transaction (`pg_stat_activity` shows it) or run `migrate()` with a larger `lockTimeoutMs`. After repairing the cause, explicitly retry `ready()` or recreate the store.
+
+Recognized temporary admission, connection (including `EAI_AGAIN` name resolution and `ECONNABORTED`), resource, transaction, shutdown, lock deadline before an index build scans the table, driver read deadline and catalog-query deadline failures return to `idle`; the next operation retries the resumable migration through the same single flight, with exponential backoff from 100 ms to five seconds.
+
 Successful readiness is cached for that store instance. Use
 `validateSchema(client, { store, table })` for a fresh read-only validation, with
 a ten-second bound per catalog operation. This is a point-in-time check, not a
@@ -271,21 +304,32 @@ The task runner and idempotency store also expose `sweepFailures()`. This return
 
 `postgresMigrations({ store, table })` returns the versioned SQL and SHA-256
 checksums. Version 1 establishes the existing baseline and additive columns;
-version 2 adds constraints and replay uniqueness. Replay version 3 adds the
+version 2 adds constraints and replay uniqueness.
+
+Replay version 3 adds the
 sequence table's `last_used_at`, seeded from each topic's newest event; version 4
 adds `vacant_until` and partial index `idx_<table>_vacant_expiry` for expiring
 vacant topic generations; version 5 adds `caller_floor` and `<table>_next_seq`
-for caller-numbered topics. Tasks
-version 3 creates the partial pending-task creation-time index concurrently.
+for caller-numbered topics.
+
+Tasks version 3 creates the partial pending-task creation-time index concurrently.
 If you disable automatic migrations, apply the full migration before runtime
-readiness. Earlier migration checksums stay valid. Dead-letter version 3 adds
+readiness. Earlier migration checksums stay valid.
+
+Dead-letter version 3 adds
 the tenant/user erasure-fence
 table and its expiry index; version 5 adds the capture-key columns, their unique
-receipt index and `data_bytes`. Dead-letter version 6 adds the cursor identity table (runtime SELECT) and ordering indexes for all records and for one exact topic. Alarm-store version 3 adds
+receipt index and `data_bytes`. Dead-letter version 6 adds the cursor identity table (runtime SELECT) and ordering indexes for all records and for one exact topic.
+
+Alarm-store version 3 adds
 [ordered generation authority](./alarm-generations.md) and version 4 adds retained
-executions. Jobs version 3 adds `claim_token UUID`, gives each row claimed at
+executions.
+
+Jobs version 3 adds `claim_token UUID`, gives each row claimed at
 that moment a token no worker holds, and checks that a row has a token exactly
-while it is claimed; idempotency remains at version 2. Idempotency states are
+while it is claimed; idempotency remains at version 2.
+
+Idempotency states are
 `pending`/`committed`; task states are `pending`/`running`/`committed`/`failed`.
 Jobs and tasks require nonnegative attempts. Job claim timestamps must both be
 null or both present with expiry at or after claim time. Replay's unique

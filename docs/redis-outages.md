@@ -35,13 +35,17 @@ writes commands valid while Redis loads, such as `PUBLISH` or `SUBSCRIBE`, and
 application commands named like handshake commands (`INFO`, `SELECT`, `CLIENT`,
 `AUTH`) before ready, so they may have run. Other commands issued during
 startup were never sent and stay in the offline queue until the next
-connection is ready. The handshake commands ioredis issues itself (`AUTH`,
+connection is ready.
+
+The handshake commands ioredis issues itself (`AUTH`,
 `SELECT`, `CLIENT SETNAME`, `CLIENT SETINFO LIB-NAME` and the `INFO` ready
 check) are retried by ioredis. Its `CLIENT SETINFO LIB-VER` is sent only once
 ioredis has read its package version, possibly after application commands,
 so it is rejected with them; ioredis ignores that outcome. This rejection
 applies even with `autoResendUnfulfilledCommands: true`, because ioredis does
-not resend commands from a connection that never reached ready. The reset rule
+not resend commands from a connection that never reached ready.
+
+The reset rule
 also applies when `commandTimeout`
 exceeds `socketTimeout`: the socket deadline wins without resending a write.
 Prefer `commandTimeout <= socketTimeout` so normal deadline failures carry the
@@ -179,7 +183,9 @@ gets one refetch event, not one per instance. The wait never exceeds ten
 seconds, and two refetch events are at least ten seconds apart: an instance
 that keeps dropping relays, for example while its relay queue sheds under
 overload, makes the clients of the other instances reload at most once every
-ten seconds. When the breaker's own `recovered` event asks for a refetch, that
+ten seconds.
+
+When the breaker's own `recovered` event asks for a refetch, that
 event waits one second but not for the spacing; one that does not goes out at
 once, and a refetch event follows if requests arrive. A breaker that opens
 again during the wait drops the event, and its next recovery carries the
@@ -190,7 +196,9 @@ the pub/sub bus and the sharded bus, or two pub/sub buses, never publish
 competing events. It listens to all of their breakers: one `degraded` when the
 first leaves healthy, one `recovered` when the last is healthy again, and none
 while any is open. Their refetch reports merge into the same events, and a
-shared metrics registry counts each event once. A bus activated with another
+shared metrics registry counts each event once.
+
+A bus activated with another
 bus's wrapped platform joins the announcer of the platform underneath. The
 degradation policy of the most recently activated bus that has one shapes
 every event, so a policy edited before a development reload applies to the bus
@@ -207,10 +215,14 @@ empty batch envelope on its own channel (the pub/sub channel, or the sharded
 bus's `__realtime` shard channel) through the breaker; every peer parses it
 and delivers nothing. A publish is what the breaker guards, so a connection
 that answers but may not publish, such as one whose channel grant was revoked,
-keeps the breaker open. A reply closes the breaker, a failure reopens it, and
+keeps the breaker open.
+
+A reply closes the breaker, a failure reopens it, and
 the breaker's `resetTimeout` spaces the next probe. When another caller holds
 the probe slot, the probe is tried again after one second, doubling up to 30
-seconds. A bus whose connection ended for
+seconds.
+
+A bus whose connection ended for
 good (`quit()`) is detached from the announcer instead, and attaches again when
 its connection is ready again, on its next successful relay, or when it is
 activated again. A new probing window probes at once, whatever an earlier
@@ -302,21 +314,29 @@ client that does not implement the event ignores it. `source` is
   connection dropped and restored its channels, or activation failed before it
   succeeded. One second after delivery is back, the instance publishes the
   notice to its own subscribers only (`relay: false`, `seq: false`), 256
-  topics per timer turn. The pub/sub bus carries every topic on one channel,
+  topics per timer turn.
+
+  The pub/sub bus carries every topic on one channel,
   so it notifies every application topic a local connection holds; the
   platform does not list its topics, so the bus reads them from the
   connections through `platform.sendTo` with a filter that matches none, and
-  on a platform without `sendTo` it raises no notice. The sharded bus notifies
+  on a platform without `sendTo` it raises no notice.
+
+  The sharded bus notifies
   the topics it follows that have local subscribers: all of them after its
   standalone subscriber reconnected, and on a Cluster the ones on the shard
   channels it had to subscribe again. It reads local subscriber counts through
   `platform.subscribers`, so on a platform without `subscribers()` it raises no
-  reconnect notices. The `j` window is 1 ms per local
+  reconnect notices.
+
+  The `j` window is 1 ms per local
   subscriber of the topic, up to 2 seconds. Losses that arrive during the
   second merge into the same round, and two rounds are at least ten seconds
   apart, so a subscriber that keeps reconnecting, or any number of instances
   reporting one topic, makes each client reload it at most once in ten
-  seconds. A notice the platform refuses (`publish`
+  seconds.
+
+  A notice the platform refuses (`publish`
   returns `false`, as under an egress ceiling) is offered again after 1, 2, 4
   and 8 seconds. If a new loss starts the next round first, that round also
   offers each still-refused topic with attempts remaining. Only a new loss on
@@ -324,22 +344,30 @@ client that does not implement the event ignores it. `source` is
 - **This instance's relay did not reach Redis** (`reason: 'relay-dropped'`):
   the relay queue or the envelope bound refused the envelope, the breaker was
   open, or the publish failed. Its own subscribers were served, so it
-  publishes nothing locally. It remembers the topics and, one second after
+  publishes nothing locally.
+
+  It remembers the topics and, one second after
   the first loss, relays one notice per topic to the other instances and
   workers. Each of them then owes that topic a notice and publishes it in its
   own next round, as above: to its own subscribers of the topic only, once
   per round however many instances named it, with the `j` window sized to
   its own subscribers, and it relays nothing in turn. An instance on an
   earlier release delivers the relayed notice as it arrives, with a 2 second
-  window. A notice Redis does not take waits twice as long before the next
+  window.
+
+  A notice Redis does not take waits twice as long before the next
   attempt, up to 30 seconds, until it goes out. On a bus with a breaker that
   never opened, a notice that goes out is also the successful relay the
-  `recovered` request above waits for. The set is bounded so that a
+  `recovered` request above waits for.
+
+  The set is bounded so that a
   long outage cannot grow it: it holds 8192 topics between two attempts, as
   many as the relay queue holds envelopes, and a drop on a further topic is
   counted in the relay drop metrics only. A receiving instance holds as many
   named topics for one round; excess peer-named topics in the same round are
-  ignored rather than triggering a full-topic sweep. Pending outbound notices
+  ignored rather than triggering a full-topic sweep.
+
+  Pending outbound notices
   are flushed best-effort on `deactivate()`. A `publishBatched` call the queue
   refuses throws before local delivery and loses nothing, so it raises none.
 

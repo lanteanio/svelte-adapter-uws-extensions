@@ -50,8 +50,41 @@ A Redis user needs `EVALSHA` and `EVAL`, and, because Redis checks the commands 
 The contract asks that issued sequences and marks survive acknowledged writes, restarts and failover. That depends on how Redis runs:
 
 - **Restarts.** Use AOF persistence; `appendfsync always` keeps every acknowledged write, `everysec` can lose the last second.
-- **Failover.** Without `durability: 'replicated'`, Redis replicates asynchronously, so a failover can lose an acknowledged `issueErasure()` or `advanceGeneration()`, moving a mark backwards or reissuing a sequence; after any failover that may have lost acknowledged writes, switch every worker to a fresh namespace instead of continuing under the old one. With `durability: 'replicated'` the store sends every operation as one pipeline on a connection of its own: the script, then `WAIT minReplicas replicationTimeoutMs` (`minReplicas` default 1, `replicationTimeoutMs` default 1000, at least 1). `WAIT` confirms replication to `minReplicas` replicas at the moment of the command, not that the specific replica later promoted on failover holds the write. The client routes both to the namespace's master over one connection, so WAIT confirms exactly that write, and a waiting confirmation holds up only the store's own operations; operations started in one turn share a pipeline and its WAIT. That connection, one more per store, is opened and handled like the replay buffers' own under the same option ([replicated replay durability](replay-durability.md)): it waits `replicationTimeoutMs` plus 5 seconds for a reply, never resends a command by itself after a reconnect, and follows the same redirects. An advance or read whose mark did not change writes that mark again first, so its confirmation also covers a mark another worker wrote and could not confirm. It rejects with code `REPLICATION` when fewer replicas acknowledged the write; the write itself has happened. On a Cluster, a redirect after a reshard or failover refreshes the client's slot map and sends the operation again, and an `ASK` for a slot being migrated sends it to the importing master; an operation still redirected after the Cluster's `maxRedirections` sends fails, and the caller retries it with the same token. Replicated reads write the mark back, so under `noeviction` at `maxmemory` they fail with OOM like every other write. A rejected `issueErasure` leaves a gap in the sequence, which is never reused; a rejected `advanceGeneration` is retried by the caller with the same token.
+- **Failover.** Redis normally replicates asynchronously. A failover can lose an acknowledged `issueErasure()` or `advanceGeneration()`, move a mark backwards or reissue a sequence. After any failover that may have lost acknowledged writes, switch every worker to a fresh namespace.
+
 - **Backups.** Never restore an older counter or older marks under a namespace that has been used. Restore under a new namespace instead and configure it on every worker, which starts every aggregate from a fresh generation.
+
+### Replicated writes and reads
+
+Set `durability: 'replicated'` to send each operation's script followed by
+`WAIT minReplicas replicationTimeoutMs`. The client routes both to the namespace's
+master over one connection. Operations started in one turn share a pipeline and
+its `WAIT`. Confirmation covers that write at that moment. The replica promoted
+later may still lack the write.
+
+| Option | Default | Accepted values |
+| --- | --- | --- |
+| `minReplicas` | 1 | Positive integer replica count |
+| `replicationTimeoutMs` | 1000 | Positive integer milliseconds |
+
+Each store opens one extra connection, so waiting for confirmation blocks only
+that store. As with [replicated replay](replay-durability.md), the connection
+waits `replicationTimeoutMs` plus five seconds for a reply and never resends
+commands automatically on reconnect.
+
+An advance or read that leaves a mark unchanged rewrites it before `WAIT`.
+This confirms even a mark another worker wrote but could not confirm. Replicated
+reads can therefore fail with OOM under `noeviction` at `maxmemory`.
+
+If too few replicas acknowledge the write, the operation rejects with code
+`REPLICATION`. The write already happened. A rejected `issueErasure()` leaves
+a permanent sequence gap. Retry a rejected `advanceGeneration()` with the same
+token.
+
+On a Cluster, a redirect after a reshard or failover refreshes the slot map
+and resends the operation. An `ASK` during migration sends it to the importing
+master. If redirects persist after `maxRedirections` sends, the operation fails.
+Retry it with the same token.
 
 A replicated Redis store admits up to 510 pending or in-flight operations on its namespace's primary. `svelte-realtime` starts its registered reset aggregates' bootstrap reads together and keeps a registration closed if its read is refused. When the store is idle, configure at most 510 reset aggregates per store for one synchronous startup wave. Other operations on that store use the same capacity. The separate `maxTopics` option caps retained marks, so it can exceed this startup limit.
 

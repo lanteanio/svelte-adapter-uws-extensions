@@ -70,28 +70,36 @@ breaker. There is no retry or replay of refused envelopes: reconcile from durabl
 application state when missed events matter.
 
 One FIFO chunk runs at a time, preserving admission order for each channel.
-Chunks contain at most 256 envelopes and normally at most 1 MiB; conservative
-UTF-8 accounting may produce smaller chunks. One envelope
-larger than 1 MiB uses a chunk alone if it fits the configured envelope cap.
-Every subsequent chunk yields through the timer
-queue. On both buses, pending envelopes expire after five seconds, even
+Every subsequent chunk yields through the timer queue.
+
+| Chunk limit | Behavior |
+| --- | --- |
+| 256 envelopes | The next envelope waits for the next chunk. |
+| 1 MiB | Conservative UTF-8 accounting may yield smaller chunks. One larger envelope gets its own chunk if it fits the configured envelope cap. |
+
+On both buses, pending envelopes expire after five seconds, even
 while a prior submission is stalled. This drops only their remote copy, counts
 `expired`, and puts the affected topic on the gap-notice queue. A submission
 already handed to Redis keeps its reservation until the client settles it.
+
 Owned Redis clients retire a timed-out connection before settling its work.
 An external client needs the same property to bound driver-side retention: a
 promise timeout on its own can leave commands queued in the Redis driver.
 One slow shard holds the next chunk for every channel of that bus; throughput is
 bounded by one chunk per Redis round trip.
+
 Standard Cluster publishing keeps successive chunks on the same master while its
 connection is ready. This preserves order on a healthy cluster link. If the
 master leaves the pool, the bus selects another master from the caller's Cluster.
+
 A first publish can start a lazy Cluster and open a connection from its pool.
 The wait for discovery and connection shares the relay's five-second budget
 from enqueue time and honors shorter configured connection or command timeouts.
 With `enableOfflineQueue: false` on the Cluster or its node options, a publish
 that finds no ready master stays local. A fresh publish can relay once the
-connection is ready. A lost reply leaves delivery uncertain, so the bus
+connection is ready.
+
+A lost reply leaves delivery uncertain, so the bus
 never retries an envelope it has submitted to Redis.
 There is no latest-value coalescing for ordinary ordered event streams.
 

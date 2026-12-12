@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Operator guides separate defaults, limits, failure behavior and recovery steps, including PostgreSQL session probes and Redis replication.
 - The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
 - PostgreSQL connection budgets, backups, failover, autovacuum and the failed migration drill now have a dedicated operations guide.
 - Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.

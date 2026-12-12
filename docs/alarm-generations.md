@@ -88,15 +88,21 @@ to this store's namespace.
 ## Storage layout
 
 - **Redis.** The due-index ZSET (`{alarms}:due`) and metadata hash (`{alarms}:meta`) share a slot with three generation hashes (`{alarms}:reserved`, `{alarms}:committed`, `{alarms}:current`), the retry attempt hash `{alarms}:attempt`, the retained execution hash `{alarms}:executions` and its lexical index ZSET `{alarms}:execution-order`. Atomic scripts reserve generations, conditionally commit, cancel or claim a schedule, and fence execution outcomes by attempt. The durable `{alarms}:floors` hash carries up to 256 retired allocation watermarks. All keys, including temporary clear state, are checked for the same slot at construction. Run the alarm namespace under a `noeviction` memory policy so Redis never evicts retained work.
-- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index. Version 5 adds `<table>_counts` and statement triggers that charge every execution insertion and release every removal to its wire-topic tenant. Restore the counts, triggers, execution, authority and schedule tables with the migration ledger. Version 6 creates 256 durable allocation watermarks in `${table}_floors`.
-When cancellation or completion retires the latest settled generation, the
-store folds its watermark into the bucket selected by the first byte of the
-MD5 digest of the wire topic. A fresh topic starts above that bucket's
-watermark, so generation values can skip. Pending reservations and retained
-executions eligible for retry keep their individual authority. Topics whose
-watermark reaches 2^62 keep their own row to isolate exhaustion. Migration
-compacts historical settled rows under the authority lock. Stop older writers
-before migrating because they do not consult the floor table.
+- **Postgres.** Version 3 adds `generation` to `svti_alarms` and retains allocation/commit watermarks in `svti_alarms_generations`. Version 4 adds `attempt` to `svti_alarms(topic, fire_at, meta, tenant, generation, attempt)` and the `svti_alarms_executions` table keyed by `(topic, generation)`. Every operation is a single statement; schedule writes, claims and retries serialize through the topic's authority row, and outcomes lock only their exact execution row; `due(now)` uses the `fire_at` range index.
+
+  Version 5 adds `<table>_counts` and statement triggers that charge every execution insertion and release every removal to its wire-topic tenant. Restore the counts, triggers, execution, authority and schedule tables with the migration ledger.
+
+  Version 6 creates 256 durable allocation watermarks in `${table}_floors`.
+  When cancellation or completion retires the latest settled generation, the
+  store folds its watermark into the bucket selected by the first byte of the
+  MD5 digest of the wire topic. A fresh topic starts above that bucket's
+  watermark, so generation values can skip.
+
+  Pending reservations and retained
+  executions eligible for retry keep their individual authority. Topics whose
+  watermark reaches 2^62 keep their own row to isolate exhaustion. Migration
+  compacts historical settled rows under the authority lock. Stop older writers
+  before migrating because they do not consult the floor table.
 
 Grant runtime SELECT, INSERT, UPDATE and DELETE on schedules, authority,
 executions and counts. Grant SELECT, INSERT and UPDATE on the floors table,
@@ -120,8 +126,20 @@ alarms and external handler effects before reverting a scheduler.
 
 ## Redis rollout and recovery
 
-For Redis upgrades, stop older writers that call topic-only `set` or `delete` before starting the generation-aware store. Workers on the previous generation-aware release must also be stopped before workers with retained executions start: they claim through `delete`, so their handlers run without a retained execution and outside the attempt fence. A requeued schedule that such a worker cancels or replaces leaves its retry attempt entry in `{alarms}:attempt`. The store applies an entry only to a current schedule of exactly its generation, and that generation is never scheduled again by `set`, so the entry is inert: the recovery verifier accepts entries naming a committed generation of their topic. A `set` from this release removes the entry when it commits a schedule for the topic; a `set` from the previous release does not, so the entry then stays until this release's `set`, `claim` or `delete` acts on a current schedule of the topic, or `clear()` runs. Existing scheduled rows acquire generation `1` atomically on first use, including `get()` and `due()`; these reads can write authority fields during adoption, while preserving metadata bytes. Keep the schedule, metadata, active authority, bucket floors, retry attempts and both retained-execution keys together in backups and restores. Use a `noeviction` memory policy. `clear()` removes schedules and pending retry attempts and invalidates outstanding reservations, but retains generation authority and retained executions. Each retired generation advances its durable bucket floor. Allocation for a topic with no individual authority starts above that floor, so tokens can skip. Pending reservations, retryable executions and topics at or above 2^62 retain individual authority.
+For Redis upgrades, stop older writers that call topic-only `set` or `delete` before starting the generation-aware store. Workers on the previous generation-aware release must also be stopped before workers with retained executions start: they claim through `delete`, so their handlers run without a retained execution and outside the attempt fence. A requeued schedule that such a worker cancels or replaces leaves its retry attempt entry in `{alarms}:attempt`.
+
+The store applies an entry only to a current schedule of exactly its generation, and that generation is never scheduled again by `set`, so the entry is inert: the recovery verifier accepts entries naming a committed generation of their topic. A `set` from this release removes the entry when it commits a schedule for the topic; a `set` from the previous release does not, so the entry then stays until this release's `set`, `claim` or `delete` acts on a current schedule of the topic, or `clear()` runs. Existing scheduled rows acquire generation `1` atomically on first use, including `get()` and `due()`; these reads can write authority fields during adoption, while preserving metadata bytes.
+
+Keep the schedule, metadata, active authority, bucket floors, retry attempts and both retained-execution keys together in backups and restores. Use a `noeviction` memory policy.
+
+`clear()` removes schedules and pending retry attempts and invalidates outstanding reservations, but retains generation authority and retained executions. Each retired generation advances its durable bucket floor.
+
+Allocation for a topic with no individual authority starts above that floor, so tokens can skip. Pending reservations, retryable executions and topics at or above 2^62 retain individual authority.
 
 Stop all older alarm-store writers before the floor-aware version starts. Older binaries ignore retired watermarks and can reuse a generation after compaction. Preserve the floor hash and use a floor-aware binary for recovery. To reclaim historical settled rows after upgrading, run `await store.compactHistory()`. This scans the reservation hash in pages and checks each candidate against the current schedule and latest retained execution before retiring it.
 
-Administrative `clear()` prepares up to 64 topics per script while other operations on the same alarm namespace await its lease. It validates existing authority, retains retryable executions and high counters, and publishes the change atomically. An interrupted preparation leaves the original schedules active. Its 30-second renewable lease expires automatically, and its temporary hashes expire after 60 seconds. Exclude `:clear-lock`, `:clear-reserved` and `:clear-committed` from logical backups. After a full snapshot restore, keep writers stopped until the three temporary keys have expired or remove them explicitly. The runtime needs `HSCAN` on authority, `HGET`, `HSET`, `HLEN` and `HKEYS` on the floor hash, and `GET`, `SET`, `PEXPIRE`, `PERSIST`, `RENAME` and `UNLINK` for clear preparation and publication. Grant access to the three temporary keys under the alarm namespace. Grant `PERSIST` on both live authority hashes as well. Redis 6.2 checks permissions with reversible operations on temporary state before publishing the clear. Membership in the same Redis Cluster slot is required for every key.
+Administrative `clear()` prepares up to 64 topics per script while other operations on the same alarm namespace await its lease. It validates existing authority, retains retryable executions and high counters, and publishes the change atomically. An interrupted preparation leaves the original schedules active. Its 30-second renewable lease expires automatically, and its temporary hashes expire after 60 seconds.
+
+Exclude `:clear-lock`, `:clear-reserved` and `:clear-committed` from logical backups. After a full snapshot restore, keep writers stopped until the three temporary keys have expired or remove them explicitly.
+
+The runtime needs `HSCAN` on authority, `HGET`, `HSET`, `HLEN` and `HKEYS` on the floor hash, and `GET`, `SET`, `PEXPIRE`, `PERSIST`, `RENAME` and `UNLINK` for clear preparation and publication. Grant access to the three temporary keys under the alarm namespace. Grant `PERSIST` on both live authority hashes as well. Redis 6.2 checks permissions with reversible operations on temporary state before publishing the clear. Membership in the same Redis Cluster slot is required for every key.

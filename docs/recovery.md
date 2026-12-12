@@ -149,24 +149,31 @@ Redis checks selected family key types, optional minimum key counts, replay
 sequence authority, exact membership pairing for alarms and dead letters, and
 canonical alarm generation watermarks and current membership, and retained alarm
 executions against their order index and committed generation, and retry attempt
-entries against a committed generation of their topic. Redis alarm restores also need the persistent retired-bucket floors. An older unresolved execution can remain behind a retired floor after the latest generation settled. Keep writers stopped until transient clear preparation keys have expired or remove the three keys as documented in [alarm generations](alarm-generations.md#redis-rollout-and-recovery). Retained generation hashes and executions must not expire, even after
+entries against a committed generation of their topic.
+
+Redis alarm restores also need the persistent retired-bucket floors. An older unresolved execution can remain behind a retired floor after the latest generation settled. Keep writers stopped until transient clear preparation keys have expired or remove the three keys as documented in [alarm generations](alarm-generations.md#redis-rollout-and-recovery). Retained generation hashes and executions must not expire, even after
 all schedules are deleted. Legacy alarms without
 generation authority fail this package version's verification; use the matching
 pre-upgrade manifest when restoring an older artifact.
+
 For PostgreSQL tasks, `pending_triggers` checks the installed capacity triggers and their function definitions, and `pending_capacity` reconciles their counters against the restored rows.
-It also scrubs each retained replay buffer and reports, without topics or payloads,
+
+The verifier scrubs each retained replay buffer and reports, without topics or payloads,
 `observations.replayEntries`: buffers and entries read, `corruptEntries` (entries
 the replay readers cannot decode, sorted-set members whose seq differs from their
 score, and stream entries whose id is not `<seq>-0`; any fails the
 `decodable_entries` check) and
 `missingEntries` (seqs between the oldest retained entry and the sequence counter
-with no entry, which `purgeUser` erasure also leaves). Resuming clients receive a
+with no entry, which `purgeUser` erasure also leaves).
+
+Resuming clients receive a
 `truncated` frame for an entry the readers cannot decode and for a missing seq.
 Undecodable members or a wrong-type key under `replay:buf` or `replay:streambuf`
 also cause `replay.purgeUser()` to reject with `ERASURE_INCOMPLETE` on every retry.
 Repair a topic with `replay.clearTopic(topic)`, which drops its buffer and rotates
 its epoch so clients reload, or `DEL` a wrong-type buffer key, then retry erasure.
-It reads SCAN, TYPE, PTTL, GET, ZREVRANGE, XREVRANGE, HLEN, ZCARD, HKEYS, HMGET,
+
+The Redis verifier reads SCAN, TYPE, PTTL, GET, ZREVRANGE, XREVRANGE, HLEN, ZCARD, HKEYS, HMGET,
 ZRANGE, XLEN and XRANGE; Cluster mode also reads CLUSTER SLOTS. Driver handshake commands are
 required too. It may read individual stored replay entries to obtain sequence
 metadata, but never includes them in the report.
