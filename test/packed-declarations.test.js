@@ -15,6 +15,7 @@ function run(command, args, cwd) {
 	return result.stdout;
 }
 
+// Five separately bounded subprocesses run in sequence before the in-process type checks.
 it('resolves its boot-banner version and typechecks consumers from the packed package', () => {
 	const workRoot = join(root, '.cross-repo-gate');
 	mkdirSync(workRoot, { recursive: true });
@@ -254,4 +255,4 @@ createPgClient({ options: { max: 10 } });
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}
-}, 60_000);
+}, 120_000);

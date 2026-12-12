@@ -162,9 +162,14 @@ describe('personal data never rides a broadcast projection', () => {
 		const long = 'a'.repeat(200);
 		expect(dropped(long)).toBe(true);
 		// Cheap, not merely correct: the answer must not depend on scanning it.
+		// Exclude time spent descheduled on busy runners where Node supports
+		// per-thread accounting. Older runtimes retain the elapsed-time bound.
+		const cpu = process.threadCpuUsage?.();
 		const started = process.hrtime.bigint();
 		for (let i = 0; i < 20000; i++) dropped('b'.repeat(4096) + i);
-		const perCall = Number(process.hrtime.bigint() - started) / 20000;
+		const elapsed = Number(process.hrtime.bigint() - started);
+		const used = cpu && process.threadCpuUsage(cpu);
+		const perCall = (used ? (used.user + used.system) * 1000 : elapsed) / 20000;
 		expect(perCall, `${perCall.toFixed(0)} ns/call`).toBeLessThan(20000);
 	});
 
