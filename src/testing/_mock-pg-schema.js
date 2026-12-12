@@ -27,6 +27,8 @@ export function mockPgSchema() {
 	function query(sql, values, connection) {
 		if (sql === 'SHOW server_version_num') return result([{ server_version_num: '160015' }]);
 		if (sql === 'SELECT to_regclass($1) IS NOT NULL AS present') return result([{ present: tables.has(values[0]) }]);
+		if (sql.startsWith('SELECT relpersistence =')) return result([{ durable: tables.has(values[0]) }]);
+		if (sql.startsWith('SELECT s.seqcache =')) return result([{ ordered: tables.has(values[0]) }]);
 		if (sql.startsWith('SELECT privilege, has_table_privilege')) return result(values[1].map(privilege => ({ privilege, granted: tables.has(values[0]) })));
 		if (sql.startsWith('SELECT has_sequence_privilege')) return result([{ allowed: tables.has(values[0]), default_matches: tables.get(values[0])?.find(column => column.column_name === values[1])?.column_default === "nextval('sequence')" }]);
 		if (sql.includes('pg_try_advisory_lock(hashtextextended')) {

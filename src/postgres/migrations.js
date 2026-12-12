@@ -433,6 +433,11 @@ async function validateCatalog(client, schema, known = schema) {
 	await validateColumns(client, schema, known);
 	for (const relation of schema.tables) {
 		const permitted = known.tables.find(entry => entry.name === relation.name) ?? relation;
+		if (known.store === 'forget-cluster') {
+			// A crash must preserve both the owner roster and every pending intent.
+			const storage = await client.query("SELECT relpersistence = 'p' AS durable FROM pg_class WHERE oid = to_regclass($1)", [relation.name]);
+			if (!storage.rows[0]?.durable) throw new SchemaDifference(`postgres schema: permanent logged table required for ${relation.name}`);
+		}
 		const privileges = await client.query('SELECT privilege, has_table_privilege(to_regclass($1), privilege) AS granted FROM unnest($2::text[]) privilege', [relation.name, relation.privileges]);
 		for (const privilege of privileges.rows) if (!privilege.granted) throw new SchemaDifference(`postgres schema: missing ${privilege.privilege} privilege on ${relation.name}`);
 		for (const [name, , , fallback] of relation.columns) if (fallback === 'serial') {
@@ -442,6 +447,13 @@ async function validateCatalog(client, schema, known = schema) {
 				WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped`, [relation.name, name]);
 			if (!sequence.rows[0]?.default_matches) throw new SchemaDifference(`postgres schema: incompatible serial default for ${relation.name}.${name}`);
 			if (!sequence.rows[0]?.allowed) throw new SchemaDifference(`postgres schema: missing sequence privilege for ${relation.name}.${name}`);
+			if (known.store === 'forget-cluster') {
+				// Per-connection caches would let a later admission get a lower number.
+				const order = await client.query(`SELECT s.seqcache = 1 AND s.seqincrement > 0 AND NOT s.seqcycle AND c.relpersistence = 'p' AS ordered
+					FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
+					WHERE s.seqrelid = pg_get_serial_sequence($1, $2)::regclass`, [relation.name, name]);
+				if (!order.rows[0]?.ordered) throw new SchemaDifference(`postgres schema: ascending logged sequence with NO CYCLE and CACHE 1 required for ${relation.name}.${name}`);
+			}
 		}
 		const indexes = await readIndexes(client, relation.name);
 		if (!indexes.some(entry => entry.primary && entry.valid && JSON.stringify(entry.columns) === JSON.stringify(relation.primary))) throw new SchemaDifference(`postgres schema: missing primary key on ${relation.name}`);

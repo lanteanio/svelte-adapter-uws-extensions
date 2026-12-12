@@ -47,6 +47,24 @@ it('validates both tables and observes a changed companion schema without runnin
 	expect(await store.recheck()).toEqual({ state: 'ready', error: null });
 });
 
+it('rejects crash-volatile ownership and inbox tables and out-of-order serial allocation', async () => {
+	const scope = { store: 'forget-cluster', table };
+	for (const relation of [table, requests]) {
+		await first.query(`ALTER TABLE ${relation} SET UNLOGGED`);
+		try {
+			await expect(validateSchema(second, scope)).rejects.toThrow(/permanent logged table/);
+		} finally { await first.query(`ALTER TABLE ${relation} SET LOGGED`); }
+	}
+	const sequence = requests + '_sequence_seq';
+	for (const change of ['CACHE 10', 'CYCLE']) {
+		await first.query(`ALTER SEQUENCE ${sequence} ${change}`);
+		try {
+			await expect(make(second).ready()).rejects.toThrow(/NO CYCLE and CACHE 1/);
+		} finally { await first.query(`ALTER SEQUENCE ${sequence} NO CYCLE CACHE 1`); }
+	}
+	await validateSchema(second, scope);
+});
+
 it('fences concurrent claimants and stale operations and isolates namespace rosters', async () => {
 	const left = make(first), right = make(second, { workers: ['alpha', 'bravo'] });
 	const results = await Promise.allSettled([left.join('alpha', a), right.join('alpha', b)]);
