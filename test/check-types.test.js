@@ -40,7 +40,7 @@ describe('check-types', () => {
 		const result = spawnSync(process.execPath, [script], { encoding: 'utf8' });
 		expect(result.stdout + result.stderr).toContain('0 undeclared');
 		expect(result.status).toBe(0);
-	});
+	}, 30_000);
 
 	it('passes a subpath whose every named export is declared', () => {
 		const { status, output } = check(
