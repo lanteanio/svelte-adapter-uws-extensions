@@ -51,7 +51,10 @@ const STUBS = {
 	ioredis: { main: 'index.js', files: { 'index.js': "export default { Cluster: class { constructor() { throw new Error('stub cluster'); } } };" } },
 	ws: { main: 'index.js', files: { 'index.js': 'export class WebSocket {}' } },
 	'uWebSockets.js': { main: 'index.js', files: { 'index.js': 'export default {};' } },
-	'svelte-adapter-uws': { exports: { './testing': './testing.js' }, files: { 'testing.js': 'export function createTestServer() {}' } },
+	'svelte-adapter-uws': {
+		exports: { './testing': './testing.js', './platform-contract': './contract.js' },
+		files: { 'testing.js': 'export function createTestServer() {}', 'contract.js': 'export const TEST_PLATFORM_CONTRACT = {};' }
+	},
 	'svelte-adapter-uws-extensions': { exports: { './redis/pubsub': './pubsub.js' }, files: { 'pubsub.js': 'export function createPubSubBus() {}' } },
 	'svelte-realtime': { exports: { './server': './server.js' }, files: { 'server.js': 'export function createMessage() {}\nexport function setBus() {}' } }
 };
