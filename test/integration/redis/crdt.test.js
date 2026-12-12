@@ -93,7 +93,7 @@ describe('redis crdt cluster coordinator (integration)', () => {
 
 		a.relayUpdate('dk1', 'board:1', [1, 2, 3, 4]);
 		await waitFor(() => rb.updates.length > 0);
-		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: [1, 2, 3, 4] }]);
+		expect(rb.updates).toEqual([{ declKey: 'dk1', topic: 'board:1', bytes: new Uint8Array([1, 2, 3, 4]) }]);
 		expect(ra.updates).toEqual([]); // sender echo-suppressed
 	});
 
@@ -103,12 +103,12 @@ describe('redis crdt cluster coordinator (integration)', () => {
 		// B cold-joins board:9.
 		b.requestSync('dk1', 'board:9', [5]);
 		await waitFor(() => ra.syncRequests.length > 0);
-		expect(ra.syncRequests[0]).toMatchObject({ declKey: 'dk1', topic: 'board:9', sv: [5], from: b.instanceId });
+		expect(ra.syncRequests[0]).toMatchObject({ declKey: 'dk1', topic: 'board:9', sv: new Uint8Array([5]), from: b.instanceId });
 
 		// A answers, targeted at B.
 		a.sendSyncReply('dk1', 'board:9', [42, 7], b.instanceId);
 		await waitFor(() => rb.syncReplies.length > 0);
-		expect(rb.syncReplies[0]).toEqual({ declKey: 'dk1', topic: 'board:9', bytes: [42, 7] });
+		expect(rb.syncReplies[0]).toEqual({ declKey: 'dk1', topic: 'board:9', bytes: new Uint8Array([42, 7]) });
 		expect(ra.syncReplies).toEqual([]); // not addressed to A
 	});
 

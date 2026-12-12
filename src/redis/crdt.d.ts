@@ -36,16 +36,16 @@ export interface CrdtClusterOptions {
 /** Inbound relay handlers the realtime layer registers via `onMessage`. */
 export interface CrdtClusterHandlers {
 	/** A peer applied an update: apply it to the local replica and fan it out. */
-	onUpdate?: (declKey: string, topic: string, bytes: number[]) => void;
+	onUpdate?: (declKey: string, topic: string, bytes: Uint8Array) => void;
 	/**
 	 * A peer cold-joined or is resyncing: if this instance holds the topic,
 	 * reply with the updates it lacks. The coordinator also calls it to read
 	 * the local replica's full state (an empty state vector, a local
 	 * `fromInstance`), so the reply must be sent synchronously.
 	 */
-	onSyncRequest?: (declKey: string, topic: string, stateVector: number[], fromInstance: string) => void;
+	onSyncRequest?: (declKey: string, topic: string, stateVector: Uint8Array, fromInstance: string) => void;
 	/** A peer answered this instance's sync request: apply the catch-up diff and fan it out. */
-	onSyncReply?: (declKey: string, topic: string, bytes: number[]) => void;
+	onSyncReply?: (declKey: string, topic: string, bytes: Uint8Array) => void;
 	/**
 	 * Lightweight check for whether this instance currently holds a loaded
 	 * replica for `(declKey, topic)`. Used by background sweeps so the

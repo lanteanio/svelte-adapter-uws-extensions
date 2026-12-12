@@ -64,8 +64,8 @@ export function createDocInstance(client, backend, options = {}, schedule = {}) 
 		},
 		onSyncRequest: (declKey, topic, sv, fromInstance) => {
 			if (declKey !== DECL || !authority.has(topic)) return;
-			const diff = authority.diff(topic, Array.isArray(sv) ? sv : null);
-			if (diff && diff.length > 0) crdt.sendSyncReply(declKey, topic, Array.from(diff), fromInstance);
+			const diff = authority.diff(topic, sv instanceof Uint8Array || Array.isArray(sv) ? sv : null);
+			if (diff && diff.length > 0) crdt.sendSyncReply(declKey, topic, diff, fromInstance);
 		},
 		onSyncReply: (declKey, topic, bytes) => {
 			if (declKey !== DECL || !authority.has(topic)) return;
@@ -81,7 +81,7 @@ export function createDocInstance(client, backend, options = {}, schedule = {}) 
 		async join(topic) {
 			await authority.acquire(topic);
 			const sv = authority.stateVector(topic);
-			crdt.requestSync(DECL, topic, sv === null ? [] : Array.from(sv));
+			crdt.requestSync(DECL, topic, sv === null ? new Uint8Array(0) : sv);
 		},
 		/** One client edit applied here and relayed to the peers. */
 		edit(topic, key, value) {
@@ -90,7 +90,7 @@ export function createDocInstance(client, backend, options = {}, schedule = {}) 
 			doc.getMap('items').set(key, value);
 			const out = authority.applyUpdate(topic, Y.encodeStateAsUpdate(doc));
 			doc.destroy();
-			if (out) crdt.relayUpdate(DECL, topic, Array.from(out));
+			if (out) crdt.relayUpdate(DECL, topic, out);
 		},
 		/** The replica's current `items`. */
 		items(topic) {

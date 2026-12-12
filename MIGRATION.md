@@ -347,11 +347,19 @@ burst and `refillPerSec` per second after that. Drop `probeConcurrency`.
 
 ## 2. Needs an operational step
 
-### Rolling upgrades between prereleases
+### Redis CRDT bus envelopes
 
-**Symptom.** Workers sharing Redis can interpret keys or subscriptions differently when they run incompatible versions.
+**Symptom.** Workers using different wire formats cannot exchange updates.
+Version 2 envelopes carry base64 payloads. Stored documents are unchanged.
 
-**Action.** The supported rolling transition is from 0.6.0-next.65 to its immediate successor. Follow the stop and drain steps in this section even for that transition. Do not skip a prerelease or mix 0.5 and 0.6 workers.
+**Action.** Pause edits, wait for pending writes to reach durable storage and
+resolve any failed writes. Stop all workers sharing a Redis channel before
+restarting them together on the same prerelease.
+
+The `onUpdate`, `onSyncRequest` and `onSyncReply` handlers receive a
+`Uint8Array`. Pass the view directly to your document library. A handler
+that checks only `Array.isArray(sv)` can discard a valid state vector and
+send the full document. Use `sv instanceof Uint8Array` to recognize it.
 
 ### Redis dead-letter maintenance
 
