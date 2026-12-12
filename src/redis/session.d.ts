@@ -208,9 +208,10 @@ export interface DistributedSession<T = unknown> {
 	/**
 	 * Remove every session under this store's `keyPrefix`. SCAN-based
 	 * cleanup - cluster-wide cost scales with total session count.
-	 * Deletes sessions for every instance sharing the prefix. Reserve it
-	 * for isolated tests and operator-initiated wipes. For shutdown, stop
-	 * the extensions and call redis.quit() (README, Graceful shutdown).
+	 * Deletes stored sessions for every instance sharing the prefix. Open
+	 * sockets retain their loaded data until separately revoked or closed.
+	 * Reserve this for isolated tests and operator-initiated wipes. For
+	 * shutdown, stop the extensions and call redis.quit() (README, Graceful shutdown).
 	 */
 	clear(): Promise<void>;
 

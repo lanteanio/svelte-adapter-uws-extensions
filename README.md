@@ -2884,7 +2884,9 @@ export async function message(ws) {
 
 #### `clear()` and operational notes
 
-`clear()` removes every instance's sessions under the configured `keyPrefix` via SCAN + UNLINK. The cost scales with the total session count. Reserve it for isolated tests and operator-initiated wipes such as logging everyone out after an incident. Other keys outside the prefix are untouched. For [graceful shutdown](#graceful-shutdown), stop the extensions and call `redis.quit()`.
+`clear()` removes stored sessions for every instance under the configured `keyPrefix` via SCAN + UNLINK. The cost scales with the total session count. Reserve it for isolated tests and operator-initiated wipes. Other keys outside the prefix are untouched.
+
+Open sockets keep their loaded session data in `session.of(ws)`. To revoke access, separately revoke or close those connections on every instance. For [graceful shutdown](#graceful-shutdown), stop the extensions and call `redis.quit()`.
 
 There is intentionally no `size()` method: a cluster-wide count of session keys requires SCAN every time, and exposing it as a synchronous-looking accessor would be misleading. Apps that want session counts should track a separate Redis SET on `set` / `delete` and `SCARD` it.
 
