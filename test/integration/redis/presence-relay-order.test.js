@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
@@ -107,6 +107,7 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 	it('recovers observer-only public diffs through an authorized snapshot without presenting an absent user', async () => {
 		const reader = connection(), held = parkFrame(reader, frame => frame.payload?.durable?.color === 'red');
 		const observer = worker(reader), owner = worker();
+		const outbound = vi.spyOn(reader.redis, 'publish');
 		const viewer = mockWs({ id: 'viewer' });
 		const sync = async () => {
 			await observer.tracker.sync(viewer, 'room', observer.platform);
@@ -121,11 +122,22 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		await expect.poll(() => observer.platform.published.some(frame => frame.data.updates?.alice?.color === 'blue')).toBe(true);
 		release();
 		await Promise.resolve();
-		expect(await sync()).toEqual({ alice: { id: 'alice', name: 'Alice', color: 'blue' } });
+		const current = { id: 'alice', name: 'Alice', color: 'blue' };
+		expect(await sync()).toEqual({ alice: current });
+		// The observer forwards the owner's live heartbeat without taking over its lease.
+		await expect.poll(() => heartbeat(observer)).toEqual(current);
+		expect(observer.tracker.metrics().totalOnline).toBe(0);
 		await owner.tracker.leave(ws, owner.platform);
-		await expect.poll(() => observer.platform.published.some(frame => frame.data.leaves?.alice)).toBe(true);
+		const frames = observer.platform.published;
+		await expect.poll(() => frames.some(frame => frame.data.leaves?.alice)).toBe(true);
+		const left = frames.findIndex(frame => frame.data.leaves?.alice);
 		expect(await sync()).toEqual({});
-		expect(observer.platform.published.filter(frame => frame.event === 'heartbeat')).toHaveLength(0);
+		// Observe real owner ticks after the leave, on a room the viewer never joined.
+		await owner.tracker.join(mockWs({ id: 'control' }), 'other', owner.platform);
+		await expect.poll(() => owner.platform.published.filter(frame =>
+			frame.event === 'heartbeat' && frame.topic === '__presence:other' && frame.data.control).length).toBeGreaterThanOrEqual(3);
+		expect(frames.slice(left + 1).filter(frame => frame.event === 'heartbeat')).toHaveLength(0);
+		expect(outbound.mock.calls.filter(([, wire]) => JSON.parse(wire).event === 'heartbeat')).toHaveLength(0);
 		expect(await observer.tracker.list('room')).toEqual([]);
 	});
 
