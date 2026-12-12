@@ -2066,6 +2066,17 @@ passed.
 
 **Action.** Run `npm install --save-dev fengari@0.1.5` in the project that runs those tests. Ordinary mock Redis commands and production Redis clients work without Fengari.
 
+### Isolate assertion counters in tests
+
+**Symptom.** Importing `_resetCountersForTesting` from
+`svelte-adapter-uws-extensions/assert` fails. This test helper has been removed.
+
+**Action.** To exercise counters, the metrics binding and the fatal sink in
+isolation, load a fresh module instance per test. In Vitest, call
+`vi.resetModules()` before dynamically importing the assertion module and any
+code that uses it. Top-level imports retain their original instance.
+If only the fatal sink needs restoring, call `resetFatalSink()`.
+
 ### `mockPlatform` and `mockWs` match the adapter test platform and uWS sockets
 
 Tests importing `mockPlatform` or `mockWs` from `svelte-adapter-uws-extensions/testing`

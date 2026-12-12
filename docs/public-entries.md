@@ -59,3 +59,47 @@ All entries follow the package version; testing utilities are for development.
 | [svelte-adapter-uws-extensions/sensitive](../src/shared/sensitive.d.ts) | Strip sensitive diagnostic fields | None | Server integration | Supported API | [Sensitive data](../README.md#sensitive-data) |
 | [svelte-adapter-uws-extensions/sim](../src/sim.d.ts) | Run seeded multi-instance fault simulations | None | Development or test process | Testing utility | [Testing](../README.md#testing) |
 | [svelte-adapter-uws-extensions/testing](../src/testing/index.d.ts) | Use deterministic client and platform doubles | None | Development or test process | Testing utility | [Testing](../README.md#testing) |
+
+## Shared helpers
+
+Use these suffixes after `svelte-adapter-uws-extensions/`.
+
+| Import suffix | Export | When to use it |
+| --- | --- | --- |
+| `breaker` | `withBreaker(breaker, fn, key?)` | Guard an asynchronous call and record its success or failure. An optional key partitions the breaker state. Passing a null or undefined breaker runs the call directly. |
+| `bus-validate` | `isValidBusTopic(topic)` | Check whether a string fits the wire topic length and character rules. |
+| `bus-validate` | `createBusValidator(options?)` | Build a validator per subscriber. Use `acceptRaw(message)` before parsing and `acceptEnvelope(topic, event)` afterward. Validate the payload separately. |
+| `sensitive` | `SENSITIVE_STRIP_RE` | Match credential-like property names that `stripInternal` removes. |
+| `sensitive` | `SENSITIVE_WARN_RE` | Identify additional names containing `key` for warnings, including legitimate identifiers. |
+| `sensitive` | `STRIP_MAX_DEPTH` and `STRIP_MAX_NODES` | Read the depth and traversal limits for `stripInternal`. The corresponding placeholders are `[deep]` and `[truncated]`. |
+| `safe-url` | `classifyAddress(ip, options?)` | Get a rejection reason for a blocked or invalid IP address. An allowed address returns `null`. For instance, `example.com` returns `not-an-ip`. |
+| `safe-url` | `createPinnedLookup(addresses, options?)` | Create a Node lookup function for the addresses approved by `checkUrlResolved`. Use a fresh connection for the request. |
+| `safe-url` | `validateRedirectHop(fromUrl, location, options?)` | Check each redirect before following it. With resolution enabled, use the approved addresses for that hop. |
+
+## Error classes by import
+
+For message prefixes and failure handling, see [operational error codes](./public-error-codes.md).
+
+| Import suffix | Error | Meaning |
+| --- | --- | --- |
+| `redis/presence`, `redis/cursor` | `WsClosedError` | The socket closed during a join or attachment. |
+| `redis/idempotency`, `postgres/idempotency` | `IdempotencyResultTooLargeError` | The encoded result exceeds the configured byte limit. |
+| `redis/webhook-controls` | `WebhookCircuitOpenError` | The endpoint breaker refused delivery. |
+| `postgres/tasks` | `TaskEnqueueCapacityError` | The pending task count or byte limit prevented insertion. |
+| `redis/revocation` | `RevocationError` | Inspect `code` to distinguish configuration, capacity, transport or worker failures during [identity revocation](./redis-revocation.md). |
+
+## Testing and simulation
+
+The `testing` entry exports `PLATFORM_KEYS`, the adapter's public platform member
+names. Use them to check a test double's surface.
+
+The `sim` entry provides paired runners for Redis and PostgreSQL. Pass the original
+in-memory result to the corresponding replay function so it can reuse the scenario
+and handler. Check the returned `reproduced` flag.
+
+| Task | Redis | PostgreSQL |
+| --- | --- | --- |
+| Run a simulation | `runRedisSim(config?)` | `runPgSim(config?)` |
+| Read the default seed for a single run | `DEFAULT_REDIS_SEED` | `DEFAULT_PG_SEED` |
+| Repeat a run | `replayRedisSim(result)` | `replayPgSim(result)` |
+| Run a set of seeds and inspect `summary` and `runs` | `runRedisSimSwarm(config?)` | `runPgSimSwarm(config?)` |

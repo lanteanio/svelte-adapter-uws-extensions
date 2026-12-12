@@ -1,14 +1,4 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import {
-	assert,
-	fatal,
-	setFatalSink,
-	resetFatalSink,
-	devAssert,
-	getAssertionCounters,
-	wireAssertionMetrics,
-	_resetCountersForTesting
-} from '../../src/shared/assert.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { diagnosticError, formatDiagnostic } from '../../src/shared/diagnostic.js';
 
@@ -17,8 +7,12 @@ function diagnosticRecord(line) {
 }
 
 describe('shared/assert', () => {
-	beforeEach(() => {
-		_resetCountersForTesting();
+	let assert, fatal, setFatalSink, resetFatalSink, devAssert, getAssertionCounters, wireAssertionMetrics;
+
+	beforeEach(async () => {
+		vi.resetModules();
+		({ assert, fatal, setFatalSink, resetFatalSink, devAssert, getAssertionCounters, wireAssertionMetrics } =
+			await import('svelte-adapter-uws-extensions/assert'));
 	});
 
 	it('keeps bridge diagnostics on one physical line', () => {

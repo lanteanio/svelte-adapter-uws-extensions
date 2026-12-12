@@ -281,13 +281,3 @@ export function wireAssertionMetrics(metrics) {
 		['category', 'severity']
 	);
 }
-
-/**
- * Test-only helper. Resets the counter Map and clears the bound
- * Prometheus counter binding. Never call this from production code.
- */
-export function _resetCountersForTesting() {
-	counters.clear();
-	boundCounter = null;
-	resetFatalSink();
-}
