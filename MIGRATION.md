@@ -205,10 +205,12 @@ Redis/Valkey backend tier you actually deploy when rehearsing the upgrade. The
 
 Save the current lockfile, application configuration, database backup and Redis
 persistence snapshot before changing versions. Stop application producers and
-drain active task/job handlers before the idempotency transition below. Upgrade
-the adapter first, extensions second, and svelte-realtime last, following each
-package's migration guide. Pin the selected artifacts in one lockfile and test
-that application build; do not combine independently chosen prereleases.
+drain active task/job handlers before the idempotency transition below. Follow
+the [ecosystem upgrade sequence](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/migrations/ecosystem-0.5-to-0.6.md).
+Apply the [adapter changes for 0.5.x to 0.6.x](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/migrations/0.5-to-0.6.md)
+first, then this guide, then the [svelte-realtime guide](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/0.6-upgrade.md).
+Install the selected packages together in one command, save the resulting
+lockfile and test the application build.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,
@@ -2218,7 +2220,7 @@ This guide is organized by **tier**. Most apps only need to read the first two s
 - **[Notable defaults and behaviors](#notable-defaults-and-behaviors)** - probably fine, but you may notice.
 - **[Cosmetic](#cosmetic)** - type-only, internal refactors, niche edge cases.
 
-`svelte-adapter-uws-extensions` 0.5 raises its peerDep on `svelte-adapter-uws` to `^0.5.0`. See the adapter's MIGRATION.md for breaking changes on that side.
+`svelte-adapter-uws-extensions` 0.5 requires `svelte-adapter-uws` version `^0.5.0`. See the [adapter migration index](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md) for the 0.4.x to 0.5.x guide.
 
 If you have a small app and want the 5-minute version, see the [docs site upgrade quickstart](https://svelte-realtime.dev/docs/upgrade-quickstart).
 
@@ -2330,7 +2332,7 @@ These won't run cleanly until you make the change.
 
 **What changed.** `package.json#engines.node` moved from `>=20.0.0` to `>=22.0.0`. Tracks the adapter's bump, which in turn tracks `uWebSockets.js` v20.67.0 dropping Node 20 support upstream.
 
-**How to migrate.** See `svelte-adapter-uws/MIGRATION.md` for the full uWS-side rationale. No extensions-specific action beyond bumping your runtime to Node 22+.
+**How to migrate.** See the [adapter migration index](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md) for the native runtime requirements. Upgrade to Node 22 or later.
 
 ### Peer dependency on `svelte-adapter-uws` raised to `^0.5.0`
 
@@ -2342,7 +2344,7 @@ These won't run cleanly until you make the change.
 npm install svelte-adapter-uws@latest svelte-adapter-uws-extensions@latest
 ```
 
-See the adapter's MIGRATION.md for adapter-side breaking changes.
+See the [adapter migration index](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md) for adapter-side breaking changes.
 
 ### Postgres table prefix changed from `ws_` to `svti_`
 

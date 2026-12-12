@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The migration guide links the adapter steps, ecosystem upgrade sequence and realtime guide.
 - The PostgreSQL permissions table includes sampler tables, dead-letter page cursors and alarm authority, counts and watermarks.
 - Factory option errors describe invalid input without echoing its contents, including refused names and nested values. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
 - Factory option errors describe invalid input without echoing its contents. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
