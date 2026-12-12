@@ -22,9 +22,9 @@
 			"svelte-adapter-uws": "svelte-adapter-uws",
 			"svelte-adapter-ws": "svelte-adapter-ws",
 			"types": [
-				"svelte-adapter-uws",
 				"svelte-adapter-ws",
-				"svelte-adapter-bunserve"
+				"svelte-adapter-bunserve",
+				"./src/adapter-types/index.d.ts"
 			]
 		},
 		"#adapter/*": {
@@ -32,9 +32,9 @@
 			"svelte-adapter-uws": "svelte-adapter-uws/*",
 			"svelte-adapter-ws": "svelte-adapter-ws/*",
 			"types": [
-				"svelte-adapter-uws/*",
 				"svelte-adapter-ws/*",
-				"svelte-adapter-bunserve/*"
+				"svelte-adapter-bunserve/*",
+				"./src/adapter-types/*.d.ts"
 			]
 		}
 	},

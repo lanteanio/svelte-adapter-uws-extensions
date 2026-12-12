@@ -20,7 +20,7 @@ import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createConnectionRegistry } from '../../src/redis/registry.js';
 
 const srcDir = fileURLToPath(new URL('../../src', import.meta.url));
-const TESTING_ENTRY = 'svelte-adapter-uws/testing';
+const TESTING_ENTRY = /^(?:svelte-adapter-(?:uws|ws|bunserve)|#adapter)\/testing(?:\/|$)/;
 const MAY_LOAD_IT = [path.join(srcDir, 'testing'), path.join(srcDir, 'sim.js')];
 const mayLoadIt = (file) => MAY_LOAD_IT.some((allowed) => file === allowed || file.startsWith(allowed + path.sep));
 const shown = (file) => path.relative(srcDir, file).split(path.sep).join('/');
@@ -53,6 +53,8 @@ function specifiers(text) {
 			found.push(node.source.value);
 		} else if (node.type === 'ImportExpression' && node.source.type === 'Literal') {
 			found.push(node.source.value);
+		} else if (node.type === 'CallExpression' && node.callee.name === 'adapterModule' && node.arguments[0]?.type === 'Literal') {
+			found.push('#adapter/' + node.arguments[0].value);
 		}
 	});
 	return found;
@@ -64,7 +66,7 @@ function importGraph() {
 	for (const file of sourceFiles(srcDir)) {
 		const loads = specifiers(readFileSync(file, 'utf8'));
 		graph.set(file, {
-			direct: loads.some((specifier) => specifier === TESTING_ENTRY || specifier.startsWith(TESTING_ENTRY + '/')),
+			direct: loads.some((specifier) => TESTING_ENTRY.test(specifier)),
 			local: loads.filter((specifier) => specifier.startsWith('.')).map((specifier) => path.resolve(path.dirname(file), specifier))
 		});
 	}
@@ -95,9 +97,10 @@ describe('the adapter testing entry and production modules', () => {
 			"export { b } from 'three';",
 			"export * from 'four';",
 			"const c = await import('five');",
+			"await adapterModule('testing');",
 			'const d = await import(name);',
 			"// import e from 'six';"
-		].join('\n'))).toEqual(['one', 'two', 'three', 'four', 'five']);
+		].join('\n'))).toEqual(['one', 'two', 'three', 'four', 'five', '#adapter/testing']);
 	});
 
 	it('is loaded by the mocks entry and the simulator, so the scan sees what it guards against', () => {
