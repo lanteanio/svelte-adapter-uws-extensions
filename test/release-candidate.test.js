@@ -695,7 +695,7 @@ it('freezes the adapter lock address from a verified partial candidates file', (
 	const adapter = set.value.packages[0];
 	const partial = candidatesWith((_value, packages) => packages.splice(1));
 	const directory = temporary('extensions-adapter-lock-');
-	const dependency = { [ADAPTER]: '>=' + adapter.version };
+	const dependency = { [ADAPTER]: '^' + adapter.version };
 	const local = 'file:' + adapter.tarball;
 	writeFileSync(join(directory, 'package.json'), JSON.stringify({
 		name: EXTENSIONS, peerDependencies: dependency, devDependencies: { [ADAPTER]: adapter.version }

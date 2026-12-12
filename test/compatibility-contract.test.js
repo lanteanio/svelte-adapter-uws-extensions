@@ -73,7 +73,7 @@ describe('installed adapter compatibility declaration', () => {
 		const blocks = renderBlocks(parsed, pkg, adapter);
 		expect(blocks.table).toContain('| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0.');
 		expect(blocks.table).toContain('| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |');
-		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapter.version + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
+		expect(blocks.install).toContain('npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
 		// A file read under the wrong schema is refused rather than guessed at.
 		expect(() => validateCompatibility(parsed, pkg, adapter, { schema: '1' })).toThrow('Unsupported compatibility schema');
 	});
@@ -111,30 +111,22 @@ describe('installed adapter compatibility declaration', () => {
 		expect(pkg.version).not.toBe(V1_SIBLINGS.extensions_version);
 	});
 
-	// The same package with its adapter floor moved: peer range and
-	// development pin together, as a floor bump commits them.
-	const floored = version => ({ ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '>=' + version }, devDependencies: { ...pkg.devDependencies, 'svelte-adapter-uws': version } });
+	const withPeer = range => ({ ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': range } });
 
-	it('takes the adapter floor from the package\'s own peer range in every generated block', () => {
-		expect(adapterFloor(pkg)).toBe(pkg.devDependencies['svelte-adapter-uws']);
-		const next = floored('0.6.0-next.999');
-		const expected = replaceBlocks(migration, renderMigrationBlocks(next));
-		expect(expected).toContain('### The adapter peer floor is `svelte-adapter-uws >= 0.6.0-next.999`');
-		expect(expected).toContain('**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.999`');
-		const blocks = renderBlocks(rows, next, adapter);
-		expect(blocks.floor).toBe('Requires `svelte-adapter-uws >= 0.6.0-next.999` as a peer dependency.');
-		expect(blocks.install).toContain('npm install svelte-adapter-uws@0.6.0-next.999 svelte-adapter-uws-extensions@' + pkg.version + ' ioredis');
-		// The installed adapter then has to be that version, or the suite
-		// would run against something other than the stated floor.
-		expect(() => validate(rows, next)).toThrow('Installed adapter and development pin disagree');
-		expect(validate(rows, next, { ...adapter, version: '0.6.0-next.999' })).toEqual(rows[currentIndex]);
+	it.each(['^0.6.0-next.2', '>=0.6.0-next.2 <0.7.0'])('accepts compatible installs independently of the development pin for %s', range => {
+		const next = withPeer(range);
+		expect(adapterFloor(next)).toBe('0.6.0-next.2');
+		for (const version of ['0.6.0-next.2', '0.6.0-next.3', '0.6.0', '0.6.3']) {
+			expect(validate(rows, next, { ...adapter, version })).toEqual(rows[currentIndex]);
+		}
+		for (const version of ['0.5.12', '0.6.0-next.1', '0.7.0', '1.0.0', 'invalid']) {
+			expect(() => validate(rows, next, { ...adapter, version })).toThrow('peer range ' + range);
+		}
 	});
 
-	it.each(['^0.6.0-next.97', '>=0.6', '>= 0.6.0-next.97', '0.6.0-next.97', '>=0.6.0-next.97 <0.7.0', undefined])('refuses a peer range that states no single exact floor: %s', range => {
-		const next = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': range } };
-		expect(() => adapterFloor(next)).toThrow('The svelte-adapter-uws peer range must be >= one exact version, got ' + range);
-		expect(() => validate(rows, next)).toThrow('must be >= one exact version');
-		expect(() => renderBlocks(rows, next, adapter)).toThrow('must be >= one exact version');
+	it.each([undefined, 'not a range'])('refuses an invalid adapter range: %s', range => {
+		expect(() => adapterFloor(withPeer(range))).toThrow('Invalid svelte-adapter-uws peer range');
+		expect(() => validate(rows, withPeer(range))).toThrow('peer range');
 	});
 
 	it.each(['table', 'install', 'floor'])('detects hand-edited %s content and refuses duplicate or missing ownership markers', name => {
@@ -145,15 +137,7 @@ describe('installed adapter compatibility declaration', () => {
 		expect(() => replaceBlocks(readme.replace(marker, ''), renderBlocks(rows, pkg, adapter))).toThrow('one ordered');
 	});
 
-	it('refuses mismatched peer floor, development pin, installed version and native build', () => {
-		for (const mutate of [
-			value => { value.peerDependencies['svelte-adapter-uws'] = '>=0.6.0-next.1'; },
-			value => { value.devDependencies['svelte-adapter-uws'] = '^0.6.0-next.95'; }
-		]) {
-			const next = structuredClone(pkg); mutate(next);
-			expect(() => validate(rows, next)).toThrow('Adapter peer floor and development pin disagree');
-		}
-		expect(() => validate(rows, pkg, { ...adapter, version: '0.6.0-next.1' })).toThrow('Installed adapter and development pin disagree');
+	it('refuses a mismatched native build', () => {
 		expect(() => validate(rows, pkg, { ...adapter, optionalDependencies: { 'uWebSockets.js': 'different' } })).toThrow(/disagree/);
 	});
 
@@ -172,7 +156,7 @@ describe('installed adapter compatibility declaration', () => {
 		expect(renderBlocks(pinned, pkg, declared).install).toContain('npm install ' + archive);
 	});
 
-	it('holds the installed adapter and the publication version to their series', () => {
+	it('holds the publication version to their series', () => {
 		expect(inSeries('0.6.0-next.97', '0.6.0-next')).toBe(true);
 		expect(inSeries('0.6.0-next', '0.6.0-next')).toBe(true);
 		expect(inSeries('0.6.0-nextish.1', '0.6.0-next')).toBe(false);
@@ -180,8 +164,6 @@ describe('installed adapter compatibility declaration', () => {
 		expect(inSeries('0.5.12', '0.5.x')).toBe(true);
 		expect(inSeries('0.50.1', '0.5.x')).toBe(false);
 		expect(inSeries('0.5.12', '')).toBe(false);
-		expect(() => validate(rows, pkg, { ...adapter, version: '0.7.0-next.1' })).toThrow('Installed adapter 0.7.0-next.1 is outside its current series ' + rows[currentIndex].adapter);
-		expect(() => validate(rows, pkg, { ...adapter, version: '^0.6.0-next.97' })).toThrow('outside its current series');
 		expect(() => validate(change(row => { row.extensions = '0.7.0-next'; }), pkg, adapter, { release: true })).toThrow('Publication version ' + pkg.version + ' is outside the extensions series 0.7.0-next');
 	});
 

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The adapter peer range now accepts compatible 0.6 releases from `0.6.0-next.98` and excludes 0.7 and later. You can run the tests against a newer compatible adapter without changing the development pin.
+
 ## [0.6.0-next.66] - 2026-12-11
 
 ### Breaking Changes

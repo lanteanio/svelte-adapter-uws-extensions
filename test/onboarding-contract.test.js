@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { installedCompatibility } from '../scripts/check-compatibility.js';
+import { adapterFloor, installedCompatibility } from '../scripts/check-compatibility.js';
 import { bundlesNative, nativeIdentity } from '../scripts/native-identity.js';
 
 const root = resolve(import.meta.dirname, '..');
@@ -14,8 +14,8 @@ const adapter = JSON.parse(read('node_modules/svelte-adapter-uws/package.json'))
 const current = installedCompatibility().rows.find(row => row.current === 'true');
 
 describe('newcomer prerequisite route', () => {
-	it('installs this version beside the installed adapter and that adapter\'s own uWebSockets.js build', () => {
-		expect(readme).toContain(`npm install svelte-adapter-uws@${adapter.version} svelte-adapter-uws-extensions@${pkg.version} ioredis`);
+	it('installs this version beside the minimum adapter and that adapter\'s own uWebSockets.js build', () => {
+		expect(readme).toContain(`npm install svelte-adapter-uws@${adapterFloor(pkg)} svelte-adapter-uws-extensions@${pkg.version} ioredis`);
 		// An adapter that bundles its native addon needs no install line for it;
 		// yarn users are sent to the adapter's package manager table instead.
 		if (bundlesNative(adapter)) {

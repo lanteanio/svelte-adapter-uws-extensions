@@ -153,7 +153,7 @@ npm install pg
 ```
 
 <!-- compatibility-floor:start -->
-Requires `svelte-adapter-uws >= 0.6.0-next.98` as a peer dependency.
+Requires `svelte-adapter-uws@^0.6.0-next.98` as a peer dependency.
 <!-- compatibility-floor:end -->
 For a complete working example, follow [First success](docs/getting-started.md): run the shared-cursor flow without a server, then against a temporary Redis container, with expected output and cleanup included.
 

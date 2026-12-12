@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { minVersion, valid, validRange } from 'semver';
+import { minVersion, satisfies, validRange } from 'semver';
 import { bundlesNative, nativeArchiveVersion, nativeIdentity } from './native-identity.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -48,16 +48,11 @@ export function inSeries(version, series) {
 	return version === series || version.startsWith(series + '.');
 }
 
-/**
- * The lowest adapter version this package supports, read from its own peer
- * range. The range is `>=` one exact version, so the floor is a version the
- * suite can install and run against.
- */
 export function adapterFloor(pkg) {
 	const range = pkg.peerDependencies?.[ADAPTER];
-	const floor = typeof range === 'string' && range.startsWith('>=') ? range.slice(2) : '';
-	if (!floor || valid(floor) !== floor) throw new Error('The svelte-adapter-uws peer range must be >= one exact version, got ' + range);
-	return floor;
+	const floor = typeof range === 'string' && validRange(range) && minVersion(range);
+	if (!floor) throw new Error('Invalid svelte-adapter-uws peer range: ' + range);
+	return floor.version;
 }
 
 export function validateCompatibility(rows, pkg, adapter, { release = false, schema = '1' } = {}) {
@@ -68,16 +63,11 @@ export function validateCompatibility(rows, pkg, adapter, { release = false, sch
 		for (const value of Object.values(row)) if (/[\u0000-\u001f\u007f`|<]/.test(value)) throw new Error('Unsafe compatibility cell');
 	}
 	const current = rows.find(row => row.current === 'true');
-	if (valid(adapter.version) !== adapter.version || !inSeries(adapter.version, current.adapter)) throw new Error('Installed adapter ' + adapter.version + ' is outside its current series ' + current.adapter);
+	const range = pkg.peerDependencies?.[ADAPTER];
+	if (!range || !satisfies(adapter.version, range)) throw new Error('Installed adapter ' + adapter.version + ' does not satisfy the svelte-adapter-uws peer range ' + range);
 	if (!validRange(current.node)) throw new Error('Invalid Node prerequisite');
 	if (pkg.engines?.node !== current.node) throw new Error('Node engine disagrees with the installed adapter');
 	if (release && !inSeries(pkg.version, current.extensions)) throw new Error('Publication version ' + pkg.version + ' is outside the extensions series ' + current.extensions + ' of the installed adapter');
-	// The floor is this package's own statement. The suite runs against
-	// exactly that version: the development pin equals the floor and the
-	// installed adapter equals the pin.
-	const floor = adapterFloor(pkg);
-	if (pkg.devDependencies?.[ADAPTER] !== floor) throw new Error('Adapter peer floor and development pin disagree');
-	if (adapter.version !== floor) throw new Error('Installed adapter and development pin disagree');
 	if (current.uwebsockets !== nativeIdentity(adapter)) throw new Error('Native addon pin disagrees with the installed adapter');
 	if (nativeArchiveVersion(current.uwebsockets) === null) throw new Error('Invalid native addon install source');
 	if (current.wire_protocol !== WIRE_PROTOCOL) throw new Error('Installed adapter declares wire protocol revision ' + (current.wire_protocol || '(none)') + '; this package implements revision ' + WIRE_PROTOCOL);
@@ -100,7 +90,7 @@ export function renderBlocks(rows, pkg, adapter) {
 	return {
 		table: table.join('\n'),
 		install: ['```bash', 'npm install svelte-adapter-uws@' + adapterFloor(pkg) + ' svelte-adapter-uws-extensions@' + pkg.version + ' ioredis', ...(bundlesNative(adapter) ? [] : ['npm install ' + current.uwebsockets]), 'npm exec -- svelte-adapter-uws-preflight', '```'].join('\n'),
-		floor: 'Requires `svelte-adapter-uws >= ' + adapterFloor(pkg) + '` as a peer dependency.'
+		floor: 'Requires `svelte-adapter-uws@' + pkg.peerDependencies[ADAPTER] + '` as a peer dependency.'
 	};
 }
 
@@ -117,8 +107,8 @@ export function replaceBlocks(source, blocks) {
 export function renderMigrationBlocks(pkg) {
 	const floor = adapterFloor(pkg);
 	return {
-		'migration-floor': '### The adapter peer floor is `svelte-adapter-uws >= ' + floor + '`',
-		'migration-action': '**Action.** Bump `svelte-adapter-uws` to `' + floor + '` or later in the same\nupgrade. The ecosystem packages move together (see the version table in the\nREADME).'
+		'migration-floor': '### The adapter peer range is `svelte-adapter-uws@' + pkg.peerDependencies[ADAPTER] + '`',
+		'migration-action': '**Action.** Bump `svelte-adapter-uws` to `' + floor + '` or a compatible 0.6 release in the same\nupgrade. The ecosystem packages move together (see the version table in the\nREADME).'
 	};
 }
 

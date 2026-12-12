@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { satisfies } from 'semver';
 import { digestMismatches, PUBLISH_ORDER, readCandidates, registryTarballUrl } from './candidates.js';
 
 const [ADAPTER, EXTENSIONS] = PUBLISH_ORDER;
@@ -22,8 +23,8 @@ export function lockTrainAdapter(candidatesPath, directory = root) {
 
 	const pkg = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
 	if (pkg.name !== EXTENSIONS || pkg.devDependencies?.[ADAPTER] !== candidate.version ||
-		pkg.peerDependencies?.[ADAPTER] !== '>=' + candidate.version) {
-		throw new Error('Set the adapter development pin and peer floor to ' + candidate.version + ' in package.json');
+		!satisfies(candidate.version, pkg.peerDependencies?.[ADAPTER])) {
+		throw new Error('The adapter development pin must be ' + candidate.version + ' and satisfy the peer range in package.json');
 	}
 
 	const path = resolve(directory, 'package-lock.json');

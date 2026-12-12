@@ -289,7 +289,7 @@
 	},
 	"peerDependencies": {
 		"fengari": "0.1.5",
-		"svelte-adapter-uws": ">=0.6.0-next.98"
+		"svelte-adapter-uws": "^0.6.0-next.98"
 	},
 	"peerDependenciesMeta": {
 		"fengari": { "optional": true }
