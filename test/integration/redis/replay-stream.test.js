@@ -203,7 +203,11 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
 			const oldest = (await replay.since('chat', 0))[0];
-			expect(oldest.seq).toBeGreaterThan(1);
+			expect(oldest.seq).toBeGreaterThan(2);
+
+			const { epoch } = platform.published.at(-1).options;
+			expect(await replay.read('chat', 1, epoch)).toMatchObject({ seq: 500, epoch, complete: false });
+			expect(await replay.read('chat', oldest.seq - 1, epoch)).toMatchObject({ seq: 500, epoch, complete: true });
 
 			// gap from before the oldest should report truncation.
 			const result = await replay.gap('chat', 1);

@@ -32,6 +32,25 @@ export function replayGenerationCases(fixture) {
 		}
 	});
 
+	it('refuses an old live cursor after a reset counts past it but continues a current cursor', async () => {
+		const { replay, platform } = fixture();
+		const topic = 'live-generation-reuse';
+		for (let i = 1; i <= 3; i++) await replay.publish(platform, topic, 'change', i);
+		const previous = platform.published.at(-1).options;
+		await replay.clearTopic(topic);
+		for (let i = 1; i <= 3; i++) await replay.publish(platform, topic, 'change', i);
+		const current = platform.published.at(-1).options;
+		expect(current.seq).toBe(previous.seq);
+		expect(current.epoch).not.toBe(previous.epoch);
+		await replay.publish(platform, topic, 'change', 4);
+		expect(await replay.read(topic, previous.seq, previous.epoch)).toEqual({
+			seq: 4, epoch: current.epoch, complete: false, events: []
+		});
+		expect(await replay.read(topic, current.seq, current.epoch)).toMatchObject({
+			seq: 4, epoch: current.epoch, complete: true, events: [{ seq: 4, data: 4 }]
+		});
+	});
+
 	it('reports a cleared counter to preflight and ends an epoch-less wire replay plainly', async () => {
 		const { replay, platform } = fixture();
 		const topic = 'cleared-counter';
