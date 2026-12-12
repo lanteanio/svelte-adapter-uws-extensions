@@ -92,8 +92,9 @@ describe('redis publish-rate aggregator (integration)', () => {
 		// Force broadcast immediately rather than waiting for the timer.
 		await aggA._broadcastNow();
 		await aggB._broadcastNow();
-		await wait(50);
-
+		// PUBLISH acknowledges the write before the subscriber necessarily
+		// processes it. Observe that delivery before checking the merged view.
+		await expect.poll(() => aggA.rateOf('audit:org')).toBe(50);
 		const merged = aggA.topPublishers;
 		const chat = merged.find((t) => t.topic === 'chat:room1');
 		expect(chat).toMatchObject({ messagesPerSec: 300, contributingInstances: 2 });
@@ -113,9 +114,7 @@ describe('redis publish-rate aggregator (integration)', () => {
 		await aggB.activate(pB);
 
 		await aggB._broadcastNow();
-		await wait(30);
-
-		expect(aggA.topPublishers.find((t) => t.topic === 'remote')).toBeDefined();
+		await expect.poll(() => aggA.topPublishers.find((t) => t.topic === 'remote')).toBeDefined();
 
 		// Wait past staleAfter without B broadcasting again.
 		await wait(150);
@@ -141,9 +140,7 @@ describe('redis publish-rate aggregator (integration)', () => {
 		await aggA._broadcastNow();
 		await aggB._broadcastNow();
 		await aggC._broadcastNow();
-		await wait(50);
-
-		expect(aggA.rateOf('hot')).toBe(600);
+		await expect.poll(() => aggA.rateOf('hot')).toBe(600);
 	});
 
 	describe('subscribersOf (cluster-wide subject counts)', () => {
@@ -180,11 +177,9 @@ describe('redis publish-rate aggregator (integration)', () => {
 			await aggB.activate(pB);
 			await aggA._broadcastNow();
 			await aggB._broadcastNow();
-			await wait(50);
 
 			// Both observers see the cluster sum (A:7 + B:12 = 19).
-			expect(aggA.subscribersOf('feed:42')).toBe(19);
-			expect(aggB.subscribersOf('feed:42')).toBe(19);
+			await expect.poll(() => [aggA.subscribersOf('feed:42'), aggB.subscribersOf('feed:42')]).toEqual([19, 19]);
 			// 'feed:99' only on A; both observers see A's contribution of 3.
 			expect(aggA.subscribersOf('feed:99')).toBe(3);
 			expect(aggB.subscribersOf('feed:99')).toBe(3);
@@ -206,9 +201,7 @@ describe('redis publish-rate aggregator (integration)', () => {
 			await aggA.activate(pA);
 			await aggB.activate(pB);
 			await aggB._broadcastNow();
-			await wait(30);
-
-			expect(aggA.subscribersOf('t')).toBe(51);
+			await expect.poll(() => aggA.subscribersOf('t')).toBe(51);
 
 			await wait(150);
 			// B's contribution aged out; only A's local count remains.
@@ -216,11 +209,11 @@ describe('redis publish-rate aggregator (integration)', () => {
 		});
 
 		it('subjects() throwing on one instance does not break the broadcast on the contributing instance', async () => {
-			// A's subjects throws; A's broadcast still goes out, the envelope
-			// just carries `subs: []` and consumers see no contribution from A.
+			// Include a rate so B can distinguish an empty subjects list from
+			// an envelope that never arrived.
 			let throwOnce = true;
 			const { agg: aggA, platform: pA } = makeAggWithSubjects(
-				[],
+				[{ topic: 'from-a', messagesPerSec: 1, bytesPerSec: 1 }],
 				() => {
 					if (throwOnce) {
 						throwOnce = false;
@@ -240,18 +233,14 @@ describe('redis publish-rate aggregator (integration)', () => {
 			// with empty subs.
 			await aggA._broadcastNow();
 			await aggB._broadcastNow();
-			await wait(50);
+			await expect.poll(() => aggB.rateOf('from-a')).toBe(1);
 
 			// B sees only its own local count + A's empty contribution.
-			// (A's local snapshot at this exact moment also throws so its own
-			// view of 't' is 0 + remote 5 = 5.)
 			expect(aggB.subscribersOf('t')).toBe(5);
 
 			// Subsequent A broadcast succeeds (throwOnce flipped).
 			await aggA._broadcastNow();
-			await wait(50);
-			expect(aggB.subscribersOf('t')).toBe(14);
-			expect(aggA.subscribersOf('t')).toBe(14);
+			await expect.poll(() => [aggB.subscribersOf('t'), aggA.subscribersOf('t')]).toEqual([14, 14]);
 		});
 	});
 });

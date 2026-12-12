@@ -354,9 +354,6 @@ describeIntegration('redis presence (integration)', () => {
 		});
 
 		it('the broadcast suppression scales to many cross-instance fields without scanning', async () => {
-			// Legacy path: O(M_topic) Lua suffix-scan per leave. Plant 5000
-			// extra instance entries for unrelated users on the same topic hash
-			// and confirm the leave still works in O(1) on the per-user hash.
 			const presence = makeTracker();
 			const ws = mockWs({ id: 'alice', name: 'Alice' });
 			await presence.join(ws, 'room', platform);
@@ -367,18 +364,32 @@ describeIntegration('redis presence (integration)', () => {
 				pipe.hset(topicHashKey('room'), 'noise-' + i, JSON.stringify({ data: { id: 'n' + i }, ts: Date.now() }));
 			}
 			await pipe.exec();
+			expect(await client.redis.hlen(topicHashKey('room'))).toBe(5001);
 
 			platform.reset();
-			const t0 = Date.now();
 			await presence.leave(ws, platform);
-			const elapsed = Date.now() - t0;
 			presence.flushDiffs();
 
 			expect(leaveDiffsFor(platform, 'alice')).toHaveLength(1);
-			// Generous bound: even on a slow CI, an O(1) leave finishes well
-			// under 50ms. The legacy implementation would scan all
-			// 5000 noise fields inside Lua and take noticeably longer.
-			expect(elapsed).toBeLessThan(100);
+			// Run the same script for another last owner. Reject a roster scan
+			// inside Lua even when it finishes faster than a network round trip.
+			// Iterating a single user's instance hash remains legal.
+			const guardedLeave = `
+local call = redis.call
+local scans = { HKEYS=true, HVALS=true, HGETALL=true, HSCAN=true }
+local redis = { call = function(cmd, key, ...)
+  assert(key ~= KEYS[2] or not scans[string.upper(cmd)], 'leave scanned the topic roster')
+  return call(cmd, key, ...)
+end }
+${LEAVE_SCRIPT}`;
+			const user = userHashKey('room', 'bob');
+			const topic = topicHashKey('room');
+			await client.redis.hset(user, 'instance', '1');
+			await client.redis.hset(topic, 'bob', JSON.stringify({ data: { id: 'bob' } }));
+			expect(await evalCached(client.redis, guardedLeave, 3, user, topic,
+				client.key('presence:pending:{room}'), 'instance', 'bob',
+				client.key('presence:events:room'), JSON.stringify({ key: 'bob' }))).toBe(1);
+			expect(await client.redis.hlen(topic)).toBe(5000);
 		});
 	});
 
