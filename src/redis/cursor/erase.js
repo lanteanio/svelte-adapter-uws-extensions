@@ -67,8 +67,16 @@ if #KEYS == 3 then
   local field = '\\0cursor.active'
   local token = redis.call('HGET', KEYS[1], field)
   local proposed = string.sub(KEYS[3], -22)
-  local fresh = string.sub(ARGV[1], -1) == '+'
-  if fresh then ARGV[1] = string.sub(ARGV[1], 1, -2) end
+  local intent = string.sub(ARGV[1], -1)
+  local fresh = intent == '+'
+  if fresh or intent == '?' then
+    ARGV[1] = string.sub(ARGV[1], 1, -2)
+    if not fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+  elseif token ~= proposed then
+    -- A renewal can only refresh its own generation. It can arrive after
+    -- the old hash, erasure receipt and retirement marker have all expired.
+    return 0
+  end
   if token and token ~= proposed then return {0, token, now} end
   if fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) ~= '1' then
     token = proposed
@@ -126,6 +134,13 @@ for first = 3, #ARGV, 256 do
 end
 if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return stored
+`;
+
+// EXPIRE in a rejected HSET pipeline still runs. Restore the longer
+// retirement window only after confirming we hit a retired generation.
+export const REFRESH_RETIREMENT = `
+if redis.call('GET', KEYS[1]) ~= 'retired' then return 0 end
+return redis.call('EXPIRE', KEYS[1], ARGV[1])
 `;
 
 // An explicit departure can race a new movement from the same connection.
@@ -224,7 +239,10 @@ end
 local state = {subject=subject, activation=activation, nonce=ARGV[11], state='prepared', ts=string.format('%.0f', now)}
 if #KEYS >= 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[8]) end
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
-if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[8]) * 1000) end
+-- RENAME carries over the old room's remaining TTL, which can be close
+-- to zero. A receipt must last a full cursor lifetime from this erasure.
+local lifetime = tonumber(ARGV[8]) * 1000
+if redis.call('PTTL', KEYS[1]) < lifetime then redis.call('PEXPIRE', KEYS[1], lifetime) end
 redis.call('HDEL', KEYS[1], field)
 state.state = 'deleted'
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))

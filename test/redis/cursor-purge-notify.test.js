@@ -85,6 +85,10 @@ describe('cursor erasure state keys', () => {
 		expect((await delayed.exec())[0][1]).toBe(1);
 		expect(await client.redis.hget(current, field)).toBeNull();
 		expect((await peer.list('room')).map(entry => entry.data)).toEqual([{ x: 2 }]);
+		expect(await peer.purgeUser(null, 'mover')).toBe(0);
+		expect(await client.redis.pttl(retired)).toBeGreaterThan(0);
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(await client.redis.exists(retired)).toBe(0);
 	});
 });
 

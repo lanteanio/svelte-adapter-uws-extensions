@@ -22,7 +22,7 @@ import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
 import { guardBreaker } from '../../shared/breaker-admission.js';
-import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot } from './erase.js';
+import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
@@ -430,23 +430,25 @@ export function createRedisIo({
 		if (!state) return { command: [write, 1, hash, ERASE_FIELD, cursorTtl] };
 		const key = current?.key ?? generationKey(hash, Buffer.from(randomBytes(16)).toString('base64url'));
 		if (!current && activeTopics.has(topic)) generations.set(topic, { key, sampled: -Infinity, now: 0 });
-		// Only a fresh random key may create a generation. Never allow a
-		// delayed renewal to nominate the old key after the anchor expires.
-		return { command: [write, 3, hash, state, key, current ? ERASE_FIELD : ERASE_FIELD + '+', cursorTtl], started };
+		// Only a fresh random key may create a generation. Concurrent first
+		// moves can join a pending nomination. Renewals require an exact match.
+		const intent = !current ? '+' : current.sampled === -Infinity ? '?' : '';
+		return { command: [write, 3, hash, state, key, ERASE_FIELD + intent, cursorTtl], started };
 	}
 
 	function observeSnapshot(topic, reply, command, started) {
 		if (disposed || command[0] === 'hset') return;
-		if (generations.get(topic)?.key !== command[4]) return;
+		const current = generations.get(topic);
 		if (!Array.isArray(reply)) {
-			generations.delete(topic);
+			if (current?.key === command[4]) generations.delete(topic);
 			return;
 		}
 		const [written, token, now] = reply;
 		const hash = hashKey(topic), key = generationKey(hash, token);
+		if (current && current.key !== command[4] && current.key !== key) return;
 		const sampled = monotonicNow();
 		if (sampled - started >= cursorTtlMs / 2) generations.delete(topic);
-		else if (activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
+		else if (current && activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
 		if (written) return;
 		// A peer reserved this generation first. Send only entries still owned
 		// by this worker, under the receipt check if the room changed again.
@@ -475,7 +477,7 @@ export function createRedisIo({
 		generations.delete(topic);
 		if (command[0] === 'hset' && error.message?.startsWith('WRONGTYPE')) {
 			try {
-				if (await redis.get(command[1]) === 'retired') {
+				if (await evalCached(redis, REFRESH_RETIREMENT, 1, command[1], cursorTtl * 2)) {
 					if (previous?.key !== command[1] && activeTopics.has(topic)) retryLocalRestore();
 					return;
 				}

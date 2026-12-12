@@ -195,12 +195,65 @@ it.each([0, 25])('keeps a cursor erased when a submitted write arrives after a p
 		proceed.resolve();
 		expect((await written.promise)[0][0]?.message).toContain('WRONGTYPE');
 		expect(await originClient.redis.get(lane)).toBe('retired');
+		await waitFor(async () => await originClient.redis.pttl(lane) > 30000, 'restored retirement window');
 		expect(await originClient.redis.hget(hash, key)).toBeNull();
 		expect(await peer.list(topic)).toEqual([]);
 	} finally {
 		proceed.resolve();
 		originClient.redis.pipeline = pipeline;
 	}
+});
+
+it.each(['active generation', 'retained hash'])('keeps a full receipt lifetime when erasure retires a nearly expired %s', async mode => {
+	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
+	const { redis } = client;
+	const cursor = createCursor(client, { ttl: 30 }); trackers.push(cursor);
+	const hash = client.key('cursor:{board}'), state = erasureStateKey(hash);
+	const key = hash + ':' + randomUUID().slice(0, 22);
+	const field = 'writer:1', row = { user: 'mover', activation: 1, data: { x: 1 } };
+	const retained = mode === 'retained hash';
+	if (retained) {
+		const ts = await redis.eval(READ_REDIS_NOW, 1, hash);
+		await redis.hset(hash, field, JSON.stringify({ ...row, ts }));
+	} else {
+		await redis.eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD + '+', 30, field, JSON.stringify(row));
+	}
+	const marker = retained ? ERASE_FIELD + '+' : ERASE_FIELD;
+	const delayed = () => redis.pipeline().eval(SNAPSHOT_SCRIPT, 3, hash, state, key, marker, 30, field, JSON.stringify(row));
+	const queued = delayed();
+	expect(await redis.pexpire(retained ? hash : key, 2500)).toBe(1);
+	expect(await cursor.purgeUser(null, 'mover')).toBe(1);
+	const remaining = await redis.pttl(hash);
+	await new Promise(resolve => setTimeout(resolve, 2600));
+	expect(await queued.exec()).toEqual([[null, 0]]);
+	expect(remaining).toBeGreaterThan(15000);
+	expect(await redis.hget(hash, field)).toBeNull();
+	expect(await cursor.list('board')).toEqual([]);
+	if (!retained) {
+		// Even after the receipt and tombstone are gone a renewal has authority
+		// only over the generation that admitted this writer.
+		await redis.del(hash, state, key);
+		expect(await delayed().exec()).toEqual([[null, 0]]);
+		expect(await redis.exists(hash, key)).toBe(0);
+	}
+});
+
+it('stores both first moves when two sockets concurrently discover a peer generation', async () => {
+	const keyPrefix = 'cursor-erase:' + randomUUID() + ':';
+	const create = () => {
+		const client = createBackendClient({ keyPrefix }); clients.push(client);
+		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		trackers.push(tracker);
+		return tracker;
+	};
+	const origin = create(), writer = create(), observer = create();
+	const platform = mockPlatform();
+	origin.update(mockWs({ id: 'existing' }), 'board', { x: 1 }, platform);
+	await waitFor(async () => (await observer.list('board')).length === 1, 'peer generation');
+	writer.update(mockWs({ id: 'first' }), 'board', { x: 2 }, platform);
+	writer.update(mockWs({ id: 'second' }), 'board', { x: 3 }, platform);
+	await waitFor(async () => (await observer.list('board')).length === 3, 'both new movers');
+	expect((await observer.list('board')).map(row => row.data.x).sort()).toEqual([1, 2, 3]);
 });
 
 // Snapshot writers send the unstamped JSON. Erasers compare the exact bytes

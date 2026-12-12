@@ -685,6 +685,11 @@ positions back into the room hash, then retires the generation. A delayed
 write to that key cannot become visible in this room or in a later room with
 the same name. The reader follows the current generation on every snapshot.
 
+Redis keeps a retirement marker for two cursor TTLs. A refused write refreshes
+the marker once the worker confirms the refusal. A write delayed beyond the
+marker can recreate an orphan hash for one cursor TTL after the late write.
+Readers and erasure scans never follow orphan keys. They expire on Redis.
+
 An existing room hash keeps its positions and checks individual receipts.
 This also applies after an erasure and when the key has no usable hash tag.
 A receipt contains the tenant and user digest, an operation identifier,
