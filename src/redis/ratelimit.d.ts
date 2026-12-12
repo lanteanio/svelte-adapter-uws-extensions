@@ -97,7 +97,7 @@ export interface RedisRateLimitOptions {
 	 */
 	budget?: 'principal' | 'tenant';
 	/**
-	 * Opt-in degraded mode for `consume()`: when Redis is unreachable (or the
+	 * Opt-in degraded mode for socket and explicit-key checks: when Redis is unreachable (or the
 	 * breaker is open), use an in-process rate limiter with the same
 	 * semantics instead of rejecting the promise. `true` reuses the configured
 	 * points/interval; the object form sets a tighter per-instance budget
@@ -175,6 +175,14 @@ export interface RedisRateLimiter {
 	 * point only when the request fails.
 	 */
 	peek(ws: WebSocket<any>, cost?: number): Promise<ConsumeResult>;
+	/**
+	 * Spend from the same bucket as a socket with this principal and tenant.
+	 * Bypasses socket resolvers. Supply a non-empty string key. In tenant
+	 * budget mode the key is ignored and the tenant argument is required.
+	 */
+	consumeKey(key: string, cost?: number, tenant?: string | null): Promise<ConsumeResult>;
+	/** Like consumeKey, without spending, creating a bucket or recording a verdict. */
+	peekKey(key: string, cost?: number, tenant?: string | null): Promise<ConsumeResult>;
 	/**
 	 * Clear the bucket for a key (optionally scoped to a tenant). Pass `null` to address
 	 * the shared no-key bucket; outside `budget: 'tenant'`, `undefined` rejects with a

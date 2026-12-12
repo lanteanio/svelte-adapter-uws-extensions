@@ -39,6 +39,10 @@ links to individual options and examples.
 - The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
 - Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.
 
+### Added
+
+- Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
+
 ### Fixed
 
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.

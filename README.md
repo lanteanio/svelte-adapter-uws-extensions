@@ -145,7 +145,7 @@ see [public entry points](docs/public-entries.md).
 | Erase user data | `forget-store` | Either | [Erasure](docs/extensions/erasure.md) |
 | Budget webhook retries | `redis/webhook-controls` | Redis | [Delivery controls](docs/extensions/webhook-controls.md) |
 | **Protection and operations** | | | |
-| Limit requests | `redis/ratelimit` | Redis | [Rate limits](docs/extensions/ratelimit.md) |
+| Limit requests | `redis/ratelimit` | Redis | [Rate limits](docs/extensions/ratelimit.md) and [shared HTTP and WebSocket buckets](docs/extensions/ratelimit.md#share-a-bucket-with-http) |
 | Limit upgrades | `redis/upgrade-bucket` | Redis | [Upgrade admission](docs/extensions/upgrade-admission.md) |
 | Issue upgrade tokens | `capability-cookie` | None | [Capability cookie](docs/extensions/upgrade-admission.md#capability-cookie) |
 | Admit messages | `admission` | None | [Admission control](docs/extensions/admission.md) |

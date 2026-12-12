@@ -1,7 +1,7 @@
 /**
  * Redis-backed rate limiter for svelte-adapter-uws.
  *
- * Same API as the core createRateLimit plugin, but stores bucket state
+ * Extends the core createRateLimit API with explicit keys and stores state
  * in Redis so rate limits are enforced across all server instances.
  *
  * Uses a Lua script for atomic token consumption to avoid race conditions.
@@ -385,6 +385,8 @@ const REFILL_MODES = {
  * @property {(ws: any, cost?: number) => Promise<ConsumeResult>} peek - Read-only: the verdict
  *   a consume(ws, cost) WOULD return, without spending, initializing the bucket, or moving the
  *   allowed/denied counters.
+ * @property {(key: string, cost?: number, tenant?: string | null) => Promise<ConsumeResult>} consumeKey
+ * @property {(key: string, cost?: number, tenant?: string | null) => Promise<ConsumeResult>} peekKey
  * @property {(key: import('./ratelimit.js').RateLimitAdminKey, tenant?: string | null) => Promise<void>} reset
  * @property {(key: import('./ratelimit.js').RateLimitAdminKey, duration?: number, tenant?: string | null) => Promise<void>} ban
  * @property {(key: import('./ratelimit.js').RateLimitAdminKey, tenant?: string | null) => Promise<void>} unban
@@ -629,12 +631,12 @@ export function createRateLimit(client, options) {
 		return principalBucketKey(scope, principal);
 	}
 
-	function adminBucketKey(key, tenantId, op) {
+	function explicitBucketKey(key, tenantId, op) {
 		const scope = normalizePrincipalTenant(tenantId, 'passed to ' + op);
 		if (budget === 'tenant') {
 			if (scope === null) {
 				throw new Error(
-					"redis ratelimit: budget 'tenant' keeps one bucket per tenant, so reset/ban/unban " +
+					"redis ratelimit: budget 'tenant' keeps one bucket per tenant, so explicit calls " +
 					'address it by the tenantId argument (the key argument is not read in this mode). ' +
 					'Pass the tenant id to name the bucket to act on.'
 				);
@@ -660,82 +662,75 @@ export function createRateLimit(client, options) {
 		return conn.bucket;
 	}
 
+	// Resolve identity and validate arguments before entering the storage
+	// fallback. An explicit key never invokes the socket resolvers.
+	async function check(input, cost, spend, keyMethod = '', tenantId = undefined) {
+		if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
+			throw new Error('redis ratelimit: cost must be a positive integer');
+		}
+		let key, bk;
+		if (keyMethod) {
+			if (budget === 'principal' && (typeof input !== 'string' || input.length === 0)) {
+				throw new TypeError('redis ratelimit: ' + keyMethod + ' needs a non-empty string key');
+			}
+			key = budget === 'tenant' ? '' : input;
+			bk = explicitBucketKey(key, tenantId, keyMethod);
+		} else if (connMode) {
+			const conn = connectionOf(input);
+			key = conn.key;
+			tenantId = resolveTenant(input);
+			bk = connectionBucketKey(conn, tenantId);
+		} else {
+			key = budget === 'tenant' ? '' : resolveKey(input);
+			tenantId = resolveTenant(input);
+			bk = bucketKey(key, tenantId);
+		}
+
+		let verdict;
+		try {
+			const result = await withBreaker(b, () =>
+				evalCached(redis, spend ? mode.consume : mode.peek, 1, bk, points, interval, cost, blockDuration, emergencyScale.current())
+			);
+			verdict = { allowed: result[0] === 1, remaining: result[1], resetMs: result[2] };
+		} catch (err) {
+			// The refused script call carries the bucket key, which names the client.
+			if (floor === null) throw withoutCommandData(err);
+			if (!spend) return floor.peek(bk, cost);
+			mFloor?.inc();
+			if (!warnedStorageFloor) {
+				warnedStorageFloor = true;
+				// The key embeds the client identity; cut it should the error repeat it.
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RATELIMIT_STORE_FLOOR, { error: err, redact: key === null ? [bk] : [bk, key] });
+			}
+			verdict = floor.consume(bk, cost);
+		}
+
+		if (!spend) return verdict;
+		const labels = labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined;
+		if (verdict.allowed) {
+			mAllowed?.inc(labels);
+		} else {
+			mDenied?.inc(labels);
+			if (!keyMethod) maybeWarnProxyCollapse(key);
+		}
+		return verdict;
+	}
+
 	return {
-		async consume(ws, cost = 1) {
-			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
-				throw new Error('redis ratelimit: cost must be a positive integer');
-			}
-			// Resolved before the try so a tenant-id validation throw surfaces
-			// to the caller and can never be mistaken for a storage failure.
-			let key, tenantId, bk;
-			if (connMode) {
-				const conn = connectionOf(ws);
-				key = conn.key;
-				tenantId = resolveTenant(ws);
-				bk = connectionBucketKey(conn, tenantId);
-			} else {
-				key = budget === 'tenant' ? '' : resolveKey(ws);
-				tenantId = resolveTenant(ws);
-				bk = bucketKey(key, tenantId);
-			}
-
-			let verdict;
-			try {
-				const result = await withBreaker(b, () =>
-					evalCached(redis, mode.consume, 1, bk, points, interval, cost, blockDuration, emergencyScale.current())
-				);
-				verdict = { allowed: result[0] === 1, remaining: result[1], resetMs: result[2] };
-			} catch (err) {
-				// The refused script call carries the bucket key, which names the client.
-				if (floor === null) throw withoutCommandData(err);
-				mFloor?.inc();
-				if (!warnedStorageFloor) {
-					warnedStorageFloor = true;
-					// The key embeds the client identity; cut it should the error repeat it.
-					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.RATELIMIT_STORE_FLOOR, { error: err, redact: key === null ? [bk] : [bk, key] });
-				}
-				verdict = floor.consume(bk, cost);
-			}
-
-			const labels = labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined;
-			if (verdict.allowed) {
-				mAllowed?.inc(labels);
-			} else {
-				mDenied?.inc(labels);
-				maybeWarnProxyCollapse(key);
-			}
-
-			return verdict;
+		consume(ws, cost = 1) {
+			return check(ws, cost, true);
 		},
 
-		/**
-		 * Read-only verdict: what a consume(ws, cost) WOULD return right now,
-		 * without spending, initializing the bucket, or moving the allowed/denied
-		 * counters. Enables a "spend only on failure" gate (peek to admit every
-		 * request; consume to charge a point only when the request fails). During a
-		 * store outage with the local floor enabled, decides on the in-process
-		 * floor read-only (no floor mutation); without a floor it rejects like
-		 * consume.
-		 * @param {any} ws
-		 * @param {number} [cost=1]
-		 * @returns {Promise<ConsumeResult>}
-		 */
-		async peek(ws, cost = 1) {
-			if (typeof cost !== 'number' || !Number.isInteger(cost) || cost < 1) {
-				throw new Error('redis ratelimit: cost must be a positive integer');
-			}
-			const bk = connMode
-				? connectionBucketKey(connectionOf(ws), resolveTenant(ws))
-				: bucketKey(budget === 'tenant' ? '' : resolveKey(ws), resolveTenant(ws));
-			try {
-				const result = await withBreaker(b, () =>
-					evalCached(redis, mode.peek, 1, bk, points, interval, cost, blockDuration, emergencyScale.current())
-				);
-				return { allowed: result[0] === 1, remaining: result[1], resetMs: result[2] };
-			} catch (err) {
-				if (floor === null) throw withoutCommandData(err);
-				return floor.peek(bk, cost);
-			}
+		peek(ws, cost = 1) {
+			return check(ws, cost, false);
+		},
+
+		consumeKey(key, cost = 1, tenantId) {
+			return check(key, cost, true, 'consumeKey', tenantId);
+		},
+
+		peekKey(key, cost = 1, tenantId) {
+			return check(key, cost, false, 'peekKey', tenantId);
 		},
 
 		async reset(key, tenantId) {
@@ -743,7 +738,7 @@ export function createRateLimit(client, options) {
 				throw new TypeError('redis ratelimit: reset takes at most 2 arguments (key, tenantId)');
 			}
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'reset', key);
-			const bk = adminBucketKey(key, tenantId, 'reset');
+			const bk = explicitBucketKey(key, tenantId, 'reset');
 			await withBreaker(b, () => redis.del(bk));
 		},
 
@@ -775,7 +770,7 @@ export function createRateLimit(client, options) {
 			}
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'ban', key);
 			const dur = validateBanDuration(duration, blockDuration || 60000, 'redis ratelimit');
-			const bk = adminBucketKey(key, tenantId, 'ban');
+			const bk = explicitBucketKey(key, tenantId, 'ban');
 			await writeBan(redis, b, bk, dur, points, interval, 'redis ratelimit', refill);
 			mBans?.inc(labelTenants ? { tenant_id: mapTenant(tenantId || '') } : undefined);
 		},
@@ -785,7 +780,7 @@ export function createRateLimit(client, options) {
 				throw new TypeError('redis ratelimit: unban takes at most 2 arguments (key, tenantId)');
 			}
 			if (budget !== 'tenant') assertAdminKeyGiven('redis ratelimit', 'unban', key);
-			const bk = adminBucketKey(key, tenantId, 'unban');
+			const bk = explicitBucketKey(key, tenantId, 'unban');
 			await clearBan(redis, b, bk);
 		},
 

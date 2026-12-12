@@ -58,6 +58,51 @@ describe('redis ratelimit (integration)', () => {
 
 	ratelimitIdentityContract(() => client);
 
+	it('admits exactly 25 of 200 concurrent requests for one explicit key across two clients', async () => {
+		const other = createBackendClient({ keyPrefix: client.keyPrefix });
+		try {
+			const limiters = [client, other].map(c => createRateLimit(c, { points: 25, interval: 60000 }));
+			const calls = Array.from({ length: 200 }, (_, i) => limiters[i % 2].consumeKey('k'));
+			const admitted = (await Promise.all(calls)).filter(v => v.allowed);
+			expect(admitted).toHaveLength(25);
+			expect(new Set(admitted.map(v => v.remaining)).size).toBe(25);
+			expect(await client.redis.pttl(client.key('v2:ratelimit:[null,"k"]'))).toBeGreaterThan(0);
+		} finally { await other.quit(); }
+	});
+
+	it('peeks without creating a bucket and preserves the remainder on oversized costs', async () => {
+		const limiter = createRateLimit(client, { points: 5, interval: 60000, blockDuration: 0 });
+		const bucket = client.key('v2:ratelimit:[null,"account"]');
+		await expect(limiter.peekKey('account', 5)).resolves.toMatchObject({ allowed: true, remaining: 0 });
+		expect(await client.redis.pttl(bucket)).toBe(-2);
+		await expect(limiter.consumeKey('account', 6)).resolves.toMatchObject({ allowed: false, remaining: 5 });
+		await expect(limiter.consumeKey('account', 3)).resolves.toMatchObject({ allowed: true, remaining: 2 });
+		expect(await client.redis.pttl(bucket)).toBeGreaterThan(0);
+		await expect(limiter.consumeKey('account', 3)).resolves.toMatchObject({ allowed: false, remaining: 2 });
+		await expect(limiter.consumeKey('account', 2)).resolves.toMatchObject({ allowed: true, remaining: 0 });
+		expect(await client.redis.pttl(bucket)).toBeGreaterThan(0);
+	});
+
+	it('shares scoped spends, bans and resets between explicit keys and sockets on separate clients', async () => {
+		const other = createBackendClient({ keyPrefix: client.keyPrefix });
+		try {
+			const options = { points: 3, interval: 60000, keyBy: ws => ws.getUserData().id, tenant: ws => ws.getUserData().org };
+			const http = createRateLimit(client, options);
+			const sockets = createRateLimit(other, options);
+			const ws = fakeWs({ id: 'alice', org: 'north' });
+			await http.consumeKey('alice', 2, 'north');
+			await expect(sockets.consume(ws)).resolves.toMatchObject({ allowed: true, remaining: 0 });
+			expect((await http.peekKey('alice', 1, 'north')).allowed).toBe(false);
+			await sockets.reset('alice', 'north');
+			expect((await http.consumeKey('alice', 1, 'north')).remaining).toBe(2);
+			await http.ban('alice', 60000, 'north');
+			expect((await sockets.consume(ws)).allowed).toBe(false);
+			expect((await http.peekKey('alice', 3, 'south')).allowed).toBe(true);
+			await sockets.unban('alice', 'north');
+			expect((await http.consumeKey('alice', 2, 'north')).allowed).toBe(true);
+		} finally { await other.quit(); }
+	});
+
 	it('separates composite lone surrogates from replacement characters on the UTF-8 backend', async () => {
 		const replacement = '\uFFFD';
 		const surrogate = '\uD800';

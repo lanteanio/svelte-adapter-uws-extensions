@@ -85,7 +85,7 @@ import { createDistributedSession, type DistributedSessionOptions } from 'svelte
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
 import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
-import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
+import { createRateLimit, type ConsumeResult } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 import { createTaskRunner, TaskEnqueueCapacityError, type TaskEnqueueCapacityLimit } from 'svelte-adapter-uws-extensions/postgres/tasks';
@@ -161,7 +161,13 @@ for (const bus of [createPubSubBus(redis), createShardedBus(redis)]) {
   wrapped.processId = 'replacement';
 }
 createRateLimit(redis, { points: 3, interval: 1000, budget: 'tenant' });
-createRateLimit(redis, { points: 3, interval: 1000, budget: 'principal' });
+const limiter = createRateLimit(redis, { points: 3, interval: 1000, budget: 'principal' });
+const charged: Promise<ConsumeResult> = limiter.consumeKey('alice', 2, 'north');
+const predicted: Promise<ConsumeResult> = limiter.peekKey('alice', undefined, null);
+// @ts-expect-error Explicit keys must be strings.
+limiter.consumeKey(42);
+// @ts-expect-error The cost precedes the tenant.
+limiter.peekKey('alice', 'north');
 // @ts-expect-error A global budget is not a declared scope.
 createRateLimit(redis, { points: 3, interval: 1000, budget: 'global' });
 createPresence(redis, { consistencyAuditIntervalMs: 0 });

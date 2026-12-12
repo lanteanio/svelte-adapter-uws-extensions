@@ -33,6 +33,31 @@ export async function message(ws, { data, platform }) {
 }
 ```
 
+### Share a bucket with HTTP
+
+Use `consumeKey(key, cost?, tenant?)` when you already know the principal.
+With the default IP key, use the same trusted address on both transports.
+Pass the same tenant ID as the adapter attributes to the socket.
+
+```js
+import { limiter } from '#lib/server/ratelimit.js';
+
+export async function POST({ getClientAddress, locals }) {
+  const { allowed } = await limiter.consumeKey(getClientAddress(), 1, locals.tenantId);
+  return new Response(null, { status: allowed ? 204 : 429 });
+}
+```
+
+The explicit methods bypass `keyBy` and the socket tenant resolver.
+A principal key must be a non-empty string. Omitting the tenant selects the unscoped bucket. With
+`budget: 'tenant'`, pass the tenant as the third argument. The key is
+ignored in this mode. Explicit keys cannot address a generated
+`keyBy: 'connection'` bucket.
+
+Both methods reject on storage or circuit breaker failure unless
+`localFloorOnStorageFailure` is enabled. A peek only reads the current
+allowance, so another request can spend it before a later consume.
+
 ### Options
 
 | Option | Default | Description |
@@ -50,12 +75,14 @@ export async function message(ws, { data, platform }) {
 
 ### API
 
-All methods are async (they hit Redis). The API otherwise matches the core plugin:
+All methods are asynchronous. Socket and explicit-key checks return the same `{ allowed, remaining, resetMs }` result.
 
 | Method | Description |
 |---|---|
 | `consume(ws, cost?)` | Attempt to consume tokens. `cost` must be a positive integer. |
 | `peek(ws, cost?)` | Read-only: the verdict a `consume(ws, cost)` **would** return - `{ allowed, remaining, resetMs }` - without spending, initializing the bucket, or moving the allowed/denied counters. |
+| `consumeKey(key, cost?, tenant?)` | Spend a positive integer cost (default 1) from the [explicit bucket](#share-a-bucket-with-http). |
+| `peekKey(key, cost?, tenant?)` | Return the verdict for the same cost without spending, creating a bucket or recording an allowed or denied request. |
 | `reset(key, tenant?)` | Clear a principal bucket, or the tenant aggregate selected by `tenant`. For principal buckets, pass `null` to `reset`, `ban` or `unban` to address the shared no-key bucket. Pass `keyBy(ws) ?? null` when forwarding a custom key. |
 | `ban(key, duration?, tenant?)` | Manually ban a principal bucket or tenant aggregate. Supply a positive finite duration in milliseconds or pass `undefined` for the default. Redis checks the deadline on its own clock. A call that needs this check rejects with a storage or breaker error if Redis cannot answer. An unseen bucket starts with no allowance. |
 | `unban(key, tenant?)` | Remove the corresponding ban |
