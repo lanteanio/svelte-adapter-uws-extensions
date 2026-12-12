@@ -54,4 +54,7 @@ await lib.delete();  // FUNCTION DELETE
 - Multiple scripts belong together as a coherent library (shared helpers, etc.).
 - Scripts are large enough that parsing + caching them per `eval` becomes a measurable cost.
 
-Requires Redis 7+. There is no built-in fallback to `EVALSHA` for older servers because that would require maintaining each function in two forms (library function + plain Lua); on Redis 6 just call `redis.eval` directly with your own SHA caching.
+Requires Redis 7+ or Valkey 7.2+. On Redis 6.2, use `redis.eval` directly
+with your own SHA caching. The library does not automatically fall back to
+`EVALSHA` because that would require maintaining both a library function
+and a plain Lua script for each operation.

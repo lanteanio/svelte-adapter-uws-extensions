@@ -6,7 +6,8 @@
 
 `createShardedBus` (`svelte-adapter-uws-extensions/redis/sharded-pubsub`) is the SPUBLISH/SSUBSCRIBE variant: per-topic channels, dynamic subscription via `follow(topic)` / `unfollow(topic)`, no wildcards. In Redis Cluster, messages stay on the shard that owns each channel rather than fanning out to every node. Pass the adapter's subscription context to the sharded bus hooks so they follow the original wire topic after a prefix gate rewrite.
 
-**Requires Redis 7+.** `activate()` runs `INFO server` and throws on older servers; use `createPubSubBus` for Redis 6 / older Valkey.
+**Requires Redis 7+ or Valkey 7.2+.** `activate()` runs `INFO server` and
+throws on older servers. Use `createPubSubBus` on Redis 6.2.
 
 > **Authorization:** same as the unsharded bus - the sharded variant is a delivery optimization, not an access gate. Gate `follow(topic)` calls and publishes in your handler. See [Authorize every extension call](../operations/authorization.md).
 
@@ -95,7 +96,7 @@ Options are the unsharded bus's: compression defaults off, `{ compress: true }` 
 
 | | `createPubSubBus` | `createShardedBus` |
 |---|---|---|
-| Redis version | any | 7+ |
+| Supported servers | Redis 6.2+ or Valkey 7.2+ | Redis 7+ or Valkey 7.2+ |
 | Topology | standalone or cluster | meaningful only in cluster |
 | Channel model | one shared channel | per-topic (or per shard) |
 | Subscription | every instance auto-subscribes | dynamic via `follow` / `hooks` |
