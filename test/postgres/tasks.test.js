@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { createTaskRunner, TaskInFlightError, UnknownTaskError } from '../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../src/postgres/idempotency.js';
+import { createCircuitBreaker, withBreaker } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -1119,6 +1120,78 @@ describe('postgres tasks sweep failure report', () => {
 	afterEach(() => {
 		resetRuntimeEnv();
 		vi.restoreAllMocks();
+	});
+
+	it.each([
+		['dispatch', 1000, 'query'], ['recovery', 2000, 'query'], ['cleanup', 3000, 'connect']
+	])('keeps late %s sweep results from settling a newer breaker probe', async (sweep, interval, method) => {
+		const client = mockPgClient();
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeTimeout: 20 });
+		const runner = createTaskRunner(client, { breaker, dispatchInterval: 1000, recoveryInterval: 2000, cleanupInterval: 3000 });
+		runner.register('local', async () => null);
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await runner.ready();
+			const original = client[method].bind(client);
+			const operation = vi.spyOn(client, method);
+			for (const fail of [false, true]) {
+				const started = Promise.withResolvers(), held = Promise.withResolvers(), reply = Promise.withResolvers();
+				operation.mockImplementationOnce(async (...args) => {
+					started.resolve();
+					await held.promise;
+					return original(...args);
+				});
+				const tick = ticks.get(interval)();
+				await started.promise;
+				breaker.failure();
+				ticks.get(10)();
+				const probe = withBreaker(breaker, () => reply.promise);
+				if (fail) held.reject(new Error('late failure'));
+				else held.resolve();
+				await tick;
+				expect(breaker.state).toBe('probing');
+				if (fail) {
+					expect(runner.sweepFailures()[sweep]).toBeDefined();
+					reply.resolve(42);
+					await expect(probe).resolves.toBe(42);
+					expect(breaker.state).toBe('healthy');
+				} else {
+					reply.reject(new Error('still down'));
+					await expect(probe).rejects.toThrow('still down');
+					expect(breaker.state).toBe('broken');
+					breaker.reset();
+				}
+			}
+		} finally { runner.destroy(); breaker.destroy(); }
+	});
+
+	it('returns dispatch claims instead of starting handlers under another probe window', async () => {
+		const client = mockPgClient();
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeConcurrency: 2 });
+		const runner = createTaskRunner(client, { breaker, dispatchInterval: 1000, recoveryInterval: 0, cleanupInterval: 0 });
+		const handler = vi.fn(), reply = Promise.withResolvers();
+		runner.register('local', handler);
+		try {
+			const id = await runner.enqueue('local');
+			const query = client.query.bind(client);
+			let probe;
+			vi.spyOn(client, 'query').mockImplementation(async (...args) => {
+				const result = await query(...args);
+				if (args[0]?.name === 'tasks_claim_reg_svti_tasks') {
+					breaker.failure();
+					ticks.get(10)();
+					probe = withBreaker(breaker, () => reply.promise);
+				}
+				return result;
+			});
+			await ticks.get(1000)();
+			expect(breaker.state).toBe('probing');
+			expect(handler).not.toHaveBeenCalled();
+			expect(client._getTaskRows().get(id)).toMatchObject({ status: 'pending', attempts: 0 });
+			reply.resolve(42);
+			await expect(probe).resolves.toBe(42);
+			expect(breaker.state).toBe('healthy');
+		} finally { reply.resolve(); runner.destroy(); breaker.destroy(); }
 	});
 
 	// A table managed with autoMigrate: false that lacks a column this release

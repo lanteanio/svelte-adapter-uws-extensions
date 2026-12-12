@@ -71,6 +71,7 @@ import { createWorkerPool } from './_tasks-worker-pool.js';
 import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -489,9 +490,7 @@ export function createTaskRunner(client, options = {}) {
 		return handlers.get(name)?.labels ?? { name };
 	}
 	let recoveryTimer = null;
-	let recoveryRunning = false;
 	let dispatchTimer = null;
-	let dispatchRunning = false;
 	let destroyed = false;
 	const destroyController = new AbortController();
 
@@ -935,18 +934,21 @@ export function createTaskRunner(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP, { error: err, attributes: { sweep } });
 	}
 
-	async function claimWithCapacity(method, limit) {
-		if (destroyed) return;
+	async function claimWithCapacity(method, limit, admission) {
+		const current = () => !destroyed && (!b || admittedBreaker(b, admission) !== undefined);
+		if (!current()) return;
 		const dispatch = method === 'claimPending';
 		async function claimRows(count, eligible) {
-			if (destroyed) return;
+			if (!current()) return;
 			const claim = { started: monotonicNow(), status: dispatch ? 'pending' : 'running' };
 			const rows = await sql[method](count, eligible, destroyController.signal);
-			if (!destroyed) b?.success();
+			if (!destroyed) admittedBreaker(b, admission)?.success();
 			if (onStateChange) for (const row of rows) fireClaimChange(row, claim.status, 'running');
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i];
-				if (destroyed) {
+				// Launching a handler would take a fresh admission. If the
+				// sweep lost its own, leave these rows for a live sweep.
+				if (!current()) {
 					await returnClaims(rows.slice(i), claim.status);
 					return;
 				}
@@ -995,41 +997,34 @@ export function createTaskRunner(client, options = {}) {
 		}
 		delete failedSweeps[method === 'claimPending' ? 'dispatch' : 'recovery'];
 	}
-	async function recoveryTick() {
-		if (recoveryRunning || destroyed || handlers.size === 0) return;
-		if (b && !b.isHealthy) return;
-		recoveryRunning = true;
-		try {
-			await sql.ensureTable();
-			await claimWithCapacity('reclaimStuck', recoveryBatchSize);
-		} catch (err) {
-			pgFailure(b, err);
-			reportSweepFailure('recovery', err);
-		} finally {
-			recoveryRunning = false;
-		}
+	function claimSweep(sweep, method, limit) {
+		let running = false;
+		return async () => {
+			if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
+			running = true;
+			let admission;
+			try {
+				admission = guardBreaker(b);
+				await sql.ensureTable();
+				await claimWithCapacity(method, limit, admission);
+			} catch (error) {
+				if (admission) pgFailure(b, error, admission);
+				reportSweepFailure(sweep, error);
+			} finally {
+				running = false;
+			}
+		};
 	}
 
-	async function dispatchTick() {
-		if (dispatchRunning || destroyed || handlers.size === 0) return;
-		if (b && !b.isHealthy) return;
-		dispatchRunning = true;
-		try {
-			await sql.ensureTable();
-			await claimWithCapacity('claimPending', dispatchBatchSize);
-		} catch (err) {
-			pgFailure(b, err);
-			reportSweepFailure('dispatch', err);
-		} finally {
-			dispatchRunning = false;
-		}
-	}
-
+	// Cleanup passes are single-flight. Keep their admission through checkout,
+	// work and commit, just as a claim sweep does through its last query.
+	let cleanupAdmission;
 	const cleanup = scheduleCleanup({
 		client, table, kind: 'tasks', interval: cleanupInterval, metrics: m,
-		ready: sql.ensureTable, healthy: () => !destroyed && (!b || b.isHealthy),
-		success() { b?.success(); delete failedSweeps.cleanup; },
-		failure(error) { pgFailure(b, error); reportSweepFailure('cleanup', error); },
+		healthy: () => !destroyed && (!b || b.isHealthy),
+		ready() { cleanupAdmission = guardBreaker(b); return sql.ensureTable(); },
+		success() { admittedBreaker(b, cleanupAdmission)?.success(); delete failedSweeps.cleanup; },
+		failure(error) { pgFailure(b, error, cleanupAdmission); reportSweepFailure('cleanup', error); },
 		async work(budget) {
 			while (budget.available) {
 				const limit = budget.limit;
@@ -1063,11 +1058,11 @@ export function createTaskRunner(client, options = {}) {
 	if (autoMigrate) sql.schema.ready().catch(() => {});
 
 	if (recoveryInterval > 0) {
-		recoveryTimer = setIntervalTimer(recoveryTick, recoveryInterval);
+		recoveryTimer = setIntervalTimer(claimSweep('recovery', 'reclaimStuck', recoveryBatchSize), recoveryInterval);
 		if (recoveryTimer.unref) recoveryTimer.unref();
 	}
 	if (dispatchInterval > 0) {
-		dispatchTimer = setIntervalTimer(dispatchTick, dispatchInterval);
+		dispatchTimer = setIntervalTimer(claimSweep('dispatch', 'claimPending', dispatchBatchSize), dispatchInterval);
 		if (dispatchTimer.unref) dispatchTimer.unref();
 	}
 

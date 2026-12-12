@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
-import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { createCircuitBreaker, withBreaker } from '../../src/shared/breaker.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
@@ -203,6 +203,40 @@ describe('Postgres notification session lifecycle', () => {
 	it('rejects timer values that the native runtime cannot represent', () => {
 		expect(() => setup({ reconnectInterval: 2147483648 })).toThrow('2147483647');
 		expect(() => setup({ pollInterval: 2147483648 })).toThrow('2147483647');
+	});
+
+	it.each(['error', 'end'])('ignores a stale %s event from a connection whose breaker probe expired', async event => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10, probeTimeout: 20 });
+		const connect = deferred(), reply = deferred();
+		state.connect = () => connect.promise;
+		const { bridge, platform } = setup({ breaker, autoReconnect: false });
+		try {
+			breaker.failure();
+			await vi.advanceTimersByTimeAsync(10);
+			const failed = expect(bridge.activate(platform)).rejects.toThrow(/connection (lost|ended)/);
+			await tick();
+			await vi.advanceTimersByTimeAsync(30);
+			const fresh = withBreaker(breaker, () => reply.promise);
+			state.clients[0].emit(event, new Error('connection lost'));
+			await failed;
+			expect(breaker.state).toBe('probing');
+			reply.resolve(42);
+			await expect(fresh).resolves.toBe(42);
+			expect(breaker.state).toBe('healthy');
+		} finally { connect.resolve(); reply.resolve(); breaker.destroy(); }
+	});
+
+	it('counts an idle disconnect after a successful half-open connection', async () => {
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+		const { bridge, platform } = setup({ breaker, autoReconnect: false });
+		try {
+			breaker.failure();
+			await vi.advanceTimersByTimeAsync(10);
+			await bridge.activate(platform);
+			expect(breaker.state).toBe('healthy');
+			state.clients[0].emit('end');
+			expect(breaker.state).toBe('broken');
+		} finally { breaker.destroy(); }
 	});
 
 	it.each(['connect', 'listen'])('returns a half-open breaker probe when shutdown abandons %s', async (stage) => {

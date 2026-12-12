@@ -109,7 +109,7 @@ export interface TaskRunnerOptions {
 	 * - `null -> pending` (after `enqueue` inserts the row)
 	 * - `null -> running` (after `run` inserts the first attempt)
 	 * - `pending -> running` (dispatch sweep claims the row)
-	 * - `running -> pending` (shutdown returns an unstarted dispatch claim)
+	 * - `running -> pending` (runner returns an unstarted dispatch claim)
 	 * - `running -> running` (retry rearm or recovery increments `attempt`, returning an unstarted attempt decrements it)
 	 * - `running -> committed` (handler succeeded)
 	 * - `running -> failed` (handler errored past `retry.maxAttempts`)

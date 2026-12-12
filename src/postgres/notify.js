@@ -363,7 +363,11 @@ export function createNotifyBridge(client, options) {
 		gaps.cancel();
 		entry.failed = true;
 		entry.failureError = error;
-		b?.failure(error);
+		// During connect or polling, the socket event can beat the rejected
+		// promise. Only that step can settle its admission. Idle disconnects
+		// count as new failures while the breaker is healthy.
+		if (entry.cancelAdmission) admittedBreaker(b, entry.cancelAdmission)?.failure(error);
+		else if (b && b.isHealthy !== false) b.failure(error);
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_CONNECTION, { error, attributes: { channel } });
 		conn = null;
 		isLeader = false;
@@ -453,10 +457,10 @@ export function createNotifyBridge(client, options) {
 		const cancelAdmission = guardBreaker(b);
 		let entry = conn;
 		try {
-			if (!entry) {
-				entry = openEntry(epoch);
-				await waitEntry(entry, entry.client.connect());
-			}
+			const connecting = !entry;
+			entry ??= openEntry(epoch);
+			entry.cancelAdmission = cancelAdmission;
+			if (connecting) await waitEntry(entry, entry.client.connect());
 			if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 			if (!entry.confirmed) {
 				await confirmSession(entry);
@@ -501,6 +505,7 @@ export function createNotifyBridge(client, options) {
 		} finally {
 			// A shutdown has no backend verdict. Return a half-open probe lease;
 			// success/failure already invalidates this generation-bound cancellation.
+			if (entry?.cancelAdmission === cancelAdmission) entry.cancelAdmission = null;
 			cancelAdmission();
 		}
 	}
