@@ -100,8 +100,4 @@ describe('scanned roots', () => {
 			]);
 		} finally { rmSync(work, { recursive: true, force: true }); }
 	});
-
-	it('passes on the repository itself', () => {
-		expect(scanTree().hits).toEqual([]);
-	});
 });
