@@ -72,7 +72,7 @@ it('still reports actual query errors and recovers after successful admitted wor
 	const jobs = createJobQueue(client, { breaker, autoMigrate: false });
 	await settle();
 	pool.query.mockRejectedValueOnce(Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }));
-	await expect(jobs.enqueue('work', {})).rejects.toMatchObject({ code: 'ECONNRESET' });
+	await expect(jobs.enqueue('work', {})).rejects.toMatchObject({ code: 'CONNECTION_FAILED', cause: { code: 'ECONNRESET' } });
 	expect(breaker.failures).toBe(1);
 	await jobs.enqueue('work', {});
 	expect(breaker.failures).toBe(0);
