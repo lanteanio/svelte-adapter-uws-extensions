@@ -2893,6 +2893,7 @@ Uses the PostgreSQL baseline in the [supported subpath matrix](./docs/postgres-s
 Three guarantees:
 
 - **Caller-retry idempotency.** Pair the runner with the idempotency store via the `idempotency` option. For `run()`, repeating the same task name and `idempotencyKey` within the store TTL returns the cached result. `enqueue()` does not use this result cache.
+  If the cache write fails after commit, `run()` returns the committed result and reports `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`. The runner tries to save a receipt pointing to the committed row. While the slot is pending a retry gets `TaskInFlightError`. After the lease expires, a matching retry can recover the result from that receipt until `rowTtl` expires or the row is erased. With `forgetUserId`, a tenant-specific purge also clears the paired store's untenanted slots for that globally unique user. Use `forgetIdentity` for tenant-local ids.
 - **Worker-crash recovery.** Every attempt holds a fence UUID and a `fence_expires_at` timestamp. The conditional commit `UPDATE ... WHERE fence = $current_fence` is atomic, so a stuck attempt that comes back from the dead cannot overwrite a completed attempt's result. A periodic recovery sweep reclaims rows whose fence has expired and re-drives the handler on a live instance where that name is registered.
 - **External-service idempotency.** The `idempotencyKey` is forwarded to the handler, where you pass it on to Stripe / SendGrid / S3 so the side-effect target de-duplicates retries too.
 

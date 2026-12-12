@@ -48,6 +48,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	POSTGRES_NOTIFY_PAYLOAD_NEAR_LIMIT: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT',
 	POSTGRES_NOTIFY_PARSE: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE',
 	POSTGRES_TASKS_STATE_LISTENER: 'EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER',
+	POSTGRES_TASKS_RESULT_CACHE: 'EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE',
 	FORGET_JOB_EVICTED: 'EXTENSIONS-ERR-FORGET-JOB-EVICTED',
 	FORGET_JOB_MAINTENANCE: 'EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE',
 	CLOCK_SKEW_SAMPLE: 'EXTENSIONS-ERR-CLOCK-SKEW-SAMPLE',
@@ -365,6 +366,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'None for the dropped notification.',
 		nextAction: 'Make parse() return null for payloads it cannot handle instead of throwing, and fix the producer that emits the unexpected shape.',
 		sources: ['src/postgres/notify.js'], anchor: 'extensions-err-postgres-notify-parse'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE,
+		event: 'postgres.tasks.result-cache.failed', component: 'runtime.postgres.tasks', severity: 'warn',
+		problemPrefix: 'The task committed but its result cache write failed.',
+		cause: 'The result exceeded the cache limit, the lease expired or the cache was unavailable.',
+		consequence: 'The caller receives the committed result. Without a retained receipt, a later retry can run the task again.',
+		automaticRecovery: 'The runner attempts to record a pointer to the committed row until its retention period ends.',
+		nextAction: 'Check the cache result limit, acquire lease and backend health. Keep external effects idempotent.',
+		sources: ['src/postgres/tasks.js'], anchor: 'extensions-err-postgres-tasks-result-cache'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_STATE_LISTENER,

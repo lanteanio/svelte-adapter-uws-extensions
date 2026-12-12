@@ -612,9 +612,23 @@ export function mockPgClient(options = {}) {
 
 		// ----- Task runner dispatch (markers: `fence_expires_at`, `svti_tasks_id`)
 
+		if (sql.startsWith('INSERT INTO') && sql.includes('dedup_expires_at') && sql.includes("status = 'committed'")) {
+			const [scope, id, ttl] = values;
+			const row = taskRows.get(id);
+			const ts = now();
+			if (row?.status !== 'committed' || row.updated_at + ttl * 1000 <= ts || receiptRows.get(scope)?.dedup_expires_at > ts) {
+				return { rowCount: 0, rows: [] };
+			}
+			receiptRows.set(scope, {
+				id, input: 'null', identity_version: row.identity_version, tenant_id: row.tenant_id, user_id: row.user_id,
+				created_at: ts, dedup_expires_at: row.updated_at + ttl * 1000
+			});
+			return { rowCount: 1, rows: [] };
+		}
+
 		// Task INSERT (run path): row creation with fresh fence, status='running'
 		if (
-			sql.startsWith('INSERT INTO') &&
+			(sql.startsWith('INSERT INTO') || sql.startsWith('WITH prior_run AS')) &&
 			sql.includes('svti_tasks_id') &&
 			sql.includes('fence_expires_at') &&
 			sql.includes('svti_idempotency_key') &&
@@ -624,6 +638,15 @@ export function mockPgClient(options = {}) {
 			const ts = now();
 			// The identity stamp follows user_id, or the trace columns when present.
 			const traced = sql.includes('traceparent');
+			if (sql.startsWith('WITH prior_run AS')) {
+				const receipt = receiptRows.get(values.at(-1));
+				const row = receipt && taskRows.get(receipt.id);
+				if (receipt?.dedup_expires_at > ts && row?.status === 'committed' &&
+					row.user_id === values[7] && row.identity_version === values[traced ? 10 : 8] &&
+					row.tenant_id === values[traced ? 11 : 9]) {
+					return { rows: [{ result: row.result }], rowCount: 1 };
+				}
+			}
 			taskRows.set(values[0], {
 				id: values[0],
 				name: values[1],

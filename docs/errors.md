@@ -10,7 +10,7 @@ whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and a link to the relevant extension guide.
-- 96 diagnostic events. Each is one canonical line
+- 97 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
@@ -49,6 +49,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler) | `postgres.migrations.transaction-pooler` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.migrations event=postgres.migrations.transaction-pooler severity=warn] Postgres migrations are running over a connection that appears to use transaction pooling; session advisory locks and session timeouts are unsafe through a transaction pooler.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit) | `postgres.notify.payload-near-limit` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.payload-near-limit severity=warn] A Postgres NOTIFY payload is approaching the 8000-byte transport limit.` |
 | [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse) | `postgres.notify.parse.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.parse.failed severity=warn] The application-owned Postgres NOTIFY parser, or the publish of its result, threw.` |
+| [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache) | `postgres.tasks.result-cache.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but its result cache write failed.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener) | `postgres.tasks.state-listener.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.state-listener.failed severity=warn] The task state-change listener failed; task execution continues.` |
 | [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted) | `forget.job-evicted` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-evicted severity=error] The erasure job store dropped an exhausted job to record a new erasure.` |
 | [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance) | `forget.job-maintenance-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.forget-jobs event=forget.job-maintenance-failed severity=error] Erasure job metadata maintenance failed.` |
@@ -146,7 +147,7 @@ The adapter ships its own reference for its runtime at
 
 ## Emitted diagnostic event coverage
 
-The runtime emits 96 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
+The runtime emits 97 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
 The split is enforced by severity rather than by a list: an emitted event is exempt from the
 indexed reference only while every severity it is emitted at is informational, so promoting one
 to a warning or an error fails generation until it is indexed.
@@ -159,6 +160,7 @@ Indexed events:
 - `postgres.migrations.transaction-pooler` - [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler)
 - `postgres.notify.payload-near-limit` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit)
 - `postgres.notify.parse.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse)
+- `postgres.tasks.result-cache.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache)
 - `postgres.tasks.state-listener.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener)
 - `forget.job-evicted` - [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted)
 - `forget.job-maintenance-failed` - [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance)
@@ -499,6 +501,18 @@ the stable ID tag on the line):
 - **Next action:** Make parse() return null for payloads it cannot handle instead of throwing, and fix the producer that emits the unexpected shape.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-parse`
 - **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)
+
+<a id="extensions-err-postgres-tasks-result-cache"></a>
+## `EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE`
+
+- **Code/event:** `postgres.tasks.result-cache.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.result-cache.failed severity=warn] The task committed but its result cache write failed.`
+- **Cause:** The result exceeded the cache limit, the lease expired or the cache was unavailable.
+- **Consequence:** The caller receives the committed result. Without a retained receipt, a later retry can run the task again.
+- **Automatic recovery:** The runner attempts to record a pointer to the committed row until its retention period ends.
+- **Next action:** Check the cache result limit, acquire lease and backend health. Keep external effects idempotent.
+- **Runtime help:** `docs/errors.md#extensions-err-postgres-tasks-result-cache`
+- **Runtime sources:** [src/postgres/tasks.js](../src/postgres/tasks.js)
 
 <a id="extensions-err-postgres-tasks-state-listener"></a>
 ## `EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER`

@@ -177,9 +177,9 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		user_id: 'text', traceparent: 'text', tracestate: 'text', identity_version: 'integer', tenant_id: 'text'
 	};
 	const FENCE_KEY = (first) => `hashtextextended($${first}::regclass::oid::text || ':' || $${first + 1}::text, 0)`;
-	function insertStatement(name, columns, expressions, values, stamp, guarded = false) {
+	function insertStatement(name, columns, expressions, values, stamp, guarded = false, retry = false) {
 		const fenced = !guarded && stamp.version === 1 && stamp.userId !== null;
-		if (!fenced && !guarded) {
+		if (!fenced && !guarded && !retry) {
 			return { name: name + table, text: `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${expressions.join(', ')})`, values };
 		}
 		// INSERT ... SELECT infers no parameter types from the target columns,
@@ -201,7 +201,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	 * the first value could pass the cap and the second could fail inside the
 	 * storage breaker, misclassifying caller input as a transient DB failure.
 	 */
-	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext) {
+	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, retryScope) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '$8'];
 		const values = [taskId, name, encodedInput, idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
@@ -213,7 +213,55 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		columns.push('identity_version', 'tenant_id');
 		expressions.push('$' + (values.length + 1), '$' + (values.length + 2));
 		values.push(stamp.version, stamp.tenantId);
-		await client.query(insertStatement(traceContext != null ? 'tasks_insert_trace_' : 'tasks_insert_', columns, expressions, values, stamp));
+		if (!retryScope) {
+			await client.query(insertStatement(traceContext != null ? 'tasks_insert_trace_' : 'tasks_insert_', columns, expressions, values, stamp));
+			return null;
+		}
+		// Check the exceptional cache-write receipt in the insertion round trip.
+		// A receipt alone is never sufficient: verify the owner and fetch only
+		// the result of a still-retained, committed task.
+		const version = values.length - 1;
+		const tenant = values.length;
+		const insert = insertStatement(traceContext != null ? 'tasks_retry_trace_' : 'tasks_retry_', columns, expressions, values, stamp, false, true);
+		const scope = insert.values.push(retryScope);
+		const res = await client.query({
+			name: insert.name,
+			text: `WITH prior_run AS MATERIALIZED (
+			         SELECT t.result FROM ${receipts} r JOIN ${table} t USING (svti_tasks_id)
+			          WHERE r.scope = $${scope} AND r.dedup_expires_at > ${NOW_MS} AND t.status = 'committed'
+			            AND t.identity_version IS NOT DISTINCT FROM $${version}::integer
+			            AND t.tenant_id IS NOT DISTINCT FROM $${tenant}::text
+			            AND t.user_id IS NOT DISTINCT FROM $8::text
+			       ), started AS (
+			         ${insert.text} WHERE NOT EXISTS (SELECT 1 FROM prior_run)
+			       ) SELECT result FROM prior_run`,
+			values: insert.values
+		});
+		return res.rows[0] ?? null;
+	}
+
+	// Record only a pointer, never another copy of a potentially large result.
+	// The separate lock statement ensures that a concurrent purge either sees
+	// this receipt or removes its source row before the INSERT takes a snapshot.
+	async function rememberRun(scope, taskId, stamp) {
+		return withTransaction(client, async tx => {
+			if (stamp.userId !== null) {
+				await tx.query(`SELECT pg_advisory_xact_lock_shared(${FENCE_KEY(1)})`, [table, JSON.stringify([stamp.tenantId, stamp.userId])]);
+			}
+			return tx.query({
+				name: 'tasks_remember_' + table,
+				text: `INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
+				       SELECT $1, svti_tasks_id, 'null', identity_version, tenant_id, user_id, ${NOW_MS},
+				              floor(extract(epoch FROM updated_at) * 1000)::bigint + $3::bigint * 1000
+				         FROM ${table} WHERE svti_tasks_id = $2 AND status = 'committed'
+				          AND updated_at > now() - ($3::bigint * interval '1 second')
+				       ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id,
+				          identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id,
+				          user_id = EXCLUDED.user_id, created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
+				        WHERE r.dedup_expires_at <= EXCLUDED.created_at`,
+				values: [scope, taskId, rowTtl]
+			});
+		}, { isolation: 'read committed' });
 	}
 
 	async function rearmAttempt(taskId, priorFence, nextFence, attempt) {
@@ -750,7 +798,14 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// runner stamped belong to one tenant's user and are erased only through
 	// their exact identity.
 	async function deleteByUser(userId) {
-		const res = await client.query({
+		return withTransaction(client, async tx => {
+			await tx.query(`SELECT pg_advisory_xact_lock(${FENCE_KEY(1)})`, [table, JSON.stringify([null, userId])]);
+			return deleteUserRows(tx, userId);
+		}, { isolation: 'read committed' });
+	}
+
+	async function deleteUserRows(tx, userId) {
+		const res = await tx.query({
 			name: 'tasks_delete_user_' + table,
 			text: `WITH receipts AS (
 			         DELETE FROM ${receipts} WHERE user_id = $1 AND identity_version IS NULL RETURNING 1
@@ -809,6 +864,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		ensureTable,
 		schema,
 		insertAttempt,
+		rememberRun,
 		rearmAttempt,
 		heartbeatFence,
 		commitRow,

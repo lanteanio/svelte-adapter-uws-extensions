@@ -6,6 +6,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createPgClient, migrate, postgresMigrations } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
+import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
 import { createTaskSql } from '../../../src/postgres/_tasks-sql.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
@@ -43,6 +44,27 @@ afterAll(async () => {
 });
 
 describe('postgres tasks tenant-qualified identity (integration)', () => {
+	it('recovers a committed result after the pending lease and erases both task identity modes', async () => {
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 16 });
+		runners.push(idempotency);
+		const r = runner({ idempotency });
+		let calls = 0;
+		r.register('big', async () => ({ value: 'x'.repeat(64), calls: ++calls }));
+		const args = { input: owner('acme', '7'), idempotencyKey: 'identity-large' };
+		const first = await r.run('big', args);
+		await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 minute' WHERE svti_idempotency_key = 'task:big:identity-large'");
+		expect(await r.run('big', args)).toEqual(first);
+		expect(calls).toBe(1);
+		const forget = createForgetStore({ tasks: r, idempotency });
+		expect(await forget.purgeUser('acme', '7')).toEqual({ tasks: 2, idempotency: 1 });
+
+		const legacy = runner({ idempotency, forgetIdentity: undefined, forgetUserId: input => input.userId });
+		legacy.register('export', async () => 'private');
+		await legacy.run('export', { input: { userId: '7' }, idempotencyKey: 'identity-legacy' });
+		await createForgetStore({ tasks: legacy, idempotency }).purgeUser('acme', '7');
+		expect((await client.query("SELECT user_id FROM svti_idempotency WHERE user_id = '7'")).rows).toEqual([]);
+	});
+
 	it('erases one identity and keeps equal user ids in other tenants, the null tenant and unicode ids', async () => {
 		const r = runner();
 		const unicode = 'Zo' + String.fromCharCode(0xeb);

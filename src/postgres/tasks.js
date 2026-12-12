@@ -648,7 +648,7 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, initialLeaseStarted, stamp = UNSTAMPED) {
+	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, initialLeaseStarted, stamp = UNSTAMPED, retryScope) {
 		try {
 			const reg = handlers.get(name);
 			if (!reg) throw new UnknownTaskError(name);
@@ -662,12 +662,13 @@ export function createTaskRunner(client, options = {}) {
 				let handlerError;
 				let firedTransitionThisIter = null; // 'insert' | 'rearm' | null
 				let rearmLost = false;
+				let priorRun;
 				let leaseStarted = attempt === startingAttempt && initialLeaseStarted !== undefined ? initialLeaseStarted : monotonicNow();
 				await withBreaker(b, async () => {
 					if (fence === null || fence === undefined) {
 						// Entry path from run(): row does not exist yet.
 						fence = randomUuid();
-						await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
+						priorRun = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
 							traceContext = currentTraceContext;
 							return sql.insertAttempt(
 								taskId,
@@ -677,9 +678,11 @@ export function createTaskRunner(client, options = {}) {
 								fence,
 								requestId,
 								stamp,
-								traceContext
+								traceContext,
+								retryScope
 							);
 						});
+						if (priorRun) return;
 						firedTransitionThisIter = 'insert';
 					} else if (attempt > startingAttempt) {
 						// Retry within the loop: rotate the fence and rearm the existing
@@ -705,6 +708,7 @@ export function createTaskRunner(client, options = {}) {
 					}
 				});
 
+				if (priorRun) return priorRun.result;
 				if (rearmLost) {
 					// The fence was taken over before this retry could rearm; the
 					// successor owns the row. Report its canonical outcome instead of
@@ -1165,8 +1169,12 @@ export function createTaskRunner(client, options = {}) {
 					: await idempotency.acquire(cacheKey);
 				if (slot.acquired) {
 					let result;
+					const taskId = randomUuid();
+					// enqueueOnce scopes are JSON triples. A run receipt must never
+					// turn an independent enqueue into a duplicate.
+					const retryScope = JSON.stringify([name, idempotencyKey]);
 					try {
-						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp);
+						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId, retryScope);
 					} catch (err) {
 						try {
 							await slot.abort();
@@ -1177,7 +1185,18 @@ export function createTaskRunner(client, options = {}) {
 					}
 					// The task has already durably committed; never abort the slot if
 					// caching the result fails, or a retry would re-run side effects.
-					await slot.commit(result);
+					try {
+						await slot.commit(result);
+					} catch {
+						// A rejected cache write must not tell the caller to repeat
+						// committed work. Keep a database fallback across slot expiry.
+						let recorded = false;
+						try {
+							const write = await withBreaker(b, () => sql.rememberRun(retryScope, taskId, stamp));
+							recorded = write.rowCount > 0;
+						} catch { /* The durable result remains the caller's answer. */ }
+						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: { recorded } });
+					}
 					return result;
 				}
 				if (slot.pending) {
@@ -1437,13 +1456,18 @@ export function createTaskRunner(client, options = {}) {
 				return removed;
 			}
 			await sql.ensureTable();
-			return withBreaker(b, () => sql.deleteByUser(userId));
+			const removed = await withBreaker(b, () => sql.deleteByUser(userId));
+			// A raw user id is global. The composed store's tenant-specific
+			// purge cannot reach slots written without a tenant.
+			if (tenantId != null && idempotency?.purgeUser) await idempotency.purgeUser(null, userId);
+			return removed;
 		},
 
 		async takeover(taskId) {
 			if (typeof taskId !== 'string' || taskId.length === 0) {
 				throw new Error('postgres tasks: taskId must be a non-empty string');
 			}
+			if (!UUID_PATTERN.test(taskId)) return false;
 			await sql.ensureTable();
 			const expiredFence = await withBreaker(b, () => sql.expireFence(taskId));
 			if (!expiredFence) return false;
@@ -1481,8 +1505,7 @@ export function createTaskRunner(client, options = {}) {
 		}
 	};
 
-	function runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp) {
-		const taskId = randomUuid();
+	function runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId = randomUuid(), retryScope) {
 		// Foreground caller: must report the CANONICAL outcome (and the idempotency
 		// store caches whatever this returns), so poll the durable row on a lost
 		// fence rather than surfacing the stale local attempt.
@@ -1492,7 +1515,7 @@ export function createTaskRunner(client, options = {}) {
 			// Worker queues retain the bounded JSON snapshot that was persisted,
 			// not a caller-owned object that may grow or change while waiting.
 			const workerInput = pool ? JSON.parse(encodedInput) : input;
-			return runRegisteredTask(name, workerInput, idempotencyKey, taskId, 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp);
+			return runRegisteredTask(name, workerInput, idempotencyKey, taskId, 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp, retryScope);
 		} catch (error) { permit?.release(); throw error; }
 	}
 }

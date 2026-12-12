@@ -8,12 +8,13 @@ import { createTaskRunner, TaskInFlightError } from '../../src/postgres/tasks.js
 import { createTaskSql } from '../../src/postgres/_tasks-sql.js';
 import {
 	createIdempotencyStore,
-	IdempotencyResultTooLargeError,
 	IdempotencyLeaseLostError
 } from '../../src/postgres/idempotency.js';
 import { createForgetStore } from '../../src/shared/forget-store.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
+import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 
 const TRACE_A = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
 const TRACE_B = '00-fedcba9876543210fedcba9876543210-fedcba9876543210-00';
@@ -135,6 +136,30 @@ describe('postgres tasks paired idempotency erasure', () => {
 		expect(client._getIdemRows().size).toBe(0);
 	});
 
+	it('erases globally keyed task results through a tenant-specific purge and keeps other tenant caches', async () => {
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0 });
+		const tasks = createTaskRunner(client, { ...quiet, idempotency, forgetUserId: input => input.userId });
+		cleaners.push(() => tasks.destroy(), () => idempotency.destroy());
+		tasks.register('export', async () => 'private');
+		await tasks.run('export', { input: { userId: 'user-7' }, idempotencyKey: 'exp-1' });
+		const other = await idempotency.acquire('other', undefined, { user: 'user-7', tenant: 'beta' });
+		await other.commit('other');
+		const forget = createForgetStore({ tasks, idempotency });
+		await expect(forget.purgeUser('acme', 'user-7')).resolves.toMatchObject({ tasks: 1 });
+		expect(client._getTaskRows().size).toBe(0);
+		expect([...client._getIdemRows().keys()]).toEqual(['other']);
+	});
+
+	it('refuses impossible takeover IDs before querying or touching the breaker', async () => {
+		const client = mockPgClient();
+		const tasks = createTaskRunner(client, quiet);
+		cleaners.push(() => tasks.destroy());
+		const query = vi.spyOn(client, 'query');
+		expect(await tasks.takeover('bad UUID')).toBe(false);
+		expect(query).not.toHaveBeenCalled();
+	});
+
 	it('invokes idempotency.acquire with only cacheKey when forgetIdentity returns null', async () => {
 		const client = mockPgClient();
 		const acquireArgs = [];
@@ -169,6 +194,10 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 	});
 
 	it('does not abort the idempotency slot when slot.commit throws IdempotencyResultTooLargeError after durable commit', async () => {
+		let now = 100000;
+		setRuntimeEnv({ clock: { wallEpoch: () => now } });
+		const cap = captureRegistered();
+		cleaners.push(resetRuntimeEnv, cap.stop);
 		const client = mockPgClient();
 		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 16 });
 		const abortCalls = [];
@@ -196,7 +225,10 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		});
 
 		await expect(runner.run('big', { input: null, idempotencyKey: 'k-big' }))
-			.rejects.toBeInstanceOf(IdempotencyResultTooLargeError);
+			.resolves.toEqual({ payload: 'x'.repeat(64) });
+		expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE]);
+		expect(cap.records[0].attributes.recorded).toBe(true);
+		expect(JSON.stringify(cap.records)).not.toContain('k-big');
 
 		// Durable task row committed and idempotency slot was NOT aborted.
 		expect(executions).toBe(1);
@@ -208,6 +240,14 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		await expect(runner.run('big', { input: null, idempotencyKey: 'k-big' }))
 			.rejects.toBeInstanceOf(TaskInFlightError);
 		expect(executions).toBe(1);
+
+		now += 61000;
+		const restarted = createTaskRunner(client, { ...quiet, idempotency });
+		cleaners.push(() => restarted.destroy());
+		restarted.register('big', async () => { executions++; return 'duplicate'; });
+		expect(await restarted.run('big', { input: null, idempotencyKey: 'k-big' })).toEqual({ payload: 'x'.repeat(64) });
+		expect(executions).toBe(1);
+		expect(client._getTaskRows().size).toBe(1);
 	});
 
 	it('does not abort the idempotency slot when slot.commit throws IdempotencyLeaseLostError after durable commit', async () => {
@@ -228,7 +268,7 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		runner.register('work', async () => ({ done: true }));
 
 		await expect(runner.run('work', { input: null, idempotencyKey: 'k-lost' }))
-			.rejects.toBeInstanceOf(IdempotencyLeaseLostError);
+			.resolves.toEqual({ done: true });
 		expect(abort).not.toHaveBeenCalled();
 		expect([...client._getTaskRows().values()][0].status).toBe('committed');
 	});
