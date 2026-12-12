@@ -178,22 +178,28 @@ return 1
 
 	describe('heartbeat (value-matched PEXPIRE)', () => {
 		it('refreshes the PTTL while the lock is held, allowing fn to outlive defaultTtlMs', async () => {
-			// defaultTtlMs is intentionally short; heartbeat at 1/3 keeps refreshing.
+			// A single Docker round trip can exceed 400 ms on a busy host.
+			// Require the same owner to survive two full lease periods.
+			const ttl = 2000;
 			const lock = createDistributedLock(client, {
-				defaultTtlMs: 400,
-				heartbeatMs: 80
+				defaultTtlMs: ttl,
+				heartbeatMs: 200
 			});
 			let observed = false;
 			await lock.withLock('long-running', async () => {
+				const key = client.key('lock:long-running');
+				const owner = await client.redis.get(key);
+				expect(owner).not.toBeNull();
 				// Hold past the original TTL window, measured on Redis's OWN
 				// clock (TIME) where the PEXPIRE decays, so the window really
 				// elapsed despite host/VM clock drift. If the heartbeat were
 				// not refreshing PEXPIRE, the key would have elapsed and our
 				// release script's compare-and-delete would no-op.
-				await waitRedisMs(client, 900);
-				const pttl = await client.redis.pttl(client.key('lock:long-running'));
+				await waitRedisMs(client, 2 * ttl);
+				expect(await client.redis.get(key)).toBe(owner);
+				const pttl = await client.redis.pttl(key);
 				expect(pttl).toBeGreaterThan(0);
-				expect(pttl).toBeLessThanOrEqual(400);
+				expect(pttl).toBeLessThanOrEqual(ttl);
 				observed = true;
 			});
 			expect(observed).toBe(true);
