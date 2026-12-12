@@ -105,6 +105,26 @@ describe('durable identity revocation', () => {
 		expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
 	});
 
+	it('keeps the worker slot until shutdown releases a failed delivery whose last socket is gone', async () => {
+		const n = randomUUID(), release = vi.fn(() => { throw Error('busy'); });
+		const a = worker('a', n), b = worker('b', n, { releaseHeld: release });
+		await Promise.all([a.ready(), b.ready()]);
+		const ws = socket('person');
+		ws.end.mockImplementation(code => b.hooks.close(ws, { code }));
+		expect(b.hooks.open(ws)).toBe(true);
+		await a.revoke('person');
+		await expect(b.ready()).rejects.toMatchObject({ code: 'release_failed' });
+		await expect(b.destroy()).rejects.toMatchObject({ code: 'release_failed' });
+		const [, readers] = redisKeys(a.client, n);
+		expect(await a.client.redis.zcard(readers)).toBe(2);
+		expect((await a.client.redis.zrange(readers, 0, 0, 'WITHSCORES'))[1]).toBe('0');
+		release.mockImplementation(() => {});
+		await b.destroy();
+		expect(await a.client.redis.zcard(readers)).toBe(1);
+		expect(release.mock.calls).toEqual([['person'], ['person'], ['person']]);
+		expect(ws.end).toHaveBeenCalledExactlyOnceWith(4403, 'session_revoked');
+	});
+
 	it('keeps closing later identities across pages while an earlier close is retried', async () => {
 		const n = randomUUID(), a = worker('a', n), b = worker('b', n);
 		await Promise.all([a.ready(), b.ready()]);

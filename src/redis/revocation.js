@@ -207,6 +207,10 @@ export function createRevocation(client, options) {
 		}
 		if (failed) throw new RevocationError('close_failed');
 	}
+	function applyDelivery(id, reason, raw) {
+		if (reason) apply(id, reason, undefined, raw);
+		else release(id, raw);
+	}
 	async function read() {
 		const epoch = transportEpoch;
 		if (!registered) {
@@ -234,8 +238,7 @@ export function createRevocation(client, options) {
 		let retrying = retries.size > 0;
 		function deliver(sequence, id, reason, raw) {
 			try {
-				if (reason) apply(id, reason, undefined, raw);
-				else release(id, raw);
+				applyDelivery(id, reason, raw);
 				retries.delete(sequence);
 			} catch (error) {
 				admitted = false;
@@ -356,6 +359,12 @@ export function createRevocation(client, options) {
 			client.redis.removeListener?.('reconnecting', offline);
 			await flight?.catch(() => {});
 			revokeTracked();
+			// A synchronous close may have removed the last row before its
+			// hold was released. Preserve the cursor if shutdown cannot finish.
+			for (const [sequence, { id, reason, raw }] of retries) {
+				applyDelivery(id, reason, raw);
+				retries.delete(sequence);
+			}
 			if (attemptedRegistration) {
 				try { await command('retire'); } catch (error) { if (error.code !== 'worker_replaced') throw error; }
 			}
@@ -363,7 +372,6 @@ export function createRevocation(client, options) {
 			rows.clear();
 			currentRegistry = undefined;
 			recent.clear();
-			retries.clear();
 			destroyed = true;
 		}
 	};

@@ -56,7 +56,10 @@ A receiving worker retries a failed close or hold release on its next poll. Late
 can still close their own sockets, even across stream pages. Redis keeps the
 worker's acknowledgement behind the first failed command so that a replacement
 worker can recover it. Authenticated opens stay blocked on that worker while
-cleanup fails. Call `ready()` to surface an outstanding failure.
+cleanup fails. Call `ready()` to surface an outstanding failure. Shutdown retries failed
+deliveries before retiring the worker slot. If cleanup still fails, `destroy()`
+rejects and retains the slot. Retry `destroy()` after resolving the failure or
+recover with a replacement using the same `workerId`.
 
 To release presence holds, pass a synchronous `releaseHeld(identity)` that releases matching holds in this worker's rooms. Call the registry close hook after presence has processed close. Set `holdWindowMs` at least as long as the longest local hold and provide `heldIdentities()` when holds may survive restart or predate the hook. This callback enumerates locally held raw identities within `maxTracked`. Redis sees only namespace-scoped HMACs. Both callbacks must tolerate repeated delivery.
 
