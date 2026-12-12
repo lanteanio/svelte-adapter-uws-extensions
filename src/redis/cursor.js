@@ -551,6 +551,7 @@ export function createCursor(client, options = {}) {
 
 	/** @type {Set<string>} */
 	const activeTopics = new Set();
+	const pendingReads = new Map();
 
 	function evictEntries(rows) {
 		if (!rows.length) return;
@@ -680,6 +681,7 @@ export function createCursor(client, options = {}) {
 		topics, instanceId, cursorTtl, snapshotIntervalMs, inputDropped,
 		revalidate: (topicList) => redisIo.validateRoster(topicList),
 		removeMissing: (topic, key, platform) => {
+			pendingReads.delete(topic);
 			const pending = topicFlush.get(topic);
 			pending?.order.delete(pending.inboundDirty.get(key));
 			pending?.inboundDirty.delete(key);
@@ -727,6 +729,9 @@ export function createCursor(client, options = {}) {
 
 	function onPeerMessage(parsed, platform) {
 		if (parsed.event === EVENTS.REMOVE && typeof parsed.payload?.key === 'string') {
+			// A list or snapshot started after this withdrawal must not join
+			// a hash read issued before it, even on an observer-only worker.
+			pendingReads.delete(parsed.topic);
 			const field = parsed.payload.key;
 			const erased = typeof parsed.eraseId === 'string';
 			if ((erased || Number.isSafeInteger(parsed.activation)) && !erasureApplies(parsed.topic, field, parsed.activation)) return;
@@ -796,6 +801,7 @@ export function createCursor(client, options = {}) {
 			return entry?.removing ? undefined : entry?.activation;
 		},
 		mergeRoster: roster.merge,
+		invalidateRead: topic => pendingReads.delete(topic),
 		invalidateConfirmations: roster.invalidateConfirmations,
 		restoreLocal(platform, snapshots) {
 			for (const [topic, entries] of topics) for (const [key, entry] of entries) {
@@ -1123,8 +1129,6 @@ export function createCursor(client, options = {}) {
 		if (state.topics.size === 0 && state.member.size === 0 && !subViewport.has(state.key)) wsState.delete(ws);
 	}
 
-	const pendingReads = new Map();
-
 	/**
 	 * Read a topic's persisted cursor hash as stored, through the breaker.
 	 * Rethrows the breaker's open-circuit throw and any Redis rejection.
@@ -1134,7 +1138,9 @@ export function createCursor(client, options = {}) {
 	function readPersisted(topic) {
 		let pending = pendingReads.get(topic);
 		if (!pending) {
-			pending = read(topic).finally(() => pendingReads.delete(topic));
+			pending = read(topic).finally(() => {
+				if (pendingReads.get(topic) === pending) pendingReads.delete(topic);
+			});
 			pendingReads.set(topic, pending);
 		}
 		return pending;
@@ -1841,6 +1847,7 @@ export function createCursor(client, options = {}) {
 				throw err;
 			} finally {
 				clearing--;
+				pendingReads.clear();
 			}
 
 			for (const [, topicMap] of topics) {
@@ -1867,6 +1874,7 @@ export function createCursor(client, options = {}) {
 
 		destroy() {
 			dispose();
+			pendingReads.clear();
 			for (const [, topicMap] of topics) {
 				for (const [, entry] of topicMap) {
 					if (entry.timer) clearTimer(entry.timer);

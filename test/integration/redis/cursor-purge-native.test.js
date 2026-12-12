@@ -85,6 +85,54 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	expect(await localClient.redis.get(erasureStateKey(localClient.key('cursor:{' + topic + '}')))).toBe('1');
 });
 
+it('does not share a pre-erasure read after a peer withdrawal', async () => {
+	const keyPrefix = 'cursor-read:' + randomUUID() + ':';
+	const originClient = createBackendClient({ keyPrefix }), peerClient = createBackendClient({ keyPrefix });
+	clients.push(originClient, peerClient);
+	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+	const origin = createCursor(originClient, options), peer = createCursor(peerClient, options);
+	trackers.push(origin, peer);
+	const mover = mockWs({ id: 'alice' }), observer = mockWs({ id: 'other' });
+	const local = mockPlatform(), remote = mockPlatform();
+	await origin.attach(mover, 'room', local);
+	await peer.attach(observer, 'room', remote);
+	origin.update(mover, 'room', { x: 7 }, local);
+	await waitFor(async () => (await peer.list('room')).length === 1, 'persisted peer cursor');
+	const redis = peerClient.redis, hash = peerClient.key('cursor:{room}');
+	const get = redis.hgetall.bind(redis);
+	// Generation reads recheck the anchor after reading the stored positions.
+	const last = await storageKey(redis, hash) === hash ? 1 : 2;
+	const previous = Promise.withResolvers(), replacement = Promise.withResolvers();
+	let reads = 0, held = false;
+	redis.hgetall = async key => {
+		const rows = await get(key);
+		if (key === hash) {
+			reads++;
+			if (reads === last) { held = true; await previous.promise; }
+			else if (reads === last + 1) await replacement.promise;
+		}
+		return rows;
+	};
+	try {
+		const old = peer.list('room');
+		await waitFor(() => held, 'old hash reply');
+		expect(await origin.purgeUser(null, 'alice')).toBe(1);
+		await waitFor(() => remote.published.some(frame => frame.event === 'remove'), 'peer removal');
+		const fresh = peer.list('room');
+		previous.resolve();
+		await old;
+		const concurrent = peer.list('room');
+		replacement.resolve();
+		expect(await fresh).toEqual([]);
+		expect(await concurrent).toEqual([]);
+		expect(reads).toBe(last + 1);
+	} finally {
+		previous.resolve();
+		replacement.resolve();
+		redis.hgetall = get;
+	}
+});
+
 it('keeps peer movement withdrawn through erasure until a fresh join', async () => {
 	const topic = 'board', prefix = 'cursor-erase:' + randomUUID() + ':';
 	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };

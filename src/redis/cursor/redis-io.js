@@ -66,7 +66,7 @@ const SWEEP_ROWS = "if redis.call('HGET', KEYS[1], '\\0cursor.active') then retu
  *   channel: string, instanceId: string, b: any, validator: any,
  *   cursorTtl: number, snapshotIntervalMs: number, activeTopics: Set<string>, mergeRoster: Function, restoreLocal: Function, watchedTopics: Function, recoverTopic: Function,
  *   onMessage: (parsed: any, platform: any) => void, queueRemove: Function, rememberErasure: Function, localEntry?: Function, invalidateConfirmations?: Function, activationOf?: Function, erasureApplies: Function,
- *   inUse: () => boolean, inputDropped?: (reason: string, stage: string) => void
+ *   inUse: () => boolean, invalidateRead?: (topic: string) => void, inputDropped?: (reason: string, stage: string) => void
  * }} deps
  */
 export function createRedisIo({
@@ -81,6 +81,7 @@ export function createRedisIo({
 	snapshotIntervalMs,
 	activeTopics,
 	mergeRoster,
+	invalidateRead,
 	invalidateConfirmations,
 	activationOf,
 	localEntry,
@@ -103,6 +104,7 @@ export function createRedisIo({
 		unconfirmedEchoes.delete(id);
 		clearTimer(pending.timer);
 		pending.delivered = delivered;
+		if (delivered) invalidateRead?.(pending.topic);
 		if (delivered && activePlatform && erasureApplies(pending.topic, pending.key, activation)) rememberErasure(pending.topic, pending.key, activation, activePlatform);
 	}
 
@@ -772,6 +774,7 @@ export function createRedisIo({
 				lane = generationKey(hash, removed);
 			}
 			if (typeof removed === 'string') throw new Error('Cursor generation changed during removal');
+			invalidateRead?.(topic);
 			b?.success();
 		} catch (err) {
 			inputDropped('redis_failure', 'remove');
@@ -930,6 +933,7 @@ export function createRedisIo({
 			hdelError = err;
 		}
 		hdelError ||= firstCommandError(results);
+		for (const [topic] of rows) invalidateRead?.(topic);
 		const publishError = await published;
 		const err = hdelError || publishError;
 		if (err) { inputDropped('redis_failure', 'remove'); b?.failure(err); }
