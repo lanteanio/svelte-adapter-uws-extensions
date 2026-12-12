@@ -11,7 +11,7 @@
 
 services:
   valkey-node-0:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -28,7 +28,7 @@ services:
       start_period: 2s
 
   valkey-node-1:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -45,7 +45,7 @@ services:
       start_period: 2s
 
   valkey-node-2:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -62,7 +62,7 @@ services:
       start_period: 2s
 
   valkey-node-3:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -79,7 +79,7 @@ services:
       start_period: 2s
 
   valkey-node-4:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -96,7 +96,7 @@ services:
       start_period: 2s
 
   valkey-node-5:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--port", "6379", "--cluster-enabled", "yes",
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
@@ -116,7 +116,7 @@ services:
   # `valkey-cli --cluster create` with --cluster-replicas 1 (3 masters + 3
   # replicas). --cluster-yes skips the interactive confirm.
   cluster-init:
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     depends_on:
       valkey-node-0:
         condition: service_healthy

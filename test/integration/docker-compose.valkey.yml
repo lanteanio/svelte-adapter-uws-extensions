@@ -2,7 +2,7 @@ services:
   valkey:
     # The matrix sets INTEGRATION_VALKEY_IMAGE to a pinned release and
     # INTEGRATION_SERVER_LINE to select the applicable feature tests.
-    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}
+    image: ${INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0}
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:${INTEGRATION_VALKEY_HOST_PORT:-26381}:6379"

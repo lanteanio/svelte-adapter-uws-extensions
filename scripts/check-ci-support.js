@@ -19,10 +19,11 @@ export const LANES = {
 
 export function nodeVersions(table, manifest) {
 	const floor = semver.minVersion(manifest.engines.node)?.major;
-	const newest = Math.max(...table.node.lines.map(line => line.major));
-	const versions = [];
-	for (let major = floor + floor % 2; major <= newest; major += 2) versions.push(major + '.x');
-	return versions;
+	const majors = new Set(table.node.lines.map(line => line.major));
+	const newest = Math.max(...majors);
+	// Include any additional supported releases recorded alongside the even lines.
+	for (let major = floor + floor % 2; major <= newest; major += 2) majors.add(major);
+	return [...majors].sort((a, b) => a - b).map(major => major + '.x');
 }
 
 export function unitMatrix(table, manifest) {
@@ -101,6 +102,12 @@ export function validateCoverage(table, manifest, unit, integration, nightly = t
 export function validateWorkflows(verify, integration) {
 	const errors = [];
 	for (const [name, workflow] of [['verify', verify], ['integration', integration]]) {
+		for (const event of ['push', 'pull_request']) {
+			const filters = workflow.on?.[event] ?? {};
+			if (['paths', 'paths-ignore', 'branches', 'branches-ignore', 'tags', 'tags-ignore'].some(key => Object.hasOwn(filters, key))) {
+				errors.push(name + ' cannot limit ' + event + ' coverage to selected paths or refs');
+			}
+		}
 		const producer = workflow.jobs?.support;
 		if (Object.hasOwn(producer ?? {}, 'if') || Object.hasOwn(producer ?? {}, 'continue-on-error')) errors.push(name + ' support producer must be required');
 		if (!producer?.steps?.some(step => step.id === 'matrix' && step.run === 'node scripts/check-ci-support.js --outputs' && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'))) errors.push(name + ' has no required support guard and matrix producer');

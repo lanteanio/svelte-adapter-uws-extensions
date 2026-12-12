@@ -13,7 +13,7 @@
 # needed for the authenticated cluster bus - test clients only talk to 6379).
 
 x-cluster-node: &cluster-node
-  image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541}
+  image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
   command: ["redis-server", "--port", "6379", "--cluster-enabled", "yes",
             "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "${INTEGRATION_REDIS_CLUSTER_NODE_TIMEOUT_MS:-5000}",
             "--appendonly", "no", "--save", "",
@@ -156,7 +156,7 @@ services:
   # replicas). Bootstrap over 6380 so even the Redis 6 CLI finds the bus
   # at its expected client-port + 10000. Host clients stay on plaintext 6379.
   cluster-init:
-    image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541}
+    image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
     user: "999"
     volumes:
       - cluster-certs:/certs:ro

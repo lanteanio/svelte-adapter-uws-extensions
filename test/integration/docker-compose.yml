@@ -6,7 +6,7 @@ services:
     # an upstream tag push cannot change the server under test; the tag beside
     # the digest names the exact release. Move a pin deliberately, in every
     # compose file at once, and rerun all tiers.
-    image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541}
+    image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:${INTEGRATION_REDIS_HOST_PORT:-26379}:6379"
@@ -20,7 +20,7 @@ services:
       start_period: 2s
 
   postgres:
-    image: ${INTEGRATION_POSTGRES_IMAGE:-postgres:16.15-alpine@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36}
+    image: ${INTEGRATION_POSTGRES_IMAGE:-postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
     command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
     environment:
       POSTGRES_USER: test

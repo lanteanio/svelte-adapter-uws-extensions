@@ -48,8 +48,18 @@ describe('supported CI combinations', () => {
 		expect(validateSupport(missing, pkg).some(error => error.includes('every supported even major'))).toBe(true);
 	});
 
+	it('runs declared odd Node lines in both unit and nightly integration jobs', () => {
+		const table = copy(support);
+		const major = table.node.lines.at(-1).major + 1;
+		table.node.lines.push({ major });
+		expect(unitMatrix(table, pkg).include.some(row => row.node === major + '.x')).toBe(true);
+		expect(integrationMatrix(table, pkg, true).include.some(row => row.node === major + '.x')).toBe(true);
+	});
+
 	it('refuses workflows that stop installing or running a generated combination', () => {
 		const mutate = fn => { const v = copy(verify), i = copy(integration); fn(v, i); expect(validateWorkflows(v, i).length).toBeGreaterThan(0); };
+		mutate(v => { v.on.push = { branches: ['release'] }; });
+		mutate((_, i) => { i.on.pull_request = { 'paths-ignore': ['src/**'] }; });
 		mutate(v => { v.jobs.suite.strategy.matrix = { node: ['22'] }; });
 		mutate((_v, i) => { delete i.on.schedule; });
 		mutate((_v, i) => { delete i.jobs.ntp.strategy.matrix; });
