@@ -8,22 +8,15 @@ Search this page with the exact stable ID, event, or beginning of the line you s
 Three kinds of failure are indexed here, each with its cause, what it means for traffic,
 whether anything recovers on its own, and what to do next:
 
-- 13 thrown errors. The Error message starts with the indexed prefix and ends with the
+- Thrown errors. The Error message starts with the indexed prefix and ends with the
   stable ID tag and a link to the relevant extension guide.
-- 98 diagnostic events. Each is one canonical line
+- Diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
   parses it and a sink installed through either package receives the record. The indexed prefix is
   that line up to and including the invariant part of the message.
-- 4 plain console lines, printed through the registry so each carries its stable ID tag
+- Plain console lines, printed through the registry so each carries its stable ID tag
   and the printed text cannot drift from the indexed prefix.
-
-The diagnostic inventory is derived at generation time by scanning `src/` for emitted events: a
-failure event cannot be added to the runtime without an entry here, because the generator fails
-the build until one exists, and an entry whose event nothing emits fails it too. Plain console
-output is held to the same rule from the other side: `scripts/check-console-index.js` walks every
-`console.warn` and `console.error` under `src/` and fails the build unless the line prints through
-this registry or carries a recorded reason an operator who read it needs nothing more.
 
 The adapter ships its own reference for its runtime at
 [svelte-adapter-uws docs/errors.md](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md).
@@ -145,122 +138,6 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-DIAGNOSTIC-RENDER-COLLAPSE](#extensions-err-diagnostic-render-collapse) | `observability.diagnostic.render-collapse` | `[extensions] diagnostic render failed: ` |
 | [EXTENSIONS-ERR-DIAGNOSTIC-CONSOLE-WRITE](#extensions-err-diagnostic-console-write) | `observability.diagnostic.console-write` | `[extensions] diagnostic rendered but the console refused it: ` |
 | [EXTENSIONS-ERR-DIAGNOSTIC-SINK-NOTICE](#extensions-err-diagnostic-sink-notice) | `observability.diagnostic.sink-notice` | `[extensions] operational sink failed and its failure notice could not be built: ` |
-
-## Emitted diagnostic event coverage
-
-The runtime emits 98 distinct diagnostic events. Every one of them is indexed above with a stable ID and full operator guidance.
-The split is enforced by severity rather than by a list: an emitted event is exempt from the
-indexed reference only while every severity it is emitted at is informational, so promoting one
-to a warning or an error fails generation until it is indexed.
-
-Indexed events:
-
-- `capability-cookie.metrics-instrument.failed` - [EXTENSIONS-ERR-CAPABILITY-COOKIE-METRICS](#extensions-err-capability-cookie-metrics)
-- `postgres.pool.idle-client.failed` - [EXTENSIONS-ERR-POSTGRES-POOL-IDLE-CLIENT](#extensions-err-postgres-pool-idle-client)
-- `postgres.transaction.client.failed` - [EXTENSIONS-ERR-POSTGRES-TRANSACTION-CLIENT](#extensions-err-postgres-transaction-client)
-- `postgres.migrations.transaction-pooler` - [EXTENSIONS-ERR-POSTGRES-MIGRATIONS-TRANSACTION-POOLER](#extensions-err-postgres-migrations-transaction-pooler)
-- `postgres.notify.payload-near-limit` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PAYLOAD-NEAR-LIMIT](#extensions-err-postgres-notify-payload-near-limit)
-- `postgres.notify.parse.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-PARSE](#extensions-err-postgres-notify-parse)
-- `postgres.tasks.result-cache.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-RESULT-CACHE](#extensions-err-postgres-tasks-result-cache)
-- `postgres.tasks.state-listener.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-STATE-LISTENER](#extensions-err-postgres-tasks-state-listener)
-- `forget.job-evicted` - [EXTENSIONS-ERR-FORGET-JOB-EVICTED](#extensions-err-forget-job-evicted)
-- `forget.job-maintenance-failed` - [EXTENSIONS-ERR-FORGET-JOB-MAINTENANCE](#extensions-err-forget-job-maintenance)
-- `redis.clock-skew.sample.failed` - [EXTENSIONS-ERR-CLOCK-SKEW-SAMPLE](#extensions-err-clock-skew-sample)
-- `redis.clock.sample.failed` - [EXTENSIONS-ERR-CLOCK-SAMPLE](#extensions-err-clock-sample)
-- `redis.clock.ntp-sample.failed` - [EXTENSIONS-ERR-CLOCK-NTP-SAMPLE](#extensions-err-clock-ntp-sample)
-- `redis.clock.leader-offset-read.failed` - [EXTENSIONS-ERR-CLOCK-LEADER-OFFSET](#extensions-err-clock-leader-offset)
-- `redis.cursor.input-dropped` - [EXTENSIONS-ERR-CURSOR-INPUT-DROPPED](#extensions-err-cursor-input-dropped)
-- `redis.replay.input-dropped` - [EXTENSIONS-ERR-REDIS-REPLAY-INPUT-DROPPED](#extensions-err-redis-replay-input-dropped)
-- `redis.replay-stream.input-dropped` - [EXTENSIONS-ERR-REDIS-REPLAY-STREAM-INPUT-DROPPED](#extensions-err-redis-replay-stream-input-dropped)
-- `redis.cursor.subscriber.failed` - [EXTENSIONS-ERR-CURSOR-SUBSCRIBER](#extensions-err-cursor-subscriber)
-- `redis.cursor.cleanup.failed` - [EXTENSIONS-ERR-CURSOR-CLEANUP](#extensions-err-cursor-cleanup)
-- `redis.cursor.flush.failed` - [EXTENSIONS-ERR-CURSOR-FLUSH](#extensions-err-cursor-flush)
-- `redis.groups.join-hook.failed` - [EXTENSIONS-ERR-GROUPS-JOIN-HOOK](#extensions-err-groups-join-hook)
-- `redis.groups.meta-initialize.failed` - [EXTENSIONS-ERR-GROUPS-META-INITIALIZE](#extensions-err-groups-meta-initialize)
-- `redis.groups.heartbeat.failed` - [EXTENSIONS-ERR-GROUPS-HEARTBEAT](#extensions-err-groups-heartbeat)
-- `redis.groups.subscriber.failed` - [EXTENSIONS-ERR-GROUPS-SUBSCRIBER](#extensions-err-groups-subscriber)
-- `redis.leader.tick.failed` - [EXTENSIONS-ERR-LEADER-TICK](#extensions-err-leader-tick)
-- `redis.leader.read-current.failed` - [EXTENSIONS-ERR-LEADER-READ-CURRENT](#extensions-err-leader-read-current)
-- `redis.leader.release.failed` - [EXTENSIONS-ERR-LEADER-RELEASE](#extensions-err-leader-release)
-- `redis.presence.heartbeat.publish-failed` - [EXTENSIONS-ERR-PRESENCE-HEARTBEAT-PUBLISH](#extensions-err-presence-heartbeat-publish)
-- `redis.presence.keyspace-subscriber.failed` - [EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBER](#extensions-err-presence-keyspace-subscriber)
-- `redis.presence.keyspace-subscribe.failed` - [EXTENSIONS-ERR-PRESENCE-KEYSPACE-SUBSCRIBE](#extensions-err-presence-keyspace-subscribe)
-- `redis.presence.keyspace-events.off` - [EXTENSIONS-ERR-PRESENCE-KEYSPACE-EVENTS-OFF](#extensions-err-presence-keyspace-events-off)
-- `redis.presence.keyspace-reconcile.failed` - [EXTENSIONS-ERR-PRESENCE-KEYSPACE-RECONCILE](#extensions-err-presence-keyspace-reconcile)
-- `redis.presence.subscriber.failed` - [EXTENSIONS-ERR-PRESENCE-SUBSCRIBER](#extensions-err-presence-subscriber)
-- `redis.publish-rate.subscriber.failed` - [EXTENSIONS-ERR-PUBLISH-RATE-SUBSCRIBER](#extensions-err-publish-rate-subscriber)
-- `redis.publish-rate.listener.failed` - [EXTENSIONS-ERR-PUBLISH-RATE-LISTENER](#extensions-err-publish-rate-listener)
-- `redis.ratelimit.proxy-collapse-risk` - [EXTENSIONS-ERR-RATELIMIT-PROXY-COLLAPSE](#extensions-err-ratelimit-proxy-collapse)
-- `redis.registry.subscriber.failed` - [EXTENSIONS-ERR-REGISTRY-SUBSCRIBER](#extensions-err-registry-subscriber)
-- `redis.sharded-pubsub.subscriber.failed` - [EXTENSIONS-ERR-SHARDED-SUBSCRIBER](#extensions-err-sharded-subscriber)
-- `redis.sharded-pubsub.subscriber.ended` - [EXTENSIONS-ERR-SHARDED-SUBSCRIBER-ENDED](#extensions-err-sharded-subscriber-ended)
-- `redis.sharded-pubsub.channel-reconcile.failed` - [EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE](#extensions-err-sharded-channel-reconcile)
-- `redis.sharded-pubsub.health-channel.failed` - [EXTENSIONS-ERR-SHARDED-HEALTH-CHANNEL](#extensions-err-sharded-health-channel)
-- `redis.sharded-pubsub.reconcile.failed` - [EXTENSIONS-ERR-SHARDED-RECONCILE](#extensions-err-sharded-reconcile)
-- `redis.pubsub.envelope.oversized` - [EXTENSIONS-ERR-PUBSUB-ENVELOPE-OVERSIZED](#extensions-err-pubsub-envelope-oversized)
-- `redis.topic-broadcast.envelope.oversized` - [EXTENSIONS-ERR-TOPIC-BROADCAST-ENVELOPE-OVERSIZED](#extensions-err-topic-broadcast-envelope-oversized)
-- `redis.pubsub.trace-context.omitted` - [EXTENSIONS-ERR-PUBSUB-TRACE-OMITTED](#extensions-err-pubsub-trace-omitted)
-- `redis.sharded-pubsub.trace-context.omitted` - [EXTENSIONS-ERR-SHARDED-TRACE-OMITTED](#extensions-err-sharded-trace-omitted)
-- `redis.replay.storage-fallback` - [EXTENSIONS-ERR-REDIS-REPLAY-STORAGE-FALLBACK](#extensions-err-redis-replay-storage-fallback)
-- `redis.replay-stream.storage-fallback` - [EXTENSIONS-ERR-REDIS-REPLAY-STREAM-STORAGE-FALLBACK](#extensions-err-redis-replay-stream-storage-fallback)
-- `postgres.replay.storage-fallback` - [EXTENSIONS-ERR-POSTGRES-REPLAY-STORAGE-FALLBACK](#extensions-err-postgres-replay-storage-fallback)
-- `redis.replay.retention-unbounded` - [EXTENSIONS-ERR-REDIS-REPLAY-RETENTION-UNBOUNDED](#extensions-err-redis-replay-retention-unbounded)
-- `redis.replay-stream.retention-unbounded` - [EXTENSIONS-ERR-REDIS-REPLAY-STREAM-RETENTION-UNBOUNDED](#extensions-err-redis-replay-stream-retention-unbounded)
-- `postgres.replay.retention-unbounded` - [EXTENSIONS-ERR-POSTGRES-REPLAY-RETENTION-UNBOUNDED](#extensions-err-postgres-replay-retention-unbounded)
-- `redis.replay.topics-over-cap` - [EXTENSIONS-ERR-REDIS-REPLAY-TOPICS-OVER-CAP](#extensions-err-redis-replay-topics-over-cap)
-- `postgres.replay.topics-over-cap` - [EXTENSIONS-ERR-POSTGRES-REPLAY-TOPICS-OVER-CAP](#extensions-err-postgres-replay-topics-over-cap)
-- `redis.dead-letter.retention-unbounded` - [EXTENSIONS-ERR-REDIS-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-redis-dead-letter-retention-unbounded)
-- `postgres.dead-letter.retention-unbounded` - [EXTENSIONS-ERR-POSTGRES-DEAD-LETTER-RETENTION-UNBOUNDED](#extensions-err-postgres-dead-letter-retention-unbounded)
-- `redis.ratelimit.store-unreachable` - [EXTENSIONS-ERR-RATELIMIT-STORE-FLOOR](#extensions-err-ratelimit-store-floor)
-- `redis.composite-ratelimit.store-unreachable` - [EXTENSIONS-ERR-COMPOSITE-RATELIMIT-STORE-FLOOR](#extensions-err-composite-ratelimit-store-floor)
-- `redis.presence.envelope-oversized` - [EXTENSIONS-ERR-PRESENCE-ENVELOPE-OVERSIZED](#extensions-err-presence-envelope-oversized)
-- `redis.publish-rate.remote-instances-capped` - [EXTENSIONS-ERR-PUBLISH-RATE-REMOTE-CAP](#extensions-err-publish-rate-remote-cap)
-- `redis.registry.index-bucket.large` - [EXTENSIONS-ERR-REGISTRY-INDEX-BUCKET](#extensions-err-registry-index-bucket)
-- `redis.registry.user-index.large` - [EXTENSIONS-ERR-REGISTRY-USER-INDEX](#extensions-err-registry-user-index)
-- `redis.pubsub.relay-batch.burst` - [EXTENSIONS-ERR-PUBSUB-RELAY-BURST](#extensions-err-pubsub-relay-burst)
-- `redis.pubsub.system-channel.refused` - [EXTENSIONS-ERR-PUBSUB-SYSTEM-CHANNEL-REFUSED](#extensions-err-pubsub-system-channel-refused)
-- `redis.sharded-pubsub.relay-batch.channel-burst` - [EXTENSIONS-ERR-SHARDED-RELAY-BURST](#extensions-err-sharded-relay-burst)
-- `redis.pubsub.relay.codec.failed` - [EXTENSIONS-ERR-PUBSUB-RELAY-CODEC-FAILED](#extensions-err-pubsub-relay-codec-failed)
-- `redis.sharded-pubsub.relay.codec.failed` - [EXTENSIONS-ERR-SHARDED-RELAY-CODEC-FAILED](#extensions-err-sharded-relay-codec-failed)
-- `redis.client.duplicates.excessive` - [EXTENSIONS-ERR-REDIS-DUPLICATES](#extensions-err-redis-duplicates)
-- `redis.smooth.relay-owner.unresolved` - [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback)
-- `redis.smooth.epoch.missing` - [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing)
-- `redis.smooth.lease.failed` - [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed)
-- `redis.smooth.relay.backlog` - [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog)
-- `replay.resume.topics-truncated` - [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated)
-- `replay.resume.replay-failed` - [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed)
-- `prometheus.collector.failed` - [EXTENSIONS-ERR-PROMETHEUS-COLLECTOR](#extensions-err-prometheus-collector)
-- `prometheus.series.cap-reached` - [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap)
-- `postgres.tasks.sweep.failed` - [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep)
-- `postgres.background.queue.sample.failed` - [EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE](#extensions-err-postgres-background-queue-sample)
-- `redis.client.failed` - [EXTENSIONS-ERR-REDIS-CLIENT](#extensions-err-redis-client)
-- `redis.subscriber.resubscribe.failed` - [EXTENSIONS-ERR-REDIS-RESUBSCRIBE](#extensions-err-redis-resubscribe)
-- `redis.subscriber.silent` - [EXTENSIONS-ERR-REDIS-SUBSCRIBER-SILENT](#extensions-err-redis-subscriber-silent)
-- `redis.subscriber.unreachable` - [EXTENSIONS-ERR-REDIS-SUBSCRIBER-UNREACHABLE](#extensions-err-redis-subscriber-unreachable)
-- `redis.pubsub.subscriber.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER](#extensions-err-pubsub-subscriber)
-- `redis.pubsub.subscribe.failed` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe)
-- `redis.pubsub.subscriber.ended` - [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended)
-- `redis.crdt.subscriber.failed` - [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber)
-- `redis.aggregate-generations.connection.failed` - [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection)
-- `redis.smooth.subscriber.failed` - [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber)
-- `redis.topic-broadcast.subscriber.failed` - [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER](#extensions-err-topic-broadcast-subscriber)
-- `redis.crdt.subscribe.failed` - [EXTENSIONS-ERR-CRDT-SUBSCRIBE](#extensions-err-crdt-subscribe)
-- `redis.smooth.subscribe.failed` - [EXTENSIONS-ERR-SMOOTH-SUBSCRIBE](#extensions-err-smooth-subscribe)
-- `redis.topic-broadcast.subscribe.failed` - [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE](#extensions-err-topic-broadcast-subscribe)
-- `redis.cursor.subscribe.failed` - [EXTENSIONS-ERR-CURSOR-SUBSCRIBE](#extensions-err-cursor-subscribe)
-- `redis.auth.passwordless-default` - [EXTENSIONS-ERR-REDIS-AUTH-PASSWORDLESS-DEFAULT](#extensions-err-redis-auth-passwordless-default)
-- `postgres.notify.connection.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION](#extensions-err-postgres-notify-connection)
-- `postgres.notify.gap-topics.failed` - [EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS](#extensions-err-postgres-notify-gap-topics)
-- `operational.sink.failed` - [EXTENSIONS-ERR-SINK-FAILED](#extensions-err-sink-failed)
-- `invariant.violated` - [EXTENSIONS-ERR-INVARIANT](#extensions-err-invariant)
-
-Indexed console lines (no diagnostic event; the searchable key is the printed prefix and
-the stable ID tag on the line):
-
-- `[extensions] operational event dropped, invalid record shape` - [EXTENSIONS-ERR-DIAGNOSTIC-RECORD-SHAPE](#extensions-err-diagnostic-record-shape)
-- `[extensions] diagnostic render failed: ` - [EXTENSIONS-ERR-DIAGNOSTIC-RENDER-COLLAPSE](#extensions-err-diagnostic-render-collapse)
-- `[extensions] diagnostic rendered but the console refused it: ` - [EXTENSIONS-ERR-DIAGNOSTIC-CONSOLE-WRITE](#extensions-err-diagnostic-console-write)
-- `[extensions] operational sink failed and its failure notice could not be built: ` - [EXTENSIONS-ERR-DIAGNOSTIC-SINK-NOTICE](#extensions-err-diagnostic-sink-notice)
 
 <a id="extensions-err-registry-request-target"></a>
 ## `EXTENSIONS-ERR-REGISTRY-REQUEST-TARGET`

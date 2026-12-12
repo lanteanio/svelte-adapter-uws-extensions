@@ -8,7 +8,7 @@ import { parse } from 'acorn';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sourceRoot = join(root, 'src');
 // Every failure prints the canonical grammar except the few prose advisories
-// recorded in check-console-index.js, which keep an [extensions] or
+// which keep an [extensions] or
 // [redis/cursor] tag. No other legacy family is printed any more, so one
 // reappearing is a regression rather than an owned family.
 const families = [

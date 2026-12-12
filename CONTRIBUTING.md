@@ -274,7 +274,7 @@ required change to its owner with the expected contract and verification evidenc
 | `src/prometheus/` | Metric registry; `test/prometheus/`. |
 | `src/testing/`, `src/sim.*` | Public test helpers and deterministic simulation; `test/testing/` and `test/sim/`. |
 | Adjacent `.d.ts` files | Public contract; export checks and the packed consumer test. |
-| `docs/errors.md` | Generated from `src/error-registry.js`; regenerate with `node scripts/generate-error-reference.js --write`. |
+| `docs/errors.md` | Keep operator guidance with the diagnostic it describes in `src/error-registry.js`. |
 
 The adapter is the lead for mirrored APIs and wire contracts. Read its actual
 implementation and tests before proposing a different option, default or field.
@@ -297,8 +297,7 @@ A sibling-only extension must first be agreed and implemented in the lead.
   Explain compatibility impact; the maintainer chooses and stamps the release
   version and npm channel. Do not change `package.json`'s version in a PR.
 - Commit `package-lock.json` with dependency changes; use `npm ci` for verification.
-  Do not hand-edit the lockfile or bundle unrelated dependency upgrades. Generated
-  documents must be regenerated from their owner and reviewed as diffs.
+  Do not hand-edit the lockfile or bundle unrelated dependency upgrades.
 - Source uses `src/shared/runtime.js` for clocks, RNG and timers. A new public
   export needs its declaration and an `exports` entry. Keep secrets and personal
   deployment data out of tests, logs, metrics and issue attachments.

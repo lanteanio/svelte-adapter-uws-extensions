@@ -1,16 +1,14 @@
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { auditRuntimeConsoleFailures } from './console-diagnostics.js';
 import { parse } from 'acorn';
 import { TELEMETRY_LEVELS } from '../src/shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS, EXTENSIONS_ERROR_REGISTRY } from '../src/error-registry.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const outputPath = join(root, 'docs', 'errors.md');
 const DIAGNOSTIC_PREFIX = 'lantean/diagnostic';
 
-// The emitted-event inventory is derived from the runtime source at generation
-// time, so a new diagnostic emission makes --check fail until --write reruns.
 // The registry module is excluded from the scan: its event fields declare the
 // index itself, and counting them as emissions would make the ghost-entry
 // validation below vacuous.
@@ -177,7 +175,7 @@ export function findUnindexedFailures(scan = scanEmittedEvents(), entries = EXTE
 	return unindexed.map((record) => record.event + ' (severity ' +
 		(record.severities.join('/') || 'not a literal') + ', emitted by ' + record.sources.join(', ') +
 		') is a failure with no entry in EXTENSIONS_ERROR_REGISTRY; add one with cause, consequence,' +
-		' automatic recovery, and next action, then rerun --write');
+		' automatic recovery, and next action');
 }
 
 export function validateErrorRegistry(entries) {
@@ -260,169 +258,15 @@ export function validateErrorRegistry(entries) {
 	return errors;
 }
 
-function cell(value) {
-	return String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-}
-
-/**
- * An inline code span that renders `value` exactly: the fence is one backtick
- * longer than the longest run inside it, and a value that starts or ends with a
- * backtick, or starts and ends with a space, is padded with one space each
- * side - the one case CommonMark strips a space, which it then strips again.
- * @param {string} value
- */
-function codeSpan(value) {
-	const text = String(value);
-	let longest = 0;
-	for (const run of text.match(/`+/g) || []) longest = Math.max(longest, run.length);
-	const fence = '`'.repeat(longest + 1);
-	const pad = /^`|`$/.test(text) || (/^ /.test(text) && / $/.test(text)) ? ' ' : '';
-	return fence + pad + text + pad + fence;
-}
-
-export function renderErrorReference(entries = EXTENSIONS_ERROR_REGISTRY, options = {}) {
-	const scan = options.scan || scanEmittedEvents();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	const scan = scanEmittedEvents();
 	const errors = [
-		...validateErrorRegistry(entries),
-		...findGhostRegistryEntries(entries, scan),
-		...findUnindexedFailures(scan, entries)
+		...validateErrorRegistry(EXTENSIONS_ERROR_REGISTRY),
+		...findGhostRegistryEntries(EXTENSIONS_ERROR_REGISTRY, scan),
+		...findUnindexedFailures(scan, EXTENSIONS_ERROR_REGISTRY),
+		...auditRuntimeDiagnosticSeverities(),
+		...auditRuntimeConsoleFailures().failures
 	];
 	if (errors.length) throw new Error(errors.join('\n'));
-	const indexedEvents = new Set(entries.map((entry) => entry.event));
-	const unindexed = scan.events.filter((record) => !indexedEvents.has(record.event));
-	const scannedNames = new Set(scan.events.map((record) => record.event));
-	const thrownEntries = entries.filter((entry) => entry.emission === 'thrown');
-	const diagnosticEntries = entries.filter((entry) => entry.emission === 'direct' || entry.emission === 'head');
-	const consoleEntries = entries.filter((entry) => entry.emission === 'console');
-	const emittedCount = scan.events.length + diagnosticEntries.filter((entry) => !scannedNames.has(entry.event)).length;
-	const lines = [
-		'# Error reference',
-		'',
-		'[Package overview](../README.md) | [Public entry points](public-entries.md)',
-		'',
-		'For thrown errors such as lock or task timeouts, look up the [operational error codes](./public-error-codes.md) by message or class.',
-		'',
-		'Search this page with the exact stable ID, event, or beginning of the line you saw.',
-		'Three kinds of failure are indexed here, each with its cause, what it means for traffic,',
-		'whether anything recovers on its own, and what to do next:',
-		'',
-		'- ' + thrownEntries.length + ' thrown errors. The Error message starts with the indexed prefix and ends with the',
-		'  stable ID tag and a link to the relevant extension guide.',
-		'- ' + diagnosticEntries.length + ' diagnostic events. Each is one canonical line',
-		'  `[' + DIAGNOSTIC_PREFIX + ' source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,',
-		'  the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`',
-		'  parses it and a sink installed through either package receives the record. The indexed prefix is',
-		'  that line up to and including the invariant part of the message.',
-		'- ' + consoleEntries.length + ' plain console lines, printed through the registry so each carries its stable ID tag',
-		'  and the printed text cannot drift from the indexed prefix.',
-		'',
-		'The diagnostic inventory is derived at generation time by scanning `src/` for emitted events: a',
-		'failure event cannot be added to the runtime without an entry here, because the generator fails',
-		'the build until one exists, and an entry whose event nothing emits fails it too. Plain console',
-		'output is held to the same rule from the other side: `scripts/check-console-index.js` walks every',
-		'`console.warn` and `console.error` under `src/` and fails the build unless the line prints through',
-		'this registry or carries a recorded reason an operator who read it needs nothing more.',
-		'',
-		'The adapter ships its own reference for its runtime at',
-		'[svelte-adapter-uws docs/errors.md](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md).',
-		'',
-		'| Stable ID | Code or event | Searchable message prefix |',
-		'|---|---|---|'
-	];
-	for (const entry of entries) {
-		lines.push('| [' + entry.id + '](#' + entry.anchor + ') | `' +
-			cell(entry.code || entry.event) + '` | ' + codeSpan(cell(entry.messagePrefix)) + ' |');
-	}
-	lines.push(
-		'',
-		'## Emitted diagnostic event coverage',
-		'',
-		'The runtime emits ' + emittedCount + ' distinct diagnostic events. ' + (unindexed.length === 0
-			? 'Every one of them is indexed above with a stable ID and full operator guidance.'
-			: 'The ' + diagnosticEntries.length + ' indexed above carry stable IDs and full operator guidance; the remaining ' +
-				unindexed.length + ' are informational.'),
-		'The split is enforced by severity rather than by a list: an emitted event is exempt from the',
-		'indexed reference only while every severity it is emitted at is informational, so promoting one',
-		'to a warning or an error fails generation until it is indexed.',
-		'',
-		'Indexed events:',
-		''
-	);
-	for (const entry of diagnosticEntries) {
-		lines.push('- `' + entry.event + '` - [' + entry.id + '](#' + entry.anchor + ')');
-	}
-	lines.push(
-		'',
-		'Indexed console lines (no diagnostic event; the searchable key is the printed prefix and',
-		'the stable ID tag on the line):',
-		''
-	);
-	for (const entry of consoleEntries) {
-		lines.push('- ' + codeSpan(cell(entry.messagePrefix)) + ' - [' + entry.id + '](#' + entry.anchor + ')');
-	}
-	if (unindexed.length > 0) {
-		lines.push(
-			'',
-			'### Informational events',
-			'',
-			'These carry no stable ID and no recovery guidance because they report normal operation',
-			'rather than a failure.',
-			'',
-			'| Event | Component | Severity | Emitting sources |',
-			'|---|---|---|---|'
-		);
-		for (const record of unindexed) {
-			lines.push(
-				'| `' + record.event + '` | ' +
-				(record.components.length ? record.components.map((component) => '`' + component + '`').join(', ') : 'varies by call site') + ' | ' +
-				(record.severities.length ? record.severities.join(', ') : 'varies by call site') + ' | ' +
-				record.sources.map((source) => '[' + source + '](../' + source + ')').join(', ') + ' |'
-			);
-		}
-	}
-	for (const entry of entries) {
-		lines.push(
-			'',
-			'<a id="' + entry.anchor + '"></a>',
-			'## `' + entry.id + '`',
-			'',
-			'- **Code/event:** `' + (entry.code || entry.event) + '`',
-			'- **Message prefix:** ' + codeSpan(entry.messagePrefix),
-			'- **Cause:** ' + entry.cause,
-			'- **Consequence:** ' + entry.consequence,
-			'- **Automatic recovery:** ' + entry.automaticRecovery,
-			'- **Next action:** ' + entry.nextAction,
-			...(entry.link ? ['- **Operator shortlink:** `' + entry.link + '`'] : []),
-			'- **' + (entry.emission === 'thrown' ? 'Packaged reference' : 'Runtime help') + ':** `' + entry.help + '`',
-			'- **Runtime sources:** ' + entry.sources.map((source) => '[' + source + '](../' + source + ')').join(', ')
-		);
-	}
-	return lines.join('\n') + '\n';
-}
-
-/**
- * Content comparison, independent of line endings: a CRLF working copy of the
- * committed LF document is not stale.
- */
-export function errorReferenceMatches(onDisk, generated) {
-	return onDisk.replace(/\r\n/g, '\n') === generated;
-}
-
-export function checkErrorReference({ write = false } = {}) {
-	const severityErrors = auditRuntimeDiagnosticSeverities();
-	if (severityErrors.length) throw new Error(severityErrors.join('\n'));
-	const expected = renderErrorReference();
-	if (write) writeFileSync(outputPath, expected);
-	const actual = existsSync(outputPath) ? readFileSync(outputPath, 'utf8') : '';
-	if (!errorReferenceMatches(actual, expected)) throw new Error('docs/errors.md is stale; run node scripts/generate-error-reference.js --write');
-	console.log('generate-error-reference: ' + EXTENSIONS_ERROR_REGISTRY.length + ' stable extension errors match docs/errors.md');
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-	try {
-		checkErrorReference({ write: process.argv.includes('--write') });
-	} catch (error) {
-		console.error('generate-error-reference FAILED: ' + (error instanceof Error ? error.message : String(error)));
-		process.exitCode = 1;
-	}
+	console.log('check-errors: validated emitted diagnostics and registry entries');
 }

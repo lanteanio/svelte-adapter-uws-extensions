@@ -14,7 +14,7 @@ application-owned deletion boundaries. Complete its generated
 [host worksheet](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy/v1/ropa-dpa-transfer-checklist.md)
 for every Redis/Postgres provider, replica, backup, region, and transfer.
 
-When an operation fails, search the generated [error reference](./errors.md)
+When an operation fails, search the [error reference](./errors.md)
 with the stable ID, event, or beginning of the emitted message.
 
 During an incident, start from the ecosystem's versioned
