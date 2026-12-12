@@ -3871,7 +3871,7 @@ Every Redis and Postgres extension accepts an optional `breaker` option - a shar
 | **Cursor** | - | Hash writes and cross-instance relay are skipped; local throttle continues |
 | **LISTEN/NOTIFY** | `activate()` throws; auto-reconnect retries on its own interval | - |
 
-The breaker is a three-state machine: **healthy** (all requests pass through) -> **broken** after N consecutive failures (all requests fail fast via `CircuitBrokenError`) -> **probing** after a timeout (one request is allowed through to test recovery) -> back to **healthy** on success. See [Circuit breaker](#circuit-breaker) for configuration.
+A **healthy** breaker admits requests. After `failureThreshold` consecutive failures, it becomes **broken** and throws `CircuitBrokenError` on new requests. After `resetTimeout`, it starts **probing** with up to `probeConcurrency` concurrent requests (default 1). A successful probe restores normal traffic. See [Circuit breaker](#circuit-breaker) for configuration.
 
 A relay, snapshot, heartbeat or erasure batch that Redis answers with a refused command (READONLY after a failover, OOM, NOPERM) counts as a failure even though the pipeline itself resolves: the pub/sub and sharded relay flushes, cursor snapshot writes and removals, the registry and presence heartbeats and presence `purgeUser` report it to the breaker; the groups heartbeat reports a failed beat; presence and cursor `purgeUser` do not count what Redis refused to delete as erased; and relayed-message counters count only what went out. The group join TTL refresh stays best-effort.
 
@@ -4050,7 +4050,7 @@ Prevents thundering herd when a backend goes down. When Redis or Postgres become
 
 - **healthy** - everything works, requests go through
 - **broken** - too many failures, requests fail fast via `CircuitBrokenError`
-- **probing** - one request is allowed through to test if the backend is back
+- **probing** - up to `probeConcurrency` requests at a time test recovery (default 1). A success restores healthy operation. A failure during probing breaks the circuit again.
 
 #### Setup
 
@@ -4084,6 +4084,7 @@ Failures from any extension contribute to the same breaker. When one trips it, a
 |---|---|---|
 | `failureThreshold` | `5` | Consecutive failures before breaking |
 | `resetTimeout` | `30000` | Ms before transitioning from broken to probing |
+| `probeConcurrency` | `1` | Maximum simultaneous probes per breaker key during recovery. Must be a positive integer. |
 | `probeTimeout` | `0` | Ms an admitted half-open probe may stay unsettled before the circuit re-opens; `0` disables the timeout |
 | `onStateChange` | - | Called on state transitions: `(from, to, key) => void`, where `key` is the partition (`''` for the default) |
 

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The breaker reference explains the per-key `probeConcurrency` limit and its default of one.
 - The shutdown guide lists synchronous and asynchronous teardown calls and closes backend clients last.
 - Session and presence guidance separates per-instance shutdown from cluster-wide `clear()` operations.
 - A destroyed Redis connection registry rejects new requests and sends with `REGISTRY_DESTROYED` before looking up or contacting a target. Shutdown during lookup, subscription or payload encoding also prevents publication.
