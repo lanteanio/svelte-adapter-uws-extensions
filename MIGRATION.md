@@ -9,189 +9,16 @@
 
 # 0.5.x to 0.6.x
 
-Applications replacing a custom logout or erasure broadcaster can use [Redis identity revocation](docs/redis-revocation.md). Deploy the open and close hooks on every worker and await registration before switching publishers.
+Start with the [prerequisites](#prerequisites-and-upgrade-order). Then check
+the changes in the order they affect your application. Review operational
+steps before you start any new workers, even if construction succeeds.
 
-Ordered by **when the change reaches you**, because that is what decides how
-much of it you can discover in staging. Some changes fail at install, import or
-construction, so a misconfigured deployment stops at boot rather than at the
-first request. PostgreSQL stores need schema and data preflight before deployment;
-lease and identity changes also require the drain windows described below.
-Other changes surface on calls that used to succeed.
-
-Every item lists the **symptom** you will actually see and the **action**.
-
-## Rolling upgrades between prereleases
-
-A rolling upgrade, in which instances of two versions share one Redis, is supported only from 0.6.0-next.65 to the prerelease that follows it, one prerelease at a time and with the stop and drain steps named below; a rolling upgrade that skips a prerelease is not supported.
-
-## Redis dead-letter maintenance
-
-Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` and the page index sequence key `dlq:page-seq:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection. Existing `dlq:*` grants cover the new keys. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.
-
-## Redis alarm clear permissions
-
-Grant `RENAME` from the staged authority hashes to the live reservation and commit hashes, and `PERSIST` on both live hashes. Redis 6.2 also uses `PERSIST` on staging to verify the command before publication.
-
-## Smooth room and inbox channels
-
-For a fleet already using ownership version 1, upgrade the coordinator on every instance with `roomTopics` omitted. Room traffic continues on the legacy `smooth:events` channel. Each upgraded instance listens to its own `smooth:inbox:<id>`, the legacy channel, and the `smooth:room:*` pattern. Existing passive consumers still see all rooms. Give the Redis ACL account `SUBSCRIBE`, `PSUBSCRIBE`, and `PUBLISH` access to these app-prefixed channels before the rollout. Previously deployed owners and requesters continue to exchange acknowledgements and sync replies on the legacy channel.
-
-After upgrading every participant in a room, configure `roomTopics: ['__smooth:arena']` on each instance that hosts that room. Include every logical wire topic whose commands or broadcasts the instance should receive. Its cells use the base topic's channel. Instances that omit the list still receive each ordinary room publication via their wildcard subscription. An empty list creates an inbox-only coordinator.
-
-For Redis 7+ shard routing, first deploy `shardedRooms: 'receive'` and an explicit room list to **every** participant, including passive consumers, of each room the instance will publish to. Grant `SSUBSCRIBE` and `SPUBLISH` on the prefixed `smooth:shard:*` channels. Then switch publishers to `shardedRooms: 'publish'`. Room broadcasts and room-scoped recipient inboxes share the lease's Redis Cluster slot, so a single fenced call preserves base, cell and acknowledgement order. On rollback, return publishers to `'receive'` before removing shard subscriptions. Return room publishers to the default before reintroducing older ownership-version-1 coordinators.
-
-## Platform capability contracts during activation
-
-**Symptom:** `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, or `createPublishRateAggregator` rejects `activate(platform)` with `TypeError` (`code: 'PLATFORM_ACTIVATION_FAILED'`) before opening its subscriber or `LISTEN` connection when given an incomplete uWS platform, a `createTestServer` platform without `TEST_PLATFORM_CONTRACT`, or an alternate adapter platform without its declared contract.
-
-**Action:** Production uWS platforms work with no configuration change (default `PLATFORM_CONTRACT`). Under `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract` to the factory. For `svelte-adapter-bunserve` or another adapter, pass that adapter's declared contract.
-
-## Redis authentication during startup
-
-**Symptom:** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.
-
-**Action:** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
-
-## Degradation policy affected streams and RPCs
-
-**Symptom:** A degradation policy throws if a `mitigation` or `recovery` value
-lists more than 256 entries in `streams` or `rpcs`, or an entry longer than
-256 UTF-16 code units (the adapter's topic length limit). It also throws for
-a value with a `__proto__`, `constructor` or `prototype` key at any depth, a
-value that cannot be serialized (a cycle or a `BigInt`), and a value that
-serializes to something other than an object, such as a `Date`. Static values
-are checked when the policy is created. Callback results are checked when the
-policy runs, and a refused result announces the event without an envelope.
-
-**Action:** Limit each list to 256 entries of at most 256 UTF-16 code units,
-and pass an object that serializes to a JSON object. Other fields still pass
-through to clients unchanged. Redis bus receivers drop health events that fail the same
-checks, which senders and receivers share. Apply the limits to senders before
-upgrading receivers in a mixed-version fleet.
-
-## Redis test double Lua execution
-
-**Symptom:** Tests using `mockRedisClient()` to run an extension's Redis scripts, `EVAL`, `SCRIPT LOAD`, or `FUNCTION LOAD` report that Fengari is required if it is missing. The double executes script bodies against its in-memory keyspace.
-
-**Action:** Run `npm install --save-dev fengari@0.1.5` in the project that runs those tests. Ordinary mock Redis commands and production Redis clients work without Fengari.
-
-## Rate-limit no-key bucket encoding and admin validation
-
-**Symptom:** Existing allowances or bans for callers whose custom `keyBy` returned `null` or `undefined` start fresh after upgrading; passing `undefined` as `key`, a non-number (including `null` or a string) as `duration`, a non-finite/non-positive/overflowing `duration`, an object/function/symbol as `key`, or extra positional arguments to `reset`, `ban`, `unban`, or `clear` rejects with a `TypeError`, `RangeError`, or `Error`. Redis checks the deadline against its own clock before storing a ban.
-
-**Action:** `createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Keyless allowances and bans start fresh, as do the single limiter's literal `'\0no-key'` bucket and composite buckets for NUL-leading strings. Ordinary string buckets retain their storage keys. During a rolling upgrade from 0.6.0-next.65, the literal key `__conn:<number>` can still share a Redis bucket with a connection on an older worker. In the composite limiter, literal `'null'` and `'undefined'` can still share buckets with keyless calls on an older worker. Those counters and bans follow the existing Redis expiry even after the last older worker stops writing them. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
-
-Composite rate limiters now encode keys and tenant IDs containing lone surrogates separately from well-formed Unicode. These buckets start fresh. Previously merged counters and bans remain under the literal Unicode replacement character, where Redis stored them. Avoid sending keys or tenant IDs containing lone surrogates to a mixed-version fleet. Reapply any active bans for those identities after the fleet upgrades.
-
-## PostgreSQL notify advisory gapTopics
-
-**Symptom:** `createNotifyBridge(pg, { channel, multiListener: 'advisory', lockId })` throws `notify bridge: gapTopics is required when multiListener is 'advisory'` at construction.
-
-**Action:** Pass `gapTopics` with the concrete application topics (or a sync/async function returning them) that the channel can affect across all workers, including topics served only by peers. Advisory followers do not listen, so without a catalog a handover has no observed topic history to notify. Pass `gapTopics: []` only if you intentionally opt out of handover gap notices.
-
-## Redis cursor erasure receipts
-
-Cursor hashes now store a movement generation on newly written positions and
-reserve fields beginning with a NUL byte followed by `cursor.erase:` for
-erasure receipts. The public roster and `list()` omit these fields. A receipt
-holds a digest of the tenant and user, an operation identifier, the movement
-generation, a timestamp and the removal state. It contains no position or user
-projection. The cursor TTL and the ordinary stale-field cleanup age it out.
-
-After a partial Redis failure, retry `purgeUser` for the same tenant and user.
-The error's `removed` count identifies how many removals that call confirmed.
-The retry also erases a newly observed position belonging to the same user.
-Workers use the erased movement generation to keep a delayed notification
-from withdrawing a later join for the same connection key.
-Upgrade all cursor workers for immediate cancellation of queued movements on
-every replica. Older workers can still flush a position they queued before
-another worker erased it.
-
-### Stop cursor writers for the erasure-state companion upgrade and rollback
-
-A cursor hash with a non-empty first Cluster hash tag can have a string
-companion formed by appending `:erase` to its full key. For example,
-`<keyPrefix>cursor:{board}:erase` belongs to the same slot as
-`<keyPrefix>cursor:{board}`. Hashes without such a tag keep the one-key receipt
-fence and have no companion. The companion contains `0` when the hash had no
-receipts at initialization and `1` when receipt checks are required. It expires
-after the cursor TTL. Each snapshot that finds `0` extends that TTL, so an
-active hash stays quiet until an erasure writes `1`; a missing companion makes
-snapshots check the receipts for the fields they write.
-
-**Do not run one-key erasure writers and companion-based snapshot writers
-concurrently. A rolling deployment or rollback that mixes them is not
-supported.** An older erasure script does not know the companion and leaves a
-quiet `0` unchanged when it deletes a cursor and stores its receipt. A
-companion-based snapshot could then accept a delayed position for that cursor.
-A partial check for other movers or other receipts does not close this gap.
-
-For an upgrade, stop and disconnect every cursor worker running an erasure
-script without the companion `SET` before starting any worker with the
-companion-based snapshot script. Start the new workers only after the old
-writers have stopped. The snapshot script checks retained receipts in
-existing hashes, so no data rewrite is needed once the old writers are gone.
-
-For a rollback, stop and disconnect every companion-based snapshot and erasure
-worker before restarting older erasure writers. Older snapshots ignore the
-companion and continue to check the retained receipt fields, so companions may
-remain while only older workers run. Do not revoke the new key or command grants
-until all new workers have stopped.
-
-**Before restarting companion-based snapshot workers after any period in which
-one-key erasure writers have run, delete every existing `:erase` companion or
-verify that every companion has expired.** Stop the one-key writers first, and
-finish this barrier before starting any new snapshot worker. An old erasure can
-leave a retained receipt beside an existing quiet `0`; stopping the old writer
-does not change that companion. The old script cannot update state whose key it
-does not know. Removing that companion restores per-field receipt checks.
-
-For deletion, use `SCAN ... MATCH '<keyPrefix>cursor:*:erase'` on a standalone
-database or on every Redis/Valkey Cluster master, and delete only the matching
-companion keys with `DEL`. An exact known key is
-`DEL <keyPrefix>cursor:{<topic>}:erase`. On Cluster, delete keys individually or
-in same-slot groups rather than issuing one cross-slot multi-key `DEL`. The
-operator performing this cleanup needs `+scan` and `+del` in addition to key
-access; the cursor runtime role does not need those added commands. `UNLINK`
-with `+unlink` is an equivalent deletion choice.
-
-To use expiry instead, wait at least the configured cursor TTL after the last
-companion write, then verify with `SCAN` on the standalone database or every
-Cluster master that no `<keyPrefix>cursor:*:erase` key remains. Do not rely on
-elapsed time alone. Once deletion or expiry is verified, new snapshots check receipt fields with bounded
-`HMGET` calls and refuse delayed positions at or below their erased activations.
-
-The new snapshot path issues `GET` on the companion and, when it is missing,
-`EXISTS` on the cursor hash. An absent hash allows the script to set companion
-state `0` with `SET ... EX <cursor TTL>`, and a later snapshot that reads `0`
-extends it with `EXPIRE`. For an existing hash without a companion it checks the
-receipt of each field in the write with `HMGET`. Erasure sets state `1` for the
-same TTL. Grant `+get`, `+set`, `+expire`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
-existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
-both keys. An ACL that lists exact cursor keys must also grant the companion
-`<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is
-unchanged because a companion is created only when its suffix preserves the
-cursor hash's slot.
-
-## PostgreSQL task enqueue capacity
-
-Task migration 7 keeps quota accounting atomic when dispatchers claim different pending rows concurrently. A claim releases its quota for other workers at commit. A rollback restores the task and its quota together. Run `migrate(client, { store: 'tasks' })` with the deployment role before starting runners configured with `autoMigrate: false`. Restore the deferred trigger on the pending counter table alongside the task-table triggers.
-
-Stop Redis alarm writers before upgrading to the bucket-floor allocator. Back up the durable `{alarms}:floors` hash with the existing alarm keys. Grant the runtime access to this hash and the three temporary clear keys. After the upgrade, call `compactHistory()` to reclaim settled legacy authority. The [durable alarm guide](docs/alarm-generations.md) lists the required Redis commands and restore steps.
-
-PostgreSQL alarm migration 5 adds tenant-scoped execution counters. Migration 6 folds idle generation records into 256 durable watermarks. Stop older alarm writers before applying these migrations. Back up the schedules, executions, counters, generation authority and watermarks together. Grant runtime DELETE on the authority, SELECT/INSERT/UPDATE on `<table>_floors` and SELECT/INSERT/UPDATE/DELETE on `<table>_counts`. See [durable alarm generations](docs/alarm-generations.md).
-
-Jobs, tasks and dead-letter migrations add a per-store `<table>_sampler` table. Apply the store migrations before deploying with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on each companion. A metrics-enabled store takes an expiring lease in that table, including through PgBouncer transaction pooling.
-
-Tasks migration 6 adds `<table>_pending`, the pending-age index and statement triggers. Apply `migrate(client, { store: 'tasks', table })` with the deployment role before starting runners configured with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on the companion. Back up and restore it together with the task and receipt tables, triggers and migration ledger. The migration briefly blocks task writes while it counts existing pending rows. It charges their UTF-8 PostgreSQL JSON representation, including any JSONB formatting spaces. New writes charge the exact submitted JSON bytes.
-
-Use the same limits on each producer for a table. Stop old producers before relying on finite admission. Old producers contribute to the counters but do not consult them. A populated queue above its new limit keeps its rows and can accept work after sufficient pending work leaves. `maxPending` defaults to 100000 and `maxPendingBytes` to 268435456. `maxPendingPerTenant` and `maxPendingPerUser` default to unlimited. Supply a positive safe integer for a finite limit, or `Infinity` to opt out. As with other task options, `null` and `undefined` select the default. Set `forgetIdentity` from authenticated application context for tenant and user quotas. Unstamped submissions share a single tenant quota. A user quota requires a stamped user.
-
-Handle `TaskEnqueueCapacityError` where the application calls `enqueue()` or `enqueueOnce()`. Its `code` is `TASK_ENQUEUE_CAPACITY` and `limit` names the first exhausted bound. A rejected item has no receipt, task ID or state-change event. A matching live receipt is still recoverable when the queue is full. `pendingStats()` reads cluster-wide pending depth, charged input bytes and oldest pending age. `tasks_enqueue_capacity_rejections_total{limit}` counts refusals per process. The background owner reports charged bytes through `tasks_pending_input_bytes` alongside queue depth and age. Existing `postgres_cleanup_runs_total`, `postgres_cleanup_rows_total` and `postgres_cleanup_duration_seconds` report cleanup progress with `store="tasks"`.
-
-## PostgreSQL task list and state-change errors
-
-A failed task returned by `tasks.list()` or emitted on `onStateChange` exposes its error `name`, `message`, string or finite numeric `code`, and any boolean flags (`truncated`, `unserialisable`) by default, omitting `stack` and `cause`. To read the stored diagnostic stack (and any saved cause when `serializeErrorCause: true`) in an operator view, pass `includeStack: true` to `tasks.list({ includeStack: true })` or to `createTaskRunner(..., { includeStack: true })` for `onStateChange`. Existing rows support both views.
+- [Startup failures](#1-fails-at-startup)
+- [Operational steps](#2-needs-an-operational-step)
+- [Calls that can now fail](#3-fails-on-a-call-that-used-to-succeed)
+- [Silent behaviour changes](#4-silent-behaviour-changes-to-audit)
+- [Test changes](#5-test-only)
+- [Optional features](#6-new-no-action-required)
 
 ## Prerequisites and upgrade order
 
@@ -253,6 +80,41 @@ for the catalog contract, migration limits and role setup.
 
 These fail at install, at import, or from a factory, so they fail on the
 deploy rather than in production traffic. Fix them before you ship.
+
+### Platform capability contracts during activation
+
+**Symptom.** `createPubSubBus`, `createShardedBus`, `createNotifyBridge`, or `createPublishRateAggregator` rejects `activate(platform)` with `TypeError` (`code: 'PLATFORM_ACTIVATION_FAILED'`) before opening its subscriber or `LISTEN` connection when given an incomplete uWS platform, a `createTestServer` platform without `TEST_PLATFORM_CONTRACT`, or an alternate adapter platform without its declared contract.
+
+**Action.** Production uWS platforms work with no configuration change (default `PLATFORM_CONTRACT`). Under `createTestServer`, pass `platformContract: TEST_PLATFORM_CONTRACT` from `svelte-adapter-uws/platform-contract` to the factory. For `svelte-adapter-bunserve` or another adapter, pass that adapter's declared contract.
+
+### Redis authentication during startup
+
+**Symptom.** A password-only `createRedisClient()` connection or duplicate fails to become ready when Redis reports that its default user has no password. Waiting commands reject with `ConnectionError` instead of proceeding after the driver warning. Other refused authentication also rejects waiting commands with `ConnectionError` instead of the server's reply.
+
+**Action.** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
+
+### Degradation policy affected streams and RPCs
+
+**Symptom.** A degradation policy throws if a `mitigation` or `recovery` value
+lists more than 256 entries in `streams` or `rpcs`, or an entry longer than
+256 UTF-16 code units (the adapter's topic length limit). It also throws for
+a value with a `__proto__`, `constructor` or `prototype` key at any depth, a
+value that cannot be serialized (a cycle or a `BigInt`), and a value that
+serializes to something other than an object, such as a `Date`. Static values
+are checked when the policy is created. Callback results are checked when the
+policy runs, and a refused result announces the event without an envelope.
+
+**Action.** Limit each list to 256 entries of at most 256 UTF-16 code units,
+and pass an object that serializes to a JSON object. Other fields still pass
+through to clients unchanged. Redis bus receivers drop health events that fail the same
+checks, which senders and receivers share. Apply the limits to senders before
+upgrading receivers in a mixed-version fleet.
+
+### PostgreSQL notify advisory gapTopics
+
+**Symptom.** `createNotifyBridge(pg, { channel, multiListener: 'advisory', lockId })` throws `notify bridge: gapTopics is required when multiListener is 'advisory'` at construction.
+
+**Action.** Pass `gapTopics` with the concrete application topics (or a sync/async function returning them) that the channel can affect across all workers, including topics served only by peers. Advisory followers do not listen, so without a catalog a handover has no observed topic history to notify. Pass `gapTopics: []` only if you intentionally opt out of handover gap notices.
 
 ### Redis leader and clock identifiers must be strings
 
@@ -473,6 +335,24 @@ burst and `refillPerSec` per second after that. Drop `probeConcurrency`.
 
 ## 2. Needs an operational step
 
+### Rolling upgrades between prereleases
+
+**Symptom.** Workers sharing Redis can interpret keys or subscriptions differently when they run incompatible versions.
+
+**Action.** The supported rolling transition is from 0.6.0-next.65 to its immediate successor. Follow the stop and drain steps in this section even for that transition. Do not skip a prerelease or mix 0.5 and 0.6 workers.
+
+### Redis dead-letter maintenance
+
+**Symptom.** Capture or repair can fail with `NOPERM` under a restrictive Redis ACL.
+
+**Action.** Deployments with narrow ACLs must permit the temporary string key `dlq:repair:{dlq}` and the page index sequence key `dlq:page-seq:{dlq}` under the configured prefix, and the `HSCAN`, `ZSCAN` and `UNLINK` commands on the dead-letter collection. Existing `dlq:*` grants cover the new keys. Logical backups can exclude the repair token. The next capture reconstructs incomplete tenant indexes in batches.
+
+### Redis alarm clear permissions
+
+**Symptom.** A restricted Redis account can fail to publish the staged alarm state during `clear()`.
+
+**Action.** Grant `RENAME` from the staged authority hashes to the live reservation and commit hashes, and `PERSIST` on both live hashes. Redis 6.2 also uses `PERSIST` on staging to verify the command before publication.
+
 ### Connection registry session routing moves to `regsess:`
 
 **Symptom.** During a rolling deploy, `requestSession(sessionId, ...)` reports
@@ -558,6 +438,16 @@ is not read. No data conversion is needed; the old `smooth:owner:*` and
 `+time`: the acquire script reads the server clock to number epochs, and a
 refused acquire leaves every instance a non-owner, reported as
 `EXTENSIONS-ERR-SMOOTH-LEASE-FAILED`.
+
+### Smooth room and inbox channels
+
+**Symptom.** A worker missing its room or inbox subscriptions can miss room broadcasts, acknowledgements or sync replies.
+
+**Action.** For a fleet already using ownership version 1, upgrade the coordinator on every instance with `roomTopics` omitted. Room traffic continues on the legacy `smooth:events` channel. Each upgraded instance listens to its own `smooth:inbox:<id>`, the legacy channel, and the `smooth:room:*` pattern. Existing passive consumers still see all rooms. Give the Redis ACL account `SUBSCRIBE`, `PSUBSCRIBE`, and `PUBLISH` access to these app-prefixed channels before the rollout. Previously deployed owners and requesters continue to exchange acknowledgements and sync replies on the legacy channel.
+
+After upgrading every participant in a room, configure `roomTopics: ['__smooth:arena']` on each instance that hosts that room. Include every logical wire topic whose commands or broadcasts the instance should receive. Its cells use the base topic's channel. Instances that omit the list still receive each ordinary room publication via their wildcard subscription. An empty list creates an inbox-only coordinator.
+
+For Redis 7+ shard routing, first deploy `shardedRooms: 'receive'` and an explicit room list to **every** participant, including passive consumers, of each room the instance will publish to. Grant `SSUBSCRIBE` and `SPUBLISH` on the prefixed `smooth:shard:*` channels. Then switch publishers to `shardedRooms: 'publish'`. Room broadcasts and room-scoped recipient inboxes share the lease's Redis Cluster slot, so a single fenced call preserves base, cell and acknowledgement order. On rollback, return publishers to `'receive'` before removing shard subscriptions. Return room publishers to the default before reintroducing older ownership-version-1 coordinators.
 
 ### Redis ACLs must cover the 0.6 key families and channels
 
@@ -669,6 +559,16 @@ A 0.5 peer sends no total, so the bound is unknown and the rule fails closed.
 or accept the shedding for the length of the rollout. A stopped 0.5 instance's
 slice stops counting after `staleAfter`.
 
+### Rate-limit no-key bucket encoding and admin validation
+
+**Symptom.** Existing allowances or bans for callers whose custom `keyBy` returned `null` or `undefined` start fresh after upgrading; passing `undefined` as `key`, a non-number (including `null` or a string) as `duration`, a non-finite/non-positive/overflowing `duration`, an object/function/symbol as `key`, or extra positional arguments to `reset`, `ban`, `unban`, or `clear` rejects with a `TypeError`, `RangeError`, or `Error`. Redis checks the deadline against its own clock before storing a ban.
+
+**Action.** Inventory active bans before the rollout and reapply them to the new keys after upgrading. Check admin calls for invalid or missing arguments.
+
+`createRateLimit` now keys the shared no-key bucket as `[tenantId, null]` and `createCompositeRateLimit` encodes it as a lone `\0` while prefixing NUL-leading string keys with `\0\0`, replacing the old `'\0no-key'` sentinel so no string key can collide with it. Keyless allowances and bans start fresh, as do the single limiter's literal `'\0no-key'` bucket and composite buckets for NUL-leading strings. Ordinary string buckets retain their storage keys. During a rolling upgrade from 0.6.0-next.65, the literal key `__conn:<number>` can still share a Redis bucket with a connection on an older worker. In the composite limiter, literal `'null'` and `'undefined'` can still share buckets with keyless calls on an older worker. Those counters and bans follow the existing Redis expiry even after the last older worker stops writing them. Reapply active bans after upgrading with `ban(null, duration, tenant?)` (or `ban(dimension, null, duration, tenant?)`) for keyless calls, or pass the corresponding string to ban a literal bucket. Pass `keyBy(ws) ?? null` when forwarding a `keyBy` result to `reset`, `ban`, or `unban`, and pass `undefined` explicitly as `duration` before `tenant` when requesting the default ban duration for a tenant-scoped call.
+
+Composite rate limiters now encode keys and tenant IDs containing lone surrogates separately from well-formed Unicode. These buckets start fresh. Previously merged counters and bans remain under the literal Unicode replacement character, where Redis stored them. Avoid sending keys or tenant IDs containing lone surrogates to a mixed-version fleet. Reapply any active bans for those identities after the fleet upgrades.
+
 ### Rate-limit principal identities use version-2 tuples
 
 **Symptom.** After the upgrade every principal starts with a full allowance and
@@ -725,6 +625,94 @@ changing the factor. If a factor has to change while both versions run, set it
 from an upgraded instance first and then from an instance on the earlier
 version, which writes the old key again. A `clear()` from an upgraded instance
 removes the factor at both keys.
+
+### Redis cursor erasure receipts
+
+**Symptom.** After an erasure, an older worker can publish a queued position again. Mixing writer versions can cause delayed positions to reappear.
+
+**Action.** Stop incompatible writers before upgrading or rolling back. Follow the [cursor rollout steps](#stop-cursor-writers-for-the-erasure-state-companion-upgrade-and-rollback) below.
+
+Cursor hashes now store a movement generation on newly written positions and
+reserve fields beginning with a NUL byte followed by `cursor.erase:` for
+erasure receipts. The public roster and `list()` omit these fields. A receipt
+holds a digest of the tenant and user, an operation identifier, the movement
+generation, a timestamp and the removal state. It contains no position or user
+projection. The cursor TTL and the ordinary stale-field cleanup age it out.
+
+After a partial Redis failure, retry `purgeUser` for the same tenant and user.
+The error's `removed` count identifies how many removals that call confirmed.
+The retry also erases a newly observed position belonging to the same user.
+Workers use the erased movement generation to keep a delayed notification
+from withdrawing a later join for the same connection key.
+Upgrade all cursor workers for immediate cancellation of queued movements on
+every replica. Older workers can still flush a position they queued before
+another worker erased it.
+
+#### Stop cursor writers for the erasure-state companion upgrade and rollback
+
+A cursor hash with a non-empty first Cluster hash tag can have a string
+companion formed by appending `:erase` to its full key. For example,
+`<keyPrefix>cursor:{board}:erase` belongs to the same slot as
+`<keyPrefix>cursor:{board}`. Hashes without such a tag keep the one-key receipt
+fence and have no companion. The companion contains `0` when the hash had no
+receipts at initialization and `1` when receipt checks are required. It expires
+after the cursor TTL. Each snapshot that finds `0` extends that TTL, so an
+active hash stays quiet until an erasure writes `1`; a missing companion makes
+snapshots check the receipts for the fields they write.
+
+**Do not run one-key erasure writers and companion-based snapshot writers
+concurrently. A rolling deployment or rollback that mixes them is not
+supported.** An older erasure script does not know the companion and leaves a
+quiet `0` unchanged when it deletes a cursor and stores its receipt. A
+companion-based snapshot could then accept a delayed position for that cursor.
+A partial check for other movers or other receipts does not close this gap.
+
+For an upgrade, stop and disconnect every cursor worker running an erasure
+script without the companion `SET` before starting any worker with the
+companion-based snapshot script. Start the new workers only after the old
+writers have stopped. The snapshot script checks retained receipts in
+existing hashes, so no data rewrite is needed once the old writers are gone.
+
+For a rollback, stop and disconnect every companion-based snapshot and erasure
+worker before restarting older erasure writers. Older snapshots ignore the
+companion and continue to check the retained receipt fields, so companions may
+remain while only older workers run. Do not revoke the new key or command grants
+until all new workers have stopped.
+
+**Before restarting companion-based snapshot workers after any period in which
+one-key erasure writers have run, delete every existing `:erase` companion or
+verify that every companion has expired.** Stop the one-key writers first, and
+finish this barrier before starting any new snapshot worker. An old erasure can
+leave a retained receipt beside an existing quiet `0`; stopping the old writer
+does not change that companion. The old script cannot update state whose key it
+does not know. Removing that companion restores per-field receipt checks.
+
+For deletion, use `SCAN ... MATCH '<keyPrefix>cursor:*:erase'` on a standalone
+database or on every Redis/Valkey Cluster master, and delete only the matching
+companion keys with `DEL`. An exact known key is
+`DEL <keyPrefix>cursor:{<topic>}:erase`. On Cluster, delete keys individually or
+in same-slot groups rather than issuing one cross-slot multi-key `DEL`. The
+operator performing this cleanup needs `+scan` and `+del` in addition to key
+access; the cursor runtime role does not need those added commands. `UNLINK`
+with `+unlink` is an equivalent deletion choice.
+
+To use expiry instead, wait at least the configured cursor TTL after the last
+companion write, then verify with `SCAN` on the standalone database or every
+Cluster master that no `<keyPrefix>cursor:*:erase` key remains. Do not rely on
+elapsed time alone. Once deletion or expiry is verified, new snapshots check receipt fields with bounded
+`HMGET` calls and refuse delayed positions at or below their erased activations.
+
+The new snapshot path issues `GET` on the companion and, when it is missing,
+`EXISTS` on the cursor hash. An absent hash allows the script to set companion
+state `0` with `SET ... EX <cursor TTL>`, and a later snapshot that reads `0`
+extends it with `EXPIRE`. For an existing hash without a companion it checks the
+receipt of each field in the write with `HMGET`. Erasure sets state `1` for the
+same TTL. Grant `+get`, `+set`, `+expire`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
+existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
+both keys. An ACL that lists exact cursor keys must also grant the companion
+`<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is
+unchanged because a companion is created only when its suffix preserves the
+cursor hash's slot.
 
 ### Replay buffers keep at most `maxTopics` topics
 
@@ -842,6 +830,24 @@ Restore authority together with alarms and the PostgreSQL migration ledger,
 including counters for deleted or pending topics. See [the generation contract
 and rollout guide](docs/alarm-generations.md).
 
+### Redis alarm bucket floors
+
+**Symptom.** An older allocator can reuse a generation after compaction because it does not consult the floor hash.
+
+**Action.** Stop Redis alarm writers before upgrading to the bucket-floor allocator. Back up the durable `{alarms}:floors` hash with the existing alarm keys. Grant the runtime access to this hash and the three temporary clear keys. After the upgrade, call `compactHistory()` to reclaim settled legacy authority. The [durable alarm guide](docs/alarm-generations.md) lists the required Redis commands and restore steps.
+
+### PostgreSQL alarm counts and generation floors
+
+**Symptom.** Startup can fail on missing counter or watermark tables. Older writers do not consult the new generation floors.
+
+**Action.** Stop older alarm writers before applying alarm migrations 5 and 6. Migration 5 adds tenant-scoped execution counters. Migration 6 folds idle generation records into 256 durable watermarks. Back up the schedules, executions, counters, generation authority and watermarks together. Grant runtime DELETE on the authority, SELECT/INSERT/UPDATE on `<table>_floors` and SELECT/INSERT/UPDATE/DELETE on `<table>_counts`. See [durable alarm generations](docs/alarm-generations.md).
+
+### PostgreSQL sampler tables for jobs, tasks and dead letters
+
+**Symptom.** Store readiness fails on missing sampler tables or privileges, even when metrics are disabled.
+
+**Action.** Apply the store migrations before deploying with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on each `<table>_sampler` companion. A metrics-enabled store takes an expiring lease in that table, including through PgBouncer transaction pooling.
+
 ### Jobs and tasks tables gain trace columns; tasks gain erasure identity
 
 Only for tables created or migrated outside the package, with
@@ -919,6 +925,20 @@ grant runtime roles SELECT, INSERT, UPDATE and DELETE on `svti_tasks_receipts`.
 Existing task rows get no receipts. Earlier releases neither read nor erase
 receipts, so stop them before relying on `enqueueOnce()` erasure, and keep the
 table through a rollback ([durable enqueue receipts](docs/durable-enqueue-receipts.md#migration)).
+
+### PostgreSQL task enqueue capacity
+
+**Symptom.** Task readiness can fail on a missing pending counter or trigger. After the upgrade, `enqueue()` and `enqueueOnce()` can reject new submissions with `TASK_ENQUEUE_CAPACITY`.
+
+Tasks migration 6 adds `<table>_pending`, the pending-age index and statement triggers.
+
+**Action.** Apply `migrate(client, { store: 'tasks', table })` with the deployment role before starting runners configured with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on the companion. Back up and restore it together with the task and receipt tables, triggers and migration ledger. The migration briefly blocks task writes while it counts existing pending rows. It charges their UTF-8 PostgreSQL JSON representation, including any JSONB formatting spaces. New writes charge the exact submitted JSON bytes.
+
+Task migration 7 keeps quota accounting atomic when dispatchers claim different pending rows concurrently. A claim releases its quota for other workers at commit. A rollback restores the task and its quota together. Run `migrate(client, { store: 'tasks' })` with the deployment role before starting runners configured with `autoMigrate: false`. Restore the deferred trigger on the pending counter table alongside the task-table triggers.
+
+Use the same limits on each producer for a table. Stop old producers before relying on finite admission. Old producers contribute to the counters but do not consult them. A populated queue above its new limit keeps its rows and can accept work after sufficient pending work leaves. `maxPending` defaults to 100000 and `maxPendingBytes` to 268435456. `maxPendingPerTenant` and `maxPendingPerUser` default to unlimited. Supply a positive safe integer for a finite limit, or `Infinity` to opt out. As with other task options, `null` and `undefined` select the default. Set `forgetIdentity` from authenticated application context for tenant and user quotas. Unstamped submissions share a single tenant quota. A user quota requires a stamped user.
+
+Handle `TaskEnqueueCapacityError` where the application calls `enqueue()` or `enqueueOnce()`. Its `code` is `TASK_ENQUEUE_CAPACITY` and `limit` names the first exhausted bound. A rejected item has no receipt, task ID or state-change event. A matching live receipt is still recoverable when the queue is full. `pendingStats()` reads cluster-wide pending depth, charged input bytes and oldest pending age. `tasks_enqueue_capacity_rejections_total{limit}` counts refusals per process. The background owner reports charged bytes through `tasks_pending_input_bytes` alongside queue depth and age. Existing `postgres_cleanup_runs_total`, `postgres_cleanup_rows_total` and `postgres_cleanup_duration_seconds` report cleanup progress with `store="tasks"`.
 
 ### Job queue acknowledgements take claim handles
 
@@ -1520,6 +1540,12 @@ is reset there.
 
 ## 4. Silent behaviour changes to audit
 
+### PostgreSQL task list and state-change errors
+
+**Symptom.** A failed task returned by `tasks.list()` or emitted on `onStateChange` exposes its error `name`, `message`, string or finite numeric `code`, and any boolean flags (`truncated`, `unserialisable`) by default, omitting `stack` and `cause`.
+
+**Action.** To read the stored diagnostic stack (and any saved cause when `serializeErrorCause: true`) in an operator view, pass `includeStack: true` to `tasks.list({ includeStack: true })` or to `createTaskRunner(..., { includeStack: true })` for `onStateChange`. Existing rows support both views.
+
 ### Redis sessions honor a configured `ttl`
 
 Earlier versions ignored `ttl`. If you supplied it alone, sessions used the default sliding lifetime of 24 hours. Before upgrading, check the configured value in milliseconds. To keep the earlier lifetime, remove the option or set it to `86_400_000`.
@@ -2035,6 +2061,12 @@ passed.
 
 ## 5. Test-only
 
+### Redis test double Lua execution
+
+**Symptom.** Tests using `mockRedisClient()` to run an extension's Redis scripts, `EVAL`, `SCRIPT LOAD`, or `FUNCTION LOAD` report that Fengari is required if it is missing. The double executes script bodies against its in-memory keyspace.
+
+**Action.** Run `npm install --save-dev fengari@0.1.5` in the project that runs those tests. Ordinary mock Redis commands and production Redis clients work without Fengari.
+
 ### `mockPlatform` and `mockWs` match the adapter test platform and uWS sockets
 
 Tests importing `mockPlatform` or `mockWs` from `svelte-adapter-uws-extensions/testing`
@@ -2101,6 +2133,12 @@ find them: <!-- vocabulary-allow: a rename note must name the superseded option 
 | `buggified` (per-run flag and summary counter) | `faulted` | <!-- vocabulary-allow: rename table, superseded option name -->
 
 ## 6. New, no action required
+
+### Redis identity revocation
+
+**What changed.** Applications replacing a custom logout or erasure broadcaster can use [Redis identity revocation](docs/redis-revocation.md).
+
+**How to migrate.** Deploy the open and close hooks on every worker and await registration before switching publishers.
 
 ### Distributed locks can hand out monotonic fences
 
