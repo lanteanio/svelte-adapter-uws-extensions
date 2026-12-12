@@ -639,6 +639,8 @@ describe('cluster-only failure paths', () => {
 		try {
 			for (let i = 1; i < 140; i++) await bus.follow('room:' + i);
 			nodeB.gate = gate.promise;
+			const nodeA = cluster.conns.get('node-a');
+			nodeA.subscribed.clear();
 			cluster.setOwner('node-b');
 			cluster.redis.emit('-node');
 			await expect.poll(() => nodeB.attempts).toBe(64);
@@ -649,7 +651,6 @@ describe('cluster-only failure paths', () => {
 			await settle();
 			expect(nodeB.attempts).toBe(64);
 			cluster.setOwner('node-a');
-			const nodeA = cluster.conns.get('node-a');
 			const previous = nodeA.attempts;
 			gate.resolve();
 			await expect.poll(() => nodeA.attempts).toBeGreaterThan(previous);
@@ -2591,7 +2592,7 @@ describe('a command Redis refuses inside a batch is a failed command', () => {
 		}
 	});
 
-	it('cursor erasure: a refused REMOVE publication fails the breaker and leaves a retryable receipt', async () => {
+	it('cursor erasure: a refused REMOVE leaves a retryable receipt without settling the shared breaker', async () => {
 		const client = mockRedisClient('fr-cursor-erase-pub:');
 		const breaker = recordingBreaker();
 		const cursor = createCursor(client, { breaker });
@@ -2603,7 +2604,8 @@ describe('a command Redis refuses inside a batch is a failed command', () => {
 			const key = client.key('cursor:{room}');
 			expect(await client.redis.hget(key, 'other:c1')).toBeNull();
 			expect(JSON.parse(await client.redis.hget(key, ERASE_FIELD + 'other:c1')).state).toBe('deleted');
-			expect(breaker.failure).toHaveBeenCalled();
+			expect(breaker.failure).not.toHaveBeenCalled();
+			expect(breaker.success).not.toHaveBeenCalled();
 		} finally {
 			cursor.destroy?.();
 		}
