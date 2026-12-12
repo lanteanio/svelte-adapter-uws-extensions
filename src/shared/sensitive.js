@@ -391,19 +391,19 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 	let token = 0, rawToken = 0, lastColon = -1, lastQuestion = -1, lastHash = -1;
 	const rawStarts = [];
 	let socketPath = rootSocket, socketQuery = false, socketField = -1, socketQueryStart = -1, nextAmp = -1;
-	let authorityEnd = -1, lastAt = -1, lastHostAt = -1, wordBeforeAt = -1;
+	let networkPath = -1, authorityEnd = -1, lastAt = -1, lastHostAt = -1, wordBeforeAt = -1;
 	let separateAddress = false, mailHost = false;
 	for (let i = 0; i < scan.length; i++) {
 		while (boundaries[boundary] <= i) boundary++;
 		const char = scan[i];
 		const hadRawControl = controlCount !== null && i > 0 && controlCount[i] > controlCount[i - 1];
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
-		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
+		const slashBoundary = char === '/' && (i === token || hadRawControl || (i !== networkPath && startsAddressPath(scan, i)));
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
-		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
+		const relative = slashBoundary && scan[i + 1] === '/';
 		const immediateDoubleSlash = scan[i + 1] === '/' && !(controlCount !== null && controlCount[i + 1] > controlCount[i]);
-		if (char === '/' && slashBoundary && !immediateDoubleSlash) socketPath = true;
+		if (slashBoundary && !immediateDoubleSlash) socketPath = true;
 		// ioredis also accepts user:password@host without a scheme, and
 		// pg-connection-string accepts scheme-only postgres:app?host=...&password=...
 		// An address can begin at a token boundary inside a driver message.
@@ -415,8 +415,8 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 				name = scan.slice(rawToken, i);
 			}
 		}
-		const bare = name !== null;
-		const pgScheme = bare && hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i);
+		const pgScheme = char === ':' && !scheme && /postgres(?:ql)?$/i.test(scan.slice(Math.max(0, i - 10), i));
+		const bare = name !== null || pgScheme;
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -434,6 +434,9 @@ function collectRedactionRanges(url, addressField, unescapeSlashes) {
 					}
 					authorityEnd++;
 				}
+				// A bracketed IPv6 host or a trailing DNS dot can end in
+				// punctuation just before the network URL's path.
+				if ((scheme || relative) && !/\s/.test(scan.slice(start, authorityEnd))) networkPath = authorityEnd;
 				wordBeforeAt = lastHostAt;
 				while (wordBeforeAt > start && scan[wordBeforeAt - 1] !== ' ') wordBeforeAt--;
 				let hostEnd = lastHostAt >= start ? lastHostAt + 1 : -1;
@@ -554,29 +557,22 @@ function rangeHasUrlControl(raw, scanStart, scanEnd) {
 }
 
 /**
- * Return `true` when `token` or any recent control/bracket boundary in
- * `rawStarts` begins a `postgres` / `postgresql` scheme token ending at `i`.
- * Bounded to `i - 10` (length of `postgresql`), so O(1) per `:`.
+ * Free text can wrap an address in punctuation or terminal formatting.
+ * Recognize the address itself instead of enumerating diagnostic delimiters.
+ * A slash after an ordinary path word belongs to that path.
  * @param {string} scan
- * @param {number[]} rawStarts
- * @param {number} token
- * @param {number} lastColon
- * @param {number} lastQuestion
  * @param {number} i
  */
-function hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i) {
-	const minStart = i - 10;
-	if (token >= minStart && lastColon < token && lastQuestion < token && /^postgres(?:ql)?$/i.test(scan.slice(token, i))) {
-		return true;
-	}
-	for (let k = rawStarts.length - 1; k >= 0; k--) {
-		const s = rawStarts[k];
-		if (s < minStart) break;
-		if (s > token && lastColon < s && lastQuestion < s && /^postgres(?:ql)?$/i.test(scan.slice(s, i))) {
-			return true;
-		}
-	}
-	return false;
+function startsAddressPath(scan, i) {
+	if (scan[i + 1] === '/') return scan[i - 1] !== ':';
+	// Escaped slashes are decoded in the companion scan. Counting each
+	// one as a socket start would misread JSON-quoted network URLs.
+	if (!/[a-z0-9/\\]/i.test(scan[i - 1])) return true;
+	// ANSI SGR (color/style) ends with a letter. Walk only its parameters.
+	if (scan[i - 1] !== 'm') return false;
+	let p = i - 2;
+	while (p >= 0 && /[0-9:;]/.test(scan[p])) p--;
+	return scan[p] === '\x9b' || (scan[p] === '[' && scan[p - 1] === '\x1b');
 }
 
 /**
@@ -611,6 +607,9 @@ function hasBareQueryHost(scan, rawStarts, token, minStart, end) {
 			badIpv6 = p;
 		}
 		if (ch === ':') {
+			// pg also accepts opaque URLs such as db:main?host=...&password=...
+			// with a non-numeric path after the colon instead of a port.
+			if (p > minStart && /[a-z]/i.test(scan[p - 1]) && scan[p + 1] !== '\\' && badHostChar === slash) return true;
 			colonPos = p;
 			validPortAtColon = nonDigit >= slash;
 		}
@@ -936,17 +935,17 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 	}
 	let active = headActive, query = false, fragment = false, pendingQuery = headActive;
 	let socketPath = detailRootSocket, socketQuery = false;
-	let authorityEnd = -1, lastAt = -1, lastHostAt = -1;
+	let networkPath = -1, authorityEnd = -1, lastAt = -1, lastHostAt = -1;
 	for (let i = 0; i < scan.length; i++) {
 		const char = scan[i];
 		const hadRawControl = controlCount !== null && i > 0 && controlCount[i] > controlCount[i - 1];
 		if (hadRawControl) { rawToken = i; rawStarts.push(i); }
-		const slashBoundary = i === token || hadRawControl || /[\s\x00-\x1f\[]/.test(scan[i - 1]);
+		const slashBoundary = char === '/' && (i === token || hadRawControl || (i !== networkPath && startsAddressPath(scan, i)));
 		const scheme = char === ':' && scan.startsWith('//', i + 1);
 		const validTokenScheme = scheme && lastColon < token && /^[a-z][a-z0-9+.-]*$/i.test(scan.slice(token, i));
-		const relative = char === '/' && scan[i + 1] === '/' && slashBoundary;
+		const relative = slashBoundary && scan[i + 1] === '/';
 		const immediateDoubleSlash = scan[i + 1] === '/' && !(controlCount !== null && controlCount[i + 1] > controlCount[i]);
-		if (char === '/' && slashBoundary && !immediateDoubleSlash) socketPath = true;
+		if (slashBoundary && !immediateDoubleSlash) socketPath = true;
 		let name = null;
 		if (char === ':' && !scheme) {
 			if (lastColon < token && lastQuestion < token && /^[^:/?# ]*$/.test(scan.slice(token, i))) {
@@ -955,8 +954,8 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 				name = scan.slice(rawToken, i);
 			}
 		}
-		const bare = name !== null;
-		const pgScheme = bare && hasPgSchemeStart(scan, rawStarts, token, lastColon, lastQuestion, i);
+		const pgScheme = char === ':' && !scheme && /postgres(?:ql)?$/i.test(scan.slice(Math.max(0, i - 10), i));
+		const bare = name !== null || pgScheme;
 		if (char === ':') lastColon = i;
 		if (scheme || relative || bare) {
 			const start = scheme ? i + 3 : relative ? i + 2 : i + 1;
@@ -971,6 +970,9 @@ function canSplitLuaTrailerView(head, detail, trailer, tail, safeTail, safeDetai
 					}
 					authorityEnd++;
 				}
+				// A bracketed IPv6 host or a trailing DNS dot can end in
+				// punctuation just before the network URL's path.
+				if ((scheme || relative) && !/\s/.test(scan.slice(start, authorityEnd))) networkPath = authorityEnd;
 			}
 			if ((scheme || relative) && authorityEnd === scan.length) {
 				if (!selfContainedJson || lastAt < start) return false;

@@ -89,7 +89,10 @@ export const STRIP_MAX_NODES: number;
  *   separate mailbox or address is kept. An explicit scheme disambiguates
  *   a username and password that would otherwise read as that prose.
  *   Named connection fields in JSON, including dsn, url and
- *   connectionString, are read as addresses.
+ *   connectionString, are read as addresses. Diagnostic punctuation and
+ *   terminal styling can precede an address. The scanner also checks
+ *   repeated JSON slash escaping in free text and PostgreSQL query options
+ *   on scheme-only addresses.
  * - **Every URL in the string.** Whole messages and whole stack traces are
  *   valid input and routinely carry the DSN more than once. The scan does
  *   not stop at whitespace or punctuation, since pg and ioredis accept both

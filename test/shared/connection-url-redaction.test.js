@@ -3,6 +3,8 @@ import pg from 'pg';
 import Redis from 'ioredis';
 import { inspect } from 'node:util';
 import { redactConnectionUrl } from '../../src/shared/sensitive.js';
+import { withoutCommandData } from '../../src/shared/command-errors.js';
+import { describeValue } from '../../src/shared/options.js';
 import { createPgClient } from '../../src/postgres/index.js';
 import { createRedisClient } from '../../src/redis/index.js';
 import { ReplayStorageError } from '../../src/shared/replay-helpers.js';
@@ -52,12 +54,49 @@ const redisAddresses = [
 ];
 for (const [dsn] of redisAddresses) corpus.push({ dsn });
 
+// Wrappers belong to diagnostics, outside the value parsed by the driver.
+const prefixedAddresses = [
+	['//user:credential@cache.internal', '//user:***@cache.internal'],
+	['/run/redis.sock?db=2&password=credential#suffix&x=1', '/run/redis.sock?db=2&password=***&x=1'],
+	['postgres:app?host=db&password=credential&x=1', 'postgres:app?host=db&password=***&x=1'],
+	['postgresql:app?password=credential&x=1', 'postgresql:app?password=***&x=1'],
+	['pg:app?password=credential&x=1', 'pg:app?password=***&x=1'],
+	['db:main?host=db&password=credential&x=1', 'db:main?host=db&password=***&x=1']
+];
+const diagnosticPrefixes = ['*', '_', '~', '\x1b[31m', '\x1b[1;33m', '\u00ab', '\u300c', '\u2060', '!', '+', '^', '$', '%', ')', ']', '}', '.', '-'];
+for (const prefix of diagnosticPrefixes) {
+	for (const [dsn] of prefixedAddresses) corpus.push({ dsn: prefix + dsn });
+}
+
 afterEach(() => {
 	setOperationalEventSink(null);
 	vi.restoreAllMocks();
 });
 
 describe('connection password delimiters', () => {
+	it.each(prefixedAddresses)('masks driver credentials after diagnostic formatting in %s', (dsn, safe) => {
+		if (dsn.startsWith('/')) {
+			const driver = new Redis(dsn, { lazyConnect: true });
+			try { expect(driver.options.password).toBe(dsn.includes('#') ? 'credential#suffix' : 'credential'); }
+			finally { driver.disconnect(); }
+		} else {
+			expect(new pg.Client(dsn).connectionParameters.password).toBe('credential');
+		}
+		for (const prefix of diagnosticPrefixes) {
+			const detail = 'connect to ' + prefix + dsn;
+			expect(redactConnectionUrl(detail)).toBe('connect to ' + prefix + safe);
+			expect(withoutCommandData(new Error(detail)).message).not.toMatch(/credential|suffix/);
+			expect(describeValue(detail)).not.toMatch(/credential|suffix/);
+		}
+	});
+
+	it('retains the fragment on a network path after a bracketed host or trailing DNS dot', () => {
+		for (const url of ['redis://[::1]/0', '//[::1]/0', 'postgres://host./app']) {
+			expect(redactConnectionUrl(url + '?password=credential#fragment')).toBe(url + '?password=***#fragment');
+			expect(redactConnectionUrl(url + '#anchor?password=label')).toBe(url + '#anchor?password=label');
+		}
+	});
+
 	it('masks addresses in quoted diagnostic text while retaining adjacent fields', () => {
 		const network = 'demo:credential@cache.internal';
 		const safeNetwork = 'demo:***@cache.internal';
