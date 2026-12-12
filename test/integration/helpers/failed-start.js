@@ -1,3 +1,24 @@
+import { spawnSync } from 'node:child_process';
+
+// Compose can start some services before the daemon reports a busy host
+// port. Repeating the same up converges that project without discarding
+// volumes. The caller still tears it down if the second attempt fails.
+export function runCompose(command, args, options) {
+	if (!args.includes('up')) return spawnSync(command, args, options);
+	const attempt = () => {
+		const result = spawnSync(command, args, { ...options, stdio: ['inherit', 'inherit', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
+		if (result.stderr && options.stdio !== 'pipe') process.stderr.write(result.stderr);
+		return result;
+	};
+	const result = attempt();
+	if (!result.error && result.status !== 0 && /address already in use|port is already allocated|only one usage of each socket address/i.test(result.stderr)) {
+		console.warn('[integration] host port busy, retrying compose up once');
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+		return attempt();
+	}
+	return result;
+}
+
 /**
  * Remove a stack whose start failed part way: the containers that did start
  * keep running otherwise, because Vitest runs no teardown for a global setup

@@ -9,7 +9,7 @@ services:
     image: ${INTEGRATION_REDIS_IMAGE:-redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541}
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_HOST_PORT:-56379}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_HOST_PORT:-26379}:6379"
     tmpfs:
       - /data
     healthcheck:
@@ -27,7 +27,7 @@ services:
       POSTGRES_PASSWORD: test
       POSTGRES_DB: test
     ports:
-      - "127.0.0.1:${INTEGRATION_POSTGRES_HOST_PORT:-55432}:5432"
+      - "127.0.0.1:${INTEGRATION_POSTGRES_HOST_PORT:-25432}:5432"
     tmpfs:
       - /var/lib/postgresql
     healthcheck:

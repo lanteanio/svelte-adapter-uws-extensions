@@ -1,14 +1,14 @@
+import { runCompose } from '../test/integration/helpers/failed-start.js';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createPgClient } from '../src/postgres/index.js';
 import { verifyPostgresVersion } from './check-postgres-support.js';
 
 const composePath = fileURLToPath(new URL('../test/integration/docker-compose.yml', import.meta.url));
 const project = process.env.INTEGRATION_COMPOSE_PROJECT || 'extensions-postgres-floor';
-const port = process.env.INTEGRATION_POSTGRES_HOST_PORT || '55432';
+const port = process.env.INTEGRATION_POSTGRES_HOST_PORT || '25432';
 function compose(args) {
-	const result = spawnSync('docker', ['compose', '-p', project, '-f', composePath, ...args], { stdio: 'inherit', windowsHide: true });
+	const result = runCompose('docker', ['compose', '-p', project, '-f', composePath, ...args], { stdio: 'inherit', windowsHide: true });
 	if (result.error || result.status !== 0) throw result.error ?? new Error('docker compose failed');
 }
 async function main() {

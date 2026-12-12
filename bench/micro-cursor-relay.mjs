@@ -3,14 +3,14 @@
 //   docker compose -p cursor-bench -f test/integration/docker-compose.yml up -d --wait redis
 //   node bench/micro-cursor-relay.mjs ../baseline [../candidate]
 //   docker compose -p cursor-bench -f test/integration/docker-compose.yml down
-// INTEGRATION_REDIS_HOST_PORT overrides the default host port, 56379.
+// INTEGRATION_REDIS_HOST_PORT overrides the default host port, 26379.
 
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const port = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 56379;
+const port = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 26379;
 const batchSize = 512;
 const batchesPerRound = 12;
 const rounds = 12;

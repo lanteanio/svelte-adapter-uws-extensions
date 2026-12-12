@@ -52,7 +52,7 @@ if stored > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
 return stored
 `;
 
-const url = process.env.CURSOR_BENCH_REDIS_URL || 'redis://127.0.0.1:56379';
+const url = process.env.CURSOR_BENCH_REDIS_URL || 'redis://127.0.0.1:26379';
 const aged = process.env.CURSOR_BENCH_AGED === '1';
 const ttl = aged ? 1 : 60;
 const scriptPath = fileURLToPath(import.meta.url);

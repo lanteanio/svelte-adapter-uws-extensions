@@ -4775,12 +4775,12 @@ Each storage command runs one backend suite. The Redis-backed plugins (`redis/**
 | `npm run test:integration:valkey-cluster-mirror` | `redis/**` | Valkey Cluster |
 | `npm run test:integration` | umbrella - runs every integration tier | loopback UDP and all storage backends |
 
-The Redis-backed plugins are tested across `{Redis, Valkey} x {solo, cluster}` for backend parity; Postgres also runs through PgBouncer. Storage commands use the appropriate Compose stack under [`test/integration/`](https://github.com/lanteanio/svelte-adapter-uws-extensions/tree/dev/test/integration), starting only the services needed for that tier (standalone Redis on `56379`, Postgres on `55432` by default). Each storage tier's `global-setup-*.js` starts its stack, exports its connection variables, and tears the stack down with `docker compose down -v` afterwards. The NTP suite binds and closes its own loopback sockets without contacting public servers.
+The Redis-backed plugins are tested across `{Redis, Valkey} x {solo, cluster}` for backend parity; Postgres also runs through PgBouncer. Storage commands use the appropriate Compose stack under [`test/integration/`](https://github.com/lanteanio/svelte-adapter-uws-extensions/tree/dev/test/integration), starting only the services needed for that tier (standalone Redis on `26379`, Postgres on `25432` by default). Each storage tier's `global-setup-*.js` starts its stack, exports its connection variables, and tears the stack down with `docker compose down -v` afterwards. The NTP suite binds and closes its own loopback sockets without contacting public servers.
 
 The host ports and compose project name are env-var overridable for running multiple stacks side-by-side on the same machine. The Redis and Postgres tiers use `INTEGRATION_COMPOSE_PROJECT` as given; the Valkey, Redis Cluster, Valkey Cluster and PgBouncer stacks append `-valkey`, `-cluster`, `-valkey-cluster` and `-pgbouncer`, so one exported value never names two compose projects:
 
 ```bash
-INTEGRATION_REDIS_HOST_PORT=56380 \
+INTEGRATION_REDIS_HOST_PORT=26380 \
 INTEGRATION_COMPOSE_PROJECT=my-slice \
 npm run test:integration:redis
 ```

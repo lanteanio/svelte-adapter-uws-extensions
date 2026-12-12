@@ -1,7 +1,6 @@
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -11,16 +10,16 @@ const composePath = path.join(__dirname, 'docker-compose.yml');
 // suites (test/integration/redis/**) never open a Postgres connection, so the
 // postgres service is not started - this tier is one backend, one suite. Override
 // the host port / project to run side-by-side with another stack:
-//   INTEGRATION_REDIS_HOST_PORT=56390 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:redis
-const REDIS_HOST_PORT = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 56379;
+//   INTEGRATION_REDIS_HOST_PORT=26390 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:redis
+const REDIS_HOST_PORT = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 26379;
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
-	|| (REDIS_HOST_PORT === 56379
+	|| (REDIS_HOST_PORT === 26379
 		? 'svelte-adapter-uws-ext-int-redis'
 		: `svelte-adapter-uws-ext-int-redis-${REDIS_HOST_PORT}`);
 const REDIS_URL = `redis://127.0.0.1:${REDIS_HOST_PORT}`;
 
 function compose(args) {
-	const result = spawnSync('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {
+	const result = runCompose('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {
 		stdio: 'inherit',
 		encoding: 'utf8',
 		env: { ...process.env, INTEGRATION_REDIS_HOST_PORT: String(REDIS_HOST_PORT) }

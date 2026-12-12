@@ -1,9 +1,8 @@
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPgClient } from '../../src/postgres/index.js';
 import { verifyPostgresVersion } from '../../scripts/check-postgres-support.js';
-import { removeFailedStack } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -15,16 +14,16 @@ const composePath = path.join(__dirname, 'docker-compose.yml');
 // is no "Valkey of Postgres", so unlike the Redis suite this tier has no backend
 // variants; it is the single Postgres integration command. Override host port /
 // project to run side-by-side with another stack:
-//   INTEGRATION_POSTGRES_HOST_PORT=55440 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:postgres
-const POSTGRES_HOST_PORT = Number(process.env.INTEGRATION_POSTGRES_HOST_PORT) || 55432;
+//   INTEGRATION_POSTGRES_HOST_PORT=25440 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:postgres
+const POSTGRES_HOST_PORT = Number(process.env.INTEGRATION_POSTGRES_HOST_PORT) || 25432;
 export const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
-	|| (POSTGRES_HOST_PORT === 55432
+	|| (POSTGRES_HOST_PORT === 25432
 		? 'svelte-adapter-uws-ext-int-postgres'
 		: `svelte-adapter-uws-ext-int-postgres-${POSTGRES_HOST_PORT}`);
 const POSTGRES_URL = `postgres://test:test@127.0.0.1:${POSTGRES_HOST_PORT}/test`;
 
 function compose(args) {
-	const result = spawnSync('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {
+	const result = runCompose('docker', ['compose', '-p', PROJECT_NAME, '-f', composePath, ...args], {
 		stdio: 'inherit',
 		encoding: 'utf8',
 		env: { ...process.env, INTEGRATION_POSTGRES_HOST_PORT: String(POSTGRES_HOST_PORT) }

@@ -189,11 +189,11 @@ refuses a stale table, EOL line, unpinned image or missing workflow lane.
 ## Backend setup and isolation
 
 Integration commands create and tear down their own Compose stacks. Run tiers
-sequentially on one machine. The Redis and Postgres defaults use ports 56379 and
-55432; Valkey uses 56381. Redis Cluster uses 57000-57005 and subnet 10.249.0.0/24;
-Valkey Cluster uses 57100-57105 and subnet 10.249.1.0/24. Both subnets sit
+sequentially on one machine. The Redis and Postgres defaults use ports 26379 and
+25432; Valkey uses 26381. Redis Cluster uses 27000-27005 and subnet 10.249.0.0/24;
+Valkey Cluster uses 27100-27105 and subnet 10.249.1.0/24. Both subnets sit
 outside Docker's default address pools. The PgBouncer session and transaction
-pools use 55433 and 55434 in front of their own Postgres on the Postgres port.
+pools use 25433 and 25434 in front of their own Postgres on the Postgres port.
 Check for conflicts with other stacks before starting cluster tests. Do not stop
 another project's stack.
 
@@ -212,7 +212,7 @@ the environment supplies.
 For an isolated standalone run, choose both a free port and a unique project:
 
 ```powershell
-$env:INTEGRATION_REDIS_HOST_PORT = '56390'
+$env:INTEGRATION_REDIS_HOST_PORT = '26390'
 $env:INTEGRATION_COMPOSE_PROJECT = 'extensions-local-check'
 npm run verify:redis
 ```

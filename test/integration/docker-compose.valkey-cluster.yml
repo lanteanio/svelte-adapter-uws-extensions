@@ -1,7 +1,7 @@
 # Valkey Cluster integration test stack: 6 nodes (3 masters + 3 replicas),
 # the Valkey analogue of docker-compose.cluster.yml. A distinct bridge subnet
 # (INTEGRATION_VALKEY_CLUSTER_SUBNET, default 10.249.1.0/24) and host-port range
-# (571xx) let a Valkey cluster run beside the Redis cluster (10.249.0.0/24, 570xx)
+# (271xx) let a Valkey cluster run beside the Redis cluster (10.249.0.0/24, 270xx)
 # without colliding. Static IPs let the
 # test client build a natMap translating each node's docker-internal IP back to
 # its host port (clients can't follow MOVED to internal bridge IPs otherwise).
@@ -16,7 +16,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE:-57100}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE:-27100}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.10
@@ -33,7 +33,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_1_PORT:-57101}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_1_PORT:-27101}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.11
@@ -50,7 +50,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_2_PORT:-57102}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_2_PORT:-27102}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.12
@@ -67,7 +67,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_3_PORT:-57103}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_3_PORT:-27103}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.13
@@ -84,7 +84,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_4_PORT:-57104}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_4_PORT:-27104}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.14
@@ -101,7 +101,7 @@ services:
               "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "5000",
               "--appendonly", "no", "--save", ""]
     ports:
-      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_5_PORT:-57105}:6379"
+      - "127.0.0.1:${INTEGRATION_VALKEY_CLUSTER_NODE_5_PORT:-27105}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_VALKEY_CLUSTER_SUBNET:-10.249.1}.15

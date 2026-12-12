@@ -1,18 +1,17 @@
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.cluster.yml');
 
-// Host ports default to a 6-port range starting at 57000. Override via env
+// Host ports default to a 6-port range starting at 27000. Override via env
 // when running multiple cluster stacks in parallel (worktree agents, CI
 // matrix slices, etc.):
 //   INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE=58000 \
 //   INTEGRATION_COMPOSE_PROJECT=my-stack \
 //   npm run test:integration:cluster
-const BASE_PORT = Number(process.env.INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE) || 57000;
+const BASE_PORT = Number(process.env.INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE) || 27000;
 const NODE_PORTS = [
 	BASE_PORT,
 	BASE_PORT + 1,
@@ -26,7 +25,7 @@ const NODE_PORTS = [
 // suffix: one exported project name never names two compose projects.
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	? `${process.env.INTEGRATION_COMPOSE_PROJECT}-cluster`
-	: (BASE_PORT === 57000
+	: (BASE_PORT === 27000
 		? 'svelte-adapter-uws-extensions-cluster'
 		: `svelte-adapter-uws-ext-cluster-${BASE_PORT}`);
 
@@ -53,7 +52,7 @@ const NAT_MAP = Object.fromEntries(NODE_PORTS.map((port, index) => [
 ]));
 
 function compose(args, opts = {}) {
-	const result = spawnSync(
+	const result = runCompose(
 		'docker',
 		['compose', '-p', PROJECT_NAME, '-f', composePath, ...args],
 		{

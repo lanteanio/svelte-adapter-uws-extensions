@@ -9,10 +9,10 @@
  *
  * Usage:
  *   docker compose -f test/integration/docker-compose.yml up -d --wait
- *   BENCH_REDIS_URL=redis://127.0.0.1:56379 node bench/01-publish-batched-bus.mjs
+ *   BENCH_REDIS_URL=redis://127.0.0.1:26379 node bench/01-publish-batched-bus.mjs
  *
  * Environment:
- *   BENCH_REDIS_URL    redis URL (default: integration stack at 127.0.0.1:56379)
+ *   BENCH_REDIS_URL    redis URL (default: integration stack at 127.0.0.1:26379)
  *   BENCH_ITERATIONS   iterations per profile (default: 500)
  *   BENCH_WARMUP       warmup iterations (default: 50)
  *
@@ -26,7 +26,7 @@ import { createRedisClient } from '../src/redis/index.js';
 import { createPubSubBus } from '../src/redis/pubsub.js';
 import { mockPlatform } from '../src/testing/mock-platform.js';
 
-const URL = process.env.BENCH_REDIS_URL || process.env.INTEGRATION_REDIS_URL || 'redis://127.0.0.1:56379';
+const URL = process.env.BENCH_REDIS_URL || process.env.INTEGRATION_REDIS_URL || 'redis://127.0.0.1:26379';
 const ITERATIONS = parseInt(process.env.BENCH_ITERATIONS || '500', 10);
 const WARMUP = parseInt(process.env.BENCH_WARMUP || '50', 10);
 

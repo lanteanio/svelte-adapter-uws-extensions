@@ -70,7 +70,7 @@ services:
   redis-node-0:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE:-57000}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE:-27000}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.10
@@ -84,7 +84,7 @@ services:
   redis-node-1:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_1_PORT:-57001}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_1_PORT:-27001}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.11
@@ -98,7 +98,7 @@ services:
   redis-node-2:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_2_PORT:-57002}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_2_PORT:-27002}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.12
@@ -112,7 +112,7 @@ services:
   redis-node-3:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_3_PORT:-57003}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_3_PORT:-27003}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.13
@@ -126,7 +126,7 @@ services:
   redis-node-4:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_4_PORT:-57004}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_4_PORT:-27004}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.14
@@ -140,7 +140,7 @@ services:
   redis-node-5:
     <<: *cluster-node
     ports:
-      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_5_PORT:-57005}:6379"
+      - "127.0.0.1:${INTEGRATION_REDIS_CLUSTER_NODE_5_PORT:-27005}:6379"
     networks:
       cluster:
         ipv4_address: ${INTEGRATION_REDIS_CLUSTER_SUBNET:-10.249.0}.15

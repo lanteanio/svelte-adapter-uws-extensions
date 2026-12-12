@@ -13,7 +13,7 @@
 import Redis from 'ioredis';
 import { performance } from 'node:perf_hooks';
 
-const PORT = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 56379;
+const PORT = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 26379;
 const TOPIC_COUNTS = [10, 50, 200, 500];
 const ITERS = 100;
 

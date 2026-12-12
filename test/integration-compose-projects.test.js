@@ -5,6 +5,7 @@ vi.mock('node:child_process', () => ({ spawnSync }));
 
 const previousProject = process.env.INTEGRATION_COMPOSE_PROJECT;
 process.env.INTEGRATION_COMPOSE_PROJECT = 'shared-integration-project';
+const { runCompose } = await import('./integration/helpers/failed-start.js');
 const standalone = await import('./integration/global-setup-redis.js');
 const cluster = await import('./integration/global-setup-cluster.js');
 if (previousProject === undefined) delete process.env.INTEGRATION_COMPOSE_PROJECT;
@@ -27,6 +28,27 @@ afterEach(() => {
 });
 
 describe('integration stack start failures', () => {
+	it('retries a transient port conflict once with the same project and options', () => {
+		const conflict = { status: 1, stderr: 'failed to bind host port: address already in use' };
+		const args = ['compose', '-p', 'one', 'up', '--wait'];
+		const options = { stdio: 'pipe', env: { PORT: '21000' } };
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			spawnSync.mockReturnValueOnce(conflict);
+			expect(runCompose('docker', args, options).status).toBe(0);
+			expect(spawnSync.mock.calls[0]).toEqual(spawnSync.mock.calls[1]);
+			spawnSync.mockReset().mockReturnValue(conflict);
+			expect(runCompose('docker', args, options)).toBe(conflict);
+			expect(spawnSync).toHaveBeenCalledTimes(2);
+		} finally { warn.mockRestore(); }
+	});
+
+	it('does not retry unrelated startup failures', () => {
+		spawnSync.mockReturnValue({ status: 1, stderr: 'image not found' });
+		expect(runCompose('docker', ['compose', 'up'], { stdio: 'pipe' }).status).toBe(1);
+		expect(spawnSync).toHaveBeenCalledTimes(1);
+	});
+
 	it.each(['redis', 'postgres', 'pgbouncer', 'valkey', 'cluster', 'valkey-cluster'])('the %s setup removes a stack whose start failed', async (name) => {
 		const { default: setup } = await import(`./integration/global-setup-${name}.js`);
 		spawnSync.mockImplementation((command, args) => ({ status: args.includes('up') ? 1 : 0 }));

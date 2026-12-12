@@ -1,7 +1,6 @@
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose } from './helpers/failed-start.js';
 
 // Valkey integration tier: brings up a real Valkey server and points
 // INTEGRATION_REDIS_URL at it, so the Redis-backed integration suite
@@ -12,9 +11,9 @@ import { removeFailedStack } from './helpers/failed-start.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.valkey.yml');
 
-// A distinct default port (56381) from the Redis solo tier (56379) and the
+// A distinct default port (26381) from the Redis solo tier (26379) and the
 // cluster tier so a Valkey run can sit beside them without a clash.
-const VALKEY_HOST_PORT = Number(process.env.INTEGRATION_VALKEY_HOST_PORT) || 56381;
+const VALKEY_HOST_PORT = Number(process.env.INTEGRATION_VALKEY_HOST_PORT) || 26381;
 // Suffixed like the other stacks so one exported project name never names
 // two compose projects.
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
@@ -23,7 +22,7 @@ const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 const REDIS_URL = `redis://127.0.0.1:${VALKEY_HOST_PORT}`;
 
 function compose(args) {
-	const result = spawnSync(
+	const result = runCompose(
 		'docker',
 		['compose', '-p', PROJECT_NAME, '-f', composePath, ...args],
 		{

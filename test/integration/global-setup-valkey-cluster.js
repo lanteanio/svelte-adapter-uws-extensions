@@ -1,26 +1,25 @@
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose } from './helpers/failed-start.js';
 
 // Valkey Cluster global-setup: the Valkey analogue of global-setup-cluster.js.
 // Brings up the 6-node Valkey cluster (docker-compose.valkey-cluster.yml) and
 // exposes the node list + natMap the same way, so the cluster-aware suites run
-// unchanged against Valkey. Distinct default ports (571xx) and bridge subnet
+// unchanged against Valkey. Distinct default ports (271xx) and bridge subnet
 // (INTEGRATION_VALKEY_CLUSTER_SUBNET, default 10.249.1) let it sit beside the
 // Redis cluster.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.valkey-cluster.yml');
 
-const BASE_PORT = Number(process.env.INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE) || 57100;
+const BASE_PORT = Number(process.env.INTEGRATION_VALKEY_CLUSTER_HOST_PORT_BASE) || 27100;
 const NODE_PORTS = [BASE_PORT, BASE_PORT + 1, BASE_PORT + 2, BASE_PORT + 3, BASE_PORT + 4, BASE_PORT + 5];
 
 // Suffixed like the other stacks so one exported project name never names
 // two compose projects.
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	? `${process.env.INTEGRATION_COMPOSE_PROJECT}-valkey-cluster`
-	: (BASE_PORT === 57100
+	: (BASE_PORT === 27100
 		? 'svelte-adapter-uws-extensions-valkey-cluster'
 		: `svelte-adapter-uws-ext-valkey-cluster-${BASE_PORT}`);
 
@@ -44,7 +43,7 @@ const NAT_MAP = Object.fromEntries(NODE_PORTS.map((port, index) => [
 ]));
 
 function compose(args) {
-	const result = spawnSync(
+	const result = runCompose(
 		'docker',
 		['compose', '-p', PROJECT_NAME, '-f', composePath, ...args],
 		{
