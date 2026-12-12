@@ -199,7 +199,7 @@ for (const backend of BACKENDS) {
 			// ttl 600 s: 'aaa' was published 10 s ago, 'zzz' 500 s ago.
 			await client.redis.set(key('seq', 'aaa'), '3', 'PX', 590_000);
 			await client.redis.set(key('seq', 'zzz'), '3', 'PX', 100_000);
-			const replay = create({ maxTopics: 2, ttl: 600 });
+			const replay = create({ maxTopics: 2, ttlSeconds: 600 });
 			await publishAt(replay, clock, 'fresh');
 			expect(await replay.seq('zzz')).toBe(0);
 			expect(await replay.seq('aaa')).toBe(3);

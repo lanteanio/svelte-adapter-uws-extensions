@@ -27,7 +27,7 @@ describe('tracked extension subscriptions', () => {
 	it('keeps presence join and leave accounting equal to the registry', async () => {
 		const client = mockRedisClient('accounting:');
 		const platform = mockPlatform();
-		const presence = createPresence(client, { key: 'id', heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', heartbeat: 60000, ttlSeconds: 180 });
 		const ws = mockWs({ id: 'alice' });
 		try {
 			await presence.join(ws, 'room', platform);

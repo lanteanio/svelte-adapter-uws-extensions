@@ -124,7 +124,7 @@ describe('cursor relay recovery', () => {
 
 	it('keeps renewed membership independent of expired positions and rejects outdated join and roster generations', async () => {
 		virtualClock();
-		const { cursor, client, platform } = setup({ ttl: 3 });
+		const { cursor, client, platform } = setup({ ttlSeconds: 3 });
 		const watcher = mockWs({ id: 'watcher' });
 		await cursor.attach(watcher, 'board', platform);
 		const member = { key: 'peer:1', user: { id: 'live' } };
@@ -172,7 +172,7 @@ describe('cursor relay recovery', () => {
 
 	it('expires a renewable member after three missed renewals even with a long position TTL', async () => {
 		virtualClock();
-		const { cursor, client, platform } = setup({ ttl: 300 });
+		const { cursor, client, platform } = setup({ ttlSeconds: 300 });
 		const watcher = mockWs({ id: 'watcher' });
 		await cursor.attach(watcher, 'board', platform);
 		const member = { key: 'peer:1', user: { id: 'live' } };
@@ -391,7 +391,7 @@ describe('cursor relay recovery', () => {
 
 	it('announces an idle mover again before its first resumed update even below the movement threshold', async () => {
 		virtualClock();
-		const { cursor, platform } = setup({ ttl: 1, minMove: 10 });
+		const { cursor, platform } = setup({ ttlSeconds: 1, minMove: 10 });
 		const mover = mockWs({ id: 'local' });
 		await cursor.attach(mover, 'board', platform);
 		cursor.update(mover, 'board', { x: 1, y: 1 }, platform);

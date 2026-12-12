@@ -61,7 +61,7 @@ it('runs all six stores and maintenance using a real non-owner login with only d
 		}, clear(handle) { if (!handle?.cb) native.clear(handle); },
 		setInterval(cb, ms) { intervals.set(ms, cb); return { unref() {} }; }, clearInterval() {}
 	} });
-	const replay = createReplay(runtime, { autoMigrate: false, cleanupInterval: 1011, size: 2, ttl: 60 });
+	const replay = createReplay(runtime, { autoMigrate: false, cleanupInterval: 1011, size: 2, ttlSeconds: 60 });
 	const replayCleanup = timers.get(1011);
 	const jobs = createJobQueue(runtime, { autoMigrate: false });
 	const tasks = createTaskRunner(runtime, { autoMigrate: false, cleanupInterval: 1013, rowTtl: 1, recoveryInterval: 2011, dispatchInterval: 2012 });

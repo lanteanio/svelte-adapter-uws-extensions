@@ -367,7 +367,7 @@ describeIntegration('redis replay (integration)', () => {
 
 	describe('TTL (real EXPIRE applied by the Lua script)', () => {
 		it('sets a TTL on both keys when ttl is non-zero', async () => {
-			const r = createReplay(client, { size: 5, ttl: 600 });
+			const r = createReplay(client, { size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
 			// Every key of the topic, the epoch and use stamp included, carries
@@ -387,7 +387,7 @@ describeIntegration('redis replay (integration)', () => {
 		});
 
 		it('clearTopic keeps the counter and epoch under the same ttl', async () => {
-			const r = createReplay(client, { size: 5, ttl: 600 });
+			const r = createReplay(client, { size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 			await r.clearTopic('chat');
 			for (const kind of ['seq', 'epoch', 'used']) {
@@ -469,7 +469,7 @@ describeIntegration('redis replay (integration)', () => {
 				await client.redis.set(client.key('replay:seq:{zzz}'), '3', 'PX', 100_000);
 				await client.redis.set(client.key('replay:vacant:{lost-caller}'), 'f:7');
 				await client.redis.set(client.key('replay:vacant:{waiting}'), '27', 'EX', 30);
-				const r = createReplay(client, { storage, size: 5, maxTopics: 2, ttl: 600 });
+				const r = createReplay(client, { storage, size: 5, maxTopics: 2, ttlSeconds: 600 });
 				await r.publish(platform, 'fresh', 'created', { id: 1 });
 				expect(await client.redis.exists(client.key('replay:epoch:{dead}'), client.key('replay:used:{dead}'))).toBe(0);
 				expect(await client.redis.zrange(client.key('replay:topics:{replay-topics}'), 0, -1)).not.toContain('dead');
@@ -490,10 +490,10 @@ describeIntegration('redis replay (integration)', () => {
 			});
 
 			it(`${storage}: a read stamps the topic's use in the same round trip`, async () => {
-				const r = createReplay(client, { storage, size: 5, maxTopics: 10, ttl: 600 });
+				const r = createReplay(client, { storage, size: 5, maxTopics: 10, ttlSeconds: 600 });
 				await r.publish(platform, 'chat', 'created', { id: 1 });
 				await client.redis.set(client.key('replay:used:{chat}'), '1', 'EX', 600);
-				const reader = createReplay(client, { storage, size: 5, maxTopics: 10, ttl: 600 });
+				const reader = createReplay(client, { storage, size: 5, maxTopics: 10, ttlSeconds: 600 });
 				expect((await reader.since('chat', 0)).map((m) => m.seq)).toEqual([1]);
 				expect(Number(await client.redis.get(client.key('replay:used:{chat}')))).toBeGreaterThan(1);
 				const ttl = await client.redis.ttl(client.key('replay:used:{chat}'));

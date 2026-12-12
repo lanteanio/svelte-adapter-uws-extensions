@@ -78,7 +78,7 @@ describe('runRedisSim - replay (cross-instance resume over the shared ring)', ()
 describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 	const presenceConfig = {
 		instances: 2, clients: 0, topics: ['room'], plugins: ['presence'],
-		pluginOptions: { presence: { key: 'id', select: (ud) => ({ id: ud.id, name: ud.name }), heartbeat: 60000, ttl: 180 } },
+		pluginOptions: { presence: { key: 'id', select: (ud) => ({ id: ud.id, name: ud.name }), heartbeat: 60000, ttlSeconds: 180 } },
 		handler: { upgrade: ({ headers }) => ({ id: headers['x-id'], name: headers['x-name'] }) }
 	};
 
@@ -203,7 +203,7 @@ describe('runRedisSim - teardown on scenario throw', () => {
 				topics: ['room'],
 				plugins: ['replay', 'presence'],
 				pluginOptions: {
-					presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttl: 180 }
+					presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttlSeconds: 180 }
 				},
 				handler: {
 					upgrade: ({ headers }) => ({ id: headers['x-id'] || 'u1' })
@@ -262,7 +262,7 @@ describe('runRedisSim - teardown on scenario throw', () => {
 			topics: ['room'],
 			plugins: ['presence'],
 			pluginOptions: {
-				presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttl: 180 }
+				presence: { key: 'id', select: (ud) => ({ id: ud.id }), heartbeat: 60000, ttlSeconds: 180 }
 			},
 			seed: 'redis-teardown-throw',
 			scenario: async (api) => {
@@ -282,7 +282,7 @@ describe('runRedisSim - teardown on scenario throw', () => {
 			instances: 2,
 			plugins: ['replay', 'presence'],
 			pluginOptions: {
-				presence: { ttl: -1 }
+				presence: { ttlSeconds: -1 }
 			},
 			seed: 'redis-partial-setup'
 		})).rejects.toThrow();

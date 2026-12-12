@@ -60,7 +60,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
 /**
  * @typedef {Object} RedisReplayOptions
  * @property {number} [size=1000] - Max messages per topic
- * @property {number} [ttl=0] - TTL in seconds for replay keys (0 = no expiry)
+ * @property {number} [ttlSeconds=0] - TTL in seconds for replay keys (0 = no expiry)
  * @property {'replicated'} [durability] - Opt into per-publish replication signalling. Each write goes out with `WAIT minReplicas replicationTimeoutMs` behind it in one pipeline on a connection of the store's own; throws `ReplicationTimeoutError` and skips the local broadcast when fewer than `minReplicas` replicas ack.
  * @property {number} [minReplicas=1] - Minimum replicas that must ack before publish is considered durable. Required when `durability: 'replicated'`.
  * @property {number} [replicationTimeoutMs=1000] - Per-publish replication timeout in milliseconds. `0` disables the Redis WAIT timeout; the replication connection still gives up `replicationTimeoutMs` plus 5000 ms after a write.
@@ -113,7 +113,7 @@ export { migrateReplayToStream } from './replay-migrate.js';
  * trusting an offset into the restarted numbering. A stale buffer left in the slot is
  * dropped so its entries cannot pass for the new numbering. The use stamp read
  * by `maxTopics` eviction is the server's time, so instance clocks do not
- * matter. With a `ttl`, all four keys share it, so a topic's metadata expires
+ * matter. With `ttlSeconds > 0`, all four keys share it, so a topic's metadata expires
  * with its entries.
  */
 const WRITE_EVENT = `
@@ -200,7 +200,7 @@ const validateOptions = defineOptions({
 	storage: option.known,
 	size: option.known,
 	maxTopics: option.known,
-	ttl: option.known,
+	ttlSeconds: option.known,
 	durability: option.known,
 	minReplicas: option.known,
 	replicationTimeoutMs: option.known,

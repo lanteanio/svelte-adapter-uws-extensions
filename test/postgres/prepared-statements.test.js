@@ -115,7 +115,7 @@ async function exerciseAllStores(table) {
 	}
 
 	// Replay store: publish, publishBatch, seq, since, gap, currentEpoch, resumeHook (currentEpochs), trim, caller trim, evict
-	const replay = createReplay(client, { table, autoMigrate: false, cleanupInterval: 0, size: 1, maxTopics: 1, ttl: 3600 });
+	const replay = createReplay(client, { table, autoMigrate: false, cleanupInterval: 0, size: 1, maxTopics: 1, ttlSeconds: 3600 });
 	await replay.publish(platform, 't-a', 'ev', { n: 1 });
 	await replay.publish(platform, 't-a', 'ev', { n: 2 }); // triggers trimTopicTo
 	await replay.publish(platform, 't-caller', 'ev', { n: 1 }, { seq: 1 }); // triggers trimCallerTopic + enforceMaxTopics

@@ -12,7 +12,7 @@ process.on('message', message => {
 
 try {
 	await client.redis.ping();
-	const store = createIdempotencyStore(client, { keyPrefix: 'render-sharing:v1:', acquireTtl: 10, ttl: 3 });
+	const store = createIdempotencyStore(client, { keyPrefix: 'render-sharing:v1:', acquireTtl: 10, ttlSeconds: 3 });
 	let first = true;
 	const run = coalesceRegeneration({
 		async acquire(key) {

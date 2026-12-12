@@ -47,7 +47,7 @@ client.duplicate = (...args) => {
 };
 
 const bus = createPubSubBus(client, { channel, platformContract: TEST_PLATFORM_CONTRACT });
-const presence = createPresence(client, { ttl: 90 });
+const presence = createPresence(client, { ttlSeconds: 90 });
 const replay = createReplay(client, { size: 64 });
 const group = createGroup(client, 'room');
 

@@ -14,11 +14,11 @@ const pgOptions = { autoMigrate: false, cleanupInterval: 0 };
 // Each kind: how to build it with retention options, and the entry it reports.
 const kinds = [
 	['redis replay', EXTENSIONS_ERROR_IDS.REDIS_REPLAY_RETENTION_UNBOUNDED,
-		(o) => createRedisReplay(mockRedisClient(), o), { ttl: 60 }],
+		(o) => createRedisReplay(mockRedisClient(), o), { ttlSeconds: 60 }],
 	['redis stream replay', EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_RETENTION_UNBOUNDED,
-		(o) => createRedisReplay(mockRedisClient(), { storage: 'stream', ...o }), { ttl: 60 }],
+		(o) => createRedisReplay(mockRedisClient(), { storage: 'stream', ...o }), { ttlSeconds: 60 }],
 	['postgres replay', EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED,
-		(o) => createPgReplay(mockPgClient(), { ...pgOptions, ...o }), { ttl: 60 }],
+		(o) => createPgReplay(mockPgClient(), { ...pgOptions, ...o }), { ttlSeconds: 60 }],
 	['redis dead-letter', EXTENSIONS_ERROR_IDS.REDIS_DEAD_LETTER_RETENTION_UNBOUNDED,
 		(o) => createRedisDeadLetter(mockRedisClient(), o), { ttlMs: 60000 }],
 	['postgres dead-letter', EXTENSIONS_ERROR_IDS.POSTGRES_DEAD_LETTER_RETENTION_UNBOUNDED,

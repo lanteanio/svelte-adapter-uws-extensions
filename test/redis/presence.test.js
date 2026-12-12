@@ -53,7 +53,7 @@ describe('redis presence', () => {
 			key: 'id',
 			select: (userData) => ({ id: userData.id, name: userData.name }),
 			heartbeat: 60000,
-			ttl: 180
+			ttlSeconds: 180
 		});
 	});
 
@@ -81,9 +81,9 @@ describe('redis presence', () => {
 			expect(() => createPresence(client, { heartbeat: 'fast' })).toThrow();
 		});
 
-		it('rejects invalid ttl', () => {
-			expect(() => createPresence(client, { ttl: 0 })).toThrow();
-			expect(() => createPresence(client, { ttl: -1 })).toThrow();
+		it('rejects invalid ttlSeconds', () => {
+			expect(() => createPresence(client, { ttlSeconds: 0 })).toThrow();
+			expect(() => createPresence(client, { ttlSeconds: -1 })).toThrow();
 		});
 
 		it('reads select as the in-memory plugin does: null is not set, anything else but a function is refused at creation', () => {
@@ -1288,7 +1288,7 @@ describe('redis presence', () => {
 		});
 
 		it('encodes only the default identity into the binary state frame', async () => {
-			const local = createPresence(client, { key: 'id', heartbeat: 60000, ttl: 180 });
+			const local = createPresence(client, { key: 'id', heartbeat: 60000, ttlSeconds: 180 });
 			const wp = wirePlatform();
 			await local.join(mockWs({
 				id: '1',
@@ -2428,7 +2428,7 @@ describe('redis presence', () => {
 				select: (ud) => ({ id: ud.id, name: ud.name }),
 				transient: ['typing'],
 				heartbeat: 60000,
-				ttl: 180
+				ttlSeconds: 180
 			});
 			const ws = mockWs({ id: '1', name: 'Alice' });
 			await local.join(ws, 'room', lp);
@@ -2454,7 +2454,7 @@ describe('redis presence', () => {
 					select: (ud) => ({ id: ud.id, name: ud.name }),
 					transient: ['typing'],
 					heartbeat: 60000,
-					ttl: 180
+					ttlSeconds: 180
 				});
 			});
 			afterEach(() => local.destroy());
@@ -2492,7 +2492,7 @@ describe('redis presence', () => {
 					select: (ud) => ({ id: ud.id, name: ud.name }),
 					transient: ['typing'],
 					heartbeat: 50,
-					ttl: 180
+					ttlSeconds: 180
 				});
 				const ws = mockWs({ id: '1', name: 'Alice' });
 				await hb.join(ws, 'room', hp);
@@ -2558,8 +2558,8 @@ describe('redis presence', () => {
 				const pa = mockPlatform();
 				const pb = mockPlatform();
 				const sel = (ud) => ({ id: ud.id, name: ud.name });
-				const a = createPresence(client, { key: 'id', select: sel, transient: ['typing'], heartbeat: 60000, ttl: 180 });
-				const b = createPresence(client, { key: 'id', select: sel, transient: ['typing'], heartbeat: 60000, ttl: 180 });
+				const a = createPresence(client, { key: 'id', select: sel, transient: ['typing'], heartbeat: 60000, ttlSeconds: 180 });
+				const b = createPresence(client, { key: 'id', select: sel, transient: ['typing'], heartbeat: 60000, ttlSeconds: 180 });
 
 				const wsA = mockWs({ id: '1', name: 'Alice' });
 				await a.join(wsA, 'room', pa);
@@ -2612,7 +2612,7 @@ describe('redis presence - client presence-update message frame', () => {
 			key: 'id',
 			select: (userData) => ({ id: userData.id, name: userData.name }),
 			heartbeat: 60000,
-			ttl: 180
+			ttlSeconds: 180
 		});
 	});
 
@@ -2656,7 +2656,7 @@ describe('redis presence purgeUser failures', () => {
 	it('reports a refused leave announcement after durable removal', async () => {
 		const client = mockRedisClient('purge-leave:');
 		const breaker = createCircuitBreaker({ failureThreshold: 2 });
-		const tracker = createPresence(client, { heartbeat: 60000, ttl: 180, breaker });
+		const tracker = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, breaker });
 		cleanup.push(tracker, breaker);
 		await tracker.join(mockWs({ id: 'u1' }), 'room', mockPlatform());
 		const refusal = Object.assign(new Error('NOPERM'), { command: { name: 'publish', args: ['secret'] } });
@@ -2672,7 +2672,7 @@ describe('redis presence purgeUser failures', () => {
 		const client = mockRedisClient('purge-scan:');
 		const platform = mockPlatform();
 		const breaker = createCircuitBreaker({ failureThreshold: 2 });
-		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180, breaker });
 		cleanup.push(tracker, breaker);
 
 		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);
@@ -2696,7 +2696,7 @@ describe('redis presence purgeUser failures', () => {
 		const client = mockRedisClient('purge-open:');
 		const platform = mockPlatform();
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
-		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180, breaker });
 		cleanup.push(tracker, breaker);
 
 		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);
@@ -2716,7 +2716,7 @@ describe('redis presence purgeUser failures', () => {
 	it('reports confirmed removals on partial delete failure and surfaces them to createForgetStore', async () => {
 		const client = mockRedisClient('purge-partial:');
 		const platform = mockPlatform();
-		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		cleanup.push(tracker);
 
 		await tracker.join(mockWs({ id: 'u1' }), 'room-a', platform);
@@ -2759,7 +2759,7 @@ describe('redis presence purgeUser failures', () => {
 		const client = mockRedisClient('purge-probe:');
 		const platform = mockPlatform();
 		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
-		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180, breaker });
+		const tracker = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180, breaker });
 		cleanup.push(tracker, breaker);
 
 		await tracker.join(mockWs({ id: 'u1' }), 'room', platform);

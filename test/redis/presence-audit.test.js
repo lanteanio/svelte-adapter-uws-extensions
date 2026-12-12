@@ -184,7 +184,7 @@ describe('presence consistency auditor (wired into createPresence)', () => {
 			key: 'id',
 			select: (userData) => ({ id: userData.id, name: userData.name }),
 			heartbeat: 60000,
-			ttl: 180
+			ttlSeconds: 180
 		});
 	});
 
@@ -224,7 +224,7 @@ describe('presence consistency auditor (wired into createPresence)', () => {
 			key: 'id',
 			select: (userData) => ({ id: userData.id }),
 			heartbeat: 60000,
-			ttl: 180,
+			ttlSeconds: 180,
 			consistencyAuditIntervalMs: 0
 		});
 		expect(off._consistencyAuditor).toBeNull();

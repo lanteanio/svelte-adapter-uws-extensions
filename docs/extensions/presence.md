@@ -57,7 +57,7 @@ export const presence = createPresence(redis, {
   key: 'id',
   select: (userData) => ({ id: userData.id, name: userData.name }),
   heartbeat: 30000,
-  ttl: 90
+  ttlSeconds: 90
 });
 ```
 
@@ -82,8 +82,8 @@ export async function close(ws, context) {
 |---|---|---|
 | `key` | `'id'` | Field in the selected data for user dedup (multi-tab). The default `select` never copies a credential-shaped or transport name; with one here, presence warns and gives each connection its own key, so the value cannot leak as the roster property name. |
 | `select` | the `key` field only | Extract the public roster data from userData; must return an object (`join()` throws a `TypeError` otherwise). The default copies only the `key` field, and only a string or finite-number value. An explicit `select` is used as-is apart from top-level `__`-prefixed, `constructor` and `prototype` names, so make it an allowlist. |
-| `heartbeat` | `30000` | TTL refresh interval in ms; any value above 0. Unlike the in-memory plugin, `0` cannot turn it off, since without it every entry would expire after `ttl`. |
-| `ttl` | `90` | Per-entry expiry in seconds. Entries from crashed instances expire individually after this period, even if other instances are still active on the same topic. |
+| `heartbeat` | `30000` | TTL refresh interval in ms; any value above 0. Unlike the in-memory plugin, `0` cannot turn it off, since without it every entry would expire after `ttlSeconds`. |
+| `ttlSeconds` | `90` | Per-entry expiry in seconds. Entries from crashed instances expire individually after this period, even if other instances are still active on the same topic. |
 | `maxFieldsBytes` | `8192` | Maximum serialized bytes in one update; oversized or unserializable updates are dropped. |
 | `maxTotalFieldsBytes` | `65536` | Cumulative field budget per user, including serialized names and framing. An update exceeding it is dropped as a whole. |
 | `maxTopicsPerConnection` | `100` | Maximum presence topics tracked per connection. Excess joins are ignored. For `grace`, `maxConnections`, `maxTopics` and `releaseHeld`, see [Redis presence grace and capacity](../factory-options.md#redis-presence-grace-and-capacity). |

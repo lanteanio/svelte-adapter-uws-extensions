@@ -119,8 +119,8 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 
 	it('keeps a peer cursor that moved moments ago, in snapshots and through cleanup', async () => {
 		const client = mockRedisClient();
-		const a = createCursor(client, { ttl: 1, throttle: 0, topicThrottle: 0 });
-		const b = createCursor(client, { ttl: 1, throttle: 0, topicThrottle: 0 });
+		const a = createCursor(client, { ttlSeconds: 1, throttle: 0, topicThrottle: 0 });
+		const b = createCursor(client, { ttlSeconds: 1, throttle: 0, topicThrottle: 0 });
 		trackers.push(a, b);
 		const platformA = mockPlatform();
 		const platformB = mockPlatform();
@@ -153,8 +153,8 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 	});
 	it('stamps a direct write with the time it was made when snapshotIntervalMs is 0', async () => {
 		const client = mockRedisClient();
-		const a = createCursor(client, { ttl: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
-		const b = createCursor(client, { ttl: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		const a = createCursor(client, { ttlSeconds: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		const b = createCursor(client, { ttlSeconds: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 		trackers.push(a, b);
 		clock.advance(990);
 		a.update(mockWs({ id: 'mover' }), 'board', { x: 1 }, mockPlatform());
@@ -165,7 +165,7 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 	});
 	it('sweeps a persisted cursor one TTL after its write, before the cached clock steps', async () => {
 		const client = mockRedisClient();
-		const a = createCursor(client, { ttl: 1, throttle: 0, topicThrottle: 0 });
+		const a = createCursor(client, { ttlSeconds: 1, throttle: 0, topicThrottle: 0 });
 		trackers.push(a);
 		const platform = mockPlatform();
 		clock.advance(5);
@@ -200,7 +200,7 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 		} finally { roster.dispose(); }
 	});
 	it('keeps a relayed peer join that has no persisted entry yet', async () => {
-		const { cursor, platform, ws, relay } = setup({ ttl: 1 });
+		const { cursor, platform, ws, relay } = setup({ ttlSeconds: 1 });
 		await cursor.attach(ws, 'board', platform);
 		clock.advance(990);
 		await relay('join', { key: 'peer:1', user: { id: 'peer' } });
@@ -210,7 +210,7 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 		expect(await catalogOf(cursor, ws, platform)).toEqual([{ id: 'peer' }]);
 	});
 	it('stamps each relay message separately within one synchronous run', async () => {
-		const { cursor, platform, ws, relay } = setup({ ttl: 1 });
+		const { cursor, platform, ws, relay } = setup({ ttlSeconds: 1 });
 		await cursor.attach(ws, 'board', platform);
 		const joining = relay('join', { key: 'peer:1', user: { id: 'peer' } });
 		clock.advance(1000);

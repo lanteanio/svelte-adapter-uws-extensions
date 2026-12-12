@@ -41,8 +41,8 @@ busy topic consumes the row budget, so other topics still progress.
 
 Replay topic
 cleanup removes sequence-table rows, with their events, for topics past
-`maxTopics` (least recently used first) and, with a `ttl`, for topics not used
-for longer than the `ttl`. It reads the eviction cutoff once per pass and then
+`maxTopics` (least recently used first). If `ttlSeconds > 0`, cleanup also
+removes topics idle for longer than this interval. It reads the cutoff once per pass and then
 removes topics in autocommit statements of about 2,000 event rows each (2,000 /
 `size` topics, between 8 and 256, at most 63 per pass) beside the pass
 transaction, so each removed row stays locked only for its own statement and

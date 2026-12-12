@@ -103,7 +103,7 @@ export function resolveCursorOptions(options = {}) {
 	if (typeof select !== 'function') {
 		throw new Error('redis cursor: select must be a function');
 	}
-	const cursorTtl = options.ttl ?? 30;
+	const cursorTtl = options.ttlSeconds ?? 30;
 
 	// Read {x, y} out of the app's cursor `data` for the jitter filter. The
 	// default reads finite `data.x` / `data.y`; an app whose payload nests
@@ -165,7 +165,7 @@ export function resolveCursorOptions(options = {}) {
 		throw new Error('redis cursor: snapshotIntervalMs must be a non-negative number');
 	}
 	if (typeof cursorTtl !== 'number' || !Number.isFinite(cursorTtl) || cursorTtl < 1) {
-		throw new Error('redis cursor: ttl must be a positive number (seconds)');
+		throw new Error('redis cursor: ttlSeconds must be a positive number (seconds)');
 	}
 	if (options.position !== undefined && typeof options.position !== 'function') {
 		throw new Error('redis cursor: position must be a function');

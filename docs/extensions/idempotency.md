@@ -4,7 +4,7 @@
 
 Both durable stores honor `acquire(key, ttlSec)`: omit `ttlSec` to use the store's default retention, or pass a non-negative integer number of seconds. Zero retains the pending lease while work runs, then `commit()` releases it without caching the result. A stale owner cannot release or overwrite its successor's lease.
 
-Caches the result of an effectful operation under a stable key so retries within `ttl` return the original outcome rather than re-executing. Use it for HTTP/RPC retries, webhook redeliveries, and any handler where the caller may legitimately repeat a request that must execute at most once - charge-customer, send-email, create-order.
+Caches the result of an effectful operation under a stable key so retries within `ttlSeconds` return the original outcome rather than re-executing. Use it for HTTP/RPC retries, webhook redeliveries, and any handler where the caller may legitimately repeat a request that must execute at most once - charge-customer, send-email, create-order.
 
 The store exposes three states via `acquire(key)`:
 
@@ -12,7 +12,7 @@ The store exposes three states via `acquire(key)`:
 - **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
 - **result** - a previous run committed. The cached value is returned.
 
-A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttl` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds.
+A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds.
 
 The Redis and Postgres idempotency stores share the same contract: pick whichever your stack already runs. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
 
@@ -27,7 +27,7 @@ import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idem
 
 export const idempotency = createIdempotencyStore(redis, {
   keyPrefix: 'idem:',
-  ttl: 48 * 3600,    // result cache lifetime (48h)
+  ttlSeconds: 48 * 3600,    // result cache lifetime (48h)
   acquireTtl: 60     // pending-slot lifetime (60s)
 });
 ```
@@ -43,7 +43,7 @@ import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/postgres/i
 
 export const idempotency = createIdempotencyStore(pg, {
   table: 'svti_idempotency',
-  ttl: 48 * 3600,
+  ttlSeconds: 48 * 3600,
   acquireTtl: 60,
   autoMigrate: true
 });
@@ -98,7 +98,7 @@ export async function placeOrder(input, ctx) {
 |---|---|---|
 | `keyPrefix` (Redis) | `'idem:'` | Prepended to every Redis key after the client keyPrefix; caller keys starting with `byuser:` are reserved ([key rules and existing data](../idempotency-keys.md) and [ownership migration](../idempotency-erasure.md)) |
 | `table` (Postgres) | `'svti_idempotency'` | Table name |
-| `ttl` | `172800` (48h) | Result cache lifetime in seconds |
+| `ttlSeconds` | `172800` (48h) | Result cache lifetime in seconds |
 | `acquireTtl` | `60` | Pending-slot lifetime in seconds (anti-deadlock) |
 | `autoMigrate` (Postgres) | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` (Postgres) | `60000` | Maximum jitter delay between bounded expired-row passes in ms (0 disables); [retention limits](../postgres-retention.md) |

@@ -35,7 +35,7 @@ describe('cursor erasure state keys', () => {
 
 	it('keeps a room older than the cursor TTL quiet until an erasure marks it', async () => {
 		const client = mockRedisClient(); clients.push(client);
-		const tracker = createCursor(client, { binary: false, ttl: 2, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 100 });
+		const tracker = createCursor(client, { binary: false, ttlSeconds: 2, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 100 });
 		trackers.push(tracker);
 		const platform = mockPlatform();
 		const mover = mockWs({ id: 'mover' }), erased = mockWs({ id: 'erased' });
@@ -62,7 +62,7 @@ describe('cursor erasure state keys', () => {
 		['reservation', 0], ['write', 0], ['reservation', 20], ['write', 20]
 	])('rejects a first %s held past peer erasure and receipt expiry at interval %d', async (step, snapshotIntervalMs) => {
 		const client = mockRedisClient(); clients.push(client);
-		const options = { binary: false, throttle: 0, topicThrottle: 0, ttl: 1, snapshotIntervalMs };
+		const options = { binary: false, throttle: 0, topicThrottle: 0, ttlSeconds: 1, snapshotIntervalMs };
 		const writer = createCursor(client, options), peer = createCursor(client, options);
 		trackers.push(writer, peer);
 		const platform = mockPlatform(), mover = mockWs({ id: 'mover' });
@@ -90,7 +90,7 @@ describe('cursor erasure state keys', () => {
 
 	it('uses the receipt lifetime chosen by the eraser for both cleanup and delayed renewals', async () => {
 		const client = mockRedisClient(); clients.push(client);
-		const cursor = createCursor(client, { ttl: 10 }); trackers.push(cursor);
+		const cursor = createCursor(client, { ttlSeconds: 10 }); trackers.push(cursor);
 		const { redis } = client;
 		const hash = client.key('cursor:{room}'), state = erasureStateKey(hash), key = hash + ':abcdefghijklmnopqrstuv';
 		const victim = JSON.stringify({ user: 'mover', activation: 1, data: { x: 1 } });
@@ -114,7 +114,7 @@ describe('cursor erasure state keys', () => {
 
 	it('never reselects an expired generation through a concurrent reservation', async () => {
 		const client = mockRedisClient(); clients.push(client);
-		const options = { binary: false, throttle: 0, topicThrottle: 0, ttl: 1, snapshotIntervalMs: 0 };
+		const options = { binary: false, throttle: 0, topicThrottle: 0, ttlSeconds: 1, snapshotIntervalMs: 0 };
 		const writer = createCursor(client, options), peer = createCursor(client, options);
 		trackers.push(writer, peer);
 		const platform = mockPlatform(), hash = client.key('cursor:{room}');
@@ -141,7 +141,7 @@ describe('cursor erasure state keys', () => {
 
 	it('rejects a renewal after a later, shorter erasure expires in the retained room', async () => {
 		const client = mockRedisClient(); clients.push(client);
-		const first = createCursor(client, { ttl: 30 }), second = createCursor(client, { ttl: 1 });
+		const first = createCursor(client, { ttlSeconds: 30 }), second = createCursor(client, { ttlSeconds: 1 });
 		trackers.push(first, second);
 		const { redis } = client;
 		const hash = client.key('cursor:{room}'), state = erasureStateKey(hash), key = hash + ':abcdefghijklmnopqrstuv';
@@ -224,7 +224,7 @@ describe('cursor erasure state keys', () => {
 	it('never reuses a retired generation after the room and retirement marker expire', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const make = () => {
-			const tracker = createCursor(client, { binary: false, ttl: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			const tracker = createCursor(client, { binary: false, ttlSeconds: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			trackers.push(tracker);
 			return tracker;
 		};

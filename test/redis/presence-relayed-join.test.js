@@ -9,7 +9,7 @@ describe('presence relayed joins', () => {
 	it.each([false, true])('restores a surviving tab identity after its original TTL (closeAll=%s)', async closeAll => {
 		vi.useFakeTimers();
 		const client = mockRedisClient();
-		const options = { binary: false, select: u => ({ id: u.id, name: u.name }), heartbeat: 100, ttl: 1 };
+		const options = { binary: false, select: u => ({ id: u.id, name: u.name }), heartbeat: 100, ttlSeconds: 1 };
 		const a = createPresence(client, options), b = createPresence(client, options);
 		const pa = mockPlatform(), pb = mockPlatform();
 		const old = mockWs({ id: 'alice', name: 'Old' }), recent = mockWs({ id: 'alice', name: 'Recent' });

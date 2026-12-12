@@ -48,7 +48,7 @@ describe('presence self-preservation guard', () => {
 			key: 'id',
 			select: (userData) => ({ id: userData.id }),
 			heartbeat: 1000,
-			ttl: 90,
+			ttlSeconds: 90,
 			...extra
 		});
 		return presence;

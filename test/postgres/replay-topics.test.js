@@ -212,7 +212,7 @@ describe('postgres replay maxTopics and generations', () => {
 	});
 
 	it('cleanup removes topics idle past the ttl with their rows', async () => {
-		const replay = createReplay(client, { ttl: 60, maxTopics: 10, cleanupInterval: 1000, forgetUserId: () => null });
+		const replay = createReplay(client, { ttlSeconds: 60, maxTopics: 10, cleanupInterval: 1000, forgetUserId: () => null });
 		const tick = ticks.at(-1);
 		try {
 			await publishAt(replay, 1000, 'idle');

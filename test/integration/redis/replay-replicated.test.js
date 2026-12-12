@@ -34,14 +34,14 @@ if (!isClusterBackend()) it('replaces a writer connection after its WAIT deadlin
 			return conn;
 		}
 	};
-	const replay = createReplay(client, { ...OPTIONS, replicationTimeoutMs: 0, ttl: 30 });
+	const replay = createReplay(client, { ...OPTIONS, replicationTimeoutMs: 0, ttlSeconds: 30 });
 	const platform = mockPlatform();
 	const publish = n => replay.publish(platform, 'board', 'event', { n }).then(() => null, error => error);
 	try {
 		await resetBackendKeys(base);
 		// Establish the topic separately so the first replicated pipeline
 		// contains an append, without a generation-creation probe beforehand.
-		await createReplay(base, { ttl: 30 }).publish(mockPlatform(), 'board', 'event', { warm: true });
+		await createReplay(base, { ttlSeconds: 30 }).publish(mockPlatform(), 'board', 'event', { warm: true });
 		let firstError;
 		const first = publish(1).then(error => { firstError = error; return error; });
 		await expect.poll(() => {
@@ -103,7 +103,7 @@ describe.each([
 
 	if (name === 'stream') {
 		it('confirms an idempotent retry the dedup cache answers, without a second entry', async () => {
-			const replay = createReplay(client, { ...storage, ...OPTIONS, ttl: 600 });
+			const replay = createReplay(client, { ...storage, ...OPTIONS, ttlSeconds: 600 });
 			const ids = { producerId: 'producer-a', requestId: 'request-1' };
 			const first = await replay.publishIdempotent(platform, 'orders', 'created', { n: 1 }, ids).then((r) => r, (err) => err);
 			const retry = await replay.publishIdempotent(platform, 'orders', 'created', { n: 1 }, ids).then((r) => r, (err) => err);
@@ -121,7 +121,7 @@ describe.each([
 			expect(await replay.since('orders', 0)).toHaveLength(1);
 
 			// Only a store that confirms writes the counter back on a retry.
-			const plain = createReplay(client, { ...storage, ttl: 600 });
+			const plain = createReplay(client, { ...storage, ttlSeconds: 600 });
 			const plainIds = { producerId: 'producer-b', requestId: 'request-2' };
 			await plain.publishIdempotent(platform, 'orders', 'created', { n: 2 }, plainIds);
 			let calls = await incrbyCalls(client);

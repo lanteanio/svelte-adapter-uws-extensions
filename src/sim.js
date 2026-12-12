@@ -91,7 +91,7 @@ function buildRedisInstance(client, names, opts, userHandler) {
 			handler.resume = plugins.replay.resumeHook();
 		}
 		if (names.includes('presence')) {
-			plugins.presence = createRedisPresence(client, opts.presence || { key: 'id', select: (ud) => ud, heartbeat: 60000, ttl: 180 });
+			plugins.presence = createRedisPresence(client, opts.presence || { key: 'id', select: (ud) => ud, heartbeat: 60000, ttlSeconds: 180 });
 			const ph = plugins.presence.hooks;
 			if (ph.subscribe) handler.subscribe = ph.subscribe;
 			if (ph.unsubscribe) handler.unsubscribe = ph.unsubscribe;

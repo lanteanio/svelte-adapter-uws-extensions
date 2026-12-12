@@ -24,9 +24,9 @@ afterAll(async () => {
 });
 it('verifies actual Redis dump restoration and rejects an incomplete authority group', async () => {
 	await resetBackendKeys(source); await resetBackendKeys(restored);
-	const replay = createReplay(source, { size: 10, ttl: 600 });
+	const replay = createReplay(source, { size: 10, ttlSeconds: 600 });
 	await replay.publish({ publish() { return true; } }, 'private-room', 'message', { hidden: 'private-payload' });
-	const stream = createReplay(source, { storage: 'stream', size: 10, ttl: 600 });
+	const stream = createReplay(source, { storage: 'stream', size: 10, ttlSeconds: 600 });
 	await stream.publish({ publish() { return true; } }, 'stream-room', 'message', { value: 1 });
 	const alarms = createAlarmStore(source);
 	await alarms.set('private-room', Date.now() + 60000, { alarmId: 'notify' }, await alarms.nextGeneration('private-room'));

@@ -77,7 +77,7 @@ describe('postgres replay (integration)', () => {
 			set(cb, ms) { const handle = { cb, ms }; handles.push(handle); return handle; },
 			clear() {}
 		} });
-		const store = createReplay(client, { table: TABLE, size: 5, ttl: 60, cleanupInterval: 1000 });
+		const store = createReplay(client, { table: TABLE, size: 5, ttlSeconds: 60, cleanupInterval: 1000 });
 		try {
 			const tick = handles[0];
 			for (const seq of [4, 18, 25]) await store.publish(platform, 'source', 'change', seq, { seq });
@@ -1072,7 +1072,7 @@ describe('postgres replay (integration)', () => {
 						clear() {}
 					}
 				});
-				retaining = createReplay(pausedClient, { table: TABLE, size: 2, ttl: 0, cleanupInterval: 1000 });
+				retaining = createReplay(pausedClient, { table: TABLE, size: 2, ttlSeconds: 0, cleanupInterval: 1000 });
 				await retaining.ready();
 				pass = handles[0].cb();
 				await Promise.race([readCutoff.promise, pass.then(() => { throw new Error('size cleanup did not find a cutoff'); })]);
@@ -1135,7 +1135,7 @@ describe('postgres replay (integration)', () => {
 					set(cb) { const handle = { cb }; handles.push(handle); return handle; },
 					clear() {}
 				} });
-				retaining = createReplay(pausedClient, { table: TABLE, size: policy === 'size' ? 2 : 5, ttl: policy === 'ttl' ? 60 : 0, cleanupInterval: 1000 });
+				retaining = createReplay(pausedClient, { table: TABLE, size: policy === 'size' ? 2 : 5, ttlSeconds: policy === 'ttl' ? 60 : 0, cleanupInterval: 1000 });
 				await retaining.ready();
 				pass = handles[0].cb();
 				await Promise.race([reachedDelete.promise, pass.then(() => { throw new Error('retention did not delete a row'); })]);
@@ -1178,7 +1178,7 @@ describe('postgres replay (integration)', () => {
 				r = createReplay(client, {
 					table: TABLE,
 					size: 10,
-					ttl: 1,
+					ttlSeconds: 1,
 					cleanupInterval: 1000,
 					breaker
 				});
@@ -1240,7 +1240,7 @@ describe('postgres replay (integration)', () => {
 				r = createReplay(client, {
 					table: TABLE,
 					size: 5,
-					ttl: 60,
+					ttlSeconds: 60,
 					cleanupInterval: 40,
 					breaker,
 					forgetUserId: ({ data }) => data?.author

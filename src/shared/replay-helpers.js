@@ -2,7 +2,7 @@
  * Shared helpers for the sorted-set and stream Redis replay backends.
  *
  * `parseReplayOptions(prefix, options)` validates and normalizes the
- * size/ttl/durability/minReplicas/replicationTimeoutMs fields. The prefix is
+ * size/ttlSeconds/durability/minReplicas/replicationTimeoutMs fields. The prefix is
  * spliced into thrown error messages so the caller is identifiable.
  *
  * `ReplicationTimeoutError` is what a replicated publish throws when fewer
@@ -191,9 +191,9 @@ export function parseReplayOptions(prefix, options) {
 			throw new Error(`${prefix}: size must be a positive integer, got ${describeValue(options.size)}`);
 		}
 	}
-	if (options.ttl !== undefined) {
-		if (typeof options.ttl !== 'number' || options.ttl < 0 || !Number.isInteger(options.ttl)) {
-			throw new Error(`${prefix}: ttl must be a non-negative integer, got ${describeValue(options.ttl)}`);
+	if (options.ttlSeconds !== undefined) {
+		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 0 || !Number.isInteger(options.ttlSeconds)) {
+			throw new Error(`${prefix}: ttlSeconds must be a non-negative integer, got ${describeValue(options.ttlSeconds)}`);
 		}
 	}
 	if (options.durability !== undefined && options.durability !== 'replicated') {
@@ -230,7 +230,7 @@ export function parseReplayOptions(prefix, options) {
 	}
 	return {
 		maxSize: options.size || 1000,
-		ttl: options.ttl || 0,
+		ttl: options.ttlSeconds || 0,
 		replicated,
 		minReplicas,
 		replicationTimeoutMs,

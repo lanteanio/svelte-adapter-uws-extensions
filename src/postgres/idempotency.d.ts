@@ -8,7 +8,7 @@ export interface PgIdempotencyOptions {
 	/** Table name. Must match `[a-zA-Z_][a-zA-Z0-9_]*`. @default 'svti_idempotency' */
 	table?: string;
 	/** Result cache lifetime in seconds. @default 172800 (48 hours) */
-	ttl?: number;
+	ttlSeconds?: number;
 	/** Pending-slot lifetime in seconds (anti-deadlock for crashed owners). @default 60 */
 	acquireTtl?: number;
 	/** Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready(). @default true */

@@ -148,7 +148,7 @@ describe('breaker admission settlement', () => {
 	it('balances PostgreSQL replay and idempotency', async () => {
 		vi.useRealTimers();
 		const pg = mockPgClient();
-		const replay = createPgReplay(pg, { breaker, ttl: 60, cleanupInterval: 0 });
+		const replay = createPgReplay(pg, { breaker, ttlSeconds: 60, cleanupInterval: 0 });
 		const store = createIdempotencyStore(pg, { breaker, cleanupInterval: 0 });
 		cleanup.push(() => replay.destroy(), () => store.destroy());
 		await check(() => replay.publish(platform, 'room', 'event', 1));

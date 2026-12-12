@@ -57,7 +57,7 @@ describe('mock-pg simulator-grade behaviour', () => {
 		it('a committed result survives until the long ttl expires on the injected clock', async () => {
 			const clock = installClock(5_000_000);
 			const client = mockPgClient();
-			const store = createIdempotencyStore(client, { ttl: 100, acquireTtl: 30, cleanupInterval: 0 });
+			const store = createIdempotencyStore(client, { ttlSeconds: 100, acquireTtl: 30, cleanupInterval: 0 });
 
 			const handle = await store.acquire('order-42');
 			expect(handle.acquired).toBe(true);

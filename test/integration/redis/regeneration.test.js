@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 function store(options = {}) {
-	return createIdempotencyStore(client, { keyPrefix: storePrefix, acquireTtl: 10, ttl: 3, ...options });
+	return createIdempotencyStore(client, { keyPrefix: storePrefix, acquireTtl: 10, ttlSeconds: 3, ...options });
 }
 
 function messageFrom(worker) {
@@ -123,8 +123,8 @@ it.each(['commit', 'abort'])('fences a late %s after the pending lease expires',
 });
 
 it('releases failed work and shares its replacement until the result expires', async () => {
-	const owner = coalesceRegeneration(store({ ttl: 1 }));
-	const other = coalesceRegeneration(store({ ttl: 1 }));
+	const owner = coalesceRegeneration(store({ ttlSeconds: 1 }));
+	const other = coalesceRegeneration(store({ ttlSeconds: 1 }));
 	const error = new Error('could not render');
 	const redisKey = client.key(storePrefix + 'page');
 	await expect(owner('page', () => { throw error; })).rejects.toBe(error);

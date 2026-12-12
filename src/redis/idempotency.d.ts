@@ -7,7 +7,7 @@ export interface RedisIdempotencyOptions {
 	/** Prefix prepended (after the client keyPrefix) to every key. @default 'idem:' */
 	keyPrefix?: string;
 	/** Result cache lifetime in seconds. @default 172800 (48 hours) */
-	ttl?: number;
+	ttlSeconds?: number;
 	/** Pending-slot lifetime in seconds (anti-deadlock for crashed owners). @default 60 */
 	acquireTtl?: number;
 	/** Prometheus metrics registry. */
@@ -106,7 +106,7 @@ export interface RedisIdempotencyStore {
 
 /**
  * Create a Redis-backed idempotency store. Caches the outcome of an
- * effectful operation so retries within `ttl` return the original result
+ * effectful operation so retries within `ttlSeconds` return the original result
  * rather than re-executing.
  */
 export function createIdempotencyStore(

@@ -44,7 +44,7 @@ describe('connection registry inbound bus', () => {
 		const registry = createConnectionRegistry(client, {
 			identify: (ws) => ws.getUserData()?.userId,
 			heartbeat: 60000,
-			ttl: 90,
+			ttlSeconds: 90,
 			...extraOptions
 		});
 		const victim = mockWs({ userId: 'v1' });
@@ -186,7 +186,7 @@ describe('connection registry inbound bus', () => {
 		const client = mockRedisClient('app5:');
 		const platform = mockPlatform();
 		const mk = () => createConnectionRegistry(client, {
-			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttl: 90
+			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttlSeconds: 90
 		});
 		const origin = mk();
 		const owner = mk();
@@ -208,10 +208,10 @@ describe('connection registry inbound bus', () => {
 		const platform = mockPlatform();
 		const metrics = createMetrics();
 		const origin = createConnectionRegistry(client, {
-			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttl: 90, metrics
+			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttlSeconds: 90, metrics
 		});
 		const owner = createConnectionRegistry(client, {
-			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttl: 90
+			identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttlSeconds: 90
 		});
 		const victim = mockWs({ userId: 'v1' });
 		victim.getUserData()[WS_SESSION_ID] = 'sess-1';
@@ -253,7 +253,7 @@ describe('connection registry inbound bus', () => {
 			identify: (ws) => ws.getUserData()?.userId,
 			attributes: (ws) => ({ role: ws.getUserData()?.role }),
 			heartbeat: 60000,
-			ttl: 90
+			ttlSeconds: 90
 		});
 		const ws = mockWs({ userId: 'local1', role: 'admin' });
 		ws.getUserData()[WS_SESSION_ID] = 'sess-1';
@@ -290,7 +290,7 @@ describe('connection registry inbound bus', () => {
 	it('survives a flood of unknown registry event types', async () => {
 		const client = mockRedisClient('app6:');
 		const platform = mockPlatform();
-		const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttl: 90 });
+		const registry = createConnectionRegistry(client, { identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttlSeconds: 90 });
 		await registry.hooks.open(mockWs({ userId: 'v1' }), { platform });
 		// An assert here would log once per envelope in production and THROW
 		// in test mode, inside a subscriber callback where nothing catches it.

@@ -21,7 +21,7 @@ beforeEach(async () => {
 	registry = createConnectionRegistry(client, {
 		identify: ws => ws.getUserData().userId,
 		attributes: ws => ws.getUserData().attrs,
-		ttl: 1, heartbeat: 100
+		ttlSeconds: 1, heartbeat: 100
 	});
 	await registry.hooks.open(mockWs({}), { platform });
 	await flush();
@@ -201,7 +201,7 @@ it('a late bootstrap cannot resurrect an erased remote attribute', async () => {
 			return target[key];
 		} });
 	};
-	registry = createConnectionRegistry(client, { identify: () => null, attributes: () => ({}), ttl: 1 });
+	registry = createConnectionRegistry(client, { identify: () => null, attributes: () => ({}), ttlSeconds: 1 });
 	await registry.hooks.open(mockWs({}), { platform });
 	await flush();
 	await client.redis.publish(client.key('__registry-events'), JSON.stringify({ type: 'forget', userId: 'remote', instanceId: owner }));
@@ -270,7 +270,7 @@ it('retries Cluster bootstrap once masters appear after an initial empty nodes("
 	const reg = createConnectionRegistry(clusterClient, {
 		identify: ws => ws.getUserData().userId,
 		attributes: ws => ws.getUserData().attrs,
-		ttl: 10,
+		ttlSeconds: 10,
 		heartbeat: 100
 	});
 	try {

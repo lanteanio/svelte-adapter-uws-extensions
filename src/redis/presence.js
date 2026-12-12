@@ -145,7 +145,7 @@ export { WsClosedError };
  * @property {number} [topicThrottle=16] - Minimum diff batching interval in milliseconds; zero flushes on the next timer turn.
  * @property {number} [grace=0] - Milliseconds a member whose last local connection dropped stays in the roster before its leave goes out; only through `hooks.close` with a drop, navigation or restart close code (see the declaration).
  * @property {number} [heartbeat=30000] - Heartbeat interval in ms (how often to refresh per-field TTLs)
- * @property {number} [ttl=90] - TTL in seconds for presence entries (should be > heartbeat * 3). Applied per-field via HPEXPIRE; fields auto-expire field-by-field rather than at whole-key granularity.
+ * @property {number} [ttlSeconds=90] - TTL in seconds for presence entries (allow at least 3 * heartbeat / 1000). Applied per-field via HPEXPIRE; fields auto-expire field-by-field rather than at whole-key granularity.
  * @property {boolean} [keyspaceNotifications=false] - Subscribe to `__keyevent@*__:del` so a topic's local subscribers receive an empty `state` event the moment its per-topic presence hash is removed (instance-died scenario: the server deletes the hash when its last field's TTL lapses). Requires `CONFIG SET notify-keyspace-events Eg` (or any flagset including `E` and `g`) on every master; Redis accepts the subscription without it, so the tracker reads the setting when it subscribes and reports flags that cannot deliver the deletion (a server that refuses CONFIG is not checked). Per-field expiry that leaves other users on the topic does not fire it.
  * @property {number} [maxEnvelopeBytes=1048576] - Byte ceiling for one cross-instance presence envelope, enforced before inbound JSON.parse and before outbound publish. Oversized outbound lifecycle events warn and drop rather than failing the connection operation.
  * @property {string[]} [clientUpdateFields] - Field names a client's wire `presence-update` frame may write. Unset (the default), a client frame writes nothing. Set, it is also the whole rule for direct `update()` calls, replacing the reserved-name guard; prototype and `__`-prefixed names are always left out.
@@ -198,7 +198,7 @@ const validateOptions = defineOptions({
 	maxConnections: option.known,
 	maxTopics: inMemoryOnlyOption('Redis presence retains a shared roster for each active room across instances.', assertPositiveInteger),
 	// Sent to Redis in milliseconds (HPEXPIRE / PX).
-	ttl: wholeExpiry({ scale: 1000, unit: 'seconds' }),
+	ttlSeconds: wholeExpiry({ scale: 1000, unit: 'seconds' }),
 	selfPreservation: option.known,
 	keyspaceNotifications: option.boolean,
 	maxEnvelopeBytes: option.known,

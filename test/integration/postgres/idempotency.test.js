@@ -254,7 +254,7 @@ describe('postgres idempotency (integration)', () => {
 
 		it('committed row whose ttl has passed is treated as missing', async () => {
 			const s = createIdempotencyStore(client, {
-				table: TABLE, ttl: 1, cleanupInterval: 0
+				table: TABLE, ttlSeconds: 1, cleanupInterval: 0
 			});
 			try {
 				const first = await s.acquire('ephemeral');
@@ -290,7 +290,7 @@ describe('postgres idempotency (integration)', () => {
 
 		it('expires_at column moves forward to ttl after commit', async () => {
 			const s = createIdempotencyStore(client, {
-				table: TABLE, ttl: 7200, acquireTtl: 5, cleanupInterval: 0
+				table: TABLE, ttlSeconds: 7200, acquireTtl: 5, cleanupInterval: 0
 			});
 			try {
 				const first = await s.acquire('exp');

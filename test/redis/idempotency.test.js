@@ -19,7 +19,7 @@ describe('redis idempotency', () => {
 		});
 
 		it('rejects deadlines that cannot be represented before writing a pending claim', async () => {
-			for (const opt of ['ttl', 'acquireTtl']) {
+			for (const opt of ['ttlSeconds', 'acquireTtl']) {
 				expect(() => createIdempotencyStore(client, { [opt]: Number.MAX_SAFE_INTEGER })).toThrow('at most');
 			}
 			await expect(store.acquire('long', Number.MAX_SAFE_INTEGER, { user: 'one' })).rejects.toThrow('at most');
@@ -31,10 +31,10 @@ describe('redis idempotency', () => {
 			expect(await store.acquire('missing')).toEqual({ acquired: false, pending: true });
 		});
 
-		it('throws on non-positive ttl', () => {
-			expect(() => createIdempotencyStore(client, { ttl: 0 })).toThrow('positive integer');
-			expect(() => createIdempotencyStore(client, { ttl: -1 })).toThrow('positive integer');
-			expect(() => createIdempotencyStore(client, { ttl: 1.5 })).toThrow('positive integer');
+		it('throws on non-positive ttlSeconds', () => {
+			expect(() => createIdempotencyStore(client, { ttlSeconds: 0 })).toThrow('positive integer');
+			expect(() => createIdempotencyStore(client, { ttlSeconds: -1 })).toThrow('positive integer');
+			expect(() => createIdempotencyStore(client, { ttlSeconds: 1.5 })).toThrow('positive integer');
 		});
 
 		it('throws on non-positive acquireTtl', () => {

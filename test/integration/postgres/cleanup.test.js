@@ -55,7 +55,7 @@ it('task cleanup preserves pending/running rows and drains terminal rows over bo
 
 it('replay size traversal retains newest rows and TTL cleanup uses the created-at index', async () => {
 	const ticks = timers(), metrics = createMetrics();
-	const replay = createReplay(client, { table: tables[2], size: 2, ttl: 60, cleanupInterval: 1000, metrics });
+	const replay = createReplay(client, { table: tables[2], size: 2, ttlSeconds: 60, cleanupInterval: 1000, metrics });
 	try {
 		await replay.seq('initial');
 		await client.query(`INSERT INTO ${tables[2]} (topic,seq,event,created_at) SELECT 'active',i,'event',now() FROM generate_series(1,1202) i`);
@@ -99,7 +99,7 @@ it('a hot early replay topic cannot starve retention for later topics', async ()
 
 it('replay cleanup deletes idle topic rows past the ttl and topics past maxTopics', async () => {
 	const ticks = timers();
-	const replay = createReplay(client, { table: tables[2], size: 10, ttl: 60, maxTopics: 5, cleanupInterval: 1000, forgetUserId: () => null });
+	const replay = createReplay(client, { table: tables[2], size: 10, ttlSeconds: 60, maxTopics: 5, cleanupInterval: 1000, forgetUserId: () => null });
 	try {
 		const platform = { publish: () => true };
 		for (const topic of ['idle', 'a', 'b']) await replay.publish(platform, topic, 'event', { topic });

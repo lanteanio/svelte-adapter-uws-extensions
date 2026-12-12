@@ -78,7 +78,7 @@ export interface RedisCursorOptions {
 	 * instances are cleaned up automatically after this period.
 	 * @default 30
 	 */
-	ttl?: number;
+	ttlSeconds?: number;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */

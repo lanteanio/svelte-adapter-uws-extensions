@@ -25,7 +25,7 @@ import { createReplay } from 'svelte-adapter-uws-extensions/redis/replay';
 
 export const replay = createReplay(redis, {
   size: 500,
-  ttl: 3600  // expire after 1 hour
+  ttlSeconds: 3600  // expire after 1 hour
 });
 ```
 
@@ -118,7 +118,7 @@ The same `resumeHook()` and the same reset-detection are available on the Postgr
 |---|---|---|
 | `storage` | `'sortedset'` | Backend: `'sortedset'` (default) uses ZADD; `'stream'` uses XADD. See [Stream backend](#stream-backend). |
 | `size` | `1000` | Max messages per topic |
-| `ttl` | `0` | Key expiry in seconds (0 = never). Every per-topic key, the epoch included, expires together after `ttl` seconds without a publish. |
+| `ttlSeconds` | `0` | Key expiry in seconds (0 = never). Every per-topic key, the epoch included, expires together after `ttlSeconds` seconds without a publish. |
 | `maxTopics` | `100` | Max topics holding replay state, as in the core plugin; the least recently used topic (publishes and reads count) is evicted past it. One cap for every instance sharing the key prefix, the store being the one buffer. See [topic limits, epochs and caller numbering](../replay-topics.md). |
 | `maxDataBytes` | `262144` | Per-message payload cap, applied by every replay backend (Redis sorted-set, Redis stream, Postgres) so the contract does not differ by which one a deployment runs. Rejects with `ReplaySerializationError`; on the Postgres store `publishBatch` enforces it too. Must be a positive integer - `NaN` and `0` are refused rather than silently disabling the cap. |
 | `durability` | - | Set to `'replicated'` for per-publish replication signalling. See [Replicated durability](#replicated-durability). |
@@ -146,7 +146,7 @@ Each stream entry stores only the `event` and `data` fields. The topic is not st
 
 Stream replay requires Redis 6.2+ or Valkey 7.2+. Reads use an exclusive `XRANGE` lower bound to return events after the caller's last sequence number.
 
-**Persisted-envelope versioning:** stored replay entries are self-describing and independent of the frozen binary wire protocol. Redis sorted-set members are `{v: 1, seq, event, data}` JSON, Redis stream entries carry a `v: 1` field next to `event` and `data`, and Postgres stores row columns. A Redis reader treats an absent `v` (entries written before the field existed) as version 1 and drops an entry with any other version as a gap, counted by `replay_corruptions_total`. A schema change raises `v` and upcasts older versions on read, so history persisted with an unbounded `ttl: 0` retention stays readable without migration.
+**Persisted-envelope versioning:** stored replay entries are self-describing and independent of the frozen binary wire protocol. Redis sorted-set members are `{v: 1, seq, event, data}` JSON, Redis stream entries carry a `v: 1` field next to `event` and `data`, and Postgres stores row columns. A Redis reader treats an absent `v` (entries written before the field existed) as version 1 and drops an entry with any other version as a gap, counted by `replay_corruptions_total`. A schema change raises `v` and upcasts older versions on read, so history persisted with an unbounded `ttlSeconds: 0` retention stays readable without migration.
 
 ### Migrating a sorted-set buffer to stream storage
 
@@ -194,7 +194,7 @@ On a fresh `(producerId, requestId)` tuple, the call performs the same INCR + XA
 
 The dedup cache key is `{prefix}replay:idmp:<producerId>:{<topic>}`. The braces around the topic are literal. When a producer ID containing `{` would route that hash to another Cluster slot, Redis uses `{prefix}replay:idmp2:{<topic>}:<pair>` instead. The suffix is `JSON.stringify([topic, producerId])`. Include both forms in exact-key ACLs. The same `requestId` can be reused across topics. Override the TTL per call via `opts.idempotencyTtl`, or globally via `idempotencyTtl` on `createReplay`.
 
-On Redis 7.4+ / Valkey 9.0+ each dedup entry carries its own per-field TTL (`HPEXPIRE`), so the cache's memory bound is per entry - a busy producer's old request ids age out individually. On older servers the store detects this once and falls back to a whole-key sliding `EXPIRE`: still correct dedup, but the hash is then bounded by "ttl since that producer's last publish" rather than per entry.
+On Redis 7.4+ / Valkey 9.0+ each dedup entry carries its own per-field TTL (`HPEXPIRE`), so the cache's memory bound is per entry - a busy producer's old request ids age out individually. On older servers the store detects this once and falls back to a whole-key sliding `EXPIRE`: still correct dedup, but the hash is then bounded by "time since that producer's last publish" rather than per entry.
 
 This pairs with the durable task runner (`postgres/tasks`): a task that publishes to the replay buffer can pass its task id as `requestId` so worker-crash retries don't double-publish.
 

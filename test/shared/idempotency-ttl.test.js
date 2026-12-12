@@ -14,7 +14,7 @@ for (const [name, makeClient, makeStore] of [['redis', mockRedisClient, redisSto
 			vi.useFakeTimers();
 			const client = makeClient();
 			const evalSpy = name === 'redis' ? vi.spyOn(client.redis, 'eval') : null;
-			const store = makeStore(client, { ttl: 172800, cleanupInterval: 0 });
+			const store = makeStore(client, { ttlSeconds: 17, ...(name === 'postgres' && { cleanupInterval: 0 }) });
 			try {
 				const slot = await store.acquire('key', ttl, { user: 'one', tenant: 'team' });
 				expect(await store.acquire('key')).toEqual({ acquired: false, pending: true });
@@ -22,7 +22,7 @@ for (const [name, makeClient, makeStore] of [['redis', mockRedisClient, redisSto
 				if (ttl === 0) {
 					expect((await store.acquire('key')).acquired).toBe(true);
 				} else {
-					const seconds = ttl ?? 172800;
+					const seconds = ttl ?? 17;
 					if (name === 'redis') {
 						// The mock deliberately leaves eval-script TTL inert. Verify the Lua argument here; live tests check expiry.
 						expect(evalSpy.mock.calls.some((args) => args.at(-1) === seconds)).toBe(true);

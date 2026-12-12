@@ -24,10 +24,10 @@ describe('postgres idempotency', () => {
 			expect(typeof store.destroy).toBe('function');
 		});
 
-		it('throws on non-positive ttl', () => {
-			expect(() => createIdempotencyStore(client, { ttl: 0, cleanupInterval: 0 })).toThrow('positive integer');
-			expect(() => createIdempotencyStore(client, { ttl: -1, cleanupInterval: 0 })).toThrow('positive integer');
-			expect(() => createIdempotencyStore(client, { ttl: 1.5, cleanupInterval: 0 })).toThrow('positive integer');
+		it('throws on non-positive ttlSeconds', () => {
+			expect(() => createIdempotencyStore(client, { ttlSeconds: 0, cleanupInterval: 0 })).toThrow('positive integer');
+			expect(() => createIdempotencyStore(client, { ttlSeconds: -1, cleanupInterval: 0 })).toThrow('positive integer');
+			expect(() => createIdempotencyStore(client, { ttlSeconds: 1.5, cleanupInterval: 0 })).toThrow('positive integer');
 		});
 
 		it('throws on non-positive acquireTtl', () => {
@@ -210,7 +210,7 @@ describe('postgres idempotency', () => {
 		});
 
 		it('a committed row whose ttl has passed is treated as missing', async () => {
-			const s = createIdempotencyStore(client, { ttl: 1, cleanupInterval: 0 });
+			const s = createIdempotencyStore(client, { ttlSeconds: 1, cleanupInterval: 0 });
 			const now = Date.now();
 			vi.spyOn(Date, 'now').mockReturnValue(now);
 

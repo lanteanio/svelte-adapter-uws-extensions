@@ -84,7 +84,7 @@ describeIntegration('redis cursor (integration)', () => {
 	it('renews stationary movers across workers and omits the closed member from subsequent renewals', async () => {
 		// Advance this tracker's 30 s timer while leaving Redis, sockets and their timeouts on real time.
 		setRuntimeEnv({ timers: { set: (fn, delay, ...args) => setTimeout(fn, delay === 30_000 ? 25 : delay, ...args) } });
-		const options = { throttle: 0, topicThrottle: 0, ttl: 45 };
+		const options = { throttle: 0, topicThrottle: 0, ttlSeconds: 45 };
 		const observer = track(createCursor(client, options)), mover = track(createCursor(client, options));
 		const observerPlatform = mockPlatform();
 		const a = mockWs({ id: 'alice' }), b = mockWs({ id: 'bob' });
@@ -259,7 +259,7 @@ describeIntegration('redis cursor (integration)', () => {
 		it('coalesced snapshot flush writes every dirty topic (multi-slot hset+expire pipeline)', async () => {
 			// topicThrottle > 0 coalesces per-topic writes into one flush that
 			// pipelines hset+expire across all dirty topics at once.
-			const c = track(createCursor(client, { throttle: 0, topicThrottle: 40, ttl: 30 }));
+			const c = track(createCursor(client, { throttle: 0, topicThrottle: 40, ttlSeconds: 30 }));
 			const ws = mockWs({ id: '1', name: 'Alice' });
 			const topics = ['fl-a', 'fl-b', 'fl-c', 'fl-d'];
 			for (const topic of topics) c.update(ws, topic, { x: 7 }, platform);
@@ -277,7 +277,7 @@ describeIntegration('redis cursor (integration)', () => {
 
 	describe('TTL applied via EXPIRE in the broadcast pipeline', () => {
 		it('sets a positive TTL on the topic hash within the configured window', async () => {
-			const c = track(createCursor(client, { throttle: 0, topicThrottle: 0, ttl: 30 }));
+			const c = track(createCursor(client, { throttle: 0, topicThrottle: 0, ttlSeconds: 30 }));
 			const ws = mockWs({ id: '1' });
 			c.update(ws, 'canvas', { x: 1 }, platform);
 
@@ -582,7 +582,7 @@ describeIntegration('redis cursor (integration)', () => {
 				});
 				try {
 					setRuntimeEnv({ clock: clock(skew) });
-					const writer = track(createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs, ttl: 5 }));
+					const writer = track(createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs, ttlSeconds: 5 }));
 					const socket = mockWs({ id: 'mover' });
 					const hash = client.key('cursor:{canvas}');
 					const row = async () => {
@@ -601,7 +601,7 @@ describeIntegration('redis cursor (integration)', () => {
 					expect(ts).toBeGreaterThanOrEqual(before - 1000);
 					expect(ts).toBeLessThanOrEqual(after + 1);
 					setRuntimeEnv({ clock: clock(-skew) });
-					const reader = track(createCursor(client, { ttl: 5 }));
+					const reader = track(createCursor(client, { ttlSeconds: 5 }));
 					expect((await reader.list('canvas')).map(entry => entry.data)).toEqual([{ x: 2 }]);
 				} finally { resetRuntimeEnv(); }
 			}
@@ -612,7 +612,7 @@ describeIntegration('redis cursor (integration)', () => {
 			// present synchronously and we can overwrite its `ts` before
 			// the test reads it back.
 			const c = track(createCursor(client, {
-				throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttl: 5
+				throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttlSeconds: 5
 			}));
 			const ws = mockWs({ id: '1' });
 			c.update(ws, 'canvas', { x: 1 }, platform);

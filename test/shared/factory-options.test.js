@@ -124,7 +124,7 @@ const cases = [
 		[{ breaker: null }, { metrics: null }, { storage: 'stream' }, { storage: 'sortedset' }]],
 	['createPresence', (o) => createPresence(redis, o), ['hearbeat', 'heartbeat'],
 		[
-			[{ ttl: 1.0001 }, whole('redis presence: ttl')],
+			[{ ttlSeconds: 1.0001 }, whole('redis presence: ttlSeconds')],
 			[{ keyspaceNotifications: 'yes' }, 'redis presence: keyspaceNotifications must be true or false'],
 			[{ consistencyAuditIntervalMs: '1000' }, 'redis presence: consistencyAuditIntervalMs must be a number >= 0 (milliseconds)'],
 			[{ consistencyAuditIntervalMs: -1 }, 'redis presence: consistencyAuditIntervalMs must be a number >= 0 (milliseconds)'],
@@ -141,7 +141,7 @@ const cases = [
 			[{ topicThrottle: MAX + 1 }, overflow('redis presence: topicThrottle')]
 		],
 		[
-			{ select: null }, { breaker: null }, { metrics: null }, { ttl: 1.5 }, { transient: [] }, { binary: false }, { consistencyAuditIntervalMs: 0 }, { heartbeat: MAX },
+			{ select: null }, { breaker: null }, { metrics: null }, { ttlSeconds: 1.5 }, { transient: [] }, { binary: false }, { consistencyAuditIntervalMs: 0 }, { heartbeat: MAX },
 			{ topicThrottle: MAX }, { transient: null }, { clientUpdateFields: null }, { clientUpdateFields: [] },
 			// Values the adapter's in-memory presence plugin accepts.
 			{ key: 0 }
@@ -149,8 +149,8 @@ const cases = [
 	['createCursor', (o) => createCursor(redis, o), ['throtle', 'throttle'],
 		[
 			[{ snapshotIntervalMs: Math.floor(MAX / 2) + 1 }, overflow('redis cursor: snapshotIntervalMs')],
-			[{ ttl: 1.5 }, whole('redis cursor: ttl')],
-			[{ ttl: Math.floor(MAX / 1000) + 1 }, overflow('redis cursor: ttl')],
+			[{ ttlSeconds: 1.5 }, whole('redis cursor: ttlSeconds')],
+			[{ ttlSeconds: Math.floor(MAX / 1000) + 1 }, overflow('redis cursor: ttlSeconds')],
 			// Refused by the adapter's cursor wire codec, as by its in-memory plugin.
 			[{ binary: 0 }, 'cursor: binary must be true or false'],
 			[{ dictionary: 'no' }, 'cursor: dictionary must be true or false'],
@@ -162,7 +162,7 @@ const cases = [
 			[{ backpressure: { enabled: null, maxBufferedBytes: 5 } }, 'cursor: backpressure.maxBufferedBytes is set but backpressure.enabled is not']
 		],
 		[
-			{ select: null }, { breaker: null }, { metrics: null }, { binary: false }, { dictionary: false }, { ttl: 30 },
+			{ select: null }, { breaker: null }, { metrics: null }, { binary: false }, { dictionary: false }, { ttlSeconds: 30 },
 			{ throttle: MAX }, { topicThrottle: MAX },
 			// A nested null is not set, as at the top level.
 			{ viewport: { enabled: true, padding: null, cell: null } }, { backpressure: { enabled: true, maxBufferedBytes: null } },
@@ -203,7 +203,7 @@ const cases = [
 		[{ breaker: null }, { metrics: null }, { refreshOnGet: false }, { onLoadError: null }, { keyPrefix: null }, { keyPrefix: 'app-sess:' }]],
 	['createConnectionRegistry', (o) => createConnectionRegistry(redis, { identify: () => null, ...o }), ['heartbaet', 'heartbeat'],
 		[
-			[{ ttl: 1.5 }, whole('registry: ttl')],
+			[{ ttlSeconds: 1.5 }, whole('registry: ttlSeconds')],
 			[{ heartbeat: MAX + 1 }, overflow('registry: heartbeat')],
 			[{ requestTimeoutMs: MAX + 1 }, overflow('registry: requestTimeoutMs')],
 			[{ keyPrefix: 5 }, 'registry: keyPrefix must be a string - got an integer.'],
@@ -436,8 +436,8 @@ describe('qualified session identity options', () => {
 const nullDefaults = [
 	['createPubSubBus', (o) => createPubSubBus(redis, o), ['onDegraded', 'onRecovered', 'degradationPolicy', 'maxEnvelopeBytes']],
 	['createShardedBus', (o) => createShardedBus(redis, o), ['shardKey', 'subscribersAggregator', 'maxEnvelopeBytes']],
-	['redis createReplay', (o) => createReplay(redis, o), ['storage', 'size', 'ttl', 'durability', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
-	['redis createReplay (stream)', (o) => createReplay(redis, { storage: 'stream', ...o }), ['size', 'ttl', 'idempotencyTtl', 'maxDataBytes']],
+	['redis createReplay', (o) => createReplay(redis, o), ['storage', 'size', 'ttlSeconds', 'durability', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
+	['redis createReplay (stream)', (o) => createReplay(redis, { storage: 'stream', ...o }), ['size', 'ttlSeconds', 'idempotencyTtl', 'maxDataBytes']],
 	['createPresence', (o) => createPresence(redis, o), ['clientUpdateFields', 'selfPreservation', 'maxEnvelopeBytes']],
 	['createCursor', (o) => createCursor(redis, o), ['position', 'maxEnvelopeBytes']],
 	['createRateLimit', (o) => createRateLimit(redis, { points: 2, interval: 1000, ...o }), ['blockDuration', 'keyBy', 'tenant', 'budget', 'localFloorOnStorageFailure']],
@@ -455,19 +455,34 @@ const nullDefaults = [
 	['createSmoothCluster', (o) => createSmoothCluster(redis, o), ['maxEnvelopeBytes']],
 	['createTopicBroadcast', (o) => createTopicBroadcast(redis, o), ['maxEnvelopeBytes']],
 	['createRedisFence', (o) => createRedisFence(redis, o), ['keyPrefix']],
-	['redis createIdempotencyStore', (o) => createRedisIdempotency(redis, o), ['keyPrefix', 'ttl', 'acquireTtl']],
+	['redis createIdempotencyStore', (o) => createRedisIdempotency(redis, o), ['keyPrefix', 'ttlSeconds', 'acquireTtl']],
 	['createUpgradeBucket', (o) => createUpgradeBucket(redis, { perMinute: 1, ...o }), ['blockDuration', 'elevated', 'siege']],
 	['redis createDeadLetter', (o) => createRedisDeadLetter(redis, o), ['max', 'ttlMs', 'forgetUserId', 'forgetTombstoneMs']],
-	['postgres createIdempotencyStore', (o) => createPgIdempotency(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['ttl', 'acquireTtl', 'cleanupInterval']],
+	['postgres createIdempotencyStore', (o) => createPgIdempotency(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['ttlSeconds', 'acquireTtl', 'cleanupInterval']],
 	['createTaskRunner', (o) => createTaskRunner(pg, { autoMigrate: false, recoveryInterval: 0, dispatchInterval: 0, cleanupInterval: 0, ...o }),
 		['fenceTtl', 'recoveryInterval', 'recoveryBatchSize', 'dispatchInterval', 'dispatchBatchSize', 'awaitPollInterval', 'awaitTimeout', 'cleanupInterval', 'rowTtl', 'maxPayloadBytes', 'forgetUserId', 'onStateChange']],
 	['createNotifyBridge', (o) => createNotifyBridge(pg, { channel: 'test', ...o }), ['maxEnvelopeBytes']],
-	['postgres createReplay', (o) => createPgReplay(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['size', 'ttl', 'cleanupInterval', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
+	['postgres createReplay', (o) => createPgReplay(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['size', 'ttlSeconds', 'cleanupInterval', 'localFanoutOnStorageFailure', 'maxDataBytes', 'forgetUserId']],
 	['postgres createDeadLetter', (o) => createPgDeadLetter(pg, { autoMigrate: false, cleanupInterval: 0, ...o }), ['max', 'ttlMs', 'cleanupInterval', 'forgetUserId']],
 	['createDegradationPolicy', (o) => createDegradationPolicy(o), ['jitterMs', 'recoveryJitterMs']],
 	['createBusValidator', (o) => createBusValidator(o), ['maxBytes']],
 	['capabilityCookie', (o) => capabilityCookie({ secret: '0123456789abcdef', ...o }), ['previousSecret']]
 ];
+
+it.each([
+	['redis replay', o => createReplay(redis, o)],
+	['redis stream replay', o => createReplay(redis, { storage: 'stream', ...o })],
+	['postgres replay', o => createPgReplay(pg, { autoMigrate: false, cleanupInterval: 0, ...o })],
+	['redis idempotency', o => createRedisIdempotency(redis, o)],
+	['postgres idempotency', o => createPgIdempotency(pg, { autoMigrate: false, cleanupInterval: 0, ...o })],
+	['presence', o => createPresence(redis, o)],
+	['cursor', o => createCursor(redis, o)],
+	['registry', o => createConnectionRegistry(redis, { identify: () => null, ...o })]
+])('%s checks ttlSeconds and ignores the unknown ttl option', (_name, build) => {
+	expect(() => keep(build({ ttlSeconds: -1 }))).toThrow('ttlSeconds');
+	expect(() => keep(build({ ttl: -1 }))).not.toThrow();
+	expect(() => keep(build({ ttlSeconds: 30 }))).not.toThrow();
+});
 
 describe.each(nullDefaults)('%s: null means not set', (_factory, build, keys) => {
 	it.each(keys)('%s: null takes the default', (key) => {
@@ -1149,9 +1164,9 @@ describe('null takes the default, observed', () => {
 	});
 
 	it('the caller options object is not modified', () => {
-		const options = { size: null, ttl: null };
+		const options = { size: null, ttlSeconds: null };
 		keep(createReplay(redis, options));
-		expect(options).toEqual({ size: null, ttl: null });
+		expect(options).toEqual({ size: null, ttlSeconds: null });
 	});
 
 	it('a null pub/sub systemChannel still turns the health events off', async () => {

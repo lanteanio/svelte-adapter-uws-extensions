@@ -64,9 +64,9 @@ describe('postgres replay', () => {
 			expect(() => createReplay(client, { size: 'abc' })).toThrow('positive integer');
 		});
 
-		it('validates ttl option', () => {
-			expect(() => createReplay(client, { ttl: -1 })).toThrow('non-negative integer');
-			expect(() => createReplay(client, { ttl: 1.5 })).toThrow('non-negative integer');
+		it('validates ttlSeconds option', () => {
+			expect(() => createReplay(client, { ttlSeconds: -1 })).toThrow('non-negative integer');
+			expect(() => createReplay(client, { ttlSeconds: 1.5 })).toThrow('non-negative integer');
 		});
 
 		it('validates table name', () => {

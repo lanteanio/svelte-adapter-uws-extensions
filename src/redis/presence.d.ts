@@ -83,7 +83,7 @@ export interface RedisPresenceOptions {
 	/** Heartbeat interval in ms (refresh TTL). @default 30000 */
 	heartbeat?: number;
 	/** TTL in seconds for presence hash entries. @default 90 */
-	ttl?: number;
+	ttlSeconds?: number;
 	/**
 	 * Subscribe to `__keyevent@*__:del` so a topic's local subscribers
 	 * receive an empty `state` event the moment its presence hash is

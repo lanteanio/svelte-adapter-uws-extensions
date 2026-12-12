@@ -134,7 +134,7 @@ return 1
  * @property {(ws: any) => string | null | undefined} [sessionIdentify] - Opt-in: extract an app session id from a WebSocket so `requestSession(sessionId, ...)` can route cluster-wide. Independent of `identify` - a connection may carry a userId, a session, both, or neither. Return `null` / `undefined` to skip. Omit entirely to disable session tracking (no `regsess:` keys, userId path unchanged).
  * @property {(ws: any) => Record<string, string | number | boolean> | null | undefined} [attributes] - Extract per-user attributes captured at registration time. Used by `sendTo(criteria, ...)` for tenant- / role- / cohort-scoped broadcasts. Shallow values only (string / number / boolean); compound queries are deliberately out of scope.
  * @property {string} [keyPrefix=''] - Prefix prepended to all registry keys and channels. Stacks with the underlying client's `keyPrefix`.
- * @property {number} [ttl=90] - Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three intervals with no margin for a delayed third refresh.
+ * @property {number} [ttlSeconds=90] - Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three intervals with no margin for a delayed third refresh.
  * @property {number} [heartbeat=30000] - Refresh interval in ms.
  * @property {number} [requestTimeoutMs=5000] - Default timeout for `request(...)` when the call supplies no `timeoutMs`. It does NOT bound a bus-supplied inbound timeout: that has its own fixed 60s ceiling, because clamping it to this default would turn a deliberate per-call `{ timeoutMs: 30000 }` into a 5s failure whenever the target socket happens to be owned by a peer.
  * @property {number} [maxEnvelopeBytes=1048576] - Reject inbound bus envelopes larger than this many bytes BEFORE `JSON.parse` runs, and refuse to publish outbound envelopes past the same bound (every peer would drop them on receipt). Defends against bus-side DoS in shared-Redis deployments.
@@ -192,7 +192,7 @@ const validateOptions = defineOptions({
 	// Joined into every key and channel: a number or an object would be used as its string form.
 	keyPrefix: option.string,
 	// Sent to Redis EXPIRE in seconds.
-	ttl: wholeExpiry({ unit: 'seconds' }),
+	ttlSeconds: wholeExpiry({ unit: 'seconds' }),
 	heartbeat: timerCeiling(),
 	requestTimeoutMs: timerCeiling(),
 	maxEnvelopeBytes: option.known,
@@ -261,9 +261,9 @@ export function createConnectionRegistry(client, options) {
 		throw new Error('registry: sessionIdentify must be a function returning a string sessionId or null');
 	}
 	const keyPrefix = options.keyPrefix ?? '';
-	const ttl = options.ttl ?? DEFAULT_TTL_SEC;
+	const ttl = options.ttlSeconds ?? DEFAULT_TTL_SEC;
 	if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl < 1) {
-		throw new Error('registry: ttl must be a positive number (seconds)');
+		throw new Error('registry: ttlSeconds must be a positive number (seconds)');
 	}
 	const heartbeatInterval = options.heartbeat ?? DEFAULT_HEARTBEAT_MS;
 	if (typeof heartbeatInterval !== 'number' || !Number.isFinite(heartbeatInterval) || heartbeatInterval < 1) {

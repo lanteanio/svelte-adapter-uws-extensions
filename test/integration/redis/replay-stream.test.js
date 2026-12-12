@@ -286,7 +286,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 
 	describe('TTL (real EXPIRE applied by the Lua script)', () => {
 		it('sets a TTL on both keys when ttl is non-zero', async () => {
-			const r = createReplay(client, { storage: 'stream', size: 5, ttl: 600 });
+			const r = createReplay(client, { storage: 'stream', size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 
 			// Every key of the topic, the epoch and use stamp included, carries
@@ -306,7 +306,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 		});
 
 		it('clearTopic keeps the counter and epoch under the same ttl', async () => {
-			const r = createReplay(client, { storage: 'stream', size: 5, ttl: 600 });
+			const r = createReplay(client, { storage: 'stream', size: 5, ttlSeconds: 600 });
 			await r.publish(platform, 'chat', 'created', { id: 1 });
 			await r.clearTopic('chat');
 			for (const kind of ['seq', 'epoch', 'used']) {

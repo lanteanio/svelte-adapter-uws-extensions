@@ -199,7 +199,7 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 	it('derives erased topics from the roster sweep only, and keeps the numeric shape without options.redis', async () => {
 		const platform = mockPlatform();
 		const presence = createPresence(client, {
-			key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180
+			key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180
 		});
 		const cursor = createCursor(client, {
 			throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, select: (u) => ({ id: u.id })
@@ -426,7 +426,7 @@ describe('connection registry purgeUser', () => {
 		registry = createConnectionRegistry(client, {
 			identify: (ws) => ws.getUserData()?.userId,
 			heartbeat: 60000,
-			ttl: 90
+			ttlSeconds: 90
 		});
 	});
 
@@ -513,7 +513,7 @@ describe('redis idempotency purgeUser', () => {
 describe('redis idempotency byuser index field TTL', () => {
 	it('bounds each index field to the pending plus cache lifetime (per-field TTL, Redis 7.4+)', async () => {
 		const client = mockRedisClient('test:');
-		const store = createIdempotencyStore(client, { ttl: 100 });
+		const store = createIdempotencyStore(client, { ttlSeconds: 100 });
 		const slot = await store.acquire('k1', undefined, { user: 'u-1', tenant: 't1' });
 		await slot.commit({ ok: 1 });
 
@@ -527,7 +527,7 @@ describe('redis idempotency byuser index field TTL', () => {
 	it('falls back to a whole-key TTL on a pre-7.4 server, and purge still works', async () => {
 		const client = mockRedisClient('test:');
 		client.redis._info = '# Server\nredis_version:6.2.0\n';
-		const store = createIdempotencyStore(client, { ttl: 100 });
+		const store = createIdempotencyStore(client, { ttlSeconds: 100 });
 		const slot = await store.acquire('k1', undefined, { user: 'u-1', tenant: 't1' });
 		await slot.commit({ ok: 1 });
 
@@ -541,7 +541,7 @@ describe('redis idempotency byuser index field TTL', () => {
 	it('uses per-field TTL on Valkey 9.0+ and the whole-key fallback below Valkey 9', async () => {
 		const modern = mockRedisClient('test:');
 		modern.redis._info = '# Server\nredis_version:7.2.4\nserver_name:valkey\nvalkey_version:9.0.0\n';
-		const storeModern = createIdempotencyStore(modern, { ttl: 100 });
+		const storeModern = createIdempotencyStore(modern, { ttlSeconds: 100 });
 		const s1 = await storeModern.acquire('k', undefined, { user: 'u', tenant: 't' });
 		await s1.commit(1);
 		const modernIndex = modern.key('idem:byuser:v2\0t\0u');
@@ -551,7 +551,7 @@ describe('redis idempotency byuser index field TTL', () => {
 
 		const old = mockRedisClient('test:');
 		old.redis._info = '# Server\nredis_version:7.2.4\nserver_name:valkey\nvalkey_version:8.1.0\n';
-		const storeOld = createIdempotencyStore(old, { ttl: 100 });
+		const storeOld = createIdempotencyStore(old, { ttlSeconds: 100 });
 		const s2 = await storeOld.acquire('k', undefined, { user: 'u', tenant: 't' });
 		await s2.commit(1);
 		const oldIndex = old.key('idem:byuser:v2\0t\0u');
@@ -566,7 +566,7 @@ describe('redis presence purgeUser', () => {
 	it('removes a user from every topic across the cluster, leaving others intact', async () => {
 		const client = mockRedisClient('test:');
 		const platform = mockPlatform();
-		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id, name: u.name }), heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id, name: u.name }), heartbeat: 60000, ttlSeconds: 180 });
 		await presence.join(mockWs({ id: 'u1', name: 'A' }), 'room', platform);
 		await presence.join(mockWs({ id: 'u1', name: 'A' }), 'room2', platform);
 		await presence.join(mockWs({ id: 'u2', name: 'B' }), 'room', platform);
@@ -581,7 +581,7 @@ describe('redis presence purgeUser', () => {
 
 	it('is a no-op for an absent user', async () => {
 		const client = mockRedisClient('test:');
-		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		expect(await presence.purgeUser(null, 'ghost')).toBe(0);
 		presence.destroy();
 	});
@@ -589,7 +589,7 @@ describe('redis presence purgeUser', () => {
 	it('refuses a glob metacharacter in the user id instead of widening the scan', async () => {
 		const client = mockRedisClient('test:');
 		const platform = mockPlatform();
-		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		await presence.join(mockWs({ id: 'u1' }), 'room', platform);
 		await presence.join(mockWs({ id: 'u2' }), 'room2', platform);
 
@@ -611,7 +611,7 @@ describe('redis presence purgeUser', () => {
 	it('purges a user whose topic has a live sync observer (observer refcount is topic->number, not per-user)', async () => {
 		const client = mockRedisClient('test:');
 		const platform = mockPlatform();
-		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		await presence.join(mockWs({ id: 'u1' }), 'room', platform);
 		await presence.sync(mockWs({ id: 'watcher' }), 'room', platform);
 

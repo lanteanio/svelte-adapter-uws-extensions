@@ -17,7 +17,7 @@ import { coalesceRegeneration } from './redis-regeneration.mjs';
 const renders = createIdempotencyStore(redis, {
   keyPrefix: 'render-sharing:v1:',
   acquireTtl: 5,
-  ttl: 3
+  ttlSeconds: 3
 });
 const regenerate = coalesceRegeneration(renders, { waitMs: 2000, settleMs: 1000 });
 
@@ -35,7 +35,7 @@ oversized or unserializable result.
 - Set `acquireTtl` above normal regeneration time in seconds. A crashed
   worker leaves a slot only until that lease expires. A late commit or abort
   can affect only its own slot. It cannot replace or delete a successor's.
-- Set `ttl` to how long the finished result may be shared. The lease lifetime
+- Set `ttlSeconds` to how long the finished result may be shared. The lease lifetime
   and result lifetime run independently. A failed computation releases its
   slot and reaches the callers waiting on that process.
 - Set `waitMs` to the request budget for waiting on another worker. Polling

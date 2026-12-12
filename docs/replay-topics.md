@@ -48,7 +48,7 @@ A vacant topic has no current run. When wire replay omits the epoch, it sends a 
 
 Because a recreated topic draws anew, its metadata can be deleted:
 
-- With a `ttl`, every Redis key of a topic, the epoch and use stamp included, expires after `ttl` seconds without a publish. The Postgres cleanup deletes the sequence row of a topic not used for longer than the `ttl`, whose events have expired anyway.
+- With `ttlSeconds > 0`, every Redis key for the topic expires together after that many seconds without a publish, including its epoch and use stamp. Postgres cleanup deletes the sequence row after the same idle period.
 - `clear()` deletes every topic's keys or rows, epochs and the Redis registry included.
 - `clearTopic(topic)` drops a written topic's events, resets its counter to 0 and assigns a new epoch. An empty topic keeps its existing epoch across repeated clears. The next publish continues under that epoch.
 
@@ -67,7 +67,7 @@ Caller numbering can skip values. `read` ignores the presented epoch for these t
 Topics stored before the upgrade count toward the cap.
 
 - **Postgres.** Schema version 3 starts each existing topic's `last_used_at` at its newest event's `created_at` (1970 for a topic with no event left), so eviction keeps the most recently published topics. The bounded cleanup drains a surplus even when no topic is created.
-- **Redis.** Neither buffer stores a time per entry (sorted-set members carry the seq, stream ids are `<seq>-0`). With a `ttl`, a publish resets the topic's expiry, so the scan ranks each existing topic by its seq key's remaining TTL: the most recently published are kept. Without a `ttl` existing topics enroll as least recently used, all equal, and the first creations past the cap evict them in topic-name order. Either way a topic published or read after the upgrade has its use stamped and is kept over one that was not. A topic left with an epoch or use stamp but no seq key has no seq space; the scan deletes those leftovers rather than enrolling them.
+- **Redis.** Neither buffer stores a time per entry (sorted-set members carry the seq, stream ids are `<seq>-0`). With `ttlSeconds > 0`, a publish resets the topic's expiry, so the scan ranks each existing topic by its seq key's remaining TTL: the most recently published are kept. With `ttlSeconds: 0`, existing topics enroll as least recently used, all equal, and the first creations past the cap evict them in topic-name order. Either way a topic published or read after the upgrade has its use stamped and is kept over one that was not. A topic left with an epoch or use stamp but no seq key has no seq space; the scan deletes those leftovers rather than enrolling them.
 
 The Redis scan of the replay keys runs once per deployment, in one instance: it holds a lease, keeps its cursor in `replay:seed:{replay-topics}` so a failed pass resumes where it stopped, and marks the deployment seeded when done. The scan needs `SCAN`, and the scripts need `TIME`, in the Redis user's ACL.
 

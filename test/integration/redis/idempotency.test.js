@@ -124,7 +124,7 @@ describe('redis idempotency (integration)', () => {
 		});
 
 		it('commit replaces the sentinel with the long ttl', async () => {
-			const store = createIdempotencyStore(client, { acquireTtl: 30, ttl: 7200 });
+			const store = createIdempotencyStore(client, { acquireTtl: 30, ttlSeconds: 7200 });
 			const slot = await store.acquire('commit-ttl');
 			await slot.commit({ ok: true });
 			const ttl = await client.redis.ttl(client.key('idem:commit-ttl'));
@@ -266,7 +266,7 @@ describe('redis idempotency (integration)', () => {
 		// cannot catch an argument-order mistake the server would reject).
 		// The Valkey tiers re-run this on a real Valkey 9.0+.
 		it('each index field has a TTL covering the pending lease and result lifetime', async () => {
-			const store = createIdempotencyStore(client, { ttl: 30 });
+			const store = createIdempotencyStore(client, { ttlSeconds: 30 });
 			const slot = await store.acquire('idx-k', undefined, { user: 'u-idx', tenant: 't1' });
 			await slot.commit({ ok: 1 });
 

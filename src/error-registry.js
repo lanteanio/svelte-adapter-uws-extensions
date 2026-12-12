@@ -805,31 +805,31 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_REPLAY_RETENTION_UNBOUNDED,
 		event: 'redis.replay.retention-unbounded', component: 'runtime.redis.replay', severity: 'warn',
-		problemPrefix: 'A Redis replay buffer was created with no ttl and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
-		cause: 'The Redis replay buffer options leave ttl at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
+		problemPrefix: 'A Redis replay buffer was created with no ttlSeconds and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
+		cause: 'The Redis replay buffer options leave ttlSeconds at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
 		consequence: 'Records stay in Redis until the size bound evicts them, and purgeUser removes none of them, so a user erasure leaves the payloads of that user in place. Reported once per process for this store kind.',
 		automaticRecovery: 'None; this is configuration.',
-		nextAction: 'Set ttl to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
+		nextAction: 'Set ttlSeconds to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
 		sources: ['src/redis/replay.js'], anchor: 'extensions-err-redis-replay-retention-unbounded'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_RETENTION_UNBOUNDED,
 		event: 'redis.replay-stream.retention-unbounded', component: 'runtime.redis.replay-stream', severity: 'warn',
-		problemPrefix: 'A Redis stream replay buffer was created with no ttl and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
-		cause: 'The Redis stream replay buffer options leave ttl at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
+		problemPrefix: 'A Redis stream replay buffer was created with no ttlSeconds and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
+		cause: 'The Redis stream replay buffer options leave ttlSeconds at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
 		consequence: 'Records stay in Redis until the size bound evicts them, and purgeUser removes none of them, so a user erasure leaves the payloads of that user in place. Reported once per process for this store kind.',
 		automaticRecovery: 'None; this is configuration.',
-		nextAction: 'Set ttl to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
+		nextAction: 'Set ttlSeconds to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
 		sources: ['src/redis/replay-stream.js'], anchor: 'extensions-err-redis-replay-stream-retention-unbounded'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED,
 		event: 'postgres.replay.retention-unbounded', component: 'runtime.postgres.replay', severity: 'warn',
-		problemPrefix: 'A Postgres replay buffer was created with no ttl and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
-		cause: 'The Postgres replay buffer options leave ttl at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
+		problemPrefix: 'A Postgres replay buffer was created with no ttlSeconds and no forgetUserId, so its stored payloads never expire and live.forget cannot erase them.',
+		cause: 'The Postgres replay buffer options leave ttlSeconds at 0 (no expiry) and set no forgetUserId extractor. Both are opt-in because the store cannot know how long the application must keep its payloads or whose payload a record is.',
 		consequence: 'Records stay in Postgres until the size bound evicts them, and purgeUser removes none of them, so a user erasure leaves the payloads of that user in place. Reported once per process for this store kind.',
 		automaticRecovery: 'None; this is configuration.',
-		nextAction: 'Set ttl to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
+		nextAction: 'Set ttlSeconds to the longest time a record must be kept, set forgetUserId to map a record to the user it belongs to, or both.',
 		sources: ['src/postgres/replay.js'], anchor: 'extensions-err-postgres-replay-retention-unbounded'
 	}),
 	direct({

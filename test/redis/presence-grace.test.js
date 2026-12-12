@@ -104,7 +104,7 @@ describe('presence grace', () => {
 	});
 
 	it('keeps renewing a held entry past its TTL until the window ends', async () => {
-		const c = await cluster({ ttl: 1, heartbeat: 300, grace: 4000 });
+		const c = await cluster({ ttlSeconds: 1, heartbeat: 300, grace: 4000 });
 		const alice = mockWs({ id: 'alice' });
 		await c.a.join(alice, 'room', c.pa);
 		reset(c);
@@ -299,7 +299,7 @@ describe('presence grace', () => {
 	});
 
 	it('keeps a held member in the holding worker heartbeats past the client maxAge without renewing its TTL', async () => {
-		const c = await cluster({ ttl: 30, heartbeat: 5000, grace: 120000 });
+		const c = await cluster({ ttlSeconds: 30, heartbeat: 5000, grace: 120000 });
 		const alice = mockWs({ id: 'alice' });
 		await c.a.join(alice, 'room', c.pa);
 		reset(c);
@@ -359,7 +359,7 @@ describe('presence grace', () => {
 	});
 
 	it('expires a held member on Redis at grace without heartbeat renewal when the holding worker stops', async () => {
-		const c = await cluster({ ttl: 90, grace: 2000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 2000, heartbeat: 500 });
 		const alice = mockWs({ id: 'alice' });
 		await c.a.join(alice, 'room', c.pa);
 		reset(c);
@@ -376,7 +376,7 @@ describe('presence grace', () => {
 	});
 
 	it('lets a peer take back a held member after the holding worker stops', async () => {
-		const c = await cluster({ ttl: 90, grace: 3000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 3000, heartbeat: 500 });
 		const alice = mockWs({ id: 'alice' });
 		await c.a.join(alice, 'room', c.pa);
 		reset(c);
@@ -392,7 +392,7 @@ describe('presence grace', () => {
 	});
 
 	it('preserves a longer grace TTL across durable updates on another worker', async () => {
-		const c = await cluster({ ttl: 1, grace: 4000, heartbeat: 300 });
+		const c = await cluster({ ttlSeconds: 1, grace: 4000, heartbeat: 300 });
 		const wsA = mockWs({ id: 'alice' });
 		const wsB = mockWs({ id: 'alice' });
 		await c.a.join(wsA, 'room', c.pa);
@@ -409,7 +409,7 @@ describe('presence grace', () => {
 	});
 
 	it('restores the held grace TTL when a reconnecting join rolls back before committing', async () => {
-		const c = await cluster({ ttl: 90, grace: 2000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 2000, heartbeat: 500 });
 		const wsA = mockWs({ id: 'alice' });
 		await c.a.join(wsA, 'room', c.pa);
 		await c.a.hooks.close(wsA, { platform: c.pa, code: 1006 });
@@ -512,7 +512,7 @@ describe('presence grace', () => {
 	});
 
 	it('erases lingering grace witness keys in purgeUser even after the roster entry expired', async () => {
-		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 1000, heartbeat: 500 });
 		const alice = mockWs({ id: 'alice' });
 		await c.a.join(alice, 'room', c.pa);
 		await c.a.hooks.close(alice, { platform: c.pa, code: 1006 });
@@ -527,7 +527,7 @@ describe('presence grace', () => {
 	});
 
 	it('preserves a pending grace witness across a rolled-back uncommitted peer join after Redis expiry', async () => {
-		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 1000, heartbeat: 500 });
 		const wsA = mockWs({ id: 'alice' });
 		await c.a.join(wsA, 'room', c.pa);
 		reset(c);
@@ -550,7 +550,7 @@ describe('presence grace', () => {
 	});
 
 	it('announces leave once when a willful close on an uncommitted peer join retires an expired grace witness', async () => {
-		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 1000, heartbeat: 500 });
 		const wsA = mockWs({ id: 'alice' });
 		await c.a.join(wsA, 'room', c.pa);
 		reset(c);
@@ -579,7 +579,7 @@ describe('presence grace', () => {
 	});
 
 	it('preserves a pending grace witness on a non-retiring close of an uncommitted peer join after expiry', async () => {
-		const c = await cluster({ ttl: 90, grace: 1000, heartbeat: 500 });
+		const c = await cluster({ ttlSeconds: 90, grace: 1000, heartbeat: 500 });
 		const wsA = mockWs({ id: 'alice' });
 		await c.a.join(wsA, 'room', c.pa);
 		reset(c);

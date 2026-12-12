@@ -2,7 +2,7 @@
  * Redis-backed idempotency store.
  *
  * Caches the result of an effectful operation under a stable key so that
- * retries within `ttl` return the original outcome rather than re-executing.
+ * retries within `ttlSeconds` return the original outcome rather than re-executing.
  * Useful for HTTP/RPC retries, webhook redeliveries, and any handler where
  * the caller may legitimately repeat a request that must execute at most
  * once (charge-customer, send-email, create-order).
@@ -14,7 +14,7 @@
  *
  * A short `acquireTtl` (default 60s) bounds how long a pending sentinel
  * lives so a crashed owner cannot deadlock the key. On `commit` the long
- * `ttl` (default 48h) replaces the sentinel and governs the cache lifetime.
+ * `ttlSeconds` (default 48h) replaces the sentinel and governs the cache lifetime.
  *
  * Storage layout per key (one Redis string):
  *   - Pending: an owner token `__idem_pending__:<uuid>` (raw, not JSON). The
@@ -52,7 +52,7 @@ const PENDING_PREFIX = '__idem_pending__';
 /**
  * @typedef {Object} RedisIdempotencyOptions
  * @property {string} [keyPrefix='idem:'] - Prefix prepended (after the client keyPrefix) to every key.
- * @property {number} [ttl=172800] - Result cache lifetime in seconds. Default 48 hours.
+ * @property {number} [ttlSeconds=172800] - Result cache lifetime in seconds. Default 48 hours.
  * @property {number} [acquireTtl=60] - Pending-slot lifetime in seconds (anti-deadlock). Default 60 seconds.
  * @property {number} [maxResultBytes=262144] - Cap on the JSON-encoded byte length
  *   of a committed result. Past the cap, `commit(result)` rejects with
@@ -88,7 +88,7 @@ const validateOptions = defineOptions({
 	types: 'RedisIdempotencyOptions in redis/idempotency.d.ts'
 }, {
 	keyPrefix: option.known,
-	ttl: option.known,
+	ttlSeconds: option.known,
 	acquireTtl: option.known,
 	maxResultBytes: option.known,
 	breaker: option.collaborator,
@@ -105,9 +105,9 @@ const validateOptions = defineOptions({
 export function createIdempotencyStore(client, options = {}) {
 	keepClientCommandDataOutOfErrors(client);
 	options = validateOptions(options);
-	if (options.ttl !== undefined) {
-		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl) || options.ttl > MAX_TTL_SECONDS) {
-			throw new Error(`redis idempotency: ttl must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.ttl)}`);
+	if (options.ttlSeconds !== undefined) {
+		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 1 || !Number.isInteger(options.ttlSeconds) || options.ttlSeconds > MAX_TTL_SECONDS) {
+			throw new Error(`redis idempotency: ttlSeconds must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.ttlSeconds)}`);
 		}
 	}
 	if (options.acquireTtl !== undefined) {
@@ -124,7 +124,7 @@ export function createIdempotencyStore(client, options = {}) {
 	}
 
 	const keyPrefix = options.keyPrefix !== undefined ? options.keyPrefix : 'idem:';
-	const ttl = options.ttl || 48 * 3600;
+	const ttl = options.ttlSeconds || 48 * 3600;
 	const acquireTtl = options.acquireTtl || 60;
 	const redis = client.redis;
 	const clustered = isCluster(redis);

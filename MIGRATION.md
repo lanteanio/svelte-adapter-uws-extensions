@@ -279,6 +279,22 @@ reported the difference. `NaN` is the sharp one: it *is* a number, and every
 reading the value from an environment variable, `Number(process.env.X)` yields
 `NaN` for an unset one - use a fallback.
 
+### Expiry options in seconds
+
+Rename `ttl` to `ttlSeconds` and keep the same numeric value for each of the following factories.
+
+- Redis `createPresence`, `createCursor` and `createConnectionRegistry`
+- Redis and PostgreSQL `createReplay`, including Redis stream storage
+- Redis and PostgreSQL `createIdempotencyStore`
+
+For example, change `createReplay(redis, { ttl: 3600 })` to
+`createReplay(redis, { ttlSeconds: 3600 })` for one hour of retention.
+The old key triggers an unknown-option warning and is ignored. For replay,
+the default of zero disables expiry. Existing stored data needs no conversion.
+
+Keep `createDistributedSession(redis, { ttl: 3600000 })` for a one-hour
+session. That option continues to use milliseconds.
+
 ### Factory options refuse values they cannot honor
 
 **Symptom.** The factory throws an error naming the option and what it accepts.
@@ -310,8 +326,9 @@ presence and cursor timers above 2147483647 ms, and a group `meta` that is not
 a plain object. The one exception is presence
 `heartbeat: 0`, which the in-memory plugin reads as "no heartbeat" and the Redis
 presence refuses: its heartbeat also renews every local entry's Redis TTL, so
-without it every present user would expire after `ttl` seconds. Keep a
-positive `heartbeat` (shorter than a third of `ttl`) when moving to Redis.
+without it every present user would expire after `ttlSeconds` seconds. Keep a
+positive `heartbeat` in milliseconds and allow at least three intervals
+(`ttlSeconds >= 3 * heartbeat / 1000`) when moving to Redis.
 
 **Action.** Pass the type the message names. Convert environment values
 explicitly (`process.env.AUTO_MIGRATE !== 'false'`, `Number(process.env.TTL_MS)`),
@@ -403,7 +420,7 @@ different types. Routing hashes now live at `regsess:<sessionId>`.
 the client `keyPrefix` and the registry's own `keyPrefix`) before upgrading;
 without it every session routing write is refused. Nothing else is needed for
 data: routing entries are rebuilt from live connections and the old
-`sess:<sessionId>` hashes expire within the registry `ttl` (90 seconds by
+`sess:<sessionId>` hashes expire within the registry `ttlSeconds` (90 seconds by
 default). Finish the rollout before relying on
 `requestSession` across instances, or let clients reconnect once every
 instance runs this version. A recovery verification of a backup taken before
@@ -726,8 +743,8 @@ the core plugin refuses multi-worker runtimes, so it keeps exactly one buffer of
 `maxTopics` topics, and the shared store is the one buffer here. Topics stored
 before the upgrade count, ranked by their last use as far as it is known:
 Postgres takes each topic's newest event's `created_at`; Redis stores no time
-per entry, so with a `ttl` it ranks existing topics by their seq key's remaining
-expiry, and without one ranks them all as least recently used, evicted in
+per entry. With `ttlSeconds > 0`, Redis ranks existing topics by the remaining
+lifetime of their seq key. Otherwise it ranks them all as least recently used, evicted in
 topic-name order; a publish or read after the upgrade stamps a topic and keeps
 it. The Redis scan deletes leftover epoch and use keys of topics whose seq key
 is gone instead of enrolling them. A deployment with more topics than the cap
@@ -758,9 +775,9 @@ ledger until replay schema version 3 is applied.
 drawn from the runtime RNG when its seq space is created or recreated, compared
 only for equality and carrying no time and no count; a draw equal to the epoch
 still stored for the topic is replaced by the next value. Per-topic metadata can
-then be deleted: with a `ttl`, the Redis epoch and last-use keys expire with the
-buffer, and Postgres cleanup deletes the sequence row of a topic not used for
-longer than the `ttl`; `clear()` deletes every epoch and the topic registry;
+then be deleted. With `ttlSeconds > 0`, the Redis epoch and last-use keys expire
+with the buffer. Postgres cleanup deletes the sequence row of a topic idle for
+longer than this interval. `clear()` deletes every epoch and the topic registry.
 `maxTopics` eviction deletes the evicted topic's epoch. A recreated topic draws
 anew, so a client holding the old epoch rehydrates. `clearTopic` sets a new epoch
 which the topic's next publish continues under, on every backend. `gap()` from a

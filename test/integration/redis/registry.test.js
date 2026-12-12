@@ -59,7 +59,7 @@ describe('redis connection registry (integration)', () => {
 		const r = createConnectionRegistry(client, {
 			identify: (ws) => ws.getUserData()?.userId,
 			heartbeat: 60000,
-			ttl: 90,
+			ttlSeconds: 90,
 			...opts
 		});
 		registries.push(r);
@@ -68,8 +68,8 @@ describe('redis connection registry (integration)', () => {
 
 	it('stops cohort routing after an owner dies and its real Redis row expires', async () => {
 		const email = 'expired-owner@example.test';
-		const owner = makeRegistry({ ttl: 1, heartbeat: 100, attributes: () => ({ email }) });
-		const observer = makeRegistry({ ttl: 1, heartbeat: 50, attributes: () => ({}) });
+		const owner = makeRegistry({ ttlSeconds: 1, heartbeat: 100, attributes: () => ({ email }) });
+		const observer = makeRegistry({ ttlSeconds: 1, heartbeat: 50, attributes: () => ({}) });
 		const ownerPlatform = mockPlatform();
 		await observer.hooks.open(mockWs({}), { platform: mockPlatform() });
 		await owner.hooks.open(wsWithSession({ userId: 'expiring' }, 'expiring-session'), { platform: ownerPlatform });
@@ -107,7 +107,7 @@ describe('redis connection registry (integration)', () => {
 
 	it('heartbeat refreshes TTL on every locally-owned user (multi-slot expire pipeline)', async () => {
 		const platform = mockPlatform();
-		const registry = makeRegistry({ ttl: 2, heartbeat: 250 });
+		const registry = makeRegistry({ ttlSeconds: 2, heartbeat: 250 });
 		const userIds = ['hb1', 'hb2', 'hb3', 'hb4'];
 		for (const userId of userIds) {
 			await registry.hooks.open(wsWithSession({ userId }, 's-' + userId), { platform });
@@ -260,7 +260,7 @@ describe('redis connection registry (integration)', () => {
 	it('heartbeat refreshes TTL on locally-owned entries', async () => {
 		const platform = mockPlatform();
 		// Short ttl + short heartbeat so we can observe the refresh in real time.
-		const registry = makeRegistry({ ttl: 5, heartbeat: 1000 });
+		const registry = makeRegistry({ ttlSeconds: 5, heartbeat: 1000 });
 
 		const ws = wsWithSession({ userId: 'erin' }, 's-erin');
 		await registry.hooks.open(ws, { platform });
@@ -280,7 +280,7 @@ describe('redis connection registry (integration)', () => {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ws.getUserData()?.attrs,
 				heartbeat: 60000,
-				ttl: 90,
+				ttlSeconds: 90,
 				...opts
 			});
 			registries.push(r);
@@ -475,13 +475,13 @@ describe('redis connection registry (integration)', () => {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ws.getUserData()?.attrs,
 				heartbeat: 60000,
-				ttl: 90
+				ttlSeconds: 90
 			});
 			const regB = createConnectionRegistry(client, {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ws.getUserData()?.attrs,
 				heartbeat: 60000,
-				ttl: 90
+				ttlSeconds: 90
 			});
 			registries.push(regA, regB);
 
@@ -489,13 +489,13 @@ describe('redis connection registry (integration)', () => {
 				key: 'id',
 				select: (ud) => ({ id: ud.userId, name: ud.name }),
 				heartbeat: 60000,
-				ttl: 180
+				ttlSeconds: 180
 			});
 			const presenceB = createPresence(client, {
 				key: 'id',
 				select: (ud) => ({ id: ud.userId, name: ud.name }),
 				heartbeat: 60000,
-				ttl: 180
+				ttlSeconds: 180
 			});
 
 			try {

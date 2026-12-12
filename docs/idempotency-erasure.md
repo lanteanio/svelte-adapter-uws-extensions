@@ -2,7 +2,7 @@
 
 [Package overview](../README.md)
 
-`acquire(key, ttl, { tenant, user })` registers its owner before creating a pending
+`acquire(key, ttlSec, { tenant, user })` registers its owner before creating a pending
 primary value. An acquisition returns a handle only after checking that its
 registration has not been revoked. `purgeUser(tenant, user)` revokes
 registered owners, then deletes each primary only if it still belongs to that
@@ -22,7 +22,7 @@ operations, not a permanent user tombstone.
 ## Retention and failures
 
 An initial registration has no expiry until the primary acquisition is
-acknowledged. After acknowledgement, its retention bound is `acquireTtl + ttl`
+acknowledged. After acknowledgement, its retention bound is `acquireTtl + ttlSeconds`
 using the result TTL captured by that handle, measured from the later index
 operation. A successful commit must occur before the pending primary expires;
 it can extend the primary only by that captured result TTL. The bound therefore

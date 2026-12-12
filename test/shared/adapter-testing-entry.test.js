@@ -136,7 +136,7 @@ try {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		const client = mockRedisClient('entry:');
-		const registry = createConnectionRegistry(client, { identify: () => 'user-a', heartbeat: 60000, ttl: 90 });
+		const registry = createConnectionRegistry(client, { identify: () => 'user-a', heartbeat: 60000, ttlSeconds: 90 });
 		/** Settles with the stamped id once the registry has taken the connection, or with its failure. */
 		let settleOpen;
 		const registered = new Promise((resolve, reject) => { settleOpen = { resolve, reject }; });

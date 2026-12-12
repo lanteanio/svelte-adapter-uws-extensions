@@ -87,7 +87,7 @@ describeIntegration('redis presence (integration)', () => {
 			key: 'id',
 			select: (ud) => ({ id: ud.id, name: ud.name }),
 			heartbeat: 60000,
-			ttl: 180,
+			ttlSeconds: 180,
 			...opts
 		});
 		trackers.push(t);
@@ -150,8 +150,8 @@ describeIntegration('redis presence (integration)', () => {
 	}
 
 	it('restores surviving tab identity after heartbeat extends the original TTL', async () => {
-		const a = makeTracker({ heartbeat: 100, ttl: 1, binary: false });
-		const b = makeTracker({ heartbeat: 100, ttl: 1, binary: false });
+		const a = makeTracker({ heartbeat: 100, ttlSeconds: 1, binary: false });
+		const b = makeTracker({ heartbeat: 100, ttlSeconds: 1, binary: false });
 		const peer = mockPlatform();
 		const old = mockWs({ id: 'alice', name: 'Old' }), recent = mockWs({ id: 'alice', name: 'Recent' });
 		await b.join(mockWs({ id: 'bob', name: 'Bob' }), 'room', peer);
@@ -170,7 +170,7 @@ describeIntegration('redis presence (integration)', () => {
 
 	describe('Design G storage layout', () => {
 		it('writes the user to the per-topic hash (field=userKey) and per-user hash (field=instanceId)', async () => {
-			const presence = makeTracker({ ttl: 120 });
+			const presence = makeTracker({ ttlSeconds: 120 });
 			const ws = mockWs({ id: 'alice', name: 'Alice' });
 			await presence.join(ws, 'room', platform);
 
@@ -190,7 +190,7 @@ describeIntegration('redis presence (integration)', () => {
 		});
 
 		it('applies per-field TTL via HPEXPIRE on both hashes', async () => {
-			const presence = makeTracker({ ttl: 120 });
+			const presence = makeTracker({ ttlSeconds: 120 });
 			const ws = mockWs({ id: 'alice', name: 'Alice' });
 			await presence.join(ws, 'room', platform);
 
@@ -420,7 +420,7 @@ describeIntegration('redis presence (integration)', () => {
 
 	describe('per-field HPEXPIRE staleness (real Redis 7.4 field expiry)', () => {
 		it('a field whose owning instance stops heartbeating disappears from list() and count()', async () => {
-			const presence = makeTracker({ ttl: 5 });
+			const presence = makeTracker({ ttlSeconds: 5 });
 			await presence.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
 
 			// Plant a stale instance entry directly with a 500ms TTL.
@@ -602,8 +602,8 @@ describeIntegration('redis presence (integration)', () => {
 
 	describe('heartbeat (HPEXPIRE refresh, real Redis 7.4 timing)', () => {
 		it('keeps refreshing a remote observer until the owner stops, without renewing its membership', async () => {
-			const owner = makeTracker({ heartbeat: 100, ttl: 1 });
-			const watcher = makeTracker({ heartbeat: 100, ttl: 1 });
+			const owner = makeTracker({ heartbeat: 100, ttlSeconds: 1 });
+			const watcher = makeTracker({ heartbeat: 100, ttlSeconds: 1 });
 			const remote = mockPlatform();
 			await watcher.sync(mockWs({ id: 'observer' }), 'room', remote);
 			await owner.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
@@ -622,7 +622,7 @@ describeIntegration('redis presence (integration)', () => {
 			// TTLs across all of them every tick; on a cluster those topics span
 			// slots, so a topic whose HPEXPIRE was silently dropped (a multi-slot
 			// pipeline delivered to one node) would expire and count() -> 0.
-			const presence = makeTracker({ ttl: 2, heartbeat: 250 });
+			const presence = makeTracker({ ttlSeconds: 2, heartbeat: 250 });
 			const ws = mockWs({ id: 'alice', name: 'Alice' });
 			const topics = ['hb-a', 'hb-b', 'hb-c', 'hb-d'];
 			for (const topic of topics) await presence.join(ws, topic, platform);
@@ -640,9 +640,9 @@ describeIntegration('redis presence (integration)', () => {
 
 
 		it('per-field TTL is refreshed by the heartbeat tick before it would expire', async () => {
-			// ttl:3s + heartbeat:300ms means the heartbeat fires ~10x per ttl
+			// ttlSeconds:3s + heartbeat:300ms means the heartbeat fires ~10x per ttl
 			// window. After 700ms the per-field HPTTL must still be > 1s.
-			const presence = makeTracker({ ttl: 3, heartbeat: 300 });
+			const presence = makeTracker({ ttlSeconds: 3, heartbeat: 300 });
 			await presence.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
 
 			// Decay the window on Redis's OWN clock so the HPTTL math below
@@ -668,7 +668,7 @@ describeIntegration('redis presence (integration)', () => {
 			// If heartbeat did HSET, Redis 7.4 would clear the per-field TTL
 			// and we would see HPTTL = -1 immediately after the tick. Instead
 			// the TTL stays above zero (only HPEXPIRE refreshes are issued).
-			const presence = makeTracker({ ttl: 60, heartbeat: 100 });
+			const presence = makeTracker({ ttlSeconds: 60, heartbeat: 100 });
 			await presence.join(mockWs({ id: 'alice', name: 'Alice' }), 'room', platform);
 
 			await wait(250); // 2-3 heartbeat ticks
@@ -1581,8 +1581,8 @@ describeIntegration('redis presence (integration)', () => {
 
 		it('holds across an abrupt drop, silently re-binds on another node, and leaves immediately on 4410', async () => {
 			const room = 'grace-ws-' + randomUUID();
-			const presenceA = makeTracker({ grace: 5000, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
-			const presenceB = makeTracker({ grace: 5000, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const presenceA = makeTracker({ grace: 5000, ttlSeconds: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const presenceB = makeTracker({ grace: 5000, ttlSeconds: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
 			const serverA = await openPresenceServer(presenceA);
 			const serverB = await openPresenceServer(presenceB);
 
@@ -1636,8 +1636,8 @@ describeIntegration('redis presence (integration)', () => {
 		it('expires a held lease on Redis at grace without heartbeat renewal when the holding server dies', async () => {
 			const room = 'grace-crash-' + randomUUID();
 			await setBackendConfig(client, 'notify-keyspace-events', 'Eg');
-			const presenceA = makeTracker({ grace: 1200, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
-			const presenceB = makeTracker({ grace: 1200, ttl: 180, heartbeat: 60000, binary: false, topicThrottle: 0, keyspaceNotifications: true });
+			const presenceA = makeTracker({ grace: 1200, ttlSeconds: 180, heartbeat: 60000, binary: false, topicThrottle: 0 });
+			const presenceB = makeTracker({ grace: 1200, ttlSeconds: 180, heartbeat: 60000, binary: false, topicThrottle: 0, keyspaceNotifications: true });
 			const serverA = await openPresenceServer(presenceA);
 			const serverB = await openPresenceServer(presenceB);
 
@@ -1677,21 +1677,31 @@ describeIntegration('redis presence (integration)', () => {
 			expect(await client.redis.exists(leaseKey)).toBe(0);
 		});
 
-		it('preserves a grace TTL longer than ttl across durable updates on real Redis', async () => {
+		it('preserves a grace period longer than ttlSeconds across durable updates', async () => {
 			const room = 'grace-long-' + randomUUID();
-			const presenceA = makeTracker({ grace: 3000, ttl: 1, heartbeat: 60000, binary: false });
-			const presenceB = makeTracker({ grace: 3000, ttl: 1, heartbeat: 60000, binary: false });
+			// Leave room for a slow observer after the active field has expired.
+			const settings = { grace: 10000, ttlSeconds: 1, heartbeat: 60000, binary: false };
+			const presenceA = makeTracker(settings);
+			const presenceB = makeTracker(settings);
 			const wsA = mockWs({ id: 'alice', name: 'Alice' });
 			const wsB = mockWs({ id: 'alice', name: 'Alice' });
 			await presenceA.join(wsA, room, platform);
 			await presenceB.join(wsB, room, mockPlatform());
 
+			const field = [topicHashKey(room), 'FIELDS', 1, 'alice'];
+			const [active] = await client.redis.hpttl(...field);
+			expect(active).toBeGreaterThan(0);
+			expect(active).toBeLessThanOrEqual(1000);
 			await presenceA.hooks.close(wsA, { code: 1006, platform });
+			const [heldUntil] = await client.redis.hpexpiretime(...field);
 			await presenceB.update(wsB, room, { status: 'focused' }, mockPlatform());
 			presenceB.destroy();
 
-			const ttlAfterUpdate = await client.redis.hpttl(topicHashKey(room), 'FIELDS', 1, 'alice');
-			expect(ttlAfterUpdate[0]).toBeGreaterThan(1500);
+			const [afterUpdate] = await client.redis.hpexpiretime(...field);
+			expect(afterUpdate).toBe(heldUntil);
+			const [remaining] = await client.redis.hpttl(...field);
+			expect(remaining).toBeGreaterThan(1500);
+			expect(remaining).toBeLessThanOrEqual(settings.grace);
 			await waitRedisMs(client, 1300);
 			const entries = await presenceA.list(room);
 			expect(entries).toContainEqual({ id: 'alice', name: 'Alice', status: 'focused' });

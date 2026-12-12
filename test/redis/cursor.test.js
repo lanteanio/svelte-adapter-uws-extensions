@@ -87,10 +87,10 @@ describe('redis cursor', () => {
 			expect(() => createCursor(client, { topicThrottle: 'bad' })).toThrow('non-negative');
 		});
 
-		it('throws on invalid ttl', () => {
-			expect(() => createCursor(client, { ttl: 0 })).toThrow('ttl must be a positive');
-			expect(() => createCursor(client, { ttl: -1 })).toThrow('ttl must be a positive');
-			expect(() => createCursor(client, { ttl: 'bad' })).toThrow('ttl must be a positive');
+		it('throws on invalid ttlSeconds', () => {
+			expect(() => createCursor(client, { ttlSeconds: 0 })).toThrow('ttlSeconds must be a positive');
+			expect(() => createCursor(client, { ttlSeconds: -1 })).toThrow('ttlSeconds must be a positive');
+			expect(() => createCursor(client, { ttlSeconds: 'bad' })).toThrow('ttlSeconds must be a positive');
 		});
 
 		it('throws on invalid snapshotIntervalMs', () => {
@@ -977,7 +977,7 @@ describe('redis cursor', () => {
 		});
 
 		it('stops polling abandoned topics after last cursor leaves', async () => {
-			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttl: 30 });
+			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttlSeconds: 30 });
 			const ws = mockWs({ id: '1', name: 'Alice' });
 
 			c.update(ws, 'canvas', { x: 1 }, platform);

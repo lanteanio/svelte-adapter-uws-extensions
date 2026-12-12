@@ -210,6 +210,10 @@ If you use all three packages, upgrade them together so npm can resolve their pe
 npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next svelte-realtime@next
 ```
 
+Use [`ttlSeconds` for expiries in seconds](MIGRATION.md#expiry-options-in-seconds)
+on presence, cursor, registry, replay and idempotency stores. Keep `ttl` in
+milliseconds on `createDistributedSession`.
+
 Apply source edits and verify the adapter first, then extensions, then realtime.
 Follow the [migration guide](MIGRATION.md#05x-to-06x) before changing stored data
 and check [release notes](CHANGELOG.md) for deployment steps.

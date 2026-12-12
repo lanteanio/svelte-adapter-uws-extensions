@@ -127,7 +127,7 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		// Each initializer takes the shared migration lock on a dedicated checkout.
 		// Start the next store after release so the two-connection probe pool also
 		// has capacity for setup queries and cleanup on a DDL failure.
-		const replay = createReplay(observed, { table: 'plan_replay', size: rows + 100, ttl: 60, cleanupInterval: 0, maxTopics: 1000 });
+		const replay = createReplay(observed, { table: 'plan_replay', size: rows + 100, ttlSeconds: 60, cleanupInterval: 0, maxTopics: 1000 });
 		stores.push(replay);
 		await replay.seq('initial');
 		const jobs = createJobQueue(observed, { table: 'plan_jobs' });
@@ -221,9 +221,13 @@ export async function collectPostgresPlans({ connectionString, rows = 20000, req
 		await capture('deadLetter.addFenced', () => dlq.add({ webhookId: 'hook', topic: 'hot', event: 'event', data: { user: 'erased' }, attempts: 1, error: 'timeout', startedAt: 0 }));
 		evicting.destroy();
 		dlq.destroy();
-		for (const [name, factory, table] of [['replay', createReplay, 'plan_replay'], ['idempotency', createIdempotencyStore, 'plan_idempotency'], ['tasks', createTaskRunner, 'plan_tasks']]) {
+		for (const [name, factory, options] of [
+			['replay', createReplay, { table: 'plan_replay', size: 100, ttlSeconds: 60, maxTopics: 1000 }],
+			['idempotency', createIdempotencyStore, { table: 'plan_idempotency', ttlSeconds: 60 }],
+			['tasks', createTaskRunner, { table: 'plan_tasks', rowTtl: 60, dispatchInterval: 0, recoveryInterval: 0 }]
+		]) {
 			const offset = ticks.length;
-			const store = factory(observed, { table, cleanupInterval: 1000, autoMigrate: false, size: 100, ttl: 60, rowTtl: 60, dispatchInterval: 0, recoveryInterval: 0, maxTopics: 1000 });
+			const store = factory(observed, { ...options, cleanupInterval: 1000, autoMigrate: false });
 			stores.push(store);
 			await capture(name + '.cleanup', () => ticks[offset].cb());
 			if (name === 'replay')

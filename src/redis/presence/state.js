@@ -68,7 +68,7 @@ export function createPresenceState(client, options = {}) {
 		throw new Error('presence: grace must be a non-negative number');
 	}
 	const heartbeatInterval = options.heartbeat ?? 30000;
-	const presenceTtl = options.ttl ?? 90;
+	const presenceTtl = options.ttlSeconds ?? 90;
 
 	// Fields tagged transient are broadcast live (in `update` diffs to whoever
 	// is subscribed the moment they change) but are NEVER persisted to Redis and
@@ -144,11 +144,11 @@ export function createPresenceState(client, options = {}) {
 		throw new Error(
 			message + ' Unlike the in-memory plugin, 0 cannot turn it ' +
 			'off here: each heartbeat also renews the Redis TTL of every local entry, so without it every present ' +
-			'user would expire from the shared roster after `ttl` seconds.'
+			'user would expire from the shared roster after `ttlSeconds` seconds.'
 		);
 	}
 	if (typeof presenceTtl !== 'number' || !Number.isFinite(presenceTtl) || presenceTtl < 1) {
-		throw new Error('redis presence: ttl must be a positive number (seconds)');
+		throw new Error('redis presence: ttlSeconds must be a positive number (seconds)');
 	}
 	const presenceTtlMs = presenceTtl * 1000;
 

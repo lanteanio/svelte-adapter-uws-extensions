@@ -25,7 +25,7 @@
  *
  * Seeding. Topics stored before the registry existed are enrolled once per
  * deployment by a scan of the replay keys. Neither buffer stores a time per
- * entry: with a `ttl` a topic's last publish is estimated from its seq key's
+ * entry. With `ttlSeconds > 0`, the last publish is estimated from the seq key's
  * remaining TTL, and without one it ranks as least recently used until a
  * publish or read after the upgrade stamps it. A topic left with an epoch but
  * no seq key has no seq space; the scan deletes those leftovers instead of
@@ -105,7 +105,7 @@ local function vacantEpoch(epochKey, vacantKey, drawn, ttl, create)
 end
 `;
 
-/** How long a vacant token lives without a read refreshing it, when the store has no `ttl`. */
+/** How long a vacant token lives without a read refreshing it, when `ttlSeconds` is zero. */
 export const VACANT_TTL_SECONDS = 86_400;
 
 /**

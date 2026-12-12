@@ -68,7 +68,7 @@ it('keeps registry TTLs fresh on a healthy master while another master is paused
 	try {
 		await redis.cluster('info');
 		const [slow, healthy] = onTwoMasters(redis, user => client.key('conns:' + user));
-		tracker = createConnectionRegistry(client, { identify: ws => ws.getUserData().id, heartbeat: 17, ttl: 30 });
+		tracker = createConnectionRegistry(client, { identify: ws => ws.getUserData().id, heartbeat: 17, ttlSeconds: 30 });
 		const platform = mockPlatform();
 		await tracker.hooks.open(mockWs({ id: slow, [WS_SESSION_ID]: slow }), { platform });
 		await tracker.hooks.open(mockWs({ id: healthy, [WS_SESSION_ID]: healthy }), { platform });
@@ -99,7 +99,7 @@ it.skipIf(!hashFieldTtl)('keeps presence field TTLs fresh on a healthy master wh
 		await redis.cluster('info');
 		const topicKey = topic => client.key('presence:topic:{' + topic + '}');
 		const [slow, healthy] = onTwoMasters(redis, topicKey);
-		presence = createPresence(client, { key: 'id', heartbeat: 17, ttl: 30 });
+		presence = createPresence(client, { key: 'id', heartbeat: 17, ttlSeconds: 30 });
 		const platform = mockPlatform();
 		await presence.join(mockWs({ id: 'u-slow' }), slow, platform);
 		await presence.join(mockWs({ id: 'u-healthy' }), healthy, platform);
@@ -171,12 +171,12 @@ it.each(heartbeatKinds)('%s leaves a probing breaker its probe while the only ma
 			pausedKey = io.hashKey('room');
 			tick = x => { io.queueSnapshot('room', 'k', {}, { x }); io.flushSnapshot(); };
 		} else if (kind === 'registry') {
-			tracker = createConnectionRegistry(client, { identify: ws => ws.getUserData().id, heartbeat: 17, ttl: 30, breaker });
+			tracker = createConnectionRegistry(client, { identify: ws => ws.getUserData().id, heartbeat: 17, ttlSeconds: 30, breaker });
 			await tracker.hooks.open(mockWs({ id: 'user', [WS_SESSION_ID]: 'user' }), { platform: mockPlatform() });
 			pausedKey = client.key('conns:user');
 			tick = interval(17);
 		} else {
-			tracker = createPresence(client, { key: 'id', heartbeat: 17, ttl: 30, breaker });
+			tracker = createPresence(client, { key: 'id', heartbeat: 17, ttlSeconds: 30, breaker });
 			await tracker.join(mockWs({ id: 'user' }), 'room', mockPlatform());
 			pausedKey = client.key('presence:topic:{room}');
 			tick = interval(17);

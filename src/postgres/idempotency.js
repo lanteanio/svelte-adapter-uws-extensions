@@ -2,7 +2,7 @@
  * Postgres-backed idempotency store.
  *
  * Caches the result of an effectful operation under a stable key so that
- * retries within `ttl` return the original outcome rather than re-executing.
+ * retries within `ttlSeconds` return the original outcome rather than re-executing.
  * Same contract as the Redis backend, durable on disk.
  *
  * Three states are exposed via the `acquire(idempotencyKey)` return value:
@@ -11,7 +11,7 @@
  *   - result:   a previous run committed; the cached result is returned.
  *
  * A short `acquireTtl` (default 60s) bounds how long a pending row lives so
- * a crashed owner cannot deadlock the key. On `commit` the long `ttl`
+ * a crashed owner cannot deadlock the key. On `commit` the long `ttlSeconds`
  * (default 48h) governs the cache lifetime. The periodic cleanup job
  * deletes rows whose `expires_at` has passed, so stale pending rows
  * naturally clear without manual intervention.
@@ -44,7 +44,7 @@ const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 /**
  * @typedef {Object} PgIdempotencyOptions
  * @property {string} [table='svti_idempotency'] - Table name. Must match `[a-zA-Z_][a-zA-Z0-9_]*`.
- * @property {number} [ttl=172800] - Result cache lifetime in seconds. Default 48 hours.
+ * @property {number} [ttlSeconds=172800] - Result cache lifetime in seconds. Default 48 hours.
  * @property {number} [acquireTtl=60] - Pending-slot lifetime in seconds. Default 60 seconds.
  * @property {number} [maxResultBytes=262144] - Cap on the JSON-encoded byte length
  *   of a committed result. Past the cap, `commit(result)` rejects with
@@ -73,7 +73,7 @@ const validateOptions = defineOptions({
 	types: 'PgIdempotencyOptions in postgres/idempotency.d.ts'
 }, {
 	table: option.known,
-	ttl: option.known,
+	ttlSeconds: option.known,
 	acquireTtl: option.known,
 	maxResultBytes: option.known,
 	autoMigrate: option.boolean,
@@ -91,9 +91,9 @@ const validateOptions = defineOptions({
  */
 export function createIdempotencyStore(client, options = {}) {
 	options = validateOptions(options);
-	if (options.ttl !== undefined) {
-		if (typeof options.ttl !== 'number' || options.ttl < 1 || !Number.isInteger(options.ttl)) {
-			throw new Error(`postgres idempotency: ttl must be a positive integer, got ${describeValue(options.ttl)}`);
+	if (options.ttlSeconds !== undefined) {
+		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 1 || !Number.isInteger(options.ttlSeconds)) {
+			throw new Error(`postgres idempotency: ttlSeconds must be a positive integer, got ${describeValue(options.ttlSeconds)}`);
 		}
 	}
 	if (options.acquireTtl !== undefined) {
@@ -109,7 +109,7 @@ export function createIdempotencyStore(client, options = {}) {
 	const rawTable = options.table || 'svti_idempotency';
 	assertSafeTableName(rawTable, 'postgres idempotency');
 	const table = rawTable.toLowerCase();
-	const ttl = options.ttl || 48 * 3600;
+	const ttl = options.ttlSeconds || 48 * 3600;
 	const acquireTtl = options.acquireTtl || 60;
 	const autoMigrate = options.autoMigrate !== false;
 	const cleanupInterval = options.cleanupInterval !== undefined ? options.cleanupInterval : 60000;

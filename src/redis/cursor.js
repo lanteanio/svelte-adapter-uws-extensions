@@ -116,7 +116,7 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
  * @property {(userData: any) => any} [select] - Extract user-identifying data from userData.
  *   By default only an own `id` whose value is a string or finite number is copied.
  *   An explicit select is the application's own policy and its result is used as-is.
- * @property {number} [ttl=30] - TTL in seconds for hash entries. Should be longer than
+ * @property {number} [ttlSeconds=30] - TTL in seconds for hash entries. Should be longer than
  *   the expected gap between updates. Entries are refreshed on every snapshot tick.
  * @property {(data: any) => ({ x: number, y: number } | null)} [position] - Extract a
  *   `{x, y}` coordinate from cursor `data` for the `minMove` jitter filter. Defaults to
@@ -192,7 +192,7 @@ const validateOptions = defineOptions({
 	snapshotIntervalMs: timerCeiling({ scale: 2 }),
 	// Sent to Redis EXPIRE in seconds, and paces the cleanup and prune timers
 	// in milliseconds.
-	ttl: wholeExpiry({ unit: 'seconds', also: timerCeiling({ scale: 1000, unit: 'seconds' }) }),
+	ttlSeconds: wholeExpiry({ unit: 'seconds', also: timerCeiling({ scale: 1000, unit: 'seconds' }) }),
 	maxEnvelopeBytes: option.known,
 	breaker: option.collaborator,
 	metrics: option.collaborator

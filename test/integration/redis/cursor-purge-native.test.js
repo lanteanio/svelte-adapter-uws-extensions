@@ -212,7 +212,7 @@ it.each([0, 25])('keeps a cursor erased when a submitted write arrives after a p
 it.each(['active generation', 'retained hash'])('keeps a full receipt lifetime when erasure retires a nearly expired %s', async mode => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
 	const { redis } = client;
-	const cursor = createCursor(client, { ttl: 30 }); trackers.push(cursor);
+	const cursor = createCursor(client, { ttlSeconds: 30 }); trackers.push(cursor);
 	const hash = client.key('cursor:{board}'), state = erasureStateKey(hash);
 	const key = hash + ':' + randomUUID().slice(0, 22);
 	const field = 'writer:1', row = { user: 'mover', activation: 1, data: { x: 1 } };

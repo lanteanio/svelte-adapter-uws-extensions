@@ -55,7 +55,7 @@ it('probes a presence breaker opened by heartbeat failures closed again from the
 	} });
 	const client = mockRedisClient('test:');
 	const breaker = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 20 });
-	const presence = createPresence(client, { key: 'id', heartbeat: 17, ttl: 90, breaker });
+	const presence = createPresence(client, { key: 'id', heartbeat: 17, ttlSeconds: 90, breaker });
 	const topicOn = owner => { for (let i = 0; ; i++) if (ownerOfSlot(keySlot(client.key('presence:topic:{t' + i + '}'))) === owner) return 't' + i; };
 	const platform = mockPlatform();
 	await presence.join(mockWs({ id: 'ua' }), topicOn('A'), platform);

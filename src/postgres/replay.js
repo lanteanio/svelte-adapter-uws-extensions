@@ -32,7 +32,7 @@
  * and no count, so a reconnecting client whose topic reset is cold-rehydrated
  * instead of being served the restarted numbering as if it continued the old
  * one. A topic row may therefore be deleted - `maxTopics` evicts the least
- * recently used topics, and with a `ttl` a topic idle for longer than it loses
+ * recently used topics, and with `ttlSeconds > 0` a topic idle for longer loses
  * its row along with its expired events - and a recreated topic draws anew.
  *
  * @module svelte-adapter-uws-extensions/postgres/replay
@@ -117,7 +117,7 @@ const TOPIC_RETENTION_STATEMENTS = 64;
  * @typedef {Object} PgReplayOptions
  * @property {string} [table='svti_replay'] - Table name
  * @property {number} [size=1000] - Max messages per topic
- * @property {number} [ttl=0] - TTL in seconds (0 = no expiry). Rows older than this are cleaned up periodically.
+ * @property {number} [ttlSeconds=0] - TTL in seconds (0 = no expiry). Rows older than this are cleaned up periodically.
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {number} [cleanupInterval=60000] - Maximum jitter delay between bounded maintenance passes (ms). 0 disables.
  * @property {number} [maxDataBytes=262144] - Positive-integer byte cap on one JSON-encoded payload, including each publishBatch entry.
@@ -147,7 +147,7 @@ const validateOptions = defineOptions({
 	table: option.known,
 	size: option.known,
 	maxTopics: option.known,
-	ttl: option.known,
+	ttlSeconds: option.known,
 	autoMigrate: option.boolean,
 	cleanupInterval: option.known,
 	localFanoutOnStorageFailure: option.known,
@@ -171,9 +171,9 @@ export function createReplay(client, options = {}) {
 			throw new Error(`postgres replay: size must be a positive integer, got ${describeValue(options.size)}`);
 		}
 	}
-	if (options.ttl !== undefined) {
-		if (typeof options.ttl !== 'number' || options.ttl < 0 || !Number.isInteger(options.ttl)) {
-			throw new Error(`postgres replay: ttl must be a non-negative integer, got ${describeValue(options.ttl)}`);
+	if (options.ttlSeconds !== undefined) {
+		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 0 || !Number.isInteger(options.ttlSeconds)) {
+			throw new Error(`postgres replay: ttlSeconds must be a non-negative integer, got ${describeValue(options.ttlSeconds)}`);
 		}
 	}
 	if (options.localFanoutOnStorageFailure !== undefined &&
@@ -209,7 +209,7 @@ export function createReplay(client, options = {}) {
 	const seqTable = table + '_seq';
 	const pkCol = table + '_id';
 	const maxSize = options.size || 1000;
-	const ttl = options.ttl || 0;
+	const ttl = options.ttlSeconds || 0;
 	if (ttl === 0 && !forgetUserId && firstReportInProcess(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED)) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_RETENTION_UNBOUNDED);
 	}

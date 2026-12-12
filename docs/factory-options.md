@@ -19,7 +19,7 @@ Every factory checks its options when it is called, on the same terms as the ada
 
   Groups default to 1,000,000 members. A full group refuses a join before calling `onJoin`. A join can still end full after `onJoin` if a concurrent join fills the group before the atomic join or the instance reaches its local member cap.
 
-  Presence `heartbeat: 0` is the exception. It disables heartbeats in memory. Redis presence rejects it because heartbeats renew each local entry's Redis TTL. Without renewal, present users would disappear from the shared roster after `ttl` seconds.
+  Presence `heartbeat: 0` is the exception. It disables heartbeats in memory. Redis presence rejects it because heartbeats renew each local entry's Redis TTL. Without renewal, present users would disappear from the shared roster after `ttlSeconds` seconds.
 
 - **Timer intervals stay within Node's timer range.** Node stores a timer delay in a signed 32-bit integer and turns anything above 2147483647 ms into a 1 ms loop, so an option that paces a timer refuses a larger value (for a seconds option, its millisecond equivalent; for a value whose fraction paces a timer, such as a lease renewed at a third of its length, that derived delay). Presence `heartbeat` and `topicThrottle` and cursor `throttle` and `topicThrottle` are refused above it too, as the in-memory plugins refuse them.
 - **Lifetimes Redis receives as an expiry are whole milliseconds** (whole seconds where Redis takes seconds). Redis refuses a fractional PX or EXPIRE argument, so a value such as `ttlMs: 1500.5` used to fail every write that set it. The rate limiters round their expiries up instead, so a fractional interval or block works there.

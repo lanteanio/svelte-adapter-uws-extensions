@@ -29,6 +29,7 @@ links to individual options and examples.
 
 ### Breaking Changes
 
+- [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.
 - Redis cursor erasure uses a separate generation key in the room slot. Allow the cursor role to rename and retire these keys. See [cursor storage and permissions](MIGRATION.md#redis-cursor-erasure-receipts).
 - Redis cursor snapshots use pipelined `HSET` and `EXPIRE` between primary clock samples in new quiet rooms. Erasure retires the generation so delayed writes cannot restore a position. Existing hashes, rooms with erasure receipts and keys without a usable Cluster hash tag keep the atomic receipt check.
 - Redis CRDT coordinators now send and receive only version 2 envelopes with base64 payloads. `onUpdate`, `onSyncRequest` and `onSyncReply` receive `Uint8Array` views, including for large documents assembled from parts. [Upgrade all workers together](MIGRATION.md#redis-crdt-bus-envelopes). State digests hash `Uint8Array` views without copying them, the parts of one envelope are published in a single pipeline, and an optional `hasTopic` handler passed to `onMessage` lets the coordinator check whether a topic is held without encoding its full state.

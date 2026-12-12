@@ -34,7 +34,7 @@ describe('redis connection registry', () => {
 		registry = createConnectionRegistry(client, {
 			identify: (ws) => ws.getUserData()?.userId,
 			heartbeat: 60000,
-			ttl: 90
+			ttlSeconds: 90
 		});
 	});
 
@@ -56,10 +56,10 @@ describe('redis connection registry', () => {
 			expect(() => createConnectionRegistry(client, {})).toThrow('identify must be a function');
 		});
 
-		it('rejects invalid ttl', () => {
+		it('rejects invalid ttlSeconds', () => {
 			expect(() => createConnectionRegistry(client, {
 				identify: () => 'x',
-				ttl: 0
+				ttlSeconds: 0
 			})).toThrow();
 		});
 
@@ -2467,7 +2467,7 @@ describe('redis connection registry', () => {
 
 			// The second subscriber is live: a send routed to this instance
 			// over its push channel reaches the local socket.
-			const remote = createConnectionRegistry(client, { identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttl: 90 });
+			const remote = createConnectionRegistry(client, { identify: (ws) => ws.getUserData()?.userId, heartbeat: 60000, ttlSeconds: 90 });
 			try {
 				await remote.send('u-b', 'room', 'hello', 1);
 				await expect.poll(() => platform.sent.filter((f) => f.ws === second && f.event === 'hello').length).toBe(1);
@@ -2481,7 +2481,7 @@ describe('redis connection registry', () => {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ({ tenantId: ws.getUserData()?.tenantId }),
 				heartbeat: 60000,
-				ttl: 90
+				ttlSeconds: 90
 			});
 		}
 
@@ -2592,7 +2592,7 @@ describe('redis connection registry', () => {
 				identify: (ws) => ws.getUserData()?.userId,
 				attributes: (ws) => ({ role: ws.getUserData()?.role || 'member' }),
 				heartbeat: 60000,
-				ttl: 90,
+				ttlSeconds: 90,
 				breaker
 			});
 			try {
@@ -2625,7 +2625,7 @@ describe('redis connection registry', () => {
 			const r = createConnectionRegistry(client, {
 				identify: (ws) => ws.getUserData()?.userId,
 				heartbeat: 60000,
-				ttl: 90,
+				ttlSeconds: 90,
 				breaker
 			});
 			try {
@@ -2657,7 +2657,7 @@ describe('redis connection registry', () => {
 			const r = createConnectionRegistry(client, {
 				identify: (ws) => ws.getUserData()?.userId,
 				heartbeat: 60000,
-				ttl: 90,
+				ttlSeconds: 90,
 				breaker
 			});
 			try {

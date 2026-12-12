@@ -12,7 +12,7 @@ Gap detection is the Redis buffer's: any seq between the client's last-seen sequ
 
 The aggregate-vs-broadcast guidance from the [Redis replay section](redis-replay.md#aggregate-vs-broadcast-topics) applies equally here - one topic per aggregate keeps the buffer size budget meaningful and gap detection actionable.
 
-`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with a `ttl` the cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
+`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
 
 ### Setup
 
@@ -24,7 +24,7 @@ import { createReplay } from 'svelte-adapter-uws-extensions/postgres/replay';
 export const replay = createReplay(pg, {
   table: 'svti_replay',
   size: 1000,
-  ttl: 86400,       // 24 hours
+  ttlSeconds: 86400,       // 24 hours
   autoMigrate: true  // apply versioned migrations
 });
 ```
@@ -59,7 +59,7 @@ The `epoch` column carries the per-topic seq-space epoch used by `resumeHook()` 
 |---|---|---|
 | `table` | `'svti_replay'` | Table name |
 | `size` | `1000` | Max messages per topic |
-| `ttl` | `0` | Row expiry in seconds (0 = never). A topic not published for longer also loses its `svti_replay_seq` row. |
+| `ttlSeconds` | `0` | Row expiry in seconds (0 = never). A topic not published for longer also loses its `svti_replay_seq` row. |
 | `maxTopics` | `100` | Max topics holding replay state in the table, across every instance; the least recently used topic (publishes and reads count) is evicted past it ([topic limit](../replay-topics.md)) |
 | `autoMigrate` | `true` | Apply the versioned schema migrations automatically; `false` only validates an externally migrated schema on `ready()` ([readiness](../postgres-support.md#schema-transitions-and-readiness)) |
 | `cleanupInterval` | `60000` | Maximum jitter delay between bounded cleanup passes in ms (0 disables); [retention limits](../postgres-retention.md) |

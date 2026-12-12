@@ -43,7 +43,7 @@ const invalidInputs = {
 		'registry: a user target must be an identity { tenantId, userId }',
 		'registry: attributes must be a function returning a flat object of string|number|boolean',
 		'registry: sessionIdentify must be a function returning a string sessionId or null',
-		'registry: ttl must be a positive number (seconds)', 'registry: heartbeat must be a positive number (ms)',
+		'registry: ttlSeconds must be a positive number (seconds)', 'registry: heartbeat must be a positive number (ms)',
 		'registry: requestTimeoutMs must be a positive number (ms)',
 		'registry.sendCoalesced: message must be an object', 'registry.sendCoalesced: message.key must be a non-empty string',
 		'registry.send: topic must be a non-empty string', 'registry.send: event must be a non-empty string',

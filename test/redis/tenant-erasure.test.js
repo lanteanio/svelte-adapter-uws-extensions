@@ -10,7 +10,7 @@ describe('topic-scoped presence and cursor erasure', () => {
 	it.each(['a', 'a_b', null])('erases only the requested tenant %s through the composite store', async (tenantId) => {
 		const client = mockRedisClient('tenant-erasure:');
 		const platform = mockPlatform();
-		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttl: 180 });
+		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		const cursor = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, select: (u) => ({ id: u.id }) });
 		const store = createForgetStore({ presence, cursor });
 		const topics = ['@t/a/room', '@t/a/other', '@t/ab/room', '@t/a_b/room', '@t/axb/room', '@t/b/room', 'room'];

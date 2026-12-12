@@ -309,7 +309,7 @@ const validateOptions = defineOptions({
 	storage: option.known,
 	size: option.known,
 	maxTopics: option.known,
-	ttl: option.known,
+	ttlSeconds: option.known,
 	durability: option.known,
 	minReplicas: option.known,
 	replicationTimeoutMs: option.known,

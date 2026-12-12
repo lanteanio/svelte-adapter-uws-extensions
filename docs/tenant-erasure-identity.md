@@ -164,7 +164,7 @@ migration ledger.
    (keep `ttlMs` at least as long as before the switch); when the first
    qualified purge finds legacy sessions, session purges report
    `legacyResidue` until that window has passed. Legacy registry rows expire
-   within the registry `ttl`.
+   within the registry `ttlSeconds`.
 
 Deployments that keep the legacy options keep their behaviour: a bare user id is
 global within the configured prefix or table, and `tenantId` does not scope the

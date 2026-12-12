@@ -19,7 +19,7 @@ export interface PgReplayOptions {
 	/** Max messages per topic. @default 1000 */
 	size?: number;
 	/** TTL in seconds (0 = no expiry). Events older than this are deleted, and so is the sequence row of a topic not published for longer. @default 0 */
-	ttl?: number;
+	ttlSeconds?: number;
 	/** Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready(). @default true */
 	autoMigrate?: boolean;
 	/** Maximum jitter delay between bounded maintenance passes, in ms. 0 disables; integer up to 2147483647. @default 60000 */
