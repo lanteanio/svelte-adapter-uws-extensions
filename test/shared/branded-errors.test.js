@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { runInNewContext } from 'node:vm';
+import * as adapter from 'svelte-adapter-uws/plugins/cursor';
 import { WsClosedError, SubscribeDeniedError } from '../../src/redis/cursor.js';
 
 for (const [name, ErrorType, brand] of [
@@ -16,6 +17,12 @@ for (const [name, ErrorType, brand] of [
 	it('recognizes native errors from another realm with the same brand', () => {
 		const error = runInNewContext('Object.defineProperty(new Error("closed"), brand, { value: true })', { brand });
 		expect(error).toBeInstanceOf(ErrorType);
+	});
+
+	it('recognizes cursor errors across the adapter and extensions in both directions', () => {
+		const AdapterType = name === 'closed' ? adapter.WsClosedError : adapter.SubscribeDeniedError;
+		expect(new ErrorType('cursor.attach', 'room', 'FORBIDDEN')).toBeInstanceOf(AdapterType);
+		expect(new AdapterType('cursor.attach', 'room', 'FORBIDDEN')).toBeInstanceOf(ErrorType);
 	});
 
 	it('recognizes another copy of the package in both directions', async () => {
