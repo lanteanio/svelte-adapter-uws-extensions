@@ -9,11 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Affects** Apps sharing messages, documents or user data through Redis or
+PostgreSQL, and tests using the public mocks.
+
+**Action** Stop all CRDT workers before upgrading and restart them together.
+Reissue capability cookies if you use the default name. Remove credentials
+from outbound URLs. Check database error handlers and test fixtures below.
+
+**Requires** Node.js 22+ and a compatible 0.6 adapter. Check the
+[backend requirements](README.md#compatibility-and-requirements) before rollout.
+
+**Compatibility** Version 2 CRDT envelopes require every worker to use the
+same format. Database timeouts and connection failures now expose stable
+codes with the underlying error in `cause`.
+
+**Detail** Follow the [migration guide](MIGRATION.md) for configuration,
+stored data and rollback. The [capability index](README.md#what-is-in-the-box)
+links to individual options and examples.
+
 ### Breaking Changes
 
 - Redis CRDT coordinators now send and receive only version 2 envelopes with base64 payloads. `onUpdate`, `onSyncRequest` and `onSyncReply` receive `Uint8Array` views, including for large documents assembled from parts. [Upgrade all workers together](MIGRATION.md#redis-crdt-bus-envelopes). State digests hash `Uint8Array` views without copying them, the parts of one envelope are published in a single pipeline, and an optional `hasTopic` handler passed to `onMessage` lets the coordinator check whether a topic is held without encoding its full state.
 - Secure capability cookies at path `/` default to `__Host-sauws_cap`. Only well-formed candidates consume the eight signature checks per key. The [migration guide](./MIGRATION.md#capability-cookie-name-and-browser-requirements) also covers the startup refusals introduced in next.66 for lifetimes below one second, insecure `SameSite=None` and invalid cookie prefixes.
 - The `safe-url` entry rejects embedded credentials in strict and allowlist modes, unknown modes and additional reserved hosts and address ranges. See the [migration guide](./MIGRATION.md#outbound-urls-with-embedded-credentials).
+- `PgClientOptions` requires a connection string, an existing pool or both in TypeScript, matching `createPgClient` at runtime.
+- Redis and PostgreSQL connection failures and deadlines carry stable codes and preserve redacted driver causes. Configuration errors no longer report an outage.
+- The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
+- Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.
 
 ### Fixed
 
@@ -36,13 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL alarm claims, completions and retries recover from a serialization conflict when different topics update a shared tenant counter under repeatable read.
 - PostgreSQL replay delivers live messages before enforcing topic and history limits. PostgreSQL dead-letter capture skips the cleanup transaction when nothing needs eviction, expiry or repair. Each erasure job cancellation sweep processes at most 100 unlocked rows.
 - PostgreSQL readiness reports missing tables separately from missing columns. Both individual and aggregate errors identify the store and the migration to run.
-- Redis and PostgreSQL connection failures and deadlines carry stable codes and preserve redacted driver causes. Configuration errors no longer report an outage.
 - The PostgreSQL client guide explains how to disable named statements with PgBouncer transaction pooling or RDS Proxy and how checkout release restores naming.
 - PostgreSQL task retries can recover a committed result after a failed cache write and an expired lease. A tenant-specific erasure also clears paired cache slots for a globally keyed task user. Invalid takeover ids no longer reach PostgreSQL.
 - Operator guides separate defaults, limits, failure behavior and recovery steps, including PostgreSQL session probes and Redis replication.
-- The public entry reference covers validation, simulation and error helpers. Tests using the removed `_resetCountersForTesting` export from `/assert` can load a fresh module as shown in the migration guide.
 - PostgreSQL connection budgets, backups, failover, autovacuum and the failed migration drill now have a dedicated operations guide.
-- Socket arguments use the adapter WebSocket type throughout. The testing socket implements the native interface, including fragments, pings and graceful close.
 - The operational error table now includes message prefixes and class names for logs that omit error codes.
 - The documentation directory now links to tutorials, guides, reference pages and explanations by task.
 - The migration guide groups startup failures, operational steps and testing changes by impact, with separate alarm and sampler instructions.
@@ -50,12 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session coverage renewal on older Redis servers now guards authentication on the selected Cluster master and reports private connection errors to the operational event sink.
 - The operational error table covers task and alarm capacity, replicated write limits, replay numbering errors and invalid dead-letter pages.
 - The compatibility table lists the general server requirements. Stream reads need Redis 6.2 or Valkey 7.2 for exclusive `XRANGE` bounds.
-- The README states the adapter peer range once and keeps version requirements for optional realtime integrations.
+- The README shows a two-server SvelteKit 3 example and links to the API, operations and testing guides.
 - The migration guide links the adapter steps, ecosystem upgrade sequence and realtime guide.
 - The PostgreSQL permissions table includes sampler tables, dead-letter page cursors and alarm authority, counts and watermarks.
 - Factory option errors describe invalid input without echoing its contents, including refused names and nested values. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
-- Factory option errors describe invalid input without echoing its contents. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
-- The related projects section describes the RPC and subscription features of `svelte-realtime`.
 - The registry TTL sizing rule converts the heartbeat from milliseconds to seconds and explains the timing margin at the default.
 - The rate limiting guide identifies the default fixed window, the sliding-window and GCRA options and the per-IP upgrade window.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
@@ -74,7 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Correct the replay storage error example and use Svelte 5 runes for degradation notices. Documentation checks now compile examples directly from Markdown.
 - The Redis Functions example loads `ws_presence` and runs `cleanup` on Redis 7.
 - The testing example flushes queued presence changes and checks the joined member in the published `diff`.
-- `PgClientOptions` requires a connection string, an existing pool or both in TypeScript, matching `createPgClient` at runtime.
 - `attachClockFence` rejects a Redis clock-skew sampler created without fencing enabled.
 - Redis lock acquisition timeouts show whole milliseconds in the message and preserve full precision in `waitedMs`.
 - The Redis webhook breaker omits the endpoint key from circuit errors so URL credentials stay out of logs.

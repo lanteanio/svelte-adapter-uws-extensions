@@ -364,6 +364,12 @@ The adapter is the lead for mirrored APIs and wire contracts. Read its actual
 implementation and tests before proposing a different option, default or field.
 A sibling-only extension must first be agreed and implemented in the lead.
 
+## Release notes
+
+Start each release with a short summary of who is affected, what they need
+to do, prerequisites, compatibility and a link to migration details. Group
+breaking changes first. Keep setup instructions and examples in the guides.
+
 ## Contribution conventions
 
 - Follow `.editorconfig`. `npm run check:format` parses it, checks UTF-8, committed
