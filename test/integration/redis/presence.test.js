@@ -870,7 +870,11 @@ describeIntegration('redis presence (integration)', () => {
 			const command = evalCachedName(redis, ROLLBACK_JOIN_SCRIPT), rollback = redis[command].bind(redis);
 			const delayed = [];
 			const writeLegacyBadge = badge => evalCached(redis, UPDATE_SCRIPT, 1, topicHashKey('room'), 'alice', JSON.stringify({ badge }), Date.now(), 180000, '0');
-			redis.publish = (channel, raw) => { delayed.push([channel, raw]); return Promise.resolve(0); };
+			redis.publish = (channel, raw) => {
+				if (JSON.parse(raw).event === 'heartbeat') return publish(channel, raw);
+				delayed.push([channel, raw]);
+				return Promise.resolve(0);
+			};
 			// Commit the peer's identity between reservation and the failure to read a snapshot.
 			redis.hgetall = async key => {
 				redis.hgetall = hgetall;
@@ -915,7 +919,8 @@ describeIntegration('redis presence (integration)', () => {
 					const sent = vi.spyOn(redis, 'publish');
 					try {
 						await a.update(local, 'room', { typing: true }, pa);
-						expect(sent.mock.calls.map(([, raw]) => JSON.parse(raw).payload.transient)).toEqual([{ typing: true }]);
+						const fields = sent.mock.calls.map(([, raw]) => JSON.parse(raw)).filter(msg => msg.event === 'fields');
+						expect(fields.map(msg => msg.payload.transient)).toEqual([{ typing: true }]);
 					} finally { sent.mockRestore(); }
 				}
 			} finally {
