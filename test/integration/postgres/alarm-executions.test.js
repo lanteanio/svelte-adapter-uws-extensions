@@ -13,8 +13,10 @@ beforeEach(async () => {
 	await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
 	await admin.query(`CREATE SCHEMA ${schema}`);
 	a = connect(); b = connect();
-	first = createAlarmStore(a); second = createAlarmStore(b);
-	await Promise.all([first.ready(), second.ready()]);
+	first = createAlarmStore(a);
+	await first.ready();
+	second = createAlarmStore(b, { autoMigrate: false });
+	await second.ready();
 });
 afterEach(async () => {
 	await Promise.all([a?.end(), b?.end()]);

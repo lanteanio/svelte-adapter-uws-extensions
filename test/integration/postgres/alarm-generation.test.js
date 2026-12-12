@@ -19,8 +19,12 @@ afterEach(async () => {
 	await admin?.end();
 });
 async function ready() {
-	first = createAlarmStore(a); second = createAlarmStore(b);
-	await Promise.all([first.ready(), second.ready()]);
+	// A single schema owner prepares both independent worker pools. Only
+	// the migration race below should compete for the advisory lock.
+	first = createAlarmStore(a);
+	await first.ready();
+	second = createAlarmStore(b, { autoMigrate: false });
+	await second.ready();
 }
 async function schedule(store, topic, at = 1, meta = null) {
 	const generation = await store.nextGeneration(topic);
@@ -165,7 +169,9 @@ describe('PostgreSQL ordered alarm generations', () => {
 	it.each([0, 2])('migrates %s legacy rows exactly once under concurrent initialization', async count => {
 		for (const version of postgresMigrations({ store: 'alarm-store' }).slice(0, 2)) for (const statement of version.statements) await a.query(statement);
 		for (let index = 0; index < count; index++) await a.query('INSERT INTO svti_alarms (topic, fire_at, meta) VALUES ($1, 1, $2)', [`legacy${index}`, { kept: true }]);
-		await ready();
+		first = createAlarmStore(a);
+		second = createAlarmStore(b);
+		await Promise.all([first.ready(), second.ready()]);
 		await validateSchema(a, { store: 'alarm-store' });
 		for (let index = 0; index < count; index++) {
 			expect(await first.get(`legacy${index}`)).toMatchObject({ generation: '1', meta: { kept: true } });
