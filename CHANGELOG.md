@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Thrown registry and circuit-breaker errors link directly to the applicable online guide. Their stable IDs still locate each error in the packaged reference.
 - Cluster delivery tests use the test server platform contract. The cluster runner installs its locked adapter by default even when the checkout uses a local build.
 - A destroyed Redis connection registry rejects new requests and sends with `REGISTRY_DESTROYED` before looking up or contacting a target.
 - The order handler acquires and commits a slot, reports pending retries, reuses cached replies and aborts on failure.

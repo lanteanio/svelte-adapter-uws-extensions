@@ -305,7 +305,7 @@ export function renderErrorReference(entries = EXTENSIONS_ERROR_REGISTRY, option
 		'whether anything recovers on its own, and what to do next:',
 		'',
 		'- ' + thrownEntries.length + ' thrown errors. The Error message starts with the indexed prefix and ends with the',
-		'  stable ID tag and this document\'s route.',
+		'  stable ID tag and a link to the relevant extension guide.',
 		'- ' + diagnosticEntries.length + ' diagnostic events. Each is one canonical line',
 		'  `[' + DIAGNOSTIC_PREFIX + ' source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,',
 		'  the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`',
@@ -391,7 +391,7 @@ export function renderErrorReference(entries = EXTENSIONS_ERROR_REGISTRY, option
 			'- **Automatic recovery:** ' + entry.automaticRecovery,
 			'- **Next action:** ' + entry.nextAction,
 			...(entry.link ? ['- **Operator shortlink:** `' + entry.link + '`'] : []),
-			'- **Runtime help:** `' + entry.help + '`',
+			'- **' + (entry.emission === 'thrown' ? 'Packaged reference' : 'Runtime help') + ':** `' + entry.help + '`',
 			'- **Runtime sources:** ' + entry.sources.map((source) => '[' + source + '](../' + source + ')').join(', ')
 		);
 	}

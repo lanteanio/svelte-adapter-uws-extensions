@@ -10,6 +10,7 @@
 # Blank lines and `#` comments are ignored. Keep the list alphabetical.
 
 cursor-hooks-message
+ext-resilience
 pg-notify-limit
 publish-rate-aggregator
 pubsub-burst

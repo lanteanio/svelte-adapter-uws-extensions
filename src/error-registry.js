@@ -9,7 +9,7 @@
  * differ and a prefix that never appears in a log is worse than no prefix:
  *
  * - `thrown`  - an Error message with no diagnostic line around it; the text
- *               carries the stable ID tag and the repo-relative help route.
+ *               carries the stable ID tag and an absolute help link.
  * - `direct`  - emitRegisteredFailure(), a canonical diagnostic line whose
  *               component, event, severity, and message all come from the
  *               entry; messagePrefix is derived from them, so the emitted
@@ -143,6 +143,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	DIAGNOSTIC_SINK_NOTICE: 'EXTENSIONS-ERR-DIAGNOSTIC-SINK-NOTICE'
 });
 
+const REGISTRY_HELP = 'https://svti.me/registry-index';
 const REDIS_RECONNECTS = 'The Redis client owns reconnection; this handler records the failure.';
 
 function definition(entry) {
@@ -182,7 +183,7 @@ function consoleLine(entry) {
 
 export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_TARGET,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_TARGET, link: REGISTRY_HELP,
 		event: 'registry.request.invalid-target',
 		messagePrefix: 'registry.request: target must be a non-empty userId string',
 		cause: 'request() received an empty or non-string user identifier.',
@@ -192,7 +193,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-target'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_EVENT,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_EVENT, link: REGISTRY_HELP,
 		event: 'registry.request.invalid-event',
 		messagePrefix: 'registry.request: event must be a non-empty string',
 		cause: 'request() received an empty or non-string event name.',
@@ -202,7 +203,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-event'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_OFFLINE, code: 'REGISTRY_TARGET_OFFLINE',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_OFFLINE, link: REGISTRY_HELP, code: 'REGISTRY_TARGET_OFFLINE',
 		event: 'registry.request.offline', messagePrefix: 'registry.request: target user is offline',
 		cause: 'No live registry owner exists for the requested user, or its local socket has closed.',
 		consequence: 'The request is not delivered and the caller promise rejects.',
@@ -211,7 +212,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-offline'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_PENDING, code: 'REGISTRY_PENDING_LIMIT',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_PENDING, link: REGISTRY_HELP, code: 'REGISTRY_PENDING_LIMIT',
 		event: 'registry.request.pending-cap', messagePrefix: 'registry.request: pending requests exceeded ',
 		cause: 'This instance reached its bounded number of cluster requests awaiting replies.',
 		consequence: 'The new request is rejected so pending memory remains bounded.',
@@ -220,7 +221,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-pending'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_TIMEOUT, code: 'REGISTRY_REQUEST_TIMEOUT',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_REQUEST_TIMEOUT, link: REGISTRY_HELP, code: 'REGISTRY_REQUEST_TIMEOUT',
 		event: 'registry.request.timeout', messagePrefix: 'registry.request: timed out after ',
 		cause: 'The remote owner did not return a reply inside the configured timeout.',
 		consequence: 'The caller promise rejects while the remote operation outcome remains unknown.',
@@ -229,7 +230,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-request-timeout'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_TARGET,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_TARGET, link: REGISTRY_HELP,
 		event: 'registry.request-session.invalid-target',
 		messagePrefix: 'registry.requestSession: target must be a non-empty sessionId string',
 		cause: 'requestSession() received an empty or non-string application session identifier.',
@@ -239,7 +240,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-target'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_EVENT,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_EVENT, link: REGISTRY_HELP,
 		event: 'registry.request-session.invalid-event',
 		messagePrefix: 'registry.requestSession: event must be a non-empty string',
 		cause: 'requestSession() received an empty or non-string event name.',
@@ -249,7 +250,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-event'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_OFFLINE, code: 'REGISTRY_TARGET_OFFLINE',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_OFFLINE, link: REGISTRY_HELP, code: 'REGISTRY_TARGET_OFFLINE',
 		event: 'registry.request-session.offline', messagePrefix: 'registry.requestSession: target session is offline',
 		cause: 'No live registry owner exists for the requested application session, or its socket has closed.',
 		consequence: 'The request is not delivered and the caller promise rejects.',
@@ -258,7 +259,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-offline'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_PENDING, code: 'REGISTRY_PENDING_LIMIT',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_PENDING, link: REGISTRY_HELP, code: 'REGISTRY_PENDING_LIMIT',
 		event: 'registry.request-session.pending-cap', messagePrefix: 'registry.requestSession: pending requests exceeded ',
 		cause: 'This instance reached its bounded number of session-routed requests awaiting replies.',
 		consequence: 'The new request is rejected so pending memory remains bounded.',
@@ -267,7 +268,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-pending'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_TIMEOUT, code: 'REGISTRY_REQUEST_TIMEOUT',
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_TIMEOUT, link: REGISTRY_HELP, code: 'REGISTRY_REQUEST_TIMEOUT',
 		event: 'registry.request-session.timeout', messagePrefix: 'registry.requestSession: timed out after ',
 		cause: 'The remote session owner did not return a reply inside the configured timeout.',
 		consequence: 'The caller promise rejects while the remote operation outcome remains unknown.',
@@ -276,7 +277,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-session-timeout'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SEND_TARGET,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SEND_TARGET, link: REGISTRY_HELP,
 		event: 'registry.send.invalid-target',
 		messagePrefix: 'registry.send: target must be a non-empty userId string',
 		cause: 'send() received an empty or non-string user identifier.',
@@ -286,7 +287,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-send-target'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.REGISTRY_SEND_COALESCED_TARGET,
+		id: EXTENSIONS_ERROR_IDS.REGISTRY_SEND_COALESCED_TARGET, link: REGISTRY_HELP,
 		event: 'registry.send-coalesced.invalid-target',
 		messagePrefix: 'registry.sendCoalesced: target must be a non-empty userId string',
 		cause: 'sendCoalesced() received an empty or non-string user identifier.',
@@ -296,7 +297,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		sources: ['src/redis/registry.js'], anchor: 'extensions-err-registry-send-coalesced-target'
 	}),
 	thrown({
-		id: EXTENSIONS_ERROR_IDS.CIRCUIT_OPEN,
+		id: EXTENSIONS_ERROR_IDS.CIRCUIT_OPEN, link: 'https://svti.me/ext-resilience',
 		event: 'breaker.circuit-open', code: 'CIRCUIT_BROKEN', messagePrefix: 'circuit breaker is open - backend unavailable',
 		cause: 'The optional breaker crossed its failure threshold and is protecting an unhealthy backend.',
 		consequence: 'Awaited operations fail fast and fire-and-forget operations are skipped.',
@@ -1326,7 +1327,7 @@ export function extensionsErrorHelpSuffix(id) {
 
 /**
  * The message of a thrown failure: the registry prefix, the call-site detail,
- * the stable ID tag, and the repo-relative help route.
+ * the stable ID tag, and an absolute help link.
  */
 export function extensionsError(id, detail = '') {
 	const entry = extensionsErrorDefinition(id);

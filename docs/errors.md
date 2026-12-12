@@ -7,7 +7,7 @@ Three kinds of failure are indexed here, each with its cause, what it means for 
 whether anything recovers on its own, and what to do next:
 
 - 13 thrown errors. The Error message starts with the indexed prefix and ends with the
-  stable ID tag and this document's route.
+  stable ID tag and a link to the relevant extension guide.
 - 96 diagnostic events. Each is one canonical line
   `[lantean/diagnostic source=svelte-adapter-uws-extensions component=<component> event=<event> severity=<severity>] <message> {json}`,
   the same grammar the adapter prints, so `parseDiagnostic()` from `svelte-adapter-uws/observability`
@@ -265,7 +265,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is rejected before registry or network work begins.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the canonical non-empty user ID recorded by the registry identify callback.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-request-target`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-target`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-request-event"></a>
@@ -277,7 +278,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is rejected before registry or network work begins.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the non-empty client onRequest event name.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-request-event`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-event`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-request-offline"></a>
@@ -289,7 +291,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is not delivered and the caller promise rejects.
 - **Automatic recovery:** A new connection open registers an owner; a surviving local connection can restore an absent registration on its next heartbeat.
 - **Next action:** Treat the user as offline and retry after a registry lookup confirms a live owner.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-request-offline`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-offline`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-request-pending"></a>
@@ -301,7 +304,8 @@ the stable ID tag on the line):
 - **Consequence:** The new request is rejected so pending memory remains bounded.
 - **Automatic recovery:** Capacity returns as existing pending requests settle.
 - **Next action:** Apply caller backpressure and investigate slow or missing recipients before retrying.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-request-pending`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-pending`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-request-timeout"></a>
@@ -313,7 +317,8 @@ the stable ID tag on the line):
 - **Consequence:** The caller promise rejects while the remote operation outcome remains unknown.
 - **Automatic recovery:** None; automatic replay could duplicate the operation.
 - **Next action:** Reconcile state or retry only through an idempotent operation.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-request-timeout`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-request-timeout`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-target"></a>
@@ -325,7 +330,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is rejected before registry or network work begins.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the canonical non-empty session ID recorded by sessionIdentify.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-session-target`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-target`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-event"></a>
@@ -337,7 +343,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is rejected before registry or network work begins.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the non-empty client onRequest event name.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-session-event`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-event`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-offline"></a>
@@ -349,7 +356,8 @@ the stable ID tag on the line):
 - **Consequence:** The request is not delivered and the caller promise rejects.
 - **Automatic recovery:** None; the registry waits for a future connection open event.
 - **Next action:** Treat the session as offline and retry only after a new registry open event.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-session-offline`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-offline`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-pending"></a>
@@ -361,7 +369,8 @@ the stable ID tag on the line):
 - **Consequence:** The new request is rejected so pending memory remains bounded.
 - **Automatic recovery:** Capacity returns as existing pending requests settle.
 - **Next action:** Apply caller backpressure and investigate slow or missing recipients before retrying.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-session-pending`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-pending`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-session-timeout"></a>
@@ -373,7 +382,8 @@ the stable ID tag on the line):
 - **Consequence:** The caller promise rejects while the remote operation outcome remains unknown.
 - **Automatic recovery:** None; automatic replay could duplicate the operation.
 - **Next action:** Reconcile state or retry only through an idempotent operation.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-session-timeout`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-session-timeout`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-send-target"></a>
@@ -385,7 +395,8 @@ the stable ID tag on the line):
 - **Consequence:** Nothing is delivered locally or across the cluster; the call throws synchronously.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the canonical non-empty user ID recorded by the registry identify callback.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-send-target`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-send-target`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-registry-send-coalesced-target"></a>
@@ -397,7 +408,8 @@ the stable ID tag on the line):
 - **Consequence:** Nothing is coalesced locally or across the cluster; the call throws synchronously.
 - **Automatic recovery:** None; invalid input is not retried.
 - **Next action:** Pass the canonical non-empty user ID recorded by the registry identify callback.
-- **Runtime help:** `docs/errors.md#extensions-err-registry-send-coalesced-target`
+- **Operator shortlink:** `https://svti.me/registry-index`
+- **Packaged reference:** `docs/errors.md#extensions-err-registry-send-coalesced-target`
 - **Runtime sources:** [src/redis/registry.js](../src/redis/registry.js)
 
 <a id="extensions-err-circuit-open"></a>
@@ -409,7 +421,8 @@ the stable ID tag on the line):
 - **Consequence:** Awaited operations fail fast and fire-and-forget operations are skipped.
 - **Automatic recovery:** After resetTimeout, bounded probes test the backend and the first success closes the circuit.
 - **Next action:** Restore the backend and inspect breaker state transitions before increasing thresholds.
-- **Runtime help:** `docs/errors.md#extensions-err-circuit-open`
+- **Operator shortlink:** `https://svti.me/ext-resilience`
+- **Packaged reference:** `docs/errors.md#extensions-err-circuit-open`
 - **Runtime sources:** [src/shared/breaker.js](../src/shared/breaker.js)
 
 <a id="extensions-err-capability-cookie-metrics"></a>

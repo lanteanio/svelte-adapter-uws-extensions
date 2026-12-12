@@ -109,7 +109,16 @@ describe('generated extensions error reference', () => {
 		const error = new CircuitBrokenError();
 		expect(error.message).toBe(extensionsError(EXTENSIONS_ERROR_IDS.CIRCUIT_OPEN));
 		expect(error.message).toContain('[' + EXTENSIONS_ERROR_IDS.CIRCUIT_OPEN + ']');
-		expect(error.message).toContain('docs/errors.md#extensions-err-circuit-open');
+		expect(error.message).toContain('https://svti.me/ext-resilience');
+	});
+
+	it('provides an absolute operator link for each thrown error', () => {
+		for (const entry of EXTENSIONS_ERROR_REGISTRY) {
+			if (entry.emission !== 'thrown') continue;
+			const url = new URL(extensionsError(entry.id).split(' See: ').at(-1));
+			expect(url.origin).toBe('https://svti.me');
+			expect(url.href).toBe(entry.link);
+		}
 	});
 
 	it('renders console lines from the registry with the stable id tag', () => {
