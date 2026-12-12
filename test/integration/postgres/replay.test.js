@@ -565,6 +565,23 @@ describe('postgres replay (integration)', () => {
 	});
 
 	describe('resumeHook against real Postgres', () => {
+		it('delivers every topic when a resume exceeds the default client admission limit', async () => {
+			const topics = Array.from({ length: 128 }, (_, i) => 'channel-' + i);
+			// Retain the full set while the database admission bound stays at 100.
+			replay.destroy();
+			replay = createReplay(client, { table: TABLE, size: 5, maxTopics: topics.length, cleanupInterval: 0 });
+			await replay.publishBatch(platform, topics.map(topic => ({ topic, event: 'changed', data: { topic } })));
+			platform.reset();
+			const covered = await replay.resumeHook()(mockWs(), {
+				lastSeenSeqs: Object.fromEntries(topics.map(topic => [topic, 0])), platform
+			});
+			expect(covered).toEqual(Object.fromEntries(topics.map(topic => [topic, 1])));
+			const delivered = platform.sent.filter(frame => frame.event === 'msg');
+			expect(delivered).toHaveLength(topics.length);
+			expect(new Set(delivered.map(frame => frame.topic))).toEqual(new Set(topics.map(topic => '__replay:' + topic)));
+			expect(platform.sent.filter(frame => frame.event === 'end' && !frame.data.truncated)).toHaveLength(topics.length);
+		});
+
 		it('drives multi-topic gap-fill via the existing replay() pipeline', async () => {
 			await replay.publish(platform, 'chat', 'msg', { id: 'c1' });
 			await replay.publish(platform, 'chat', 'msg', { id: 'c2' });

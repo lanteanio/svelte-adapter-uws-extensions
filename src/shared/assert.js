@@ -126,18 +126,6 @@ function recordViolation(category, severity) {
 	}
 }
 
-/**
- * Production-safe invariant check. See module-level JSDoc for the
- * counter / log / test-mode-throws contract.
- *
- * @param {boolean} cond - The condition that should hold. If falsy, the
- *   assertion has been violated.
- * @param {string} category - Stable category string for the metric label.
- *   Convention: `<module>.<invariant>` (e.g. `registry.session-shadow.consistency`).
- * @param {Record<string, unknown>} [context] - Serialisable extra context
- *   for the structured log entry. PII keys are stripped via
- *   `stripInternal` before logging.
- */
 function safeStripInternal(context) {
 	if (!context) return undefined;
 	try {
@@ -155,6 +143,18 @@ function safeTestPayload(body) {
 	}
 }
 
+/**
+ * Production-safe invariant check. See module-level JSDoc for the
+ * counter / log / test-mode-throws contract.
+ *
+ * @param {boolean} cond - The condition that should hold. If falsy, the
+ *   assertion has been violated.
+ * @param {string} category - Stable category string for the metric label.
+ *   Convention: `<module>.<invariant>` (e.g. `registry.session-shadow.consistency`).
+ * @param {Record<string, unknown>} [context] - Serialisable extra context
+ *   for the structured log entry. PII keys are stripped via
+ *   `stripInternal` before logging.
+ */
 export function assert(cond, category, context) {
 	if (cond) return;
 	recordViolation(category, 'soft');

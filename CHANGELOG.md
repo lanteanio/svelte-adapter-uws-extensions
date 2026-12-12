@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The resume guide explains how to recover a single topic after a replay failure. The assertion API documentation now attaches to `assert()`.
 - The tenant erasure guide distinguishes direct store identifiers from the narrower svelte-realtime tenant format. It explains how to purge untenanted dead letters with `null`.
 - PostgreSQL alarm claims, completions and retries recover from a serialization conflict when different topics update a shared tenant counter under repeatable read.
 - PostgreSQL replay delivers live messages before enforcing topic and history limits. PostgreSQL dead-letter capture skips the cleanup transaction when nothing needs eviction, expiry or repair. Each erasure job cancellation sweep processes at most 100 unlocked rows.
