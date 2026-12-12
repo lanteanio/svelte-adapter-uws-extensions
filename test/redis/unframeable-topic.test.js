@@ -34,11 +34,15 @@ async function until(check, timeoutMs = 2000) {
 /** A platform whose publish throws for one channel, quoting it, the way the adapter throws for a frame it cannot build. */
 function platformFailingFor(channel, events) {
 	const platform = mockPlatform();
-	const publish = platform.publish.bind(platform);
-	platform.publish = (topic, event, ...rest) => {
-		if (topic === channel && (!events || events.includes(event))) throw new Error("cannot frame '" + topic + "'");
-		return publish(topic, event, ...rest);
-	};
+	// The adapter can choose the wire codec or JSON fallback. Neither
+	// path needs to call the other when publishing a frame.
+	for (const method of ['publishWire', 'publish']) {
+		const publish = platform[method].bind(platform);
+		platform[method] = (topic, event, ...rest) => {
+			if (topic === channel && (!events || events.includes(event))) throw new Error("cannot frame '" + topic + "'");
+			return publish(topic, event, ...rest);
+		};
+	}
 	return platform;
 }
 

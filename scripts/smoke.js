@@ -41,7 +41,7 @@ function smokeRedisUrl() {
 	}
 	docker(['info', '--format', '{{.ServerVersion}}']);
 	container = 'extensions-smoke-' + randomUUID();
-	docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', 'redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541', 'redis-server', '--save', '', '--appendonly', 'no']);
+	docker(['run', '--detach', '--rm', '--name', container, '--publish', '127.0.0.1::6379', 'redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe', 'redis-server', '--save', '', '--appendonly', 'no']);
 	const port = docker(['port', container, '6379/tcp']).split(':').at(-1);
 	return 'redis://127.0.0.1:' + port;
 }
