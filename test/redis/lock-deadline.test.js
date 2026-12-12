@@ -118,7 +118,7 @@ it('coalesces synchronous renewal failures without wedging future retries', asyn
 it('observes the exact lease deadline between non-divisible heartbeat intervals', async () => {
 	let due = Infinity, delay, repeat = false;
 	const handle = { unref() {} };
-	setRuntimeEnv({ clock: { monotonic: () => now }, timers: {
+	setRuntimeEnv({ clock: { monotonic: () => now, wallEpoch: () => 1000 + now }, timers: {
 		setInterval(fn, ms) { tick = fn; delay = ms; due = now + ms; repeat = true; return handle; },
 		clearInterval() { due = Infinity; },
 		set(fn, ms) { tick = fn; due = now + ms; repeat = false; return handle; },
@@ -169,7 +169,9 @@ it('rejects when a release reply of 0 follows a callback that settled past the d
 function preciseTimers() {
 	let due = Infinity;
 	const handle = { unref() {} };
-	setRuntimeEnv({ clock: { monotonic: () => now }, timers: {
+	// Each override starts from the native defaults. Advance the Redis TTL
+	// with the simulated timer so a stalled test worker cannot expire it.
+	setRuntimeEnv({ clock: { monotonic: () => now, wallEpoch: () => 1000 + now }, timers: {
 		setInterval() { throw new Error('unexpected interval'); }, clearInterval() {},
 		set(fn, ms) { tick = fn; due = now + ms; return handle; },
 		clear() { due = Infinity; }
