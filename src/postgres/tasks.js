@@ -563,7 +563,8 @@ export function createTaskRunner(client, options = {}) {
 		};
 	}
 
-	async function executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease) {
+	const retiredBeforeStart = Symbol('retired before task execution');
+	async function executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease, claim) {
 		const reg = handlers.get(name);
 		if (!reg) throw new UnknownTaskError(name);
 
@@ -581,7 +582,10 @@ export function createTaskRunner(client, options = {}) {
 		try {
 			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsStarted = background?.start();
-			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => reg.executor({
+			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
+				// Shutdown can also race the external fence or tracing callback.
+				if (claim && destroyed) throw retiredBeforeStart;
+				return reg.executor({
 					input,
 					idempotencyKey,
 					requestId: requestId ?? null,
@@ -589,8 +593,8 @@ export function createTaskRunner(client, options = {}) {
 					fence,
 					signal: attemptController.signal,
 					attempt
-				}, workerPermit)
-			);
+				}, workerPermit);
+			});
 			if (fenceProvider) await lease.heartbeat.finish();
 			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsResult = 'ok';
@@ -649,7 +653,7 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, initialLeaseStarted, stamp = UNSTAMPED, retryScope) {
+	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, retryScope) {
 		try {
 			const reg = handlers.get(name);
 			if (!reg) throw new UnknownTaskError(name);
@@ -664,7 +668,7 @@ export function createTaskRunner(client, options = {}) {
 				let firedTransitionThisIter = null; // 'insert' | 'rearm' | null
 				let rearmLost = false;
 				let priorRun;
-				let leaseStarted = attempt === startingAttempt && initialLeaseStarted !== undefined ? initialLeaseStarted : monotonicNow();
+				const leaseStarted = attempt === startingAttempt && claim ? claim.started : monotonicNow();
 				await withBreaker(b, async () => {
 					if (fence === null || fence === undefined) {
 						// Entry path from run(): row does not exist yet.
@@ -731,8 +735,21 @@ export function createTaskRunner(client, options = {}) {
 				const lease = startAttemptLease(name, taskId, fence, leaseStarted);
 				try {
 					try {
-						result = await executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease);
+						result = await executeAttempt(name, input, idempotencyKey, fence, attempt, requestId, traceContext, tracePlatform, workerPermit, lease, claim);
 					} catch (err) {
+						if (err === retiredBeforeStart) {
+							lease.stop();
+							try {
+								await sql.releaseClaims([{ id: taskId, fence }], attempt === startingAttempt ? claim.status : 'running');
+							} catch (error) {
+								reportSweepFailure(claim.status === 'pending' ? 'dispatch' : 'recovery', error);
+							} finally {
+								if (fenceProvider) {
+									try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
+								}
+							}
+							return;
+						}
 						if (err instanceof AbandonedTaskAttempt) {
 							lease.stop();
 							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
@@ -886,7 +903,42 @@ export function createTaskRunner(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_SWEEP, { error: err, attributes: { sweep } });
 	}
 
-	async function* claimWithCapacity(method, limit) {
+	async function claimWithCapacity(method, limit) {
+		if (destroyed) return;
+		const dispatch = method === 'claimPending';
+		async function claimRows(count, eligible) {
+			if (destroyed) return;
+			const claim = { started: monotonicNow(), status: dispatch ? 'pending' : 'running' };
+			const rows = await sql[method](count, eligible, destroyController.signal);
+			if (!destroyed) b?.success();
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i];
+				const traceContext = carriedTraceContext(row);
+				if (!destroyed) fireStateChange({
+					taskId: row.id,
+					name: row.name,
+					oldStatus: claim.status,
+					newStatus: 'running',
+					attempt: row.attempts,
+					requestId: row.request_id ?? null,
+					traceContext
+				});
+				if (destroyed) {
+					await sql.releaseClaims(rows.slice(i), claim.status);
+					return;
+				}
+				if (dispatch) mDispatched?.inc(taskLabels(row.name));
+				else mRecovered?.inc(taskLabels(row.name));
+				runRegisteredTask(
+					row.name, row.input, row.idempotency_key, row.id, row.attempts, row.fence,
+					row.request_id, traceContext, defaultTracePlatform, false, undefined,
+					reserved.get(row.name)?.pop(), claim
+				).catch(() => {
+					// Handler errors are recorded on the row.
+				});
+			}
+		}
+
 		const names = [], inlineNames = [];
 		const pools = new Map();
 		let batchLimit = limit;
@@ -909,20 +961,14 @@ export function createTaskRunner(client, options = {}) {
 				reserved.set(name, permits);
 				for (let i = 0; i < batchLimit; i++) permits.push(pool.reserveThread(maxPayloadBytes));
 			}
-			const leaseStarted = monotonicNow();
-			const rows = await sql[method](batchLimit, names);
-			b?.success();
-			for (const row of rows) {
-				yield { row, permit: reserved.get(row.name)?.pop(), leaseStarted };
-			}
+			await claimRows(batchLimit, names);
 		} finally {
 			for (const permits of reserved.values()) for (const permit of permits) permit.release();
 		}
 		// A nearly full worker pool must not shrink the inline handlers' sweep.
 		// Fill its remaining budget after the mixed FIFO claim has been started.
 		if (inlineNames.length && batchLimit < limit) {
-			const leaseStarted = monotonicNow();
-			for (const row of await sql[method](limit - batchLimit, inlineNames)) yield { row, leaseStarted };
+			await claimRows(limit - batchLimit, inlineNames);
 		}
 		delete failedSweeps[method === 'claimPending' ? 'dispatch' : 'recovery'];
 	}
@@ -932,38 +978,7 @@ export function createTaskRunner(client, options = {}) {
 		recoveryRunning = true;
 		try {
 			await sql.ensureTable();
-			for await (const { row, permit, leaseStarted } of claimWithCapacity('reclaimStuck', recoveryBatchSize)) {
-				const traceContext = carriedTraceContext(row);
-				// reclaimStuck transitioned status from 'running' (with stale
-				// fence) to 'running' (with fresh fence + incremented
-				// attempts). Fire the state-change so observers see the
-				// retry boundary for this worker's registered handler.
-				fireStateChange({
-					taskId: row.id,
-					name: row.name,
-					oldStatus: 'running',
-					newStatus: 'running',
-					attempt: row.attempts,
-					requestId: row.request_id ?? null,
-					traceContext
-				});
-				mRecovered?.inc(taskLabels(row.name));
-				// Run in the background; do not await all reclaimed rows
-				// serially or one slow handler stalls the sweep.
-				runRegisteredTask(
-					row.name,
-					row.input,
-					row.idempotency_key,
-					row.id,
-					row.attempts,
-					row.fence,
-					row.request_id,
-					traceContext,
-					defaultTracePlatform, false, undefined, permit, leaseStarted
-				).catch(() => {
-					// Failure is recorded on the row; nothing else to do here.
-				});
-			}
+			await claimWithCapacity('reclaimStuck', recoveryBatchSize);
 		} catch (err) {
 			pgFailure(b, err);
 			reportSweepFailure('recovery', err);
@@ -978,36 +993,7 @@ export function createTaskRunner(client, options = {}) {
 		dispatchRunning = true;
 		try {
 			await sql.ensureTable();
-			for await (const { row, permit, leaseStarted } of claimWithCapacity('claimPending', dispatchBatchSize)) {
-				const traceContext = carriedTraceContext(row);
-				// claimPending transitioned status from 'pending' to 'running'
-				// in the CTE update. Only names registered in this process are
-				// eligible, before LIMIT is applied, so other worker tiers do
-				// not consume this sweep's slots or have their fences renewed.
-				fireStateChange({
-					taskId: row.id,
-					name: row.name,
-					oldStatus: 'pending',
-					newStatus: 'running',
-					attempt: row.attempts,
-					requestId: row.request_id ?? null,
-					traceContext
-				});
-				mDispatched?.inc(taskLabels(row.name));
-				runRegisteredTask(
-					row.name,
-					row.input,
-					row.idempotency_key,
-					row.id,
-					row.attempts,
-					row.fence,
-					row.request_id,
-					traceContext,
-					defaultTracePlatform, false, undefined, permit, leaseStarted
-				).catch(() => {
-					// Failure is recorded on the row; nothing else to do here.
-				});
-			}
+			await claimWithCapacity('claimPending', dispatchBatchSize);
 		} catch (err) {
 			pgFailure(b, err);
 			reportSweepFailure('dispatch', err);

@@ -912,6 +912,23 @@ export function mockPgClient(options = {}) {
 			return { rows: out, rowCount: out.length };
 		}
 
+		// Unstarted task claims returned by a retiring runner.
+		if (sql.startsWith('UPDATE') && sql.includes('attempts = t.attempts - 1') && sql.includes('t.svti_tasks_id = c.id')) {
+			const [ids, fences, status] = values;
+			let rowCount = 0;
+			for (let i = 0; i < ids.length; i++) {
+				const row = taskRows.get(ids[i]);
+				if (row?.status !== 'running' || row.fence !== fences[i]) continue;
+				row.status = status;
+				row.attempts--;
+				row.fence = randomUuid();
+				row.fence_expires_at = 0;
+				row.updated_at = now();
+				rowCount++;
+			}
+			return { rows: [], rowCount };
+		}
+
 		// Task erasure. Unqualified: rows with this user id and no identity
 		// stamp. Qualified: rows stamped with exactly (tenant, user), plus
 		// whether unstamped rows that could be this user's remain.

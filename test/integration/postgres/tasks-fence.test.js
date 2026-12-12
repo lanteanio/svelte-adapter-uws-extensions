@@ -13,10 +13,11 @@
  * Redis fence provider against an in-memory Redis; this file focuses on
  * what only real Postgres semantics can prove.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../../src/shared/runtime.js';
 
 function wait(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -336,6 +337,61 @@ describe('postgres tasks fence semantics (integration)', () => {
 			expect(res.rows.every((r) => r.status === 'committed')).toBe(true);
 			expect(res.rows.every((r) => r.attempts >= 2)).toBe(true);
 		});
+	});
+
+	it.each(['dispatch', 'recovery'])('hands late %s claims to a live runner after destroy', async sweep => {
+		const dispatch = sweep === 'dispatch';
+		const ticks = new Map();
+		setRuntimeEnv({ timers: {
+			setInterval: (fn, ms) => { ticks.set(ms, fn); return { unref() {} }; },
+			clearInterval: () => {}
+		} });
+		const options = dispatch ? { dispatchInterval: 1000 } : { recoveryInterval: 1000 };
+		const retired = makeRunner(options);
+		const handler = vi.fn(async () => 'retired');
+		retired.register('work', handler);
+		const query = client.query.bind(client);
+		const statement = (dispatch ? 'tasks_claim_reg_' : 'tasks_reclaim_reg_') + TABLE;
+		const ids = Array.from({ length: 6 }, () => randomUUID());
+		const insert = async () => query(`INSERT INTO ${TABLE}
+			(svti_tasks_id, name, input, status, fence, fence_expires_at, attempts)
+			SELECT id, 'work', '{}'::jsonb, $2, gen_random_uuid(), '2000-01-01', $3 FROM unnest($1::uuid[]) AS u(id)`,
+		[ids, dispatch ? 'pending' : 'running', dispatch ? 0 : 1]);
+		let claimed;
+		const spy = vi.spyOn(client, 'query').mockImplementation(async (...args) => {
+			if (args[0]?.name !== statement) return query(...args);
+			// Dispatch has already selected eligible scopes. Recovery can see
+			// work created entirely after the old runner shut down.
+			retired.destroy();
+			if (!dispatch) await insert();
+			const reply = await query(...args);
+			claimed = reply.rows.length;
+			return reply;
+		});
+		try {
+			if (dispatch) await insert();
+			await ticks.get(1000)();
+			spy.mockRestore();
+			expect(claimed).toBe(ids.length);
+			expect(handler).not.toHaveBeenCalled();
+			const current = makeRunner(options);
+			const live = vi.fn(async () => 'live');
+			current.register('work', live);
+			const before = await current.list({ name: 'work' });
+			expect(before).toHaveLength(ids.length);
+			for (const row of before) expect(row).toMatchObject(dispatch
+				? { status: 'pending', attempts: 0 } : { status: 'running', attempts: 1 });
+			expect((await current.pendingStats()).pending).toBe(dispatch ? ids.length : 0);
+			await ticks.get(1000)();
+			const results = await Promise.all(ids.map(id => current.await(id, { timeout: 5000, pollInterval: 20 })));
+			expect(results).toEqual(ids.map(() => 'live'));
+			expect(handler).not.toHaveBeenCalled();
+			expect(live).toHaveBeenCalledTimes(ids.length);
+			for (const row of await current.list({ name: 'work' })) expect(row.attempts).toBe(dispatch ? 1 : 2);
+		} finally {
+			spy.mockRestore();
+			resetRuntimeEnv();
+		}
 	});
 
 	describe('terminal-row cleanup', () => {

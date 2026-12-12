@@ -658,8 +658,9 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	/**
 	 * @param {number} limit
 	 * @param {string[]} registeredNames
+	 * @param {AbortSignal} [signal]
 	 */
-	async function claimPending(limit, registeredNames) {
+	async function claimPending(limit, registeredNames, signal) {
 		const names = [...registeredNames];
 		if (names.length === 0) return [];
 		const found = (await client.query({
@@ -672,6 +673,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			         FROM unnest($1::text[], $3::text[]) AS q(name, cursor)`,
 			values: [names, limit, names.map((name) => { const cursor = cursors.get(name); return typeof cursor === 'string' ? cursor : null; })]
 		})).rows;
+		if (signal?.aborted) return [];
 		const rotations = new Map();
 		for (const row of found) rotations.set(row.name, rotation(cursors.get(row.name) ?? null, row));
 		// Interleave the names' rotations, the name served longest ago first,
@@ -784,6 +786,21 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return res.rows;
 	}
 
+	// Undo only claims this runner still owns. Dispatch must restore pending
+	// rows even when recovery is disabled. A recovered row gets an expired
+	// fence so the next live sweep can take it immediately.
+	async function releaseClaims(rows, status) {
+		await client.query({
+			name: 'tasks_release_claims_' + table,
+			text: `UPDATE ${table} t
+			          SET status = $3, attempts = t.attempts - 1,
+			              fence = gen_random_uuid(), fence_expires_at = 'epoch', updated_at = now()
+			         FROM unnest($1::uuid[], $2::uuid[]) AS c(id, fence)
+			        WHERE t.svti_tasks_id = c.id AND t.fence = c.fence AND t.status = 'running'`,
+			values: [rows.map(row => row.id), rows.map(row => row.fence), status]
+		});
+	}
+
 	async function deleteOldTerminal(budget, limit) {
 		return budget.remove(`WITH expired AS (
 			SELECT svti_tasks_id FROM ${table}
@@ -877,6 +894,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		insertPending,
 		claimPending,
 		reclaimStuck,
+		releaseClaims,
 		deleteOldTerminal,
 		deleteByUser,
 		deleteByIdentity,

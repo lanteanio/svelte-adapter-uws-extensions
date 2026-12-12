@@ -472,7 +472,10 @@ export interface TaskRunner extends PostgresStoreReadiness {
 	 */
 	takeover(taskId: string): Promise<boolean>;
 
-	/** Stop the recovery, dispatch, cleanup and background metrics sampling timers. */
+	/**
+	 * Stop recovery, dispatch, cleanup and background metrics sampling.
+	 * Late sweep claims return to the queue without starting a handler.
+	 */
 	destroy(): void;
 }
 

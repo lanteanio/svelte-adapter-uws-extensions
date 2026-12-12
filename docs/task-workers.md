@@ -25,6 +25,13 @@ database settlement. A crashed worker rejects its active job; a replacement
 continues unrelated queued jobs in order. Retiring threads count against the pool
 size until they stop. Destroying a runner terminates active and idle worker threads.
 
+If a dispatch or recovery query finishes after `destroy()`, the runner returns
+unstarted rows that still carry its fence. Pending rows go back to dispatch.
+Recovered rows receive an expired fence so another recovery sweep can take
+them immediately. The unused claim does not count as a handler attempt.
+If PostgreSQL is unavailable for the handoff, the regular fence expiry still
+allows recovery.
+
 With the runner's metrics registry enabled, `tasks_worker_queue_jobs`,
 `tasks_worker_active` and `tasks_worker_reserved_bytes` expose current pressure.
 `tasks_worker_rejected_total` counts `capacity`, `timeout` and `abort` outcomes.
