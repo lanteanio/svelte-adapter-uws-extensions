@@ -60,6 +60,10 @@ describe('heading slugs follow GitHub exactly', () => {
 });
 
 describe('collecting the anchors a document defines', () => {
+	it('resolves collisions between suffix-bearing and repeated headings', () => {
+		expect([...anchorsOf('## Topic\n## Topic-1\n## Topic\n')]).toEqual(['topic', 'topic-1', 'topic-2']);
+	});
+
 	it('numbers repeated headings in document order', () => {
 		const anchors = anchorsOf('# Options\n## Options\n### Options\n');
 		expect([...anchors]).toEqual(['options', 'options-1', 'options-2']);

@@ -15,7 +15,6 @@ before replacing an in-memory primitive.
 
 Browse the [documentation by task](./docs/README.md) or start with these common questions.
 
-<!-- documentation-paths:start -->
 | Need | Type | Route | Owner |
 | --- | --- | --- | --- |
 | Decide whether this package fits | Identity | [What you get](#what-you-get) | README.md |
@@ -26,7 +25,6 @@ Browse the [documentation by task](./docs/README.md) or start with these common 
 | Find a supported import and its purpose | Reference | [Public entry points](./docs/public-entries.md) | docs/public-entries.md |
 | Understand shared backend boundaries | Explanation | [Multi-tenant deployments](#multi-tenant-deployments) | README.md |
 | Handle backend outages | Operations | [Failure handling](#failure-handling) | README.md |
-<!-- documentation-paths:end -->
 
 ## What you get
 
@@ -51,7 +49,6 @@ Search the [error reference](./docs/errors.md) for a stable diagnostic ID. Use [
 
 ## Table of contents
 
-<!-- topic-index:start -->
 ### Start here
 
 - [What you get](#what-you-get)
@@ -116,37 +113,29 @@ Search the [error reference](./docs/errors.md) for a stable diagnostic ID. Use [
 - [Testing](#testing)
 - [Related projects](#related-projects)
 - [License](#license)
-<!-- topic-index:end -->
 
 ---
 
 ## Version compatibility
 
-The three ecosystem packages move together. Bump them as a group:
+Install the adapter, extensions and (if used) svelte-realtime from the same
+release series. Use the `next` tag for the 0.6 prereleases. To diagnose a
+mixed installation, compare `platform.introspect().versions` with the peer
+range in [package.json](package.json).
 
-<!-- compatibility-table:start -->
-| `svelte-adapter-uws` | `svelte-realtime` | `svelte-adapter-uws-extensions` | Notes |
-|---|---|---|---|
-| `0.4.x` | `0.4.x` | `0.4.x` | No Node range declared |
-| `0.5.x` | `0.5.x` | `0.5.x` | Node >=22.0.0 |
-| `0.6.0-next` | `0.6.0-next` | `0.6.0-next` | Series of this version; Node >=22.0.0. Supported backends are Redis 6.2+, Valkey 7.2+ and PostgreSQL 16+. Sharded pub/sub and functions need Redis 7+ or Valkey 7.2+. Presence needs Redis 7.4+ or Valkey 9.0+. |
-
-Each row is one release series, read from the installed adapter's compatibility file. Within a series the three packages are published together: install the versions one dist-tag (`next` or `latest`) names, and npm checks this package's peer range on `svelte-adapter-uws`.
-<!-- compatibility-table:end -->
-
-For mixed-version reports, first capture the adapter boot banner package tuple (also available as `platform.introspect().versions`) and compare the resolved versions with this table. Peer-dependency warnings identify unsupported installs.
+Node 22 or newer is required. Supported backends are Redis 6.2+, Valkey 7.2+
+and PostgreSQL 16+. Sharded pub/sub and functions need Redis 7+ or Valkey
+7.2+. Presence needs Redis 7.4+ or Valkey 9.0+.
 
 ## Installation
 
-<!-- compatibility-install:start -->
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.98 svelte-adapter-uws-extensions@0.6.0-next.66
+npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next
 npm exec -- svelte-adapter-uws-preflight
 ```
-<!-- compatibility-install:end -->
 
 With yarn, add the `resolutions` entry from the adapter's [package manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers) before installing.
-Continue only after `preflight OK`; it checks Node, OS, architecture, Linux libc and the native addon before backend setup. The checkout tests its installed adapter; the generated table lists the release series that adapter declares.
+Continue only after `preflight OK`; it checks Node, OS, architecture, Linux libc and the native addon before backend setup.
 
 Postgres support is optional:
 
@@ -154,9 +143,6 @@ Postgres support is optional:
 npm install pg
 ```
 
-<!-- compatibility-floor:start -->
-Requires `svelte-adapter-uws@^0.6.0-next.98` as a peer dependency.
-<!-- compatibility-floor:end -->
 For a complete working example, follow [First success](docs/getting-started.md): run the shared-cursor flow without a server, then against a temporary Redis container, with expected output and cleanup included.
 
 After prerequisites pass, choose the Redis or Postgres factory for the primitive you need; each backend documents its own client creation and lifecycle.

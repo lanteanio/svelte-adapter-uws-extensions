@@ -144,9 +144,7 @@ distributed store relies on Redis expiry rather than an in-process map cap.
 ensure they resolve to the same lifetime, and ensure any `maxEntries` passed
 from shared configuration is a positive integer.
 
-<!-- compatibility-migration-floor:start -->
-### The adapter peer range is `svelte-adapter-uws@^0.6.0-next.98`
-<!-- compatibility-migration-floor:end -->
+### Upgrade the adapter peer dependency
 
 **Symptom.** `npm ERR! ERESOLVE unable to resolve dependency tree` (or a peer
 warning under `--legacy-peer-deps`) naming `svelte-adapter-uws`, at install
@@ -163,11 +161,8 @@ pressure-reason table from that entry point. `0.6.0-next.95` supplies the
 sequence authority contract for explicit `null` and `bigint` choices, keeping
 local and relayed publications consistent.
 
-<!-- compatibility-migration-action:start -->
-**Action.** Bump `svelte-adapter-uws` to `0.6.0-next.98` or another version in the peer range in the same
-upgrade. The ecosystem packages move together (see the version table in the
-README).
-<!-- compatibility-migration-action:end -->
+**Action.** Upgrade the adapter and extensions together. Check the adapter
+peer range in [package.json](package.json).
 
 ### PostgreSQL client options require a connection source
 
