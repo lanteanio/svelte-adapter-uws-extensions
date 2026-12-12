@@ -53,6 +53,8 @@ links to individual options and examples.
 
 ### Fixed
 
+- `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
+
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.

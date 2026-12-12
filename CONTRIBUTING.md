@@ -237,8 +237,9 @@ through `workflow_call`. CI workflow presence does not configure branch protecti
 
 ### Testing against the adapter's local head
 
-`npm run siblings` packs the committed head of the svelte-adapter-uws checkout
-beside this one and installs that tarball over the registry version. It leaves
+`npm run siblings` packs the committed heads of the svelte-adapter-uws and
+svelte-realtime checkouts beside this one and installs both tarballs locally.
+To test just the adapter, run `npm run siblings -- --only svelte-adapter-uws`. It leaves
 `package.json` and `package-lock.json` untouched; `npm ci` goes back to the
 registry version, and `npm run siblings -- --status` shows which one is installed.
 

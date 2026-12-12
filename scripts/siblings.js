@@ -190,7 +190,9 @@ function install(target, cuts) {
 		.map((path) => ({ path, bytes: readFileSync(path) }));
 	try {
 		// With the lockfile in play npm keeps every other package where it is locked.
-		npm(['install', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error',
+		// npm 11 can omit an explicit tarball when it is only an optional peer.
+		// Treat local cuts as development installs without saving the change.
+		npm(['install', '--save-dev', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error',
 			...cuts.map((entry) => entry.file)], target);
 	} finally {
 		for (const { path, bytes } of guarded) {
