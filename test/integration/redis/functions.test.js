@@ -83,8 +83,11 @@ describeIntegration('redis function library (integration)', () => {
 
 	it('loads and calls the example libraries on the server', async () => {
 		const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
-		for (const { language, content } of inventoryMarkdown(readme)) {
-			if (language !== 'js' || !content.includes('svelte-adapter-uws-extensions/redis/functions')) continue;
+		const examples = inventoryMarkdown(readme).filter(({ language, content }) =>
+			language === 'js' && content.includes('svelte-adapter-uws-extensions/redis/functions')
+		);
+		expect(examples.length, 'No Redis Functions example found').toBeGreaterThan(0);
+		for (const { content } of examples) {
 			// Redis library and function names are server-wide, outside keyPrefix.
 			// Keep the names in the example intact after a private prefix so Redis
 			// still rejects illegal characters in either name.
