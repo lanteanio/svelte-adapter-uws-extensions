@@ -1,3 +1,5 @@
+import type { WebSocket } from 'svelte-adapter-uws';
+
 export interface MetricsOptions {
 	/** Prefix for all metric names. @default '' */
 	prefix?: string;
@@ -186,8 +188,8 @@ export function wireClusterPublishRateMetrics(
  */
 export function connectionMetricsHook(
 	metrics: MetricsRegistry,
-	userClose?: (ws: any, ctx: any) => void | Promise<void>
-): (ws: any, ctx: any) => Promise<void>;
+	userClose?: (ws: WebSocket<any>, ctx: any) => void | Promise<void>
+): (ws: WebSocket<any>, ctx: any) => Promise<void>;
 
 /**
  * Bind the production-assertion violation counter

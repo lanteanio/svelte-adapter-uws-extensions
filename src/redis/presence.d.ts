@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -237,14 +237,14 @@ export interface RedisPresenceTracker {
 	 *   snapshot fetch, ws.subscribe). Server state is rolled back before
 	 *   the throw; callers do not need to compensate.
 	 */
-	join(ws: any, topic: string, platform: Platform): Promise<void>;
+	join(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
 	/**
 	 * Remove a connection from a specific topic, or all topics if omitted.
 	 * Always immediate: the `grace` window applies through `hooks.close`,
 	 * which reads the close context.
 	 */
-	leave(ws: any, platform: Platform, topic?: string): Promise<void>;
+	leave(ws: WebSocket<any>, platform: Platform, topic?: string): Promise<void>;
 
 	/** End a grace hold by roster key on this instance. An active connection or a missing hold returns false. */
 	releaseHeld(topic: string, key: string): boolean;
@@ -261,7 +261,7 @@ export interface RedisPresenceTracker {
 	 * `__presence:*` subscribe itself returns the result of
 	 * `hooks.subscribe`, which carries the denial reason.
 	 */
-	sync(ws: any, topic: string, platform: Platform): Promise<void>;
+	sync(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
 	/**
 	 * Set dynamic fields on the present user (typing, a selection range, a lock
@@ -288,7 +288,7 @@ export interface RedisPresenceTracker {
 	 * `presence-update` frames. Dynamic fields relayed by another instance and
 	 * read back from Redis get the same rule.
 	 */
-	update(ws: any, topic: string, fields: Record<string, any>, platform: Platform): Promise<void>;
+	update(ws: WebSocket<any>, topic: string, fields: Record<string, any>, platform: Platform): Promise<void>;
 
 	/**
 	 * Get the current presence list for a topic.
@@ -383,15 +383,15 @@ export interface RedisPresenceTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
-		message(ws: any, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
-		unsubscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
+		message(ws: WebSocket<any>, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
+		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
 		/**
 		 * Remove the connection from all topics, holding a member for `grace`
 		 * ms only after a close code a drop or a navigation produces (see
 		 * `grace`). Pass it the whole close context.
 		 */
-		close(ws: any, ctx: { platform: Platform; code?: number; leave?: boolean; recovery?: boolean }): Promise<void>;
+		close(ws: WebSocket<any>, ctx: { platform: Platform; code?: number; leave?: boolean; recovery?: boolean }): Promise<void>;
 	};
 }
 

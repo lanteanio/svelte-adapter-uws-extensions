@@ -1,4 +1,4 @@
-import type { Platform, SubscribeContext } from 'svelte-adapter-uws';
+import type { Platform, SubscribeContext, WebSocket } from 'svelte-adapter-uws';
 import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
@@ -186,10 +186,10 @@ export interface ShardedBus {
 	 * adapter documents.
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: SubscribeContext): Promise<void>;
-		subscribeBatch(ws: any, topics: string[], ctx: SubscribeContext): Promise<void>;
-		unsubscribe(ws: any, topic: string, ctx: SubscribeContext): Promise<void>;
-		close(ws: any, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: SubscribeContext): Promise<void>;
+		subscribeBatch(ws: WebSocket<any>, topics: string[], ctx: SubscribeContext): Promise<void>;
+		unsubscribe(ws: WebSocket<any>, topic: string, ctx: SubscribeContext): Promise<void>;
+		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 }
 

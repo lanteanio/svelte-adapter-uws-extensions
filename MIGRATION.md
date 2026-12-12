@@ -981,6 +981,10 @@ versions/checksums. Await this gate before serving traffic.
 
 ## 3. Fails on a call that used to succeed
 
+### WebSocket arguments
+
+TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.
+
 ### Presence selection must return an object
 
 **Symptom.** `presence.join()` throws `TypeError` when `select` returns

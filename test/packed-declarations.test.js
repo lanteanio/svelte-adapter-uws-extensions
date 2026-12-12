@@ -82,6 +82,7 @@ try {
 		writeFileSync(join(work, 'consumer.ts'), `
 import { createDistributedSession, type DistributedSessionOptions } from 'svelte-adapter-uws-extensions/redis/session';
 import type { RedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createGroup } from 'svelte-adapter-uws-extensions/redis/groups';
 import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';
 import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
@@ -94,7 +95,7 @@ import { createAggregateGenerationStore, type PgAggregateGenerationStore } from 
 import { createAggregateGenerationStore as createRedisGenerations, type RedisAggregateGenerationStore } from 'svelte-adapter-uws-extensions/redis/aggregate-generations';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import { mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';
 import { createMetrics, wireBreakerMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import { createCircuitBreaker, type CircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
@@ -174,12 +175,29 @@ createCursor(redis, { binary: true, dictionary: false });
 createCursor(redis, { binary: 'json' });
 // @ts-expect-error The dictionary wire switch must be boolean.
 createCursor(redis, { dictionary: 1 });
-cursor.viewport({}, 'room', { x: 0, y: 0, w: 100, h: 100 });
-cursor.viewport({}, 'room', { x: 0, y: 0, w: 100, h: 100, zoom: 2 });
-const rect: { x: number; y: number; w: number; h: number; zoom: number } | null = cursor.viewportFor({}, 'room');
+cursor.viewport(socket, 'room', { x: 0, y: 0, w: 100, h: 100 });
+cursor.viewport(socket, 'room', { x: 0, y: 0, w: 100, h: 100, zoom: 2 });
+const rect: { x: number; y: number; w: number; h: number; zoom: number } | null = cursor.viewportFor(socket, 'room');
+declare const liveSocket: WebSocket<{ id: string }>;
+const mockSocket: WebSocket<{ id: string }> = socket;
+const presence = createPresence(redis);
+const group = createGroup(redis, 'room');
+for (const ws of [socket, liveSocket]) {
+  presence.join(ws, 'room', nativePlatform);
+  cursor.update(ws, 'room', { x: 1, y: 1 }, nativePlatform);
+  group.join(ws, nativePlatform);
+}
+// @ts-expect-error Socket user data cannot establish presence.
+presence.join(liveSocket.getUserData(), 'room', nativePlatform);
+// @ts-expect-error The platform cannot act as a cursor socket.
+cursor.update(nativePlatform, 'room', { x: 1, y: 1 }, nativePlatform);
+// @ts-expect-error A group needs a socket, including in tests.
+group.join(socket.getUserData(), platform);
+// @ts-expect-error Viewports require a socket.
+cursor.viewport({}, 'room', { x: 0, y: 0, w: 1, h: 1 });
 const cursorStats: number[] = [cursor.stats().viewportsReported, cursor.stats().perSubscriberFlushes, cursor.stats().bpSkips, cursor.stats().culledEntriesDropped];
 // @ts-expect-error Viewport width must be numeric.
-cursor.viewport({}, 'room', { x: 0, y: 0, w: '100', h: 100 });
+cursor.viewport(socket, 'room', { x: 0, y: 0, w: '100', h: 100 });
 // @ts-expect-error Backpressure enablement must be boolean.
 createCursor(redis, { backpressure: { enabled: 'true' } });
 interface SessionData { userId: string; count: number }

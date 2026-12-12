@@ -607,7 +607,27 @@ describe('mockPlatform and the adapter test platform contract', () => {
 	});
 });
 
-describe('mockWs after close()', () => {
+describe('mockWs', () => {
+	it('supports binary topic arguments and native socket methods without a network', () => {
+		const ws = mockWs();
+		const room = Buffer.from('room');
+		expect(ws.subscribe(room)).toBe(true);
+		expect(ws.isSubscribed('room')).toBe(true);
+		expect(ws.getTopics()).toEqual(['room']);
+		expect(ws.unsubscribe(Uint8Array.from(room).buffer)).toBe(true);
+		expect(ws.ping()).toBe(1);
+		expect(ws.sendFirstFragment('a')).toBe(1);
+		expect(ws.sendFragment('b')).toBe(1);
+		expect(ws.sendLastFragment('c')).toBe(1);
+		expect(ws.publish('room', 'data')).toBe(false);
+		expect([...new Uint8Array(ws.getRemoteAddress())]).toEqual([127, 0, 0, 1]);
+		expect(new TextDecoder().decode(ws.getRemoteAddressAsText())).toBe('127.0.0.1');
+		expect(ws.getRemotePort()).toBe(0);
+		ws.end(1000);
+		expect(ws._closed).toBe(true);
+		expect(() => ws.send('after end')).toThrow('Invalid access');
+	});
+
 	it('throws the uWS closed-socket error on every socket member while keeping getUserData()', () => {
 		const ws = mockWs({ userId: 'u1' });
 		ws.subscribe('room');
@@ -618,6 +638,10 @@ describe('mockWs after close()', () => {
 		expect(() => ws.isSubscribed('room')).toThrow(CLOSED);
 		expect(() => ws.getTopics()).toThrow(CLOSED);
 		expect(() => ws.send('hi')).toThrow(CLOSED);
+		for (const method of [
+			'end', 'ping', 'publish', 'sendFirstFragment', 'sendFragment', 'sendLastFragment',
+			'getRemoteAddress', 'getRemoteAddressAsText', 'getRemotePort'
+		]) expect(() => ws[method]()).toThrow(CLOSED);
 		expect(() => ws.cork(() => {})).toThrow(CLOSED);
 		expect(() => ws.getBufferedAmount()).toThrow(CLOSED);
 		expect(ws.getUserData()).toMatchObject({ userId: 'u1' });

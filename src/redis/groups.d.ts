@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -25,11 +25,11 @@ export interface RedisGroupOptions {
 	 * Return `false` to reject, a role to override the requested role, or
 	 * `undefined` to accept it unchanged. Throwing also fails closed.
 	 */
-	onJoin?: (ws: any, role: GroupRole) => GroupRole | false | void;
+	onJoin?: (ws: WebSocket<any>, role: GroupRole) => GroupRole | false | void;
 	/** Called after a member leaves. */
-	onLeave?: (ws: any, role: GroupRole) => void;
+	onLeave?: (ws: WebSocket<any>, role: GroupRole) => void;
 	/** Called when a join is rejected because the group is full. */
-	onFull?: (ws: any, role: GroupRole) => void;
+	onFull?: (ws: WebSocket<any>, role: GroupRole) => void;
 	/** Called when the group is closed. */
 	onClose?: () => void;
 	/** Prometheus metrics registry. */
@@ -59,10 +59,10 @@ export interface RedisGroup {
 	setMeta(meta: Record<string, any>): Promise<void>;
 
 	/** Add a member. Returns true on success, false if full or closed. */
-	join(ws: any, platform: Platform, role?: GroupRole): Promise<boolean>;
+	join(ws: WebSocket<any>, platform: Platform, role?: GroupRole): Promise<boolean>;
 
 	/** Remove a member. */
-	leave(ws: any, platform: Platform): Promise<void>;
+	leave(ws: WebSocket<any>, platform: Platform): Promise<void>;
 
 	/**
 	 * Broadcast to all members, or filter by role.
@@ -76,16 +76,16 @@ export interface RedisGroup {
 	publish(platform: Platform, event: string, data?: any, role?: GroupRole): Promise<void>;
 
 	/** Send to a single member (validates membership). */
-	send(platform: Platform, ws: any, event: string, data?: any): void;
+	send(platform: Platform, ws: WebSocket<any>, event: string, data?: any): void;
 
 	/** List members on this instance. */
-	localMembers(): Array<{ ws: any; role: GroupRole }>;
+	localMembers(): Array<{ ws: WebSocket<any>; role: GroupRole }>;
 
 	/** Total member count across all instances. */
 	count(): Promise<number>;
 
 	/** Check if a ws is a member on this instance. */
-	has(ws: any): boolean;
+	has(ws: WebSocket<any>): boolean;
 
 	/** Dissolve the group, notify all members, clean up. */
 	close(platform: Platform): Promise<void>;
@@ -116,9 +116,9 @@ export interface RedisGroup {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<false | void>;
-		unsubscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<void>;
-		close(ws: any, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<false | void>;
+		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
+		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 }
 

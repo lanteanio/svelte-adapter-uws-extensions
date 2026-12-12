@@ -12,7 +12,7 @@
 
 import type { RedisClient } from '../redis/index.js';
 import type { PgClient } from '../postgres/index.js';
-import type { Platform, TopicPublishRate } from 'svelte-adapter-uws';
+import type { Platform, TopicPublishRate, WebSocket } from 'svelte-adapter-uws';
 
 export {
 	esc,
@@ -76,7 +76,7 @@ interface MockPlatformState {
 	/** Batched publishes with their call-level compression option. */
 	publishedBatches: Array<{ messages: Array<{ topic: string; event: string; data?: any; coalesceKey?: string; options?: any }>; options?: { compress?: boolean } }>;
 	/** All `send()` calls recorded as `{ ws, topic, event, data, options }`. */
-	sent: Array<{ ws: any; topic: string; event: string; data: any; options?: any }>;
+	sent: Array<{ ws: WebSocket<any>; topic: string; event: string; data: any; options?: any }>;
 	/** All `relayCoalesced()` calls recorded as `{ topic, event, data, coalesceKey }`, the key as the string the relay carries (`''` when none). Each returns `false`: no sibling is simulated. */
 	relayedCoalesced: Array<{ topic: string; event: string; data?: unknown; coalesceKey: string }>;
 	/** The installed `authorizeDelivery()` policy as `{ callback, options }`, or `null`. A second install throws, as on the adapter; `reset()` clears it. The mock delivers nothing, so it never calls the policy. */
@@ -84,9 +84,9 @@ interface MockPlatformState {
 	/** A UUID, distinct per mock. Writable, so a test can give two mocks one process id, as sibling workers share one. */
 	processId: string;
 	/** All `subscribe()` calls recorded as `{ ws, topic }`. Resolves `null` (allow) on valid topics, `'INVALID_TOPIC'` or `'RATE_LIMITED'` when refused. */
-	subscribed: Array<{ ws: any; topic: string }>;
+	subscribed: Array<{ ws: WebSocket<any>; topic: string }>;
 	/** All `unsubscribe()` calls recorded as `{ ws, topic }`. Returns `true` when the socket held the topic and `false` otherwise. */
-	unsubscribed: Array<{ ws: any; topic: string }>;
+	unsubscribed: Array<{ ws: WebSocket<any>; topic: string }>;
 	/** All `checkSubscribe()` calls recorded as `{ ws, topic, options }`. Resolves `null` (allow) by default. */
 	/**
 	 * Every `checkSubscribe` call, including the third argument. `options`
@@ -94,7 +94,7 @@ interface MockPlatformState {
 	 * this connection SEE this topic) from a grant-establishing one; a mock
 	 * that dropped it made that distinction untestable.
 	 */
-	checkedSubscribe: Array<{ ws: any; topic: string; options?: { requireGrant?: boolean } }>;
+	checkedSubscribe: Array<{ ws: WebSocket<any>; topic: string; options?: { requireGrant?: boolean } }>;
 	/** Verdict `checkSubscribe` returns: `null` allows, a string denies. */
 	checkSubscribeDenial: string | null;
 	connections: number;
@@ -136,15 +136,15 @@ interface MockPlatformState {
 	 */
 	protection: 'normal' | 'elevated' | 'siege';
 	publish(topic: string, event: string, data?: any, options?: any): boolean;
-	send(ws: any, topic: string, event: string, data?: any, options?: any): number;
+	send(ws: WebSocket<any>, topic: string, event: string, data?: any, options?: any): number;
 	batch(messages: Array<{ topic: string; event: string; data?: any; options?: any }>): boolean[];
 	publishBatched(messages: Array<{ topic: string; event: string; data?: any; coalesceKey?: string; options?: any }>, options?: { compress?: boolean }): void;
 	subscribers(topic: string): number;
-	subscribe(ws: any, topic: string): Promise<string | null>;
-	unsubscribe(ws: any, topic: string): boolean;
-	checkSubscribe(ws: any, topic: string, options?: { requireGrant?: boolean }): Promise<string | null>;
+	subscribe(ws: WebSocket<any>, topic: string): Promise<string | null>;
+	unsubscribe(ws: WebSocket<any>, topic: string): boolean;
+	checkSubscribe(ws: WebSocket<any>, topic: string, options?: { requireGrant?: boolean }): Promise<string | null>;
 	/** Always returns 0 in the mock. Tests requiring backpressure simulation can override. */
-	bufferedAmount(ws: any): number;
+	bufferedAmount(ws: WebSocket<any>): number;
 	/** Register a publish-rate listener. Returns an unsubscribe function. Drive callbacks via `_emitPublishRate(events)`. */
 	onPublishRate: Platform['onPublishRate'];
 	/** Test-only: invoke every registered publish-rate listener. Omitted deliveriesPerSec defaults to zero. */
@@ -185,15 +185,8 @@ export const PLATFORM_KEYS: ReadonlyArray<string>;
 
 // - Mock WebSocket -----------------------------------------------------------
 
-export interface MockWs<T extends Record<string, any> = Record<string, any>> {
-	getUserData(): T;
-	subscribe(topic: string): boolean;
-	unsubscribe(topic: string): boolean;
-	isSubscribed(topic: string): boolean;
-	getTopics(): string[];
-	send(data: string | ArrayBuffer | ArrayBufferView, isBinary?: boolean, compress?: boolean): number;
+export interface MockWs<T extends Record<string, any> = Record<string, any>> extends WebSocket<T> {
 	cork(callback: () => void): this;
-	getBufferedAmount(): number;
 	/** Simulate socket close. After this, native socket operations throw. The user data remains available. */
 	close(): void;
 	/** Whether close() has been called. */
@@ -203,7 +196,9 @@ export interface MockWs<T extends Record<string, any> = Record<string, any>> {
 }
 
 /**
- * Create an in-memory WebSocket mock. Throws after close(), matching uWS behavior.
+ * Create an in-memory WebSocket mock. Native operations throw after close() or end().
+ * Sends and pings succeed. The socket has no peers (publish returns false)
+ * and reports the loopback address 127.0.0.1 and port 0.
  */
 export function mockWs<T extends Record<string, any> = Record<string, any>>(userData?: T): MockWs<T>;
 

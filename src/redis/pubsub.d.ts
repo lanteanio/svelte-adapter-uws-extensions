@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { PlatformContract } from 'svelte-adapter-uws/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
@@ -149,7 +149,7 @@ export interface PubSubBus {
 	 * describes.
 	 */
 	hooks: {
-		open(ws: any, ctx: { platform: Platform }): Promise<void>;
+		open(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 }
 

@@ -4871,7 +4871,7 @@ describe('rate limiting', () => {
 |---|---|---|
 | `mockRedisClient(prefix?)` | `createRedisClient()` | Strings, hashes, sorted sets, pub/sub, pipelines, scan, Lua and Redis Functions with `fengari@0.1.5` |
 | `mockPlatform({ sockets }?)` | Platform API | Seed live mock sockets so `sendTo()` and plugin-installed subscriptions follow the adapter's membership rules. Records publishes and sends and refuses names and values the adapter cannot serialize. |
-| `mockWs(userData?)` | uWS WebSocket | `subscribe()`, `unsubscribe()`, `isSubscribed()`, `getTopics()`, `send()`, `cork()`, `getUserData()`, `getBufferedAmount()`, `close()` |
+| `mockWs(userData?)` | uWS WebSocket | Tracks subscriptions. Sends, fragments and pings report success. No other peers receive `publish()`, which returns false. The remote address is 127.0.0.1 with port 0. Both `end()` and `close()` close the socket. |
 | `mockPgClient()` | `createPgClient()` | SQL parsing for replay buffer operations, sequence counters |
 
 The circuit breaker (`createCircuitBreaker()`) is pure logic with no I/O - use it directly in tests, no mock needed.

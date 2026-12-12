@@ -1,3 +1,5 @@
+import type { WebSocket } from 'svelte-adapter-uws';
+
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -73,7 +75,7 @@ export interface RedisRateLimitOptions {
 	 * kept apart from the strings `'undefined'` and `'null'`. An object, function or symbol
 	 * result makes `consume()` and `peek()` reject; join the parts into one string yourself.
 	 */
-	keyBy?: 'ip' | 'connection' | ((ws: any) => RateLimitKey);
+	keyBy?: 'ip' | 'connection' | ((ws: WebSocket<any>) => RateLimitKey);
 	/**
 	 * Optional per-connection tenant resolver. When set, the bucket key is scoped by
 	 * the returned tenant id using the version-2 JSON tuple `[tenantId, key]`, with
@@ -84,7 +86,7 @@ export interface RedisRateLimitOptions {
 	 * without NUL. When omitted, reads the adapter's frozen connection attribution;
 	 * an unattributed connection stays in the unscoped principal key space.
 	 */
-	tenant?: (ws: any) => string | null | undefined;
+	tenant?: (ws: WebSocket<any>) => string | null | undefined;
 	/**
 	 * Per-principal allowance by default, matching the adapter's limiter. 'tenant'
 	 * shares one allowance across all principals of a tenant; consume/peek require
@@ -164,7 +166,7 @@ export interface RateLimitEmergency {
 
 export interface RedisRateLimiter {
 	/** Attempt to consume tokens. */
-	consume(ws: any, cost?: number): Promise<ConsumeResult>;
+	consume(ws: WebSocket<any>, cost?: number): Promise<ConsumeResult>;
 	/**
 	 * Read-only: the verdict a `consume(ws, cost)` WOULD return right now,
 	 * without spending, initializing the bucket, or moving
@@ -172,7 +174,7 @@ export interface RedisRateLimiter {
 	 * on failure" gate - peek to admit every request, then `consume` to charge a
 	 * point only when the request fails.
 	 */
-	peek(ws: any, cost?: number): Promise<ConsumeResult>;
+	peek(ws: WebSocket<any>, cost?: number): Promise<ConsumeResult>;
 	/**
 	 * Clear the bucket for a key (optionally scoped to a tenant). Pass `null` to address
 	 * the shared no-key bucket; outside `budget: 'tenant'`, `undefined` rejects with a
@@ -252,7 +254,7 @@ export interface CompositeDimension {
 	 * makes `consume()` and `peek()` reject; join the parts into one string
 	 * yourself.
 	 */
-	keyBy: 'ip' | 'connection' | ((ws: any) => RateLimitKey);
+	keyBy: 'ip' | 'connection' | ((ws: WebSocket<any>) => RateLimitKey);
 }
 
 export interface CompositeConsumeResult {
@@ -278,7 +280,7 @@ export interface CompositeRateLimitOptions {
 	 * Return null, undefined or an empty string for an unscoped connection;
 	 * any other value must be a string without NUL or braces.
 	 */
-	tenant?: (ws: any) => string | null | undefined;
+	tenant?: (ws: WebSocket<any>) => string | null | undefined;
 	/**
 	 * Opt-in degraded mode: when the store is unreachable, decide on
 	 * in-process buckets mirroring each dimension's own budget with the same
@@ -295,14 +297,14 @@ export interface CompositeRateLimitOptions {
 
 export interface CompositeRateLimiter {
 	/** Consult every dimension atomically; consume from all or none. */
-	consume(ws: any, cost?: number): Promise<CompositeConsumeResult>;
+	consume(ws: WebSocket<any>, cost?: number): Promise<CompositeConsumeResult>;
 	/**
 	 * Read-only multi-dimension check: the verdict a `consume(ws, cost)` WOULD
 	 * return without writing to any dimension bucket and without moving any
 	 * counter. Same result shape as `consume`; the tripped dimension is reported
 	 * without consuming.
 	 */
-	peek(ws: any, cost?: number): Promise<CompositeConsumeResult>;
+	peek(ws: WebSocket<any>, cost?: number): Promise<CompositeConsumeResult>;
 	/**
 	 * Clear one dimension bucket. Pass `null` to address the dimension's shared no-key
 	 * bucket; `undefined` rejects with a `TypeError` and objects, functions or symbols

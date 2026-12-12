@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -12,7 +12,7 @@ export interface RegistryOptions {
 	 * `undefined` for anonymous connections; the registry skips them.
 	 * User ids are global: `tenantId` does not partition this registry.
 	 */
-	identify(ws: any): string | null | undefined;
+	identify(ws: WebSocket<any>): string | null | undefined;
 
 	/** Mutually exclusive with `identify`; see `QualifiedRegistryOptions`. */
 	identifyIdentity?: never;
@@ -28,7 +28,7 @@ export interface RegistryOptions {
 	 * keys are written, the heartbeat does no extra work, and the userId
 	 * path is byte-identical to a registry that never knew about sessions.
 	 */
-	sessionIdentify?(ws: any): string | null | undefined;
+	sessionIdentify?(ws: WebSocket<any>): string | null | undefined;
 
 	/**
 	 * Extract per-user attributes captured at registration time. Used by
@@ -44,7 +44,7 @@ export interface RegistryOptions {
 	 * `send`, and `sendCoalesced` can omit it; the events channel and
 	 * secondary index are skipped when no `attributes` is provided.
 	 */
-	attributes?(ws: any): Record<string, string | number | boolean> | null | undefined;
+	attributes?(ws: WebSocket<any>): Record<string, string | number | boolean> | null | undefined;
 
 	/**
 	 * Prefix prepended to all registry keys and channels. Stacks with
@@ -101,7 +101,7 @@ export interface RegistryOptions {
  */
 export type QualifiedRegistryOptions = Omit<RegistryOptions, 'identify' | 'identifyIdentity'> & {
 	identify?: never;
-	identifyIdentity(ws: any): ForgetIdentity | null | undefined;
+	identifyIdentity(ws: WebSocket<any>): ForgetIdentity | null | undefined;
 };
 
 /**
@@ -328,8 +328,8 @@ export interface ConnectionRegistry<Target = string> {
 	size(): number;
 
 	hooks: {
-		open(ws: any, ctx: { platform: Platform }): Promise<void>;
-		close(ws: any, ctx: { platform: Platform }): Promise<void>;
+		open(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
+		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 
 	/**

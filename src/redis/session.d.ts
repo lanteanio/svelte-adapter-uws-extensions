@@ -1,4 +1,4 @@
-import type { UpgradeContext, CloseContext } from 'svelte-adapter-uws';
+import type { UpgradeContext, CloseContext, WebSocket } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -13,7 +13,7 @@ export type { ForgetIdentity };
  */
 export interface SessionWsHooks {
 	upgrade?(ctx: UpgradeContext): unknown;
-	close?(ws: any, ctx: CloseContext): void | Promise<void>;
+	close?(ws: WebSocket<any>, ctx: CloseContext): void | Promise<void>;
 }
 
 export interface DistributedSessionOptions<T = unknown> {
@@ -286,7 +286,7 @@ export interface DistributedSession<T = unknown> {
 	 */
 	withHooks(userHooks?: SessionWsHooks): {
 		upgrade(ctx: UpgradeContext): Promise<unknown>;
-		close(ws: any, ctx: CloseContext): Promise<void>;
+		close(ws: WebSocket<any>, ctx: CloseContext): Promise<void>;
 	};
 
 	/**
@@ -294,7 +294,7 @@ export interface DistributedSession<T = unknown> {
 	 * `null` for an anonymous connection (no/unknown token) or a closed socket.
 	 * Mutate the returned object in place; it is persisted once, on disconnect.
 	 */
-	of(ws: any): T | null;
+	of(ws: WebSocket<any>): T | null;
 }
 
 /**

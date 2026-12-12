@@ -18,13 +18,29 @@ export function mockWs(userData = {}) {
 	function assertOpen() {
 		if (closed) throw new Error('Invalid access of closed uWS.WebSocket/SSLWebSocket.');
 	}
+	function topicName(topic) {
+		if (typeof topic === 'string') return topic;
+		if (ArrayBuffer.isView(topic)) return Buffer.from(topic.buffer, topic.byteOffset, topic.byteLength).toString();
+		return Buffer.from(topic).toString();
+	}
+	function sent() { assertOpen(); return 1; }
 	return {
 		getUserData: () => userData,
-		subscribe: (topic) => { assertOpen(); topics.add(topic); return true; },
-		unsubscribe: (topic) => { assertOpen(); return topics.delete(topic); },
-		isSubscribed: (topic) => { assertOpen(); return topics.has(topic); },
+		subscribe: (topic) => { assertOpen(); topics.add(topicName(topic)); return true; },
+		unsubscribe: (topic) => { assertOpen(); return topics.delete(topicName(topic)); },
+		isSubscribed: (topic) => { assertOpen(); return topics.has(topicName(topic)); },
 		getTopics: () => { assertOpen(); return [...topics]; },
-		send: () => { assertOpen(); return 1; },
+		send: sent,
+		ping: sent,
+		sendFirstFragment: sent,
+		sendFragment: sent,
+		sendLastFragment: sent,
+		// No network and no other subscribers in this isolated socket.
+		publish: () => { assertOpen(); return false; },
+		getRemoteAddress: () => { assertOpen(); return Uint8Array.of(127, 0, 0, 1).buffer; },
+		getRemoteAddressAsText: () => { assertOpen(); return new TextEncoder().encode('127.0.0.1').buffer; },
+		getRemotePort: () => { assertOpen(); return 0; },
+		end: () => { assertOpen(); closed = true; },
 		cork(callback) { assertOpen(); callback(); return this; },
 		getBufferedAmount: () => { assertOpen(); return 0; },
 		close: () => { closed = true; },

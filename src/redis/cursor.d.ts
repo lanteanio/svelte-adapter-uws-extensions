@@ -1,4 +1,4 @@
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -231,7 +231,7 @@ export interface RedisCursorTracker {
 	 *   and nothing else refused it.
 	 *   Subscription refusal sends no snapshot and allocates no cursor identity.
 	 */
-	attach(ws: any, topic: string, platform: Platform): Promise<void>;
+	attach(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
 	/**
 	 * Stop this connection from receiving cursor updates for `topic`, and end
@@ -242,7 +242,7 @@ export interface RedisCursorTracker {
 	 * leaves a room. May be called while attach awaits authorization. Omitting
 	 * the platform still withdraws the tracked subscription.
 	 */
-	detach(ws: any, topic: string, platform?: Platform): void;
+	detach(ws: WebSocket<any>, topic: string, platform?: Platform): void;
 
 	/**
 	 * Broadcast a cursor position update. Throttled per user per topic.
@@ -255,13 +255,13 @@ export interface RedisCursorTracker {
 	 *   characters. Thrown after the data checks and before any state, timer or
 	 *   subscription is created.
 	 */
-	update(ws: any, topic: string, data: any, platform: Platform): void;
+	update(ws: WebSocket<any>, topic: string, data: any, platform: Platform): void;
 
 	/**
 	 * Remove a connection's cursor state from a specific topic, or all topics if omitted.
 	 * Call this from your `close` hook.
 	 */
-	remove(ws: any, platform: Platform, topic?: string): Promise<void>;
+	remove(ws: WebSocket<any>, platform: Platform, topic?: string): Promise<void>;
 
 	/**
 	 * Right-to-erasure: remove a user's cursors from every topic across the
@@ -285,7 +285,7 @@ export interface RedisCursorTracker {
 	 * Folded into `attach` for typical use; exposed for advanced callers
 	 * that want to resend a snapshot without re-subscribing.
 	 */
-	snapshot(ws: any, topic: string, platform: Platform): Promise<void>;
+	snapshot(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
 	/**
 	 * Get current cursor positions for a topic across all instances.
@@ -299,9 +299,9 @@ export interface RedisCursorTracker {
 	 * oldest. Unsubscribing from the room or its cursor tap releases the rect
 	 * immediately. Detach and socket close also release the corresponding rects.
 	 */
-	viewport(ws: any, topic: string, rect: { x: number; y: number; w: number; h: number; zoom?: number }): void;
+	viewport(ws: WebSocket<any>, topic: string, rect: { x: number; y: number; w: number; h: number; zoom?: number }): void;
 	/** Last reported viewport, or null if this subscriber has not reported one. */
-	viewportFor(ws: any, topic: string): { x: number; y: number; w: number; h: number; zoom: number } | null;
+	viewportFor(ws: WebSocket<any>, topic: string): { x: number; y: number; w: number; h: number; zoom: number } | null;
 
 	/** Clear all cursor state (local and Redis). */
 	clear(): Promise<void>;
@@ -375,9 +375,9 @@ export interface RedisCursorTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: any, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
-		message(ws: any, ctx: { data: any; platform: Platform }): void;
-		close(ws: any, ctx: { platform: Platform }): Promise<void>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
+		message(ws: WebSocket<any>, ctx: { data: any; platform: Platform }): void;
+		close(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
 	};
 }
 

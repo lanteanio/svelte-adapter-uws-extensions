@@ -1,7 +1,7 @@
 import type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
 export type { ReplayPublishOutcome } from 'svelte-adapter-uws/plugins/replay';
 import type { PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
-import type { Platform } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from 'svelte-adapter-uws';
 import type { PgClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
@@ -152,7 +152,7 @@ export interface ReplayGap {
  * falls back to its conservative pre-window floor for that topic.
  */
 export type ResumeHook = (
-	ws: any,
+	ws: WebSocket<any>,
 	ctx: {
 		lastSeenSeqs?: Record<string, number>;
 		lastSeenEpochs?: Record<string, number>;
@@ -244,7 +244,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 *
 	 * @param reqId - Optional correlation ID for disambiguating concurrent replays.
 	 */
-	replay(ws: any, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number, epoch?: number | null): Promise<number | undefined>;
+	replay(ws: WebSocket<any>, topic: string, sinceSeq: number, platform: Platform, reqId?: string | number, epoch?: number | null): Promise<number | undefined>;
 
 	/** Clear all replay data. */
 	clear(): Promise<void>;
