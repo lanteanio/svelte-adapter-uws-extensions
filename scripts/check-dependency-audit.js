@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './is-main.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -86,7 +87,7 @@ function main() {
 	console.log('dependency audit: no reported vulnerabilities; full raw report: source/dependency-audit.json');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try { main(); }
 	catch (error) {
 		console.error(error.message);

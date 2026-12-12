@@ -1,7 +1,8 @@
+import { isMain } from './is-main.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { types } from 'pg';
 import { trackedSubscribe } from 'svelte-adapter-uws/subscriptions';
@@ -313,5 +314,5 @@ async function main() {
 	writeFileSync(output, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
 	console.log('PostgreSQL plans: ' + report.plans.length + ' statements; evidence saved to ' + output);
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+if (isMain(import.meta))
 	main().catch(() => { console.error('PostgreSQL plan collection failed; verify the isolated database configuration and collection limits.'); process.exitCode = 1; });

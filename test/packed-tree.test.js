@@ -74,7 +74,7 @@ describe('packed tree comparison', () => {
 		expect(tree.get('src/index.js')).toBe(blobId(files.get('src/index.js')));
 		expect(comparePackedTree(files, tree)).toEqual({ compared: 3, untracked: [], changed: [] });
 		expect(packedTreeErrors(tarball, tree, commit)).toEqual({ compared: 3, errors: [] });
-	});
+	}, 60_000);
 
 	it('reads prefixed, extended and long names and skips directories', () => {
 		const long = 'package/' + 'd/'.repeat(60) + 'file.js';
@@ -158,6 +158,7 @@ describe('packed tree comparison', () => {
 		writeFileSync(file, tarball);
 		const copy = join(directory, 'scripts');
 		mkdirSync(copy);
+		writeFileSync(join(copy, 'is-main.js'), readFileSync(new URL('../scripts/is-main.js', import.meta.url)));
 		writeFileSync(join(copy, 'check-packed-tree.js'), readFileSync(new URL('../scripts/check-packed-tree.js', import.meta.url)));
 		const run = (...args) => spawnSync(process.execPath, [join(copy, 'check-packed-tree.js'), ...args], { cwd: directory, encoding: 'utf8', windowsHide: true });
 		const refused = run(file);

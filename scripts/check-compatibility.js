@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,7 +51,7 @@ export function installedCompatibility() {
 	throw new Error('Cannot locate the installed adapter compatibility manifest');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 	const { adapter, current } = installedCompatibility();
 	validateCompatibility(pkg, adapter, current);

@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -258,7 +259,7 @@ export function validateErrorRegistry(entries) {
 	return errors;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	const scan = scanEmittedEvents();
 	const errors = [
 		...validateErrorRegistry(EXTENSIONS_ERROR_REGISTRY),

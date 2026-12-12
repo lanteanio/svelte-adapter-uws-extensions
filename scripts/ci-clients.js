@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +42,6 @@ function main() {
 		if (readFileSync(lockUrl, 'utf8') !== originalLock) throw new Error('The CI client profile changed package-lock.json');
 	}
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

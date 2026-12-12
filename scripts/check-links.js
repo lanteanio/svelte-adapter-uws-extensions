@@ -4,6 +4,7 @@
  * External URLs are checked
  * separately by the scheduled check-external-links.js command.
  */
+import { isMain } from './is-main.js';
 import { readFileSync, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, resolve, join, posix, relative as pathRelative, sep, isAbsolute } from 'node:path';
@@ -614,6 +615,6 @@ function main() {
 }
 
 // Importable for its own test suite; only the CLI invocation reads the docs.
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	main();
 }

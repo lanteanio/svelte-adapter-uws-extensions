@@ -1,4 +1,4 @@
-import { pathToFileURL } from 'node:url';
+import { isMain } from './is-main.js';
 import { createPgClient } from '../src/postgres/index.js';
 
 export const MIN_POSTGRES_VERSION = 160000;
@@ -31,6 +31,6 @@ async function main() {
 		await client.end();
 	}
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta)) {
 	main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

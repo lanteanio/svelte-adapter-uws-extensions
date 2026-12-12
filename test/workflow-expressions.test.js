@@ -88,6 +88,7 @@ describe('workflow expressions in run scripts', () => {
 		try {
 			mkdirSync(join(fixture, 'scripts'));
 			mkdirSync(join(fixture, '.github', 'workflows'), { recursive: true });
+			copyFileSync(new URL('../scripts/is-main.js', import.meta.url), join(fixture, 'scripts', 'is-main.js'));
 			copyFileSync(new URL('../scripts/check-workflow-expressions.js', import.meta.url), join(fixture, 'scripts', 'check-workflow-expressions.js'));
 			symlinkSync(join(root, 'node_modules'), join(fixture, 'node_modules'), 'junction');
 			const run = () => spawnSync(process.execPath, [join(fixture, 'scripts', 'check-workflow-expressions.js')], { cwd: fixture, encoding: 'utf8', timeout: 15000, windowsHide: true });

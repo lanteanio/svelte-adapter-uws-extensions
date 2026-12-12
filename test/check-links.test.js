@@ -239,6 +239,7 @@ function linkFixture() {
 	put('CHANGELOG.md', '# History\n[Overview](README.md)\n');
 	put('docs/public-entries.md', '# Entries\n[Overview](../README.md)\n');
 	put('docs/guide.md', '# Guide\n[Overview](../README.md)\n');
+	put('scripts/is-main.js', readFileSync(join(root, 'scripts/is-main.js'), 'utf8'));
 	put('scripts/check-links.js', readFileSync(join(root, 'scripts/check-links.js'), 'utf8'));
 	return { put, git, run, cleanup: () => rmSync(work, { recursive: true, force: true }) };
 }

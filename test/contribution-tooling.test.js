@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { checkText, parseEditorConfig, propertiesFor } from '../scripts/check-formatting.js';
 import { exerciseSharedCursors } from '../scripts/smoke.js';
@@ -43,3 +46,22 @@ it('a missing Docker executable fails the default smoke without claiming real co
 	expect(result.stdout).not.toContain('PASS real Redis');
 	expect(result.stderr).toContain('docker info failed');
 });
+
+it('runs a linked CLI and propagates its failure even on the older Node entry check', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'extensions-entry-'));
+	const link = join(dir, 'scripts');
+	try {
+		symlinkSync(fileURLToPath(new URL('../scripts', import.meta.url)), link, process.platform === 'win32' ? 'junction' : 'dir');
+		try {
+			const entry = join(link, 'check-packed-tree.js');
+			const result = spawnSync(process.execPath, [entry], { encoding: 'utf8', windowsHide: true });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain('check-packed-tree failed');
+			const helper = new URL('../scripts/is-main.js', import.meta.url);
+			const target = new URL('../scripts/check-packed-tree.js', import.meta.url);
+			const probe = 'import { isMain } from ' + JSON.stringify(helper.href) + '; if (!isMain({ url: ' + JSON.stringify(target.href) + ' }) || isMain({ url: ' + JSON.stringify(helper.href) + ' })) process.exitCode = 1;';
+			const fallback = spawnSync(process.execPath, ['--input-type=module', '-e', probe, entry], { encoding: 'utf8', windowsHide: true });
+			expect(fallback.status, fallback.stderr).toBe(0);
+		} finally { unlinkSync(link); }
+	} finally { rmdirSync(dir); }
+}, 20000);

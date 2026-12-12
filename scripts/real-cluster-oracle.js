@@ -67,6 +67,7 @@
  *
  * @module scripts/real-cluster-oracle
  */
+import { isMain } from './is-main.js';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -749,9 +750,7 @@ async function main() {
 	return exitCode;
 }
 
-const invoked = process.argv[1] ? resolve(process.argv[1]) : '';
-const self = fileURLToPath(import.meta.url);
-if (process.platform === 'win32' ? invoked.toLowerCase() === self.toLowerCase() : invoked === self) {
+if (isMain(import.meta)) {
 	const code = await main();
 	// An interrupt exits on its own once the stack is gone and the result is
 	// written; never race it here.

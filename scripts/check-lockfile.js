@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,7 +29,7 @@ export function checkLockfile(directory, { npmCli = process.env.npm_execpath, ru
 	}
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try {
 		checkLockfile(root);
 		console.log('check-lockfile: isolated regeneration leaves package-lock.json unchanged');

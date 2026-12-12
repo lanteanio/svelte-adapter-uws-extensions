@@ -13,6 +13,7 @@
  *
  * @module scripts/check-workflow-expressions
  */
+import { isMain } from './is-main.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,7 +75,7 @@ export function checkWorkflows(directory = root) {
 	return { workflows: files.length, scripts, errors };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try {
 		const { workflows, scripts, errors } = checkWorkflows();
 		if (errors.length) throw new Error(errors.join('\n- '));

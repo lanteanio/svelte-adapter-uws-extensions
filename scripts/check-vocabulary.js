@@ -32,6 +32,7 @@
  *
  * @module scripts/check-vocabulary
  */
+import { isMain } from './is-main.js';
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { dirname, resolve, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -233,4 +234,4 @@ function main() {
 	console.log(`  OK - no borrowed vocabulary or planning references in the published surface.`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (isMain(import.meta)) main();

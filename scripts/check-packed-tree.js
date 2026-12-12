@@ -19,6 +19,7 @@
  *
  * @module scripts/check-packed-tree
  */
+import { isMain } from './is-main.js';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -236,7 +237,7 @@ function main(argv) {
 	console.log('check-packed-tree: ' + compared + ' packed files are the blobs of commit ' + commit);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try {
 		main(process.argv.slice(2));
 	} catch (error) {

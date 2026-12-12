@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,6 +154,6 @@ function main() {
 	}
 	console.log('check-ci-support: Node/client/service coverage and digest pins verified');
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

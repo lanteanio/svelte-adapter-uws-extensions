@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Compile live Markdown examples and run self-contained README modules from the packed package.
+import { isMain } from './is-main.js';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -736,8 +737,4 @@ function main() {
 	console.log('check-doc-code: checked ' + blocks.length + ' examples across ' + documents.length + ' documents');
 }
 
-const invoked = process.argv[1] ? resolve(process.argv[1]) : null;
-const current = fileURLToPath(import.meta.url);
-if (invoked !== null && (process.platform === 'win32'
-	? invoked.toLowerCase() === current.toLowerCase()
-	: invoked === current)) main();
+if (isMain(import.meta)) main();

@@ -34,6 +34,7 @@
  *
  * @module scripts/check-compose-ports
  */
+import { isMain } from './is-main.js';
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -383,7 +384,7 @@ function main(root) {
 	console.log(`check-compose-ports: ${files} Compose files, ${published} published ports, all on loopback`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	const rootArg = process.argv.indexOf('--root');
 	main(rootArg !== -1 && process.argv[rootArg + 1]
 		? resolve(process.argv[rootArg + 1])

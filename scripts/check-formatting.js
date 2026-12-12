@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import { tokenizer } from 'acorn';
 import { TextDecoder } from 'node:util';
 import { execFileSync } from 'node:child_process';
@@ -169,7 +170,7 @@ function main() {
 	console.log(`check-formatting: ${count} tracked files conform to .editorconfig`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	try {
 		main();
 	} catch (error) {

@@ -118,6 +118,7 @@ else throw new Error('unexpected command');
 		const scripts = join(directory, 'scripts');
 		mkdirSync(scripts);
 		const script = join(scripts, 'check-dependency-audit.js');
+		writeFileSync(join(scripts, 'is-main.js'), readFileSync(join(root, 'scripts/is-main.js')));
 		writeFileSync(script, readFileSync(join(root, 'scripts/check-dependency-audit.js')));
 		writeFileSync(join(directory, 'clean.json'), JSON.stringify(cleanReport));
 		const npm = join(directory, 'npm-cli.js');

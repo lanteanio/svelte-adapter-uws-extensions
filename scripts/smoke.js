@@ -1,3 +1,4 @@
+import { isMain } from './is-main.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -135,6 +136,6 @@ async function main() {
 		? 'smoke: all checks passed; clients and container closed'
 		: 'smoke: all checks passed; clients closed');
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	main().catch((error) => { console.error('smoke failed: ' + error.message); process.exitCode = 1; });
 }

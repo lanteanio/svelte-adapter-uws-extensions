@@ -60,6 +60,7 @@
 // The Redis stack is brought up and torn down through the integration
 // setups, so the isolation variables in CONTRIBUTING.md apply unchanged.
 
+import { isMain } from './is-main.js';
 import { fork } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -968,7 +969,7 @@ async function main() {
 }
 
 // Importing this module for its rules must not start anything.
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
 	main().catch((err) => {
 		console.error(`[leak-lane] ${err.stack || err.message}`);
 		finish(2);
