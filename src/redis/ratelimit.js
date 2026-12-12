@@ -355,7 +355,7 @@ const REFILL_MODES = {
  *   the key argument in that mode. Separate key spaces keep the budget modes isolated.
  * @property {boolean | { points?: number, interval?: number }} [localFloorOnStorageFailure=false] -
  *   Opt-in degraded mode for `consume()`: when Redis is unreachable (or the breaker is open),
- *   decide on an in-process token bucket with the same semantics instead of rejecting the
+ *   use an in-process rate limiter with the same semantics instead of rejecting the
  *   promise. `true` reuses the configured points/interval; the object form sets a tighter
  *   per-instance budget (e.g. `points / instanceCount` keeps the fleet-wide allowance
  *   roughly constant while degraded). Floor state is per process and per instance, so N

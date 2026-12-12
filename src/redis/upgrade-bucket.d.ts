@@ -50,7 +50,7 @@ export interface UpgradeBucket {
 
 /**
  * Create a Redis-backed per-IP upgrade-admission bucket. Reuses the application
- * rate limiter's atomic Lua token bucket; fails open through the breaker.
+ * rate limiter's atomic fixed-window script; fails open through the breaker.
  */
 export function createUpgradeBucket(client: RedisClient, options: UpgradeBucketOptions): UpgradeBucket;
 

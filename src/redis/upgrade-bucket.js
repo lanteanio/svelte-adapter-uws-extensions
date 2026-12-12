@@ -1,5 +1,5 @@
 /**
- * Per-IP upgrade-admission token bucket for svelte-adapter-uws.
+ * Per-IP fixed-window upgrade limit for svelte-adapter-uws.
  *
  * The adapter already ships an in-process per-IP sliding-window limiter on the
  * WebSocket upgrade path (the correct zero-config default, which stays). This
@@ -15,7 +15,7 @@
  * independent of any adapter `platform.protection` surface - the caller forwards
  * whatever live posture it has.
  *
- * The Redis variant is a thin caller of the same atomic Lua token bucket the
+ * The Redis variant is a thin caller of the same atomic fixed-window script the
  * application rate limiter ships (the shared `CONSUME_SCRIPT`), so there is no
  * new Lua and no new race surface. A Redis outage fails OPEN (admits)
  * through the shared circuit breaker, so a backend blip never locks out every
@@ -260,7 +260,7 @@ const validateLocalOptions = defineOptions({
 /**
  * Create a local (no-Redis) per-IP upgrade-admission bucket.
  *
- * A pure in-process token bucket with the same posture-keyed budgets, backed by a
+ * An in-process fixed-window counter with the same posture-keyed budgets, backed by a
  * `Map<ip, entry>` with a hard size cap (default 100000) and LRU eviction so the
  * map itself cannot become a memory-exhaustion vector under a spoofed-IP flood.
  * For deployments without Redis, or as the in-process floor beneath the Redis

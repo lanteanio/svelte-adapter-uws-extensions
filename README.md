@@ -31,7 +31,7 @@ before replacing an in-memory primitive.
 - **Distributed pub/sub** - `platform.publish()` reaches all instances, not just the local one
 - **Persistent replay buffers** - messages survive restarts, backed by Redis sorted sets or a Postgres table
 - **Cross-instance presence** - who's online across your entire fleet, with multi-tab dedup
-- **Distributed rate limiting** - token bucket enforced across all instances via atomic Lua script
+- **Distributed rate limiting** - fixed-window limits by default, with sliding-window and GCRA options. A single atomic Lua script enforces the selected limit across instances.
 - **Distributed broadcast groups** - named groups with membership and roles that span instances
 - **Shared cursor state** - ephemeral positions (cursors, selections, drawing strokes) visible across instances
 - **Database change notifications** - Postgres LISTEN/NOTIFY forwarded straight to WebSocket clients
@@ -1381,7 +1381,7 @@ export async function message(ws, { data, platform }) {
 | `blockDuration` | `0` | Auto-ban duration in ms (0 = no ban). For `maxBuckets`, `evictionSample` and `onEvict`, see [Redis rate limiter eviction options](docs/factory-options.md#redis-rate-limiter-eviction-options). |
 | `keyBy` / `tenant` / `budget` | `'ip'` / adapter attribution / `'principal'` | Principal key, optional tenant resolver, and allowance scope (`'principal'` or `'tenant'`). Tenant mode requires an id and ignores `keyBy`; [scope and administration](docs/tenancy.md#one-allowance-per-tenant). A `keyBy: 'connection'` bucket belongs to the process that owns the socket: no other instance, worker or limiter shares its allowance or ban, and `reset` / `ban` / `unban` do not address it. |
 | `refill` | `'window'` | Refill algorithm: `'window'` (fixed-window counter), `'sliding'` (sliding-window-counter), or `'gcra'` (leaky-bucket / GCRA). See [Refill modes](#refill-modes). |
-| `localFloorOnStorageFailure` | `false` | Degraded mode for `consume()`: decide on an in-process token bucket while Redis is unreachable (or the breaker is open) instead of rejecting the promise. `true` reuses `points`/`interval`; `{ points?, interval? }` sets a tighter per-instance budget. The floor mirrors the selected `refill` mode. |
+| `localFloorOnStorageFailure` | `false` | Degraded mode for `consume()`: use an in-process rate limiter while Redis is unreachable (or the breaker is open) instead of rejecting the promise. `true` reuses `points`/`interval`; `{ points?, interval? }` sets a tighter per-instance budget. The floor mirrors the selected `refill` mode. |
 
 > **Degraded verdicts.** Without the floor, a Redis outage rejects every `consume()` promise and the caller decides (usually fail-closed). With it, limits keep being enforced per instance with the same semantics (refill, `blockDuration` bans) - the worst case is N instances allowing N times the floor budget until the store recovers, which is why a tighter per-instance budget (`points / instanceCount`) is offered. Floor state never leaks back into Redis; admin ops (`reset` / `ban` / `unban` / `clear`) still reject while degraded. Floor-decided verdicts count in `ratelimit_storage_fallbacks_total` when a metrics registry is configured, and the first degraded verdict logs a one-shot warning.
 
@@ -4299,9 +4299,11 @@ Two composable defenses for the WebSocket upgrade path, wired inside your `upgra
 
 The adapter already ships an in-process per-IP limiter and a concurrent-upgrade gate (the zero-config defaults, which stay). These modules add cluster-wide per-IP accounting and a page-load proof-of-work credential on top.
 
-### Per-IP token bucket
+<a id="per-ip-token-bucket"></a>
 
-`createUpgradeBucket` (`svelte-adapter-uws-extensions/redis/upgrade-bucket`) is a cluster-wide per-IP bucket: an attacker spread across N workers is one IP, not N independent buckets. It reuses the same atomic Lua token bucket the [rate limiter](#rate-limiting) ships, keyed on the client IP, and **fails open** through the [circuit breaker](#circuit-breaker) so a Redis outage admits rather than locking out every client.
+### Per-IP upgrade limits
+
+`createUpgradeBucket` (`svelte-adapter-uws-extensions/redis/upgrade-bucket`) shares one upgrade budget per IP across all workers. It uses the [rate limiter](#rate-limiting)'s atomic fixed-window script with a one-minute window. The [circuit breaker](#circuit-breaker) **fails open** during a Redis outage so clients can still connect.
 
 ```js
 // src/lib/server/upgrade-bucket.js

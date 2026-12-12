@@ -1,5 +1,5 @@
 /**
- * Atomic token-bucket Lua, shared by the Redis-backed application rate limiter
+ * Atomic fixed-window Lua, shared by the Redis-backed application rate limiter
  * and the per-IP upgrade-admission bucket.
  *
  * Internal module: not in the package `exports` map, so the raw Lua never

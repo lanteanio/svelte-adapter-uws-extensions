@@ -96,7 +96,7 @@ export interface RedisRateLimitOptions {
 	budget?: 'principal' | 'tenant';
 	/**
 	 * Opt-in degraded mode for `consume()`: when Redis is unreachable (or the
-	 * breaker is open), decide on an in-process token bucket with the same
+	 * breaker is open), use an in-process rate limiter with the same
 	 * semantics instead of rejecting the promise. `true` reuses the configured
 	 * points/interval; the object form sets a tighter per-instance budget
 	 * (e.g. `points / instanceCount` keeps the fleet-wide allowance roughly
