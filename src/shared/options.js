@@ -468,7 +468,7 @@ function unwrapBoxedString(value) {
 }
 
 /**
- * `JSON.stringify` replacer of {@link describeValue}: masks every string and
+ * `JSON.stringify` replacer of {@link describeArgument}: masks every string and
  * every object key that looks like a URL, writes a BigInt as `<n>n`, and
  * replaces binary containers with their kind instead of dumping raw bytes.
  *
@@ -500,24 +500,13 @@ function maskingReplacer(key, value) {
 }
 
 /**
- * Render a rejected value for a refusal message without throwing on the
- * exotic ones. Every refusal that shows the value it got renders it here, so
- * the rules below hold for all of them.
- *
- * The message reaches the startup log. A URL-shaped string, alone or anywhere
- * inside an object or array, is shown with its userinfo, query and fragment
- * masked (see {@link maskUrlText}): a URL handed to the wrong option would
- * otherwise be printed whole. A Buffer or other binary view is named by its
- * kind rather than serialized as bytes. A function is shown as `[function]`,
- * never by its source. A value `JSON.stringify` cannot render (a cycle, a
- * throwing `toJSON`) is named by its kind. An option that is itself a
- * credential is declared with {@link credential}, whose refusal prints no
- * part of the value.
+ * Render an invalid operation argument with URL credentials masked. Factory
+ * options use describeValue instead and never include the supplied value.
  *
  * @param {unknown} value
  * @returns {string}
  */
-export function describeValue(value) {
+export function describeArgument(value) {
 	switch (typeof value) {
 		case 'bigint': return `${value}n`;
 		case 'number': return Object.is(value, -0) ? '-0' : String(value);
@@ -535,6 +524,25 @@ export function describeValue(value) {
 		if (json !== undefined) return json;
 	} catch { /* a cycle, or a toJSON or getter that throws */ }
 	return describeKind(value);
+}
+
+/**
+ * Describe an option's shape without rendering its contents or invoking conversion.
+ * @param {unknown} value
+ * @param {{ min?: number, max?: number }} [bounds]
+ */
+export function describeValue(value, { min, max } = {}) {
+	if (value === null) return 'null';
+	if (typeof value === 'string') return 'a string of ' + value.length + ' UTF-16 code units';
+	if (typeof value === 'number') {
+		if (!Number.isFinite(value)) return 'a non-finite number';
+		if (min !== undefined && value < min) return 'a number below ' + min;
+		if (max !== undefined && value > max) return 'a number above ' + max;
+		if (!Number.isInteger(value)) return 'a fractional number';
+		if (!Number.isSafeInteger(value)) return 'an integer outside the safe range';
+		return 'an integer';
+	}
+	return 'a value of type ' + typeof value;
 }
 
 /** A class name that is safe to print: an identifier of ordinary length. */
@@ -572,7 +580,7 @@ export function describeKind(value) {
  * @returns {never}
  */
 function refuse(surface, expected, value) {
-	throw new Error(`${surface} must be ${expected} - got ${describeValue(value)} (${typeof value}).`);
+	throw new Error(`${surface} must be ${expected} - got ${describeValue(value)}.`);
 }
 
 /**
@@ -600,7 +608,7 @@ function throwTimerOverflow(surface, ceiling, unit, value) {
 		`${surface} must be no greater than ${ceiling} ${unit}, because Node ` +
 		`stores a timer delay in a signed 32-bit integer and a larger delay overflows to fire ` +
 		`every millisecond - the tight loop an interval this large was meant to avoid - got ` +
-		`${describeValue(value)}.`
+		`${describeValue(value, { max: ceiling })}.`
 	);
 }
 
@@ -683,7 +691,7 @@ const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(v
 export function assertBooleanOption(surface, value) {
 	if (value === undefined || value === null || typeof value === 'boolean') return;
 	throw new Error(
-		`${surface} must be true or false - got ${describeValue(value)} (${typeof value}). ` +
+		`${surface} must be true or false - got ${describeValue(value)}. ` +
 		'Only false turns it off, so any other value would silently leave it on. If the value ' +
 		"comes from the environment, convert it explicitly (e.g. process.env.X !== 'false')."
 	);
@@ -711,13 +719,13 @@ export function assertStringArrayOption(surface, value) {
 		for (const entry of value) {
 			if (typeof entry === 'string') continue;
 			throw new Error(
-				`${surface} entries must be field-name strings - got ${describeValue(entry)} (${typeof entry}). ` +
+				`${surface} entries must be field-name strings - got ${describeValue(entry)}. ` +
 				'An entry is matched against field names, so any other type would never match.'
 			);
 		}
 		return;
 	}
-	throw new Error(`${surface} must be an array of field names - got ${describeValue(value)} (${typeof value}).`);
+	throw new Error(`${surface} must be an array of field names - got ${describeValue(value)}.`);
 }
 
 /** An object whose prototype is `Object.prototype` or `null`, so a spread copies it as written. */

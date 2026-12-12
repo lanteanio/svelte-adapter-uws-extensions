@@ -100,7 +100,7 @@ export function createPgClient(opts) {
 	if (ownedPool) {
 		for (const [name, fallback] of [['connectionTimeoutMillis', 10000], ['query_timeout', 30000], ['statement_timeout', 30000]]) {
 			if (poolOptions[name] === undefined) poolOptions[name] = fallback;
-			if (!Number.isSafeInteger(poolOptions[name]) || poolOptions[name] < 0 || poolOptions[name] > 2147483647) throw new TypeError(name + ' must be an integer between 0 and 2147483647');
+			if (!Number.isSafeInteger(poolOptions[name]) || poolOptions[name] < 0 || poolOptions[name] > 2147483647) throw new TypeError('postgres: options.' + name + ' must be an integer between 0 and 2147483647');
 		}
 	}
 	// Default: auto-shutdown the pool we own. Caller-owned pools default to

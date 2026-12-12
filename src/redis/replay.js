@@ -50,7 +50,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
-import { defineOptions, describeValue, option } from '../shared/options.js';
+import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplicationTimeoutError, ReplayStorageError, ReplaySerializationError };
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
@@ -549,7 +549,7 @@ export function createReplay(client, options = {}) {
 
 		async gap(topic, lastSeenSeq) {
 			if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
-				throw new Error(`redis replay: lastSeenSeq must be a non-negative integer, got ${describeValue(lastSeenSeq)}`);
+				throw new Error(`redis replay: lastSeenSeq must be a non-negative integer, got ${describeArgument(lastSeenSeq)}`);
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 

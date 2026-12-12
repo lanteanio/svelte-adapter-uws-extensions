@@ -108,7 +108,7 @@ function unknownWarnings() {
  */
 const cases = [
 	['capabilityCookie', (o) => capabilityCookie({ secret: '0123456789abcdef', ...o }), ['cookiename', 'cookieName'],
-		[[{ secure: 'false' }, 'capability-cookie: secure must be true or false - got "false" (string).']],
+		[[{ secure: 'false' }, 'capability-cookie: secure must be true or false - got a string of 5 UTF-16 code units.']],
 		[{ secure: false }, { secure: true }, { metrics: null }]],
 	['createRedisClient', (o) => createRedisClient({ autoShutdown: false, options: { lazyConnect: true }, ...o }), ['keyprefix', 'keyPrefix'],
 		[[{ autoShutdown: 'false' }, 'redis client: autoShutdown must be true or false'], [{ keyPrefix: 5 }, 'redis client: keyPrefix must be a string'], [{ url: 6379 }, 'redis client: url must be a string']],
@@ -133,10 +133,10 @@ const cases = [
 			// Refused with the in-memory plugin's messages, which ours contain.
 			[{ select: false }, 'presence: select must be a function'],
 			[{ select: 'identity' }, 'presence: select must be a function'],
-			[{ transient: 'typing' }, 'presence: transient must be an array of field names - got "typing" (string).'],
-			[{ transient: ['typing', 5] }, 'presence: transient entries must be field-name strings - got 5 (number).'],
-			[{ clientUpdateFields: 'role' }, 'presence: clientUpdateFields must be an array of field names - got "role" (string).'],
-			[{ clientUpdateFields: ['role', 1] }, 'presence: clientUpdateFields entries must be field-name strings - got 1 (number).'],
+			[{ transient: 'typing' }, 'presence: transient must be an array of field names - got a string of 6 UTF-16 code units.'],
+			[{ transient: ['typing', 5] }, 'presence: transient entries must be field-name strings - got an integer.'],
+			[{ clientUpdateFields: 'role' }, 'presence: clientUpdateFields must be an array of field names - got a string of 4 UTF-16 code units.'],
+			[{ clientUpdateFields: ['role', 1] }, 'presence: clientUpdateFields entries must be field-name strings - got an integer.'],
 			[{ heartbeat: MAX + 1 }, overflow('redis presence: heartbeat')],
 			[{ topicThrottle: MAX + 1 }, overflow('redis presence: topicThrottle')]
 		],
@@ -157,8 +157,8 @@ const cases = [
 			// Refused with the in-memory plugin's messages, which ours contain.
 			[{ throttle: MAX + 1 }, overflow('redis cursor: throttle')],
 			[{ topicThrottle: MAX + 1 }, overflow('redis cursor: topicThrottle')],
-			[{ viewport: { enabled: 'true' } }, 'cursor: viewport.enabled must be true or false - got "true" (string). Only false turns it off'],
-			[{ backpressure: { enabled: 1, maxBufferedBytes: 5 } }, 'cursor: backpressure.enabled must be true or false - got 1 (number).'],
+			[{ viewport: { enabled: 'true' } }, 'cursor: viewport.enabled must be true or false - got a string of 4 UTF-16 code units. Only false turns it off'],
+			[{ backpressure: { enabled: 1, maxBufferedBytes: 5 } }, 'cursor: backpressure.enabled must be true or false - got an integer.'],
 			[{ backpressure: { enabled: null, maxBufferedBytes: 5 } }, 'cursor: backpressure.maxBufferedBytes is set but backpressure.enabled is not']
 		],
 		[
@@ -187,7 +187,7 @@ const cases = [
 			[{ memberTtl: 1.0001 }, whole('redis group: memberTtl')],
 			[{ memberTtl: Math.floor(MAX / 1000) + 1 }, overflow('redis group: memberTtl')],
 			// Refused with the in-memory plugin's message, which ours contains.
-			[{ meta: 'vip' }, 'group: meta must be a plain object - got "vip" (string)'],
+			[{ meta: 'vip' }, 'group: meta must be a plain object - got a string of 3 UTF-16 code units'],
 			[{ meta: ['a'] }, 'group: meta must be a plain object'],
 			[{ meta: new Map() }, 'group: meta must be a plain object'],
 			[{ meta: false }, 'group: meta must be a plain object']
@@ -197,8 +197,8 @@ const cases = [
 		[
 			[{ ttlMs: 1500.5 }, whole('session: ttlMs')],
 			[{ refreshOnGet: 'no' }, 'session: refreshOnGet must be true or false'],
-			[{ keyPrefix: 5 }, 'session: keyPrefix must be a string - got 5 (number).'],
-			[{ keyPrefix: { ns: 'app' } }, 'session: keyPrefix must be a string - got {"ns":"app"} (object).']
+			[{ keyPrefix: 5 }, 'session: keyPrefix must be a string - got an integer.'],
+			[{ keyPrefix: { ns: 'app' } }, 'session: keyPrefix must be a string - got a value of type object.']
 		],
 		[{ breaker: null }, { metrics: null }, { refreshOnGet: false }, { onLoadError: null }, { keyPrefix: null }, { keyPrefix: 'app-sess:' }]],
 	['createConnectionRegistry', (o) => createConnectionRegistry(redis, { identify: () => null, ...o }), ['heartbaet', 'heartbeat'],
@@ -206,8 +206,8 @@ const cases = [
 			[{ ttl: 1.5 }, whole('registry: ttl')],
 			[{ heartbeat: MAX + 1 }, overflow('registry: heartbeat')],
 			[{ requestTimeoutMs: MAX + 1 }, overflow('registry: requestTimeoutMs')],
-			[{ keyPrefix: 5 }, 'registry: keyPrefix must be a string - got 5 (number).'],
-			[{ keyPrefix: ['app:'] }, 'registry: keyPrefix must be a string - got ["app:"] (object).']
+			[{ keyPrefix: 5 }, 'registry: keyPrefix must be a string - got an integer.'],
+			[{ keyPrefix: ['app:'] }, 'registry: keyPrefix must be a string - got a value of type object.']
 		],
 		[{ breaker: null }, { metrics: null }, { keyPrefix: null }, { keyPrefix: 'app:' }]],
 	['createLeader', (o) => createLeader(redis, o), ['leasems', 'leaseMs'],
@@ -223,8 +223,8 @@ const cases = [
 			[{ retryDelayMs: Math.floor(MAX / 1.25) + 1 }, overflow('lock: retryDelayMs')],
 			[{ heartbeatMs: MAX + 1 }, overflow('lock: heartbeatMs')],
 			[{ defaultTtlMs: 3 * MAX + 3 }, overflow('lock: defaultTtlMs')],
-			[{ keyPrefix: 5 }, 'lock: keyPrefix must be a string - got 5 (number).'],
-			[{ keyPrefix: { ns: 'app' } }, 'lock: keyPrefix must be a string - got {"ns":"app"} (object).']
+			[{ keyPrefix: 5 }, 'lock: keyPrefix must be a string - got an integer.'],
+			[{ keyPrefix: { ns: 'app' } }, 'lock: keyPrefix must be a string - got a value of type object.']
 		],
 		[{ breaker: null }, { metrics: null }, { defaultTtlMs: 3 * MAX + 3, heartbeatMs: 1000 }, { keyPrefix: 'app-lock:' }]],
 	['createClockSkewSampler', (o) => createClockSkewSampler(redis, { immediate: false, ...o }), ['interval', 'intervalMs'],
@@ -244,7 +244,7 @@ const cases = [
 		[{ breaker: null }, { metrics: null }]],
 	['createCrdtCluster', (o) => createCrdtCluster(redis, o), ['persistLease', 'persistLeaseMs'],
 		[
-			[{ persistLeaseMs: 0 }, 'crdt cluster: persistLeaseMs must be an integer >= 1 - got 0 (number).'],
+			[{ persistLeaseMs: 0 }, 'crdt cluster: persistLeaseMs must be an integer >= 1 - got an integer.'],
 			[{ persistLeaseMs: '6000' }, 'crdt cluster: persistLeaseMs must be an integer >= 1'],
 			[{ persistLeaseMs: 1500.5 }, 'crdt cluster: persistLeaseMs must be an integer >= 1'],
 			[{ persistLeaseMs: 3 * MAX + 1 }, overflow('crdt cluster: persistLeaseMs')],
@@ -255,7 +255,7 @@ const cases = [
 		[
 			[{ maxTopics: 0 }, 'aggregate generation store: maxTopics must be an integer >= 1'],
 			[{ minReplicas: 1.5 }, 'aggregate generation store: minReplicas must be an integer >= 1'],
-			[{ durability: 'sync' }, `aggregate generation store: durability must be 'replicated' or undefined, got "sync"`],
+			[{ durability: 'sync' }, `aggregate generation store: durability must be 'replicated' or undefined, got a string of 4 UTF-16 code units`],
 			[{ namespace: 'has space' }, 'aggregate generation store: namespace must be 1-128 ASCII letters, digits, underscores or hyphens'],
 			[{ namespace: 'x'.repeat(129) }, 'aggregate generation store: namespace must be 1-128'],
 			[{ replicationTimeoutMs: 0 }, 'aggregate generation store: replicationTimeoutMs must be an integer >= 1']
@@ -270,13 +270,13 @@ const cases = [
 		[{ leaseMs: 10000 }, { leaseMs: null }, { breaker: null }]],
 	['createTopicBroadcast', (o) => createTopicBroadcast(redis, o), ['requestTimeout', 'requestTimeoutMs'],
 		[
-			[{ heartbeat: 0 }, 'topic-broadcast: heartbeat must be a number > 0 (milliseconds) - got 0 (number).'],
+			[{ heartbeat: 0 }, 'topic-broadcast: heartbeat must be a number > 0 (milliseconds) - got an integer.'],
 			[{ heartbeat: '10000' }, 'topic-broadcast: heartbeat must be a number > 0 (milliseconds)'],
 			[{ heartbeat: MAX + 1 }, overflow('topic-broadcast: heartbeat')],
 			[{ requestTimeoutMs: MAX + 1 }, overflow('topic-broadcast: requestTimeoutMs')],
 			[{ presenceTtlMs: -1 }, 'topic-broadcast: presenceTtlMs must be a number > 0'],
 			[{ onError: 'log' }, 'topic-broadcast: onError must be a function'],
-			[{ keyPrefix: 7 }, 'topic-broadcast: keyPrefix must be a string - got 7 (number).']
+			[{ keyPrefix: 7 }, 'topic-broadcast: keyPrefix must be a string - got an integer.']
 		],
 		[{ heartbeat: 2500.5 }, { heartbeat: null }, { breaker: null }, { metrics: null }, { keyPrefix: null }, { keyPrefix: 'app:' }]],
 	['createRedisFence', (o) => createRedisFence(redis, o), ['keyprefix', 'keyPrefix'], [], [{}]],
@@ -581,7 +581,7 @@ describe('a refused credential option names the kind of value, never the value',
 		expect(text).not.toMatch(/\d+,\d+,\d+/);
 	});
 
-	it('a connection URL handed to another option is shown with its userinfo masked', () => {
+	it('a connection URL handed to another option never appears in the error', () => {
 		const wrong = [
 			() => createRedisClient({ autoShutdown: REDIS_URL, options: { lazyConnect: true } }),
 			() => createRedisClient({ autoShutdown: false, keyPrefix: new URL(REDIS_URL), options: { lazyConnect: true } }),
@@ -594,12 +594,12 @@ describe('a refused credential option names the kind of value, never the value',
 		];
 		for (const build of wrong) {
 			const { thrown, text } = refusal(build);
-			expect(thrown.message).toMatch(/:\/\/\*\*\*@(cache|db)\.internal/);
+			expect(thrown.message).not.toContain('.internal');
 			expect(text).not.toContain(PASSWORD);
 		}
 	});
 
-	it('masks scheme-less user:password@host strings and hides Buffer bytes on non-credential options', () => {
+	it('omits strings and binary data even on non-credential options', () => {
 		const bare = `app:${PASSWORD}@cache.internal:6379/0?db=1`;
 		const tagForged = new String(bare);
 		Object.setPrototypeOf(tagForged, Object.prototype);
@@ -664,10 +664,10 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { channel: { nested: tagForged } })
 		];
 		expect(refusal(() => createPubSubBus(redis, { breaker: bare })).thrown.message)
-			.toContain('app:***@cache.internal:6379/0?***');
+			.not.toContain('cache.internal');
 		for (const build of bareCases) {
 			const { thrown, text } = refusal(build);
-			expect(thrown.message).toContain('***');
+			expect(thrown.message).not.toContain('cache.internal');
 			expect(text).not.toContain(PASSWORD);
 		}
 		const revoked = Proxy.revocable({}, {});
@@ -930,14 +930,10 @@ describe('a refused credential option names the kind of value, never the value',
 			expect(text).not.toContain(PASSWORD);
 			expect(text).not.toContain(Buffer.from(PASSWORD, 'utf8').slice(0, 4).join(','));
 		}
-		expect(refusal(() => createPubSubBus(redis, { breaker: 'line1\nhello\\u003fworld' })).thrown.message)
-			.toContain('"line1\\nhello\\\\u003fworld"');
-		expect(refusal(() => createPubSubBus(redis, { breaker: 'C:\\Temp\\Notes\\Readme.txt' })).thrown.message)
-			.toContain('"C:\\\\Temp\\\\Notes\\\\Readme.txt"');
-		expect(refusal(() => createPubSubBus(redis, { breaker: '{"html":"\\u002f\\u003cdiv\\u003e?ok"}' })).thrown.message)
-			.toContain('{\\"html\\":\\"\\\\u002f\\\\u003cdiv\\\\u003e?ok\\"}');
-		expect(refusal(() => createPubSubBus(redis, { breaker: 'path\\u002f\\u1234?foo=bar' })).thrown.message)
-			.toContain('"path\\\\u002f\\\\u1234?foo=bar"');
+		for (const text of ['private-path', 'private-key', 'private-token', 'private-user']) {
+			const { thrown } = refusal(() => createPubSubBus(redis, { breaker: text }));
+			expect(thrown.message).not.toContain(text);
+		}
 		for (const queryDsn of [
 			`postgres:app?host=h&password=${PASSWORD}`,
 			`postgresql:app?host=h&password=${PASSWORD}&sslmode=require`,
@@ -953,7 +949,7 @@ describe('a refused credential option names the kind of value, never the value',
 			`host1?a=1#frag\n?password=${PASSWORD}\nuser:pw2@h2/0`
 		]) {
 			const { thrown, text } = refusal(() => createPubSubBus(redis, { breaker: queryDsn }));
-			expect(thrown.message).toContain('password=***');
+			expect(thrown.message).not.toContain('password=');
 			expect(text).not.toContain(PASSWORD);
 			expect(text).not.toContain('pw2');
 		}
@@ -977,33 +973,27 @@ describe('a refused credential option names the kind of value, never the value',
 			() => createPubSubBus(redis, { channel: statefulGetter })
 		]) {
 			const { thrown, text } = refusal(build);
-			expect(thrown.message).toMatch(/an instance of (Buffer|Uint8Array|ArrayBuffer)/);
+			expect(thrown.message).toContain('got a value of type object');
 			expect(text).not.toContain(PASSWORD);
 			expect(text).not.toContain(bytePattern);
 			expect(text).not.toContain('"type":"Buffer"');
 		}
+		expect(getterReads).toBe(0);
 	});
 
-	it('keeps the masking cost proportional when input grows', () => {
-		const inputs = repeats => [
-			'\\'.repeat(4 * repeats) + 'x\\u002f',
-			'https://u:pw1@h1/?' + '=***'.repeat(repeats),
-			'is this prose? ' + '&password=***'.repeat(repeats)
-		];
-		const samples = [inputs(2500), inputs(10000)];
-		const elapsed = values => {
-			const start = performance.now();
-			for (const breaker of values) refusal(() => createPubSubBus(redis, { breaker }));
-			return performance.now() - start;
-		};
-		for (const values of samples) elapsed(values);
-		const times = [[], []];
-		for (let round = 0; round < 7; round++) {
-			for (const index of round % 2 ? [1, 0] : [0, 1]) times[index].push(elapsed(samples[index]));
-		}
-		const [short, long] = times.map(values => values.sort((a, b) => a - b)[3]);
-		// Four times the input would take sixteen times as long with quadratic work.
-		expect(long / short).toBeLessThan(12);
+	it('keeps masked diagnostics for invalid metric samples', () => {
+		const counter = createMetrics().counter('retries_total', 'Retries');
+		const { thrown } = refusal(() => counter.inc(undefined, REDIS_URL));
+		expect(thrown.message).toContain('redis://***@cache.internal:6379/0');
+		expect(thrown.message).not.toContain(PASSWORD);
+	});
+
+	it('rejects large ordinary options without converting or traversing them', () => {
+		const serialize = vi.fn(() => 'private-token');
+		const invalid = { contents: 'private-token'.repeat(10000), toJSON: serialize };
+		const { thrown } = refusal(() => createPubSubBus(redis, { channel: invalid }));
+		expect(thrown.message).toContain('got a value of type object');
+		expect(serialize).not.toHaveBeenCalled();
 	});
 
 	it.each(['#', '/', '?'])('createRedisClient: a url the parser refuses (%s in the password) is not shown at all', (char) => {
@@ -1056,13 +1046,13 @@ describe('a refused credential option names the kind of value, never the value',
 		await client.end();
 	});
 
-	it('every refusal that shows the value it got renders it through describeValue', () => {
-		// Values a refusal may print without describeValue: a type name, a length,
+	it('refusals use the shared formatters for caller input', () => {
+		// Values a refusal may print without a formatter: a type name, a length,
 		// a literal, and the server's own version reply.
 		const allowed = (node) => node.type === 'Literal' ||
 			(node.type === 'UnaryExpression' && node.operator === 'typeof') ||
 			(node.type === 'MemberExpression' && node.property.name === 'length') ||
-			(node.type === 'CallExpression' && ['describeValue', 'describeKind'].includes(node.callee.name)) ||
+			(node.type === 'CallExpression' && ['describeValue', 'describeKind', 'describeArgument'].includes(node.callee.name)) ||
 			(node.type === 'ConditionalExpression' && allowed(node.consequent) && allowed(node.alternate)) ||
 			(node.type === 'TemplateLiteral' && (node.expressions.length === 0 ||
 				(node.quasis[0].value.cooked === '' && allowed(node.expressions[0])))) ||
@@ -1219,7 +1209,7 @@ describe('construction-rate behaviour', () => {
 			'Check the spelling against the documented options (MetricOptions in prometheus/index.d.ts).'
 		]);
 		expect(() => metrics.histogram('typed_seconds', 'Typed', { allowNegative: 'yes' }))
-			.toThrow('metric: allowNegative must be true or false - got "yes" (string).');
+			.toThrow('metric: allowNegative must be true or false - got a string of 3 UTF-16 code units.');
 		expect(() => metrics.histogram('typed2_seconds', 'Typed', { allowNegative: true, buckets: [-1, 1] })).not.toThrow();
 	});
 

@@ -37,7 +37,8 @@ describe('PostgreSQL pool admission and deadlines', () => {
 	});
 
 	it.each(['connectionTimeoutMillis', 'query_timeout', 'statement_timeout'])('validates owned %s without reconfiguring supplied pools', (name) => {
-		expect(() => owned({ options: { [name]: -1 } })).toThrow(name);
+		expect(() => owned({ options: { [name]: -1 } })).toThrow('postgres: options.' + name);
+		expect(() => owned({ options: { [name]: '5s' } })).toThrow('postgres: options.' + name);
 		expect(() => owned({ options: { [name]: 2147483648 } })).toThrow(name);
 		const pool = poolWith(deferred());
 		const client = createPgClient({ pool, options: { [name]: -1 } });

@@ -38,7 +38,7 @@ import {
 	liveTraceContext,
 	runTraceOperation
 } from '../shared/trace-context.js';
-import { defineOptions, describeValue, option } from '../shared/options.js';
+import { defineOptions, describeArgument, option } from '../shared/options.js';
 import { assertPgOpen } from './_client-lifecycle.js';
 import { createBackgroundMetrics, createJobMeasurements } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
@@ -151,7 +151,7 @@ export function createJobQueue(client, options = {}) {
 		return new Error(
 			'postgres jobs: ids must be positive integers within bigint range ' +
 			'(numbers must be safe integers; use a decimal string or bigint for larger ids), got ' +
-			describeValue(id)
+			describeArgument(id)
 		);
 	}
 

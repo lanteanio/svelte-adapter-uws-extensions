@@ -88,6 +88,11 @@ describe('options shared with the in-memory plugins', () => {
 		expect(accepted.length).toBeGreaterThanOrEqual(3);
 	});
 
+	it.each(['30000', -5, Infinity, NaN])('presence heartbeat %s omits the zero-only warning', heartbeat => {
+		expect(() => createPresence(mockRedisClient(), { heartbeat }))
+			.toThrow(/^redis presence: heartbeat must be a number > 0 \(ms\)\.$/);
+	});
+
 	it('presence heartbeat: 0 names why the Redis presence refuses it', () => {
 		expect(() => createPresence(mockRedisClient(), { heartbeat: 0 }))
 			.toThrow(/each heartbeat also renews the Redis TTL of every local entry/);

@@ -138,8 +138,10 @@ export function createPresenceState(client, options = {}) {
 	// Any finite delay above 0 is accepted, as the in-memory plugin accepts it
 	// (Node runs a sub-millisecond interval every millisecond).
 	if (typeof heartbeatInterval !== 'number' || !Number.isFinite(heartbeatInterval) || !(heartbeatInterval > 0)) {
+		const message = 'redis presence: heartbeat must be a number > 0 (ms).';
+		if (heartbeatInterval !== 0) throw new Error(message);
 		throw new Error(
-			'redis presence: heartbeat must be a number > 0 (ms). Unlike the in-memory plugin, 0 cannot turn it ' +
+			message + ' Unlike the in-memory plugin, 0 cannot turn it ' +
 			'off here: each heartbeat also renews the Redis TTL of every local entry, so without it every present ' +
 			'user would expire from the shared roster after `ttl` seconds.'
 		);

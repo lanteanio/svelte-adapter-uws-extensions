@@ -14,7 +14,7 @@ import { timingSafeEqual, createHash } from 'node:crypto';
 import { types } from 'node:util';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { defineOptions, describeValue, option } from '../shared/options.js';
+import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 
 const METRIC_NAME_RE = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
 const LABEL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
@@ -40,7 +40,7 @@ function escapeHelp(text) {
 
 function assertFinite(value, method) {
 	if (typeof value !== 'number' || !Number.isFinite(value)) {
-		throw new Error(`${method}: value must be a finite number, got ${describeValue(value)}`);
+		throw new Error(`${method}: value must be a finite number, got ${describeArgument(value)}`);
 	}
 }
 

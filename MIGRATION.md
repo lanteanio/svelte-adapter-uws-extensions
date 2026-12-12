@@ -375,7 +375,7 @@ keep working.
 ### Every bus module refuses an invalid `maxEnvelopeBytes`
 
 **Symptom.** `<module>: maxEnvelopeBytes must be a positive integer (bytes), got
-<value>`, thrown from `createConnectionRegistry` / `createGroup` /
+<kind>`, thrown from `createConnectionRegistry` / `createGroup` /
 `createCursor` / `createCrdtCluster` / `createPubSubBus` / `createShardedBus` /
 `createSmoothCluster` / `createTopicBroadcast` / `createNotifyBridge`.
 
@@ -390,15 +390,12 @@ reading the value from an environment variable, `Number(process.env.X)` yields
 
 ### Factory options refuse values they cannot honor
 
-**Symptom.** An `Error` from the factory call, shaped
-`<module>: <option> must be <what it accepts> - got <value> (<type>).`, for
-example `postgres jobs: autoMigrate must be true or false - got "false"
-(string).` Two more shapes cover the numeric bounds:
-`<module>: <option> must be no greater than 2147483647 milliseconds, because
-Node stores a timer delay in a signed 32-bit integer ...` and `<module>:
-<option> must be a whole number of milliseconds - got 1500.5. Redis refuses a
-fractional expiry ...` (for the session, leader, lock, registry, presence,
-cursor and group lifetimes). Separately, a `console.warn` starting
+**Symptom.** The factory throws an error naming the option and what it accepts.
+If it describes the input, the message reports its kind. For example, passing
+`autoMigrate: 'false'` produces `postgres jobs: autoMigrate must be true or false
+- got a string of 5 UTF-16 code units.` Timer errors name the delay limit,
+and fractional Redis expiry errors name the required unit.
+Separately, a `console.warn` starting
 `[extensions] unknown <factory> option(s):` names keys the factory ignores.
 
 **Why.** Each refused value used to be accepted and then did something other

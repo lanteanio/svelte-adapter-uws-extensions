@@ -5,6 +5,7 @@ import {
 	assertWholeExpiry,
 	credential,
 	defineOptions,
+	describeArgument,
 	describeKind,
 	describeValue,
 	interval,
@@ -119,12 +120,12 @@ describe('defineOptions: unknown keys', () => {
 });
 
 describe('defineOptions: value rules', () => {
-	it('names the option, the accepted values and the value received', () => {
+	it('names the option, the accepted values and the received kind', () => {
 		const { validate } = validator({ enabled: option.boolean, onError: option.function, meta: option.object });
-		expect(() => validate({ enabled: 'false' })).toThrow('thing: enabled must be true or false - got "false" (string).');
-		expect(() => validate({ onError: 'log' })).toThrow('thing: onError must be a function - got "log" (string).');
-		expect(() => validate({ meta: [1] })).toThrow('thing: meta must be an object - got [1] (object).');
-		expect(() => validate({ enabled: 10n })).toThrow('thing: enabled must be true or false - got 10n (bigint).');
+		expect(() => validate({ enabled: 'false' })).toThrow('thing: enabled must be true or false - got a string of 5 UTF-16 code units.');
+		expect(() => validate({ onError: 'log' })).toThrow('thing: onError must be a function - got a string of 3 UTF-16 code units.');
+		expect(() => validate({ meta: [1] })).toThrow('thing: meta must be an object - got a value of type object.');
+		expect(() => validate({ enabled: 10n })).toThrow('thing: enabled must be true or false - got a value of type bigint.');
 	});
 
 	it('throws a plain Error, as the adapter configuration guards do', () => {
@@ -154,15 +155,15 @@ describe('defineOptions: value rules', () => {
 		})).not.toThrow();
 		expect(() => validate({ names: ['a', 5] })).toThrow('thing: names must be an array of strings');
 		expect(() => validate({ buckets: [1, Infinity] })).toThrow('thing: buckets must be an array of finite numbers');
-		expect(() => validate({ presenceTtlMs: 0 })).toThrow('thing: presenceTtlMs must be a number > 0 - got 0 (number).');
-		expect(() => validate({ leaseMs: 1.5 })).toThrow('thing: leaseMs must be an integer >= 1 - got 1.5 (number).');
+		expect(() => validate({ presenceTtlMs: 0 })).toThrow('thing: presenceTtlMs must be a number > 0 - got an integer.');
+		expect(() => validate({ leaseMs: 1.5 })).toThrow('thing: leaseMs must be an integer >= 1 - got a fractional number.');
 	});
 
 	it('treats every falsy collaborator as off and refuses a truthy non-object', () => {
 		const { validate } = validator({ breaker: option.collaborator });
 		for (const off of [false, 0, '']) expect(() => validate({ breaker: off })).not.toThrow();
 		expect(() => validate({ breaker: {} })).not.toThrow();
-		expect(() => validate({ breaker: 'on' })).toThrow('thing: breaker must be an object (or omitted) - got "on" (string).');
+		expect(() => validate({ breaker: 'on' })).toThrow('thing: breaker must be an object (or omitted) - got a string of 2 UTF-16 code units.');
 	});
 
 	it('judges values before reporting unknown keys, as the adapter does', () => {
@@ -249,21 +250,22 @@ describe('credential options', () => {
 	});
 });
 
-describe('describeValue and describeKind', () => {
+describe('option descriptions and masked arguments', () => {
 	const PASSWORD = 'canary-pw-0451';
 	const URL_TEXT = `postgres://app:${PASSWORD}@db.internal:5432/app`;
 
-	it('describeValue masks the userinfo, query and fragment of a URL wherever the rendering carries one', () => {
-		expect(describeValue(URL_TEXT)).toBe('"postgres://***@db.internal:5432/app"');
-		expect(describeValue(new URL(URL_TEXT))).toBe('"postgres://***@db.internal:5432/app"');
-		expect(describeValue([URL_TEXT])).toBe('["postgres://***@db.internal:5432/app"]');
-		expect(describeValue({ href: URL_TEXT, port: 5432 })).toBe('{"href":"postgres://***@db.internal:5432/app","port":5432}');
-		expect(describeValue({ [URL_TEXT]: 5432 })).toBe('{"postgres://***@db.internal:5432/app":5432}');
-		expect(describeValue('postgres://db.internal/app?password=' + PASSWORD)).toBe('"postgres://db.internal/app?***"');
-		expect(describeValue('redis://cache.internal:6379/0')).toBe('"redis://cache.internal:6379/0"');
+	it('does not inspect objects or run application conversion hooks', () => {
+		const trap = vi.fn(() => { throw new Error(PASSWORD); });
+		const value = new Proxy({}, { get: trap, getPrototypeOf: trap, ownKeys: trap });
+		const revoked = Proxy.revocable({}, {});
+		revoked.revoke();
+		for (const item of [value, revoked.proxy, { toJSON: trap }, [value], Buffer.from(PASSWORD)]) {
+			expect(describeValue(item)).toBe('a value of type object');
+		}
+		expect(trap).not.toHaveBeenCalled();
 	});
 
-	it.each([
+	const secretInputs = [
 		['a token used as the user name', `rediss://${PASSWORD}@cache.internal:6380`],
 		['a password holding an unencoded #', `redis://app:${PASSWORD}#x@cache.internal:6379`],
 		['a password holding an unencoded /', `redis://app:${PASSWORD}/x@cache.internal:6379`],
@@ -275,41 +277,94 @@ describe('describeValue and describeKind', () => {
 		['a URL without a scheme', `//app:${PASSWORD}@cache.internal:6379`],
 		['a backslash authority', `http:\\\\app:${PASSWORD}@cache.internal`],
 		['a second URL in the same string', `redis://cache.internal:6379 or redis://app:${PASSWORD}@cache.internal:6380`]
-	])('describeValue shows nothing of %s', (_label, text) => {
+	];
+	it.each(secretInputs)('describeValue shows nothing of %s', (_label, text) => {
 		for (const value of [text, [text], { url: text }, { nested: { list: [text] } }, Symbol(text)]) {
 			const shown = describeValue(value);
+			expect(shown).not.toContain(PASSWORD);
+			expect(shown).not.toContain('internal');
+		}
+	});
+
+	it('an ordinary rule reveals no part of a URL', () => {
+		const { validate } = validator({ enabled: option.boolean, breaker: option.collaborator, heartbeat: interval() });
+		for (const bag of [{ enabled: URL_TEXT }, { breaker: URL_TEXT }, { heartbeat: URL_TEXT }, { enabled: [new URL(URL_TEXT)] }]) {
+			let error;
+			try { validate(bag); } catch (e) { error = e; }
+			expect(error.message).not.toContain('db.internal');
+			expect(error.message).not.toContain(PASSWORD);
+		}
+	});
+
+	it('describes the shape of primitive values without their content', () => {
+		expect(describeValue('false')).toBe('a string of 5 UTF-16 code units');
+		expect(describeValue(1.5)).toBe('a fractional number');
+		expect(describeValue(NaN)).toBe('a non-finite number');
+		expect(describeValue(-Infinity)).toBe('a non-finite number');
+		expect(describeValue(-0)).toBe('an integer');
+		expect(describeValue(10n)).toBe('a value of type bigint');
+		expect(describeValue(undefined)).toBe('a value of type undefined');
+		expect(describeValue(Symbol(PASSWORD))).toBe('a value of type symbol');
+		expect(describeValue(() => PASSWORD)).toBe('a value of type function');
+	});
+
+	it('keeps the masking cost proportional when input grows', () => {
+		const inputs = repeats => [
+			'\\'.repeat(4 * repeats) + 'x\\u002f',
+			'https://u:pw1@h1/?' + '=***'.repeat(repeats),
+			'is this prose? ' + '&password=***'.repeat(repeats)
+		];
+		const samples = [inputs(2500), inputs(10000)];
+		const elapsed = values => {
+			const start = performance.now();
+			for (const value of values) describeArgument(value);
+			return performance.now() - start;
+		};
+		for (const values of samples) elapsed(values);
+		const times = [[], []];
+		for (let round = 0; round < 7; round++) {
+			for (const index of round % 2 ? [1, 0] : [0, 1]) times[index].push(elapsed(samples[index]));
+		}
+		const [short, long] = times.map(values => values.sort((a, b) => a - b)[3]);
+		// Four times the input would take sixteen times as long with quadratic work.
+		expect(long / short).toBeLessThan(12);
+	});
+
+	it('describeArgument masks the userinfo, query and fragment of a URL wherever the rendering carries one', () => {
+		expect(describeArgument(URL_TEXT)).toBe('"postgres://***@db.internal:5432/app"');
+		expect(describeArgument(new URL(URL_TEXT))).toBe('"postgres://***@db.internal:5432/app"');
+		expect(describeArgument([URL_TEXT])).toBe('["postgres://***@db.internal:5432/app"]');
+		expect(describeArgument({ href: URL_TEXT, port: 5432 })).toBe('{"href":"postgres://***@db.internal:5432/app","port":5432}');
+		expect(describeArgument({ [URL_TEXT]: 5432 })).toBe('{"postgres://***@db.internal:5432/app":5432}');
+		expect(describeArgument('postgres://db.internal/app?password=' + PASSWORD)).toBe('"postgres://db.internal/app?***"');
+		expect(describeArgument('redis://cache.internal:6379/0')).toBe('"redis://cache.internal:6379/0"');
+	});
+
+	it.each(secretInputs)('describeArgument shows nothing of %s', (_label, text) => {
+		for (const value of [text, [text], { url: text }, { nested: { list: [text] } }, Symbol(text)]) {
+			const shown = describeArgument(value);
 			expect(shown).not.toContain(PASSWORD);
 			expect(shown).toContain('***');
 		}
 	});
 
-	it('a value refused by an ordinary rule carries the masked URL, never the credential', () => {
-		const { validate } = validator({ enabled: option.boolean, breaker: option.collaborator, heartbeat: interval() });
-		for (const bag of [{ enabled: URL_TEXT }, { breaker: URL_TEXT }, { heartbeat: URL_TEXT }, { enabled: [new URL(URL_TEXT)] }]) {
-			let error;
-			try { validate(bag); } catch (e) { error = e; }
-			expect(error.message).toContain('postgres://***@db.internal:5432/app');
-			expect(error.message).not.toContain(PASSWORD);
-		}
-	});
-
-	it('describeValue renders numbers, functions and values JSON cannot hold by what they are', () => {
-		expect(describeValue('false')).toBe('"false"');
-		expect(describeValue(1.5)).toBe('1.5');
-		expect(describeValue(NaN)).toBe('NaN');
-		expect(describeValue(-Infinity)).toBe('-Infinity');
-		expect(describeValue(-0)).toBe('-0');
-		expect(describeValue(10n)).toBe('10n');
-		expect(describeValue({ id: 10n })).toBe('{"id":"10n"}');
-		expect(describeValue([1, 'a'])).toBe('[1,"a"]');
-		expect(describeValue({ a: { b: null } })).toBe('{"a":{"b":null}}');
-		expect(describeValue(undefined)).toBe('undefined');
-		expect(describeValue(Symbol('s'))).toBe('Symbol(s)');
-		expect(describeValue(() => `redis://app:${PASSWORD}@cache.internal`)).toBe('[function]');
+	it('describeArgument renders numbers, functions and values JSON cannot hold by what they are', () => {
+		expect(describeArgument('false')).toBe('"false"');
+		expect(describeArgument(1.5)).toBe('1.5');
+		expect(describeArgument(NaN)).toBe('NaN');
+		expect(describeArgument(-Infinity)).toBe('-Infinity');
+		expect(describeArgument(-0)).toBe('-0');
+		expect(describeArgument(10n)).toBe('10n');
+		expect(describeArgument({ id: 10n })).toBe('{"id":"10n"}');
+		expect(describeArgument([1, 'a'])).toBe('[1,"a"]');
+		expect(describeArgument({ a: { b: null } })).toBe('{"a":{"b":null}}');
+		expect(describeArgument(undefined)).toBe('undefined');
+		expect(describeArgument(Symbol('s'))).toBe('Symbol(s)');
+		expect(describeArgument(() => `redis://app:${PASSWORD}@cache.internal`)).toBe('[function]');
 		const circular = {};
 		circular.self = circular;
-		expect(describeValue(circular)).toBe('an object');
-		expect(describeValue({ toJSON() { throw new Error(PASSWORD); } })).toBe('an object');
+		expect(describeArgument(circular)).toBe('an object');
+		expect(describeArgument({ toJSON() { throw new Error(PASSWORD); } })).toBe('an object');
 	});
 
 	it('describeKind names the type or the class and nothing else', () => {
@@ -331,12 +386,12 @@ describe('timer rules', () => {
 		expect(() => check('x: intervalMs', 12.5)).not.toThrow();
 		expect(() => check('x: intervalMs', MAX_TIMER_INTERVAL_MS)).not.toThrow();
 		expect(() => check('x: intervalMs', MAX_TIMER_INTERVAL_MS + 1)).toThrow(overflow('x: intervalMs', MAX_TIMER_INTERVAL_MS));
-		expect(() => check('x: intervalMs', -1)).toThrow('x: intervalMs must be a number >= 0 (milliseconds) - got -1 (number).');
-		expect(() => check('x: intervalMs', '1000')).toThrow('x: intervalMs must be a number >= 0 (milliseconds) - got "1000" (string).');
+		expect(() => check('x: intervalMs', -1)).toThrow('x: intervalMs must be a number >= 0 (milliseconds) - got an integer.');
+		expect(() => check('x: intervalMs', '1000')).toThrow('x: intervalMs must be a number >= 0 (milliseconds) - got a string of 4 UTF-16 code units.');
 		expect(() => check('x: intervalMs', Infinity)).toThrow('must be a number >= 0');
 		expect(() => check('x: intervalMs', NaN)).toThrow('must be a number >= 0');
 		const positive = interval({ min: 0, exclusiveMin: true });
-		expect(() => positive('x: heartbeat', 0)).toThrow('x: heartbeat must be a number > 0 (milliseconds) - got 0 (number).');
+		expect(() => positive('x: heartbeat', 0)).toThrow('x: heartbeat must be a number > 0 (milliseconds) - got an integer.');
 	});
 
 	it('timerCeiling(): judges only finite numbers, so a factory keeps its own message for the rest', () => {
@@ -361,11 +416,11 @@ describe('timer rules', () => {
 describe('whole expiries', () => {
 	it('refuses a fractional Redis lifetime and names the unit', () => {
 		expect(() => assertWholeExpiry('x: ttlMs', 1500.5)).toThrow(
-			'x: ttlMs must be a whole number of milliseconds - got 1500.5. Redis refuses a fractional expiry, so every write that sets it would fail.'
+			'x: ttlMs must be a whole number of milliseconds - got a fractional number. Redis refuses a fractional expiry, so every write that sets it would fail.'
 		);
-		expect(() => assertWholeExpiry('x: ttl', 1.5, { unit: 'seconds' })).toThrow('x: ttl must be a whole number of seconds - got 1.5.');
+		expect(() => assertWholeExpiry('x: ttl', 1.5, { unit: 'seconds' })).toThrow('x: ttl must be a whole number of seconds - got a fractional number.');
 		expect(() => assertWholeExpiry('x: ttl', 1.0001, { scale: 1000, unit: 'seconds' }))
-			.toThrow('x: ttl must be a whole number of milliseconds (seconds with at most three decimals) - got 1.0001.');
+			.toThrow('x: ttl must be a whole number of milliseconds (seconds with at most three decimals) - got a fractional number.');
 		expect(() => assertWholeExpiry('x: ttl', 1.5, { scale: 1000, unit: 'seconds' })).not.toThrow();
 		expect(() => assertWholeExpiry('x: ttlMs', 1500)).not.toThrow();
 	});

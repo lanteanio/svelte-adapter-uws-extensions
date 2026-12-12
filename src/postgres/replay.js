@@ -62,7 +62,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
-import { defineOptions, describeValue, option } from '../shared/options.js';
+import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
 
 /**
@@ -1025,7 +1025,7 @@ export function createReplay(client, options = {}) {
 
 		async gap(topic, lastSeenSeq) {
 			if (!Number.isInteger(lastSeenSeq) || lastSeenSeq < 0) {
-				throw new Error(`postgres replay: lastSeenSeq must be a non-negative integer, got ${describeValue(lastSeenSeq)}`);
+				throw new Error(`postgres replay: lastSeenSeq must be a non-negative integer, got ${describeArgument(lastSeenSeq)}`);
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 
