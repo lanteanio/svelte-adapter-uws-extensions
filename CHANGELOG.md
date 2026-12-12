@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failing Prometheus gauge collector reports one diagnostic per failure streak and leaves the rest of the scrape intact. A returned promise is treated as an incomplete collection.
 - **Application close codes share a Prometheus series.** Codes 3000 through 4999 now contribute to `ws_connection_close_total{code="app"}`. Update selectors such as `code="4001"` to match the aggregate.
 - Prometheus metrics reuse stable labels and require own enumerable labels. A failing gauge collector no longer interrupts other metrics.
-- The resume guide explains how to recover a single topic after a replay failure. The assertion API documentation now attaches to `assert()`.
+- The replay guide explains why clients need to keep each live sequence paired with its generation. The resume guide explains how to recover a single topic after a replay failure. The assertion API documentation now attaches to `assert()`.
 - The tenant erasure guide distinguishes direct store identifiers from the narrower svelte-realtime tenant format. It explains how to purge untenanted dead letters with `null`.
 - PostgreSQL alarm claims, completions and retries recover from a serialization conflict when different topics update a shared tenant counter under repeatable read.
 - PostgreSQL replay delivers live messages before enforcing topic and history limits. PostgreSQL dead-letter capture skips the cleanup transaction when nothing needs eviction, expiry or repair. Each erasure job cancellation sweep processes at most 100 unlocked rows.
