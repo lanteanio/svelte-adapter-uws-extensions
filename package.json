@@ -310,13 +310,15 @@
 		"fengari": "0.1.5",
 		"svelte-adapter-bunserve": "^0.0.4-next.0",
 		"svelte-adapter-uws": "^0.6.0-next.98",
-		"svelte-adapter-ws": "^0.0.2-next.0"
+		"svelte-adapter-ws": "^0.0.2-next.0",
+		"svelte-realtime": "^0.6.0-next.93"
 	},
 	"peerDependenciesMeta": {
 		"fengari": { "optional": true },
 		"svelte-adapter-bunserve": { "optional": true },
 		"svelte-adapter-uws": { "optional": true },
-		"svelte-adapter-ws": { "optional": true }
+		"svelte-adapter-ws": { "optional": true },
+		"svelte-realtime": { "optional": true }
 	},
 	"dependencies": {
 		"@types/pg": "8.23.1",

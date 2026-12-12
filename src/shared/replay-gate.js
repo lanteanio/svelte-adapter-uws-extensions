@@ -1,5 +1,30 @@
-import { adapterModule } from './adapter.js';
-const { authorizeReplay } = await adapterModule('plugins/replay');
+import { adapter, adapterModule } from './adapter.js';
+
+// Realtime re-exports the active adapter's admission helper. Its server
+// entry uses Vite aliases for ws and Bunserve. An external Node module
+// cannot see those aliases, so use the selected provider directly there.
+// Standalone stores also work without installing Realtime.
+async function replayAdmission() {
+	if (adapter === 'svelte-adapter-uws') {
+		let server;
+		try {
+			server = import.meta.resolve('svelte-realtime/server');
+		} catch (error) {
+			if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+		}
+		if (server) {
+			const realtime = await import(/* @vite-ignore */ server);
+			if (typeof realtime.authorizeReplay === 'function') return realtime.authorizeReplay;
+		}
+	}
+	const provider = await adapterModule('plugins/replay');
+	if (typeof provider.authorizeReplay !== 'function') {
+		throw new TypeError('Replay requires confirmed membership support in ' + adapter + '/plugins/replay.');
+	}
+	return provider.authorizeReplay;
+}
+
+const authorizeReplay = await replayAdmission();
 
 /**
  * Trust token for the resume path.

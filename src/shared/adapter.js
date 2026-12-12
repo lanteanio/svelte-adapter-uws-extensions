@@ -26,7 +26,7 @@ function selectAdapter() {
 	throw new Error('Multiple adapters installed. Set SVELTE_REALTIME_ADAPTER to the active package (' + available.join(', ') + ').');
 }
 
-const adapter = selectAdapter();
+export const adapter = selectAdapter();
 
 /** @param {string} subpath */
 export function adapterModule(subpath) {
