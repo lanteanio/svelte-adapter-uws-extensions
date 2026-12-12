@@ -439,7 +439,10 @@ export function createCompositeRateLimit(client, options) {
 		if (typeof tenantId !== 'string') {
 			throw new TypeError(`redis composite ratelimit: the tenant id ${source} must be a string without NUL or braces, or none - got a value of type ${typeof tenantId}`);
 		}
-		if (tenantId.indexOf('\0') !== -1 || tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
+		if (tenantId.indexOf('\0') !== -1) {
+			throw new Error('ratelimit: tenant id must not contain a NUL byte (it is the bucket-key delimiter)');
+		}
+		if (tenantId.indexOf('{') !== -1 || tenantId.indexOf('}') !== -1) {
 			throw new Error('redis composite ratelimit: tenant id must not contain NUL or brace characters (key-layout delimiters)');
 		}
 		// Keep every well-formed tenant on its existing cluster slot. UTF-8

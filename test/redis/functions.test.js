@@ -218,6 +218,27 @@ describe('redis function library', () => {
 	});
 
 	describe('breaker accounting', () => {
+		it.each(['# Server\nredis_version:6.2.7\n', 'missing version'])('returns the probe after an unsupported INFO reply %j', async info => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+			const lib = createFunctionLibrary(client, SAMPLE_LIB, { breaker });
+			try {
+				breaker.failure(new Error('offline'));
+				vi.advanceTimersByTime(100);
+				client.redis._info = info;
+				for (let i = 0; i < 5; i++) {
+					await expect(lib.load()).rejects.toThrow(/Redis 7|parse Redis version/);
+					expect(breaker.state).toBe('probing');
+				}
+				client.redis._info = '# Server\nredis_version:7.4.0\n';
+				await lib.load();
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				breaker.destroy();
+				vi.useRealTimers();
+			}
+		});
+
 		it('records failure when load fails', async () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 5 });
 			client.redis.info = async () => { throw new Error('connection lost'); };

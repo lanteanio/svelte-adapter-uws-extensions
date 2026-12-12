@@ -287,6 +287,8 @@ describe('composite ratelimit', () => {
 			});
 			await expect(composite.consume(mockWs({ user: 'u', ip: '1.1.1.1', org: 'a}b' })))
 				.rejects.toThrow('NUL or brace');
+			await expect(composite.consume(mockWs({ user: 'u', ip: '1.1.1.1', org: 'a\0b' })))
+				.rejects.toThrow('ratelimit: tenant id must not contain a NUL byte (it is the bucket-key delimiter)');
 		});
 	});
 

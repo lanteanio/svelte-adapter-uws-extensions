@@ -136,7 +136,7 @@ export function createFunctionLibrary(client, code, options = {}) {
 
 	async function ensureVersion() {
 		if (versionChecked) return;
-		guardBreaker(b);
+		const release = guardBreaker(b);
 		let info;
 		try {
 			info = await client.redis.info('server');
@@ -146,12 +146,12 @@ export function createFunctionLibrary(client, code, options = {}) {
 		}
 		const major = parseRedisVersion(info);
 		if (major === null) {
-			b?.failure(new Error('could not parse Redis version'));
+			release();
 			throw new Error('redis functions: could not parse Redis version from INFO server');
 		}
 		if (major < 7) {
 			const err = new Error(`redis functions: requires Redis 7 or newer (server reports ${major}). Use redis.eval directly for older servers.`);
-			b?.failure(err);
+			release();
 			throw err;
 		}
 		b?.success();

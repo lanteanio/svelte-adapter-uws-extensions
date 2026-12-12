@@ -592,7 +592,7 @@ export function createRateLimit(client, options) {
 			throw new TypeError(`redis ratelimit: the tenant id ${source} must be a string without NUL, or none - got a value of type ${typeof tenantId}`);
 		}
 		if (tenantId.indexOf('\0') !== -1) {
-			throw new Error('redis ratelimit: tenant id must not contain a NUL byte');
+			throw new Error('ratelimit: tenant id must not contain a NUL byte (it is the bucket-key delimiter)');
 		}
 		return tenantId;
 	}
