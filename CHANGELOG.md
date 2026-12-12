@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The related projects section describes the RPC and subscription features of `svelte-realtime`.
 - The registry TTL sizing rule converts the heartbeat from milliseconds to seconds and explains the timing margin at the default.
 - The rate limiting guide identifies the default fixed window, the sliding-window and GCRA options and the per-IP upgrade window.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.

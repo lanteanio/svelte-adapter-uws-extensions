@@ -4917,7 +4917,7 @@ The adapter's `__chaos` harness on `createTestServer` covers the WS-frame outbou
 ## Related projects
 
 - [svelte-adapter-uws](https://github.com/lanteanio/svelte-adapter-uws) - The core adapter this package extends. Single-process WebSocket pub/sub, presence, replay, and more for SvelteKit on uWebSockets.js.
-- [svelte-realtime](https://github.com/lanteanio/svelte-realtime) - Opinionated full-stack starter built on the adapter. Auth, database, real-time CRUD, and deployment config out of the box.
+- [svelte-realtime](https://github.com/lanteanio/svelte-realtime) - Realtime RPC and reactive subscriptions for SvelteKit, built on svelte-adapter-uws.
 - [svelte-realtime-demo](https://github.com/lanteanio/svelte-realtime-demo) - Live demo of svelte-realtime. [Try it here.](https://svelte-realtime-demo.lantean.io/)
 
 ---
