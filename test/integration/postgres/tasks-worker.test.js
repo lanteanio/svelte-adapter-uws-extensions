@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
+import { runTogether } from '../../helpers/workers/overlap.js';
 
 const echoUrl = new URL('../../helpers/workers/echo.js', import.meta.url);
 const slowUrl = new URL('../../helpers/workers/slow.js', import.meta.url);
@@ -124,21 +125,7 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 			cleanupInterval: 0,
 			dispatchInterval: 0
 		});
-		runner.register('slow', null, {
-			worker: { path: slowUrl, pool: { size: 2, idleTimeout: 0 } }
-		});
-
-		const start = Date.now();
-		await Promise.all([
-			runner.run('slow', { input: { delayMs: 250 } }),
-			runner.run('slow', { input: { delayMs: 250 } })
-		]);
-		const elapsed = Date.now() - start;
-
-		// Both workers run in parallel; total elapsed should be close to
-		// one delay, not two. Allow generous slack for worker spawn cost
-		// (Windows + first-call import).
-		expect(elapsed).toBeLessThan(900);
+		expect(new Set(await runTogether(runner, 2)).size).toBe(2);
 
 		const res = await client.query(`SELECT status FROM ${TABLE}`);
 		expect(res.rows).toHaveLength(2);

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
+import { runTogether } from '../helpers/workers/overlap.js';
 import { createTaskRunner } from '../../src/postgres/tasks.js';
 
 const echoUrl = new URL('../helpers/workers/echo.js', import.meta.url);
@@ -217,24 +218,7 @@ describe('postgres tasks (worker thread executor)', () => {
 
 	describe('pool concurrency', () => {
 		it('runs concurrent calls in parallel up to pool size', async () => {
-			runner.register('slow', null, {
-				worker: { path: slowUrl, pool: { size: 3 } }
-			});
-
-			const start = Date.now();
-			const results = await Promise.all([
-				runner.run('slow', { input: { delayMs: 100 } }),
-				runner.run('slow', { input: { delayMs: 100 } }),
-				runner.run('slow', { input: { delayMs: 100 } })
-			]);
-			const elapsed = Date.now() - start;
-
-			expect(results).toHaveLength(3);
-			expect(results.every((r) => r.ok)).toBe(true);
-			// Three 100ms tasks running serially would take >=300ms; in
-			// parallel under a pool of 3 they should finish in <250ms even
-			// accounting for worker spawn overhead.
-			expect(elapsed).toBeLessThan(1000);
+			expect(new Set(await runTogether(runner, 3)).size).toBe(3);
 		});
 
 		it('queues calls beyond pool size', async () => {

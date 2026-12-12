@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- PostgreSQL worker tests check that separate threads run concurrently even on a busy host.
 - Redis peers receive the time left after subscription setup so they can return partial results before a topic broadcast ends.
 - The erasure guide explains how to select the same Redis client for room writes and erasure on Realtime versions that expect raw ioredis.
 - Topic broadcasts wait for the Redis subscription before timing peer discovery and ignore breaker results from expired probes.
