@@ -58,7 +58,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option } from '../shared/options.js';
 
 /** Relay message kinds (the `k` field on every envelope). */
@@ -243,9 +243,12 @@ export function createTopicBroadcast(client, options = {}) {
 			if (destroyed || settled || monotonicNow() >= deadline) { cancel(); return; }
 			settled = true;
 			try {
-				redis.publish(channel, msg).then(() => b?.success(), (err) => b?.failure(err));
+				redis.publish(channel, msg).then(
+					() => admittedBreaker(b, release)?.success(),
+					err => admittedBreaker(b, release)?.failure(err)
+				);
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, release)?.failure(err);
 			}
 		};
 		if (subscriberReady) {
@@ -260,12 +263,13 @@ export function createTopicBroadcast(client, options = {}) {
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
 	async function refreshPresence() {
 		if (destroyed) return;
-		try { guardBreaker(b); } catch { return; }
+		let admission;
+		try { admission = guardBreaker(b); } catch { return; }
 		try {
 			await evalCached(redis, REFRESH_PRESENCE, 1, presenceKey, instanceId, presenceTtlMs);
-			b?.success();
+			admittedBreaker(b, admission)?.success();
 		} catch (err) {
-			b?.failure(err);
+			admittedBreaker(b, admission)?.failure(err);
 			// Best-effort: a missed stamp self-corrects on the next tick; a live
 			// instance only drops out after a full TTL of silence.
 		}
@@ -277,13 +281,14 @@ export function createTopicBroadcast(client, options = {}) {
 	 * @returns {Promise<string[]>}
 	 */
 	async function liveInstances() {
-		try { guardBreaker(b); } catch { return []; }
+		let admission;
+		try { admission = guardBreaker(b); } catch { return []; }
 		try {
 			const members = await evalCached(redis, READ_PRESENCE, 1, presenceKey, presenceTtlMs);
-			b?.success();
+			admittedBreaker(b, admission)?.success();
 			return Array.isArray(members) ? members : [];
 		} catch (err) {
-			b?.failure(err);
+			admittedBreaker(b, admission)?.failure(err);
 			return [];
 		}
 	}
@@ -458,7 +463,9 @@ export function createTopicBroadcast(client, options = {}) {
 
 			pending.set(ref, { collect, finish: () => finish('complete') });
 			cancelPublish = publish(request, encodedRequest, deadline);
-			liveInstances().then(live => {
+			// send() waits on the same subscription. An unlisted peer cannot
+			// respond until the publish has been submitted.
+			Promise.all([liveInstances(), subscriberReady]).then(([live]) => {
 				if (finished) return;
 				if (monotonicNow() >= deadline) return finish('timeout');
 				remaining = new Set(live.filter(id => id !== instanceId));

@@ -179,6 +179,28 @@ describe('redis topic-broadcast coordinator', () => {
 			expect(await result).toEqual([]);
 		});
 
+		it('gives an unlisted peer a discovery window after delayed subscription', async () => {
+			const peer = make();
+			peer.onRequest(serve(['peer']));
+			await vi.advanceTimersByTimeAsync(0);
+			await client.redis.zrem(client.key('{topic-broadcast}:instances'), peer.instanceId);
+			const gate = Promise.withResolvers();
+			const duplicate = client.duplicate.bind(client);
+			client.duplicate = (...args) => {
+				const sub = duplicate(...args);
+				const subscribe = sub.subscribe.bind(sub);
+				sub.subscribe = async (...channels) => { await gate.promise; return subscribe(...channels); };
+				return sub;
+			};
+			const origin = make();
+			origin.onRequest(serve(['local']));
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 500 });
+			await vi.advanceTimersByTimeAsync(100);
+			gate.resolve();
+			await vi.advanceTimersByTimeAsync(50);
+			expect(await result).toEqual(['local', 'peer']);
+		});
+
 		it('cancels a request waiting on subscribe and releases its breaker probe', async () => {
 			const subscribe = Promise.withResolvers();
 			const duplicate = client.duplicate.bind(client);
@@ -203,6 +225,26 @@ describe('redis topic-broadcast coordinator', () => {
 				subscribe.resolve(1);
 				await vi.advanceTimersByTimeAsync(0);
 				expect(publish).not.toHaveBeenCalled();
+				release();
+			} finally { breaker.destroy(); }
+		});
+
+		it('ignores a late publish acknowledgement after its probe expired', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 30, probeTimeout: 80 });
+			try {
+				const ack = Promise.withResolvers();
+				const publish = vi.spyOn(client.redis, 'publish').mockImplementationOnce(() => ack.promise);
+				breaker.failure(new Error('down'));
+				await vi.advanceTimersByTimeAsync(40);
+				const result = make({ breaker }).broadcast('room', 'ping', null, { timeoutMs: 30 });
+				await vi.advanceTimersByTimeAsync(140);
+				expect(await result).toEqual([]);
+				expect(publish).toHaveBeenCalledOnce();
+				const release = breaker.guard();
+				ack.resolve(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(breaker.state).toBe('probing');
+				expect(() => breaker.guard()).toThrow();
 				release();
 			} finally { breaker.destroy(); }
 		});
