@@ -4572,7 +4572,9 @@ const redis = createRedisClient({
 const lock = createDistributedLock(redis);           // keys: tenant-A:lock:...
 const sess = createDistributedSession(redis);        // keys: tenant-A:sess:...
 const idem = createIdempotencyStore(redis);          // keys: tenant-A:idem:...
-const registry = createConnectionRegistry(redis);    // keys: tenant-A:conns:...
+const registry = createConnectionRegistry(redis, {   // keys: tenant-A:conns:...
+  identify: ws => ws.getUserData()?.userId
+});
 ```
 
 Each extension has its own per-extension default sub-prefix (`lock:`, `sess:`, `idem:`, `fence:`, `''` for registry, whose keys start `conns:` and `regsess:`) that stacks **after** the client's prefix, so two extensions on the same client cannot collide with each other either.
@@ -4600,7 +4602,7 @@ const sharded = createShardedBus(redis, {
 });
 ```
 
-The `createConnectionRegistry` extension is the exception in this category: its channels are built via `client.key(keyPrefix + '__registry-events')` at the application layer, so a registry-level `keyPrefix` option DOES isolate registry channels too. Pass `createConnectionRegistry(redis, { keyPrefix: \`tenant-${tenantId}:\` })` if you mount it on a shared client without a client-level prefix.
+The `createConnectionRegistry` extension is the exception in this category: its channels are built via `client.key(keyPrefix + '__registry-events')` at the application layer, so a registry-level `keyPrefix` option DOES isolate registry channels too. Pass `createConnectionRegistry(redis, { identify: ws => ws.getUserData()?.userId, keyPrefix: \`tenant-${tenantId}:\` })` if you mount it on a shared client without a client-level prefix.
 
 ### Topic-name collisions on the sharded bus
 
@@ -4636,13 +4638,15 @@ export function tenantStack(tenantId) {
   });
   const lock     = createDistributedLock(redis);     // keys auto-prefixed via client
   const idem     = createIdempotencyStore(redis);    // keys auto-prefixed via client
-  const registry = createConnectionRegistry(redis);  // keys + channels auto-prefixed via client
+  const registry = createConnectionRegistry(redis, {
+    identify: ws => ws.getUserData()?.userId
+  });
 
   return { redis, bus, lock, idem, registry };
 }
 ```
 
-Then route every per-request piece of state through the tenant-specific stack:
+Route each request through the tenant-specific stack. If you use the [connection registry](#connection-registry), forward the socket's open and close hooks to that same stack's registry.
 
 ```js
 // hooks.ws.js
