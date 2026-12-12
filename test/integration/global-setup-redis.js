@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack, runCompose } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -58,6 +58,6 @@ export default async function setup() {
 
 	return async () => {
 		console.log('[integration:redis] tearing down docker compose stack...');
-		composeDown();
+		await stopStack(PROJECT_NAME, composePath);
 	};
 }

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 // Compose can start some services before the daemon reports a busy host
 // port. Repeating the same up converges that project without discarding
@@ -17,6 +17,19 @@ export function runCompose(command, args, options) {
 		return attempt();
 	}
 	return result;
+}
+
+// A synchronous down blocks the Vitest coordinator while it is still
+// receiving shutdown acknowledgements from the last worker.
+export function stopStack(project, file) {
+	return new Promise((resolve, reject) => {
+		const child = spawn('docker', ['compose', '-p', project, '-f', file, 'down', '-v'], { stdio: 'inherit', windowsHide: true });
+		child.on('error', reject);
+		child.on('close', (code, signal) => {
+			if (code === 0) resolve();
+			else reject(new Error('docker compose down failed for ' + project + ' (' + (signal ?? code) + ')'));
+		});
+	});
 }
 
 /**

@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import { createPgClient } from '../../src/postgres/index.js';
-import { removeFailedStack, runCompose } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 import { verifyPostgresVersion } from '../../scripts/check-postgres-support.js';
 
 const composePath = fileURLToPath(new URL('./docker-compose.pgbouncer.yml', import.meta.url));
@@ -40,5 +40,5 @@ export default async function setup() {
 		compose(['up', '-d', '--wait']);
 		await Promise.all([ready(url(session)), ready(url(transaction))]);
 	} catch (error) { removeFailedStack(() => compose(['down', '-v']), project, composePath); throw error; }
-	return () => compose(['down', '-v']);
+	return () => stopStack(project, composePath);
 }

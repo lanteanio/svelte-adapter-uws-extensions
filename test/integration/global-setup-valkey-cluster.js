@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack, runCompose } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 // Valkey Cluster global-setup: the Valkey analogue of global-setup-cluster.js.
 // Brings up the 6-node Valkey cluster (docker-compose.valkey-cluster.yml) and
@@ -126,6 +126,6 @@ export default async function setup({ largeRelayBuffers = false } = {}) {
 
 	return async () => {
 		console.log('[integration-valkey-cluster] tearing down docker compose stack...');
-		compose(['down', '-v']);
+		await stopStack(PROJECT_NAME, composePath);
 	};
 }

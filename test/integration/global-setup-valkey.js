@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { removeFailedStack, runCompose } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 // Valkey integration tier: brings up a real Valkey server and points
 // INTEGRATION_REDIS_URL at it, so the Redis-backed integration suite
@@ -56,6 +56,6 @@ export default async function setup() {
 
 	return async () => {
 		console.log('[integration:valkey] tearing down docker compose stack...');
-		compose(['down', '-v']);
+		await stopStack(PROJECT_NAME, composePath);
 	};
 }

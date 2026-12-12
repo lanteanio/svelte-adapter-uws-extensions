@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPgClient } from '../../src/postgres/index.js';
 import { verifyPostgresVersion } from '../../scripts/check-postgres-support.js';
-import { removeFailedStack, runCompose } from './helpers/failed-start.js';
+import { removeFailedStack, runCompose, stopStack } from './helpers/failed-start.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const composePath = path.join(__dirname, 'docker-compose.yml');
@@ -59,6 +59,6 @@ export default async function setup() {
 
 	return async () => {
 		console.log('[integration:postgres] tearing down docker compose stack...');
-		compose(['down', '-v']);
+		await stopStack(PROJECT_NAME, composePath);
 	};
 }
