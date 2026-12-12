@@ -122,6 +122,8 @@ describeIntegration('redis presence (integration)', () => {
 		await tracker.hooks.close(short, { code: 1006, platform });
 		expect(await tracker.count('closing')).toBe(1);
 		await vi.waitFor(async () => expect(await tracker.count('closing')).toBe(0));
+		// Redis can expire the field before the local grace timer announces the leave.
+		await vi.waitFor(() => expect(leaveDiffsFor(platform, 'short')).toHaveLength(1));
 		expect(tracker.releaseHeld('closing', 'short')).toBe(false);
 	});
 

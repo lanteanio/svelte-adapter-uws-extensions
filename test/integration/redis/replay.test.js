@@ -9,6 +9,7 @@ import { replayGenerationCases } from '../../helpers/replay-generations.js';
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
+import { waitRedisMs } from '../helpers/backend-clock.js';
 import { createReplay } from '../../../src/redis/replay.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 
@@ -408,14 +409,18 @@ describeIntegration('redis replay (integration)', () => {
 		for (const storage of ['sortedset', 'stream']) {
 			it(`${storage}: evicts the least recently published topic and never reuses its epoch`, async () => {
 				const r = createReplay(client, { storage, size: 5, maxTopics: 2 });
+				// The Lua use stamps and registry scores come from Redis TIME.
+				const used = async topic => Number(await client.redis.get(client.key('replay:used:{' + topic + '}')));
 				await r.publish(platform, 'a', 'created', { id: 1 });
-				await new Promise((resolve) => setTimeout(resolve, 1100));
+				await waitRedisMs(client, 1100);
 				await r.publish(platform, 'b', 'created', { id: 1 });
-				await new Promise((resolve) => setTimeout(resolve, 1100));
+				const bEpoch = await r.currentEpoch('b');
+				expect(await used('b')).toBeGreaterThan(await used('a'));
+				await waitRedisMs(client, 1100);
 				// A steady publish to a stamps its use in a's own slot.
 				await r.publish(platform, 'a', 'created', { id: 2 });
-				const bEpoch = await r.currentEpoch('b');
-				await new Promise((resolve) => setTimeout(resolve, 1100));
+				expect(await used('a')).toBeGreaterThan(await used('b'));
+				await waitRedisMs(client, 1100);
 				await r.publish(platform, 'c', 'created', { id: 1 });
 
 				expect(await r.seq('a')).toBe(2);

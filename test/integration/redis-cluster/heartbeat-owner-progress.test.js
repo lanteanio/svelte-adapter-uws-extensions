@@ -4,6 +4,8 @@ import { clusterClient } from '../helpers/cluster-client.js';
 import { resetBackendKeys } from '../helpers/backend.js';
 import { createConnectionRegistry } from '../../../src/redis/registry.js';
 import { createPresence } from '../../../src/redis/presence.js';
+import { storageKey } from '../../helpers/cursor-erasure.js';
+import { parseSnapshot } from '../../../src/redis/cursor/erase.js';
 import { createRedisIo } from '../../../src/redis/cursor/redis-io.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
@@ -144,10 +146,16 @@ it('keeps cursor snapshots and sweeps landing on a healthy master while another 
 			io.queueSnapshot(slow, 'k', {}, { x });
 			io.queueSnapshot(healthy, 'k', {}, { x });
 			flush();
-			await vi.waitFor(async () => expect(JSON.parse(await redis.hget(io.hashKey(healthy), 'k')).data).toEqual({ x }), { timeout: 400, interval: 10 });
-			await redis.hset(io.hashKey(healthy), 'stale', JSON.stringify({ user: 'gone', data: {}, ts: Date.now() - 5000 }));
+			const { target, ts } = await vi.waitFor(async () => {
+				const target = await storageKey(redis, io.hashKey(healthy));
+				const row = parseSnapshot(await redis.hget(target, 'k'));
+				expect(row?.data).toEqual({ x });
+				return { target, ts: row.ts };
+			}, { timeout: 400, interval: 10 });
+			await redis.hset(target, 'stale', JSON.stringify({ user: 'gone', data: {}, ts: ts - 5000 }));
 			sweep();
-			await vi.waitFor(async () => expect(await redis.hexists(io.hashKey(healthy), 'stale')).toBe(0), { timeout: 400, interval: 10 });
+			await vi.waitFor(async () => expect(await redis.hexists(target, 'stale')).toBe(0), { timeout: 400, interval: 10 });
+			expect(await redis.hexists(target, 'k')).toBe(1);
 		}
 		expect(Date.now() - started).toBeLessThan(2500);
 	} finally {
