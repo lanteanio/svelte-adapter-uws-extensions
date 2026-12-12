@@ -160,6 +160,24 @@ describe('connection registry inbound bus', () => {
 		}
 	});
 
+	it('rejects invalid group limits before scheduling heartbeats or writing metadata', () => {
+		const client = mockRedisClient('group-refusal:');
+		const interval = vi.fn(() => ({}));
+		const write = vi.spyOn(client.redis, 'hmset');
+		setRuntimeEnv({ timers: { setInterval: interval } });
+		try {
+			for (const maxEnvelopeBytes of [0, -1, NaN, '65536']) {
+				expect(() => createGroup(client, 'room', { maxEnvelopeBytes, meta: { title: 'unused' } }))
+					.toThrow(/maxEnvelopeBytes must be a positive integer/);
+			}
+			expect({ intervals: interval.mock.calls.length, writes: write.mock.calls.length })
+				.toEqual({ intervals: 0, writes: 0 });
+		} finally {
+			resetRuntimeEnv();
+			write.mockRestore();
+		}
+	});
+
 	it('tells the caller when an outbound envelope is too large to publish', async () => {
 		// Encoding inside the Redis try-block means the refusal is caught by
 		// the failure handler: `send` resolves as if delivered, the message

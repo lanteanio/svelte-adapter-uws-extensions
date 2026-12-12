@@ -399,6 +399,11 @@ export function createGroup(client, name, options = {}) {
 	if (onFull != null && typeof onFull !== 'function') throw new Error('redis group: onFull must be a function');
 	if (onClose != null && typeof onClose !== 'function') throw new Error('redis group: onClose must be a function');
 
+	// Refuse invalid limits before writing metadata or starting a heartbeat
+	// that a failed constructor would leave running without a destroy handle.
+	const busValidator = createBusValidator({ label: 'redis group', maxBytes: options.maxEnvelopeBytes });
+	const maxEnvelopeBytes = busValidator.maxBytes;
+
 	const instanceId = randomBytes(8).toString('hex');
 	const redis = client.redis;
 
@@ -565,12 +570,6 @@ export function createGroup(client, name, options = {}) {
 	let subscriber = null;
 	/** @type {import('svelte-adapter-uws').Platform | null} */
 	let subscribedPlatform = null;
-
-	// Inbound bus guard: the event channel accepts messages from a shared
-	// transport, so cap raw bytes before JSON.parse like every sibling bus
-	// module.
-	const busValidator = createBusValidator({ label: 'redis group', maxBytes: options.maxEnvelopeBytes });
-	const maxEnvelopeBytes = busValidator.maxBytes;
 
 	// Inbound events are applied strictly in arrival order through this
 	// chain. CLOSE must consult Redis before it may latch, and without the
