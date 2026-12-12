@@ -32,12 +32,16 @@ describe('Redis background queue metrics', () => {
 		const a = createDeadLetter(client, { metrics: ma, ttlMs: 60000 });
 		const b = createDeadLetter(client, { metrics: mb, ttlMs: 60000 });
 		stores.push(a, b);
-		const failedAt = (await redisNowMs(client)) - 2000;
+		const failedAt = (await redisNowMs(client)) - 20000;
 		await a.add({ webhookId: 'hook', topic: 'orders', event: 'created', data: { text: 'x'.repeat(256000) }, attempts: 3, error: 'delivery failed', failedAt });
 		await until(() => gauge(ma, 'queued') + gauge(mb, 'queued') === 1);
 		const [owner, oldMetrics, nextMetrics] = gauge(ma, 'queued') ? [a, ma, mb] : [b, mb, ma];
-		expect(gauge(oldMetrics, 'oldest_age_seconds')).toBeGreaterThanOrEqual(1.9);
-		expect(gauge(oldMetrics, 'oldest_age_seconds')).toBeLessThan(10);
+		// A correction between add and sample can move server time backwards.
+		// Compare a fresh sample with the same clock that stamped the queue.
+		await until(async () => {
+			const age = (await redisNowMs(client) - failedAt) / 1000;
+			return Math.abs(gauge(oldMetrics, 'oldest_age_seconds') - age) < 0.25;
+		});
 		expect(oldMetrics.serialize()).not.toContain('svelte_realtime_background_total{kind="dlq"');
 		expect(oldMetrics.serialize()).not.toContain('svelte_realtime_background_inflight{kind="dlq"');
 		owner.destroy();
