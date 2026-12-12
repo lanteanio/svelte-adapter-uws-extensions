@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import {
 	checkExamples,
 	packageImportProblems,
@@ -7,6 +7,14 @@ import {
 } from '../scripts/check-doc-code.js';
 
 describe('documentation examples', () => {
+	// Build the shared TypeScript program once, outside the per-example deadline.
+	beforeAll(() => {
+		expect(packageImportProblems({
+			language: 'js',
+			content: "import { migrate } from 'svelte-adapter-uws-extensions/postgres';"
+		})).toEqual([]);
+	}, 30000);
+
 	it('refuses a missing import even when the example still parses', () => {
 		const body = '```js\nconst breaker = createCircuitBreaker();\n```';
 		expect(() => checkExamples({ 'README.md': body })).toThrow('missing import or declaration for createCircuitBreaker');
