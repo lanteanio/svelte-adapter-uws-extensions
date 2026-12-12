@@ -53,6 +53,8 @@ links to individual options and examples.
 
 ### Fixed
 
+- Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
+
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
 
 - Redis identity revocation retries a failed presence release after a synchronous close and continues closing other identities while the failed record remains unacknowledged.

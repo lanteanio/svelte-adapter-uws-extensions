@@ -329,6 +329,8 @@ export function createShardedBus(client, options = {}) {
 	/** @type {ReturnType<typeof setTimeout> | null} pending reconcile: the debounce after a subscriber error, or a retry */
 	let reconcileTimer = null;
 	let reconcileDueAt = 0;
+	let reconciling = false;
+	let reconcileAgain = false;
 	// Bumped by subClose. A topology refresh or a subscribe still awaiting Redis
 	// when the bus closes sees a different generation and stops before it opens
 	// a connection or records state that nothing would clean up.
@@ -1096,6 +1098,7 @@ export function createShardedBus(client, options = {}) {
 			}
 			return false;
 		}
+		if (generation !== subGeneration) return true;
 		const moved = [];
 		for (const channel of subscribedChannels) {
 			const ownerId = ownerIdForSlot(keySlot(channel));
@@ -1159,6 +1162,12 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	function scheduleReconcile(delayMs = 0) {
+		// Slot moves during SSUBSCRIBE invalidate the current snapshot.
+		// Share one concurrency budget and refresh once after it drains.
+		if (reconciling) {
+			reconcileAgain = true;
+			return;
+		}
 		const dueAt = monotonicNow() + delayMs;
 		if (reconcileTimer !== null) {
 			// A subscriber error does not wait out a pending retry's backoff.
@@ -1166,24 +1175,35 @@ export function createShardedBus(client, options = {}) {
 			clearTimer(reconcileTimer);
 		}
 		reconcileDueAt = dueAt;
-		reconcileTimer = setTimer(() => {
+		reconcileTimer = setTimer(async () => {
 			reconcileTimer = null;
 			const generation = subGeneration;
-			subReconcile().then((complete) => {
-				// One that outlived a close leaves the retry state alone.
-				if (generation !== subGeneration) return;
-				if (complete) {
-					reconcileRetryMs = 0;
-					subscriberEndReported = false;
-					hints?.restoreEnded();
-					return;
-				}
-				if (!subReady) return;
-				reconcileRetryMs = reconcileRetryMs === 0
-					? RECONCILE_RETRY_FIRST_MS
-					: Math.min(reconcileRetryMs * 2, RECONCILE_RETRY_MAX_MS);
-				scheduleReconcile(reconcileRetryMs);
-			}, (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RECONCILE, { error: err }));
+			reconciling = true;
+			let complete = false;
+			try {
+				complete = await subReconcile();
+			} catch (err) {
+				if (generation === subGeneration) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RECONCILE, { error: err });
+			}
+			// A pass that outlived a close must not unlock a new generation.
+			if (generation !== subGeneration) return;
+			reconciling = false;
+			if (reconcileAgain) {
+				reconcileAgain = false;
+				scheduleReconcile();
+				return;
+			}
+			if (complete) {
+				reconcileRetryMs = 0;
+				subscriberEndReported = false;
+				hints?.restoreEnded();
+				return;
+			}
+			if (!subReady) return;
+			reconcileRetryMs = reconcileRetryMs === 0
+				? RECONCILE_RETRY_FIRST_MS
+				: Math.min(reconcileRetryMs * 2, RECONCILE_RETRY_MAX_MS);
+			scheduleReconcile(reconcileRetryMs);
 		}, delayMs);
 		if (reconcileTimer.unref) reconcileTimer.unref();
 	}
@@ -1534,6 +1554,8 @@ export function createShardedBus(client, options = {}) {
 		reopenRetryMs = 0;
 		subscriberEndReported = false;
 		topologyRefresh = null;
+		reconciling = false;
+		reconcileAgain = false;
 		if (reconcileTimer !== null) {
 			clearTimer(reconcileTimer);
 			reconcileTimer = null;

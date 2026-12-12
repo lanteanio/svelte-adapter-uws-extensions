@@ -611,14 +611,13 @@ function fakeCluster() {
 		},
 		setOwner(id) { owner = id; },
 		setSlotsDown(down) { slotsDown = down; },
-		redis: {
+		redis: Object.assign(new EventEmitter(), {
 			info: async () => '# Server\nredis_version:7.2.0\n',
 			// A fresh array per call, as ioredis returns.
 			nodes: () => [...masters],
 			cluster: () => slotsReply(),
-			spublish: async () => 0,
-			on() {}
-		}
+			spublish: async () => 0
+		})
 	};
 }
 
@@ -633,6 +632,35 @@ async function followedCluster() {
 }
 
 describe('cluster-only failure paths', () => {
+	it('serializes topology changes while a moved subscription batch is pending', async () => {
+		const { cluster, bus } = await followedCluster();
+		const gate = Promise.withResolvers();
+		const nodeB = cluster.conns.get('node-b');
+		try {
+			for (let i = 1; i < 140; i++) await bus.follow('room:' + i);
+			nodeB.gate = gate.promise;
+			cluster.setOwner('node-b');
+			cluster.redis.emit('-node');
+			await expect.poll(() => nodeB.attempts).toBe(64);
+			cluster.redis.emit('+node');
+			cluster.redis.emit('node error');
+			// A second pass must wait for the first 64 replies, and must
+			// still pick up another move that happens before those replies.
+			await settle();
+			expect(nodeB.attempts).toBe(64);
+			cluster.setOwner('node-a');
+			const nodeA = cluster.conns.get('node-a');
+			const previous = nodeA.attempts;
+			gate.resolve();
+			await expect.poll(() => nodeA.attempts).toBeGreaterThan(previous);
+			await expect.poll(() => nodeA.subscribed.size).toBe(140);
+			expect(nodeB.attempts).toBeLessThanOrEqual(140);
+		} finally {
+			gate.resolve();
+			await bus.deactivate();
+		}
+	});
+
 	it('a shard channel refused on its new owner is reported by its slot, once per failure streak', async () => {
 		const { cluster, bus } = await followedCluster();
 		cluster.setOwner('node-b');
@@ -759,13 +787,11 @@ describe('cluster-only failure paths', () => {
 			nodeB.refuse = true;
 			sink = captureRegistered();
 			cluster.conns.get('node-a').emit('error', new Error('MOVED'));
-			await settle(60);
-			expect(nodeB.attempts).toBeGreaterThan(4);
+			await expect.poll(() => nodeB.attempts).toBeGreaterThan(4);
 			expect(sink.ids().filter((id) => id === EXTENSIONS_ERROR_IDS.SHARDED_CHANNEL_RECONCILE)).toHaveLength(1);
 
 			nodeB.refuse = false;
-			await settle(60);
-			expect(nodeB.subscribed.has(CHANNEL)).toBe(true);
+			await expect.poll(() => nodeB.subscribed.has(CHANNEL)).toBe(true);
 			const attempts = nodeB.attempts;
 			await settle(30);
 			expect(nodeB.attempts).toBe(attempts);
