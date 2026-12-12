@@ -231,6 +231,23 @@ capability check degraded to permanently-absent with nothing logged anywhere. A
 ASCII. `sameSite` is now matched case-insensitively, so `'lax'` and `'none'`
 keep working.
 
+### Capability cookie name and browser requirements
+
+**Symptom.** With secure cookies at path `/`, the default name changes from
+`sauws_cap` to `__Host-sauws_cap`. A required check treats the old name as
+absent, including on reconnect. A sub-second lifetime or an invalid combination
+of browser attributes now throws at construction.
+
+**Action.** Coordinate the cookie name across page issuers and upgrade hooks.
+Refresh page responses before requiring the new cookie. To keep the old name
+during a staged rollout, set `cookieName: 'sauws_cap'` explicitly on both.
+The old name lacks the browser's host-prefix protection.
+
+- Set `ttlSeconds` to at least 1 so the cookie survives whole-second rounding.
+- Use `secure: true` for `sameSite: 'None'` and for either cookie name prefix
+  `__Secure-` or `__Host-`.
+- Set `path: '/'` with `__Host-`.
+
 ### Every bus module refuses an invalid `maxEnvelopeBytes`
 
 **Symptom.** `<module>: maxEnvelopeBytes must be a positive integer (bytes), got

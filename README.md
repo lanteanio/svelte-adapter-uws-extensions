@@ -4382,9 +4382,18 @@ An unknown posture string degrades to the `normal` budget, so forwarding an unex
 
 ### Capability cookie
 
-`capabilityCookie` (`svelte-adapter-uws-extensions/capability-cookie`) raises the per-request cost for a bot hitting `/ws` directly from "one TCP+TLS handshake" to "load the HTML page, run its JS, present a short-lived signed cookie". The page response sets a signed cookie (an HMAC of `nonce | issuedAt | salt` via `node:crypto`); the upgrade hook verifies it in O(1) before any backend lookup. This stops commodity DDoS toolkits that target `/ws` directly. It does **not** stop a headless-browser attacker that actually runs the page JS - a stated limitation, not a gap.
+`capabilityCookie` (`svelte-adapter-uws-extensions/capability-cookie`) issues a
+short-lived signed cookie on a page response. The upgrade hook can require it
+before a backend lookup. Anyone who can fetch the page can obtain a cookie.
+Keep application authentication in the upgrade hook. Each issue or refresh
+signs a fresh random nonce with HMAC and carries no application session ID.
 
-No Redis dependency: the whole point is to reject before any backend work. Each issued or refreshed cookie contains a fresh random nonce, never an application session identifier. It is an admission capability, not proof of an authenticated user; keep normal authentication in the upgrade hook.
+The default `__Host-sauws_cap` cookie is secure, has path `/` and omits the
+Domain attribute. In browsers that enforce the prefix, a sibling domain cannot
+plant a matching cookie that remains after the host cookie expires. A custom
+name without `__Host-`, an insecure cookie or a narrower path loses this
+protection. See the [migration steps](./MIGRATION.md#capability-cookie-name-and-browser-requirements)
+before rolling out the new name.
 
 Generate the secret once and keep it out of the repo. Both current and previous secrets require at least 16 characters with at least 8 distinct characters. These startup checks detect common placeholders; they cannot measure entropy. Generate a random key because an observer holds both the cookie's message and its signature and can guess a weak key offline:
 
@@ -4424,7 +4433,7 @@ export function upgrade({ headers, platform }) {
 
 #### Secret rotation
 
-If the HMAC secret rotates or the cookie expires mid-session, a WS reconnect would otherwise fail. The module ships two answers, both in-scope (not a follow-on):
+To keep reconnects working across key rotation and expiry, refresh on page responses and allow a short overlap between keys.
 
 - `cap.refresh(event, response)` issues a fresh nonce under the current secret. Existing cookies remain verifiable until expiry, but their payload is never copied into a refreshed cookie.
 - The verifier accepts cookies signed by either the current **or** the immediately-previous secret during a rotation window. Configure the old secret as `previousSecret` for the duration of the window, then drop it.
@@ -4443,11 +4452,11 @@ const cap = capabilityCookie({
 | Option | Default | Description |
 |---|---|---|
 | `secret` | *required* | HMAC secret. At least 16 characters with at least 8 distinct ones - length is not entropy, and a padded placeholder is the shape a weak secret takes. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
-| `ttlSeconds` | `300` | Cookie lifetime in seconds. Fractional values retain their precision for server-side expiry; the cookie's `Max-Age` is floored to an integer. An expired cookie is invalid even under the current secret. |
+| `ttlSeconds` | `300` | Cookie lifetime in seconds, at least 1. Server-side expiry retains fractions. The cookie's `Max-Age` rounds down. An expired cookie is invalid even under the current secret. |
 | `previousSecret` | - | Immediately-previous secret, accepted during a rotation window. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
-| `cookieName` | `'sauws_cap'` | Cookie name. Must be an RFC 6265 token (letters, digits and ``!#$%&'*+-.^_`|~``); anything else serializes into a header the browser silently drops, which degrades the capability check to permanently-absent with nothing logged. |
+| `cookieName` | `'__Host-sauws_cap'` when secure at `/`, otherwise `'sauws_cap'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
 | `secure` | `true` | Set the `Secure` attribute. |
-| `sameSite` | `'Lax'` | SameSite policy (`'Strict'` / `'Lax'` / `'None'`). Matched case-insensitively and normalized. |
+| `sameSite` | `'Lax'` | SameSite policy (`'Strict'` / `'Lax'` / `'None'`). Matched case-insensitively and normalized. `'None'` requires `secure: true`. |
 | `path` | `'/'` | Cookie path. Must start with `/` and contain only printable ASCII other than whitespace, `;`, `,` and `"`. Percent-encode anything outside that set: a header value is bytes, and a raw NUL or non-ASCII path makes the header layer throw on every issued cookie. |
 | `metrics` | - | Prometheus registry. Registers `capability_cookie_misses_total{reason}`: `missing` counts an absent cookie only when `required` (a first visit in normal posture is not a miss), `invalid` counts every presented cookie that fails to verify, required or not. Expired cookies land under `invalid`, sharing the same admission failure signal as unauthentic cookies; `refresh()` on page responses keeps live users out of that bucket. |
 
@@ -4456,10 +4465,14 @@ const cap = capabilityCookie({
 | Method | Description |
 |---|---|
 | `issue(event, response)` | Set the capability cookie on a fresh page response. |
-| `refresh(event, response)` | Re-issue from a still-valid presented cookie; falls back to a fresh issue. |
+| `refresh(event, response)` | Issue a new nonce under the current secret, independent of the presented cookie. |
 | `verify(cookieHeader, { required })` | Validate a presented `Cookie` header. Accepts the current or previous secret. Returns `true` to admit. |
 
-Verification checks each well-formed candidate against every configured key using constant-time signature comparison until one succeeds. A header containing only malformed candidates incurs one dummy check per key.
+Verification checks up to eight well-formed candidates against every configured
+key using constant-time signature comparison until one succeeds. Malformed or
+oversized values do not consume those slots. A header containing only malformed
+matches incurs one dummy check per key. A missing cookie passes unless required.
+If matching cookies are present and none verifies, admission fails in either mode.
 
 ---
 

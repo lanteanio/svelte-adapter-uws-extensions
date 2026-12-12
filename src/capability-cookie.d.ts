@@ -3,18 +3,21 @@ import type { MetricsRegistry } from './prometheus/index.js';
 export interface CapabilityCookieOptions {
 	/** HMAC secret. At least 16 characters and 8 distinct characters; use a cryptographically generated key. */
 	secret: string;
-	/** Cookie lifetime in seconds. @default 300 */
+	/** Cookie lifetime in seconds, at least 1. @default 300 */
 	ttlSeconds?: number;
 	/** Immediately-previous secret, accepted during a rotation window; the same strength checks as secret apply. */
 	previousSecret?: string;
-	/** Cookie name. @default 'sauws_cap' */
+	/**
+	 * Defaults to `__Host-sauws_cap` when secure at path `/`, otherwise `sauws_cap`.
+	 * Both `__Secure-` and `__Host-` require secure. `__Host-` also requires path `/`.
+	 */
 	cookieName?: string;
 	/** Set the `Secure` attribute. @default true */
 	secure?: boolean;
 	/**
 	 * SameSite policy, matched case-insensitively and emitted in canonical
 	 * casing - `'lax'` works and is sent as `SameSite=Lax`. Only the three
-	 * RFC 6265 values are accepted; anything else throws at construction.
+	 * RFC 6265 values are accepted. `None` requires `secure: true`.
 	 * @default 'Lax'
 	 */
 	sameSite?: 'Strict' | 'Lax' | 'None' | (string & {});
@@ -43,7 +46,9 @@ export interface CapabilityCookie {
 	refresh(event: any, response: any): void;
 	/**
 	 * Validate a presented `Cookie` header value. Accepts a cookie signed by the
-	 * current OR previous secret (rotation window). Returns `true` to admit.
+	 * current or previous secret (rotation window). Up to eight well-formed
+	 * candidates are checked. A missing cookie passes unless required.
+	 * An invalid cookie always fails if no checked candidate verifies.
 	 */
 	verify(cookieHeader: string | null | undefined, opts?: CapabilityCookieVerifyOptions): boolean;
 }

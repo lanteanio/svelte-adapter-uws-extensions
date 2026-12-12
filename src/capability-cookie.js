@@ -1,16 +1,10 @@
 /**
  * Capability cookie for svelte-adapter-uws upgrade admission.
  *
- * Raises the per-request cost for a bot hitting `/ws` directly from "one TCP+TLS
- * handshake" to "load the HTML page, run its JS, present a short-lived signed
- * cookie". The HTML page response sets a signed cookie (an HMAC of
- * `nonce | issuedAt | salt`); the WebSocket upgrade hook verifies it in O(1)
- * with one HMAC computation and a constant-time compare, before any backend
- * lookup. A client with no valid cookie is rejected at sub-microsecond cost.
- *
- * This stops commodity DDoS toolkits that target `/ws` directly. It does NOT stop
- * a headless-browser attacker that actually runs the page JS - that is a stated,
- * honest limitation, not a gap to paper over.
+ * A page response issues a short-lived signed cookie. Upgrade verification
+ * scans the header once and checks a bounded number of signatures before any
+ * backend lookup. Clients that can fetch the page can also obtain a cookie.
+ * Keep application authentication separate.
  *
  * Whether a missing cookie is fatal is decided by the caller per request via
  * `verify(cookie, { required })`. The intended wiring keys `required` off the
@@ -41,8 +35,8 @@ const SALT_BYTES = 9; // 12 base64url chars, no padding
 /** Maximum accepted raw cookie value length before HMAC work. */
 const MAX_COOKIE_VALUE_LENGTH = 256;
 
-/** Maximum duplicate cookies of the configured name inspected per request. */
-const MAX_MATCHING_COOKIES = 8;
+/** Maximum well-formed candidates checked against each signing key. */
+const MAX_SIGNED_CANDIDATES = 8;
 
 const BASE64URL_NONCE_RE = /^[A-Za-z0-9_-]{1,172}$/;
 const CANONICAL_ISSUED_RE = /^[1-9]\d{0,15}$/;
@@ -100,38 +94,30 @@ function safeEqual(a, b) {
 }
 
 /**
- * Read up to `maxMatches` cookie values with the given name out of a raw
- * `Cookie` header string, without splitting an unbounded header into arrays.
- * Checking multiple pairs prevents subdomain cookie-tossing (e.g. a sibling
- * subdomain setting `sauws_cap=junk; Domain=.example.com` ahead of the
- * host-only cookie) from locking out valid clients.
- *
+ * Yield matching values one at a time. Oversized pairs still count as
+ * presented but cannot consume a signature slot or allocate a large slice.
  * @param {string | null | undefined} header
  * @param {string} name
- * @param {number} [maxMatches=MAX_MATCHING_COOKIES]
- * @returns {string[]}
+ * @returns {Generator<string>}
  */
-function readCookies(header, name, maxMatches = MAX_MATCHING_COOKIES) {
-	if (!header || typeof header !== 'string') return [];
+function* readCookies(header, name) {
+	if (!header || typeof header !== 'string') return;
 	const prefix = name + '=';
-	const prefixLen = prefix.length;
-	const matches = [];
 	const len = header.length;
 	let pos = 0;
-	while (pos < len && matches.length < maxMatches) {
+	while (pos < len) {
 		let semi = header.indexOf(';', pos);
 		if (semi === -1) semi = len;
 		let start = pos;
 		while (start < semi && (header.charCodeAt(start) === 32 || header.charCodeAt(start) === 9)) start++;
 		let end = semi;
 		while (end > start && (header.charCodeAt(end - 1) === 32 || header.charCodeAt(end - 1) === 9)) end--;
-		if (end - start >= prefixLen && header.startsWith(prefix, start)) {
-			const valStart = start + prefixLen;
-			matches.push(end - valStart > MAX_COOKIE_VALUE_LENGTH ? '' : header.slice(valStart, end));
+		if (end - start >= prefix.length && header.startsWith(prefix, start)) {
+			const valStart = start + prefix.length;
+			yield end - valStart > MAX_COOKIE_VALUE_LENGTH ? '' : header.slice(valStart, end);
 		}
 		pos = semi + 1;
 	}
-	return matches;
 }
 
 /**
@@ -162,9 +148,9 @@ function appendSetCookie(response, value) {
 /**
  * @typedef {Object} CapabilityCookieOptions
  * @property {string} secret - HMAC secret. Required, non-empty.
- * @property {number} [ttlSeconds=300] - Cookie lifetime in seconds.
+ * @property {number} [ttlSeconds=300] - Cookie lifetime in seconds, at least one.
  * @property {string} [previousSecret] - Immediately-previous secret, accepted during a rotation window.
- * @property {string} [cookieName='sauws_cap'] - Cookie name.
+ * @property {string} [cookieName] - Defaults to __Host-sauws_cap for Secure cookies at /, otherwise sauws_cap.
  * @property {boolean} [secure=true] - Set the `Secure` attribute.
  * @property {'Strict' | 'Lax' | 'None'} [sameSite='Lax'] - SameSite policy.
  * @property {string} [path='/'] - Cookie path.
@@ -174,7 +160,7 @@ function appendSetCookie(response, value) {
 /**
  * @typedef {Object} CapabilityCookie
  * @property {(event: any, response: any) => void} issue - Set the cookie on a fresh page response.
- * @property {(event: any, response: any) => void} refresh - Re-issue from a still-valid cookie; falls back to a fresh issue.
+ * @property {(event: any, response: any) => void} refresh - Issue a new nonce regardless of the presented cookie.
  * @property {(cookieHeader: string | null | undefined, opts?: { required?: boolean }) => boolean} verify - Validate a presented cookie.
  */
 
@@ -286,7 +272,11 @@ export function capabilityCookie(options) {
 		throw new Error('capability-cookie: ttlSeconds must be at least 1 second (sub-second values emit Max-Age=0)');
 	}
 
-	const cookieName = options.cookieName ?? DEFAULT_COOKIE_NAME;
+	const secure = options.secure ?? true;
+	const path = options.path ?? '/';
+	// Browsers reject Domain cookies with the __Host- prefix. A sibling
+	// domain therefore cannot leave a matching cookie after ours expires.
+	const cookieName = options.cookieName ?? (secure && path === '/' ? '__Host-' + DEFAULT_COOKIE_NAME : DEFAULT_COOKIE_NAME);
 	if (typeof cookieName !== 'string' || cookieName.length === 0) {
 		throw new Error('capability-cookie: cookieName must be a non-empty string');
 	}
@@ -305,7 +295,6 @@ export function capabilityCookie(options) {
 		);
 	}
 
-	const secure = options.secure ?? true;
 	// Cookie attribute values are case-insensitive, so 'lax' and 'none' are
 	// as valid as 'Lax' and 'None'. Normalize rather than reject: rejecting
 	// would turn a config that worked into a startup crash, and the
@@ -322,7 +311,6 @@ export function capabilityCookie(options) {
 	if (sameSite === undefined) {
 		throw new Error(`capability-cookie: sameSite must be "Strict", "Lax", or "None"; got ${describeValue(sameSiteRaw)}`);
 	}
-	const path = options.path ?? '/';
 	// RFC 6265 path-value is any CHAR except CTLs and ';', and a leading '/'
 	// is what makes it a path rather than a relative string the browser
 	// resolves unpredictably. Stated as an ALLOWLIST rather than a list of
@@ -454,29 +442,22 @@ export function capabilityCookie(options) {
 
 		verify(cookieHeader, opts) {
 			const required = !!(opts && opts.required);
-			const values = readCookies(cookieHeader, cookieName, MAX_MATCHING_COOKIES);
-			if (values.length === 0) {
-				// Absent cookie: a hard fail only when the caller marked it required
-				// (typically under elevated/siege posture). Optional otherwise, so a
-				// quiet site never locks out a first-time visitor - and no metric
-				// either, or every first visit would count as a miss.
+			let presented = false;
+			let checked = 0;
+			for (const value of readCookies(cookieHeader, cookieName)) {
+				presented = true;
+				const valid = verifyCandidate(value);
+				if (valid === true) return true;
+				if (valid === false && ++checked === MAX_SIGNED_CANDIDATES) break;
+			}
+			if (!presented) {
 				if (required) mMisses?.inc(missingLabels);
 				return !required;
 			}
-			// A presented cookie that fails to verify is a signal in every
-			// posture, so it counts regardless of `required`. Scan up to
-			// MAX_MATCHING_COOKIES matching pairs and accept if any verifies,
-			// so a sibling subdomain planting a junk cookie ahead of the
-			// host-only cookie cannot lock out valid clients.
-			let checkedSignature = false;
-			for (const value of values) {
-				const valid = verifyCandidate(value);
-				if (valid === true) return true;
-				if (valid === false) checkedSignature = true;
-			}
+
 			// Even a wholly malformed header pays for one signature check per
 			// configured key, regardless of how many malformed pairs it carries.
-			if (!checkedSignature) {
+			if (checked === 0) {
 				safeEqual(sign(secret, '', 0, ''), DUMMY_SIG);
 				if (previousSecret) safeEqual(sign(previousSecret, '', 0, ''), DUMMY_SIG);
 			}

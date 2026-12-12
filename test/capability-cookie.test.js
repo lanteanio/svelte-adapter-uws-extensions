@@ -11,7 +11,7 @@ vi.mock('node:crypto', async (importOriginal) => {
 	return { ...crypto, createHmac: vi.fn(crypto.createHmac) };
 });
 
-const COOKIE_NAME = 'sauws_cap';
+const COOKIE_NAME = '__Host-sauws_cap';
 
 /** Build a Response-like object that records appended Set-Cookie headers. */
 function mockResponse() {
@@ -582,6 +582,31 @@ describe('capabilityCookie', () => {
 			expect(cap.verify(huge, { required: true })).toBe(false);
 		});
 
+		it('keeps an unrelated domain cookie out of the default check after the host cookie expires', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const cap = capabilityCookie({ secret });
+			const res = mockResponse();
+			cap.issue(mockEvent(), res);
+			const cookie = res.setCookies[0];
+			expect(cookie).toMatch(/^__Host-sauws_cap=/);
+			expect(cookie).toContain('; Secure');
+			expect(cookie).toMatch(/; Path=\/(?:;|$)/);
+			expect(cookie).not.toMatch(/; Domain=/i);
+			const unrelated = 'theme=dark; sauws_cap=junk';
+			expect(cap.verify(unrelated, { required: false })).toBe(true);
+			expect(cap.verify(unrelated, { required: true })).toBe(false);
+			expect(cap.verify(unrelated + '; ' + cookieValueFrom(cookie), { required: true })).toBe(true);
+		});
+
+		it.each([{ path: '/app' }, { secure: false }])('uses an unprefixed cookie where the host prefix is unavailable: %j', options => {
+			const cap = capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c', ...options });
+			const res = mockResponse();
+			cap.issue(mockEvent(), res);
+			const pair = cookieValueFrom(res.setCookies[0]);
+			expect(pair).toMatch(/^sauws_cap=/);
+			expect(cap.verify(pair, { required: true })).toBe(true);
+		});
+
 		it('resists subdomain cookie-tossing and handles readCookies edge cases', () => {
 			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
 			const counts = new Map();
@@ -607,13 +632,19 @@ describe('capabilityCookie', () => {
 			const manyUnrelated = Array.from({ length: 100 }, (_, i) => `u${i}=v`).join('; ') + '; ' + validPair;
 			expect(cap.verify(manyUnrelated, { required: true })).toBe(true);
 
-			// 7 junk cookies ahead of valid (8th match) still succeeds.
-			const sevenJunk = Array.from({ length: 7 }, () => `${COOKIE_NAME}=bad`).join('; ') + '; ' + validPair;
-			expect(cap.verify(sevenJunk, { required: true })).toBe(true);
+			const junk = (COOKIE_NAME + '=bad; ' + COOKIE_NAME + '=' + 'x'.repeat(257) + '; ').repeat(8);
+			createHmac.mockClear();
+			expect(cap.verify(junk + validPair, { required: true })).toBe(true);
+			expect(createHmac).toHaveBeenCalledTimes(1);
 
-			// 8 junk cookies ahead of valid (9th match exceeds cap of 8) is rejected.
-			const eightJunk = Array.from({ length: 8 }, () => `${COOKIE_NAME}=bad`).join('; ') + '; ' + validPair;
-			expect(cap.verify(eightJunk, { required: true })).toBe(false);
+			const other = mockResponse();
+			capabilityCookie({ secret: 'da74b326e9f80c51c73094e1f6b2ac85' }).issue(mockEvent(), other);
+			const wrongKey = cookieValueFrom(other.setCookies[0]) + '; ';
+			expect(cap.verify(wrongKey.repeat(7) + validPair, { required: true })).toBe(true);
+			createHmac.mockClear();
+			expect(cap.verify(wrongKey.repeat(8) + validPair, { required: true })).toBe(false);
+			expect(createHmac).toHaveBeenCalledTimes(8);
+
 			expect(counts.get('invalid')).toBe(1);
 		});
 	});

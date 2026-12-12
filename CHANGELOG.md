@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- Secure capability cookies at path `/` default to `__Host-sauws_cap`. Only well-formed candidates consume the eight signature checks per key. The [migration guide](./MIGRATION.md#capability-cookie-name-and-browser-requirements) also covers the startup refusals introduced in next.66 for lifetimes below one second, insecure `SameSite=None` and invalid cookie prefixes.
 - The `safe-url` entry rejects embedded credentials in strict and allowlist modes, unknown modes and additional reserved hosts and address ranges. See the [migration guide](./MIGRATION.md#outbound-urls-with-embedded-credentials).
 
 ### Fixed
