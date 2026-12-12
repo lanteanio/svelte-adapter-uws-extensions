@@ -6,7 +6,26 @@ Redis-backed counterpart to the core `createReplay` plugin. Storage operations s
 
 Sequence numbers are incremented atomically via a Lua script (`INCR` + `ZADD` + trim in a single `EVAL`), so concurrent publishes from multiple instances produce strictly ordered, gap-free sequences per topic. When the buffer exceeds `size`, the oldest entries are removed inside the same Lua script - no second round trip required.
 
-When a client requests replay, the buffer checks whether the client's last-seen sequence is older than the oldest buffered entry. If it is (the buffer was trimmed past the client's position), a `truncated` event fires on `__replay:{topic}` before any `msg` events, so the client knows it missed messages and can do a full reload. This also fires when the buffer is completely empty but the sequence counter has advanced past the client's position (e.g. all entries expired via TTL), and for any other seq the read cannot deliver between the client's position and the sequence counter: an entry stored corrupt (counted in `replay_corruptions_total`) or removed, in the middle of the range or at its newest end. Entries that `purgeUser` erased read the same way. As in the core replay plugin, position 0 means the client has seen nothing and is owed seq 1, so a replay from 0 reports `truncated` once the buffer no longer holds seq 1. To repair a buffer holding corrupt entries, call `clearTopic(topic)`: it drops the buffer and gives the topic a new epoch, so resuming clients reload instead of gap-filling; the recovery verifier counts such entries (see [docs/recovery.md](../recovery.md)). The final `end` also includes `truncated: true`; every `msg` and `end` echoes a supplied `reqId`, so clients matching concurrent requests receive both the history and its completeness signal.
+### Detecting missing history
+
+On a counter-numbered topic, a replay needs every sequence after the
+client's last position through the stored counter. Position 0 starts
+at sequence 1. If any entry is unavailable, the client needs a full reload.
+
+Missing history includes a trimmed buffer, expired entries, entries removed
+by `purgeUser` and corrupt entries counted in `replay_corruptions_total`.
+The gap can be at either end or in the middle, even when the counter
+has advanced but the buffer is empty.
+
+The store sends `truncated` on `__replay:{topic}` before any `msg` events.
+The final `end` also carries `truncated: true`. Every `msg` and `end` echoes
+a supplied `reqId` to distinguish concurrent requests.
+
+To repair corrupt entries, call `clearTopic(topic)`. It drops the buffer
+and gives the topic a new epoch so resuming clients reload. The
+[recovery verifier](../recovery.md) counts these entries.
+
+### Authorization and gap checks
 
 > **Replay authorization.** Grant the socket access to the topic before calling `replay()`. The Redis and PostgreSQL stores use the adapter's `authorizeReplay` contract. A request that arrives during a subscribe waits for it to settle. The socket must hold the topic before and after `platform.checkSubscribe(ws, topic, { requireGrant: true })`, including when wire-subscribe authorization is disabled. A refusal sends `denied` on `__replay:{topic}` and resolves without a watermark. The adapter limits each socket to 64 concurrent requests and omits string request IDs longer than 256 UTF-16 code units. Forward client replay frames to the store so it can resolve pending subscriptions and return a terminal response. Use `resumeHook()` for adapter-managed recovery on subscribe, including plugin-owned topics. See [Authorize every extension call](../operations/authorization.md).
 
@@ -88,9 +107,19 @@ The returned hook accepts at most `MAX_RESUME_TOPICS` (10,000) own topics from t
 
 Each resume runs at most 16 replay calls at a time. If one fails, the hook sends that topic an `end` frame with `truncated: true` so the client can reload it. The hook keeps successful watermarks for other topics. It reports `EXTENSIONS-ERR-RESUME-REPLAY-FAILED` at most once per minute per hook.
 
-The hook also detects a topic whose seq space was **reset** since the client last saw it - a `clearTopic`, expired keys, a `maxTopics` eviction, or a botched reshard that drops the keys all restart the seq counter at 1. Each topic carries an epoch in a shared `replay:epoch:{topic}` key, co-located with `replay:seq:`/`replay:buf:` under the same hash tag so it travels with the slot on a reshard. As in the adapter, the epoch is an opaque random 32-bit integer compared only for equality, drawn when the seq space is created or recreated and never equal to the epoch it replaces; it carries no time and no count. The optional fifth argument `{ seq }` uses the application's sequence. See [topic limits, epochs and caller numbering](../replay-topics.md). The client tracks the epoch it last saw per topic and presents it back on resume; the hook compares it to the stored one. On a match it gap-fills as above. On a mismatch it skips gap-fill for that topic and emits a `rehydrate` event on `__replay:{topic}`, telling the client to drop its stale offset and re-read from scratch rather than be served the new, lower seq numbering as if it continued the old one. Read the stored epoch directly with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). The compare is strictly additive: a topic the client presents no epoch for is always treated as a match, so a client or deployment that never adopted the epoch resumes exactly as before.
+The hook also detects a topic whose seq space was **reset** since the client last saw it - a `clearTopic`, expired keys, a `maxTopics` eviction, or a botched reshard that drops the keys all restart the seq counter at 1.
 
-The hook resolves the **covered watermark** - `{ [topic]: highestSeqCovered }` for every topic it gap-filled - and the adapter's replay-to-live cutover reads that return value. The adapter buffers live frames published while the resume is in flight (past the store read, before the connection joins live fan-out) and flushes them after cutover, skipping every frame the gap-fill already delivered: with the watermark the dedup boundary is exact, so a publish landing inside the resume window arrives exactly once - no gap, no duplicate. `replay()` itself resolves the same watermark for one topic: the highest seq it delivered, or `sinceSeq` when the client was already current and the stored seq counter confirms it. It resolves `undefined` when the replay was denied - and when the presented offset exceeds the counter, because the offset is client-controlled wire input and an unverifiable claim must never become a trusted watermark (frames below it would be silently skipped at the flush). A topic the hook did not gap-fill (a `rehydrate` mismatch, a denied replay, an unverifiable offset) is absent from the map, and the adapter falls back to its conservative pre-window floor for it.
+Each topic carries an epoch in a shared `replay:epoch:{topic}` key, co-located with `replay:seq:`/`replay:buf:` under the same hash tag so it travels with the slot on a reshard. As in the adapter, the epoch is an opaque random 32-bit integer compared only for equality, drawn when the seq space is created or recreated and never equal to the epoch it replaces; it carries no time and no count. The optional fifth argument `{ seq }` uses the application's sequence. See [topic limits, epochs and caller numbering](../replay-topics.md).
+
+The client tracks the epoch it last saw per topic and presents it back on resume; the hook compares it to the stored one. On a match it gap-fills as above. On a mismatch it skips gap-fill for that topic and emits a `rehydrate` event on `__replay:{topic}`, telling the client to drop its stale offset and re-read from scratch rather than be served the new, lower seq numbering as if it continued the old one.
+
+Read the stored epoch directly with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). The compare is strictly additive: a topic the client presents no epoch for is always treated as a match, so a client or deployment that never adopted the epoch resumes exactly as before.
+
+The hook resolves the **covered watermark** - `{ [topic]: highestSeqCovered }` for every topic it gap-filled - and the adapter's replay-to-live cutover reads that return value. The adapter buffers live frames published while the resume is in flight (past the store read, before the connection joins live fan-out) and flushes them after cutover, skipping every frame the gap-fill already delivered: with the watermark the dedup boundary is exact, so a publish landing inside the resume window arrives exactly once - no gap, no duplicate.
+
+`replay()` itself resolves the same watermark for one topic: the highest seq it delivered, or `sinceSeq` when the client was already current and the stored seq counter confirms it. It resolves `undefined` when the replay was denied - and when the presented offset exceeds the counter, because the offset is client-controlled wire input and an unverifiable claim must never become a trusted watermark (frames below it would be silently skipped at the flush).
+
+A topic the hook did not gap-fill (a `rehydrate` mismatch, a denied replay, an unverifiable offset) is absent from the map, and the adapter falls back to its conservative pre-window floor for it.
 
 For finer control - custom truncation handling, gathering several gap-fills before flushing, mixing in other resume work - compose by hand. A custom hook also assumes responsibility for bounding the hostile wire map; iterate and stop instead of materializing all entries with `Object.entries`. Keep returning the per-topic watermark so the cutover dedup stays exact:
 

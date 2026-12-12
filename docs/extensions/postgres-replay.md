@@ -14,7 +14,15 @@ Gap detection is the Redis buffer's: any seq between the client's last-seen sequ
 
 The aggregate-vs-broadcast guidance from the [Redis replay section](redis-replay.md#aggregate-vs-broadcast-topics) applies equally here - one topic per aggregate keeps the buffer size budget meaningful and gap detection actionable.
 
-`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook). Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis. On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match. Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
+`resumeHook()` is available with identical semantics to the Redis backend, including per-topic reset detection; see [Session resumption](redis-replay.md#session-resumption-resumehook).
+
+Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis.
+
+On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match.
+
+Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync).
+
+Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
 
 ### Setup
 

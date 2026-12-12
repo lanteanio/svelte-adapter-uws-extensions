@@ -12,20 +12,73 @@ import { configureWebhooks } from 'svelte-realtime/server';
 configureWebhooks({ deadLetter: createDeadLetter(redisClient, { max: 1000 }) });
 ```
 
-The store implements svelte-realtime's asynchronous `DeadLetterStore`. Stop all writers before upgrading a Redis queue. Await `store.ready()` before serving `page()` or `count({ topic })` on an existing queue. Readiness rebuilds untrusted indexes from the retained data and invalidates stale cursors. The svelte-realtime admin route calls `ready()` before listing. `purgeUser` drops a user's records for `live.forget` when `forgetUserId: (record) => userId` is set. Its tombstone also drops deliveries in flight at purge time. Set `forgetTombstoneMs` (default `600000`) above your longest retry budget. Both stores declare `keyedAdd: true`. A capture with a `key` (1 to 256 characters) keeps one record per webhook, tenant and key, a repeat returns that record's id while it is retained, records expose `key`, and `add` settles within five seconds. Both stores expose `page({ topic?, limit?, maxBytes?, after? })`, returning `{ records, next }` in descending failure time and numeric ID order. Continue through empty pages until `next === null`. See the [dead-letter migration guide](../../MIGRATION.md#dead-letter-continuation).
+## Upgrading and reading a queue
+
+Stop all writers before upgrading a Redis queue. Await `store.ready()` before
+serving `page()` or `count({ topic })` on an existing queue. Readiness
+rebuilds untrusted indexes from retained data and invalidates stale cursors.
+The Realtime admin route calls `ready()` before listing.
+
+Both backends implement Realtime's asynchronous `DeadLetterStore` interface.
+
+- **Capture.** Both declare `keyedAdd: true`. A `key` of 1 to 256 characters
+  identifies one record per webhook and tenant. A repeat returns the same
+  ID while the record is retained. Records expose `key` and `add` settles
+  within five seconds.
+- **Pagination.** `page({ topic?, limit?, maxBytes?, after? })` returns
+  `{ records, next }` in descending failure time and numeric ID order.
+  Continue through empty pages until `next === null`. See the
+  [dead-letter migration guide](../../MIGRATION.md#dead-letter-continuation).
+- **Erasure.** With `forgetUserId: (record) => userId` configured, `purgeUser` removes the user's
+  records for `live.forget` and blocks in-flight deliveries during the
+  erasure window.
+
+## Redis options
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `max` | `1000` | Max retained records. Above it the oldest record of the tenant holding the most records is evicted, so no tenant's failures can evict another tenant's share (see below). |
 | `ttlMs` | `0` | Drop records older than this many ms (0 = no TTL). Enforced on each write against the **server clock**, with a key-TTL backstop so an idle queue still self-cleans within `ttlMs` of its last write. Reads exclude expired records immediately. |
+| `forgetUserId` | Optional | Supply `(record) => userId` to enable erasure. |
+| `forgetTombstoneMs` | `600000` | Keep the erasure window longer than the longest delivery retry budget. |
 | `breaker` | - | Circuit breaker for fault isolation (`createCircuitBreaker`). |
 | `metrics` | - | Counts additions (`dead_letter_added_total{topic}`), evictions (`dead_letter_evicted_total`) and reads of malformed Redis records (`dead_letter_corrupt_reads_total`). Each skipped read counts, including repeats. The counter has no record or payload labels. |
 
-Eviction is fair-share across tenants. A record's tenant is the scope its topic belongs to, the same one `purgeUser` and the forget tombstones use: `<tenant>` for an `@t/<tenant>/...` topic and `~` for every untenanted topic. Above `max`, each eviction removes the oldest record of the tenant holding the most records, so a tenant holding at most `max` divided by the number of tenants present never loses a record to another tenant's overflow: ten failures of a noisy tenant evict the noisy tenant's own oldest records, not ten of a quiet tenant's. Between equally large tenants, the one holding the oldest record pays, so a capture is never evicted while an older record of an equally large tenant exists. A malformed tenant topic counts in the scope `''`; a record stored by a release without this accounting gets the scope of its stored topic when the next capture rebuilds the accounting. `dead_letter_evicted_total` counts these evictions; it carries no label, and TTL expiry is not an eviction. The whole (bounded, low-volume) collection is co-located on one Redis Cluster slot via a `{dlq}` hash tag, so every operation stays single-slot. A capture inserts the record and its receipt atomically. Expiry backlogs and cap reductions run in batches of up to 100 removals per script. Legacy tenant accounting rebuilds from cursor pages under a short-lived repair token, so captures can resume after interruption and concurrent removals stay effective.
+### Sharing space across tenants
+
+Above `max`, each eviction removes the oldest record from the tenant with
+the most records. When several tenants have the same count, the oldest
+record among them goes first. A tenant at or below its share (`max` divided
+by the number of tenants present) does not lose records to another tenant's
+overflow.
+
+The scope comes from the record's topic, just as for `purgeUser` and
+erasure tombstones.
+
+| Topic | Scope |
+| --- | --- |
+| `@t/<tenant>/...` | `<tenant>` |
+| Untenanted | `~` |
+| Malformed tenant topic | `''` |
+
+`dead_letter_evicted_total` counts evictions without labels. TTL expiry
+does not increment it.
+
+### Redis storage and maintenance
+
+The `{dlq}` hash tag keeps this bounded collection on one Redis Cluster slot.
+Capture inserts the record and its receipt atomically. Each script handles
+up to 100 removals when expiry or a lower cap creates a backlog.
+
+When a capture encounters old records without tenant accounting, it rebuilds
+their scopes from the stored topics. It uses cursor pages and a short-lived
+repair token so interrupted work can resume and concurrent removals hold.
 
 Retention never trusts the producer's `failedAt` stamp: eviction clocks off Redis's own `TIME`, and an implausible stamp (missing, zero, or in the server's future) is stored as the server's now. A producer with a skewed clock can neither mass-evict healthy records nor pin its own past the window - undelivered payloads can carry user data, so `ttlMs` is a real retention bound, not advisory.
 
-A Postgres variant backs the same store in a `svti_dead_letter` table for deployments that keep durable state in Postgres:
+## PostgreSQL dead letters
+
+Use this variant to keep the queue in PostgreSQL.
 
 <!-- doc-code: ambient names="configureWebhooks,pgClient" -->
 ```js
@@ -33,6 +86,72 @@ import { createDeadLetter } from 'svelte-adapter-uws-extensions/postgres/dead-le
 configureWebhooks({ deadLetter: createDeadLetter(pgClient, { max: 1000 }) });
 ```
 
-Same asynchronous interface and the options `max`, `ttlMs`, `breaker`, `metrics` and `forgetUserId`, plus `table` (default `svti_dead_letter`), `autoMigrate` (default `true`), and `cleanupInterval` (default `60000`); migrations run automatically unless `autoMigrate: false`. Migration version 3 adds the `svti_dead_letter_purges` table (`<table>_purges`), one erasure fence per tenant scope and user: `purgeUser` writes the fence and deletes the records in one transaction, and `add()` resolves `null` for a record of that user, in that scope, whose delivery started before the purge. A capture and a purge for the same tenant and user serialize under a transaction-scoped advisory lock, so a capture either commits before the purge deletes it or sees the fence; other users and tenants never wait on each other. Both transactions run at READ COMMITTED whatever the server or role default, so each sees what the other committed while it waited on the lock. Both sides read the database clock after the lock, and the delivery start is that clock minus the delivery's monotonic duration, so instances with skewed clocks agree. A fence lives 10 minutes, the in-memory store's window, and expired fences are deleted by the same bounded cleanup passes; a single delivery whose retries outlast it can still be captured. A capture runs in a transaction (INSERT, commit; a fenced capture takes the lock first). Retention uses database time and clamps `failedAt` at insert. Reads exclude expired rows immediately; write and idle cleanup use [bounded transactions](../postgres-retention.md) to delete expired rows and, beyond `max`, the oldest ids of the tenant holding the most records, with the same fair-share rule as Redis. Migration version 4 stores each row's tenant scope in a `scope` column (derived from the topic for rows that existed before it), adds an index on `(scope, svti_dead_letter_id)`, and adds the `svti_dead_letter_scopes` table (`<table>_scopes`): per-scope record counts and oldest ids that statement triggers on the record table keep exact for every INSERT, UPDATE, DELETE and TRUNCATE, including writes from outside the store. The triggers run as the writing role, so grant the runtime role SELECT, INSERT, UPDATE and DELETE on `<table>_scopes` in the same step as the migration ([migration guide](../../MIGRATION.md#dead-letter-eviction-is-fair-share-across-tenants)). A size trim reads those counts, then deletes the largest scope's oldest rows with the scope and the row count bound as values, so the plan walks the scope index for exactly those rows and never the whole record table; under the cap it deletes nothing. The triggers add one count upsert to each INSERT and one count update per scope to each DELETE. Every capture, `remove`, `clear`, purge and cleanup pass runs at READ COMMITTED, so concurrent writers of one tenant's count row wait for each other instead of failing with a serialization error under a `repeatable read` default. `ready()` checks the triggers and the function they call, and rebuilds the counts when they differ from the rows. Evictions count in `dead_letter_evicted_total` once their cleanup pass commits. `cleanupInterval` sets the maximum jitter delay; `0` disables idle cleanup, so fences that expire after writes stop need a later write. A pass that saw later writes, exhausted its budget, found another replica's pass or timed out on a lock queues one more, so the record count returns to `max` once writes stop. Call `destroy()` to stop maintenance. `add()` returns the committed row ID if cleanup fails or another replica owns it. Physical bounds can remain exceeded while successive passes drain a backlog. After a lost insert reply, repeating a keyed capture returns the retained ID. An unkeyed retry may duplicate the record. Migration version 5 adds `capture_key`, `capture_identity`, `capture_hash`, `data_bytes` and a unique partial index on `capture_hash`.
+The PostgreSQL store shares `max`, `ttlMs`, `breaker`, `metrics` and
+`forgetUserId` with Redis. It also accepts these options.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `table` | `svti_dead_letter` | Base name for stored records and companion tables. |
+| `autoMigrate` | `true` | Run migrations automatically. With `autoMigrate: false`, apply them before startup. |
+| `cleanupInterval` | `60000` | Maximum jitter delay in milliseconds. Use `0` to disable idle cleanup. |
+
+### Erasure while delivery is running
+
+Migration version 3 adds `svti_dead_letter_purges` (`<table>_purges`).
+`purgeUser` writes one fence per tenant and user in the same transaction
+that deletes the records. `add()` resolves `null` for that user's deliveries
+in that scope that began before the purge.
+
+Capture and purge share a transaction-scoped advisory lock for the tenant
+and user. A capture either commits before deletion or sees the fence.
+Both operations use READ COMMITTED regardless of server or role defaults,
+so each sees changes committed while it waited.
+
+Both read the database clock after taking the lock. The capture subtracts
+the delivery's monotonic duration to find its start time, so differences
+between worker clocks do not matter. The fence lasts 10 minutes, as in the
+in-memory store. A delivery whose retries outlast it can still be captured.
+
+### Tenant counts and grants
+
+Migration version 4 derives a `scope` column from each existing topic and
+indexes `(scope, svti_dead_letter_id)`. The `svti_dead_letter_scopes`
+(`<table>_scopes`) table holds counts and oldest IDs per scope. Statement
+triggers update it on INSERT, UPDATE, DELETE and TRUNCATE, including writes
+from outside the store.
+
+The triggers run as the writing role. Grant SELECT, INSERT, UPDATE and DELETE
+on `<table>_scopes` in the same step as the
+[migration](../../MIGRATION.md#dead-letter-eviction-is-fair-share-across-tenants).
+Each INSERT adds one count upsert. Each DELETE adds one update per affected
+scope. `ready()` checks the triggers and their function, and rebuilds counts
+that disagree with stored rows.
+
+Capture, `remove`, `clear`, purge and cleanup all use READ COMMITTED so
+concurrent changes to a tenant's count wait for each other even when the
+database defaults to `repeatable read`.
+
+### Retention and retries
+
+Retention uses database time and clamps `failedAt` at insert. Reads exclude
+expired rows immediately. Write and idle cleanup use
+[bounded transactions](../postgres-retention.md) to remove expired rows and
+fences. With idle cleanup disabled, fences expiring after the last write
+wait for another write.
+
+Above `max` the store applies the Redis fair-share rule. It reads scope
+counts, then uses the scope index and a bound row limit to delete the
+largest scope's oldest IDs. `dead_letter_evicted_total` increments on commit.
+A pass schedules another if it saw later writes, exhausted its budget,
+found a competing pass or timed out on a lock. Physical counts can exceed
+the cap while a backlog drains. Call `destroy()` to stop maintenance.
+
+`add()` returns the committed row ID even if cleanup fails or another
+replica owns cleanup. After a lost insert reply, retrying a keyed capture
+returns the retained ID. An unkeyed retry may duplicate the record.
+Migration version 5 adds `capture_key`, `capture_identity`, `capture_hash`,
+`data_bytes` and a unique partial index on `capture_hash`.
+
+## Reading summaries
 
 `summary().byTopic` is a null-prototype record on both backends, so a topic named `__proto__`, `constructor` or `prototype` gets its own count. Read it with `Object.keys`, `Object.entries` or `Object.hasOwn`.

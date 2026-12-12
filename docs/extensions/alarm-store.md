@@ -16,6 +16,50 @@ configureAlarm({
 });
 ```
 
-The realtime layer owns timers and recovery; the store runs no background loop. Reserve with `nextGeneration(topic)`, then await `set(topic, at, meta, generation)`; it returns false for stale reservations. `get(topic)` and `due(now)` include exact decimal-string generations. `delete(topic, generation)` cancels only that current generation, preventing old writes from resurrecting cancelled alarms. `clear()` removes schedules and invalidates reservations while retaining generation history and retained executions. Before a handler runs, `claim(topic, generation)` atomically moves the schedule into retained execution storage and returns `{ attempt }` (null when already claimed or replaced); `complete` and `fail` settle only that exact attempt, and failures keep the original row with `errorClass: 'handler'` but no error text. PostgreSQL caps unresolved executions at 100000 per wire-topic tenant and Redis caps them per namespace. A full scope refuses the claim with `ALARM_CAPACITY` and keeps the schedule. Redis and PostgreSQL compact retired generation watermarks into 256 durable buckets. For existing Redis alarm namespaces, stop older writers before upgrading and call `compactHistory()` to reclaim settled history. Operators page `executions({ limit, after })`, read `getExecution(topic, generation)` and retry explicitly with `requeue(topic, generation, attempt, { at })`, which keeps the generation and increments the next attempt; a `claimed` record left by a crash needs `allowAbandoned: true`. Nothing expires or replays on its own; restrict these operator calls to trusted administrators, since topics and metadata carry tenant scope. See [generation contracts, executions, storage layout, rollout and recovery](../alarm-generations.md).
+### Schedule and claim alarms
 
-Options: `keyPrefix` (Redis; stacks with the client prefix) / `table` (Postgres; default `svti_alarms`), `dueBatch` (max alarms swept per poll, default 100), `autoMigrate` (Postgres, default true), `breaker`, `metrics`. Requires a realtime build that claims through `claim` and settles with `complete`/`fail`; stop old topic-only writers before adoption.
+Realtime owns timers and recovery. The store runs no background loop.
+
+| Operation | Effect |
+| --- | --- |
+| `nextGeneration(topic)` | Reserve a generation, then await `set(topic, at, meta, generation)`. A stale reservation returns `false`. |
+| `get(topic)` and `due(now)` | Read schedules with exact decimal-string generations. |
+| `delete(topic, generation)` | Cancel only that current generation. Older writes cannot revive a cancelled alarm. |
+| `clear()` | Remove schedules and invalidate reservations. Keep generation history and retained executions. |
+| `claim(topic, generation)` | Atomically move the schedule into retained execution storage before the handler runs. Returns `{ attempt }` or `null` if already claimed or replaced. |
+| `complete` and `fail` | Settle only that attempt. Failures keep the original row with `errorClass: 'handler'` and no error text. |
+
+PostgreSQL permits 100000 unresolved executions per wire-topic tenant and
+Redis applies the limit per namespace. A full scope refuses the claim with
+`ALARM_CAPACITY` and keeps the schedule.
+
+Both backends compact retired generation watermarks into 256 durable buckets.
+For existing Redis namespaces, stop older writers before upgrading and call
+`compactHistory()` to reclaim settled history.
+
+### Recover retained executions
+
+Retained executions do not expire or replay automatically. Restrict these
+operations to trusted administrators because topics and metadata carry
+tenant scope.
+
+1. Page through `executions({ limit, after })`.
+2. Inspect `getExecution(topic, generation)`.
+3. Retry with `requeue(topic, generation, attempt, { at })`. It keeps the
+   generation and increments the next attempt. A `claimed` record left by
+   a crash needs `allowAbandoned: true`.
+
+See [generation contracts, executions, storage layout, rollout and recovery](../alarm-generations.md).
+
+### Options
+
+| Option | Default | Scope |
+| --- | --- | --- |
+| `keyPrefix` | `'alarm:'` | Redis only. Stacks with the client prefix. |
+| `table` | `svti_alarms` | PostgreSQL only. |
+| `autoMigrate` | `true` | PostgreSQL only. |
+| `dueBatch` | `100` | Maximum alarms per poll. |
+| `breaker` and `metrics` | Optional | Both backends. |
+
+Stop old topic-only writers before adoption. Use a Realtime build that
+claims through `claim` and settles with `complete` and `fail`.

@@ -22,11 +22,32 @@ configureForget({
 });
 ```
 
-`createForgetStore` attempts every store even if one fails, then rejects if any failed (svelte-realtime maps that to `FORGET_STORE_FAILED` - retry the erasure), and returns a per-store removal-count breakdown. Each store exposes `purgeUser(tenantId, userId)`:
+Each store exposes `purgeUser(tenantId, userId)`. `createForgetStore`
+attempts every store and returns removal counts by store on success.
+If any store fails, the operation rejects. Realtime reports
+`FORGET_STORE_FAILED`. Retry the erasure.
 
-Session erasure reads only the purged user's reverse index. Every session write and TTL refresh updates that index before the record, so it covers every session written or refreshed before the purge reads the index, and the purge never scans the keyspace; a session written while its user's purge runs can survive that purge, and when it reuses a token the purge was erasing it also loses its index field until its next refresh or expiry. An indexed record is deleted only while its stored value still names that user, which needs Redis scripting permission. Redis failures, unreadable or unattributable records in that user's index, and records that keep changing during the purge reject with `code: 'ERASURE_INDEX_INCOMPLETE'` and `erasureIndexIncomplete: true` after the user's other reachable sessions are revoked (none are when the index read itself fails); retry after repair. With `forgetUserId`, session user IDs remain globally unique and `tenantId` does not partition this store; `forgetIdentity` erases exactly `(tenantId, userId)` instead ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
+### Session erasure
 
-**`tenantId` format.** Use `null` for the untenanted scope. For svelte-realtime, choose 1 to 64 ASCII letters, digits, `_` or `-`. Direct store calls also accept `.` and `:` within this limit, including `acme.com` and `acme:eu`. The scope is decided by a prefix match on the wire topic (`@t/<tenantId>/<topic>`), which is why `/` is refused: it would make tenant `a` and tenant `a/b` both match `@t/a/b/x`, and one tenant's erasure would reach another's rooms. A non-string is refused rather than coerced - on an erasure path a silent miss is worse than a loud failure, because the data was written under whatever representation the writer used. Stringify at the call site with that same representation.
+Session erasure reads only the user's reverse index. Writes and TTL
+refreshes update the index before the record, so the purge sees sessions
+written or refreshed before its index read without scanning the keyspace.
+
+A concurrent write can survive the purge. If it reuses a token being
+erased, the session can lose its index field until its next refresh or expiry.
+
+Redis scripting permission is required to check that each record still
+belongs to the user before deleting it. A Redis failure, an unreadable or
+unattributable indexed record, or a record that keeps changing causes
+`code: 'ERASURE_INDEX_INCOMPLETE'` with `erasureIndexIncomplete: true`.
+The purge revokes other reachable sessions first. If reading the index
+itself fails, it revokes none. Repair the cause and retry.
+
+With `forgetUserId`, session user IDs remain globally unique and `tenantId` does not partition this store; `forgetIdentity` erases exactly `(tenantId, userId)` instead ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
+
+### Tenant scope and store configuration
+
+Use `null` for the untenanted scope. For svelte-realtime, choose 1 to 64 ASCII letters, digits, `_` or `-`. Direct store calls also accept `.` and `:` within this limit, including `acme.com` and `acme:eu`. The scope is decided by a prefix match on the wire topic (`@t/<tenantId>/<topic>`), which is why `/` is refused: it would make tenant `a` and tenant `a/b` both match `@t/a/b/x`, and one tenant's erasure would reach another's rooms. A non-string is refused rather than coerced - on an erasure path a silent miss is worse than a loud failure, because the data was written under whatever representation the writer used. Stringify at the call site with that same representation.
 
 - **Connection registry, idempotency, rate-limit, presence, cursor** are keyed by (or derive) the userId directly, so `purgeUser` works with no extra configuration. Registry deletes `conns:{userId}` unconditionally and broadcasts a `forget` event so every replica drops the user (a replica that held the user also deletes any row it still owns, so a restore racing the erasure does not survive it); presence and cursor scan their per-topic keys cluster-correctly (per-node scans, `execMultiSlot`), restricting erasure to `@t/<tenantId>/` topics for a tenant or to topics outside `@t/` for null.
 - **Stores whose payload is app-defined** - the distributed session, the dead-letter DLQ, the replay buffer, and the Postgres task runner - cannot see the userId inside your value, so each takes an optional `forgetUserId(payload) => userId`:
@@ -39,11 +60,47 @@ const replay  = createReplay(redis,             { forgetUserId: ({ data }) => da
 const tasks   = createTaskRunner(pg,            { forgetUserId: (input) => input.userId });
 ```
 
-With the extractor, the session indexes each token per user at write time, the Redis DLQ / replay buffers scan their bounded collections at purge time, and the Postgres dead-letter / replay / task stores stamp a `user_id` column at write time and `DELETE WHERE` (tables forward-migrate via `ADD COLUMN IF NOT EXISTS`). Without it, those stores are a documented no-op. The session store and the task runner also accept `forgetIdentity(payload) => ({ tenantId, userId })` instead, and the registry `identifyIdentity`: these store the exact tenant-qualified identity, erase only it, and reject with `legacyResidue: true` while records written without it may still hold the user ([tenant-qualified erasure identity](../tenant-erasure-identity.md)). A replay buffer or dead-letter store created with neither a TTL (`ttlSeconds`, or `ttlMs` for dead letters) nor `forgetUserId` keeps payloads it can neither expire nor erase, and reports that once per process per store kind as a warning (see the [error reference](../errors.md#extensions-err-redis-replay-retention-unbounded)).
+With the extractor, the session indexes each token per user at write time, the Redis DLQ / replay buffers scan their bounded collections at purge time, and the Postgres dead-letter / replay / task stores stamp a `user_id` column at write time and `DELETE WHERE` (tables forward-migrate via `ADD COLUMN IF NOT EXISTS`). Without it, those stores are a documented no-op. The session store and the task runner also accept `forgetIdentity(payload) => ({ tenantId, userId })` instead, and the registry `identifyIdentity`: these store the exact tenant-qualified identity, erase only it, and reject with `legacyResidue: true` while records written without it may still hold the user ([tenant-qualified erasure identity](../tenant-erasure-identity.md)).
 
-The Redis and Postgres dead-letter stores also close the in-flight-delivery race (the Postgres store under a per-user lock with a fixed 10-minute window, see [Dead-letter store](dead-letter.md); the rest of this paragraph describes Redis): a webhook whose delivery was already running when `purgeUser` swept the store would otherwise re-insert the erased payload when it fails moments later. `purgeUser` writes a forget tombstone for the user in the purged tenant scope (server time at purge, a window set by `forgetTombstoneMs`, default 10 minutes) before deleting, and `add` drops a record of that user whose topic is in that scope and whose delivery started before that purge; another tenant's capture for the same user id is kept. Both dead-letter stores require the direct store tenant format above and throw a `TypeError` for invalid ids, including the empty string. The purge time and the delivery start are compared on the shared Redis server clock, so it holds across a cluster where the delivering and purging instances differ. A delivery started after the purge is unaffected. The residual: a single delivery whose total retry duration outlives the tombstone window resurrects the payload once the tombstone expires - raise `forgetTombstoneMs` above your max retry budget to close it.
+A replay buffer or dead-letter store created with neither a TTL (`ttlSeconds`, or `ttlMs` for dead letters) nor `forgetUserId` keeps payloads it can neither expire nor erase, and reports that once per process per store kind as a warning (see the [error reference](../errors.md#extensions-err-redis-replay-retention-unbounded)).
 
-The session and idempotency per-user indexes stay in lockstep with their entries, with per-field `HPEXPIRE` on Redis 7.4+ / Valkey 9.0+ and a whole-key sliding TTL fallback on older servers. Qualified session erasure extends its index fence atomically without shortening a longer index TTL; this fallback also works on Redis 6.2. Every path that slides an entry's TTL - `set`, `get`, `touch`, a lifecycle load - refreshes its index field too. A session index field is written or refreshed before its record is written or slid and lives one minute longer than the record; `set`, `create` and `touch` reject rather than store or extend a session whose index write failed, while `get` and lifecycle loads return the session without extending it. A session kept alive by activity therefore always remains addressable by `purgeUser`, at the cost of one extra index write per refresh, one read per `touch`, and one parse of the serialized value per `set` or `create`, when the extractor is configured. CRDT documents are not purgeable here - merged edits in a shared document are not surgically erasable; use svelte-realtime's `onForget` hook to delete app-owned documents.
+### Deliveries in flight
+
+An outstanding webhook can fail after `purgeUser` and put the erased
+payload back into the queue. Both backends protect against this during
+an erasure window. Both require the tenant format above and throw a
+`TypeError` for invalid IDs, including the empty string.
+
+| Backend | Protection |
+| --- | --- |
+| Redis | Before deleting, `purgeUser` writes a tombstone for the tenant and user. `forgetTombstoneMs` defaults to 10 minutes. |
+| PostgreSQL | Capture and purge share a per-user lock and a fixed 10-minute window. See [Dead-letter store](dead-letter.md). |
+
+On Redis, `add` drops a matching user's record if its topic belongs to the
+purged tenant and its delivery started before the purge. Other tenants'
+captures remain intact. Both timestamps use the shared Redis server clock,
+even when the two operations run on different workers.
+
+Deliveries started after the purge are unaffected. A delivery whose retries
+outlast the tombstone can restore the payload. Keep `forgetTombstoneMs`
+above the longest retry budget.
+
+### Session and idempotency index lifetimes
+
+The session and idempotency per-user indexes stay in lockstep with their entries, with per-field `HPEXPIRE` on Redis 7.4+ / Valkey 9.0+ and a whole-key sliding TTL fallback on older servers. Qualified session erasure extends its index fence atomically without shortening a longer index TTL; this fallback also works on Redis 6.2.
+
+Session index fields live one minute longer than their records. With the
+extractor enabled, every refresh costs one extra index write. `touch` also
+reads the record and `set` and `create` parse the serialized value.
+
+| If the index write fails | What happens |
+| --- | --- |
+| `set`, `create` or `touch` | The call rejects without storing or extending the session. |
+| `get` or lifecycle load | Returns the session without extending it. |
+
+### Shared documents
+
+CRDT documents are not purgeable here - merged edits in a shared document are not surgically erasable; use svelte-realtime's `onForget` hook to delete app-owned documents.
 
 ## Confirm erasure on every worker
 
@@ -101,9 +158,13 @@ Restart workers together and have members rejoin to populate the new keys.
 `purgeUser` scans each Redis master for both key families. It restricts
 both operations to the purged tenant.
 
-- **force-evicts the user from every room-owner hash** with one atomic per-room script: the membership fields are removed unconditionally, and where the user held the owner role the script picks the successor by the same rule as a normal leave (the remaining member with the lowest join sequence) or clears the role when the room emptied. The ownership check runs inside the script, so a room whose owner already changed concurrently is skipped without a conflicting handoff.
-- **removes the user's presence-roster fields** from every roster, so remote-instance refs stop appearing in snapshots. A roster a still-connected remote instance later decrements self-heals to empty. Cursor-only publishers live in the same key family under the reserved control topic `__live-presence:\0cursors:<topic>` and are erased by the same sweep; the tenant scope applies to the wire topic behind the control prefix.
+- **Room ownership.** An atomic script for each room removes membership fields. If the erased user still owns the room, the script selects the member with the lowest join sequence or clears ownership for an empty room. Checking the owner inside the script avoids conflicting with a concurrent handoff.
+- **Presence.** The store removes the user's fields from every roster, so remote-instance refs stop appearing in snapshots. A roster a still-connected remote instance later decrements self-heals to empty. Cursor-only publishers live in the same key family under the reserved control topic `__live-presence:\0cursors:<topic>` and are erased by the same sweep; the tenant scope applies to the wire topic behind the control prefix.
 
-With `{ redis }` the resolved shape becomes the envelope `{ rowsAffected, ownerSuccessions, presenceTopics, cursorTopics }`: the counts carry two extra labels (`roomOwners`, `presenceRoster`) and each `ownerSuccessions` entry is `{ topic, owner, reason }` (`owner` null with reason `'vacated'` when the room emptied). `presenceTopics` and `cursorTopics` are sorted, deduplicated wire topic names (tenant prefix included, control prefix stripped) whose roster or cursor-publisher entry the sweep actually erased - a topic whose HDEL failed or removed nothing is not listed. They tell a caller which topics still need a presence leave or a cursor removal sent to peers. Realtime consumes the owner changes and publishes each owner entry on the room's `:owner` stream through the replay buffer, so live subscribers on every replica and resumers see the successor. GDPR forgets are rare, so the O(rooms) scan needs no reverse index; without `{ redis }` nothing changes - the plain breakdown stays byte-identical.
+With `{ redis }` the resolved shape becomes the envelope `{ rowsAffected, ownerSuccessions, presenceTopics, cursorTopics }`: the counts carry two extra labels (`roomOwners`, `presenceRoster`) and each `ownerSuccessions` entry is `{ topic, owner, reason }` (`owner` null with reason `'vacated'` when the room emptied).
+
+`presenceTopics` and `cursorTopics` are sorted, deduplicated wire topic names (tenant prefix included, control prefix stripped) whose roster or cursor-publisher entry the sweep actually erased - a topic whose HDEL failed or removed nothing is not listed. They tell a caller which topics still need a presence leave or a cursor removal sent to peers.
+
+Realtime consumes the owner changes and publishes each owner entry on the room's `:owner` stream through the replay buffer, so live subscribers on every replica and resumers see the successor. GDPR forgets are rare, so the O(rooms) scan needs no reverse index; without `{ redis }` nothing changes - the plain breakdown stays byte-identical.
 
 Each room's eviction is independent and retry-safe: if one room hands off but a sibling room's transient error aborts the sweep, `purgeUser` still rejects (so the erasure retries) yet carries the already-committed successions (and the erased `presenceTopics` / `cursorTopics`) on the thrown error, so svelte-realtime announces the successions even on the failure path. The retry re-drives only the work that failed - committed work reports nothing the second time - so each succession reaches the wire exactly once and no owner change is lost under partial failure.
