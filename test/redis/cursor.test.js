@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { snapshotRows, storageKey } from '../helpers/cursor-erasure.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -114,10 +116,11 @@ describe('redis cursor', () => {
 			peer.reset();
 			mover.update(socket, 'board', { x: 2 }, platform);
 
-			const hdel = client.redis.hdel.bind(client.redis);
+			const execute = client.redis.eval.bind(client.redis);
 			const sent = Promise.withResolvers(), answer = Promise.withResolvers();
-			const spy = vi.spyOn(client.redis, 'hdel').mockImplementationOnce(async (...args) => {
-				const count = await hdel(...args);
+			const spy = vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+				const count = await execute(script, ...args);
+				if (script !== REMOVE_SNAPSHOT_SCRIPT) return count;
 				sent.resolve();
 				await answer.promise;
 				return count;
@@ -129,7 +132,7 @@ describe('redis cursor', () => {
 				const events = peer.published.filter(({ data }) => data?.key === entry.key ||
 					(Array.isArray(data) && data.some(row => row.key === entry.key)));
 				expect(events.map(({ event }) => event)).toEqual(['remove']);
-				expect(await client.redis.hget(client.key('cursor:{board}'), entry.key)).toBeNull();
+				expect(await client.redis.hget(await storageKey(client.redis, client.key('cursor:{board}')), entry.key)).toBeNull();
 			} finally {
 				answer.resolve();
 				await closing;
@@ -162,7 +165,7 @@ describe('redis cursor', () => {
 			await vi.runOnlyPendingTimersAsync();
 
 			expect(snapshots()).toHaveLength(1);
-			const values = Object.values(await client.redis.hgetall(client.key('cursor:{canvas}'))).map(value => JSON.parse(value));
+			const values = Object.values(await snapshotRows(client.redis, client.key('cursor:{canvas}'))).map(value => JSON.parse(value));
 			expect(values).toHaveLength(2);
 			const ws1Entry = values.find((v) => v.data.x === 12);
 			const ws2Entry = values.find((v) => v.data.x === 2);
@@ -199,7 +202,7 @@ describe('redis cursor', () => {
 	});
 
 	describe('default select is identity-only', () => {
-		it('announces and stores only the id', () => {
+		it('announces and stores only the id', async () => {
 			const c = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
 			const relayed = vi.spyOn(client.redis, 'publish');
 			c.update(mockWs({
@@ -211,7 +214,7 @@ describe('redis cursor', () => {
 				profile: { avatarUrl: '/a.png', sessionToken: 'inner-secret' }
 			}), 'room', { x: 5, y: 5 }, platform);
 			const join = platform.published.find((p) => p.event === 'join');
-			const storedHash = client._hashes.get(client.key('cursor:{room}'));
+			const storedHash = client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}')));
 			const stored = [...storedHash.values()];
 			c.destroy();
 
@@ -263,7 +266,7 @@ describe('redis cursor', () => {
 	});
 
 	describe('an explicit select is used as-is', () => {
-		it('announces and stores exactly what it returns, nested fields included', () => {
+		it('announces and stores exactly what it returns, nested fields included', async () => {
 			const c = createCursor(client, {
 				throttle: 0,
 				topicThrottle: 0, snapshotIntervalMs: 0,
@@ -271,7 +274,7 @@ describe('redis cursor', () => {
 			});
 			const profile = { name: 'Alice', sessionToken: 'shared-by-policy', __note: 'kept' };
 			c.update(mockWs({ id: '1', authorName: 'Ada', profile }), 'room', { x: 1 }, platform);
-			const stored = JSON.parse([...client._hashes.get(client.key('cursor:{room}')).values()][0]).user;
+			const stored = JSON.parse([...client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}'))).values()][0]).user;
 			c.destroy();
 
 			const expected = { id: '1', authorName: 'Ada', profile };
@@ -279,7 +282,7 @@ describe('redis cursor', () => {
 			expect(stored).toEqual(expected);
 		});
 
-		it('keeps top-level reserved names, as the in-memory cursor does', () => {
+		it('keeps top-level reserved names, as the in-memory cursor does', async () => {
 			// Presence drops them because its relay and read-back do; cursor
 			// drops them nowhere, so its catalog matches the bundled plugin's.
 			const c = createCursor(client, {
@@ -288,7 +291,7 @@ describe('redis cursor', () => {
 				select: () => JSON.parse('{"id":"1","__role":"mod","constructor":"x"}')
 			});
 			c.update(mockWs({ id: '1' }), 'room', { x: 1 }, platform);
-			const stored = JSON.parse([...client._hashes.get(client.key('cursor:{room}')).values()][0]).user;
+			const stored = JSON.parse([...client._hashes.get(await storageKey(client.redis, client.key('cursor:{room}'))).values()][0]).user;
 			c.destroy();
 
 			expect(Object.keys(platform.published[0].data.user)).toEqual(['id', '__role', 'constructor']);
@@ -1235,7 +1238,7 @@ describe('redis cursor', () => {
 			c.update(ws, 'canvas', { x: 42, y: 99 }, platform);
 
 			// Read directly from Redis hash
-			const all = await client.redis.hgetall('test:cursor:{canvas}');
+			const all = await snapshotRows(client.redis, 'test:cursor:{canvas}');
 			const keys = Object.keys(all);
 			expect(keys).toHaveLength(1);
 
@@ -2138,7 +2141,7 @@ describe('redis cursor', () => {
 				expect(await removed.promise).toBe(1);
 				mover.update(socket, 'board', { x: 3 }, platform);
 				await vi.advanceTimersByTimeAsync(80);
-				expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 3 });
+				expect(parseSnapshot(await client.redis.hget(await storageKey(client.redis, hash), entry.key)).data).toEqual({ x: 3 });
 				proceed.resolve();
 				await removal;
 				await vi.advanceTimersByTimeAsync(80);
@@ -2179,20 +2182,20 @@ describe('redis cursor', () => {
 				await vi.advanceTimersByTimeAsync(80);
 				const moves = peer.published.flatMap(frame => frame.event === 'bulk' ? frame.data : frame.event === 'update' ? [frame.data] : []);
 				expect(moves.filter(move => move.key === entry.key)).toEqual([]);
-				expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 1 });
+				expect(parseSnapshot(await client.redis.hget(await storageKey(client.redis, hash), entry.key)).data).toEqual({ x: 1 });
 				if (rejoin) {
 					mover.update(socket, 'board', { x: 3 }, platform);
 					await vi.advanceTimersByTimeAsync(80);
 					expect(platform.sent.find(frame => frame.event === 'you').data.key).toBe(entry.key);
-					expect(JSON.parse(await client.redis.hget(hash, entry.key)).data).toEqual({ x: 3 });
+					expect(parseSnapshot(await client.redis.hget(await storageKey(client.redis, hash), entry.key)).data).toEqual({ x: 3 });
 				}
 				proceed.resolve();
 				await removal;
 				await vi.advanceTimersByTimeAsync(80);
 				const removes = peer.published.filter(frame => frame.event === 'remove' && frame.data.key === entry.key);
 				expect(removes).toHaveLength(rejoin ? 0 : 1);
-				const stored = await client.redis.hget(hash, entry.key);
-				if (rejoin) expect(JSON.parse(stored).data).toEqual({ x: 3 });
+				const stored = await client.redis.hget(await storageKey(client.redis, hash), entry.key);
+				if (rejoin) expect(parseSnapshot(stored).data).toEqual({ x: 3 });
 				else expect(stored).toBeNull();
 			} finally {
 				proceed.resolve();
@@ -2426,7 +2429,7 @@ describe('redis cursor', () => {
 			c.update(ws, 'canvas', { x: 42 }, platform);
 
 			// Hash is still empty (snapshot timer has not fired yet).
-			const all = await client.redis.hgetall('test:cursor:{canvas}');
+			const all = await snapshotRows(client.redis, 'test:cursor:{canvas}');
 			expect(Object.keys(all)).toHaveLength(0);
 
 			// But list() surfaces the pending entry so local readers see the

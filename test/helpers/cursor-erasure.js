@@ -1,4 +1,16 @@
 import { vi } from 'vitest';
+import { ACTIVE_FIELD, generationKey } from '../../src/redis/cursor/erase.js';
+
+export async function storageKey(redis, hash) {
+	const token = await redis.hget(hash, ACTIVE_FIELD);
+	return token ? generationKey(hash, token) : hash;
+}
+
+export async function snapshotRows(redis, hash) {
+	const rows = await redis.hgetall(hash);
+	const token = rows[ACTIVE_FIELD];
+	return token ? redis.hgetall(generationKey(hash, token)) : rows;
+}
 
 // Redis preserves writes before a failing Lua command. Run the same script
 // with just that command refused, so the retry observes the real receipt.

@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRedisIo } from '../../src/redis/cursor/redis-io.js';
 import { execMultiSlot, keySlot } from '../../src/shared/cluster.js';
@@ -430,8 +432,8 @@ it('keeps the latest pending snapshot while a previous write is stalled', async 
 	await waiting.shift()(); await flush();
 	expect(batches).toHaveLength(2);
 	await waiting.shift()(); await flush();
-	const saved = await client.redis.hgetall(io.hashKey('topic'));
-	expect(JSON.parse(saved.key).data).toEqual({ x: 10 });
+	const saved = await snapshotRows(client.redis, io.hashKey('topic'));
+	expect(parseSnapshot(saved.key).data).toEqual({ x: 10 });
 });
 
 // A three-owner Cluster double: pipelines for the stalled owner never answer.
@@ -480,8 +482,8 @@ it('keeps writing snapshots on healthy owners while another owner stalls', async
 		io.queueSnapshot(stalledTopic, 'k', {}, { x });
 		io.queueSnapshot(healthyTopic, 'k', {}, { x });
 		await vi.advanceTimersByTimeAsync(100);
-		const saved = await client.redis.hgetall(io.hashKey(healthyTopic));
-		expect(JSON.parse(saved.k).data).toEqual({ x });
+		const saved = await snapshotRows(client.redis, io.hashKey(healthyTopic));
+		expect(parseSnapshot(saved.k).data).toEqual({ x });
 	}
 	expect(execs).toMatchObject({ A: 1, B: 10 });
 	// The stalled owner keeps only its newest value, still readable locally.
@@ -501,7 +503,7 @@ it('keeps sweeping topics on healthy owners while another owner stalls', async (
 	for (let sweep = 1; sweep <= 5; sweep++) {
 		await client.redis.hset(io.hashKey(healthyTopic), 'stale', JSON.stringify({ user: 'u', data: {}, ts: Date.now() - 5000 }));
 		await vi.advanceTimersByTimeAsync(10_000);
-		expect(await client.redis.hgetall(io.hashKey(healthyTopic))).toEqual({});
+		expect(await snapshotRows(client.redis, io.hashKey(healthyTopic))).toEqual({});
 	}
 	expect(execs).toMatchObject({ A: 1, B: 5 });
 });
@@ -614,7 +616,7 @@ it('writes a topic again only after its previous write answered, across an owner
 	expect(io.getTopicPending(topic).get('k').data).toEqual({ x: 2 });
 	await owners.held.shift()(); await flush();
 	io.flushSnapshot(); await flush();
-	expect(JSON.parse((await client.redis.hgetall(io.hashKey(topic))).k).data).toEqual({ x: 2 });
+	expect(parseSnapshot((await snapshotRows(client.redis, io.hashKey(topic))).k).data).toEqual({ x: 2 });
 });
 
 it('leaves a probing breaker its probe when a flush reaches no owner', async () => {

@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -136,7 +138,7 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 
 		expect(await catalogOf(b, watcher, platformB)).toEqual([{ id: 'mover' }]);
 		await run(10000);
-		const hash = await client.redis.hgetall(client.key('cursor:{board}'));
+		const hash = await snapshotRows(client.redis, client.key('cursor:{board}'));
 		expect(Object.keys(hash)).toHaveLength(1);
 
 		// The position expires one TTL after its write. A connected, stationary
@@ -178,8 +180,8 @@ describe('cursor roster at ttl 1 across a cached-clock step', () => {
 		// The early write is 1004 ms old; the cached clock still reads the start.
 		clock.advance(109);
 		await run(10000);
-		const hash = await client.redis.hgetall(client.key('cursor:{board}'));
-		expect(Object.values(hash).map((value) => JSON.parse(value).user)).toEqual([{ id: 'late' }]);
+		const hash = await snapshotRows(client.redis, client.key('cursor:{board}'));
+		expect(Object.values(hash).map((value) => parseSnapshot(value).user)).toEqual([{ id: 'late' }]);
 	});
 	it('releases relay entries one TTL after they arrived and stops pruning', () => {
 		const timers = [];

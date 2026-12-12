@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -84,7 +86,7 @@ describe('cursor relay recovery', () => {
 		expect(joins[0]).not.toHaveProperty('renew');
 		expect(joins[1].renew).toBe(true);
 		await flush();
-		const rows = Object.values(await client.redis.hgetall(client.key('cursor:{' + topic + '}'))).map(JSON.parse);
+		const rows = Object.values(await snapshotRows(client.redis, client.key('cursor:{' + topic + '}'))).map(parseSnapshot);
 		expect(rows.find(row => row.user.id === largeId)).not.toHaveProperty('renew');
 		expect(rows.find(row => row.user.id === 'small').renew).toBe(true);
 		await cursor.attach(mockWs({ id: 'watcher' }), topic, platform);
@@ -291,11 +293,11 @@ describe('cursor relay recovery', () => {
 		}
 		cursor.update(mockWs({ id: 'local' }), 'board', { x: 3 }, platform);
 		await flush();
-		expect(await client.redis.hgetall(client.key('cursor:{board}'))).toEqual({});
+		expect(await snapshotRows(client.redis, client.key('cursor:{board}'))).toEqual({});
 		blocked = false;
 		await vi.advanceTimersByTimeAsync(1001);
 		await flush();
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value).data)).toEqual([{ x: 3 }]);
+		expect(Object.values(await snapshotRows(client.redis, client.key('cursor:{board}'))).map(value => parseSnapshot(value).data)).toEqual([{ x: 3 }]);
 	});
 	it.each([0, 20])('retries a refused restoration write without new movement with snapshot interval %s', async snapshotIntervalMs => {
 		virtualClock();
@@ -310,10 +312,10 @@ describe('cursor relay recovery', () => {
 		await flush();
 		expect(read).toHaveBeenCalled();
 		expect(write).toHaveBeenCalledTimes(1);
-		expect(await client.redis.hgetall(client.key('cursor:{board}'))).toEqual({});
+		expect(await snapshotRows(client.redis, client.key('cursor:{board}'))).toEqual({});
 		await vi.advanceTimersByTimeAsync(1001);
 		await flush();
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value).data)).toEqual([{ x: 5 }]);
+		expect(Object.values(await snapshotRows(client.redis, client.key('cursor:{board}'))).map(value => parseSnapshot(value).data)).toEqual([{ x: 5 }]);
 	});
 
 	it('restores local snapshots after the breaker delays a reconnect recovery', async () => {
@@ -327,11 +329,11 @@ describe('cursor relay recovery', () => {
 		blocked = true;
 		reconnect();
 		await flush();
-		expect(await client.redis.hgetall(client.key('cursor:{board}'))).toEqual({});
+		expect(await snapshotRows(client.redis, client.key('cursor:{board}'))).toEqual({});
 		blocked = false;
 		await vi.advanceTimersByTimeAsync(1001);
 		await flush();
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value).data)).toEqual([{ x: 4 }]);
+		expect(Object.values(await snapshotRows(client.redis, client.key('cursor:{board}'))).map(value => parseSnapshot(value).data)).toEqual([{ x: 4 }]);
 	});
 
 	it('rewrites local movers and announces their identities when their own relay restores', async () => {
@@ -346,7 +348,7 @@ describe('cursor relay recovery', () => {
 		reconnect();
 		await flush();
 		await vi.advanceTimersByTimeAsync(21);
-		const rows = Object.values(await client.redis.hgetall(client.key('cursor:{board}'))).map(value => JSON.parse(value));
+		const rows = Object.values(await snapshotRows(client.redis, client.key('cursor:{board}'))).map(parseSnapshot);
 		expect(rows).toEqual([{ user: { id: 'local' }, data: { x: 2 }, activation: 1, renew: true, ts: expect.any(Number) }]);
 		expect(publishes.mock.calls.map(([, value]) => JSON.parse(value)).some(frame => frame.event === 'join' && frame.payload.user.id === 'local')).toBe(true);
 	});
@@ -448,7 +450,7 @@ describe('cursor relay recovery', () => {
 			['join', { key: 'peer:1', user: { id: 'peer' } }],
 			['update', { key: 'peer:1', data: { x: 7 } }]
 		]) await client.redis.publish(client.key('cursor:events'), JSON.stringify({ instanceId: 'peer', topic: 'board', event, payload }));
-		expect(await client.redis.hgetall(client.key('cursor:{board}'))).toEqual({});
+		expect(await snapshotRows(client.redis, client.key('cursor:{board}'))).toEqual({});
 		platform.reset();
 		reconnect();
 		await flush();

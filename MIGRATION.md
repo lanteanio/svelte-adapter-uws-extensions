@@ -669,91 +669,34 @@ removes the factor at both keys.
 
 ### Redis cursor erasure receipts
 
-**Symptom.** After an erasure, an older worker can publish a queued position again. Mixing writer versions can cause delayed positions to reappear.
+**Symptom.** Cursor snapshots and erasure can fail with `NOPERM` when the
+Redis or Valkey role only allows the original room hash.
 
-**Action.** Stop incompatible writers before upgrading or rolling back. Follow the [cursor rollout steps](#stop-cursor-writers-for-the-erasure-state-companion-upgrade-and-rollback) below.
+**Action.** Grant the cursor role access to `<keyPrefix>cursor:*`, including
+`cursor:{<topic>}`, its `:erase` companion and its generation keys with a
+random suffix. Permit `GET`, `SET`, `EXPIRE`, `EXISTS`, `RENAME`, `DEL`, `HMGET`
+and `TIME` alongside the existing hash, scripting and relay commands. Upgrade
+all workers together. Keep the existing hashes and receipts in place.
 
-Cursor hashes now store a movement generation on newly written positions and
-reserve fields beginning with a NUL byte followed by `cursor.erase:` for
-erasure receipts. The public roster and `list()` omit these fields. A receipt
-holds a digest of the tenant and user, an operation identifier, the movement
-generation, a timestamp and the removal state. It contains no position or user
-projection. The cursor TTL and the ordinary stale-field cleanup age it out.
+New rooms with a nonempty first Cluster hash tag store the active generation in
+a reserved field of the room hash. Cursor writers sample the owning primary's
+clock and write positions to the generation's hash. Erasure moves the surviving
+positions back into the room hash, then retires the generation. A delayed
+write to that key cannot become visible in this room or in a later room with
+the same name. The reader follows the current generation on every snapshot.
+
+An existing room hash keeps its positions and checks individual receipts.
+This also applies after an erasure and when the key has no usable hash tag.
+A receipt contains the tenant and user digest, an operation identifier,
+the movement generation, a timestamp and the removal state. It contains no
+position or user projection. The cursor TTL and normal cleanup age it out.
+The roster and `list()` omit receipts and generation metadata.
 
 After a partial Redis failure, retry `purgeUser` for the same tenant and user.
 The error's `removed` count identifies how many removals that call confirmed.
 The retry also erases a newly observed position belonging to the same user.
 Workers use the erased movement generation to keep a delayed notification
 from withdrawing a later join for the same connection key.
-Upgrade all cursor workers for immediate cancellation of queued movements on
-every replica. Older workers can still flush a position they queued before
-another worker erased it.
-
-#### Stop cursor writers for the erasure-state companion upgrade and rollback
-
-A cursor hash with a non-empty first Cluster hash tag can have a string
-companion formed by appending `:erase` to its full key. For example,
-`<keyPrefix>cursor:{board}:erase` belongs to the same slot as
-`<keyPrefix>cursor:{board}`. Hashes without such a tag keep the one-key receipt
-fence and have no companion. The companion contains `0` when the hash had no
-receipts at initialization and `1` when receipt checks are required. It expires
-after the cursor TTL. Each snapshot that finds `0` extends that TTL, so an
-active hash stays quiet until an erasure writes `1`; a missing companion makes
-snapshots check the receipts for the fields they write.
-
-**Do not run one-key erasure writers and companion-based snapshot writers
-concurrently. A rolling deployment or rollback that mixes them is not
-supported.** An older erasure script does not know the companion and leaves a
-quiet `0` unchanged when it deletes a cursor and stores its receipt. A
-companion-based snapshot could then accept a delayed position for that cursor.
-A partial check for other movers or other receipts does not close this gap.
-
-For an upgrade, stop and disconnect every cursor worker running an erasure
-script without the companion `SET` before starting any worker with the
-companion-based snapshot script. Start the new workers only after the old
-writers have stopped. The snapshot script checks retained receipts in
-existing hashes, so no data rewrite is needed once the old writers are gone.
-
-For a rollback, stop and disconnect every companion-based snapshot and erasure
-worker before restarting older erasure writers. Older snapshots ignore the
-companion and continue to check the retained receipt fields, so companions may
-remain while only older workers run. Do not revoke the new key or command grants
-until all new workers have stopped.
-
-**Before restarting companion-based snapshot workers after any period in which
-one-key erasure writers have run, delete every existing `:erase` companion or
-verify that every companion has expired.** Stop the one-key writers first, and
-finish this barrier before starting any new snapshot worker. An old erasure can
-leave a retained receipt beside an existing quiet `0`; stopping the old writer
-does not change that companion. The old script cannot update state whose key it
-does not know. Removing that companion restores per-field receipt checks.
-
-For deletion, use `SCAN ... MATCH '<keyPrefix>cursor:*:erase'` on a standalone
-database or on every Redis/Valkey Cluster master, and delete only the matching
-companion keys with `DEL`. An exact known key is
-`DEL <keyPrefix>cursor:{<topic>}:erase`. On Cluster, delete keys individually or
-in same-slot groups rather than issuing one cross-slot multi-key `DEL`. The
-operator performing this cleanup needs `+scan` and `+del` in addition to key
-access; the cursor runtime role does not need those added commands. `UNLINK`
-with `+unlink` is an equivalent deletion choice.
-
-To use expiry instead, wait at least the configured cursor TTL after the last
-companion write, then verify with `SCAN` on the standalone database or every
-Cluster master that no `<keyPrefix>cursor:*:erase` key remains. Do not rely on
-elapsed time alone. Once deletion or expiry is verified, new snapshots check receipt fields with bounded
-`HMGET` calls and refuse delayed positions at or below their erased activations.
-
-The new snapshot path issues `GET` on the companion and, when it is missing,
-`EXISTS` on the cursor hash. An absent hash allows the script to set companion
-state `0` with `SET ... EX <cursor TTL>`, and a later snapshot that reads `0`
-extends it with `EXPIRE`. For an existing hash without a companion it checks the
-receipt of each field in the write with `HMGET`. Erasure sets state `1` for the
-same TTL. Grant `+get`, `+set`, `+expire`, `+exists`, and `+hmget` to the Redis or Valkey user in addition to the
-existing cursor commands. A `~<keyPrefix>cursor:*` key pattern already covers
-both keys. An ACL that lists exact cursor keys must also grant the companion
-`<keyPrefix>cursor:{<topic>}:erase` for every topic. Cluster routing is
-unchanged because a companion is created only when its suffix preserves the
-cursor hash's slot.
 
 ### Replay buffers keep at most `maxTopics` topics
 

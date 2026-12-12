@@ -1,4 +1,4 @@
-import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
+import { refuseEraseCommand, snapshotRows, storageKey } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ERASE_FIELD, ERASE_SCRIPT, erasureStateKey } from '../../src/redis/cursor/erase.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -55,6 +55,36 @@ describe('cursor erasure state keys', () => {
 		tracker.update(mover, 'room', { x: 40 }, platform);
 		await vi.advanceTimersByTimeAsync(200);
 		expect(await client.redis.get(state)).toBe('1');
+	});
+
+	it('never reuses a retired generation after the room and retirement marker expire', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const make = () => {
+			const tracker = createCursor(client, { binary: false, ttl: 1, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+			trackers.push(tracker);
+			return tracker;
+		};
+		const origin = make(), peer = make(), platform = mockPlatform();
+		const hash = client.key('cursor:{room}');
+		origin.update(mockWs({ id: 'mover' }), 'room', { x: 1 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const retired = await storageKey(client.redis, hash);
+		const [[field, row]] = Object.entries(await client.redis.hgetall(retired));
+		const delayed = client.redis.pipeline().hset(retired, field, row).expire(retired, 1);
+		expect(await peer.purgeUser(null, 'mover')).toBe(1);
+		await vi.advanceTimersByTimeAsync(2100);
+		expect(await client.redis.exists(retired)).toBe(0);
+		const next = make();
+		next.update(mockWs({ id: 'other' }), 'room', { x: 2 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const current = await storageKey(client.redis, hash);
+		expect(current).not.toBe(retired);
+		expect(current).not.toBe(hash);
+		// Once the marker expires Redis accepts the delayed HSET, but the
+		// retired key is permanently outside the active room.
+		expect((await delayed.exec())[0][1]).toBe(1);
+		expect(await client.redis.hget(current, field)).toBeNull();
+		expect((await peer.list('room')).map(entry => entry.data)).toEqual([{ x: 2 }]);
 	});
 });
 
@@ -395,7 +425,7 @@ describe('cursor erasure notifications', () => {
 		origin.update(ws, 'room', { x: 1 }, platform);
 		await vi.advanceTimersByTimeAsync(0);
 		const room = client.key('cursor:{room}');
-		const field = Object.keys(await client.redis.hgetall(room)).find(k => !k.startsWith(ERASE_FIELD));
+		const field = Object.keys(await snapshotRows(client.redis, room)).find(k => !k.startsWith(ERASE_FIELD));
 		const marker = ERASE_FIELD + field;
 
 		const scanGate = Promise.withResolvers();
@@ -417,7 +447,7 @@ describe('cursor erasure notifications', () => {
 		// Mover advances to activation 2 and worker B leaves an incomplete prepared receipt for it.
 		origin.update(ws, 'room', { x: 2 }, platform);
 		await vi.advanceTimersByTimeAsync(0);
-		const value2 = await client.redis.hget(room, field);
+		const value2 = await client.redis.hget(await storageKey(client.redis, room), field);
 		const refused = refuseEraseCommand(client, 'HDEL');
 		await expect(workerB.purgeUser(null, 'mover')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE' });
 		refused.mockRestore();

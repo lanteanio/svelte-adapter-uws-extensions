@@ -1,3 +1,4 @@
+import { snapshotRows, storageKey } from '../../helpers/cursor-erasure.js';
 import { afterEach, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { ERASE_FIELD, ERASE_SCRIPT, SNAPSHOT_SCRIPT, erasureStateKey } from '../../../src/redis/cursor/erase.js';
@@ -8,7 +9,6 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { mockWs } from '../../helpers/mock-ws.js';
-import { ONE_KEY_ERASE_SCRIPT } from '../../fixtures/cursor-one-key-erase.js';
 
 const sockets = [], servers = [], trackers = [], clients = [];
 afterEach(async () => {
@@ -110,7 +110,7 @@ it('keeps peer movement withdrawn through erasure until a fresh join', async () 
 	await waitFor(() => moves().some(move => move.data.x === 1), 'first peer move');
 	const key = moves().find(move => move.data.x === 1).key;
 	const hash = origin.client.key('cursor:{' + topic + '}');
-	await waitFor(() => origin.client.redis.hget(hash, key), 'stored movement');
+	await waitFor(async () => (await snapshotRows(origin.client.redis, hash))[key], 'stored movement');
 
 	const transport = origin.client.redis;
 	const send = transport.sendCommand;
@@ -152,11 +152,11 @@ it('keeps peer movement withdrawn through erasure until a fresh join', async () 
 	}
 });
 
-it('keeps the cursor erased when a submitted snapshot arrives after a peer purge', async () => {
+it.each([0, 25])('keeps a cursor erased when a submitted write arrives after a peer purge (interval %i)', async snapshotIntervalMs => {
 	const prefix = 'cursor-erase:' + randomUUID() + ':';
 	const originClient = createBackendClient({ keyPrefix: prefix }), peerClient = createBackendClient({ keyPrefix: prefix });
 	clients.push(originClient, peerClient);
-	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 };
+	const options = { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs };
 	const origin = createCursor(originClient, options), peer = createCursor(peerClient, options);
 	trackers.push(origin, peer);
 	const p = mockPlatform(), q = mockPlatform(), mover = mockWs({ id: 'mover' });
@@ -165,33 +165,41 @@ it('keeps the cursor erased when a submitted snapshot arrives after a peer purge
 	await peer.attach(mockWs({ id: 'observer' }), topic, q);
 	origin.update(mover, topic, { x: 1 }, p);
 	const key = p.sent.find(frame => frame.event === 'you').data.key;
-	await waitFor(async () => await originClient.redis.hget(hash, key), 'first stored snapshot');
-	const digest = createHash('sha1').update(SNAPSHOT_SCRIPT).digest('hex');
+	await waitFor(async () => (await snapshotRows(originClient.redis, hash))[key], 'first stored snapshot');
+	const lane = await storageKey(originClient.redis, hash);
+	expect(lane).not.toBe(hash);
 	const proceed = Promise.withResolvers(), written = Promise.withResolvers();
-	const sendCommand = originClient.redis.sendCommand.bind(originClient.redis);
+	const pipeline = originClient.redis.pipeline;
 	let held = false;
-	originClient.redis.sendCommand = (command, ...args) => {
-		if (held || command.name !== 'evalsha' || String(command.args[0]) !== digest) return sendCommand(command, ...args);
-		held = true;
-		return proceed.promise.then(() => sendCommand(command, ...args)).then(value => {
-			written.resolve(value);
-			return value;
-		}, error => {
-			written.reject(error);
-			throw error;
-		});
+	originClient.redis.pipeline = function (...args) {
+		const pipe = pipeline.apply(this, args);
+		const exec = pipe.exec, hset = pipe.hset;
+		let writesSnapshot = false;
+		pipe.hset = function (hash, ...fields) {
+			if (hash === lane) writesSnapshot = true;
+			return hset.call(this, hash, ...fields);
+		};
+		pipe.exec = function (...params) {
+			if (held || !writesSnapshot) return exec.apply(this, params);
+			held = true;
+			const result = proceed.promise.then(() => exec.apply(this, params));
+			result.then(written.resolve, written.reject);
+			return result;
+		};
+		return pipe;
 	};
 	try {
 		origin.update(mover, topic, { x: 2 }, p);
 		await waitFor(() => held, 'submitted snapshot');
 		expect(await peer.purgeUser(null, 'mover')).toBe(1);
 		proceed.resolve();
-		expect(await written.promise).toBe(0);
+		expect((await written.promise)[0][0]?.message).toContain('WRONGTYPE');
+		expect(await originClient.redis.get(lane)).toBe('retired');
 		expect(await originClient.redis.hget(hash, key)).toBeNull();
 		expect(await peer.list(topic)).toEqual([]);
 	} finally {
 		proceed.resolve();
-		originClient.redis.sendCommand = sendCommand;
+		originClient.redis.pipeline = pipeline;
 	}
 });
 
@@ -241,73 +249,27 @@ it('initializes erasure state without overlooking retained receipts', async () =
 	// Existing hashes use per-field receipt checks while the companion is missing.
 	expect(await client.redis.get(state)).toBeNull();
 
-	const quietHash = client.key('cursor:{quiet}'), quietState = quietHash + ':erase';
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(1);
-	expect(await client.redis.get(quietState)).toBe('0');
-	expect(await client.redis.ttl(quietState)).toBeGreaterThan(0);
-
-	await client.redis.del(quietState);
-	await client.redis.hset(quietHash, ERASE_FIELD + 'fresh', JSON.stringify({ state: 'done', activation: '2', ts: String(now) }));
-	await client.redis.hdel(quietHash, 'fresh');
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, quietHash, quietState, ERASE_FIELD, 60, 'fresh', fresh)).toBe(0);
-	expect(await client.redis.hget(quietHash, 'fresh')).toBeNull();
-	expect(await client.redis.get(quietState)).toBeNull();
 });
 
-it('pins the stopped-writer boundary for one-key erasure scripts', async () => {
+it.each([null, '0', '1'])('retains existing snapshots and receipts after an upgrade (companion %s)', async state => {
 	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
-	const hash = client.key('cursor:{deployment}'), state = erasureStateKey(hash);
-	const now = Date.now(), user = 'mover';
-	const value = JSON.stringify({ user, activation: 1, data: { x: 1 } });
-	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 } });
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
-	const [observed, untouched] = await client.redis.hmget(hash, 'stale', 'other');
-	expectStoredSnapshot(observed, value);
-	expectStoredSnapshot(untouched, other);
-	expect(await client.redis.get(state)).toBe('0');
-
-	// A one-key writer cannot maintain companion state it does not know. The
-	// deployment procedure keeps it stopped while two-key snapshots run.
-	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
-	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
-		observed, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
-	expect(Number(reply[0])).toBe(1);
-	expect(await client.redis.get(state)).toBe('0');
-	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
-
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(1);
-	expectStoredSnapshot(await client.redis.hget(hash, 'stale'), value);
-});
-
-it('rediscovers a rollback receipt after the required companion cleanup', async () => {
-	const client = createBackendClient({ keyPrefix: 'cursor-erase:' + randomUUID() + ':' }); clients.push(client);
-	const hash = client.key('cursor:{reupgrade}'), state = erasureStateKey(hash);
-	const now = Date.now(), user = 'mover';
-	const value = JSON.stringify({ user, activation: 1, data: { x: 1 } });
-	const other = JSON.stringify({ user: 'other', activation: 1, data: { x: 2 } });
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value, 'other', other)).toBe(2);
-	const [observed, untouched] = await client.redis.hmget(hash, 'stale', 'other');
-	expectStoredSnapshot(observed, value);
-	expectStoredSnapshot(untouched, other);
-	expect(await client.redis.get(state)).toBe('0');
-
-	const subject = createHash('sha256').update(JSON.stringify([null, user])).digest('hex');
-	const reply = await client.redis.eval(ONE_KEY_ERASE_SCRIPT, 1, hash, 'stale', ERASE_FIELD + 'stale', subject,
-		observed, '', user, '0', String(now), 60, client.key('cursor:events'), '{}', randomUUID(), '1');
-	expect(Number(reply[0])).toBe(1);
-	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
-	expect(await client.redis.get(state)).toBe('0');
-	expect(await client.redis.pttl(state)).toBeGreaterThan(0);
-
-	// Stop the one-key writers, remove every companion, and only then restart
-	// two-key snapshots. Initialization sees the retained rollback receipt.
-	expect(await client.redis.del(state)).toBe(1);
-	expect(await client.redis.eval(SNAPSHOT_SCRIPT, 2, hash, state, ERASE_FIELD, 60, 'stale', value)).toBe(0);
-	expect(await client.redis.hget(hash, 'stale')).toBeNull();
-	expect(await client.redis.hget(hash, 'other')).toBe(untouched);
-	expect(await client.redis.get(state)).toBeNull();
+	const hash = client.key('cursor:{board}'), companion = erasureStateKey(hash);
+	const now = await client.redis.eval(READ_REDIS_NOW, 1, hash);
+	const prior = JSON.stringify({ user: 'other', data: { x: 2 }, ts: now });
+	const receipt = JSON.stringify({ state: 'done', activation: '1', ts: String(now) });
+	await client.redis.hset(hash, 'other', prior, ERASE_FIELD + 'removed', receipt);
+	if (state !== null) await client.redis.set(companion, state, 'EX', 60);
+	const stale = JSON.stringify({ user: 'mover', activation: 1, data: { x: 1 } });
+	const next = JSON.stringify({ user: 'mover', activation: 2, data: { x: 3 } });
+	const keys = [hash, companion, hash + ':' + randomUUID().slice(0, 22)];
+	const submit = value => client.redis.eval(SNAPSHOT_SCRIPT, 3, ...keys, ERASE_FIELD + '+', 60, 'removed', value);
+	expect(await submit(stale)).toBe(0);
+	const cursor = createCursor(client); trackers.push(cursor);
+	expect(await cursor.list('board')).toEqual([{ key: 'other', user: 'other', data: { x: 2 } }]);
+	expect(await submit(next)).toBe(1);
+	expectStoredSnapshot(await client.redis.hget(hash, 'removed'), next);
+	expect(await client.redis.hmget(hash, 'other', ERASE_FIELD + 'removed')).toEqual([prior, receipt]);
+	expect(await client.redis.exists(keys[2])).toBe(0);
 });
 
 it.each(['no replacement', 'same user', 'different user'])('settles an interrupted removal from two workers with %s', async replacement => {

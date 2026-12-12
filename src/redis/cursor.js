@@ -28,9 +28,10 @@
  * leaves), not O(active-cursor count x rate).
  *
  * Storage layout:
- *   - Hash `{prefix}cursor:{topic}` - field = connectionKey, value = JSON
- *     `{user, data, ts}`. Writes are coalesced onto a `snapshotIntervalMs`
- *     timer; the broadcast path does not write to Redis directly. New joiners
+ *   - Hash `{prefix}cursor:{topic}` holds either a generation pointer or
+ *     the rows and receipts. Positions in the active hash use connectionKey as
+ *     their field. Rows carry user, data, activation, primary time and a
+ *     renewal flag. A positive `snapshotIntervalMs` coalesces writes. New joiners
  *     reading the hash see at most `snapshotIntervalMs`-stale data, which is
  *     fine for cursor reconcile.
  *   - Channel `{prefix}cursor:events` - pub/sub for join/update/bulk/remove relay.
@@ -62,7 +63,7 @@ import { isFramableTopic } from '../shared/frame-topic.js';
 import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { createCursorWireCodec } from 'svelte-adapter-uws/plugins/cursor';
 import { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } from 'svelte-adapter-uws/subscriptions';
-import { ERASE_FIELD } from './cursor/erase.js';
+import { ERASE_FIELD, parseSnapshot, readSnapshot } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { createRenewals } from './cursor/renewals.js';
 import { _warnCursorHooksMessageShape } from './cursor/diagnostics.js';
@@ -714,6 +715,7 @@ export function createCursor(client, options = {}) {
 	}
 
 	function rememberErasure(topic, field, activation, platform) {
+		redisIo.forgetGeneration(topic);
 		let state;
 		if (field.startsWith(instanceId + ':')) {
 			for (const connection of wsState.values()) if (connection.key === field) { state = connection; break; }
@@ -859,6 +861,7 @@ export function createCursor(client, options = {}) {
 		try { emit('__cursor:' + topic, EVENTS.ROSTER, users, platform); } catch { /* the next sweep retries */ }
 	}, validator.maxBytes, instanceId);
 	function dropLocalTopic(topic) {
+		redisIo.forgetGeneration(topic);
 		topics.delete(topic);
 		if (!topics.size) renewals.stop();
 	}
@@ -1123,7 +1126,7 @@ export function createCursor(client, options = {}) {
 		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
 			const key = hashKey(topic);
-			const [all, now] = await Promise.all([redis.hgetall(key), evalCached(redis, READ_REDIS_NOW, 1, key)]);
+			const [all, now] = await Promise.all([redis.hgetall(key).then(rows => readSnapshot(redis, key, rows)), evalCached(redis, READ_REDIS_NOW, 1, key)]);
 			b?.success();
 			return { all, now };
 		} catch (err) {
@@ -1700,7 +1703,7 @@ export function createCursor(client, options = {}) {
 			for (const key of Object.keys(all)) {
 				if (key.startsWith(ERASE_FIELD)) continue;
 				try {
-					const parsed = JSON.parse(all[key]);
+					const parsed = parseSnapshot(all[key]);
 					if (!parsed || !Number.isFinite(parsed.ts) || !parsed.ts) { inputDropped('corrupt_entry', 'snapshot_read'); continue; }
 					if ((now - parsed.ts) > ttlMs) continue;
 					result.push({ key, user: parsed.user, data: parsed.data });
@@ -1779,11 +1782,11 @@ export function createCursor(client, options = {}) {
 				const topic = fullKey.slice(prefix.length, fullKey.length - 1);
 				if (!topicInTenant(tenantId, topic)) continue;
 				let all;
-				try { all = await redis.hgetall(fullKey); }
+				try { all = await readSnapshot(redis, fullKey, await redis.hgetall(fullKey)); }
 				catch { inputDropped('read_failed', 'erase'); incomplete = true; continue; }
 				for (const [field, raw] of Object.entries(all || {})) {
 					let parsed;
-					try { parsed = JSON.parse(raw); } catch { inputDropped('corrupt_entry', 'erase'); continue; }
+					try { parsed = parseSnapshot(raw); } catch { inputDropped('corrupt_entry', 'erase'); continue; }
 					if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { inputDropped('corrupt_entry', 'erase'); continue; }
 					if (field.startsWith(ERASE_FIELD)) {
 						if (parsed.subject === subject && (parsed.state === 'prepared' || parsed.state === 'deleted')) {

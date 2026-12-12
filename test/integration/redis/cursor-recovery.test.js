@@ -1,3 +1,4 @@
+import { snapshotRows } from '../../helpers/cursor-erasure.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createBackendClient, resetBackendKeys, isClusterBackend } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
@@ -39,7 +40,7 @@ describe('cursor recovery over Redis connections', () => {
 		await mover.attach(ws, 'board', moverPlatform);
 		mover.update(ws, 'board', { x: 7 }, moverPlatform);
 		await expect.poll(() => watcherPlatform.published.some(frame => frame.event === 'join')).toBe(true);
-		await expect.poll(async () => Object.keys(await admin.redis.hgetall(admin.key('cursor:{board}'))).length).toBe(1);
+		await expect.poll(async () => Object.keys(await snapshotRows(admin.redis, admin.key('cursor:{board}'))).length).toBe(1);
 		const key = watcherPlatform.published.find(frame => frame.event === 'join').data.key;
 		// Drop the outbound departure frame while retaining its real HDEL.
 		const send = moverClient.redis.sendCommand.bind(moverClient.redis);
@@ -53,7 +54,7 @@ describe('cursor recovery over Redis connections', () => {
 		};
 		await mover.remove(ws, moverPlatform, 'board');
 		expect(dropped).toBe(1);
-		expect(await admin.redis.hgetall(admin.key('cursor:{board}'))).toEqual({});
+		expect(await snapshotRows(admin.redis, admin.key('cursor:{board}'))).toEqual({});
 		watcherPlatform.reset();
 		for (const { server, id } of subscriptions) await server.call('CLIENT', 'KILL', 'ID', id);
 		await expect.poll(() => watcherPlatform.sent.some(frame => frame.event === 'catalog')).toBe(true);
@@ -70,10 +71,10 @@ describe('cursor recovery over Redis connections', () => {
 		await mover.attach(ws, 'board', platform);
 		mover.update(ws, 'board', { x: 11 }, platform);
 		const hash = admin.key('cursor:{board}');
-		await expect.poll(async () => Object.keys(await admin.redis.hgetall(hash)).length).toBe(1);
+		await expect.poll(async () => Object.keys(await snapshotRows(admin.redis, hash)).length).toBe(1);
 		await admin.redis.del(hash);
 		for (const { server, id } of await subscriberIds()) await server.call('CLIENT', 'KILL', 'ID', id);
-		await expect.poll(async () => Object.values(await admin.redis.hgetall(hash)).map(value => JSON.parse(value).data)).toEqual([{ x: 11 }]);
+		await expect.poll(async () => Object.values(await snapshotRows(admin.redis, hash)).map(value => JSON.parse(value).data)).toEqual([{ x: 11 }]);
 	});
 
 	it('never delivers parked moves after a close removal or erasure while the relay subscriber connects', async () => {

@@ -3,6 +3,46 @@ import { REDIS_NOW, STAMP_JSON } from '../../shared/scripts.js';
 // Connection keys start with an instance id. The reserved field stays on the
 // cursor slot, including when a prefix or topic contains an empty hash tag.
 export const ERASE_FIELD = '\0cursor.erase:';
+export const ACTIVE_FIELD = '\0cursor.active';
+
+// Warm writes send the five values without repeating the field names for
+// every mover. Admission and receipt-checked writes use keyed objects so
+// the primary can append its timestamp without re-encoding user data.
+export function encodeSnapshot(user, data, activation, renew, ts) {
+	return ts === undefined
+		? JSON.stringify({ user, data, activation, renew })
+		: JSON.stringify([user, data, activation, ts, !!renew]);
+}
+
+export function parseSnapshot(value) {
+	const row = JSON.parse(value);
+	if (!Array.isArray(row) || row.length !== 5) return row;
+	const [user, data, activation, ts, renew] = row;
+	return { user, data, activation, ts, renew };
+}
+
+// Each generation is used once. Even after an idle room expires, an old
+// command can only recreate a key that no reader will ever follow.
+export function generationKey(hash, token) {
+	if (!/^[\w-]{22}$/.test(token)) throw new Error('Invalid cursor generation');
+	return hash + ':' + token;
+}
+
+// An erasure can retire the generation between either read. Retry against
+// the canonical hash in that case, including after a WRONGTYPE tombstone.
+export async function readSnapshot(redis, hash, all) {
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const token = all[ACTIVE_FIELD];
+		if (!token) return all;
+		const key = generationKey(hash, token);
+		let rows;
+		try { rows = await redis.hgetall(key); }
+		catch (error) { if (!error.message.startsWith('WRONGTYPE')) throw error; }
+		all = await redis.hgetall(hash);
+		if (rows && all[ACTIVE_FIELD] === token) return rows;
+	}
+	throw new Error('Cursor generation changed during read');
+}
 
 // A suffix keeps a non-empty first hash tag in the same slot. Without one,
 // Redis hashes the whole key and the suffix could move it, so the caller keeps
@@ -23,62 +63,64 @@ pcall(redis.replicate_commands)
 ${REDIS_NOW}
 ${STAMP_JSON}
 for i = 4, #ARGV, 2 do ARGV[i] = stamp(ARGV[i]) end
-local quiet = false
-if #KEYS == 2 then
-  local state = redis.call('GET', KEYS[2])
-  -- An empty hash has no receipts. For an existing hash with an expired
-  -- companion, check only the fields in this write. A rolling upgrade
-  -- or delayed snapshot must still respect every older receipt.
-  -- Every erasure sets '1' in the script that stores its receipt, so
-  -- extending a '0' keeps a busy hash quiet without hiding a receipt.
-  if state == '0' then
-    redis.call('EXPIRE', KEYS[2], ARGV[2])
-  elseif not state and redis.call('EXISTS', KEYS[1]) == 0 then
-    state = '0'
-    redis.call('SET', KEYS[2], state, 'EX', ARGV[2])
+if #KEYS == 3 then
+  local field = '\\0cursor.active'
+  local token = redis.call('HGET', KEYS[1], field)
+  local proposed = string.sub(KEYS[3], -22)
+  local fresh = string.sub(ARGV[1], -1) == '+'
+  if fresh then ARGV[1] = string.sub(ARGV[1], 1, -2) end
+  if token and token ~= proposed then return {0, token, now} end
+  if fresh and not token and redis.call('EXISTS', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) ~= '1' then
+    token = proposed
+    redis.call('HSET', KEYS[1], field, token)
   end
-  quiet = state == '0'
+  if token then
+    redis.call('EXPIRE', KEYS[1], ARGV[2] * 2)
+    redis.call('SET', KEYS[2], '0', 'EX', ARGV[2] * 2)
+    for first = 3, #ARGV, 256 do
+      redis.call('HSET', KEYS[3], unpack(ARGV, first, math.min(first + 255, #ARGV)))
+    end
+    redis.call('EXPIRE', KEYS[3], ARGV[2])
+    return {(#ARGV - 2) / 2, token, now}
+  end
 end
+-- A retained hash may contain erasure receipts even with a quiet companion.
+-- Never treat a pre-existing hash as an empty generation.
 local stored = 0
 for first = 3, #ARGV, 256 do
   local last = math.min(first + 255, #ARGV)
-  if quiet then
+  local markers = {}
+  for i = first, last, 2 do markers[#markers + 1] = ARGV[1] .. ARGV[i] end
+  local receipts = redis.call('HMGET', KEYS[1], unpack(markers))
+  local hasReceipt = false
+  for _, receipt in ipairs(receipts) do
+    if receipt then hasReceipt = true; break end
+  end
+  if not hasReceipt then
     redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
-    stored = stored + (last - first + 1) / 2
+    stored = stored + #markers
   else
-    local markers = {}
-    for i = first, last, 2 do markers[#markers + 1] = ARGV[1] .. ARGV[i] end
-    local receipts = redis.call('HMGET', KEYS[1], unpack(markers))
-    local hasReceipt = false
-    for _, receipt in ipairs(receipts) do
-      if receipt then hasReceipt = true; break end
+    local fields = {}
+    for j, marker in ipairs(receipts) do
+      local i = first + (j - 1) * 2
+      local accept = not marker
+      if marker then
+        local ok, receipt = pcall(cjson.decode, marker)
+        local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
+        if erased then
+          local valid, entry = pcall(cjson.decode, ARGV[i + 1])
+          local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
+          accept = activation and activation > erased
+        end
+      end
+      if accept then
+        fields[#fields + 1] = ARGV[i]
+        fields[#fields + 1] = ARGV[i + 1]
+      end
     end
-    if not hasReceipt then
-      redis.call('HSET', KEYS[1], unpack(ARGV, first, last))
-      stored = stored + #markers
-    else
-      local fields = {}
-      for j, marker in ipairs(receipts) do
-        local i = first + (j - 1) * 2
-        local accept = not marker
-        if marker then
-          local ok, receipt = pcall(cjson.decode, marker)
-          local erased = ok and type(receipt) == 'table' and tonumber(receipt.activation)
-          if erased then
-            local valid, entry = pcall(cjson.decode, ARGV[i + 1])
-            local activation = valid and type(entry) == 'table' and tonumber(entry.activation)
-            accept = activation and activation > erased
-          end
-        end
-        if accept then
-          fields[#fields + 1] = ARGV[i]
-          fields[#fields + 1] = ARGV[i + 1]
-        end
-      end
-      if #fields > 0 then
-        redis.call('HSET', KEYS[1], unpack(fields))
-        stored = stored + #fields / 2
-      end
+    if #fields > 0 then
+      redis.call('HSET', KEYS[1], unpack(fields))
+      stored = stored + #fields / 2
     end
   end
 end
@@ -91,13 +133,19 @@ return stored
 export const REMOVE_SNAPSHOT_SCRIPT = `
 -- CURSOR_REMOVE_SNAPSHOT
 local field, activation = ARGV[1], tonumber(ARGV[2])
-local value = redis.call('HGET', KEYS[1], field)
+local hash = KEYS[1]
+local token = redis.call('HGET', hash, '\\0cursor.active')
+if token then
+  if not KEYS[2] or string.sub(KEYS[2], -22) ~= token then return token end
+  hash = KEYS[2]
+end
+local value = redis.call('HGET', hash, field)
 if activation and value then
   local ok, entry = pcall(cjson.decode, value)
-  local current = ok and type(entry) == 'table' and tonumber(entry.activation)
+  local current = ok and type(entry) == 'table' and tonumber(entry.activation or entry[3])
   if current and current > activation then return -1 end
 end
-return redis.call('HDEL', KEYS[1], field)
+return redis.call('HDEL', hash, field)
 `;
 
 // A receipt contains no user projection or position. Its string timestamp
@@ -109,6 +157,19 @@ pcall(redis.replicate_commands)
 ${REDIS_NOW}
 local field, marker, subject = ARGV[1], ARGV[2], ARGV[3]
 local activation = ARGV[12]
+-- Move every other cursor intact. A command in flight cannot HSET into
+-- the retired string, and the active pointer can never select it again.
+local token = redis.call('HGET', KEYS[1], '\\0cursor.active')
+if token then
+  if not KEYS[3] or string.sub(KEYS[3], -22) ~= token then return {-2, token} end
+  redis.call('SET', KEYS[2], '1', 'EX', ARGV[8])
+  if redis.call('EXISTS', KEYS[3]) == 1 then
+    redis.call('RENAME', KEYS[3], KEYS[1])
+  else
+    redis.call('DEL', KEYS[1])
+  end
+  redis.call('SET', KEYS[3], 'retired', 'EX', ARGV[8] * 2)
+end
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
 local receipt = prior and cjson.decode(prior)
@@ -117,6 +178,7 @@ if value then
   local ok
   ok, entry = pcall(cjson.decode, value)
   if not ok or type(entry) ~= 'table' then return -1 end
+  if #entry == 5 then entry = {user=entry[1], activation=entry[3]} end
 end
 -- Redis may receive the selected JOIN's first snapshot after the hash scan.
 local selected = value and ((ARGV[4] ~= '' and value == ARGV[4]) or
@@ -160,7 +222,7 @@ elseif not retry and (ARGV[7] ~= '1' or ARGV[4] ~= '' or (receipt and receipt.su
   return 0
 end
 local state = {subject=subject, activation=activation, nonce=ARGV[11], state='prepared', ts=string.format('%.0f', now)}
-if #KEYS == 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[8]) end
+if #KEYS >= 2 then redis.call('SET', KEYS[2], '1', 'EX', ARGV[8]) end
 redis.call('HSET', KEYS[1], marker, cjson.encode(state))
 if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[8]) * 1000) end
 redis.call('HDEL', KEYS[1], field)

@@ -15,7 +15,8 @@ end`;
 /**
  * Lua script for server-side stale field cleanup.
  * Runs HGETALL + timestamp check + batch HDEL entirely on Redis,
- * avoiding transferring the full hash to the client.
+ * avoiding transferring the full hash to the client. A compact cursor row
+ * stores the timestamp as its fourth array element.
  *
  * KEYS[1] = hash key
  * ARGV[1] = ttlMs
@@ -34,7 +35,7 @@ local all = redis.call('hgetall', key)
 local stale = {}
 for i = 1, #all, 2 do
   local ok, parsed = pcall(cjson.decode, all[i+1])
-  local ts = ok and parsed and tonumber(parsed.ts) or nil
+  local ts = ok and type(parsed) == 'table' and tonumber(parsed.ts or parsed[4]) or nil
   if not ts or (now - ts) > ttlMs then
     stale[#stale + 1] = all[i]
   end

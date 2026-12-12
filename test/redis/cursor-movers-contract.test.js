@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../src/redis/cursor/erase.js';
+import { snapshotRows } from '../helpers/cursor-erasure.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -185,7 +187,7 @@ describe('cursor mover admission', () => {
 		await tracker[operation]();
 		await vi.advanceTimersByTimeAsync(32);
 		expect(positions(platform)).toEqual([0]);
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{room}'))).some(raw => JSON.parse(raw).data.x === 11)).toBe(false);
+		expect(Object.values(await snapshotRows(client.redis, client.key('cursor:{room}'))).some(raw => parseSnapshot(raw).data.x === 11)).toBe(false);
 	});
 
 	it('erases a local mover deferred before its first persisted position exists', async () => {
@@ -200,7 +202,7 @@ describe('cursor mover admission', () => {
 		await vi.advanceTimersByTimeAsync(32);
 		expect(positions(platform)).toEqual([0]);
 		expect((await tracker.list('room')).some(entry => entry.user.id === 'erased')).toBe(false);
-		expect(Object.values(await client.redis.hgetall(client.key('cursor:{room}'))).some(raw => JSON.parse(raw).user?.id === 'erased')).toBe(false);
+		expect(Object.values(await snapshotRows(client.redis, client.key('cursor:{room}'))).some(raw => parseSnapshot(raw).user?.id === 'erased')).toBe(false);
 	});
 
 	it('leaves topicThrottle: 0 synchronous and warns once about an explicit finite bound', async () => {

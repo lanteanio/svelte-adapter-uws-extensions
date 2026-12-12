@@ -1,3 +1,5 @@
+import { parseSnapshot } from '../../../src/redis/cursor/erase.js';
+import { snapshotRows, storageKey } from '../../helpers/cursor-erasure.js';
 /**
  * Integration tests for redis/cursor against a real Redis 7 server.
  *
@@ -20,6 +22,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from
 import { createHash } from 'node:crypto';
 import { createBackendClient, resetBackendKeys, isClusterBackend, countBackendKeys } from '../helpers/backend.js';
 import { createCursor } from '../../../src/redis/cursor.js';
+import { READ_REDIS_NOW } from '../../../src/shared/scripts.js';
 import { REMOVE_SNAPSHOT_SCRIPT } from '../../../src/redis/cursor/erase.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { walkPlatform } from '../../helpers/walk-platform.js';
@@ -116,7 +119,7 @@ describeIntegration('redis cursor (integration)', () => {
 		await mover.attach(socket, 'board', platform);
 		mover.update(socket, 'board', { x: 1 }, platform);
 		const key = platform.sent.find(frame => frame.event === 'you').data.key;
-		const position = async () => JSON.parse(await client.redis.hget(hash, key))?.data.x;
+		const position = async () => parseSnapshot(await client.redis.hget(await storageKey(client.redis, hash), key))?.data.x;
 		const peerMoves = () => peer.published.flatMap(frame => frame.event === 'bulk' ? frame.data : frame.event === 'update' ? [frame.data] : []);
 		await waitFor(async () => await position() === 1 && peerMoves().some(row => row.key === key && row.data.x === 1));
 		const sendCommand = client.redis.sendCommand;
@@ -160,8 +163,8 @@ describeIntegration('redis cursor (integration)', () => {
 		const peerPlatform = mockPlatform();
 		local.update(a, 'shared', { x: 1 }, platform);
 		peer.update(peerSocket, 'shared', { x: 2 }, peerPlatform);
-		const rows = async room => Object.entries(await client.redis.hgetall(client.key('cursor:{' + room + '}')))
-			.map(([key, json]) => ({ key, ...JSON.parse(json) }));
+		const rows = async room => Object.entries(await snapshotRows(client.redis, client.key('cursor:{' + room + '}')))
+			.map(([key, json]) => ({ key, ...parseSnapshot(json) }));
 		await waitFor(async () => (await rows('shared')).length === 2);
 		const originalKey = (await rows('shared')).find(row => row.user.id === 'local').key;
 		local.update(other, 'elsewhere', { x: 3 }, platform);
@@ -188,14 +191,14 @@ describeIntegration('redis cursor (integration)', () => {
 
 			// Wait for the async pipeline to land in Redis.
 			await waitFor(async () => {
-				const all = await client.redis.hgetall(client.key('cursor:{canvas}'));
+				const all = await snapshotRows(client.redis, client.key('cursor:{canvas}'));
 				return Object.keys(all).length > 0;
 			});
 
 			// Read back from a fresh, independent connection.
 			const reader = createBackendClient({});
 			try {
-				const all = await reader.redis.hgetall(client.key('cursor:{canvas}'));
+				const all = await snapshotRows(reader.redis, client.key('cursor:{canvas}'));
 				const keys = Object.keys(all);
 				expect(keys).toHaveLength(1);
 				const stored = JSON.parse(all[keys[0]]);
@@ -230,7 +233,7 @@ describeIntegration('redis cursor (integration)', () => {
 
 			await c.remove(ws, platform);
 
-			const all = await client.redis.hgetall(client.key('cursor:{canvas}'));
+			const all = await snapshotRows(client.redis, client.key('cursor:{canvas}'));
 			expect(Object.keys(all)).toHaveLength(0);
 		});
 	});
@@ -248,7 +251,7 @@ describeIntegration('redis cursor (integration)', () => {
 			await c.remove(ws, platform);
 
 			for (const topic of topics) {
-				const all = await client.redis.hgetall(client.key('cursor:{' + topic + '}'));
+				const all = await snapshotRows(client.redis, client.key('cursor:{' + topic + '}'));
 				expect(Object.keys(all)).toHaveLength(0);
 			}
 		});
@@ -263,10 +266,10 @@ describeIntegration('redis cursor (integration)', () => {
 
 			for (const topic of topics) {
 				await waitFor(async () => {
-					const all = await client.redis.hgetall(client.key('cursor:{' + topic + '}'));
+					const all = await snapshotRows(client.redis, client.key('cursor:{' + topic + '}'));
 					return Object.keys(all).length === 1;
 				});
-				const ttl = await client.redis.ttl(client.key('cursor:{' + topic + '}'));
+				const ttl = await client.redis.ttl(await storageKey(client.redis, client.key('cursor:{' + topic + '}')));
 				expect(ttl).toBeGreaterThan(0);
 			}
 		});
@@ -279,10 +282,10 @@ describeIntegration('redis cursor (integration)', () => {
 			c.update(ws, 'canvas', { x: 1 }, platform);
 
 			await waitFor(async () => {
-				const t = await client.redis.ttl(client.key('cursor:{canvas}'));
+				const t = await client.redis.ttl(await storageKey(client.redis, client.key('cursor:{canvas}')));
 				return t > 0;
 			});
-			const ttl = await client.redis.ttl(client.key('cursor:{canvas}'));
+			const ttl = await client.redis.ttl(await storageKey(client.redis, client.key('cursor:{canvas}')));
 			expect(ttl).toBeGreaterThan(0);
 			expect(ttl).toBeLessThanOrEqual(30);
 		});
@@ -542,7 +545,7 @@ describeIntegration('redis cursor (integration)', () => {
 			// Pre-seed a remote entry directly into the hash from a
 			// separate connection.
 			const remoteKey = 'remote-instance:1';
-			await client.redis.hset(client.key('cursor:{canvas}'), remoteKey, JSON.stringify({
+			await client.redis.hset(await storageKey(client.redis, client.key('cursor:{canvas}')), remoteKey, JSON.stringify({
 				user: { id: '2' }, data: { x: 77 }, ts: Date.now()
 			}));
 
@@ -570,17 +573,39 @@ describeIntegration('redis cursor (integration)', () => {
 	});
 
 	describe('list() filters stale entries by ts vs ttl', () => {
-		it('reads a live cursor written by a worker with a different wall clock', async () => {
-			const a = track(createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0, ttl: 5 }));
-			const b = track(createCursor(client, { ttl: 5 }));
-			try {
-				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() - 600000 } });
-				a.update(mockWs({ id: 'mover' }), 'canvas', { x: 1 }, platform);
-				await waitFor(async () => await client.redis.hlen(client.key('cursor:{canvas}')) === 1);
-				setRuntimeEnv({ clock: { wallEpoch: () => Date.now() + 600000 } });
-				expect((await b.list('canvas')).map(entry => entry.data)).toEqual([{ x: 1 }]);
-			} finally { resetRuntimeEnv(); }
-		});
+		it.each([[0, -600000], [0, 600000], [25, -600000], [25, 600000]])(
+			'uses primary time for warm writes with interval %i and worker skew %i', async (snapshotIntervalMs, skew) => {
+				const clock = offset => ({
+					now: () => Date.now() + offset,
+					wallEpoch: () => Date.now() + offset,
+					monotonic: () => performance.timeOrigin + performance.now() + offset
+				});
+				try {
+					setRuntimeEnv({ clock: clock(skew) });
+					const writer = track(createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs, ttl: 5 }));
+					const socket = mockWs({ id: 'mover' });
+					const hash = client.key('cursor:{canvas}');
+					const row = async () => {
+						const [value] = Object.values(await snapshotRows(client.redis, hash));
+						return value && parseSnapshot(value);
+					};
+					writer.update(socket, 'canvas', { x: 1 }, platform);
+					await waitFor(async () => (await row())?.data.x === 1);
+					const before = await client.redis.eval(READ_REDIS_NOW, 1, hash);
+					writer.update(socket, 'canvas', { x: 2 }, platform);
+					await waitFor(async () => (await row())?.data.x === 2);
+					const after = await client.redis.eval(READ_REDIS_NOW, 1, hash);
+					const { ts } = await row();
+					// The estimate starts when the first reply arrives, so it can
+					// lag the primary by the network delay of that response.
+					expect(ts).toBeGreaterThanOrEqual(before - 1000);
+					expect(ts).toBeLessThanOrEqual(after + 1);
+					setRuntimeEnv({ clock: clock(-skew) });
+					const reader = track(createCursor(client, { ttl: 5 }));
+					expect((await reader.list('canvas')).map(entry => entry.data)).toEqual([{ x: 2 }]);
+				} finally { resetRuntimeEnv(); }
+			}
+		);
 
 		it('skips an entry whose ts is older than the configured ttl window', async () => {
 			// snapshotIntervalMs: 0 forces inline HSET so the hash entry is
@@ -592,17 +617,17 @@ describeIntegration('redis cursor (integration)', () => {
 			const ws = mockWs({ id: '1' });
 			c.update(ws, 'canvas', { x: 1 }, platform);
 			await waitFor(async () => {
-				const all = await client.redis.hgetall(client.key('cursor:{canvas}'));
+				const all = await snapshotRows(client.redis, client.key('cursor:{canvas}'));
 				return Object.keys(all).length === 1;
 			});
 
 			// Manually overwrite the ts to be older than the ttl window
 			// without touching the hash key TTL itself.
-			const all = await client.redis.hgetall(client.key('cursor:{canvas}'));
+			const all = await snapshotRows(client.redis, client.key('cursor:{canvas}'));
 			const onlyKey = Object.keys(all)[0];
 			const parsed = JSON.parse(all[onlyKey]);
 			parsed.ts = Date.now() - (10 * 1000); // 10s old, ttl is 5s
-			await client.redis.hset(client.key('cursor:{canvas}'), onlyKey, JSON.stringify(parsed));
+			await client.redis.hset(await storageKey(client.redis, client.key('cursor:{canvas}')), onlyKey, JSON.stringify(parsed));
 
 			const list = await c.list('canvas');
 			expect(list).toEqual([]);

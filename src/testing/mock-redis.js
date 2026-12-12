@@ -865,6 +865,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 			// Hash ops
 			hset(key, ...args) {
+				pruneExpiredString(key);
+				if (store.has(key)) throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
 				const fields = typeof args[0] === 'object' ? Object.keys(args[0]) : args.filter((_, i) => i % 2 === 0).map(String);
 				pruneExpiredFields(key, fields);
 				if (!hashes.has(key)) hashes.set(key, new Map());
