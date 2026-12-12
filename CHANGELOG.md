@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redis presence reports RATE_LIMITED when the roster observer limit is reached and keeps topic and user keys containing delimiters distinct. Cursor relay drops report invalid_raw for a rejected frame and queue_overflow for a full queue.
 - Redis dead-letter readiness rebuilds page indexes when restored ids match stale entries. It refreshes known byte charges and invalidates cursors from the previous collection. Page and topic count reads stay bounded during preparation.
 - The webhook example configures Redis admission, budget and breaker together on svelte-realtime 0.6.0-next.93 and later.
 - Redis and PostgreSQL connection strings in diagnostic text now mask credentials across escaped JSON, driver-specific delimiters and formatted messages.
