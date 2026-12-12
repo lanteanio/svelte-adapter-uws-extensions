@@ -843,6 +843,22 @@ and rollout guide](docs/alarm-generations.md).
 
 **Action.** Apply the store migrations before deploying with `autoMigrate: false`. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on each `<table>_sampler` companion. A metrics-enabled store takes an expiring lease in that table, including through PgBouncer transaction pooling.
 
+### PostgreSQL job payload and retry limits
+
+**What changed.** Producers reject JSON payloads larger than 256 KiB in UTF-8 by
+default. Jobs migration 4 adds `max_attempts`. New jobs store a limit of 10
+claims by default. Existing rows keep the PostgreSQL integer ceiling.
+
+**Symptom.** Oversized enqueues reject with a `RangeError`. After the last
+claim fails or expires, the row stays in PostgreSQL for inspection. Workers
+skip it, and `pending()` and the queue depth gauge exclude it.
+
+**Action.** Set `maxPayloadBytes` and `maxAttempts` on each producer's
+`createJobQueue()` before enqueuing jobs that need larger limits. Include the
+first claim in the attempt count. If your worker archives a failed job after
+more than ten attempts, raise the producer limit to cover that claim or
+archive earlier. Changing the producer does not change existing rows.
+
 ### Jobs and tasks tables gain trace columns; tasks gain erasure identity
 
 Only for tables created or migrated outside the package, with

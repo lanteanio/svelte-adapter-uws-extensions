@@ -33,6 +33,7 @@
  */
 
 import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { withTransaction } from '../shared/pg-tx.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
 import { alarmBucketSql, compactAlarmHistory, COMPACT_ALARM_BELOW } from './_alarm-capacity.js';
@@ -136,6 +137,18 @@ export function createAlarmStore(client, options = {}) {
 	}
 	const run = work => withBreaker(b, async () => { await ensureTable(); return work(); });
 
+	// Under REPEATABLE READ two independent topics can race on a shared
+	// accounting shard. Only 40001 proves the statement rolled back. Retry
+	// once at READ COMMITTED without adding round trips to ordinary claims.
+	async function accountingQuery(statement) {
+		try {
+			return await client.query(statement);
+		} catch (error) {
+			if (error?.code !== '40001') throw error;
+			return withTransaction(client, tx => tx.query(statement), { isolation: 'read committed' });
+		}
+	}
+
 	return {
 		ready: schema.ready,
 		status: schema.status,
@@ -212,7 +225,7 @@ export function createAlarmStore(client, options = {}) {
 
 		async claim(topic, generation) {
 			assertExecution(topic, generation);
-			const result = await run(() => client.query({
+			const result = await run(() => accountingQuery({
 				name: 'alarm_claim_' + table,
 				// One statement: lock the authority row like set/delete, then move the
 				// observed row only while retained storage is below its bound. The
@@ -241,7 +254,7 @@ export function createAlarmStore(client, options = {}) {
 
 		async complete(topic, generation, attempt) {
 			assertExecution(topic, generation, attempt);
-			const result = await run(() => client.query({
+			const result = await run(() => accountingQuery({
 				name: 'alarm_complete_' + table,
 				// Match requeue's authority-before-execution lock order. Older
 				// executions remain completable after their authority is retired.
@@ -301,7 +314,7 @@ export function createAlarmStore(client, options = {}) {
 		async requeue(topic, generation, attempt, options) {
 			assertExecution(topic, generation, attempt);
 			const { at, allowAbandoned, next } = assertAlarmRequeue(attempt, options, LABEL);
-			const result = await run(() => client.query({
+			const result = await run(() => accountingQuery({
 				name: 'alarm_requeue_' + table,
 				// A newer reservation (reserved past this generation) or any existing
 				// schedule refuses the retry and leaves both records unchanged.

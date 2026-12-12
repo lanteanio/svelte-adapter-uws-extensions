@@ -49,6 +49,41 @@ describe('PostgreSQL retained alarm executions', () => {
 	}
 	const retainedCount = async () => (await admin.query('SELECT count(*)::int AS count FROM svti_alarms_executions')).rows[0].count;
 
+	it('keeps both claims when repeatable-read snapshots race on one tenant counter', async () => {
+		const { rows: [{ topics }] } = await admin.query(`SELECT array_agg(topic) AS topics
+			FROM (SELECT 'shared:' || n AS topic FROM generate_series(1, 33) n) t
+			GROUP BY get_byte(decode(md5(topic), 'hex'), 0) % 32 HAVING count(*) > 1 LIMIT 1`);
+		const [left, right] = topics;
+		const leftGeneration = await schedule(first, left);
+		const rightGeneration = await schedule(second, right);
+		const repeatable = createPgClient({
+			connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false,
+			options: { options: `-c search_path=${schema}`, max: 1 }
+		});
+		const holder = await admin.connect();
+		try {
+			await repeatable.query("SET default_transaction_isolation = 'repeatable read'");
+			const contender = createAlarmStore(repeatable, { autoMigrate: false });
+			await contender.ready();
+			expect((await repeatable.query('SHOW transaction_isolation')).rows[0].transaction_isolation).toBe('repeatable read');
+			const pid = (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+			await holder.query('BEGIN');
+			await holder.query('SELECT topic FROM svti_alarms_generations WHERE topic = $1 FOR UPDATE', [right]);
+			const pending = Promise.allSettled([contender.claim(right, rightGeneration)]);
+			await expect.poll(async () => (await admin.query('SELECT pid FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))', [pid])).rowCount, { timeout: 10000 }).toBe(1);
+			expect(await first.claim(left, leftGeneration)).toEqual({ attempt: 1 });
+			await holder.query('COMMIT');
+			const [result] = await pending;
+			if (result.status === 'rejected') throw result.reason;
+			expect(result.value).toEqual({ attempt: 1 });
+			expect((await admin.query('SELECT records::int FROM svti_alarms_counts')).rows).toEqual([{ records: 2 }]);
+			expect(await retainedCount()).toBe(2);
+		} finally {
+			holder.release(true);
+			await repeatable.end();
+		}
+	});
+
 	it('concurrent claims at the bound overshoot it by fewer than the claims in flight', async () => {
 		await fillRetained(MAX_ALARM_EXECUTIONS - 1);
 		const inFlight = 8;
