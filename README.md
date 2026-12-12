@@ -3131,6 +3131,8 @@ The `signal` fires when the heartbeat detects another worker has reclaimed the r
 
 #### Errors
 
+`enqueue()` and `enqueueOnce()` reject with `TaskEnqueueCapacityError` (`TASK_ENQUEUE_CAPACITY`) when a new task would exceed a pending count or byte limit. Check `error.limit` and `pendingStats()` before retrying. The rejected submission creates no task or receipt. You can still recover an existing matching receipt with `enqueueOnce()`.
+
 `run()` throws four error shapes:
 
 - `UnknownTaskError` - no handler registered for that name in this process. Dispatch and recovery skip unknown names before claiming because the handler may live on a different deployment.

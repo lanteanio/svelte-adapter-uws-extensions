@@ -10,6 +10,9 @@ Branch on an error's `code` when deciding how to handle a recoverable failure. M
 | `OPERATION_TIMEOUT` | Redis and PostgreSQL client timeout wrappers | The operation did not complete before its deadline. |
 | `CIRCUIT_BROKEN` | Circuit breaker | The breaker refused the operation while open. |
 | `REPLICATION_TIMEOUT` | Redis replay | Fewer replicas acknowledged than required. The primary may already hold the write. |
+| `REDIS_REPLICATION_CAPACITY` | Replicated Redis writes | The writer reached its outstanding work or byte limit. Reduce concurrency or payload size and retry with backoff. |
+| `REPLAY_SEQ_MODE` | Redis and PostgreSQL replay | A publish tried to switch between caller and buffer numbering. Keep the existing mode or use another topic. |
+| `REPLAY_SEQ_NOT_INCREASING` | Redis and PostgreSQL replay | The caller's sequence did not exceed the current one. Nothing was stored or sent. Check ordering before resubmitting. |
 | `REPLAY_STORAGE_FAILED` | Redis and PostgreSQL replay | Replay storage failed; inspect the cause when diagnosing the backend. |
 | `REPLAY_SERIALIZATION_FAILED` | Redis and PostgreSQL replay | The supplied data could not be serialized. Correct the input before retrying. |
 | `LOCK_ACQUIRE_TIMEOUT` | Redis locks | The lock was not acquired before the wait deadline. |
@@ -20,10 +23,13 @@ Branch on an error's `code` when deciding how to handle a recoverable failure. M
 | `TASK_AWAIT_TIMEOUT` | PostgreSQL task `await()` | The row exists but did not become terminal within the wait deadline. |
 | `TASK_FENCE_LOST` | PostgreSQL task execution | Another worker owns the task and its canonical outcome was not available before the deadline. |
 | `TASK_ENQUEUE_CONFLICT` | PostgreSQL task `enqueueOnce()` | A live receipt for this tenant, task name and key holds different input or a different owner; nothing was inserted. |
+| `TASK_ENQUEUE_CAPACITY` | PostgreSQL task `enqueue()` and `enqueueOnce()` | A pending task or byte limit refused the submission before insertion. Check `limit`, reduce input size or wait for capacity. |
 | `TASK_ENQUEUE_UNSETTLED` | PostgreSQL task `enqueueOnce()` | Every attempt found the key's receipt replaced or expiring before it could be read; nothing was inserted. Retry the same submission. |
 | `TASK_ENQUEUE_OUTCOME_UNKNOWN` | PostgreSQL task `enqueueOnce()` | The reply was lost and the primary could not establish whether the task committed. Retry the same submission with the same key. |
 | `IDEMPOTENCY_RESULT_TOO_LARGE` | Redis and PostgreSQL idempotency | The encoded result exceeds the configured byte cap. |
 | `IDEMPOTENCY_LEASE_LOST` | Redis and PostgreSQL idempotency | The pending slot is no longer owned by this call. |
+| `ALARM_CAPACITY` | Redis and PostgreSQL alarm claims | Retained executions reached capacity. The schedule remains in place. Resolve outstanding executions before retrying. |
+| `INVALID_REQUEST` | Redis and PostgreSQL dead-letter `page()` | Check the page options. A continuation must come from the same store and topic filter. |
 | `ERASURE_INDEX_INCOMPLETE` | Redis sessions with `forgetUserId` or `forgetIdentity` | `set`, `create` or `touch` stored or extended nothing because `forgetUserId` threw or returned a non-string, `forgetIdentity` threw or returned a malformed identity, or the erasure index write failed; a qualified `set` or `create` also rejects, with its record deleted, when an erasure of its identity ran while it was writing; or `purgeUser` could not erase every indexed session. `err.cause` holds the underlying error; retry after repairing it. |
 | `WS_CLOSED` | Presence and cursor operations | The socket closed during the operation; the operation rolled back. |
 | `SUBSCRIBE_DENIED` | Presence and cursor operations | The platform refused access to the underlying topic. |
