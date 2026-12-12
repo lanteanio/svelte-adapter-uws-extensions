@@ -2,7 +2,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { redisNowMs, waitRedisMs } from '../helpers/backend-clock.js';
 import { createForgetJobStore } from '../../../src/redis/forget-jobs.js';
-import { evalCachedName } from '../../../src/shared/eval-cached.js';
+import { evalCached, evalCachedName } from '../../../src/shared/eval-cached.js';
+import { READ_REDIS_NOW } from '../../../src/shared/scripts.js';
 import { FORGET_JOBS_SCRIPT } from '../../../src/redis/forget-jobs/lua.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { keySlot } from '../../../src/shared/cluster.js';
@@ -159,7 +160,14 @@ describe('durable Redis erasure jobs', () => {
 	it.each(['claim', 'due'])('sweeps every expired cancellation independently of %s selection', async operation => {
 		const store = make();
 		for (let n = 0; n < 5; n++) { await store.begin(intent(String(n), { leaseMs: 1 })); await store.abandon({ id: String(n) }); }
-		await waitRedisMs(client, 10);
+		// A backward clock step between leases can leave the earliest job
+		// with the latest deadline. Read that deadline on the owning primary.
+		const key = client.key('forget:{jobs}:cancelled');
+		const [, latest] = await client.redis.zrevrange(key, 0, 0, 'WITHSCORES');
+		expect(Number(latest)).toBeGreaterThan(0);
+		await vi.waitFor(async () => {
+			expect(Number(await evalCached(client.redis, READ_REDIS_NOW, 1, key))).toBeGreaterThanOrEqual(Number(latest));
+		}, { timeout: 10000 });
 		if (operation === 'due') expect(await store.due({ limit: 0, exhausted: true })).toEqual([]);
 		else expect(await store.claim({ id: 'unknown', runId: 'replacement', leaseMs: 1000 })).toBeNull();
 		expect((await store.list()).map(row => row.status)).toEqual(Array(5).fill('abandoned'));
