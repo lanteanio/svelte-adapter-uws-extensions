@@ -694,6 +694,24 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 		}
 	});
 
+	it('counts skipped corrupt records without exposing payloads, and permits removal by id', async () => {
+		const metrics = createMetrics();
+		const client = mockRedisClient('corrupt-read:');
+		const queue = createDeadLetter(client, { metrics });
+		try {
+			const id = await queue.add(rec());
+			await client.redis.hset(client.key('dlq:recs:{dlq}'), id, '{private payload');
+			expect(await queue.get(id)).toBeNull();
+			expect(await queue.list()).toEqual([]);
+			expect((await queue.page({ limit: 1 })).records).toEqual([]);
+			expect(await queue.get('999')).toBeNull();
+			expect(metrics.serialize()).toContain('dead_letter_corrupt_reads_total 3');
+			expect(metrics.serialize()).not.toContain('private payload');
+			await queue.remove(id);
+			expect(await queue.count()).toBe(0);
+		} finally { queue.destroy(); }
+	});
+
 	it('throws ERASURE_INCOMPLETE when a stored record cannot be decoded', async () => {
 		const client = mockRedisClient('dlq-corrupt:');
 		const store = createDeadLetter(client, {

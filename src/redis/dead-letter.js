@@ -465,6 +465,7 @@ export function createDeadLetter(client, options = {}) {
 	const m = options.metrics;
 	const mt = m?.mapTopic || (() => 'all');
 	const mAdded = m?.counter('dead_letter_added_total', 'Undeliverable webhook events captured to the dead-letter store', ['topic']);
+	const mCorrupt = m?.counter('dead_letter_corrupt_reads_total', 'Reads of undecodable Redis dead-letter records');
 	const mEvicted = m?.counter('dead_letter_evicted_total', 'Dead-letter records evicted by the max cap from the tenant scope holding the most records');
 
 	const seqKey = client.key('dlq:seq:{dlq}');
@@ -585,8 +586,11 @@ export function createDeadLetter(client, options = {}) {
 	function parseRecord(id, json) {
 		if (json == null) return null;
 		let rec;
-		try { rec = JSON.parse(json); } catch { return null; }
-		if (rec == null || typeof rec !== 'object') return null;
+		try { rec = JSON.parse(json); } catch { rec = null; }
+		if (rec == null || typeof rec !== 'object' || Array.isArray(rec)) {
+			mCorrupt?.inc();
+			return null;
+		}
 		return { id: String(id), ...rec, traceContext: carriedTraceContext(rec.traceContext), key: rec.key ?? null };
 	}
 

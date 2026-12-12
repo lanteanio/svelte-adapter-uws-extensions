@@ -39,6 +39,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- Count reads that skip malformed Redis dead-letter records without exposing their payloads.
 - Separate upgrade bucket rate and capacity rejections by reason, and evict idle replay ASK sockets in least recently used order.
 - Use the support matrix service images for local integration runs and include declared odd Node releases in CI.
 - Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.
