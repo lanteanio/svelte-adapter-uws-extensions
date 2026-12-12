@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -21,8 +21,11 @@ export function realtimeAlarmContract(name, createStore, { acceptOnly = false } 
 	describe.skipIf(!realtimeAvailable)(`${name} store against the svelte-realtime source`, () => {
 		let alarm, state, registry, savedPlatform;
 		const load = async () => {
-			alarm = await import(pathToFileURL(realtimeAlarm).href);
-			({ state, registry } = await import(pathToFileURL(resolve(realtimeDir, 'src', 'server', 'state.js')).href));
+			// A checkout reached through a junction must share the same state
+			// module as alarm.js's relative import, including its cron platform.
+			const alarmUrl = pathToFileURL(realpathSync(realtimeAlarm));
+			alarm = await import(alarmUrl.href);
+			({ state, registry } = await import(new URL('./state.js', alarmUrl).href));
 			savedPlatform = state.cronPlatform;
 		};
 		afterEach(() => {
