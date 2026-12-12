@@ -36,7 +36,7 @@
  *                          checkout.
  *   --realtime <tgz|spec>  svelte-realtime to install. Default: next.
  *   --adapter <tgz|spec>   svelte-adapter-uws to install. Default: the exact
- *                          version this checkout installed, verified against
+ *                          version this checkout locks, verified against
  *                          the integrity in package-lock.json.
  *   --work-dir <path>      Where tarballs, the consumer and the result go.
  *                          Default: .real-cluster-oracle/ under this repo.
@@ -354,10 +354,8 @@ export function describeSource(name, value, workDir) {
 }
 
 function defaultAdapter() {
-	const installed = readJson(join(HERE, 'node_modules', 'svelte-adapter-uws', 'package.json'));
 	const locked = readJson(join(HERE, 'package-lock.json'))?.packages?.['node_modules/svelte-adapter-uws'];
-	if (!installed || !locked) throw new StepError('inputs', 'svelte-adapter-uws is not installed in this checkout; run npm ci or pass --adapter');
-	if (installed.version !== locked.version) throw new StepError('inputs', `installed svelte-adapter-uws ${installed.version} differs from the locked ${locked.version}; run npm ci or pass --adapter`);
+	if (!locked?.version || !locked.integrity) throw new StepError('inputs', 'no locked svelte-adapter-uws version and integrity; pass --adapter');
 	return { name: 'svelte-adapter-uws', kind: 'registry', spec: locked.version, expectedIntegrity: locked.integrity };
 }
 

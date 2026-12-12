@@ -186,10 +186,11 @@ try {
 			assert.ok(node && typeof node.host === 'string' && Number.isInteger(node.port) && node.port > 0 && node.port <= 65535, 'Every seed node needs a host and an integer port');
 		}
 		const natMap = JSON.parse(process.env.ORACLE_CLUSTER_NAT_MAP || 'null');
-		const [{ default: Redis }, { WebSocket }, { createTestServer }, { createPubSubBus }, realtime] = await Promise.all([
+		const [{ default: Redis }, { WebSocket }, { createTestServer }, { TEST_PLATFORM_CONTRACT }, { createPubSubBus }, realtime] = await Promise.all([
 			import('ioredis'),
 			import('ws'),
 			import('svelte-adapter-uws/testing'),
+			import('svelte-adapter-uws/platform-contract'),
 			import('svelte-adapter-uws-extensions/redis/pubsub'),
 			import('svelte-realtime/server')
 		]);
@@ -229,8 +230,8 @@ try {
 		const targetClient = client();
 		await Promise.all([sourceClient.redis.connect(), targetClient.redis.connect()]);
 
-		const sender = createPubSubBus(sourceClient, { channel: namespace + 'events', systemChannel: false });
-		const receiver = createPubSubBus(targetClient, { channel: namespace + 'events', systemChannel: false });
+		const sender = createPubSubBus(sourceClient, { platformContract: TEST_PLATFORM_CONTRACT, channel: namespace + 'events', systemChannel: false });
+		const receiver = createPubSubBus(targetClient, { platformContract: TEST_PLATFORM_CONTRACT, channel: namespace + 'events', systemChannel: false });
 		buses.push(sender, receiver);
 		setBus = realtime.setBus;
 		setBus(sender);

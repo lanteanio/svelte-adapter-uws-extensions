@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import uWS from 'uWebSockets.js';
 import { WebSocket } from 'ws';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { mockRedisClient } from 'svelte-adapter-uws-extensions/testing';
@@ -49,7 +50,7 @@ async function subscribe(client) {
 }
 
 async function main() {
-	const senderBus = createPubSubBus(redis), receiverBus = createPubSubBus(redis);
+	const senderBus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT }), receiverBus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
 	buses.push(senderBus, receiverBus);
 	setBus(senderBus);
 	const source = await createTestServer({ handler: {

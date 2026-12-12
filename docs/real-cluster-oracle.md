@@ -9,7 +9,7 @@ published package API: run it from a checkout of this repository.
 
 ```sh
 npm ci
-npm run oracle:real-cluster -- --realtime ../svelte-realtime-candidate.tgz
+npm run oracle:real-cluster
 ```
 
 The script:
@@ -37,7 +37,7 @@ The script:
 |---|---|---|
 | `--extensions <tgz or spec>` | pack this checkout | `svelte-adapter-uws-extensions` to install: a tarball path or a published version, tag or `svelte-adapter-uws-extensions@<spec>`. |
 | `--realtime <tgz or spec>` | `next` | `svelte-realtime` to install, in the same forms. |
-| `--adapter <tgz or spec>` | the installed version | `svelte-adapter-uws` to install. The default installs the exact version in `package-lock.json` and fails unless the consumer receives the same integrity. |
+| `--adapter <tgz or spec>` | the locked version | `svelte-adapter-uws` to install. The default installs the exact version in `package-lock.json` and fails unless the consumer receives the same integrity. |
 | `--work-dir <path>` | `.real-cluster-oracle/` | Tarballs, consumer, result and scenario log. |
 | `--out <file>` | `<work-dir>/result.json` | Result path. |
 

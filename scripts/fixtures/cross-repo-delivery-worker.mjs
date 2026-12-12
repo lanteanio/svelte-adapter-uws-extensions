@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Client } from 'pg';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
@@ -61,12 +62,12 @@ async function initialize() {
 	assert.equal(typeof server.platform.authorizeDelivery, 'function', 'Packed adapter must provide native delivery authorization');
 	if (backend === 'redis') {
 		client = createRedisClient({ url: process.env.INTEGRATION_REDIS_URL, autoShutdown: false });
-		bus = createPubSubBus(client, { channel: topic, systemChannel: false });
+		bus = createPubSubBus(client, { platformContract: TEST_PLATFORM_CONTRACT, channel: topic, systemChannel: false });
 		published = bus.wrap(server.platform);
 		assert.equal(typeof published.authorizeDelivery, 'function', 'Redis wrap must forward the capability');
 	} else {
 		client = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
-		bus = createNotifyBridge(client, { channel: topic });
+		bus = createNotifyBridge(client, { platformContract: TEST_PLATFORM_CONTRACT, channel: topic });
 	}
 	if (mode === 'raw') (published || server.platform).authorizeDelivery((ws, delivery) => authorize(ws.getUserData().id, delivery));
 	await bus.activate(server.platform);
