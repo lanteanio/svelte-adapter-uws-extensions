@@ -139,6 +139,88 @@ describe('cursor erasure state keys', () => {
 		expect(await peer.list('room')).toEqual([]);
 	});
 
+	it('rejects a renewal after a later, shorter erasure expires in the retained room', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const first = createCursor(client, { ttl: 30 }), second = createCursor(client, { ttl: 1 });
+		trackers.push(first, second);
+		const { redis } = client;
+		const hash = client.key('cursor:{room}'), state = erasureStateKey(hash), key = hash + ':abcdefghijklmnopqrstuv';
+		const row = user => JSON.stringify({ user, activation: 1, data: { x: 1 } });
+		await redis.eval(PREPARE_SNAPSHOT, 3, hash, state, key, 30);
+		await redis.eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD, 30, 'x', row('first'), 'y', row('second'));
+		const held = redis.pipeline().eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD, 30, 'y', row('second'));
+		expect(await first.purgeUser(null, 'first')).toBe(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await second.purgeUser(null, 'second')).toBe(1);
+		await vi.advanceTimersByTimeAsync(11000);
+		await redis.eval(CLEANUP_SCRIPT, 1, hash, 1000);
+		expect(await redis.hget(hash, ERASE_FIELD + 'x')).toBeTruthy();
+		expect(await redis.hget(hash, ERASE_FIELD + 'y')).toBeNull();
+		expect(await held.exec()).toEqual([[null, 0]]);
+		expect(await first.list('room')).toEqual([]);
+	});
+
+	it('ignores a pre-clear reservation after a new mover starts on the same topic', async () => {
+		const client = mockRedisClient(); clients.push(client);
+		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		trackers.push(tracker);
+		const platform = mockPlatform(), hash = client.key('cursor:{room}');
+		const evaluate = client.redis.eval.bind(client.redis);
+		const old = Promise.withResolvers(), next = Promise.withResolvers();
+		let count = 0;
+		vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+			const result = await evaluate(script, ...args);
+			if (script === PREPARE_SNAPSHOT) await (count++ === 0 ? old : next).promise;
+			return result;
+		});
+		tracker.update(mockWs({ id: 'old' }), 'room', { x: 1 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const retired = await storageKey(client.redis, hash);
+		await tracker.clear();
+		const read = vi.fn();
+		tracker.list('room').then(read);
+		await vi.advanceTimersByTimeAsync(0);
+		const mover = mockWs({ id: 'new' });
+		tracker.update(mover, 'room', { x: 2 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(await storageKey(client.redis, hash)).not.toBe(retired);
+		old.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		next.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		tracker.update(mover, 'room', { x: 3 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(await client.redis.exists(retired)).toBe(0);
+		expect((await tracker.list('room')).map(entry => entry.data)).toEqual([{ x: 3 }]);
+		expect(read).toHaveBeenCalledWith([]);
+	});
+
+	it.each(['test:', 'test{}:'])('rejects a held receipt-checked write across clear under prefix %s', async prefix => {
+		const client = mockRedisClient(prefix); clients.push(client);
+		const tracker = createCursor(client, { binary: false, throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+		trackers.push(tracker);
+		const hash = client.key('cursor:{room}'), platform = mockPlatform();
+		await client.redis.hset(hash, 'prior', JSON.stringify({ user: 'prior', data: {}, ts: Date.now() }));
+		const evaluate = client.redis.eval.bind(client.redis), gate = Promise.withResolvers();
+		let held = false;
+		vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+			if (!held && script === SNAPSHOT_SCRIPT) {
+				held = true;
+				await gate.promise;
+			}
+			return evaluate(script, ...args);
+		});
+		tracker.update(mockWs({ id: 'mover' }), 'room', { x: 1 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(held).toBe(true);
+		await tracker.clear();
+		tracker.update(mockWs({ id: 'other' }), 'room', { x: 2 }, platform);
+		await vi.advanceTimersByTimeAsync(0);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect((await tracker.list('room')).map(entry => entry.data)).toEqual([{ x: 2 }]);
+	});
+
 	it('never reuses a retired generation after the room and retirement marker expire', async () => {
 		const client = mockRedisClient(); clients.push(client);
 		const make = () => {

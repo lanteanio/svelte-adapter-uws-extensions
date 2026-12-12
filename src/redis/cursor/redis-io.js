@@ -411,6 +411,7 @@ export function createRedisIo({
 
 	const generations = new Map();
 	const admissions = new Map();
+	let clearEpoch = 0;
 
 	// The first write obtains the primary clock and reserves a unique generation.
 	// Renew before half a TTL passes. The anchor outlives every acknowledged
@@ -428,11 +429,12 @@ export function createRedisIo({
 			return { command: [evalCachedName(redis, SNAPSHOT_SCRIPT), 3, hash, state, current.key, ERASE_FIELD, cursorTtl], started };
 		}
 		const prepare = evalCachedName(redis, PREPARE_SNAPSHOT);
-		if (!state) return { command: [prepare, 1, hash, cursorTtl], started, prepare: true };
+		const proposal = Buffer.from(randomBytes(16)).toString('base64url');
+		if (!state) return { command: [prepare, 1, hash, cursorTtl, proposal], started, prepare: true };
 		// Concurrent reservations must not share a proposal. A delayed second
 		// command must never reselect a generation that already expired.
 		if (current) generations.delete(topic);
-		const key = generationKey(hash, Buffer.from(randomBytes(16)).toString('base64url'));
+		const key = generationKey(hash, proposal);
 		return { command: [prepare, 3, hash, state, key, cursorTtl], started, prepare: true };
 	}
 
@@ -443,7 +445,7 @@ export function createRedisIo({
 			if (current?.key === command[4]) generations.delete(topic);
 			return;
 		}
-		const [written, token, now] = reply;
+		const [written, token, now, nonce] = reply;
 		const hash = hashKey(topic), key = token ? generationKey(hash, token) : null;
 		const sampled = monotonicNow();
 		// Reject reservations that waited beyond the minimum erasure lifetime
@@ -454,7 +456,10 @@ export function createRedisIo({
 			else if (activeTopics.has(topic)) generations.set(topic, { key, sampled, now });
 		}
 		if (written) return;
-		return retrySnapshot(topic, key, command, command[1] + 3, now);
+		// Charge the whole reservation round trip to the one-second window.
+		const issued = now - Math.ceil(Math.max(0, sampled - started));
+		const first = command[1] === 1 ? 5 : 6;
+		return retrySnapshot(topic, key, command, first, nonce ? nonce + '.' + issued : issued);
 	}
 
 	function retrySnapshot(topic, key, command, first, issued = '') {
@@ -521,13 +526,14 @@ export function createRedisIo({
 			if (command.length === firstField) return;
 			writing.add(key);
 			const sent = prepare ? command.slice(0, firstField) : command;
-			snapshotOwners.set(sent, { topic, activations, firstField, started, command });
+			snapshotOwners.set(sent, { topic, activations, firstField, started, command, epoch: clearEpoch });
 			out.push(sent);
 			if (ts !== undefined) out.push(['expire', command[1], cursorTtl]);
 		},
 		currentCommand: activationOf ? sent => {
 			if (sent[0] === 'expire') return true;
-			const { topic, activations, firstField, command } = snapshotOwners.get(sent);
+			const { topic, activations, firstField, command, epoch } = snapshotOwners.get(sent);
+			if (epoch !== clearEpoch) return false;
 			let kept = 0;
 			for (let i = 0; i < activations.length; i++) {
 				const index = firstField + i * 2;
@@ -549,7 +555,7 @@ export function createRedisIo({
 		onSettled(commands, results) {
 			for (let i = 0; i < commands.length; i++) {
 				const owner = snapshotOwners.get(commands[i]);
-				if (!owner) continue;
+				if (!owner || owner.epoch !== clearEpoch) continue;
 				const { topic, command, started } = owner;
 				const result = results?.[i];
 				let pending;
@@ -557,6 +563,7 @@ export function createRedisIo({
 				else if (result?.[0]) generations.delete(topic);
 				else pending = observeSnapshot(topic, result?.[1], command, started);
 				if (pending) pending.catch(snapshotFailed).finally(() => {
+					if (owner.epoch !== clearEpoch) return;
 					writing.delete(hashKey(topic));
 					if (redisPending.has(topic) && (!b || b.isHealthy)) flushSnapshot();
 				});
@@ -591,13 +598,14 @@ export function createRedisIo({
 				let value;
 				try { value = encodeSnapshot(user, data, activation, renew, ts); } catch { release(); inputDropped('serialization_failed', 'snapshot_write'); return; }
 				command.push(key, value);
+				const epoch = clearEpoch;
 				const result = ts === undefined
-					? redis[command[0]](...command.slice(1, prepare ? -2 : undefined)).then(reply => observeSnapshot(topic, reply, command, started))
+					? redis[command[0]](...command.slice(1, prepare ? -2 : undefined)).then(reply => epoch === clearEpoch ? observeSnapshot(topic, reply, command, started) : undefined)
 					: redis.pipeline().hset(command[1], key, value).expire(command[1], cursorTtl).exec().then(results => {
 						const error = firstCommandError(results);
 						if (error) throw error;
 					});
-				const settled = result.then(() => b?.success(), error => refusedSnapshot(topic, command, error));
+				const settled = result.then(() => b?.success(), error => epoch === clearEpoch ? refusedSnapshot(topic, command, error) : undefined);
 				if (prepare) {
 					// Keep immediate reads ordered behind both steps of the initial
 					// write, as they are for a single pipelined warm write.
@@ -931,6 +939,9 @@ export function createRedisIo({
 
 	/** Swap in a fresh pending map (tracker clear()). The old map is dropped. */
 	function resetPending() {
+		clearEpoch++;
+		admissions.clear();
+		writing.clear();
 		generations.clear();
 		redisPending = new Map();
 		for (const parked of parkedByTopic.values()) {

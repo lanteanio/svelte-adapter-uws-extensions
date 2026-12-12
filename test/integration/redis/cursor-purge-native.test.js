@@ -225,7 +225,8 @@ it.each(['active generation', 'retained hash'])('keeps a full receipt lifetime w
 		await redis.eval(SNAPSHOT_SCRIPT, 3, hash, state, key, ERASE_FIELD, 30, field, JSON.stringify(row));
 	}
 	const keys = retained ? [1, hash] : [3, hash, state, key];
-	const marker = retained ? ERASE_FIELD + await redis.eval(READ_REDIS_NOW, 1, hash) : ERASE_FIELD;
+	const [, , issued, nonce] = await redis.eval(PREPARE_SNAPSHOT, 3, hash, state, key, 30);
+	const marker = retained ? ERASE_FIELD + nonce + '.' + issued : ERASE_FIELD;
 	const delayed = () => redis.pipeline().eval(SNAPSHOT_SCRIPT, ...keys, marker, 30, field, JSON.stringify(row));
 	const queued = delayed();
 	expect(await redis.pexpire(retained ? hash : key, 2500)).toBe(1);
@@ -340,9 +341,9 @@ it.each([null, '0', '1'])('retains existing snapshots and receipts after an upgr
 	const next = JSON.stringify({ user: 'mover', activation: 2, data: { x: 3 } });
 	const keys = [hash, companion, hash + ':' + randomUUID().slice(0, 22)];
 	const submit = async value => {
-		const [, token, issued] = await client.redis.eval(PREPARE_SNAPSHOT, 3, ...keys, 60);
+		const [, token, issued, nonce] = await client.redis.eval(PREPARE_SNAPSHOT, 3, ...keys, 60);
 		expect(token).toBe('');
-		return client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD + issued, 60, 'removed', value);
+		return client.redis.eval(SNAPSHOT_SCRIPT, 1, hash, ERASE_FIELD + nonce + '.' + issued, 60, 'removed', value);
 	};
 	expect(await submit(stale)).toBe(0);
 	const cursor = createCursor(client); trackers.push(cursor);

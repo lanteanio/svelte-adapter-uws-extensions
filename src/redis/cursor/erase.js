@@ -60,7 +60,7 @@ export function erasureStateKey(key) {
 export const PREPARE_SNAPSHOT = `
 pcall(redis.replicate_commands)
 ${REDIS_NOW}
-local token = ''
+local token, nonce = '', ''
 if #KEYS == 3 then
   local field = '\\0cursor.active'
   token = redis.call('HGET', KEYS[1], field)
@@ -71,7 +71,16 @@ if #KEYS == 3 then
     redis.call('SET', KEYS[2], '0', 'EX', ARGV[1] * 2)
   end
 end
-return {0, token or '', now}
+if not token or token == '' then
+  -- The empty receipt field belongs to the room, never to a connection.
+  -- A clear followed by a new admission must not revive an old ticket.
+  local field = '\\0cursor.erase:'
+  local previous = redis.call('HGET', KEYS[1], field)
+  nonce = previous and cjson.decode(previous).nonce or ARGV[2] or string.sub(KEYS[3], -22)
+  redis.call('HSET', KEYS[1], field, cjson.encode({nonce=nonce, ts=string.format('%.0f', now)}))
+  if redis.call('PTTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+end
+return {0, token or '', now, nonce}
 `;
 
 // Match the activation written by the erasure in the same Redis operation
@@ -87,7 +96,13 @@ if issued then
   -- shortest allowed lifetime (one second), even if this writer uses more.
   if now < tonumber(issued) or (#KEYS == 1 and now - tonumber(issued) >= 1000) then return 0 end
   ARGV[1] = string.sub(ARGV[1], 1, -1 - #issued)
-  if #KEYS == 1 and redis.call('HGET', KEYS[1], '\\0cursor.active') then return 0 end
+  if #KEYS == 1 then
+    local nonce = string.match(ARGV[1], '([%w_-]+)%.$')
+    if not nonce then return 0 end
+    ARGV[1] = string.sub(ARGV[1], 1, -2 - #nonce)
+    local room = redis.call('HGET', KEYS[1], ARGV[1])
+    if not room or cjson.decode(room).nonce ~= nonce then return 0 end
+  end
 end
 ${STAMP_JSON}
 for i = 4, #ARGV, 2 do ARGV[i] = stamp(ARGV[i]) end
@@ -208,7 +223,10 @@ if token then
   else
     redis.call('DEL', KEYS[1])
   end
-  redis.call('SET', KEYS[3], 'retired:' .. deadline, 'EX', ARGV[8] * 2)
+  -- A subsequent erasure of a different mover may use a one-second TTL.
+  -- Beyond that minimum we cannot rely on its receipt still existing.
+  local fallback = string.format('%.0f', now + 1000)
+  redis.call('SET', KEYS[3], 'retired:' .. fallback, 'EX', ARGV[8] * 2)
 end
 local value = redis.call('HGET', KEYS[1], field)
 local prior = redis.call('HGET', KEYS[1], marker)
