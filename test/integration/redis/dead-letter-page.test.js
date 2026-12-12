@@ -40,14 +40,21 @@ describe('real Redis dead-letter paging', () => {
 	});
 
 	it('expires the cursor generation with an idle queue and rejects its cursor after sequence reuse', async () => {
-		const store = createDeadLetter(a, { ttlMs: 200 });
+		// Leave room for the first page read on a busy cluster, then inspect
+		// all same-slot deadlines together before waiting for idle expiry.
+		const ttlMs = 2000;
+		const store = createDeadLetter(a, { ttlMs });
 		const id = await store.add(capture('t', 0, 'old'));
 		const first = await store.page({ limit: 1 });
 		expect(typeof first.next).toBe('string');
 		const names = ['seq', 'page', 'topic-page', 'page-member', 'page-generation', 'page-seq'];
 		const keys = names.map(name => a.key('dlq:' + name + ':{dlq}'));
-		for (const key of keys) expect(await a.redis.pttl(key)).toBeGreaterThan(0);
-		await expect.poll(() => a.redis.exists(...keys), { timeout: 3000, interval: 20 }).toBe(0);
+		const deadlines = await Promise.all(keys.map(key => a.redis.pttl(key)));
+		for (const remaining of deadlines) {
+			expect(remaining).toBeGreaterThan(0);
+			expect(remaining).toBeLessThanOrEqual(ttlMs);
+		}
+		await expect.poll(() => a.redis.exists(...keys), { timeout: ttlMs + 3000, interval: 100 }).toBe(0);
 		expect(await store.add(capture('t', 0, 'new'))).toBe(id);
 		await expect(store.page({ after: first.next })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 	});
