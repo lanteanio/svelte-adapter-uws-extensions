@@ -155,6 +155,23 @@
 			"rollbackLimit": "Stop erasure workers and preserve intents, cancellation ownership, sequence and migration ledger together. Reconcile erasures and external steps before resuming restored work."
 		},
 		{
+			"subpath": "postgres/forget-jobs",
+			"store": "forget-cluster",
+			"tables": [
+				"svti_forget_cluster",
+				"svti_forget_cluster_requests"
+			],
+			"restoreTogether": true,
+			"initialization": "first store operation or ready()",
+			"ready": true,
+			"changeClass": "new store",
+			"additions": [
+				"version 1 stores stable worker slots, ordered private requests, receipts and permanently retired request IDs",
+				"version 2 checks the pending, completed and retired request states"
+			],
+			"rollbackLimit": "Stop every worker. Restore the roster, requests and migration ledger together. Reconcile all outstanding erasures before serving writes."
+		},
+		{
 			"subpath": "postgres/aggregate-generations",
 			"tables": [
 				"svti_aggregate_generations",

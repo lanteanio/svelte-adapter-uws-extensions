@@ -4,11 +4,12 @@ import { postgresMigrations } from '../../src/postgres/migrations.js';
 import { schemaFor } from '../../src/postgres/_schema.js';
 
 const manifest = JSON.parse(readFileSync(new URL('../../docs/postgres-schema.v1.json', import.meta.url), 'utf8'));
-const stores = ['replay', 'idempotency', 'jobs', 'tasks', 'dead-letter', 'alarm-store', 'forget-jobs', 'aggregate-generations'];
+const storeName = entry => entry.store ?? entry.subpath.slice('postgres/'.length);
+const stores = ['replay', 'idempotency', 'jobs', 'tasks', 'dead-letter', 'alarm-store', 'forget-jobs', 'forget-cluster', 'aggregate-generations'];
 
 describe('PostgreSQL schema inventory', () => {
 	it('derives every store and version-store list from the migration declarations', () => {
-		expect(manifest.stores.map((entry) => entry.subpath)).toEqual(stores.map((store) => `postgres/${store}`));
+		expect(manifest.stores.map(storeName)).toEqual(stores);
 		const allVersions = new Set();
 		const versionStores = new Map();
 		for (const store of stores) {
@@ -29,7 +30,7 @@ describe('PostgreSQL schema inventory', () => {
 
 	it('lists every declared store relation, including companions', () => {
 		for (const store of stores) {
-			const entry = manifest.stores.find((candidate) => candidate.subpath === `postgres/${store}`);
+			const entry = manifest.stores.find((candidate) => storeName(candidate) === store);
 			expect(schemaFor({ store }).tables.map((relation) => relation.name), entry.subpath).toEqual(entry.tables);
 		}
 	});

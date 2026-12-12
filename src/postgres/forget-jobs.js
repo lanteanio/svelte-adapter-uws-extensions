@@ -1,3 +1,4 @@
+export { createForgetClusterStore } from './_forget-cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { createHash } from 'node:crypto';

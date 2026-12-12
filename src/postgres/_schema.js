@@ -4,7 +4,7 @@ import { alarmCapacitySchema, compactAlarmHistory } from './_alarm-capacity.js';
 import { taskCapacitySchema } from './_task-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 
-const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs', 'aggregate-generations': 'svti_aggregate_generations' };
+const defaults = { replay: 'svti_replay', idempotency: 'svti_idempotency', jobs: 'svti_jobs', tasks: 'svti_tasks', 'dead-letter': 'svti_dead_letter', 'alarm-store': 'svti_alarms', 'forget-jobs': 'svti_forget_jobs', 'forget-cluster': 'svti_forget_cluster', 'aggregate-generations': 'svti_aggregate_generations' };
 const text = (name, required = false) => [name, 'text', required];
 const timestamp = (name, required = false, fallback) => [name, 'timestamp with time zone', required, fallback];
 const json = (name) => [name, 'jsonb', false];
@@ -55,6 +55,19 @@ export function schemaFor({ store, table = defaults[store] } = {}) {
 			primary: ['namespace', 'topic'], indexes: [], additions: [],
 			checks: [check('mark', 'mark >= 1 AND mark <= ' + maximum)],
 			privileges: ['SELECT', 'INSERT', 'UPDATE']
+		});
+	} else if (store === 'forget-cluster') {
+		main.columns = [text('namespace', true), text('roster', true), text('owners', true)];
+		main.primary = ['namespace'];
+		main.privileges = ['SELECT', 'INSERT', 'UPDATE'];
+		schema.tables.push({
+			name: table + '_requests',
+			columns: [text('namespace', true), ['id', 'uuid', true], ['sequence', 'bigint', true, 'serial'],
+				text('origin'), text('intent'), text('receipts'), ['owed', 'text[]', false], ['expires_at', 'bigint', false]],
+			primary: ['namespace', 'id'], additions: [], privileges: ['SELECT', 'INSERT', 'UPDATE'],
+			indexes: [index('pending', ['namespace', 'sequence'], 'intent IS NOT NULL'),
+				index('expiry', ['namespace', 'expires_at'], 'expires_at IS NOT NULL')],
+			checks: [check('state', '(intent IS NOT NULL AND origin IS NOT NULL AND receipts IS NOT NULL AND owed IS NOT NULL AND expires_at IS NULL) OR (intent IS NULL AND origin IS NOT NULL AND receipts IS NOT NULL AND owed IS NULL AND expires_at IS NOT NULL) OR (intent IS NULL AND origin IS NULL AND receipts IS NULL AND owed IS NULL AND expires_at IS NULL)')]
 		});
 	} else if (store === 'forget-jobs') {
 		main.columns = [text('job_key', true), text('id', true), ['sequence', 'bigint', true, 'serial'], ['created_order', 'bigint', true],

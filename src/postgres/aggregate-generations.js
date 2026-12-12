@@ -12,13 +12,6 @@ const validateOptions = defineOptions({
 	namespace: option.known, maxTopics: option.positiveInteger, table: option.known, autoMigrate: option.boolean
 });
 
-// Keep a caller's stronger remote_apply setting. Every successful write waits for
-// durable WAL even when the pool normally uses asynchronous commits.
-// Ensure a pool configured to receive only errors still sees an interrupted wait.
-const confirmWrites = `SELECT
-	set_config('synchronous_commit', CASE current_setting('synchronous_commit') WHEN 'remote_apply' THEN 'remote_apply' ELSE 'on' END, true),
-	set_config('client_min_messages', CASE current_setting('client_min_messages') WHEN 'error' THEN 'warning' ELSE current_setting('client_min_messages') END, true)`;
-
 /** Create the PostgreSQL implementation of the svelte-realtime AggregateGenerationStore. */
 export function createAggregateGenerationStore(client, options) {
 	options = validateOptions(options ?? {});
@@ -31,10 +24,7 @@ export function createAggregateGenerationStore(client, options) {
 	const maxTopics = options.maxTopics ?? DEFAULT_MAX_TOPICS;
 	const schema = createStoreSchema(client, 'aggregate-generations', table, options.autoMigrate !== false);
 	const token = sequence => Object.freeze({ namespace, sequence });
-	const write = operation => erasureTransaction(client, schema.ensure, async tx => {
-		await tx.query(confirmWrites);
-		return operation(tx);
-	}, { synchronousCommit: true });
+	const write = operation => erasureTransaction(client, schema.ensure, operation, { synchronousCommit: 'postgres aggregate generations' });
 
 	return {
 		namespace,

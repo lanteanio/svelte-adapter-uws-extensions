@@ -1,3 +1,4 @@
+import type { ForgetClusterStore, ForgetClusterStoreOptions } from '../shared/forget-cluster.js';
 import type { PgClient, PostgresStoreReadiness, PostgresStoreStatus } from './index.js';
 
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
@@ -56,3 +57,15 @@ export interface PgForgetJobStore extends PostgresStoreReadiness {
 	destroy(): void;
 }
 export function createForgetJobStore(client: PgClient, options?: PgForgetJobStoreOptions): PgForgetJobStore;
+
+export interface PgForgetClusterStoreOptions extends ForgetClusterStoreOptions {
+	/** Base table name. The request table uses the same name with _requests appended. @default 'svti_forget_cluster' */
+	table?: string;
+	/** Apply migrations automatically. Set false to validate the existing schema. @default true */
+	autoMigrate?: boolean;
+}
+export interface PgForgetClusterStore extends ForgetClusterStore, PostgresStoreReadiness {
+	recheck(): Promise<PostgresStoreStatus>;
+}
+/** Persistent worker slots have no lease. Replace a known owner only after confirming its process has stopped. */
+export function createForgetClusterStore(client: PgClient, options: PgForgetClusterStoreOptions): PgForgetClusterStore;
