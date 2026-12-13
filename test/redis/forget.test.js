@@ -611,26 +611,45 @@ describe('redis presence purgeUser', () => {
 		presence.destroy();
 	});
 
-	it('refuses a glob metacharacter in the user id instead of widening the scan', async () => {
+	it('erases literal glob characters in the user id without widening the scan', async () => {
 		const client = mockRedisClient('test:');
 		const platform = mockPlatform();
 		const presence = createPresence(client, { key: 'id', select: (u) => ({ id: u.id }), heartbeat: 60000, ttlSeconds: 180 });
 		await presence.join(mockWs({ id: 'u1' }), 'room', platform);
 		await presence.join(mockWs({ id: 'u2' }), 'room2', platform);
 
-		// The id is interpolated into the SCAN MATCH glob, so '*' selects every
-		// user in every topic rather than one user. The exact suffix re-check
-		// keeps the DELETEs correct, which is why this has to be asserted as a
-		// refusal - a wrong-row assertion would pass without the guard.
-		await expect(presence.purgeUser(null, '*')).rejects.toThrow(/glob metacharacter/);
-		for (const bad of ['u\0x', 'u?', 'u[a]', 'u]', 'u\\x']) {
-			await expect(presence.purgeUser(null, bad)).rejects.toThrow(/redis presence: purgeUser/);
+		for (const id of ['*', 'u?', 'u[1]', 'u]', 'u\\x']) {
+			await presence.join(mockWs({ id }), 'room', platform);
+			expect(await presence.purgeUser(null, id)).toBe(1);
 		}
-
-		// Nothing was erased on the way to the refusal.
+		await expect(presence.purgeUser(null, 'u\0x')).rejects.toThrow(/NUL/);
 		expect((await presence.list('room')).map((d) => d.id)).toEqual(['u1']);
 		expect((await presence.list('room2')).map((d) => d.id)).toEqual(['u2']);
 		presence.destroy();
+	});
+
+	it('removes all local tabs from the index without disturbing other roles', async () => {
+		const tracker = createPresence(mockRedisClient('purge:'));
+		const p = mockPlatform();
+		const first = mockWs({ id: 'alice' }), second = mockWs({ id: 'alice' });
+		try {
+			await tracker.join(first, 'room', p);
+			await tracker.join(second, 'room', p);
+			await tracker.sync(second, 'room', p);
+			await tracker.join(first, '@t/other/room', p);
+			await tracker.join(mockWs({ id: 'bob' }), 'room', p);
+			expect(await tracker.purgeUser(null, 'alice')).toBe(1);
+			expect(tracker._consistencyAuditor.runOnce()).toEqual([]);
+			expect(first.isSubscribed('__presence:room')).toBe(false);
+			expect(second.isSubscribed('__presence:room')).toBe(true);
+			expect(first.isSubscribed('__presence:@t/other/room')).toBe(true);
+			expect(tracker.metrics().totalOnline).toBe(2);
+			await tracker.join(mockWs({ id: 'alice' }), 'room', p);
+			await tracker.hooks.close(first, { platform: p });
+			await tracker.hooks.close(second, { platform: p });
+			expect((await tracker.list('room')).map(user => user.id).sort()).toEqual(['alice', 'bob']);
+			expect(tracker._consistencyAuditor.runOnce()).toEqual([]);
+		} finally { tracker.destroy(); }
 	});
 
 	it('purges a user whose topic has a live sync observer (observer refcount is topic->number, not per-user)', async () => {

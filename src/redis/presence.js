@@ -288,7 +288,7 @@ export function createPresence(client, options = {}) {
 	}
 
 	// Local reverse index (topic, key) -> ws connections; reads the shared wsTopics map.
-	const { indexAdd, indexRemove, findOtherWsData, topicKeyCount, clear: clearIndex } = createLocalIndex(wsTopics);
+	const { indexAdd, indexRemove, takeSockets, findOtherWsData, topicKeyCount, clear: clearIndex } = createLocalIndex(wsTopics);
 
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
 	const { bufferDiff: queueDiff, bufferUpdate, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
@@ -302,10 +302,32 @@ export function createPresence(client, options = {}) {
 		mDiffFrames
 	});
 
+	// A snapshot can outlive its shared HGETALL while a join is finishing.
+	// Keep erasure exclusions only for readers already in flight. A later
+	// join for the same key gets a fresh read and may appear normally.
+	const pendingRosters = new Map();
+	function beginRoster(topic, reader) {
+		let readers = pendingRosters.get(topic);
+		if (!readers) pendingRosters.set(topic, readers = new Set());
+		readers.add(reader);
+		return readRoster(topic);
+	}
+	function endRoster(topic, reader) {
+		const readers = pendingRosters.get(topic);
+		if (readers?.delete(reader) && readers.size === 0) pendingRosters.delete(topic);
+		const omitted = reader.omitted;
+		if (omitted) delete reader.omitted;
+		return omitted;
+	}
+
 	function bufferDiff(topic, op, key, data, platform) {
 		// A later observer must not join a read started before this local
 		// or remote departure, even while the diff is still buffered.
-		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
+		if (op === 'leave') {
+			hgetallInflight.delete(topicHashKey(topic));
+			if (data === null) eraseLocalMember(topic, key);
+		}
+		if (!platform) return;
 		queueDiff(topic, op, key, data, platform);
 	}
 
@@ -659,6 +681,42 @@ export function createPresence(client, options = {}) {
 		if (!localCounts.has(topic) && !heldMembers.has(topic)) activeTopics.delete(topic);
 	}
 
+	// Only purgeUser sends a leave with null data. Retire the same local
+	// state on the publishing worker and on every worker receiving it. No
+	// ordinary leave here: Redis was already cleared, and a delayed close
+	// must never decrement the count of a replacement connection.
+	function eraseLocalMember(topic, key) {
+		const readers = pendingRosters.get(topic);
+		if (readers) for (const reader of readers) (reader.omitted ??= new Set()).add(key);
+		releaseHeld(topic, key);
+		const counts = localCounts.get(topic);
+		if (counts) {
+			counts.delete(key);
+			localOwners.get(counts)?.delete(key);
+			if (counts.size === 0) localCounts.delete(topic);
+		}
+		const data = localData.get(topic);
+		if (data) {
+			data.delete(key);
+			if (data.size === 0) localData.delete(topic);
+		}
+		settleActiveTopic(topic);
+		const sockets = takeSockets(topic, key);
+		if (sockets) {
+			for (const ws of sockets) {
+				const topics = wsTopics.get(ws);
+				if (topics?.get(topic)?.key !== key) continue;
+				topics.delete(topic);
+				if (topics.size === 0) {
+					wsTopics.delete(ws);
+					spHeld.delete(ws);
+				}
+				if (!syncObservers.get(ws)?.has(topic)) removeWsSubscription(ws, '__presence:' + topic);
+			}
+		}
+		if (!channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
+	}
+
 	/**
 	 * Another instance announced (topic, key): it presents the member now, or
 	 * the member left. The hold keeps its lease and timer, but this instance
@@ -798,8 +856,8 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	// Submit each part in order on the same connection before a later
-	// leave can be sent. A stalled publish holds back only this topic.
+	// Submit each part before a later leave. A standalone connection also
+	// preserves that order on Redis. Cluster may route them to different nodes.
 	function* heartbeatPublishes(topic, data) {
 		const event = INTERNAL_EVENTS.HEARTBEAT;
 		const channel = eventChannel(topic);
@@ -866,6 +924,7 @@ export function createPresence(client, options = {}) {
 
 	/** Remove this reservation and clean up only membership still owned by it. */
 	async function undoJoin(ws, topic, key, reservation, write, platform) {
+		endRoster(topic, reservation);
 		const connTopics = wsTopics.get(ws);
 		if (connTopics?.get(topic) === reservation) {
 			connTopics.delete(topic);
@@ -1355,9 +1414,10 @@ export function createPresence(client, options = {}) {
 		return copy;
 	}
 
-	function rosterState(entries, shared) {
+	function rosterState(entries, shared, omitted) {
 		const state = Object.create(null);
 		for (const [userKey, entry] of entries) {
+			if (omitted?.has(userKey)) continue;
 			const data = publicData(entry);
 			state[userKey] = shared ? copyRosterData(data) : data;
 		}
@@ -1421,12 +1481,14 @@ export function createPresence(client, options = {}) {
 			else pendingObservers.delete(topic);
 		};
 		let state;
+		const reader = {};
 		try {
 			await subscribeToTopic(topic, platform);
-			const { entries, shared } = await readRoster(topic);
-			state = rosterState(entries, shared);
+			const { entries, shared } = await beginRoster(topic, reader);
+			state = rosterState(entries, shared, endRoster(topic, reader));
 			b?.success();
 		} catch (err) {
+			endRoster(topic, reader);
 			b?.failure(err);
 			// Nothing else may hold the channel this sync opened.
 			settlePending();
@@ -1597,7 +1659,7 @@ export function createPresence(client, options = {}) {
 			// this join was the topic's only holder; drop the channel this join
 			// subscribed. Throw so the caller sees the abort instead of a silent
 			// success.
-			if (!wsTopics.has(ws)) {
+			if (wsTopics.get(ws)?.get(topic) !== reservation) {
 				if (!channelHeld(topic)) await unsubscribeFromTopic(topic);
 				throwWsClosed(topic, cancelAdmission);
 			}
@@ -1643,7 +1705,7 @@ export function createPresence(client, options = {}) {
 					throw err;
 				}
 
-				if (!wsTopics.has(ws)) {
+				if (wsTopics.get(ws)?.get(topic) !== reservation) {
 					// ws closed during the eval. Roll back our Redis write so
 					// the per-user hash entry does not linger past TTL, then
 					// surface the abort to the caller.
@@ -1681,7 +1743,7 @@ export function createPresence(client, options = {}) {
 
 			let entries, shared;
 			try {
-				({ entries, shared } = await readRoster(topic));
+				({ entries, shared } = await beginRoster(topic, reservation));
 			} catch (err) {
 				b?.failure(err);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
@@ -1689,6 +1751,10 @@ export function createPresence(client, options = {}) {
 			}
 
 			// The adapter can refuse membership without closing the connection.
+			if (wsTopics.get(ws)?.get(topic) !== reservation) {
+				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
+				throwWsClosed(topic, cancelAdmission);
+			}
 			let subscribed = false;
 			try { subscribed = addWsSubscription(ws, presenceTopic); } catch { /* subscription refused */ }
 			if (!subscribed) {
@@ -1704,7 +1770,7 @@ export function createPresence(client, options = {}) {
 
 			// If ws closed after subscribe, leave() already handled
 			// local cleanup and leave events. Just clean the Redis state.
-			if (!wsTopics.has(ws)) {
+			if (wsTopics.get(ws)?.get(topic) !== reservation) {
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 				throwWsClosed(topic, cancelAdmission);
 			}
@@ -1831,7 +1897,9 @@ export function createPresence(client, options = {}) {
 			// Send current snapshot to this connection. Flat `{[key]: data}`
 			// shape mirrors the adapter's bundled presence plugin so a single
 			// client decoder handles both implementations.
-			const state = rosterState(entries, shared);
+			const omitted = endRoster(topic, reservation);
+			if (wsTopics.get(ws)?.get(topic) !== reservation) return;
+			const state = rosterState(entries, shared, omitted);
 			try {
 				emitTo(ws, '__presence:' + topic, 'state', state, platform);
 			} catch {
@@ -1994,6 +2062,7 @@ export function createPresence(client, options = {}) {
 			// subscribers see the same field-level update. The receiving instance
 			// buffers it as an `updates` diff entry and, if it also presents the
 			// user, merges the durable value into its own field view.
+			if (wsTopics.get(ws)?.get(topic) !== connEntry) return;
 			const payload = { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS };
 			if (clock) payload.incarnation = clock.incarnation;
 			if (revision) payload.revision = revision;
@@ -2076,9 +2145,8 @@ export function createPresence(client, options = {}) {
 		 * userId (the default `id` case); a custom key that is not the userId is
 		 * not addressable here. A tenant matches only `@t/<tenantId>/` topics;
 		 * null matches only topics outside the tenant namespace.
-		 * An actively-present forgotten user on a PEER instance may keep a stale
-		 * in-memory roster entry until they disconnect; the durable Redis state is
-		 * erased and a leave is broadcast.
+		 * Every worker receiving the erasure leave drops its local participant
+		 * reservations, so later heartbeats no longer carry that user.
 		 *
 		 * @param {string | null} tenantId
 		 * @param {string} userId
@@ -2086,20 +2154,8 @@ export function createPresence(client, options = {}) {
 		 */
 		async purgeUser(tenantId, userId) {
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
-			// The user id is interpolated into the SCAN MATCH glob below, so a
-			// metacharacter in it WIDENS the scan instead of narrowing it:
-			// userId '*' matches every user in every topic. The exact
-			// startsWith/endsWith re-check further down keeps the deletes
-			// correct, so this is scan amplification rather than wrong-row
-			// erasure - but an unbounded SCAN over a large keyspace is its own
-			// problem, and this is the last sibling of the `clear()` pair that
-			// carries the same guard. It throws rather than returning 0 because
-			// the composite forget store settles each leg independently: a
-			// refusal reaches the operator, where a 0 reads as "nothing to
-			// erase" on a right-to-erasure path.
-			if (/[\0*?[\]\\]/.test(userId)) {
-				throw new Error('redis presence: purgeUser user id must not contain NUL or glob metacharacters (* ? [ ] \\)');
-			}
+			// Both SCAN patterns escape the entire suffix, including the user id.
+			if (userId.includes('\0')) throw new TypeError('redis presence: purgeUser user id must not contain NUL');
 			const presenceKey = escapeSelectedKey(userId);
 			// Selected keys starting with __conn: are escaped. A generated
 			// connection key has a hexadecimal scope, so neither can collide.
@@ -2195,21 +2251,8 @@ export function createPresence(client, options = {}) {
 					// delete can also remove the public row before reporting failure.
 					hgetallInflight.delete(topicHashKey(topic));
 				}
-				// Drop local-instance state for the user on this topic, a held
-				// member included: an erased user is not held.
-				const wasHeld = releaseHeld(topic, presenceKey);
-				const counts = localCounts.get(topic);
-				if (counts) {
-					counts.delete(presenceKey);
-					localOwners.get(counts)?.delete(presenceKey);
-					if (counts.size === 0) localCounts.delete(topic);
-				}
-				settleActiveTopic(topic);
-				const td = localData.get(topic);
-				if (td) { td.delete(presenceKey); if (td.size === 0) localData.delete(topic); }
-				if (wasHeld && !channelHeld(topic)) void unsubscribeFromTopic(topic).catch(() => {});
-				// syncCounts is a topic-level OBSERVER refcount (topic -> number),
-				// not per-user state - purging a user must leave it untouched.
+				// Our subscriber ignores its own messages.
+				bufferDiff(topic, 'leave', presenceKey, null, subscriberCtx.activePlatform);
 				if (removed) n++;
 				try {
 					const msg = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key: presenceKey, data: null });

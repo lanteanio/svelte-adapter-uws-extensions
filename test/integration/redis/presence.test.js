@@ -785,6 +785,44 @@ ${LEAVE_SCRIPT}`;
 			expect(parsed.fields).toBeUndefined();
 		});
 
+		it('treats a selected user key containing glob characters literally', async () => {
+			const p = mockPlatform(), tracker = makeTracker();
+			const literal = 'alice*?[x]\\';
+			await tracker.join(mockWs({ id: literal }), 'room', p);
+			await tracker.join(mockWs({ id: 'alice1x' }), 'room', p);
+			expect(await tracker.purgeUser(null, literal)).toBe(1);
+			expect((await tracker.list('room')).map(row => row.id)).toEqual(['alice1x']);
+		});
+
+		it('retires erased tabs from both workers before the next roster heartbeat', async () => {
+			const pa = mockPlatform(), pb = mockPlatform();
+			const a = makeTracker({ heartbeat: 100 }), b = makeTracker({ heartbeat: 100 });
+			const tab = mockWs({ id: 'alice', name: 'Alice' });
+			await a.join(mockWs({ id: 'bob' }), 'room', pa);
+			await b.join(mockWs({ id: 'eve' }), 'room', pb);
+			await b.join(tab, 'room', pb);
+			await vi.waitFor(() => {
+				expect(pa.published.some(f => f.event === 'heartbeat' && f.data.alice?.name === 'Alice')).toBe(true);
+			}, { timeout: 5000 });
+			expect(await a.purgeUser(null, 'alice')).toBe(1);
+			const observers = [pa, pb];
+			await vi.waitFor(() => {
+				for (const p of observers) expect(leaveDiffsFor(p, 'alice').at(-1)?.data.leaves.alice).toBeNull();
+			}, { timeout: 5000 });
+			const afterLeave = p => p.published.slice(p.published.indexOf(leaveDiffsFor(p, 'alice')[0]) + 1);
+			await b.update(tab, 'room', { color: 'red' }, pb);
+			await vi.waitFor(() => {
+				for (const p of observers) {
+					expect(afterLeave(p).filter(f => f.event === 'heartbeat' && f.data.eve).length).toBeGreaterThanOrEqual(3);
+				}
+			}, { timeout: 5000 });
+			for (const p of observers) expect(JSON.stringify(afterLeave(p))).not.toContain('alice');
+			expect(b._consistencyAuditor.runOnce()).toEqual([]);
+			await b.join(mockWs({ id: 'alice', name: 'New' }), 'room', pb);
+			await b.hooks.close(tab, { platform: pb });
+			expect(await a.list('room')).toContainEqual({ id: 'alice', name: 'New' });
+		});
+
 		it('relays a cross-instance identity change and retains it in heartbeats', async () => {
 			const pa = mockPlatform();
 			const pb = mockPlatform();

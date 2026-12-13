@@ -143,6 +143,7 @@ export async function close(ws, context) {
 | `update(ws, topic, fields, platform)` | Set dynamic fields on the present user as a field-level delta. See [Field-level updates](#field-level-updates). |
 | `list(topic)` | Get current users |
 | `count(topic)` | Count unique users |
+| `purgeUser(tenantId, userId)` | Remove the selected user from every matching topic. A null tenant selects unscoped topics. The user ID is literal, including glob characters. The erasing tracker and peers receiving the leave discard all local tabs for the member and stop their heartbeats. A failed removal or announcement rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. Retry to finish the erasure. |
 | `metrics()` | Synchronous snapshot: `{ totalOnline, heartbeatLatencyMs, staleCleanedTotal }`. See [Metrics snapshot](#metrics-snapshot). |
 | `flushDiffs()` | Drain the pending `diff` buffer synchronously. Use in graceful-shutdown paths or tests that need the diff to land before the await chain continues. |
 | `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Other instances keep tracking their members locally, but heartbeats cannot recreate deleted entries. Members must leave and rejoin to appear in the shared roster again. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |

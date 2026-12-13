@@ -400,7 +400,8 @@ describe('redis presence', () => {
 					await release.promise;
 					return rows;
 				});
-				const old = presence.sync(mockWs({ id: 'before' }), 'room', platform);
+				const earlier = mockWs({ id: 'before' });
+				const old = presence.sync(earlier, 'room', platform);
 				await held.promise;
 				expect(await eraser.purgeUser(null, 'alice')).toBe(1);
 				const watcher = mockWs({ id: 'after' });
@@ -408,6 +409,7 @@ describe('redis presence', () => {
 				await new Promise(resolve => setImmediate(resolve));
 				release.resolve();
 				await Promise.all([old, fresh]);
+				expect(statesOf(platform).find(frame => frame.ws === earlier)?.data).toEqual({});
 				expect(statesOf(platform).find(frame => frame.ws === watcher)?.data).toEqual({});
 			} finally {
 				release.resolve();
