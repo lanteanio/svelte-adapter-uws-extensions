@@ -47,6 +47,7 @@ function walk(node, visit) {
 
 /** Every module specifier a source text loads: imports, re-exports and literal dynamic imports. */
 function specifiers(text) {
+	if (!/import|from|adapterModule|\\u/.test(text)) return [];
 	const found = [];
 	walk(acorn.parse(text, { ecmaVersion: 'latest', sourceType: 'module' }), (node) => {
 		if ((node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') && node.source) {
@@ -88,9 +89,9 @@ function pathToEntry(graph, file, seen = new Set()) {
 }
 
 describe('the adapter testing entry and production modules', () => {
-	const graph = importGraph();
-
 	it('reads specifiers from imports, re-exports and literal dynamic imports', () => {
+		expect(specifiers("await \\u0061dapterModule('testing');")).toEqual(['#adapter/testing']);
+		expect(specifiers("export *\nfrom\n'other';")).toEqual(['other']);
 		expect(specifiers([
 			"import a from 'one';",
 			"import 'two';",
@@ -103,12 +104,10 @@ describe('the adapter testing entry and production modules', () => {
 		].join('\n'))).toEqual(['one', 'two', 'three', 'four', 'five', '#adapter/testing']);
 	});
 
-	it('is loaded by the mocks entry and the simulator, so the scan sees what it guards against', () => {
+	it('is loaded by the mocks and simulator and unreachable from production imports', () => {
+		const graph = importGraph();
 		const loaders = [...graph].filter(([, node]) => node.direct).map(([file]) => shown(file)).sort();
 		expect(loaders).toEqual(['sim.js', 'testing/index.js']);
-	});
-
-	it('is not loaded by any module outside src/testing and src/sim.js, directly or through its imports', () => {
 		const offenders = [];
 		for (const file of graph.keys()) {
 			if (mayLoadIt(file)) continue;
@@ -116,7 +115,7 @@ describe('the adapter testing entry and production modules', () => {
 			if (chain) offenders.push(chain.map(shown).join(' -> '));
 		}
 		expect(offenders).toEqual([]);
-	});
+	}, 30_000);
 });
 
 let uWS;

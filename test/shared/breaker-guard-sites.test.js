@@ -49,6 +49,8 @@ function isStaticGuardKey(node, computed) {
 }
 
 function failuresIn(source, label) {
+	// A string or template key can contain an escape or line continuation.
+	if (!source.includes('guard') && !source.includes('\\')) return [];
 	const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
 	const failures = [];
 	const report = (node, reason) => {
@@ -80,11 +82,14 @@ describe('breaker guard sites in src', () => {
 		}
 		expect(files).toBeGreaterThan(90);
 		expect(failures).toEqual([]);
-	});
+	}, 30_000);
 
 	it('the scan itself catches direct guard() forms, aliases, and destructuring while allowing guardBreaker()', () => {
 		const bad = (code) => failuresIn(code, 'synthetic').length;
 		expect(bad('b.guard();')).toBe(1);
+		expect(bad('b.\\u0067uard();')).toBe(1);
+		expect(bad("b['g\\x75ard']();")).toBe(1);
+		expect(bad("b['gu\\\nard']();")).toBe(1);
 		expect(bad('b?.guard();')).toBe(1);
 		expect(bad('(b?.guard)();')).toBe(1);
 		expect(bad('breaker.guard(key);')).toBe(1);

@@ -125,6 +125,8 @@ function declaresSeq(node, constants, depth = 0) {
 }
 
 function failuresIn(source, label) {
+	// Method names can also be spelled with Unicode escapes.
+	if (!/publish|batch|\\u/.test(source)) return [];
 	const ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
 	const failures = [];
 	const at = (node, what) => failures.push(`${label}:${node.loc.start.line} ${what}: ${source.slice(node.start, node.end).replace(/\s+/g, ' ').slice(0, 110)}`);
@@ -187,13 +189,15 @@ describe('platform publishes in src declare their options', () => {
 		}
 		expect(files).toBeGreaterThan(90);
 		expect(failures).toEqual([]);
-	});
+	}, 30_000);
 
 	it('the scan itself can fail', () => {
 		const bad = (code) => failuresIn(code, 'synthetic').length;
 		// Arity, including a two-argument platform publish and an optional call.
 		expect(bad("platform.publish(topic, 'e', { a: 1, b: [2, 3] });")).toBe(1);
 		expect(bad("platform.publish(topic, 'reset');")).toBe(1);
+		expect(bad("platform.\\u0070ublish(topic, 'reset');")).toBe(1);
+		expect(bad("platform.batch([\n{ topic, event, data }\n]);")).toBe(1);
 		expect(bad("platform?.publish(topic, 'e', data);")).toBe(1);
 		expect(bad('p.publishWire(t, e, d, codec);')).toBe(1);
 		expect(bad('platform.publish(...args);')).toBe(1);

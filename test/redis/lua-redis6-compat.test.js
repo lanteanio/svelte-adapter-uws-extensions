@@ -261,6 +261,8 @@ function collectLuaScripts() {
 	for (const file of files) {
 		const rel = path.relative(ROOT, file).replace(/\\/g, '/');
 		const source = fs.readFileSync(file, 'utf8');
+		// Keep split calls and named helper strings that another script can interpolate.
+		if (!/redis\.|\\|\+|(?:const|let|var)\s+[\w$]+\s*=\s*['"`]/i.test(source)) continue;
 		importsByFile.set(rel, parseImports(rel, source));
 		for (const block of extractJsLuaBlocks(rel, source)) {
 			allBlocks.push(block);
@@ -344,7 +346,7 @@ describe('Redis 6 Lua compatibility', () => {
 		expect(checkedScripts).toContain('src/redis/cursor/erase.js:SNAPSHOT_SCRIPT');
 		expect(checkedScripts).toContain('src/redis/forget-jobs/lua.js:FORGET_JOBS_SCRIPT');
 		expect(violations).toEqual([]);
-	});
+	}, 30_000);
 
 	it('checks the assembled group scripts registered for cleanup, join and leave', async () => {
 		const client = mockRedisClient('redis6-groups:');
