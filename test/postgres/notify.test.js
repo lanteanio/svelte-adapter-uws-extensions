@@ -255,7 +255,7 @@ describe('postgres notify bridge', () => {
 				replica._killConnection();
 				await vi.advanceTimersByTimeAsync(50);
 				const notices = platform.published.filter(item => item.event === '__realtime.gap');
-				expect(notices).toEqual([{ topic: '@t/a/items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnected' }, options: { relay: false, seq: false, jitterMs: 1000 } }]);
+				expect(notices).toEqual([{ topic: '@t/a/items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, options: { relay: false, seq: false, jitterMs: 1000 } }]);
 			} finally { await bridge?.deactivate(); vi.useRealTimers(); }
 		});
 

@@ -38,7 +38,8 @@ interface NotifyBridgeSettings {
 	 * All concrete application topics this channel can affect, including topics
 	 * served only by other workers. Required when `multiListener` is `'advisory'`
 	 * because followers do not listen and have no observed topic history. A
-	 * provider can fetch the current list after LISTEN resumes. In `'all'` mode
+	 * provider can fetch the current list after LISTEN resumes. The gap
+	 * reason on reconnect is `'reconnect'`. In `'all'` mode
 	 * without `gapTopics`, the bridge remembers up to 8192 recently observed
 	 * topics in this process and misses a topic whose first notification falls
 	 * inside an outage.

@@ -494,7 +494,7 @@ export function createNotifyBridge(client, options) {
 				await waitEntry(entry, entry.client.query(`LISTEN ${quotedChannel}`));
 				if (!current(entry)) { await closeEntry(entry); if (entry.failed) throw entry.failureError; return; }
 				entry.listening = true;
-				if (listened) gaps.recovered('reconnected');
+				if (listened) gaps.recovered('reconnect');
 				listened = true;
 			}
 			if (current(entry)) admittedBreaker(b, cancelAdmission)?.success();
