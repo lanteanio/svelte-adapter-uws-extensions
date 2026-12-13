@@ -152,6 +152,7 @@ links to individual options and examples.
 - Factory option errors describe invalid input without echoing its contents, including refused names and nested values. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
 - The registry TTL sizing rule converts the heartbeat from milliseconds to seconds and explains the timing margin at the default.
 - The rate limiting guide identifies the default fixed window, the sliding-window and GCRA options and the per-IP upgrade window.
+- A relayed batch that holds one message no longer counts against the egress limits of the instance that receives it.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
 - Lock keys and multi-tenant channel overrides render with their backticks intact in the README.
 - The breaker reference explains the per-key `probeConcurrency` limit and its default of one.

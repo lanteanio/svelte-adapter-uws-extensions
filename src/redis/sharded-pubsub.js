@@ -583,8 +583,10 @@ export function createShardedBus(client, options = {}) {
 			}
 			if (local.length === 0) return;
 			// A peer's platform batched these; this one may not have the batched
-			// lane, and then each message goes out on its own.
-			if (receiving.batch) {
+			// lane, and then each message goes out on its own. So does a batch of
+			// one: `publishBatched` counts against this instance's own egress
+			// limits, `deliverReceived` does not.
+			if (receiving.batch && (local.length > 1 || receiving.receive !== 'deliverReceived')) {
 				platform.publishBatched(local, parsed.compress === true ? { compress: true } : undefined);
 			} else {
 				for (let i = 0; i < local.length; i++) {
