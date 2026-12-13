@@ -185,8 +185,11 @@ const presence = createPresence(redis, {
 });
 ```
 
-**Updates from server code.** The identity in `select` is read once per
-connection at join. A direct `update()` cannot change it.
+**Updates from server code.** The store reads `select` once per connection,
+when it joins. A direct `update()` cannot change the key field or the identity
+names below. It can overwrite any other selected field: with the `select`
+above, `update(ws, topic, { name })` changes the name everyone sees. Check
+values that come from a user before you pass them on.
 
 | `clientUpdateFields` | Server writes | Client writes |
 | --- | --- | --- |
@@ -196,15 +199,17 @@ connection at join. A direct `update()` cannot change it.
 Keep `clientUpdateFields` unset for server-only updates. Every listed
 name is client-writable, so it cannot make `role` a server-only field.
 
-**Reserved names.** The key field, `id`, `userId`, `role`, `roles` and
-`userRole` are reserved regardless of case or separators. A configured
-key without ASCII letters or digits after lowercasing reserves only its
-exact spelling. Outside production, the first refusal of each identity
-name logs a warning.
+**Reserved names.** While `clientUpdateFields` is unset, the key field, `id`,
+`userId`, `role`, `roles` and `userRole` are reserved regardless of case or
+separators. A configured key without ASCII letters or digits after lowercasing
+reserves only its exact spelling. Outside production, the first refusal of each
+identity name logs a warning. The store then also rejects credential,
+personal-data and transport names such as `apiKey`, `email` or `ip`, and names
+longer than 64 characters.
 
-The store also rejects `__`-prefixed and prototype names, credential,
-personal-data and transport names such as `apiKey`, `email` or `ip`, and
-names longer than 64 characters.
+A configured `clientUpdateFields` list replaces those checks. If it contains
+`role` or `email`, every client can write that field for its own entry.
+`__`-prefixed names, `constructor` and `prototype` are always refused.
 
 Relayed updates and Redis reads apply the same dynamic field checks.
 Identity data follows the local join rules above. `list()` returns the
