@@ -90,12 +90,17 @@ Generate the secret once and keep it out of the repo. Both current and previous 
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-<!-- doc-code: no-run reason="app-context: CAP_SECRET and the HTTP framework event are supplied by the application" -->
+<!-- doc-code: no-run reason="app-context: CAP_SECRET is supplied by the application" -->
 ```js
-// src/hooks.server.js - set the cookie on the HTML page response.
+// src/lib/server/cap.js - shared by both hook files.
 import { capabilityCookie } from 'svelte-adapter-uws-extensions/capability-cookie';
 
 export const cap = capabilityCookie({ secret: process.env.CAP_SECRET, ttlSeconds: 300 });
+```
+
+```js
+// src/hooks.server.js - set the cookie on the HTML page response.
+import { cap } from '#lib/server/cap.js';
 
 export const handle = async ({ event, resolve }) => {
   const response = await resolve(event);

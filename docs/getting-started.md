@@ -10,7 +10,7 @@ application or opening a browser.
 ## Prerequisites
 
 Use Node 22 or newer and Git. For Linux with uWS, use glibc 2.38 or newer.
-For example, `node:22-trixie-slim` works. Debian 12 (Bookworm) has glibc
+For example, the `node:22-trixie` image has both. Debian 12 (Bookworm) has glibc
 2.36, and Alpine uses musl. Neither can load the prebuilt addon.
 
 The installed adapter selects the supported
@@ -93,7 +93,7 @@ runner leaves the service running.
 | `npm` is unavailable or Node is below the declared floor | Install a supported Node release, reopen the terminal, then restart at `npm ci`. |
 | `npm ci` cannot fetch dependencies | Fix the reported network, registry or GitHub access error and repeat `npm ci` without rewriting the lock. |
 | `GLIBC_2.38` is missing during installation, preflight, build or startup | Switch to a compatible glibc image and repeat `npm ci` there. An interrupted install can leave the preflight command unavailable. |
-| Preflight reports unsupported OS, architecture or libc | Use a supported native environment. For an application on a platform without a compatible addon, use [svelte-adapter-ws](../README.md#compatibility-and-requirements). |
+| Preflight reports unsupported OS, architecture or libc | Use a supported native environment. For an application on a platform without a compatible addon, use [svelte-adapter-ws](../README.md#quick-start). |
 | Preflight reports a missing or mismatched native addon | Follow the exact archive install command printed by the installed adapter, then repeat the preflight. Do not continue after an install that omitted a failed optional addon. |
 | `docker info failed` | Start Docker, enable Linux containers and confirm the current user can reach its daemon; rerun the real route. |
 | An assertion fails after prerequisites pass | Keep the complete command output, including versions, and open a [bug report](https://github.com/lanteanio/svelte-adapter-uws-extensions/issues/new?template=bug_report.yml). |

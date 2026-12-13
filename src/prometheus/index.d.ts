@@ -128,9 +128,6 @@ export interface PublishRateMetricsOptions {
  * Uses `gauge.collect()` so values are scraped on demand from the adapter's
  * pressure snapshot rather than continuously accounted on the publish hot
  * path. Read every Prometheus scrape; otherwise free.
- *
- * Requires `svelte-adapter-uws >= 0.5.0-next.4` for the `topPublishers` field
- * on the pressure snapshot.
  */
 export function wirePublishRateMetrics(
 	platform: {
@@ -183,8 +180,8 @@ export function wireClusterPublishRateMetrics(
  *   - `ws_connection_bytes_in` / `ws_connection_bytes_out` (histograms)
  *   - `ws_connection_close_total{code}` (counter)
  *
- * Requires `svelte-adapter-uws >= 0.5.0-next.4` - the duration / messages /
- * bytes fields are only allocated when a `close` hook is registered.
+ * The adapter allocates the duration, message and byte counts only when a
+ * `close` hook is registered.
  */
 export function connectionMetricsHook(
 	metrics: MetricsRegistry,

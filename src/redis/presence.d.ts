@@ -30,11 +30,10 @@ export interface RedisPresenceOptions {
 	 * and the holding worker's heartbeats, which carry it without renewing
 	 * its Redis TTL.
 	 *
-	 * Pass the whole close context to `hooks.close`. On the next.97 peer,
-	 * grace covers 1000, 1001, 1005, 1006, 1011, 1012 and 1014 unless the
-	 * client requested leave. Peers exposing `mayHoldAfterClose` on
-	 * `svelte-adapter-uws/connection` supply the rule, including 1013 with
-	 * the runtime's recovery flag on next.98. Explicit leave, unsubscribe,
+	 * Pass the whole close context to `hooks.close`. The adapter's
+	 * `mayHoldAfterClose` decides which closes are held, including 1013 with
+	 * the runtime's recovery flag. An adapter without that export gets 1000,
+	 * 1001, 1005, 1006, 1011, 1012 and 1014. Explicit leave, unsubscribe,
 	 * revocation, missing close metadata and anonymous connections leave
 	 * immediately and retire any held leases for that user. Erasure deletes
 	 * any held leases and witnesses for the user.
