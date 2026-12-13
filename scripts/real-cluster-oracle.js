@@ -53,7 +53,7 @@
  *   INTEGRATION_COMPOSE_PROJECT, INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE,
  *   INTEGRATION_REDIS_CLUSTER_SUBNET
  *                          Isolation for the Docker stack. Defaults:
- *                          svelte-adapter-uws-extensions-oracle, 57200 and
+ *                          svelte-adapter-uws-extensions-oracle, 27200 and
  *                          10.249.2, apart from the integration lanes.
  *
  * Exit codes:
@@ -89,7 +89,7 @@ const CONSUMER_PEERS = { '@sveltejs/kit': '^2.0.0', svelte: '^5.0.0', ws: '^8.0.
 
 const ISOLATION_DEFAULTS = {
 	INTEGRATION_COMPOSE_PROJECT: 'svelte-adapter-uws-extensions-oracle',
-	INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE: '57200',
+	INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE: '27200',
 	INTEGRATION_REDIS_CLUSTER_SUBNET: '10.249.2'
 };
 

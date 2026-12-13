@@ -8,7 +8,7 @@ const composePath = path.join(__dirname, 'docker-compose.cluster.yml');
 // Host ports default to a 6-port range starting at 27000. Override via env
 // when running multiple cluster stacks in parallel (worktree agents, CI
 // matrix slices, etc.):
-//   INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE=58000 \
+//   INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE=28000 \
 //   INTEGRATION_COMPOSE_PROJECT=my-stack \
 //   npm run test:integration:cluster
 const BASE_PORT = Number(process.env.INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE) || 27000;

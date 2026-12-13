@@ -64,7 +64,7 @@ pub/sub channel per run, writes no keys, and does not reconfigure the cluster.
 The Docker stack honors the integration isolation variables
 `INTEGRATION_COMPOSE_PROJECT`, `INTEGRATION_REDIS_CLUSTER_HOST_PORT_BASE` and
 `INTEGRATION_REDIS_CLUSTER_SUBNET`. Unset, they default to project
-`svelte-adapter-uws-extensions-oracle`, host ports 57200-57205 and subnet
+`svelte-adapter-uws-extensions-oracle`, host ports 27200-27205 and subnet
 `10.249.2.0/24`, apart from the integration lanes. Run one oracle per project
 name at a time. Ctrl-C, SIGTERM or SIGHUP (a closed terminal) removes the
 stack, records the interrupt and the step it hit in the result file and exits
