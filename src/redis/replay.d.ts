@@ -14,11 +14,10 @@ export interface ReplayPublishOptions {
 
 export interface RedisReplayOptions {
 	/**
-	 * Storage backend. `'sortedset'` (default) uses ZADD/ZRANGEBYSCORE
-	 * for compatibility back to Redis 5. `'stream'` uses XADD/XRANGE
-	 * with `<seq>-0` IDs; listpack encoding is more compact and
-	 * range queries filter natively by sequence number. Both backends
-	 * implement the same external contract.
+	 * Storage backend. `'sortedset'` (default) uses ZADD/ZRANGEBYSCORE.
+	 * `'stream'` uses XADD/XRANGE with `<seq>-0` IDs; listpack encoding
+	 * is more compact and range queries filter natively by sequence
+	 * number. Both backends implement the same external contract.
 	 *
 	 * @default 'sortedset'
 	 */

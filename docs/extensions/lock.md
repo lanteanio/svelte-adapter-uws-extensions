@@ -92,6 +92,7 @@ The resource must store that integer atomically with the write and reject any va
 ### Errors
 
 - **`LockAcquireTimeoutError`** - a direct `withLock` call rejects with `code: 'LOCK_ACQUIRE_TIMEOUT'` when acquisition times out. The error carries `key` and the actual delay in `waitedMs`. Keep the key and message server-side.
+- **`CircuitBrokenError`** - with a `breaker` configured, acquisition rejects with `code: 'CIRCUIT_BROKEN'` while the circuit is open. `live.lock` reports it to the client as `INTERNAL_ERROR`.
 - **`LockLostError`** - surfaced via `signal.reason` (and `controller.abort(...)` on the user fn's signal) when a heartbeat or release detects loss, or the local renewal deadline expires. The user fn keeps running through this; it must react to prevent further effects. An otherwise successful `withLock()` rejects with this error after confirmed loss or an expired renewal deadline, including uncertainty at release. Property: `key`.
 
 When you supply this lock to Realtime's `live.lock`, an acquisition timeout
