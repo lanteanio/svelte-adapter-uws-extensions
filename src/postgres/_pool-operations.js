@@ -1,4 +1,4 @@
-import { ConnectionError } from '../shared/errors.js';
+import { ConnectionError, TimeoutError } from '../shared/errors.js';
 import { monotonicNow } from '../shared/runtime.js';
 
 // Registry facades may return the same gauges. Each gauge owns its collector;
@@ -15,6 +15,18 @@ export function poolAtCapacity(client) {
 // Only a wrapper refusal proves that the query never reached the pool.
 export function refusedBeforeAdmission(error) {
 	return error?.[capacityRefusal] === true;
+}
+
+// PostgreSQL rolls back a failed autocommit statement. pg exposes the
+// translated severity, so use SQLSTATE to exclude uncertain completion,
+// connection failures and shutdown. A server cancellation is distinct
+// from a client deadline that expired before the reply arrived.
+export function rejectedStatement(error) {
+	const reply = error instanceof TimeoutError && error.cause?.code === '57014' ? error.cause : error;
+	const code = reply?.code;
+	return typeof reply?.severity === 'string' && reply.severity !== 'FATAL' && reply.severity !== 'PANIC'
+		&& typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)
+		&& !/^(?:08|57P|40003)/.test(code);
 }
 
 function labelsForOperation(operation) {

@@ -50,11 +50,11 @@ function drawEpoch() {
 }
 import { createLruMap } from '../shared/lru-map.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { poolAtCapacity, refusedBeforeAdmission } from './_pool-operations.js';
+import { poolAtCapacity, refusedBeforeAdmission, rejectedStatement } from './_pool-operations.js';
 import { scheduleCleanup } from './_cleanup.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
-import { replayPublisher, reportedFanout, storageOutcome, rejectedStatement } from '../shared/replay-outcome.js';
+import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { serveReplay } from '../shared/replay-gate.js';
@@ -667,6 +667,8 @@ export function createReplay(client, options = {}) {
 	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
 	// Their detail is the decimal sequence of the tuple locked by the upsert.
 	async function publishQuery(statement) {
+		// Avoid cloning a lazy bind list before pool checkout.
+		if (client.preparedStatements === false) delete statement.name;
 		try {
 			return await client.query(statement);
 		} catch (error) {
@@ -757,7 +759,7 @@ export function createReplay(client, options = {}) {
 				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
 			}
 			let res;
-			let submitted = false;
+			let bound = false;
 			try {
 				res = await withBreaker(b, async () => {
 					await ensureTable();
@@ -765,7 +767,7 @@ export function createReplay(client, options = {}) {
 					// stamps its last use; only a new topic reaches the INSERT,
 					// so the drawn epoch ($5) is stored only when a seq space starts.
 					// ON CONFLICT covers a concurrent first publish of the topic.
-					submitted = true;
+					const values = [topic, event, payload, userId, drawEpoch(), given ?? null];
 					return publishQuery({
 						name: 'replay_publish_' + table,
 						text: `WITH bumped AS (
@@ -793,11 +795,15 @@ export function createReplay(client, options = {}) {
 						SELECT $1, new_seq.seq, $2, $3, $4
 						  FROM new_seq
 						RETURNING seq, (SELECT epoch FROM new_seq) AS epoch, (SELECT created FROM new_seq) AS created`,
-						values: [topic, event, payload, userId, drawEpoch(), given ?? null]
+						// pg-pool checks out a connection before pg reads the bind
+						// parameters. No driver can send this INSERT without them.
+						// A wrapper copying the statement early is conservative:
+						// after any read a lost reply must stay indeterminate.
+						get values() { bound = true; return values; }
 					});
 				});
 			} catch (err) {
-				const rejected = !submitted || refusedBeforeAdmission(err) || rejectedStatement(err);
+				const rejected = !bound || refusedBeforeAdmission(err) || rejectedStatement(err);
 				if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc(topicLabels(mt(topic)));
 				warnStorageFallbackOnce(platform, err);

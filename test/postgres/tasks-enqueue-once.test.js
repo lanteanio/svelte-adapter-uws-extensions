@@ -321,14 +321,14 @@ describe('enqueueOnce reply loss', () => {
 		await expect(runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k', input: 2 })).rejects.toBeInstanceOf(TaskEnqueueOutcomeUnknownError);
 	});
 
-	it('rethrows a statement error PostgreSQL reported, which rolled the statement back, without a recovery read', async () => {
+	it.each(['ERROR', 'FEHLER'])('rethrows a rolled-back statement (%s) without a recovery read', async severity => {
 		let reads = 0;
-		const failure = Object.assign(new Error('violates check constraint'), { code: '23514', severity: 'ERROR' });
+		const failure = Object.assign(new Error('violates check constraint'), { code: '23514', severity });
 		const { runner } = await setup(async () => { throw failure; }, (run) => { reads++; return run(); });
 		await expect(runner.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k' })).rejects.toBe(failure);
 		expect(reads).toBe(0);
-		for (const code of ['08006', '57P01']) {
-			const fatal = Object.assign(new Error('terminating connection'), { code, severity: 'FATAL' });
+		for (const code of ['08006', '57P01', '40003']) {
+			const fatal = Object.assign(new Error('statement status unknown'), { code, severity: code === '40003' ? severity : 'FATAL' });
 			const { runner: other } = await setup(async () => { throw fatal; });
 			await expect(other.enqueueOnce('send', { tenantId: null, idempotencyKey: 'k' })).rejects.toBeInstanceOf(TaskEnqueueOutcomeUnknownError);
 		}

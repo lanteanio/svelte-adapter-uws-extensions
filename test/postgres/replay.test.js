@@ -1058,12 +1058,19 @@ describe('postgres replay', () => {
 	});
 
 	describe('storage failure fallback (localFanout) log-correlation', () => {
-		it('warns once carrying requestId on the localFanout fallback, then suppresses', async () => {
+		it.each([
+			new Error('db down'),
+			Object.assign(new Error('query rejected'), { code: '23514', severity: 'ERROR' }),
+			Object.assign(new Error('query rejected'), { code: '23514', severity: 'FEHLER' })
+		])('warns once carrying requestId on fallback for %s', async failure => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true, cleanupInterval: 0 });
 			const origQuery = client.query.bind(client);
 			client.query = async (textOrObj, values) => {
 				const name = typeof textOrObj === 'object' ? textOrObj.name : '';
-				if (name && name.startsWith('replay_publish_')) throw Object.assign(new Error('query rejected'), { code: '23514', severity: 'ERROR' });
+				if (name && name.startsWith('replay_publish_')) {
+					if (failure.code) void textOrObj.values;
+					throw failure;
+				}
 				return origQuery(textOrObj, values);
 			};
 			const warns = [];
@@ -1079,7 +1086,7 @@ describe('postgres replay', () => {
 			expect(platform.published).toHaveLength(2); // both fell back to local publish
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-pg', error: { name: 'Error', code: '23514', message: 'query rejected' } });
+			expect(record.attributes).toEqual({ requestId: 'req-pg', error: { name: 'Error', code: failure.code ?? null, message: failure.message } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 			r.destroy();

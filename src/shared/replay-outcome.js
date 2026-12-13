@@ -13,12 +13,6 @@ export function storageOutcome(error, rejected) {
 	return { outcome: rejected ? 'storage-rejected' : 'indeterminate', persisted: rejected ? false : null, broadcasted: false, phase: 'storage', error: redactCause(error) };
 }
 
-/** PG ErrorResponse for an aborted single-statement autocommit write. Network errors,
- * shutdown and statement-completion-unknown are intentionally not proof of rejection. */
-export function rejectedStatement(error) {
-	return error?.severity === 'ERROR' && /^(?:22|23|40|42|53|P0)[A-Z0-9]{3}$/.test(error.code) && error.code !== '40003';
-}
-
 export async function reportedFanout(platform, publish, topic, event, data, options, seq, storageError) {
 	try {
 		const broadcasted = Boolean(await publish.call(platform, topic, event, data, options));

@@ -71,6 +71,7 @@ import { createWorkerPool, WorkerShutdownError } from './_tasks-worker-pool.js';
 import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
+import { rejectedStatement } from './_pool-operations.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { MAX_TASK_HANDLERS, MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
@@ -211,11 +212,11 @@ function receiptScope(name, query, label) {
 // True when a failed receipt statement certainly changed nothing: PostgreSQL
 // reported an ordinary statement error (which rolls the statement back), or
 // the call was refused locally before reaching the server. A lost reply,
-// timeout or broken connection leaves the commit undecided.
+// client deadline or broken connection leaves the commit undecided.
 function definiteFailure(error) {
 	const code = error?.code;
 	if (code === 'PG_CAPACITY_EXCEEDED' || code === 'CIRCUIT_BROKEN') return true;
-	return error?.severity === 'ERROR' && typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !code.startsWith('08');
+	return rejectedStatement(error);
 }
 
 function sameSubmission(row, encodedInput, stamp) {

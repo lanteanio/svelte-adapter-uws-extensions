@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { exerciseReplayWrapper } from '../helpers/replay-wrapper.js';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
@@ -15,7 +16,6 @@ beforeAll(async () => {
 	available = createReplay(client, { table, size: 1, cleanupInterval: 0, localFanoutOnStorageFailure: true });
 	await durable.ready();
 	await available.ready();
-	await client.query(`ALTER TABLE ${table} ADD CHECK (event <> 'reject')`);
 });
 afterAll(async () => {
 	durable?.destroy();
@@ -31,7 +31,9 @@ it('forwards sequence authority through an opted-in wrapper', async () => {
 	await exerciseReplayWrapper(durable);
 });
 
-it('distinguishes confirmed storage rejection, fallback and partial transport failure', async () => {
+it('distinguishes confirmed storage rejection, fallback and partial transport failure', async ({ onTestFinished }) => {
+	await client.query(`ALTER TABLE ${table} ADD CONSTRAINT reject_event CHECK (event <> 'reject')`);
+	onTestFinished(() => client.query(`ALTER TABLE ${table} DROP CONSTRAINT reject_event`));
 	const platform = { publish: vi.fn(() => false) };
 	const noRecipients = await durable.publish(platform, 'new', 'ok', 1);
 	expect(noRecipients).toEqual({ outcome: 'committed', persisted: true, broadcasted: false, seq: 1, phase: 'complete' });
@@ -100,19 +102,81 @@ it('keeps retention failures and combined transport failures distinct from rejec
 	} finally { await client.query(`DROP TRIGGER retention_failure ON ${table}`); }
 });
 
-it.each(['ECONNRESET', 'PG_CAPACITY_EXCEEDED'])('does not repeat a committed PostgreSQL event after losing a response with %s', async code => {
+it.each([true, false])('delivers locally when the pool cannot open a connection (prepared statements %s)', async preparedStatements => {
+	const db = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, preparedStatements, options: { max: 1 } });
+	const store = createReplay(db, { table, cleanupInterval: 0, localFanoutOnStorageFailure: true });
+	const platform = { publish: vi.fn(() => true) };
+	const drop = vi.fn(socket => socket.destroy());
+	const offline = createServer(drop);
+	await new Promise(resolve => offline.listen(0, '127.0.0.1', resolve));
+	try {
+		await store.ready();
+		await expect(store.publish({ publish: () => true }, 'warm', 'ok', 0)).resolves.toMatchObject({ outcome: 'committed' });
+		// Make the next checkout open a real connection and lose it at startup.
+		(await db.pool.connect()).release(true);
+		db.pool.options.connectionString = 'postgres://test:test@127.0.0.1:' + offline.address().port + '/test';
+		await expect(store.publish(platform, 'offline', 'ok', 1)).resolves.toMatchObject({
+			outcome: 'degraded', persisted: false, broadcasted: true
+		});
+		expect(drop).toHaveBeenCalledOnce();
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('offline', 'ok', 1, { seq: false, relay: false });
+		expect((await durable.read('offline', 0)).events).toEqual([]);
+	} finally { store.destroy(); await db.end(); await new Promise(resolve => offline.close(resolve)); }
+});
+
+it('delivers locally when a live PostgreSQL server refuses writes in read-only mode', async () => {
+	const db = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { max: 1 } });
+	const store = createReplay(db, { table, cleanupInterval: 0, localFanoutOnStorageFailure: true });
+	const platform = { publish: vi.fn(() => true) };
+	try {
+		await store.ready();
+		await db.query('SET default_transaction_read_only TO on');
+		await expect(store.publish(platform, 'standby', 'ok', 1)).resolves.toMatchObject({
+			outcome: 'degraded', persisted: false, broadcasted: true, error: { code: '25006' }
+		});
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('standby', 'ok', 1, { seq: false, relay: false });
+		expect((await durable.read('standby', 0)).events).toEqual([]);
+	} finally { store.destroy(); await db.end(); }
+});
+
+it('distinguishes a server-cancelled insert from a lost reply', async () => {
+	const db = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false, options: { max: 1 } });
+	const store = createReplay(db, { table, cleanupInterval: 0, localFanoutOnStorageFailure: true });
+	const platform = { publish: vi.fn(() => true) };
+	const locker = await client.connect();
+	try {
+		await store.ready();
+		await db.query("SET statement_timeout = '150ms'");
+		await locker.query('BEGIN');
+		await locker.query(`LOCK TABLE ${table} IN SHARE MODE`);
+		await expect(store.publish(platform, 'locked', 'ok', 1)).resolves.toMatchObject({
+			outcome: 'degraded', persisted: false, broadcasted: true, error: { cause: { code: '57014' } }
+		});
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('locked', 'ok', 1, { seq: false, relay: false });
+		expect((await durable.read('locked', 0)).events).toEqual([]);
+	} finally {
+		await locker.query('ROLLBACK');
+		locker.release();
+		store.destroy();
+		await db.end();
+	}
+});
+
+it.each(['ECONNRESET', 'PG_CAPACITY_EXCEEDED', undefined])('does not repeat a committed PostgreSQL event after losing a response with %s', async code => {
+	const topic = code ?? 'no-code';
 	const query = client.query.bind(client);
 	const intercepted = vi.spyOn(client, 'query').mockImplementation(async (...args) => {
+		if (typeof args[0] === 'object') args[0] = { ...args[0] };
 		const result = await query(...args);
 		if (args[0]?.name === 'replay_publish_' + table) throw Object.assign(new Error('connection lost after INSERT'), { code });
 		return result;
 	});
 	const platform = { publish: vi.fn() };
 	try {
-		await expect(available.publish(platform, code, 'ok', 1)).resolves.toMatchObject({
+		await expect(available.publish(platform, topic, 'ok', 1)).resolves.toMatchObject({
 			outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false
 		});
 		expect(platform.publish).not.toHaveBeenCalled();
-		expect((await durable.read(code, 0)).events).toHaveLength(1);
+		expect((await durable.read(topic, 0)).events).toHaveLength(1);
 	} finally { intercepted.mockRestore(); }
 });

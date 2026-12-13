@@ -4,7 +4,9 @@
 
 The Redis replay buffer's methods, backed by a Postgres table, with three differences: it adds `publishBatch(platform, messages)`, which stores a burst of counter-numbered messages for one or more topics in a single round trip, and the store lifecycle `ready()` / `status()` / `destroy()`; it has no `publishIdempotent`; and it has no `durability` option. The `_seq` table updates a topic's sequence in the same statement that inserts its event. Concurrent counter-numbered publishes have no gaps or duplicates. `publish(..., { seq })` can write a higher caller-owned sequence with gaps, as on Redis.
 
-Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event. `publishBatch()` keeps its boolean result.
+Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event.
+
+`publishBatch()` keeps its boolean result. With `localFanoutOnStorageFailure: true`, the batch attempts fallback on any storage failure, including a lost reply. A committed batch can therefore reach recipients twice. Use single publishes when you need to distinguish a rejected write from an unknown commit.
 
 Buffer trimming runs after a publish. Counter-numbered topics delete rows with `seq <= currentSeq - maxSize`. Caller-numbered topics count the retained rows and advance their retention floor to the highest sequence removed. If a trim fails, periodic cleanup (`cleanupInterval`) catches any excess rows later.
 
