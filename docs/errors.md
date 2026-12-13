@@ -1395,7 +1395,7 @@ The adapter ships its own reference for its runtime at
 - **Code/event:** `redis.crdt.version.mismatch`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.version.mismatch severity=warn] The CRDT relay dropped a frame from an incompatible peer.`
 - **Cause:** Workers sharing the Redis relay use different CRDT envelope versions.
-- **Consequence:** Edits may diverge. Each coordinator counts dropped frames and reports the first until a compatible peer frame arrives.
+- **Consequence:** Edits may diverge. Each coordinator counts the dropped frames and reports the first one, and again after a minute without any.
 - **Automatic recovery:** Compatible frames still pass. Redis does not replay dropped frames.
 - **Next action:** Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.
 - **Runtime help:** `docs/errors.md#extensions-err-crdt-version`

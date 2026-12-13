@@ -120,6 +120,8 @@ import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js
 
 /** Relay wire envelope version for base64 binary payloads. */
 const ENVELOPE_VERSION = 2;
+// A streak of incompatible frames ends after this long without one.
+const VERSION_STREAK_MS = 60_000;
 /** Shared empty byte view for empty diffs, replies, and state vectors. */
 const EMPTY_BYTES = new Uint8Array(0);
 const BASE64_INVALID_CHAR = /[^A-Za-z0-9+/]/;
@@ -933,11 +935,13 @@ export function createCrdtCluster(client, options = {}) {
 		if (started.some((p) => pending.has(p))) throw relayPending();
 	}
 
-	// Only inspect incompatible traffic or the first good frame after it.
+	// One report covers a streak of incompatible frames, which ends after a
+	// quiet minute. Frames of healthy peers in between do not end it: a fleet
+	// with one forgotten worker mixes both on every edit.
 	// The original format had no version tag and put the state vector in v.
-	let versionMismatch = false;
+	let incompatibleAt = -Infinity;
 	let incompatibleFrames = 0;
-	function observeVersion(frame) {
+	function observeIncompatible(frame) {
 		const { v, i, d, k, t } = frame;
 		if (!i || typeof i !== 'string' || i === instanceId || typeof d !== 'string' || !validator.acceptEnvelope(t, k)) return;
 		const vector = k === KIND_SYNC_REQUEST && Array.isArray(v);
@@ -955,13 +959,12 @@ export function createCrdtCluster(client, options = {}) {
 				if (!Array.isArray(bytes) || !bytes.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
 			} else if (typeof bytes !== 'string' || !validBase64(bytes)) return;
 		}
-		if (version === ENVELOPE_VERSION) {
-			versionMismatch = false;
-			return;
-		}
+		if (version === ENVELOPE_VERSION) return;
 		incompatibleFrames++;
-		if (versionMismatch) return;
-		versionMismatch = true;
+		const now = monotonicNow();
+		const reported = now - incompatibleAt < VERSION_STREAK_MS;
+		incompatibleAt = now;
+		if (reported) return;
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CRDT_VERSION, {
 			attributes: { version, expected: ENVELOPE_VERSION, dropped: incompatibleFrames }
 		});
@@ -970,8 +973,10 @@ export function createCrdtCluster(client, options = {}) {
 	/** Apply one relay envelope from a peer. */
 	function receive(parsed) {
 		if (!parsed || typeof parsed !== 'object') return;
-		if (parsed.v !== ENVELOPE_VERSION || versionMismatch) observeVersion(parsed);
-		if (parsed.v !== ENVELOPE_VERSION) return;
+		if (parsed.v !== ENVELOPE_VERSION) {
+			observeIncompatible(parsed);
+			return;
+		}
 		if (parsed.i === instanceId) {
 			// This instance's subscriber received its own round request, so
 			// the receivers counted for the round include it.

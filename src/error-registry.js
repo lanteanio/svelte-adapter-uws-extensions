@@ -1209,7 +1209,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		event: 'redis.crdt.version.mismatch', component: 'runtime.redis.crdt', severity: 'warn',
 		problemPrefix: 'The CRDT relay dropped a frame from an incompatible peer.',
 		cause: 'Workers sharing the Redis relay use different CRDT envelope versions.',
-		consequence: 'Edits may diverge. Each coordinator counts dropped frames and reports the first until a compatible peer frame arrives.',
+		consequence: 'Edits may diverge. Each coordinator counts the dropped frames and reports the first one, and again after a minute without any.',
 		automaticRecovery: 'Compatible frames still pass. Redis does not replay dropped frames.',
 		nextAction: 'Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.',
 		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-version'

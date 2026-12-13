@@ -1896,7 +1896,9 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 		}
 	});
 
-	it('counts incompatible peer frames and reports only the first until a valid peer frame arrives', async () => {
+	it('counts incompatible peer frames and reports them once until a quiet minute has passed', async () => {
+		let now = 1000;
+		setRuntimeEnv({ clock: { monotonic: () => now } });
 		const client = mockRedisClient('crdtversion:');
 		const cluster = createCrdtCluster(client);
 		const peer = recorder();
@@ -1928,19 +1930,30 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			expect(peer.syncRequests).toEqual([]);
 			expect(peer.syncReplies).toEqual([]);
 
-			await send({ v: 2, b: 'AQID' });
+			// One forgotten worker among healthy peers: both formats on every edit.
+			for (let i = 0; i < 50; i++) {
+				await send({ v: 2, i: 'healthy-peer', b: 'AQID' });
+				await send({ v: 1, b: [1] });
+			}
+			expect(peer.updates).toHaveLength(50);
+			expect(capture.records).toHaveLength(1);
+
+			now += 59_999;
+			await send({ v: 1, b: [1] });
+			expect(capture.records).toHaveLength(1);
+			now += 60_000;
 			await send({ v: 99, b: 'AQID' });
 			await send({ v: 99, k: 'sreq', sv: '' });
-			expect(peer.updates).toHaveLength(1);
 			expect(capture.records.map(r => r.attributes)).toEqual([
 				{ version: 1, expected: 2, dropped: 1 },
-				{ version: 99, expected: 2, dropped: 5 }
+				{ version: 99, expected: 2, dropped: 56 }
 			]);
 			for (const record of capture.records) {
 				expect(record).toMatchObject({ event: 'redis.crdt.version.mismatch', dataClass: 'operational', severity: 'warn' });
 				expect(JSON.stringify(record)).not.toMatch(/private|AQID/);
 			}
 		} finally {
+			resetRuntimeEnv();
 			capture.stop();
 			cluster.destroy();
 		}
