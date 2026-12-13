@@ -21,7 +21,7 @@ npm run smoke
 npm run verify:fast
 ```
 
-On Linux, use glibc 2.38 or newer for uWS, for example `node:22-trixie-slim`.
+On Linux, use glibc 2.38 or newer for uWS, for example `node:22-trixie`.
 Stop if the preflight fails. It checks the installed adapter's Node, operating
 system, architecture, Linux libc and native addon requirements. The
 [first-success guide](docs/getting-started.md) includes expected output and

@@ -117,8 +117,8 @@ export interface RedisPresenceOptions {
 	 * Unset (the default), a client frame writes no field at all. Set it to
 	 * accept exactly the listed names. Every listed name is one any client on
 	 * the topic can write for itself, so listing a reserved name such as `role`
-	 * lets clients set their own role. `select` is read once per connection, at
-	 * join; a server-owned value that changes during a session goes under an
+	 * lets clients set their own role. `select` is read when a connection joins
+	 * a topic; a server-owned value that changes during a session goes under an
 	 * unreserved name of its own, written with `update()` while this is unset.
 	 * Prototype and `__`-prefixed names are always taken out of the list.
 	 *

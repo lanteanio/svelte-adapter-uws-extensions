@@ -187,11 +187,13 @@ const presence = createPresence(redis, {
 });
 ```
 
-**Updates from server code.** The store reads `select` once per connection,
-when it joins. A direct `update()` cannot change the key field or the identity
-names below. It can overwrite any other selected field: with the `select`
-above, `update(ws, topic, { name })` changes the name everyone sees. Check
-values that come from a user before you pass them on.
+**Updates from server code.** The store reads `select` each time a connection
+joins a topic. While `clientUpdateFields` is unset, a direct `update()` cannot
+change the key field or any other reserved name below. It can overwrite every
+other selected field: if `select` returns `name`,
+`update(ws, topic, { name })` changes the name everyone sees. Check values that
+come from a user before you pass them on. With a list, `update()` writes exactly
+the listed names, including the key field or `role` if you list them.
 
 | `clientUpdateFields` | Server writes | Client writes |
 | --- | --- | --- |
@@ -205,9 +207,9 @@ name is client-writable, so it cannot make `role` a server-only field.
 `userId`, `role`, `roles` and `userRole` are reserved regardless of case or
 separators. A configured key without ASCII letters or digits after lowercasing
 reserves only its exact spelling. Outside production, the first refusal of each
-identity name logs a warning. The store then also rejects credential,
-personal-data and transport names such as `apiKey`, `email` or `ip`, and names
-longer than 64 characters.
+identity name logs a warning. While the list is unset, the store also rejects
+credential, personal-data and transport names such as `apiKey`, `email` or `ip`,
+and names longer than 64 characters.
 
 A configured `clientUpdateFields` list replaces those checks. If it contains
 `role` or `email`, every client can write that field for its own entry.

@@ -10,7 +10,7 @@ application or opening a browser.
 ## Prerequisites
 
 Use Node 22 or newer and Git. For Linux with uWS, use glibc 2.38 or newer.
-For example, the `node:22-trixie` image has both. Debian 12 (Bookworm) has glibc
+For example, the `node:22-trixie` image has all three. Debian 12 (Bookworm) has glibc
 2.36, and Alpine uses musl. Neither can load the prebuilt addon.
 
 The installed adapter selects the supported
