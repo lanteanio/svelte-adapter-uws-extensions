@@ -24,7 +24,7 @@ import { randomBytes, monotonicNow, setTimer, clearTimer, setIntervalTimer, clea
 import { REDIS_NOW, READ_REDIS_NOW, STAMP_JSON } from '../shared/scripts.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { withBreaker } from '../shared/breaker.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_GROUPS_LOCAL_MEMBERS } from '../shared/caps.js';
 import { addWsSubscription, removeWsSubscription, markSideEffectHooks, registerPluginOwnedPrefix } from '../shared/ws-subscriptions.js';
 import { createBusValidator } from '../shared/bus-validate.js';
@@ -822,10 +822,10 @@ export function createGroup(client, name, options = {}) {
 		}
 		try {
 			const count = await evalCached(redis, LEAVE_SCRIPT, 2, membersKey, expKey, memberId, memberTtlMs);
-			b?.success();
+			admittedBreaker(b, release)?.success();
 			return count;
 		} catch (err) {
-			b?.failure(err);
+			admittedBreaker(b, release)?.failure(err);
 			queueRemoval(memberId);
 			return null;
 		}
@@ -868,16 +868,16 @@ export function createGroup(client, name, options = {}) {
 					await redis.hmset(metaKey, initialMeta);
 					metaInitError = null;
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, release)?.failure(err);
 					throw err;
 				}
 			}
 			try {
 				const raw = await redis.hgetall(metaKey);
-				b?.success();
+				admittedBreaker(b, release)?.success();
 				return raw || {};
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, release)?.failure(err);
 				throw err;
 			}
 		},
@@ -950,26 +950,14 @@ export function createGroup(client, name, options = {}) {
 			const memberId = instanceId + ':' + (++memberCounter);
 			const memberData = JSON.stringify({ role, instanceId });
 
-			try {
-				await ensureSubscriber(platform);
-			} catch (err) {
-				b?.failure(err);
-				throw err;
-			}
-
 			const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
-			guardBreaker(b);
-			let result;
-			try {
-				result = await evalCached(redis,
+			const result = await withBreaker(b, async () => {
+				await ensureSubscriber(platform);
+				return evalCached(redis,
 					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
 					effectiveMax, memberId, memberData, memberTtlMs
 				);
-				b?.success();
-			} catch (err) {
-				b?.failure(err);
-				throw err;
-			}
+			});
 			if (result[0] === -1) {
 				isClosed = true;
 				return false;
@@ -1132,7 +1120,7 @@ export function createGroup(client, name, options = {}) {
 		},
 
 		async close(platform) {
-			guardBreaker(b);
+			const release = guardBreaker(b);
 			try {
 				if (options.closedRetentionMs !== undefined) {
 					await evalCached(redis, CLOSE_DISPOSABLE_SCRIPT, 3, closedKey, membersKey, expKey, options.closedRetentionMs);
@@ -1152,9 +1140,9 @@ export function createGroup(client, name, options = {}) {
 
 				if (options.closedRetentionMs === undefined) await redis.del(membersKey, expKey);
 				pendingRemovals.clear();
-				b?.success();
+				admittedBreaker(b, release)?.success();
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, release)?.failure(err);
 				throw err;
 			}
 

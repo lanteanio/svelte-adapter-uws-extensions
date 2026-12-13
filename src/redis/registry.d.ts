@@ -86,6 +86,7 @@ export interface RegistryOptions {
 	 */
 	maxEnvelopeBytes?: number;
 
+	/** Gates registration, lookups, routing and erasure. Disconnect cleanup and replies bypass the breaker. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

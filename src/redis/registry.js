@@ -47,7 +47,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { withBreaker } from '../shared/breaker.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import {
@@ -582,7 +582,8 @@ export function createConnectionRegistry(client, options) {
 		const command = localRefresh.get(userId);
 		if (destroyed || command === undefined) return;
 		// A refused restore is retried by the next heartbeat.
-		if (!tryGuardBreaker()) return;
+		const release = tryGuardBreaker();
+		if (!release) return;
 		applyOpenEvent(userId, instanceId, parseAttrsField(command[6]));
 		const lease = { owner: instanceId, expiresAt: Infinity };
 		remoteIndex.set(userId, lease);
@@ -593,17 +594,17 @@ export function createConnectionRegistry(client, options) {
 		try {
 			pending = /** @type {Promise<any>} */ (redis[command[0]](...command.slice(1), '1'));
 		} catch (err) {
-			breaker?.failure(err);
+			admittedBreaker(breaker, release)?.failure(err);
 			withdraw();
 			return;
 		}
 		pending.then(
 			(result) => {
-				breaker?.success();
+				admittedBreaker(breaker, release)?.success();
 				if (result === 0) withdraw();
 				else if (!localUsers.has(userId)) dropOwnRow(userId);
 			},
-			(err) => { breaker?.failure(err); withdraw(); }
+			(err) => { admittedBreaker(breaker, release)?.failure(err); withdraw(); }
 		);
 	}
 
@@ -740,7 +741,7 @@ export function createConnectionRegistry(client, options) {
 		]);
 		// Apply the fields and expiry in one MULTI/EXEC so readers cannot
 		// observe a new registration before its TTL is set.
-		try {
+		await withBreaker(breaker, async () => {
 			const tx = redis.multi();
 			if (rawAttrs) {
 				tx.hset(
@@ -766,11 +767,7 @@ export function createConnectionRegistry(client, options) {
 				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: transaction aborted')
 				: firstCommandError(results);
 			if (txErr) throw txErr;
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
-			throw err;
-		}
+		});
 	}
 
 	function parseAttrsField(raw) {
@@ -796,22 +793,12 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function publishEvent(envelope, userId) {
-		// Encoded outside the try so an over-cap envelope is not reported to
-		// the breaker as a Redis fault. Index events are genuinely
-		// best-effort - callers do not await an outcome - so this one is
-		// dropped rather than thrown, but it must not open the circuit and
-		// take the heartbeat down with it.
-		let raw;
+		// Close events and ownership cleanup are the last chance to withdraw
+		// a route. Send them even with an open breaker, without a verdict.
 		try {
-			raw = encodeEnvelope(envelope);
-		} catch {
-			return;
-		}
-		try {
+			const raw = encodeEnvelope(envelope);
 			await evalCached(redis, ANNOUNCE_EVENT, 1, userKey(userId), eventsChannel, raw);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			// Best-effort: a missed event leaves the cluster's index slightly
 			// stale until the next refresh / reconnect. The Redis hash stays
 			// authoritative.
@@ -822,9 +809,7 @@ export function createConnectionRegistry(client, options) {
 		const key = userKey(userId);
 		try {
 			await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			// Best-effort; sliding TTL backstops a missed delete.
 		}
 	}
@@ -839,7 +824,7 @@ export function createConnectionRegistry(client, options) {
 	 */
 	async function setSessionEntry(sessionId) {
 		const key = sessionKey(sessionId);
-		try {
+		await withBreaker(breaker, async () => {
 			const tx = redis.multi();
 			tx.hset(key, 'instanceId', instanceId, 'ts', cachedNow());
 			tx.expire(key, ttl);
@@ -848,22 +833,15 @@ export function createConnectionRegistry(client, options) {
 				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: session transaction aborted')
 				: firstCommandError(results);
 			if (txErr) throw txErr;
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
-			throw err;
-		}
+		});
 	}
 
 	async function lookupSession(sessionId) {
-		if (!tryGuardBreaker()) return null;
 		try {
-			const result = await redis.hgetall(sessionKey(sessionId));
-			breaker?.success();
+			const result = await withBreaker(breaker, () => redis.hgetall(sessionKey(sessionId)));
 			if (!result || !result.instanceId) return null;
 			return { instanceId: result.instanceId, ts: Number(result.ts) || 0 };
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			return null;
 		}
 	}
@@ -872,9 +850,7 @@ export function createConnectionRegistry(client, options) {
 		const key = sessionKey(sessionId);
 		try {
 			await evalCached(redis, COMPARE_AND_DELETE, 1, key, instanceId);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			// Best-effort; sliding TTL backstops a missed delete.
 		}
 	}
@@ -971,11 +947,9 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	async function lookupUser(userId) {
-		if (!tryGuardBreaker()) return null;
 		const observed = userIdAttrs.get(userId);
 		try {
-			const result = await redis.hgetall(userKey(userId));
-			breaker?.success();
+			const result = await withBreaker(breaker, () => redis.hgetall(userKey(userId)));
 			if (!result || !result.instanceId) {
 				if (!localUsers.has(userId) && userIdAttrs.get(userId) === observed) {
 					indexChecks.delete(userId);
@@ -989,8 +963,7 @@ export function createConnectionRegistry(client, options) {
 				ts: Number(result.ts) || 0,
 				attrs: parseAttrsField(result.attrs)
 			};
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			return null;
 		}
 	}
@@ -1137,20 +1110,12 @@ export function createConnectionRegistry(client, options) {
 		}
 		if (due.length === 0) return null;
 		indexRefresh = (async () => {
-			let release = null;
-			let settled = false;
 			let retryDue = false;
 			try {
 				if (destroyed) { bootstrapped = false; return; }
-				release = tryGuardBreaker();
-				if (!release) { retryDue = true; bootstrapped = false; return; }
 				for (let offset = 0; offset < due.length && !destroyed; offset += 100) {
 					const batch = due.slice(offset, offset + 100);
-					const results = await execMultiSlot(redis, batch.map(([userId]) => ['hgetall', userKey(userId)]));
-					const error = firstCommandError(results);
-					settled = true;
-					if (error) { breaker?.failure(error); bootstrapped = false; }
-					else breaker?.success();
+					const results = await readRows(() => execMultiSlot(redis, batch.map(([userId]) => ['hgetall', userKey(userId)])));
 					for (let i = 0; i < batch.length; i++) {
 						const [userId, record] = batch[i];
 						if (destroyed || indexChecks.get(userId) !== record) continue;
@@ -1169,13 +1134,10 @@ export function createConnectionRegistry(client, options) {
 						}
 					}
 				}
-			} catch (err) {
-				settled = true;
+			} catch {
 				retryDue = true;
-				breaker?.failure(err);
 				bootstrapped = false;
 			} finally {
-				if (release && !settled) release();
 				for (const [userId, record] of due) {
 					if (indexChecks.get(userId) === record) indexChecks.delete(userId);
 				}
@@ -1187,24 +1149,34 @@ export function createConnectionRegistry(client, options) {
 		return indexRefresh;
 	}
 
+	// One admission and verdict per batch. A partial failure still returns
+	// the other rows, and schedules a fresh bootstrap for the missing ones.
+	async function readRows(read) {
+		const release = guardBreaker(breaker);
+		try {
+			const results = await read();
+			const error = firstCommandError(results);
+			if (error) {
+				bootstrapped = false;
+				admittedBreaker(breaker, release)?.failure(error);
+			} else admittedBreaker(breaker, release)?.success();
+			return results;
+		} catch (err) {
+			admittedBreaker(breaker, release)?.failure(err);
+			throw err;
+		}
+	}
+
 	async function bootstrapIndex() {
-		const release = tryGuardBreaker();
-		if (!release) { bootstrapped = false; return; }
 		const pattern = userKeyPattern();
 		// Cluster-aware iteration mirrors shared/redis-scan.js. On a Cluster
 		// client, SCAN routes to a randomly-sampled node and the remaining
 		// masters are silently skipped; iterating `nodes('master')` covers
 		// the full keyspace. On standalone the targets array is just [redis].
-		let targets;
-		try {
-			targets = typeof /** @type {any} */ (redis).nodes === 'function'
-				? /** @type {any} */ (redis).nodes('master')
-				: [redis];
-		} catch (err) {
-			release();
-			throw err;
-		}
-		if (targets.length === 0) { bootstrapped = false; release(); return; }
+		const targets = typeof /** @type {any} */ (redis).nodes === 'function'
+			? /** @type {any} */ (redis).nodes('master')
+			: [redis];
+		if (targets.length === 0) { bootstrapped = false; return; }
 		const seen = new Set();
 		for (const node of targets) {
 			await bootstrapFromNode(node, pattern, seen);
@@ -1214,14 +1186,7 @@ export function createConnectionRegistry(client, options) {
 	async function bootstrapFromNode(node, pattern, seen) {
 		let cursor = '0';
 		do {
-			let scanRes;
-			try {
-				scanRes = await node.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-				breaker?.success();
-			} catch (err) {
-				breaker?.failure(err);
-				throw err;
-			}
+			const scanRes = await withBreaker(breaker, () => node.scan(cursor, 'MATCH', pattern, 'COUNT', 100));
 			cursor = scanRes[0];
 			const keys = (scanRes[1] || []).filter((k) => !seen.has(k));
 			if (keys.length === 0) continue;
@@ -1243,19 +1208,15 @@ export function createConnectionRegistry(client, options) {
 				const pipe = node.pipeline();
 				const prefixLength = node.options?.keyPrefix?.length || 0;
 				for (const k of keys) pipe.hgetall(k.slice(prefixLength));
-				results = await pipe.exec();
-				breaker?.success();
+				results = await readRows(() => pipe.exec());
 			} catch (err) {
 				for (const check of checks) {
 					if (check && indexChecks.get(check.userId) === check.record) indexChecks.delete(check.userId);
 				}
-				breaker?.failure(err);
 				throw err;
 			}
 
 			if (destroyed) return;
-			const batchError = firstCommandError(results);
-			if (batchError) { breaker?.failure(batchError); bootstrapped = false; }
 			for (let i = 0; i < keys.length; i++) {
 				const check = checks[i];
 				if (!check || indexChecks.get(check.userId) !== check.record) continue;
@@ -1349,9 +1310,11 @@ export function createConnectionRegistry(client, options) {
 		// A refresh that waited for a busy owner runs only while the breaker is
 		// healthy; a tick probes through its own admission.
 		admit: breaker ? () => breaker.isHealthy : null,
-		onError: (err) => breaker?.failure(err),
 		onComplete(cycle) {
-			if (cycle.total > 0 && cycle.error === null) breaker?.success();
+			if (!cycle.context) return;
+			const admitted = admittedBreaker(breaker, cycle.context);
+			if (cycle.error !== null) admitted?.failure(cycle.error);
+			else if (cycle.total > 0) admitted?.success();
 			// A tick that reached no owner returns the probe it was admitted with.
 			cycle.context?.();
 		}
@@ -1367,7 +1330,7 @@ export function createConnectionRegistry(client, options) {
 		for (const command of localRefresh.values()) commands.push(command);
 		for (const sessionId of appSessionToWs.keys()) commands.push(['expire', sessionKey(sessionId), ttl]);
 		refreshKeys(commands, releaseAdmission);
-	}, error => breaker?.failure(error));
+	});
 
 	function heartbeatTick() {
 		if (destroyed) return;
@@ -1552,10 +1515,10 @@ export function createConnectionRegistry(client, options) {
 			return;
 		}
 		try {
+			// Finish an accepted request even if a different operation opened
+			// the circuit. A reply is never a probe for our own breaker.
 			await redis.publish(pushChannel(replyTo), raw);
-			breaker?.success();
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			// The origin will time out; cluster latency / Redis failure here
 			// is indistinguishable from owner-instance crash from the origin's
 			// view, which is the right behavior.
@@ -1656,10 +1619,8 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			redis.publish(pushChannel(entry.instanceId), raw)
-				.then(() => breaker?.success())
+			withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
 				.catch((err) => {
-					breaker?.failure(err);
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
 					mRequests?.inc({ result: 'error' });
@@ -1758,10 +1719,8 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			redis.publish(pushChannel(entry.instanceId), raw)
-				.then(() => breaker?.success())
+			withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
 				.catch((err) => {
-					breaker?.failure(err);
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
 					mRequests?.inc({ result: 'error' });
@@ -1824,11 +1783,9 @@ export function createConnectionRegistry(client, options) {
 		// caller is told nothing about.
 		const raw = encodeRoute(envelope);
 		try {
-			await redis.publish(pushChannel(entry.instanceId), raw);
-			breaker?.success();
+			await withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
 			mCoalesced?.inc({ result: 'ok' });
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			mCoalesced?.inc({ result: 'error' });
 		}
 	}
@@ -1886,11 +1843,9 @@ export function createConnectionRegistry(client, options) {
 		// contract (see encodeEnvelope), so it belongs to the caller.
 		const raw = encodeRoute(envelope);
 		try {
-			await redis.publish(pushChannel(entry.instanceId), raw);
-			breaker?.success();
+			await withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
 			mSends?.inc({ result: 'ok' });
-		} catch (err) {
-			breaker?.failure(err);
+		} catch {
 			mSends?.inc({ result: 'error' });
 		}
 	}
@@ -2032,13 +1987,11 @@ export function createConnectionRegistry(client, options) {
 			}
 			requireActive();
 			remotePublishes.push(
-				redis.publish(pushChannel(owner), raw)
+				withBreaker(breaker, () => redis.publish(pushChannel(owner), raw))
 					.then(() => {
-						breaker?.success();
 						recipients += userIds.length;
 					})
-					.catch((err) => {
-						breaker?.failure(err);
+					.catch(() => {
 						publishErrored = true;
 					})
 			);
@@ -2065,7 +2018,8 @@ export function createConnectionRegistry(client, options) {
 		let removed = 0;
 		let failure;
 		let residue = false;
-		if (!tryGuardBreaker()) throw incompleteErasure(0, operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure'));
+		const release = tryGuardBreaker();
+		if (!release) throw incompleteErasure(0, operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure'));
 		try {
 			const [row, legacy] = await Promise.allSettled([
 				redis.del(userKey(userId)),
@@ -2075,11 +2029,11 @@ export function createConnectionRegistry(client, options) {
 			else removed = Number(row.value) > 0 ? 1 : 0;
 			if (legacy.status === 'rejected') failure ??= incompleteErasure(removed, legacy.reason);
 			else residue = Number(legacy.value) > 0;
-			if (failure) breaker?.failure(failure.cause);
-			else breaker?.success();
+			if (failure) admittedBreaker(breaker, release)?.failure(failure.cause);
+			else admittedBreaker(breaker, release)?.success();
 		} catch (err) {
 			failure = incompleteErasure(removed, err);
-			breaker?.failure(err);
+			admittedBreaker(breaker, release)?.failure(err);
 		}
 		try { await announceForget(userId); }
 		catch (err) { failure ??= incompleteErasure(removed, err); }

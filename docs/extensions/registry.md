@@ -78,7 +78,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 | `ttlSeconds` | `90` | Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three 30-second intervals. After two missed beats the next refresh is due at expiry, so add headroom for delays. |
 | `heartbeat` | `30000` | TTL refresh interval in ms. Each tick `EXPIRE`s every locally-owned entry. |
 | `requestTimeoutMs` | `5000` | Default timeout for `request(...)` calls. Overridable per call via `options.timeoutMs`. |
-| `breaker` | - | Optional circuit breaker for Redis ops. |
+| `breaker` | - | Gates Redis registration, lookups, routing and erasure. Disconnect cleanup and replies to accepted requests still run without changing the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### API
