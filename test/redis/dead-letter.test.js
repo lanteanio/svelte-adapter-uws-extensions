@@ -735,6 +735,7 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 			await expect(store.purgeUser(null, 'u1')).rejects.toMatchObject({
 				code: 'ERASURE_INCOMPLETE',
 				erasureIncomplete: true,
+				corruptRecordId: '999',
 				removed: 1
 			});
 			expect(await store.count()).toBe(0);

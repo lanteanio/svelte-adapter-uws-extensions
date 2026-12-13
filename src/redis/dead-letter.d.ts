@@ -84,6 +84,8 @@ export interface RedisDeadLetterStore {
 	 * An unreadable record, a throwing extractor or a failed Redis operation
 	 * rejects with `code: 'ERASURE_INCOMPLETE'`, `erasureIncomplete: true` and
 	 * the number of confirmed removals in `removed`. Repair the cause and retry.
+	 * For unreadable records, `corruptRecordId` names the first affected
+	 * numeric queue ID (as a string) when available.
 	 * Throws `TypeError` unless `tenantId` is `null` or 1-64 characters of `[a-zA-Z0-9_.:-]`.
 	 */
 	purgeUser(tenantId: string | null, userId: string): Promise<number>;

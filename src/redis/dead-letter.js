@@ -106,10 +106,11 @@ const PREPARE_BATCH = 100;
 // Maximum record ids dropped per DROP_SCRIPT call during purgeUser.
 const PURGE_DROP_BATCH = 512;
 
-function incompleteDeadLetterErasure(removed, cause) {
+function incompleteDeadLetterErasure(removed, cause, corruptRecordId) {
 	const error = operationError('ERASURE_INCOMPLETE', 'redis dead-letter: purgeUser could not confirm complete erasure');
 	const props = { erasureIncomplete: true, removed };
 	if (cause !== undefined) props.cause = withoutCommandData(cause);
+	if (corruptRecordId !== undefined) props.corruptRecordId = corruptRecordId;
 	return Object.assign(error, props);
 }
 
@@ -874,9 +875,16 @@ export function createDeadLetter(client, options = {}) {
 			const ids = [];
 			let incomplete = false;
 			let firstFailure;
+			let corruptRecordId;
 			for (const id of Object.keys(all)) {
 				const rec = parseRecord(id, all[id]);
-				if (!rec) { incomplete = true; continue; }
+				if (!rec) {
+					// The topic and owner are unreadable. Name only a generated
+					// queue id so the caller can repair it and retry safely.
+					if (/^[1-9]\d{0,18}$/.test(id)) corruptRecordId ??= id;
+					incomplete = true;
+					continue;
+				}
 				// Same tenant rule as the sibling legs of this purge: a record
 				// whose topic is outside the scope belongs to another tenant.
 				if (!topicInTenant(tenantId, rec.topic)) continue;
@@ -900,7 +908,7 @@ export function createDeadLetter(client, options = {}) {
 					if (err?.code === 'CIRCUIT_BROKEN') break;
 				}
 			}
-			if (incomplete) throw incompleteDeadLetterErasure(removed, firstFailure);
+			if (incomplete) throw incompleteDeadLetterErasure(removed, firstFailure, corruptRecordId);
 			return removed;
 		},
 
