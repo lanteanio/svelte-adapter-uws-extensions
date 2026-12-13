@@ -9,6 +9,8 @@ the [public import paths](public-entries.md). For deployment, start with
 
 ## Tutorial
 
+Start with [adapter setup and deployment](setup.md) for an existing app.
+
 [Run the first example](./getting-started.md) with a mock backend, then repeat
 it against a real Redis server.
 

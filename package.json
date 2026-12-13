@@ -4,14 +4,14 @@
 	"publishConfig": {
 		"tag": "next"
 	},
-	"description": "Redis and Postgres extensions for svelte-adapter-uws - distributed pub/sub, replay buffers, presence tracking, rate limiting, groups, and DB change notifications",
+	"description": "Run a SvelteKit WebSocket app on many instances with Redis and PostgreSQL.",
 	"author": "Kevin Radziszewski",
 	"license": "MIT",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/lanteanio/svelte-adapter-uws-extensions.git"
 	},
-	"homepage": "https://github.com/lanteanio/svelte-adapter-uws-extensions#readme",
+	"homepage": "https://svelte-realtime.dev/docs/ecosystem/extensions",
 	"bugs": {
 		"url": "https://github.com/lanteanio/svelte-adapter-uws-extensions/issues"
 	},
@@ -347,6 +347,7 @@
 		"cookie@<0.7.0": "^0.7.0"
 	},
 	"keywords": [
+		"realtime",
 		"svelte",
 		"sveltekit",
 		"uwebsockets",
