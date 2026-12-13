@@ -214,7 +214,7 @@ function ownerName(owners) {
  * after admission to the shared execution budget, immediately before dispatch.
  * Skipped commands have null results and do not count toward cycle.total.
  *
- * `onError` hears the first failure of each cycle when it happens, and
+ * `onError(error, context)` hears the first failure of each cycle when it happens, and
  * `onSettled(commands, results)` each refresh once it answers (`results` is
  * null when the call failed as a whole). `onComplete` receives `{ context,
  * error, failed, total, failedCommand, deferred }` once every refresh the
@@ -230,7 +230,7 @@ function ownerName(owners) {
  *   current?: ((item: any) => boolean) | null,
  *   currentCommand?: ((command: any[]) => boolean) | null,
  *   admit?: (() => boolean) | null,
- *   onError?: ((error: any) => void) | null,
+ *   onError?: ((error: any, context: any) => void) | null,
  *   onSettled?: ((commands: Array<[string, ...any]>, results: Array<[Error | null, any] | null> | null) => void) | null,
  *   onComplete?: ((cycle: { context: any, error: any, failed: number, total: number, failedCommand: any[] | null, deferred: number }) => void) | null
  * }} options
@@ -258,7 +258,7 @@ export function coalescedByOwner(redis, {
 		if (cycle.error !== null) return;
 		cycle.error = error;
 		cycle.failedCommand = command;
-		notify(onError, error);
+		notify(onError, error, cycle.context);
 	}
 	function settled(cycle, list, results) {
 		cycle.total += list.length;

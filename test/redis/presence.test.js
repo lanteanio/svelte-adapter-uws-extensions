@@ -1717,6 +1717,37 @@ describe('redis presence', () => {
 	});
 
 	describe('breaker integration (more)', () => {
+		it.each([
+			['join', 'success'], ['join', 'failure'], ['sync', 'success'], ['sync', 'failure']
+		])('a late %s %s leaves a newer probe alone', async (method, outcome) => {
+			vi.useFakeTimers();
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+			const local = createPresence(client, { key: 'id', breaker });
+			const original = client.redis.hgetall;
+			let release;
+			client.redis.hgetall = async (...args) => {
+				breaker.failure(new Error('another store failed'));
+				vi.advanceTimersByTime(100);
+				release = breaker.guard();
+				if (outcome === 'failure') throw new Error('late roster failure');
+				return original.apply(client.redis, args);
+			};
+			try {
+				const result = local[method](mockWs({ id: 'alice' }), 'room', platform);
+				if (outcome === 'failure') await expect(result).rejects.toThrow('late roster failure');
+				else await result;
+				expect(release).toBeTypeOf('function');
+				expect(breaker.state).toBe('probing');
+				expect(() => breaker.guard()).toThrow(CircuitBrokenError);
+			} finally {
+				client.redis.hgetall = original;
+				release?.();
+				local.destroy();
+				breaker.destroy();
+				vi.useRealTimers();
+			}
+		});
+
 		it('leave suppresses cross-instance broadcast when breaker is broken', async () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 			const local = createPresence(client, { key: 'id', breaker });

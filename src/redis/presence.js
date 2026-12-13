@@ -68,7 +68,7 @@ import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner, u
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_PRESENCE_RECENT_ERASURES } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
@@ -436,15 +436,19 @@ export function createPresence(client, options = {}) {
 		// A refresh that waited for a busy owner runs only while the breaker is
 		// healthy, as a tick does.
 		admit: b ? () => b.isHealthy : null,
-		onError: error => b?.failure(error),
+		onError: (error, context) => admittedBreaker(b, context.release)?.failure(error),
 		onComplete(cycle) {
-			if (cycle.total > 0 && cycle.error === null) b?.success();
+			if (cycle.total > 0 && cycle.error === null) admittedBreaker(b, cycle.context.release)?.success();
 			// A tick that reached no owner returns the probe it was admitted with.
 			cycle.context.release();
 			reportHeartbeatLatency(cycle.context.tickStart);
 		}
 	});
+	// Ticks run serially. Only attribute a synchronous tick error after it
+	// acquired a probe. Pipeline callbacks use their own cycle's admission.
+	let tickAdmission;
 	const heartbeatTick = coalescedWork(() => {
+		tickAdmission = null;
 		const tickStart = monotonicNow();
 		for (const [id, receipt] of erasures) {
 			if (receipt.until > tickStart) break;
@@ -528,6 +532,7 @@ export function createPresence(client, options = {}) {
 			reportHeartbeatLatency(tickStart);
 			return;
 		}
+		tickAdmission = release;
 		// HPEXPIRE refresh per locally-owned (topic, userKey). We do NOT
 		// re-HSET the data here: HSET on an existing field clears its TTL
 		// (Redis 7.4+ semantics) so an HSET-then-HPEXPIRE pair would be
@@ -602,7 +607,9 @@ export function createPresence(client, options = {}) {
 				attributes: { failed: publishFailed, topics: published }
 			});
 		}
-	}, error => b?.failure(error));
+	}, error => {
+		if (tickAdmission) admittedBreaker(b, tickAdmission)?.failure(error);
+	});
 	// Started on the first join or sync, as the in-memory plugin does, so a
 	// tracker constructed at module load and never used runs no timer.
 	let heartbeatTimer = null;
@@ -710,7 +717,7 @@ export function createPresence(client, options = {}) {
 		heldOrder.clear();
 	}
 
-	function evictHeldForSlot(admitted = false, reuse) {
+	function evictHeldForSlot(admitted = null, reuse) {
 		for (;;) {
 			let unheld = 0;
 			let oldest = undefined;
@@ -788,7 +795,7 @@ export function createPresence(client, options = {}) {
 	 * exactly as its last connection would have.
 	 * @param {{ topic: string, key: string, data: Record<string, any>, platform: any, owner: string }} record
 	 */
-	async function expireHeld(record, immediate = false, admitted = false) {
+	async function expireHeld(record, immediate = false, admitted = null) {
 		const { topic, key, data, platform, owner } = record;
 		if (heldMembers.get(topic)?.get(key) !== record) return;
 		releaseHeld(topic, key);
@@ -813,7 +820,7 @@ export function createPresence(client, options = {}) {
 						...leaseKeys(topic, key), owner, key, eventChannel(topic), envelope
 					);
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, admitted || release)?.failure(err);
 				}
 			}
 		}
@@ -821,9 +828,9 @@ export function createPresence(client, options = {}) {
 		let userGone = -1;
 		try {
 			userGone = await leaving;
-			if (!admitted) b?.success();
+			if (!admitted) admittedBreaker(b, release)?.success();
 		} catch (err) {
-			b?.failure(err);
+			admittedBreaker(b, admitted || release)?.failure(err);
 		}
 		if (userGone === 1) {
 			mLeaves?.inc({ topic: mt(topic) });
@@ -1085,7 +1092,7 @@ export function createPresence(client, options = {}) {
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
 
-	async function leaveTopic(ws, platform, topic, admitted = false) {
+	async function leaveTopic(ws, platform, topic, admitted = null) {
 		const connTopics = wsTopics.get(ws);
 		// Peel one role at a time: a participant leave removes ONLY the participant
 		// role (a co-resident sync-observer of the same topic survives, so its
@@ -1143,7 +1150,7 @@ export function createPresence(client, options = {}) {
 							try {
 								leaving = evalCached(redis, ...command);
 							} catch (err) {
-								b?.failure(err);
+								admittedBreaker(b, admitted || release)?.failure(err);
 							}
 						}
 					}
@@ -1151,9 +1158,9 @@ export function createPresence(client, options = {}) {
 					if (leaving) {
 						try {
 							userGone = await leaving;
-							if (!admitted) b?.success();
+							if (!admitted) admittedBreaker(b, release)?.success();
 						} catch (err) {
-							b?.failure(err);
+							admittedBreaker(b, admitted || release)?.failure(err);
 						}
 					}
 					if (released) await released;
@@ -1346,12 +1353,12 @@ export function createPresence(client, options = {}) {
 		}
 
 		let leaving = null;
+		let admitted;
 		if (commands.length > 0) {
-			let admitted = true;
-			try { guardBreaker(b); } catch { admitted = false; }
+			try { admitted = guardBreaker(b); } catch { /* breaker open */ }
 			if (admitted) {
 				try { leaving = execMultiSlotNow(redis, commands); }
-				catch (err) { b?.failure(err); }
+				catch (err) { admittedBreaker(b, admitted)?.failure(err); }
 			}
 		}
 		if (activeHolds.length > 0 && leaving) {
@@ -1371,10 +1378,10 @@ export function createPresence(client, options = {}) {
 			try {
 				results = await leaving;
 				const error = firstCommandError(results);
-				if (error) b?.failure(error);
-				else b?.success();
+				if (error) admittedBreaker(b, admitted)?.failure(error);
+				else admittedBreaker(b, admitted)?.success();
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, admitted)?.failure(err);
 			}
 		}
 		if (unsubPromises.length > 0) await Promise.all(unsubPromises);
@@ -1521,7 +1528,7 @@ export function createPresence(client, options = {}) {
 			if (denial) return denial;
 		}
 		if (observerMemberships + pendingSyncs >= MAX_PRESENCE_SYNC_OBSERVERS) return 'RATE_LIMITED';
-		guardBreaker(b);
+		const admission = guardBreaker(b);
 		pendingSyncs++;
 		pendingObservers.set(topic, (pendingObservers.get(topic) || 0) + 1);
 		let pending = true;
@@ -1539,10 +1546,10 @@ export function createPresence(client, options = {}) {
 			await subscribeToTopic(topic, platform);
 			const { entries, shared } = await beginRoster(topic, reader);
 			state = rosterState(entries, shared, endRoster(topic, reader));
-			b?.success();
+			admittedBreaker(b, admission)?.success();
 		} catch (err) {
 			endRoster(topic, reader);
-			b?.failure(err);
+			admittedBreaker(b, admission)?.failure(err);
 			// Nothing else may hold the channel this sync opened.
 			settlePending();
 			if (!channelHeld(topic)) await unsubscribeFromTopic(topic);
@@ -1640,13 +1647,13 @@ export function createPresence(client, options = {}) {
 			const cancelAdmission = guardBreaker(b);
 			if (!connTopics) {
 				const reuse = localCounts.get(topic)?.has(key) ? undefined : heldMembers.get(topic)?.get(key);
-				evictHeldForSlot(true, reuse);
+				evictHeldForSlot(cancelAdmission, reuse);
 				if (wsTopics.size >= maxConnections) {
 					const oldest = wsTopics.keys().next().value;
 					// Each leave releases the local reservation and queues its Redis
 					// write synchronously. An independent observer role is preserved.
 					for (const oldTopic of [...wsTopics.get(oldest).keys()]) {
-						void leaveTopic(oldest, platform, oldTopic, true).catch(() => {});
+						void leaveTopic(oldest, platform, oldTopic, cancelAdmission).catch(() => {});
 					}
 				}
 			}
@@ -1693,7 +1700,7 @@ export function createPresence(client, options = {}) {
 				// as any other startup-time misconfiguration.
 				await ensureRedis74();
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, cancelAdmission)?.failure(err);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 				throw err;
 			}
@@ -1701,7 +1708,7 @@ export function createPresence(client, options = {}) {
 			try {
 				await subscribeToTopic(topic, platform);
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, cancelAdmission)?.failure(err);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 				throw err;
 			}
@@ -1753,7 +1760,7 @@ export function createPresence(client, options = {}) {
 						identityChanged = !previous || !deepEqual(previous.data, data);
 					}
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, cancelAdmission)?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 					throw err;
 				}
@@ -1788,7 +1795,7 @@ export function createPresence(client, options = {}) {
 						identityChanged = !previous || !deepEqual(previous.data, data);
 					}
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, cancelAdmission)?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 					throw err;
 				}
@@ -1798,7 +1805,7 @@ export function createPresence(client, options = {}) {
 			try {
 				({ entries, shared } = await beginRoster(topic, reservation));
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, cancelAdmission)?.failure(err);
 				await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 				throw err;
 			}
@@ -1847,7 +1854,7 @@ export function createPresence(client, options = {}) {
 					if (updated) entries.set(key, updated);
 					else entries.delete(key);
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, cancelAdmission)?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 					throw err;
 				}
@@ -1878,7 +1885,7 @@ export function createPresence(client, options = {}) {
 					const resumed = await evalCached(redis, RESUME_MEMBERSHIP_SCRIPT, 4, ...leaseKeys(topic, key), owner, key, priorOwner);
 					if (resumed !== 1) throw new Error('presence join expired before resuming the membership');
 				} catch (err) {
-					b?.failure(err);
+					admittedBreaker(b, cancelAdmission)?.failure(err);
 					await undoJoin(ws, topic, key, reservation, joinWrite, platform);
 					throw err;
 				}
@@ -1894,7 +1901,7 @@ export function createPresence(client, options = {}) {
 					throwWsClosed(topic, cancelAdmission);
 				}
 			}
-			b?.success();
+			admittedBreaker(b, cancelAdmission)?.success();
 
 			// Commit localData and activeTopics now that the join is
 			// fully committed. The heartbeat reads from these, so they
@@ -2091,7 +2098,7 @@ export function createPresence(client, options = {}) {
 								UPDATE_SCRIPT, keys.length, ...keys,
 								key, encoded, ts, presenceTtlMs, preserveLease, ...(clock ? [clock.incarnation] : [])
 							);
-							b?.success();
+							admittedBreaker(b, release)?.success();
 							if (result === -1) return;
 							if (clock && result > 0) {
 								revision = result;
@@ -2105,7 +2112,7 @@ export function createPresence(client, options = {}) {
 								}
 							}
 						} catch (err) {
-							b?.failure(err);
+							admittedBreaker(b, release)?.failure(err);
 						}
 					}
 				}
