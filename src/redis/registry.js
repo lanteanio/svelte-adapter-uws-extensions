@@ -115,6 +115,17 @@ if ARGV[8] == '1' then announce() end
 return renewed
 `;
 
+// App-session registrations have no transport id or attribute announcement.
+// Restore a missing row, but never extend the lease of a different owner.
+const REFRESH_APP_SESSION = `
+local current = redis.call('hget', KEYS[1], 'instanceId')
+if current and current ~= ARGV[1] then return 0 end
+if not current then
+  redis.call('hset', KEYS[1], 'instanceId', ARGV[1], 'ts', ARGV[2])
+end
+return redis.call('expire', KEYS[1], ARGV[3])
+`;
+
 // Publish a registry event through the node that owns the user's row. A
 // keyless PUBLISH on Redis Cluster goes to any node, and messages from two
 // nodes reach a subscriber in no fixed order, so an open and the close
@@ -422,13 +433,14 @@ export function createConnectionRegistry(client, options) {
 	const localRefresh = new Map();
 
 	/**
-	 * Local app-session -> ws map (only populated when `sessionIdentify` is set).
+	 * Local app-session -> socket and refresh command. Only populated
+	 * when `sessionIdentify` is set.
 	 * Source of truth for the self-targeting short-circuit and the inbound
-	 * `request-session` resolution; the heartbeat refreshes each entry's `regsess:`
-	 * TTL. Kept separate from `sessionToWs` (which is keyed by the adapter's
+	 * `request-session` resolution. The heartbeat restores missing rows and
+	 * refreshes their TTL. Kept separate from `sessionToWs` (which is keyed by the adapter's
 	 * transport session id and stays strictly userId-driven) so the userId path's
 	 * `localUsers.size === sessionToWs.size` invariant is untouched.
-	 * @type {Map<string, any>}
+	 * @type {Map<string, {ws: any, refresh: any[]}>}
 	 */
 	const appSessionToWs = new Map();
 
@@ -822,11 +834,11 @@ export function createConnectionRegistry(client, options) {
 	 * Most-recent-open-wins: a session that resumes on a new socket (anywhere in
 	 * the cluster) overwrites the owner field, exactly like the userId entry.
 	 */
-	async function setSessionEntry(sessionId) {
+	async function setSessionEntry(sessionId, now) {
 		const key = sessionKey(sessionId);
 		await withBreaker(breaker, async () => {
 			const tx = redis.multi();
-			tx.hset(key, 'instanceId', instanceId, 'ts', cachedNow());
+			tx.hset(key, 'instanceId', instanceId, 'ts', now);
 			tx.expire(key, ttl);
 			const results = await tx.exec();
 			const txErr = !Array.isArray(results) || results.length === 0
@@ -865,12 +877,14 @@ export function createConnectionRegistry(client, options) {
 		}
 		// Last-write-wins resume: a session reconnecting (same id, new socket) flips
 		// the local entry to the live ws, mirroring the userId multi-device rule.
-		appSessionToWs.set(sessionId, ws);
+		const now = cachedNow();
+		const refresh = [evalCachedName(redis, REFRESH_APP_SESSION), 1, sessionKey(sessionId), instanceId, now, ttl];
+		appSessionToWs.set(sessionId, { ws, refresh });
 		try {
-			await setSessionEntry(sessionId);
+			await setSessionEntry(sessionId, now);
 		} catch {
 			// Best-effort: the local map is populated so the session is reachable
-			// from this instance until the heartbeat retries the TTL write.
+			// from this instance until the heartbeat restores the row.
 		}
 	}
 
@@ -884,7 +898,7 @@ export function createConnectionRegistry(client, options) {
 	 * @returns {Promise<void>[]}
 	 */
 	function releaseAppSession(sessionId, ws, writes) {
-		if (appSessionToWs.get(sessionId) === ws) {
+		if (appSessionToWs.get(sessionId)?.ws === ws) {
 			appSessionToWs.delete(sessionId);
 			writes.push(deleteSessionIfOurs(sessionId));
 		}
@@ -1296,12 +1310,12 @@ export function createConnectionRegistry(client, options) {
 	// this instance before it runs.
 	const userKeyPrefix = client.key(keyPrefix + usersNs);
 	const sessionKeyPrefix = client.key(keyPrefix + 'regsess:');
-	function refreshKey(command) { return command[0] === 'expire' ? command[1] : command[2]; }
+	function refreshKey(command) { return command[2]; }
 	function currentRefresh(command) {
 		if (destroyed) return false;
 		const key = refreshKey(command);
-		if (command[0] !== 'expire') return localRefresh.get(key.slice(userKeyPrefix.length)) === command;
-		return key.startsWith(sessionKeyPrefix) && appSessionToWs.has(key.slice(sessionKeyPrefix.length));
+		if (key.startsWith(sessionKeyPrefix)) return appSessionToWs.get(key.slice(sessionKeyPrefix.length))?.refresh === command;
+		return localRefresh.get(key.slice(userKeyPrefix.length)) === command;
 	}
 	const refreshKeys = coalescedByOwner(redis, {
 		key: refreshKey,
@@ -1328,7 +1342,7 @@ export function createConnectionRegistry(client, options) {
 		// bounded pipelines, one refresh at a time per Redis owner.
 		const commands = [];
 		for (const command of localRefresh.values()) commands.push(command);
-		for (const sessionId of appSessionToWs.keys()) commands.push(['expire', sessionKey(sessionId), ttl]);
+		for (const binding of appSessionToWs.values()) commands.push(binding.refresh);
 		refreshKeys(commands, releaseAdmission);
 	});
 
@@ -1457,7 +1471,7 @@ export function createConnectionRegistry(client, options) {
 			return;
 		}
 		const timeoutMs = inboundTimeoutMs(env.timeoutMs);
-		const ws = appSessionToWs.get(sessionId);
+		const ws = appSessionToWs.get(sessionId)?.ws;
 		if (!ws || !activePlatform) {
 			await sendReplyEnvelope(replyTo, ref, undefined, 'offline');
 			return;
@@ -1664,7 +1678,7 @@ export function createConnectionRegistry(client, options) {
 
 		// Self-targeting: the session migrated onto this instance; resolve locally.
 		if (entry.instanceId === instanceId) {
-			const ws = appSessionToWs.get(target);
+			const ws = appSessionToWs.get(target)?.ws;
 			if (!ws || !activePlatform) {
 				mRequests?.inc({ result: 'offline' });
 				throw operationError('REGISTRY_TARGET_OFFLINE', extensionsError(EXTENSIONS_ERROR_IDS.REGISTRY_SESSION_OFFLINE));

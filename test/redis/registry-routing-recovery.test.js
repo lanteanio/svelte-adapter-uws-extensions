@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
 import { createConnectionRegistry } from '../../src/redis/registry.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { execMultiSlot } from '../../src/shared/cluster.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -84,6 +85,26 @@ it('repairs a failed initial registration without requiring another open', async
 	await reach(a, pa, wa);
 });
 
+it.each([true, false])('restores a refused app-session registration after breaker recovery, anonymous=%s', async anonymous => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	const owner = registry({ breaker, sessionIdentify: () => 'app' }), peer = registry();
+	const ws = anonymous ? mockWs({}) : socket('first'), platform = mockPlatform();
+	try {
+		breaker.failure();
+		await owner.hooks.open(ws, { platform });
+		await tick();
+		expect(await peer.lookupSession('app')).toBeNull();
+		breaker.reset();
+		await tick();
+		expect(await peer.lookupSession('app')).toMatchObject({ instanceId: owner.instanceId });
+		await peer.requestSession('app', 'read');
+		expect(platform.requested.at(-1)?.ws).toBe(ws);
+		await owner.hooks.close(ws);
+		await tick();
+		expect(await peer.lookupSession('app')).toBeNull();
+	} finally { breaker.destroy(); }
+});
+
 it('does not overwrite or extend the TTL of a newer remote owner during heartbeat', async () => {
 	const a = registry(), b = registry(), wa = socket('a'), wb = socket('b');
 	await a.hooks.open(wa, { platform: mockPlatform() });
@@ -123,7 +144,7 @@ it('retries a failed restoration on the next heartbeat', async () => {
 
 for (const action of ['close', 'purge', 'replace', 'destroy']) {
 	it(`a heartbeat waiting for the shared Redis budget cannot restore a stale socket after ${action}`, async () => {
-		const a = registry(), wa = socket('a'), pa = mockPlatform();
+		const a = registry({ sessionIdentify: () => 'app' }), wa = socket('a'), pa = mockPlatform();
 		await a.hooks.open(wa, { platform: pa });
 		const pipeline = client.redis.pipeline.bind(client.redis);
 		const releases = [];
@@ -142,14 +163,17 @@ for (const action of ['close', 'purge', 'replace', 'destroy']) {
 		else if (action === 'purge') await a.purgeUser(null, 'user');
 		else if (action === 'destroy') { await a.destroy(); await client.redis.del(client.key('conns:user')); }
 		else { await a.hooks.open(socket('latest'), { platform: pa }); await client.redis.del(client.key('conns:user')); }
+		if (action !== 'purge') await client.redis.del(client.key('regsess:app'));
 		client.redis.pipeline = pipeline;
 		await Promise.all(releases.map(release => release()));
 		await Promise.all(busy);
 		await flush();
 		expect(await a.lookup('user')).toBeNull();
+		if (action !== 'purge') expect(await a.lookupSession('app')).toBeNull();
 		if (action === 'replace') {
 			await tick();
 			expect(await a.lookup('user')).toMatchObject({ sessionId: 'latest' });
+			expect(await a.lookupSession('app')).toMatchObject({ instanceId: a.instanceId });
 		}
 	});
 }

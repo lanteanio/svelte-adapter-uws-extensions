@@ -62,6 +62,28 @@ it('lets a newer remote owner expire instead of renewing it, then recovers the s
 	await restored(peer, 'a');
 	await reached(peer, pa, wa);
 });
+it('leaves a newer app-session owner untouched and recovers anonymous routing after it expires', async () => {
+	const opts = { sessionIdentify: () => 'app' };
+	const a = registry(opts), b = registry(opts), peer = registry(), first = mockWs({}), platform = mockPlatform();
+	await a.hooks.open(first, { platform });
+	await b.hooks.open(mockWs({}), { platform: mockPlatform() });
+	await peer.hooks.open(mockWs({}), { platform: mockPlatform() });
+	const key = client.key('regsess:app');
+	expect(await peer.lookupSession('app')).toMatchObject({ instanceId: b.instanceId });
+	await client.redis.pexpire(key, 500);
+	intervals[0].cb();
+	await waitRedisMs(client, 750);
+	expect(await peer.lookupSession('app')).toBeNull();
+	intervals[0].cb();
+	await expect.poll(async () => (await peer.lookupSession('app'))?.instanceId).toBe(a.instanceId);
+	expect(await client.redis.ttl(key)).toBeGreaterThan(0);
+	await peer.requestSession('app', 'read');
+	expect(platform.requested.at(-1)?.ws).toBe(first);
+	await a.hooks.close(first);
+	intervals[0].cb();
+	expect(await peer.lookupSession('app')).toBeNull();
+});
+
 it('preserves a foreign owner that arrives immediately before the repair reaches Redis', async () => {
 	const a = registry(), b = registry(), wa = socket('a'), wb = socket('b'), pb = mockPlatform();
 	await a.hooks.open(wa, { platform: mockPlatform() });
