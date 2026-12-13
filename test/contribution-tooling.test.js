@@ -39,13 +39,14 @@ it('a missing Docker executable fails the default smoke without claiming real co
 	const env = { ...process.env, PATH: '', Path: '' };
 	delete env.SMOKE_REDIS_URL;
 	const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/smoke.js', import.meta.url))], {
-		encoding: 'utf8', timeout: 10_000, env
+		encoding: 'utf8', timeout: 30_000, windowsHide: true, env
 	});
+	expect(result.error).toBeUndefined();
 	expect(result.status).toBe(1);
 	expect(result.stdout).toContain('PASS mock Redis');
 	expect(result.stdout).not.toContain('PASS real Redis');
 	expect(result.stderr).toContain('docker info failed');
-});
+}, 35_000);
 
 it('runs a linked CLI and propagates its failure even on the older Node entry check', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'extensions-entry-'));

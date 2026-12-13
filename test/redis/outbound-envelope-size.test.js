@@ -4,6 +4,7 @@ import { mockPlatform } from '../../src/testing/mock-platform.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
 const factories = [
@@ -87,22 +88,31 @@ it('rejects oversized topic requests before serving local subscribers', async ()
 	}
 });
 
-it('reports oversized topic replies without publishing them and re-arms after a valid reply', async () => {
+it('reports oversized topic replies without publishing them and re-arms after a valid reply', async ({ onTestFinished }) => {
+	vi.useFakeTimers();
+	setRuntimeEnv({ clock: { monotonic: () => performance.now() } });
+	onTestFinished(() => { resetRuntimeEnv(); vi.useRealTimers(); });
 	const client = mockRedisClient();
-	const requester = createTopicBroadcast(client, { maxEnvelopeBytes: 320, requestTimeoutMs: 15 });
+	const requestTimeoutMs = 15;
+	const requester = createTopicBroadcast(client, { maxEnvelopeBytes: 320, requestTimeoutMs });
 	const responder = createTopicBroadcast(client, { maxEnvelopeBytes: 320 });
 	let data = String.fromCharCode(0x20ac).repeat(120);
 	responder.onRequest(async () => [{ ok: true, reply: data }]);
 	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	async function request() {
+		const replies = requester.broadcast('chat', 'msg', null);
+		await vi.advanceTimersByTimeAsync(requestTimeoutMs);
+		return replies;
+	}
 	try {
-		await requester.broadcast('chat', 'msg', null);
-		await requester.broadcast('chat', 'msg', null);
+		expect(await request()).toEqual([]);
+		expect(await request()).toEqual([]);
 		expect(warn).toHaveBeenCalledOnce();
 		expect(warn.mock.calls[0][0]).toContain('event=redis.topic-broadcast.envelope.oversized');
 		data = 'ok';
-		expect(await requester.broadcast('chat', 'msg', null)).toEqual([{ ok: true, reply: 'ok' }]);
+		expect(await request()).toEqual([{ ok: true, reply: 'ok' }]);
 		data = String.fromCharCode(0x20ac).repeat(120);
-		await requester.broadcast('chat', 'msg', null);
+		expect(await request()).toEqual([]);
 		expect(warn).toHaveBeenCalledTimes(2);
 	} finally {
 		await requester.destroy();

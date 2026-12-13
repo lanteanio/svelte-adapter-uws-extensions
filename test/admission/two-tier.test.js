@@ -44,6 +44,29 @@ function makePressureRef(initial) {
 	};
 }
 
+// Keep the admitted handshakes in flight until every surplus request has
+// received its response. A slow event loop cannot free a slot mid-burst.
+function handshakeBurst(limit) {
+	const gate = Promise.withResolvers();
+	return {
+		async upgrade() {
+			await gate.promise;
+			return {};
+		},
+		async run(url, count) {
+			const replies = [];
+			const attempts = Array.from({ length: count }, () =>
+				attemptUpgrade(url).then(reply => { replies.push(reply); return reply; }));
+			try {
+				await expect.poll(() => replies.length, { timeout: 10_000 }).toBe(count - limit);
+			} finally {
+				gate.resolve();
+			}
+			return Promise.all(attempts);
+		}
+	};
+}
+
 const NO_PRESSURE = {
 	active: false,
 	reason: 'NONE',
@@ -60,7 +83,7 @@ const MEMORY_PRESSURE = {
 	memoryMB: 1024
 };
 
-describeUWS('two-tier admission (handshake + message)', () => {
+describeUWS('two-tier admission (handshake + message)', { timeout: 30_000 }, () => {
 	afterEach(async () => {
 		await server?.close();
 		server = null;
@@ -72,15 +95,14 @@ describeUWS('two-tier admission (handshake + message)', () => {
 		});
 		const pressure = makePressureRef(NO_PRESSURE);
 		const messageDecisions = [];
+		const maxConcurrent = 2;
+		const handshakes = handshakeBurst(maxConcurrent);
 
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		server = await createTestServer({
-			upgradeAdmission: { maxConcurrent: 2 },
+			upgradeAdmission: { maxConcurrent },
 			handler: {
-				upgrade: async () => {
-					await new Promise((r) => setTimeout(r, 60));
-					return {};
-				},
+				upgrade: handshakes.upgrade,
 				message: (ws, ctx) => {
 					const accepted = ac.shouldAccept('background', pressure.platform);
 					messageDecisions.push(accepted);
@@ -92,15 +114,13 @@ describeUWS('two-tier admission (handshake + message)', () => {
 			}
 		});
 
-		const burst = await Promise.all(
-			Array.from({ length: 12 }, () => attemptUpgrade(server.wsUrl))
-		);
+		const burst = await handshakes.run(server.wsUrl, 12);
 
 		const opened = burst.filter((r) => r.opened);
 		const shed = burst.filter((r) => r.status === 503);
 
-		expect(shed.length).toBeGreaterThanOrEqual(8);
-		expect(opened.length).toBeLessThanOrEqual(4);
+		expect(shed.length).toBe(burst.length - maxConcurrent);
+		expect(opened.length).toBe(maxConcurrent);
 		expect(opened.length + shed.length).toBe(burst.length);
 		expect(messageDecisions).toHaveLength(0);
 
@@ -135,23 +155,20 @@ describeUWS('two-tier admission (handshake + message)', () => {
 			replies.push(JSON.parse(raw.toString()));
 		});
 
-		fresh.ws.send(JSON.stringify({ kind: 'ping', n: 1 }));
-		await new Promise((r) => setTimeout(r, 30));
-		expect(replies.at(-1)).toMatchObject({ accepted: true });
-
-		pressure.set(MEMORY_PRESSURE);
-
-		fresh.ws.send(JSON.stringify({ kind: 'ping', n: 2 }));
-		await new Promise((r) => setTimeout(r, 30));
-		expect(replies.at(-1)).toMatchObject({ accepted: false });
-
-		pressure.set(NO_PRESSURE);
-
-		fresh.ws.send(JSON.stringify({ kind: 'ping', n: 3 }));
-		await new Promise((r) => setTimeout(r, 30));
-		expect(replies.at(-1)).toMatchObject({ accepted: true });
-
-		fresh.ws.close();
+		async function ping(n, accepted) {
+			const echo = JSON.stringify({ kind: 'ping', n });
+			fresh.ws.send(echo);
+			await expect.poll(() => replies.find(reply => reply.echo === echo), { timeout: 5000 }).toMatchObject({ accepted });
+		}
+		try {
+			await ping(1, true);
+			pressure.set(MEMORY_PRESSURE);
+			await ping(2, false);
+			pressure.set(NO_PRESSURE);
+			await ping(3, true);
+		} finally {
+			fresh.ws.close();
+		}
 	});
 
 	it('the two tiers are configured independently; a permissive message rule cannot rescue a handshake-shed connection', async () => {
@@ -160,14 +177,13 @@ describeUWS('two-tier admission (handshake + message)', () => {
 		});
 		const pressure = makePressureRef(NO_PRESSURE);
 
+		const maxConcurrent = 1;
+		const handshakes = handshakeBurst(maxConcurrent);
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		server = await createTestServer({
-			upgradeAdmission: { maxConcurrent: 1 },
+			upgradeAdmission: { maxConcurrent },
 			handler: {
-				upgrade: async () => {
-					await new Promise((r) => setTimeout(r, 80));
-					return {};
-				},
+				upgrade: handshakes.upgrade,
 				message: (ws) => {
 					const accepted = ac.shouldAccept('critical', pressure.platform);
 					ws.send(JSON.stringify({ accepted }));
@@ -175,12 +191,10 @@ describeUWS('two-tier admission (handshake + message)', () => {
 			}
 		});
 
-		const burst = await Promise.all(
-			Array.from({ length: 6 }, () => attemptUpgrade(server.wsUrl))
-		);
+		const burst = await handshakes.run(server.wsUrl, 6);
 
 		const shed = burst.filter((r) => r.status === 503);
-		expect(shed.length).toBeGreaterThan(0);
+		expect(shed.length).toBe(burst.length - maxConcurrent);
 
 		for (const r of shed) {
 			expect(r.opened).toBe(false);
