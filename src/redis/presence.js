@@ -353,7 +353,10 @@ export function createPresence(client, options = {}) {
 		// from its current Redis row. A heartbeat can recover a missed JOIN.
 		if (!receipt.reading && (event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.HEARTBEAT)) {
 			receipt.reading = true;
-			void withBreaker(b, () => redis.hget(topicHashKey(topic), key)).then(raw => {
+			// A lagging read replica can still hold the erased row.
+			void withBreaker(b, () => usesReplicaReads(redis)
+				? evalCached(redis, "return redis.call('HGET', KEYS[1], ARGV[1])", 1, topicHashKey(topic), key)
+				: redis.hget(topicHashKey(topic), key)).then(raw => {
 				if (!raw || erasures.get(id) !== receipt || !channelHeld(topic)) return;
 				const entry = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
 				if (entry) bufferDiff(topic, 'join', key, publicData(entry), subscriberCtx.activePlatform);
@@ -398,9 +401,45 @@ export function createPresence(client, options = {}) {
 	// same class without retaining departed topic labels or work on every tick.
 	const stopOnlineMetric = mTotalOnline ? collectOnlineMetric(mTotalOnline, mt, localCounts) : null;
 
+	// Keep the identity of the membership that sent each renewal. A delayed
+	// miss must not retire a reconnect, even when it reused our instance id.
+	const renewalOwners = new WeakMap();
+	const checkingOwners = new WeakSet();
+	async function verifyMissingOwner(member) {
+		const { topic, key, entry, owner, held } = member;
+		const current = () => !destroyed && (held
+			? heldMembers.get(topic)?.get(key) === held && held.entry === entry && !localCounts.get(topic)?.has(key)
+			: localData.get(topic)?.get(key) === entry && localCounts.get(topic)?.has(key)
+				&& ownerFor(localCounts.get(topic), key) === owner);
+		if (!current() || checkingOwners.has(entry)) return;
+		checkingOwners.add(entry);
+		try {
+			// A disconnected subscriber may have missed an erasure. Recheck
+			// the owner before detaching, and keep a surviving peer visible.
+			// Read both fields together on the primary that owns this topic.
+			const [present, visible] = await withBreaker(b, () => evalCached(redis,
+				"return {redis.call('HEXISTS', KEYS[1], ARGV[1]), redis.call('HEXISTS', KEYS[2], ARGV[2])}",
+				2, held ? leaseHashKey(topic, key) : userHashKey(topic, key), topicHashKey(topic), owner, key
+			));
+			if (Number(present) !== 0 || !current()) return;
+			// A surviving peer or a resumed grace hold stayed visible throughout.
+			if (Number(visible) === 1) eraseLocalMember(topic, key);
+			else if (Number(visible) === 0) bufferDiff(topic, 'leave', key, null, subscriberCtx.activePlatform);
+		} catch { /* Retry on the next missing renewal. */ }
+		finally { checkingOwners.delete(entry); }
+	}
+
 	// A topic's keys share its `{topic}` hash tag (the join and leave scripts
 	// already need them in one slot), so a topic is one unit of owner routing.
 	function heartbeatCommands(topic, out) {
+		const holds = heldMembers.get(topic);
+		if (holds) for (const [key, held] of holds) {
+			if (!held.entry || localCounts.get(topic)?.has(key)) continue;
+			// A grace hold has a non-renewable witness. Check without sliding it.
+			const command = ['hexists', leaseHashKey(topic, key), held.owner];
+			renewalOwners.set(command, { topic, key, owner: held.owner, entry: held.entry, held });
+			out.push(command);
+		}
 		const data = activeTopics.has(topic) ? localData.get(topic) : undefined;
 		if (!data) return;
 		const topicHash = topicHashKey(topic);
@@ -415,10 +454,12 @@ export function createPresence(client, options = {}) {
 			out.push(['hpexpire', pendingHash, ...expiry, fields.length, ...fields]);
 			fields.length = 0;
 		}
-		for (const userKey of data.keys()) {
+		for (const [userKey, entry] of data) {
 			const owner = ownerFor(counts, userKey);
 			if (!owner || !counts.has(userKey)) continue;
-			out.push(['hpexpire', userHashKey(topic, userKey), presenceTtlMs, 'FIELDS', 1, owner]);
+			const command = ['hpexpire', userHashKey(topic, userKey), presenceTtlMs, 'FIELDS', 1, owner];
+			renewalOwners.set(command, { topic, key: userKey, owner, entry });
+			out.push(command);
 			fields.push(userKey);
 			if (fields.length === 256) renewTopicFields();
 		}
@@ -436,6 +477,15 @@ export function createPresence(client, options = {}) {
 		// A refresh that waited for a busy owner runs only while the breaker is
 		// healthy, as a tick does.
 		admit: b ? () => b.isHealthy : null,
+		onSettled(commands, results) {
+			if (!results) return;
+			for (let i = 0; i < results.length; i++) {
+				const value = results[i]?.[1];
+				if (value !== 0 && value?.[0] !== -2) continue;
+				const member = renewalOwners.get(commands[i]);
+				if (member) void verifyMissingOwner(member);
+			}
+		},
 		onError: (error, context) => admittedBreaker(b, context.release)?.failure(error),
 		onComplete(cycle) {
 			if (cycle.total > 0 && cycle.error === null) admittedBreaker(b, cycle.context.release)?.success();
@@ -557,7 +607,7 @@ export function createPresence(client, options = {}) {
 			// client's maxAge sweep keeps them as the in-memory plugin does,
 			// but not the TTL refresh: Redis times their window.
 			const held = heldMembers.get(topic);
-			if (live) topics.push(topic);
+			if (live || held) topics.push(topic);
 			if (!subscriberCtx.activePlatform || (!live && held === undefined)) continue;
 			// Publish a `{userKey: data}` map (instead of a key-only
 			// array) so a client whose entry aged out between

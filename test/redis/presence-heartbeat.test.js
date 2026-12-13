@@ -39,6 +39,67 @@ it('splits a large room at member boundaries and sends observers no duplicate lo
 	expect(Object.keys(Object.assign({}, ...beats(observer.platform).map(frame => frame.data))).sort()).toEqual(ids);
 });
 
+it('ignores a missing membership reply after the connection has been replaced', async () => {
+	const a = replica(), first = mockWs({ id: 'alice' });
+	await a.presence.join(first, 'room', a.platform);
+	const release = Promise.withResolvers();
+	let observed;
+	const pipeline = client.redis.pipeline.bind(client.redis);
+	vi.spyOn(client.redis, 'pipeline').mockImplementationOnce(() => {
+		return new Proxy(pipeline(), { get(batch, name) {
+			if (name !== 'exec') return batch[name];
+			return async () => {
+				const replies = await batch.exec();
+				observed = replies[0][1];
+				await release.promise;
+				return replies;
+			};
+		} });
+	});
+	await client.redis.del(client.key('presence:user:{room}:alice'));
+	await vi.advanceTimersByTimeAsync(100);
+	expect(observed).toEqual([-2]);
+	await a.presence.leave(first, a.platform);
+	await a.presence.join(mockWs({ id: 'alice' }), 'room', a.platform);
+	release.resolve();
+	await vi.advanceTimersByTimeAsync(200);
+	expect(a.presence.metrics().totalOnline).toBe(1);
+	expect(await a.presence.list('room')).toEqual([{ id: 'alice' }]);
+});
+
+it('retires unowned live and grace-held members after a peer clears Redis', async () => {
+	const a = replica({ grace: 5000 }), peer = replica();
+	const live = mockWs({ id: 'alice' }), dropped = mockWs({ id: 'bob' });
+	await a.presence.join(live, 'room', a.platform);
+	await a.presence.join(dropped, 'room', a.platform);
+	await a.presence.hooks.close(dropped, { platform: a.platform, code: 1006 });
+	await vi.advanceTimersByTimeAsync(100);
+	expect(beats(a.platform).at(-1).data).toEqual({ alice: { id: 'alice' }, bob: { id: 'bob' } });
+	await peer.presence.clear();
+	await vi.advanceTimersByTimeAsync(200);
+	a.platform.reset();
+	await vi.advanceTimersByTimeAsync(300);
+	expect(beats(a.platform)).toEqual([]);
+	expect(a.presence.metrics().totalOnline).toBe(0);
+	expect(live.isSubscribed('__presence:room')).toBe(false);
+	expect(a.presence._consistencyAuditor.runOnce()).toEqual([]);
+});
+
+it('keeps a peer visible when only the local owner disappeared', async () => {
+	const a = replica(), b = replica();
+	const ws = mockWs({ id: 'alice' });
+	await a.presence.join(ws, 'room', a.platform);
+	const key = client.key('presence:user:{room}:alice');
+	const [owner] = await client.redis.hkeys(key);
+	await b.presence.join(mockWs({ id: 'alice' }), 'room', b.platform);
+	await client.redis.hdel(key, owner);
+	await vi.advanceTimersByTimeAsync(200);
+	expect(a.presence.metrics().totalOnline).toBe(0);
+	expect(b.presence.metrics().totalOnline).toBe(1);
+	expect(await a.presence.list('room')).toEqual([{ id: 'alice' }]);
+	expect(a.platform.published.some(frame => Object.hasOwn(frame.data.leaves ?? {}, 'alice'))).toBe(false);
+});
+
 it('skips overlapping relays without blocking other rooms or local delivery', async () => {
 	const a = replica();
 	for (const id of ['slow', 'fast']) await a.presence.join(mockWs({ id }), id, a.platform);

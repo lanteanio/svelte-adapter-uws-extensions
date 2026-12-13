@@ -146,11 +146,13 @@ export async function close(ws, context) {
 | `purgeUser(tenantId, userId)` | Remove the selected user from every matching topic. A null tenant selects unscoped topics. The user ID is literal, including glob characters. The erasing tracker and peers receiving the leave discard all local tabs for the member and stop their heartbeats. A failed removal or announcement rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. Retry to finish the erasure. |
 | `metrics()` | Synchronous snapshot: `{ totalOnline, heartbeatLatencyMs, staleCleanedTotal }`. See [Metrics snapshot](#metrics-snapshot). |
 | `flushDiffs()` | Drain the pending `diff` buffer synchronously. Use in graceful-shutdown paths or tests that need the diff to land before the await chain continues. |
-| `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Other instances keep tracking their members locally, but heartbeats cannot recreate deleted entries. Members must leave and rejoin to appear in the shared roster again. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |
+| `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Other instances retire local memberships when their next successful heartbeat confirms the missing owner. Members must rejoin to appear in the shared roster again. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |
 | `destroy()` | Stop heartbeat and subscriber |
 | `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
 
 On active channels each worker keeps a fingerprint of a recently erased key for one roster TTL, up to one million fingerprints. During this window a delayed heartbeat or join can restore the member only from its current Redis row. Late field changes alone cannot restore the member.
+
+A worker that misses a leave while disconnected checks a missing owner on its next successful heartbeat. If Redis confirms the membership has gone, including after expiry or `clear()`, the worker stops presenting it. An active membership on another worker remains visible. Grace holds use a read-only check of their Redis lease.
 
 ### Field-level updates
 

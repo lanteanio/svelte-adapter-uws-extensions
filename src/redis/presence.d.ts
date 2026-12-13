@@ -344,8 +344,8 @@ export interface RedisPresenceTracker {
 
 	/**
 	 * Delete every instance's presence entries under this client's keyPrefix.
-	 * Other instances keep local tracking, but their heartbeats cannot recreate
-	 * the entries. Members must leave and rejoin to return to the shared roster.
+	 * Peers retire local memberships once their heartbeat confirms the owner
+	 * is gone. Members must rejoin to return to the shared roster.
 	 * Use destroy() for per-instance shutdown.
 	 */
 	clear(): Promise<void>;

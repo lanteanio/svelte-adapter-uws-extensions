@@ -104,6 +104,28 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		expect((await row()).fields).toEqual({ color: 'red' });
 	});
 
+	it('retires a connected peer that misses the erasure announcement', async () => {
+		const reader = connection(), missed = parkFrame(reader, frame => frame.event === 'leave' && frame.payload?.data === null);
+		const owner = worker(reader), peer = worker();
+		await join(peer, 'observer', 'Observer');
+		await join(owner, 'alice', 'Alice');
+		await join(owner, 'bob', 'Bob');
+		await expect.poll(() => peer.platform.published.some(frame => frame.event === 'heartbeat' && frame.data.alice?.name === 'Alice')).toBe(true);
+		expect(await peer.tracker.purgeUser(null, 'alice')).toBe(1);
+		await missed;
+		await expect.poll(() => owner.tracker.metrics().totalOnline).toBe(1);
+		expect(owner.tracker._consistencyAuditor.runOnce()).toEqual([]);
+		for (const { tracker, platform } of [owner, peer]) {
+			tracker.flushDiffs();
+			expect(platform.published.some(frame => frame.data.leaves?.alice === null)).toBe(true);
+			platform.reset();
+		}
+		await expect.poll(() => peer.platform.published.filter(frame => frame.event === 'heartbeat' && frame.data.bob).length)
+			.toBeGreaterThanOrEqual(3);
+		for (const { platform } of [owner, peer]) expect(JSON.stringify(platform.published)).not.toContain('alice');
+		expect(await peer.tracker.purgeUser(null, 'alice')).toBe(0);
+	});
+
 	it.each(['heartbeat', 'fields', 'join'])('drops delayed %s data after erasure but accepts a new join', async kind => {
 		const reader = connection(), held = parkFrame(reader, frame => {
 			if (kind === 'heartbeat') return frame.event === 'heartbeat' && frame.payload?.alice?.name === 'Old';
