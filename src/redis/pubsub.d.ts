@@ -85,9 +85,9 @@ export interface PubSubBusOptions {
 
 export interface PubSubBus {
 	/**
-	 * Recover the exact application input for local observers without
-	 * serializing it. Other values pass through unchanged. Forward the
-	 * received data to the adapter so delivery uses the cached projection.
+	 * Recover the exact application input of a publish that carries a commit
+	 * callback, for local observers, without serializing it. Other values pass
+	 * through unchanged. Forward the received data to the adapter.
 	 */
 	resolvePublishData(data: unknown): unknown;
 

@@ -96,7 +96,7 @@ links to individual options and examples.
 - The Redis connection registry keeps routing to the active socket if the replacement socket's attribute extractor throws.
 - Redis groups now reject invalid `maxEnvelopeBytes` before writing initial metadata or starting a heartbeat. A failed constructor could leave a timer that threw on every tick.
 - Redis rate limit, presence and cursor clears treat application and driver prefixes literally. Presence, cursor and room erasure now find stored keys under those prefixes even when they contain glob characters.
-- Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value while the adapter and Redis share one JSON projection.
+- Redis pub/sub and sharded buses expose `resolvePublishData(data)` so [local middleware](docs/extensions/pubsub.md#local-publish-middleware) can observe the original application value of a publish that carries an `onCommit` callback.
 - Redis presence heartbeats now reach remote subscribers on the same topic. Quiet members stay visible on both binary and JSON connections without extending a departed worker's leases.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
@@ -113,7 +113,6 @@ links to individual options and examples.
 - The Redis pub/sub open hook now reports a platform mismatch as `EXTENSIONS-ERR-PUBSUB-ACTIVATION` so it can be distinguished from a Redis subscription failure.
 - The PostgreSQL notification bridge keeps the `reconnect` gap reason after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
 - Function-library version refusals now release a circuit-breaker probe without counting a local capability mismatch as an outage. Redis rate limits identify the NUL tenant delimiter consistently with the adapter.
-- Redis bus single JSON publications now reuse the application value serialized for the local adapter when building the remote envelope. An accessor or toJSON method that returns a different value on each call can no longer make peers observe different values.
 - Redis sessions, locks, leader election, clocks and publish-rate broadcasts check the shared circuit breaker before reporting outcomes. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.
 - Redis presence reports RATE_LIMITED when the roster observer limit is reached and keeps topic and user keys containing delimiters distinct. Cursor relay drops report invalid_raw for a rejected frame and queue_overflow for a full queue.
 - Redis dead-letter readiness rebuilds page indexes when restored ids match stale entries. It refreshes known byte charges and invalidates cursors from the previous collection. Page and topic count reads stay bounded during preparation.

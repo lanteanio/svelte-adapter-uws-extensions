@@ -1048,7 +1048,6 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, options, traceContext);
 					}
-					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(singleEnvelope(topic, event, data, options), 1, traceContext);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
@@ -1198,7 +1197,6 @@ export function createPubSubBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, options, null);
 					}
-					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(options, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 
 					// Carry the de-herd window across the cluster so subscribers on

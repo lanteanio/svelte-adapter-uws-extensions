@@ -2305,7 +2305,6 @@ export function createShardedBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, opts, traceContext);
 					}
-					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = relayTraced(channelFor(topic), singleEnvelope(topic, event, data, opts), [topic], traceContext);
 					return scheduled && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
@@ -2469,7 +2468,6 @@ export function createShardedBus(client, options = {}) {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
 						return publishWithReceipt(topic, event, data, null, opts, null);
 					}
-					if (receiving.commitReceipts) data = receiptData(data);
 					const result = platform.publish(topic, event, data, relayedLocally(opts, MULTI_WORKER_RUNTIME && reachesSiblings(topic, event)));
 					const scheduled = scheduleRelay(channelFor(topic), stringifyRelayEnvelope(singleEnvelope(topic, event, data, opts)), [topic]);
 					// Recovery notices retry only when neither local delivery nor relay admission occurred.

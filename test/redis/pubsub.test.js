@@ -689,7 +689,7 @@ describe('redis pubsub bus', () => {
 				}
 			};
 			const wrapped = origin.wrap(source);
-			wrapped.publish('chat', 'msg', { toJSON() { return value + (++relayReads); } });
+			wrapped.publish('chat', 'msg', data);
 			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data }]);
 			await settle();
 

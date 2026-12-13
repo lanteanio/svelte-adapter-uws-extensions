@@ -58,14 +58,14 @@ The platform returned by `bus.wrap()` on either bus also has `relayCoalesced(top
 
 ### Local publish middleware
 
-Both Redis buses expose `bus.resolvePublishData(data)` for middleware on
-the platform passed to `bus.wrap(platform)`. Use the result for local
-observers and authorization checks. It returns the application value by
-identity without calling getters or `toJSON`. Unrecognized inputs pass
-through unchanged.
+Middleware on the platform passed to `bus.wrap(platform)` receives the
+application's own `data`. Only a publish with an `onCommit` callback hands it
+a stand-in that keeps one JSON form for local delivery and the Redis relay.
+`bus.resolvePublishData(data)` returns the application value by identity in
+both cases, without calling getters or `toJSON`. Use the result for local
+observers and authorization checks.
 
-Forward the incoming `data` unchanged to the adapter. It can carry the
-cached JSON projection shared by local delivery and the Redis relay.
+Forward the incoming `data` unchanged to the adapter.
 For batches, resolve each entry's data separately. Use the same bus that
 wrapped the platform, including during nested publications.
 

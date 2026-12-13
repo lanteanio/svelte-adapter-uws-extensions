@@ -171,20 +171,27 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		}
 	});
 
-	it('projects ordinary publication data once for local and Redis delivery', async () => {
+	it('hands middleware below the bus the original data of an ordinary publish', async () => {
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
-		const { b, busA, close } = await pair('single-projection:');
+		const { b, busA, close } = await pair('middleware-data:');
 		const platform = Object.create(server.platform);
 		Object.defineProperty(platform, 'trace', { value: mockPlatform().trace });
 		platform.trace.enabled = traced;
-		let reads = 0;
+		const seen = [];
+		platform.publish = (topic, event, data, options) => {
+			seen.push(data);
+			return server.platform.publish(topic, event, data, options);
+		};
+		const note = { kind: 'note', tags: ['a'] };
 		try {
 			const wrapped = busA.wrap(platform);
-			wrapped.publish('chat', 'one', { get value() { return ++reads; } });
-			await until(() => b.published.length === 1);
-			expect(reads).toBe(1);
-			expect(b.published[0].data).toEqual({ value: 1 });
+			wrapped.publish('chat', 'one', note);
+			wrapped.publish('chat', 'two', note.tags);
+			await until(() => b.published.length === 2);
+			expect(seen[0]).toBe(note);
+			expect(seen[1]).toBe(note.tags);
+			expect(b.published.map(entry => entry.data)).toEqual([note, ['a']]);
 		} finally { await close(); await server.close(); }
 	});
 
@@ -219,7 +226,9 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 			for (const value of seen[1]) expect(value).toBe(outer);
 			expect(commits).toEqual(committed ? ['outer', 'inner'] : ['inner']);
 			await until(() => b.published.length === 2);
-			expect(projections).toEqual([1, 2]);
+			// Only a commit callback shares one projection with the relay.
+			expect(projections.filter(count => count === 2)).toEqual([2]);
+			expect(projections.filter(count => count === 1)).toEqual(committed ? [1] : [1, 1]);
 			expect(b.published.map(entry => entry.data.wire).sort()).toEqual([1, 2]);
 		} finally { await close(); await server.close(); }
 	});
