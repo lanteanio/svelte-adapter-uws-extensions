@@ -10,7 +10,9 @@
  * covers the in-memory pool surface against a fake pg client; this file
  * covers the joint behavior with real DB transitions.
  */
-import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { BroadcastChannel } from 'node:worker_threads';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner } from '../../../src/postgres/tasks.js';
 import { runTogether } from '../../helpers/workers/overlap.js';
@@ -19,10 +21,6 @@ const echoUrl = new URL('../../helpers/workers/echo.js', import.meta.url);
 const slowUrl = new URL('../../helpers/workers/slow.js', import.meta.url);
 const throwsUrl = new URL('../../helpers/workers/throws.js', import.meta.url);
 const flakyUrl = new URL('../../helpers/workers/flaky.js', import.meta.url);
-
-function wait(ms) {
-	return new Promise((r) => setTimeout(r, ms));
-}
 
 const TABLE = 'svti_tasks';
 
@@ -175,6 +173,51 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 		expect(res.rows[0].result).toEqual({ recovered: true, attempt: 2 });
 	});
 
+	it.each([
+		['import', false, false],
+		['import', true, true],
+		['handler', false, false],
+		['handler', true, true]
+	])('hands off a worker interrupted during %s (recovery %s, retries %s)', async (stage, recovery, retry) => {
+		const channel = new BroadcastChannel(randomUUID());
+		const path = new URL('../../helpers/workers/startup.js', import.meta.url);
+		path.searchParams.set('channel', channel.name);
+		if (stage === 'import') path.searchParams.set('holdImport', '1');
+		const seen = [];
+		channel.onmessage = ({ data }) => seen.push(data);
+		const options = { recoveryInterval: 30, dispatchInterval: 30, cleanupInterval: 0, fenceTtl: 30 };
+		runner = createTaskRunner(client, options);
+		try {
+			const id = await runner.enqueue('handoff');
+			if (recovery) {
+				await client.query(`UPDATE ${TABLE} SET status = 'running', attempts = 1,
+					fence = gen_random_uuid(), fence_expires_at = 'epoch' WHERE svti_tasks_id = $1`, [id]);
+			}
+			const policies = retry ? { retry: { maxAttempts: 4 } } : {};
+			runner.register('handoff', null, { worker: path, ...policies });
+			await vi.waitFor(() => expect(seen).toEqual([stage]), { timeout: 10000 });
+			runner.destroy();
+			const initial = recovery ? 1 : 0;
+			const started = stage === 'handler';
+			const row = async () => (await client.query(
+				`SELECT status, attempts, fence_expires_at < now() AS expired FROM ${TABLE} WHERE svti_tasks_id = $1`, [id]
+			)).rows[0];
+			if (started) {
+				// Make the lease eligible without waiting for the real 30s TTL.
+				await client.query(`UPDATE ${TABLE} SET fence_expires_at = 'epoch' WHERE svti_tasks_id = $1`, [id]);
+			}
+			await vi.waitFor(async () => expect(await row()).toMatchObject({
+				status: started || recovery ? 'running' : 'pending',
+				attempts: initial + Number(started), expired: true
+			}), { timeout: 3000 });
+			runner = createTaskRunner(client, options);
+			runner.register('handoff', async ctx => ctx.attempt);
+			await expect(runner.await(id, { timeout: 5000, pollInterval: 25 })).resolves.toBe(initial + Number(started) + 1);
+		} finally {
+			channel.close();
+		}
+	}, 20000);
+
 	it('recovery sweep reclaims a row whose fence has elapsed and re-dispatches to the worker handler', async () => {
 		// Simulates the "instance died" scenario: a row exists in 'running'
 		// state with fence_expires_at < now() because the prior owner's
@@ -187,7 +230,6 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 		// depend on simulating a worker crash (the pool's exit handler
 		// does not reject in-flight slots on a clean process.exit, which
 		// makes a true mid-flight crash hang rather than orphan a row).
-		const { randomUUID } = await import('node:crypto');
 		const taskId = randomUUID();
 		const fence = randomUUID();
 		await client.query(
@@ -208,8 +250,8 @@ describe('postgres tasks worker-thread mode (integration)', () => {
 			retry: { maxAttempts: 1 }
 		});
 
-		// Wait for one or two recovery ticks + worker spawn + handler run.
-		await wait(1500);
+		await expect(runner.await(taskId, { timeout: 10000, pollInterval: 50 }))
+			.resolves.toMatchObject({ recovered: true, attempt: 2 });
 
 		const res = await client.query(
 			`SELECT status, attempts, result FROM ${TABLE} WHERE svti_tasks_id = $1`,

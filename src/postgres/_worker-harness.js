@@ -72,6 +72,8 @@ parentPort.on('message', async (msg) => {
 		}
 
 		try {
+			// Shutdown may already have handed this claim back to another runner.
+			if (msg.start && Atomics.exchange(msg.start, 0, 1) !== 0) return;
 			const result = await handler({
 				input: msg.input,
 				idempotencyKey: msg.idempotencyKey,

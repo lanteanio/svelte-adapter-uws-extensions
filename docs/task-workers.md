@@ -25,10 +25,14 @@ database settlement. A crashed worker rejects its active job; a replacement
 continues unrelated queued jobs in order. Retiring threads count against the pool
 size until they stop. Destroying a runner terminates active and idle worker threads.
 
-If a dispatch or recovery query finishes after `destroy()`, the runner returns
-unstarted rows that still carry its fence. Pending rows go back to dispatch.
+On `destroy()`, the runner returns unstarted dispatch and recovery rows that
+still carry its fence. This includes a claim that arrives during shutdown
+and a worker still loading its handler. Pending rows go back to dispatch.
 Recovered rows receive an expired fence so another recovery sweep can take
 them immediately. The unused claim does not count as a handler attempt.
+If the worker already entered the handler, the claim stays running until its
+fence expires. Recovery then starts another attempt. Make handler side effects
+idempotent because shutdown can interrupt the thread after a side effect.
 If PostgreSQL is unavailable for the handoff, the regular fence expiry still
 allows recovery.
 

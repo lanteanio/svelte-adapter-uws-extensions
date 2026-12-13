@@ -67,7 +67,7 @@ import {
 } from './_tasks-errors.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { startTaskHeartbeat } from './_tasks-heartbeat.js';
-import { createWorkerPool } from './_tasks-worker-pool.js';
+import { createWorkerPool, WorkerShutdownError } from './_tasks-worker-pool.js';
 import { DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createTaskSql, encodeTaskError, encodeTaskPayload, MIN_TASK_PAYLOAD_BYTES } from './_tasks-sql.js';
 import { withBreaker, pgFailure } from './_breaker.js';
@@ -601,6 +601,12 @@ export function createTaskRunner(client, options = {}) {
 		} catch (error) {
 			// Preserve the caller's original error, but do not fail or rearm a row
 			// after ownership confidence was lost. Recovery owns its next attempt.
+			if (claim && error instanceof WorkerShutdownError) {
+				if (!error.started) throw retiredBeforeStart;
+				// A terminated handler may already have performed side effects.
+				// Leave its attempt fenced for the regular recovery sweep.
+				throw new AbandonedTaskAttempt(error);
+			}
 			if (error !== retiredBeforeStart && lease.isLost()) throw new AbandonedTaskAttempt(error);
 			throw error;
 		} finally {

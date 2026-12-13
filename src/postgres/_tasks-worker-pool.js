@@ -17,6 +17,18 @@ import { TimeoutError, operationError } from '../shared/errors.js';
 
 const HARNESS_URL = new URL('./_worker-harness.js', import.meta.url);
 
+// A handler may throw an error with the same code. Only a local pool
+// shutdown can decide that a claim was never used.
+export class WorkerShutdownError extends Error {
+	constructor(job) {
+		super('task runner destroyed');
+		this.code = 'TASK_RUNNER_DESTROYED';
+		// Race the worker at the handler boundary, not at postMessage. If
+		// shutdown wins, even a thread still importing cannot run this job.
+		this.started = job.start !== undefined && Atomics.exchange(job.start, 0, 1) !== 0;
+	}
+}
+
 /**
  * @param {{ path: URL | string, pool?: { size?: number, idleTimeout?: number } }} workerOption
  * @param {string} taskName
@@ -143,9 +155,11 @@ export function createWorkerPool(workerOption, taskName, { metrics, maxPayloadBy
 		inFlight.set(job.id, job);
 		mActive?.inc(1);
 		try {
+			if (job.permit.thread) job.start = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 			worker.postMessage({
 				type: 'run',
 				id: job.id,
+				start: job.start,
 				input: job.ctx.input,
 				idempotencyKey: job.ctx.idempotencyKey,
 				requestId: job.ctx.requestId ?? null,
@@ -268,10 +282,10 @@ export function createWorkerPool(workerOption, taskName, { metrics, maxPayloadBy
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
-			for (const job of inFlight.values()) { mActive?.inc(-1); job.reject(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed')); }
+			for (const job of inFlight.values()) { mActive?.inc(-1); job.reject(new WorkerShutdownError(job)); }
 			inFlight.clear();
-			for (const job of queue.values()) { unqueue(job); job.reject(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed')); }
-			for (const job of reservedQueue.values()) { unqueue(job); job.reject(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed')); }
+			for (const job of queue.values()) { unqueue(job); job.reject(new WorkerShutdownError(job)); }
+			for (const job of reservedQueue.values()) { unqueue(job); job.reject(new WorkerShutdownError(job)); }
 			for (const worker of workers) { clearIdleTimer(worker); worker.terminate().catch(() => {}); }
 			workers.clear();
 			idle.clear();
