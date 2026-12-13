@@ -9,6 +9,19 @@ const MAX_AFFECTED_ITEMS = 256;
 const MAX_AFFECTED_ITEM_UNITS = 256;
 const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+// Only our own validation errors can supply a field name. Never inspect a
+// callback's thrown value, even if it looks like one of these errors.
+const refusedFields = new WeakMap();
+function invalid(field, message) {
+	const error = new Error(message);
+	refusedFields.set(error, field);
+	return error;
+}
+
+export function refusedPolicyField(error) {
+	return refusedFields.get(error);
+}
+
 function isMessageKey(value) {
 	return typeof value === 'string' && !BLOCKED_KEYS.has(value) && /^[A-Za-z0-9_.-]+$/.test(value) && Buffer.byteLength(value, 'utf8') <= MAX_MESSAGE_KEY_BYTES;
 }
@@ -40,14 +53,14 @@ function serializedEnvelope(env, label) {
 			return value;
 		});
 	} catch {
-		throw new Error('degradation policy: ' + label + ' must be JSON-serializable, without cycles or BigInt values');
+		throw invalid('envelope', 'degradation policy: ' + label + ' must be JSON-serializable, without cycles or BigInt values');
 	}
-	if (blocked !== undefined) throw new Error('degradation policy: ' + label + ' must not contain prototype key "' + blocked + '" at any depth');
+	if (blocked !== undefined) throw invalid('envelope', 'degradation policy: ' + label + ' must not contain prototype key "' + blocked + '" at any depth');
 	return json === undefined ? undefined : JSON.parse(json);
 }
 
 function validateMessageParams(params, label) {
-	const error = () => new Error('degradation policy: ' + label + '.messageParams must be a plain object with at most 64 entries, safe keys, scalar values, strings of at most 1024 UTF-8 bytes, and at most 4096 serialized UTF-8 bytes');
+	const error = () => invalid('messageParams', 'degradation policy: ' + label + '.messageParams must be a plain object with at most 64 entries, safe keys, scalar values, strings of at most 1024 UTF-8 bytes, and at most 4096 serialized UTF-8 bytes');
 	if (!params || typeof params !== 'object' || Array.isArray(params)) throw error();
 	const prototype = Object.getPrototypeOf(params);
 	if (prototype !== Object.prototype && prototype !== null) throw error();
@@ -67,28 +80,28 @@ function validateMessageParams(params, label) {
  * @param {string} label
  */
 function checkEnvelope(env, label) {
-	if (typeof env !== 'object' || Array.isArray(env)) throw new Error('degradation policy: ' + label + ' must be an object or null');
+	if (typeof env !== 'object' || Array.isArray(env)) throw invalid('envelope', 'degradation policy: ' + label + ' must be an object or null');
 	for (const key of BLOCKED_KEYS) {
-		if (Object.hasOwn(env, key)) throw new Error('degradation policy: ' + label + ' must not contain prototype key "' + key + '"');
+		if (Object.hasOwn(env, key)) throw invalid('envelope', 'degradation policy: ' + label + ' must not contain prototype key "' + key + '"');
 	}
 	if (env.streams !== undefined && !isStringArray(env.streams, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_UNITS)) {
-		throw new Error('degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
+		throw invalid('streams', 'degradation policy: ' + label + '.streams must be an array of topic strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
 	}
 	if (env.rpcs !== undefined && !isStringArray(env.rpcs, MAX_AFFECTED_ITEMS, MAX_AFFECTED_ITEM_UNITS)) {
-		throw new Error('degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
+		throw invalid('rpcs', 'degradation policy: ' + label + '.rpcs must be an array of path strings (at most ' + MAX_AFFECTED_ITEMS + ', each at most ' + MAX_AFFECTED_ITEM_UNITS + ' UTF-16 code units)');
 	}
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
-		throw new Error('degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
+		throw invalid('retryAfterMs', 'degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
 	}
 	if (Object.hasOwn(env, 'bannerCopy')) {
-		throw new Error('degradation policy: ' + label + '.bannerCopy is not supported. Supply messageKey and messageParams and render the notice in the application.');
+		throw invalid('bannerCopy', 'degradation policy: ' + label + '.bannerCopy is not supported. Supply messageKey and messageParams and render the notice in the application.');
 	}
 	if (env.messageKey !== undefined && !isMessageKey(env.messageKey)) {
-		throw new Error('degradation policy: ' + label + '.messageKey must contain only ASCII letters, digits, dot, underscore, or hyphen, not be a prototype key, and be at most 128 UTF-8 bytes');
+		throw invalid('messageKey', 'degradation policy: ' + label + '.messageKey must contain only ASCII letters, digits, dot, underscore, or hyphen, not be a prototype key, and be at most 128 UTF-8 bytes');
 	}
 	if (env.messageParams !== undefined) validateMessageParams(env.messageParams, label);
-	if (env.refetch !== undefined && typeof env.refetch !== 'boolean') throw new Error('degradation policy: ' + label + '.refetch must be a boolean');
-	if (env.clearCache !== undefined && typeof env.clearCache !== 'boolean') throw new Error('degradation policy: ' + label + '.clearCache must be a boolean');
+	if (env.refetch !== undefined && typeof env.refetch !== 'boolean') throw invalid('refetch', 'degradation policy: ' + label + '.refetch must be a boolean');
+	if (env.clearCache !== undefined && typeof env.clearCache !== 'boolean') throw invalid('clearCache', 'degradation policy: ' + label + '.clearCache must be a boolean');
 }
 
 /**
@@ -119,7 +132,7 @@ export function snapshotPolicyEnvelope(env, label) {
 	const serialized = serializedEnvelope(env, label);
 	if (serialized != null) {
 		if (typeof serialized !== 'object' || Array.isArray(serialized)) {
-			throw new Error('degradation policy: ' + label + ' must serialize to a JSON object or null');
+			throw invalid('envelope', 'degradation policy: ' + label + ' must serialize to a JSON object or null');
 		}
 		checkEnvelope(serialized, label);
 	}

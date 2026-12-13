@@ -20,7 +20,10 @@ Use a code such as `orders.unavailable` and parameters such as
 the service name and format the retry time. Keep display strings in the app.
 Remove the old `bannerCopy` field before upgrading. An invalid static policy
 throws at construction. If a dynamic policy fails, the bus still emits the
-transition without the optional details.
+transition without the optional details. The first failure emits
+[`health.policy.failed`](errors.md#extensions-err-health-policy) with the policy,
+field and reason. Values and exception text stay private. A successful call
+resets reporting for that callback.
 
 ## Observable state transitions
 

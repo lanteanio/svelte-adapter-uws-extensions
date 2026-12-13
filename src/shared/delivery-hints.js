@@ -49,7 +49,9 @@
 
 import { now, monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { admittedBreaker, guardBreaker } from './breaker-admission.js';
-import { snapshotPolicyEnvelope } from './health-envelope.js';
+import { refusedPolicyField, snapshotPolicyEnvelope } from './health-envelope.js';
+import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
+import { emitRegisteredFailure } from './diagnostic.js';
 
 // Frames about this worker's own breakers go to this worker's subscribers
 // only, and they make no monotonic promise.
@@ -193,16 +195,29 @@ function createAnnouncer(platform, topic, forget) {
 			}
 		}
 	}
+	// A successful recovery callback does not repair a failing mitigation.
+	const failures = { mitigation: new WeakSet(), recovery: new WeakSet() };
 	function policyOut(kind, transition) {
 		const p = policy();
 		if (!p) return null;
+		const degraded = kind === 'degraded';
+		const key = degraded ? 'mitigation' : 'recovery';
 		try {
-			const degraded = kind === 'degraded';
 			const out = degraded ? p.onDegraded(transition) : p.onRecovered(transition);
-			const key = degraded ? 'mitigation' : 'recovery';
 			const detail = snapshotPolicyEnvelope(out?.[key], key);
-			return detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
-		} catch { return null; /* a policy must never break the emit */ }
+			const result = detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
+			failures[key].delete(p);
+			return result;
+		} catch (error) {
+			if (!failures[key].has(p)) {
+				failures[key].add(p);
+				const field = refusedPolicyField(error);
+				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.HEALTH_POLICY, {
+					attributes: { policy: key, field: field ?? key, reason: field ? 'invalid' : 'threw' }
+				});
+			}
+			return null;
+		}
 	}
 	const frameOptions = (out) => (out && out.jitterMs ? { ...SYSTEM_FRAME, jitterMs: out.jitterMs } : SYSTEM_FRAME);
 

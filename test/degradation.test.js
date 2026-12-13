@@ -8,6 +8,7 @@ import { mockRedisClient } from './helpers/mock-redis.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { HINT_HOLD_MS, HINT_MAX_HOLD_MS } from '../src/shared/delivery-hints.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
+import { captureRegistered } from './helpers/diagnostic-line.js';
 
 describe('createDegradationPolicy', () => {
 	const degrade = { from: 'healthy', to: 'broken' };
@@ -165,6 +166,46 @@ describe('createPubSubBus degradationPolicy integration', () => {
 		return { platform, breaker };
 	}
 	const find = (platform, event) => platform.published.find((p) => p.topic === '__realtime' && p.event === event);
+
+	it('reports one refused field per failure streak without exposing policy values', () => {
+		let detail = { bannerCopy: 'private copy', messageParams: { id: 'private parameter' } };
+		const policy = createDegradationPolicy({ mitigation: () => detail });
+		const { platform, breaker } = wire({ degradationPolicy: policy });
+		const capture = captureRegistered();
+		try {
+			function cycle() { breaker.failure(new Error('down')); breaker.reset(); }
+			cycle();
+			cycle();
+			detail = { retryAfterMs: 100 };
+			cycle();
+			detail = { messageParams: { key: ['private'] } };
+			cycle();
+			const warnings = capture.records.filter(r => r.event === 'health.policy.failed');
+			expect(warnings.map(r => r.attributes)).toEqual([
+				{ policy: 'mitigation', field: 'bannerCopy', reason: 'invalid' },
+				{ policy: 'mitigation', field: 'messageParams', reason: 'invalid' }
+			]);
+			expect(JSON.stringify(warnings)).not.toContain('private');
+			expect(platform.published.filter(p => p.event === 'degraded')).toHaveLength(4);
+			expect(platform.published.filter(p => p.event === 'recovered')).toHaveLength(4);
+			expect(find(platform, 'degraded').data).not.toHaveProperty('mitigation');
+		} finally { capture.stop(); }
+	});
+
+	it('keeps sending recovery when a callback throws an unreadable error', () => {
+		const policy = createDegradationPolicy({ recovery() {
+			throw new Proxy({}, { get() { throw new Error('private error'); } });
+		} });
+		const { platform, breaker } = wire({ degradationPolicy: policy });
+		const capture = captureRegistered();
+		try {
+			for (let i = 0; i < 2; i++) { breaker.failure(new Error('down')); breaker.reset(); }
+			expect(platform.published.filter(p => p.event === 'recovered')).toHaveLength(2);
+			const warnings = capture.records.filter(r => r.event === 'health.policy.failed');
+			expect(warnings.map(r => r.attributes)).toEqual([{ policy: 'recovery', field: 'recovery', reason: 'threw' }]);
+			expect(JSON.stringify(warnings)).not.toContain('private');
+		} finally { capture.stop(); }
+	});
 
 	it('ships the mitigation + de-herd jitter on the degraded event', () => {
 		const mitigation = { retryAfterMs: 4000, messageKey: 'orders.unavailable', messageParams: { service: 'Redis' }, rpcs: ['orders/create'] };

@@ -54,6 +54,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
 - Redis simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
 - The NTP recovery test checks that the first request reached the responder and gives the second request the same reply deadline as the other loopback checks.
 - The smooth cluster lease test verifies renewal on the Redis primary without assuming a round trip takes less than 100 ms.

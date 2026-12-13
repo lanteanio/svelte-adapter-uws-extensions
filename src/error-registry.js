@@ -118,6 +118,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	RESUME_TOPICS_TRUNCATED: 'EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED',
 	RESUME_REPLAY_FAILED: 'EXTENSIONS-ERR-RESUME-REPLAY-FAILED',
 	PROMETHEUS_SERIES_CAP: 'EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP',
+	HEALTH_POLICY: 'EXTENSIONS-ERR-HEALTH-POLICY',
 	PROMETHEUS_COLLECTOR: 'EXTENSIONS-ERR-PROMETHEUS-COLLECTOR',
 	POSTGRES_TASKS_SWEEP: 'EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP',
 	POSTGRES_BACKGROUND_QUEUE_SAMPLE: 'EXTENSIONS-ERR-POSTGRES-BACKGROUND-QUEUE-SAMPLE',
@@ -1061,6 +1062,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: 'Yes: the next resume reads the store again, and a configured breaker re-probes on its own.',
 		nextAction: 'Check connectivity to the replay store and the breaker state; the error code names the failure class.',
 		sources: ['src/shared/replay-helpers.js'], anchor: 'extensions-err-resume-replay-failed'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.HEALTH_POLICY,
+		event: 'health.policy.failed', component: 'runtime.health', severity: 'warn',
+		problemPrefix: 'The health notice was sent without its policy details.',
+		cause: 'The named policy callback threw or returned an invalid field.',
+		consequence: 'Clients receive the transition without the policy details. The first failure in a streak reports the field without values or exception text.',
+		automaticRecovery: 'The next transition retries the callback. A successful call resets reporting for that callback.',
+		nextAction: 'Check the named field in the mitigation or recovery callback. Replace bannerCopy with messageKey and messageParams.',
+		sources: ['src/shared/delivery-hints.js'], anchor: 'extensions-err-health-policy'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR,
