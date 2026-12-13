@@ -16,6 +16,7 @@ it against a real Redis server.
 
 ### Build and operate an application
 
+- [Combine the bus, presence and registry in one hooks file](extensions/combined-hooks.md)
 - [Share cache regeneration across workers](./redis-regeneration.md)
 - [Choose Redis idempotency keys](./idempotency-keys.md)
 - [Handle Redis outages](./redis-outages.md) and [show accessible degradation notices](./degradation-notices.md)

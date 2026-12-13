@@ -2,6 +2,8 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
+[Wire presence, the bus and the registry together](combined-hooks.md).
+
 Redis-backed counterpart to the core `createPresence` plugin. Backend operations, including `join`, `leave`, `list`, and `count`, are asynchronous; adapt synchronous in-memory callers to await them and handle failures. Presence state is shared across instances with cross-instance join/leave notifications via Redis pub/sub. Valkey (BSD-3) is the recommended cache backend; everything here is wire-compatible with both.
 
 **Requires Redis 7.4+ or Valkey 9.0+.** Uses the per-field hash TTL primitive (`HEXPIRE` family) so staleness is enforced atomically by the server rather than by an application-side cleanup script. Redis shipped these commands in 7.4; Valkey shipped them in 9.0 (and pins `redis_version` at `7.2.4` forever while reporting its real version in `valkey_version`, so the activation probe is server-aware - a Valkey 9.0 server is accepted even though its `redis_version` reads `7.2.4`). `createPresence` runs `INFO server` on first use and throws on older servers; fall back to the in-memory `createPresence` from `svelte-adapter-uws/plugins/presence` for single-instance deployments on older servers.

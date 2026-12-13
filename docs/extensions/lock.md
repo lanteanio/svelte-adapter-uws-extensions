@@ -2,6 +2,11 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
+The adapter's `createLock` waits indefinitely unless you set `maxWaitMs`.
+On timeout it rejects with `LOCK_TIMEOUT` and the configured `maxWaitMs`.
+Redis `createDistributedLock` waits 5000 ms by default. It rejects with
+`LOCK_ACQUIRE_TIMEOUT` and the elapsed time in `waitedMs`.
+
 Cluster-wide **cooperative** locking primitive. The adapter ships an in-memory `Lock` plugin that serializes `withLock(key, fn)` per key on a single instance via a `Map<string, Promise>`; the Redis implementation coordinates multiple instances. Both implementations return promises from `withLock` and can fail acquisition. Redis additionally uses `ttlMs` leases, can lose a lease, and passes an `AbortSignal` to the callback. It does not expose the in-memory `held`, `size`, or `clear` operations. Distinct from `redis/fence`: the fence module is task-runner-specific (one fence per `taskId`, paired with the Postgres state machine); this is a general-purpose cooperative lock any user code can grab. It gives mutual exclusion while every holder stays responsive to its lease - but it is a TTL lease with cooperative release, not a hard fencing mutex under a process stall. See [Cooperative, not a hard mutex](#cooperative-not-a-hard-mutex).
 
 > **Authorization:** `withLock(key, fn)` serializes whoever calls it under that key; it does not check whether the caller owns the resource the key represents. A wire-supplied lock key lets an attacker grab a lock on a resource they don't own and stall any legitimate owner. Derive lock keys from a trusted prefix - e.g. `` `account:${assertedAccountId(ctx, payload.accountId)}` ``. See [Authorize every extension call](../operations/authorization.md).

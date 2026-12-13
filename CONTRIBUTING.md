@@ -8,7 +8,7 @@ accepts changes and there is no promised response time.
 ## Clone to a working demonstration
 
 Install Node 22 or newer to run the package. For the contributor toolchain,
-use the version in `.nvmrc`. Install Git and
+use Node.js 24.13.1. Install Git and
 Docker with Compose v2. Start Docker before running a storage backend lane. The
 NTP lane uses loopback UDP. From a fresh clone, run the following commands.
 
@@ -42,6 +42,7 @@ check, not evidence for backend behavior.
 Always run `npm run verify:fast`. Then choose the row covering the changed
 behavior. A focused unit command is useful while editing; it does not replace
 its corresponding real-backend lane before review.
+Run one unit file with `npx vitest run test/<name>.test.js`.
 
 | Change | Required evidence beyond the fast lane |
 |---|---|

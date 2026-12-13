@@ -1,0 +1,61 @@
+# One hooks file for the bus, presence and registry
+
+[Package overview](../../README.md) | [Redis client setup](redis.md)
+
+Use one Redis client for all three extensions. In this public chat example
+each new connection gets a temporary ID. Use a verified account ID instead
+when you want to find the same person after they reconnect.
+
+```js
+// src/hooks.ws.js
+import { randomUUID } from 'node:crypto';
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';
+import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
+import { redis } from '#lib/server/redis.js';
+
+const bus = createPubSubBus(redis);
+const presence = createPresence(redis, {
+  key: 'id',
+  select: user => ({ id: user.id })
+});
+const registry = createConnectionRegistry(redis, {
+  identify: ws => ws.getUserData().id
+});
+
+export function upgrade() {
+  return { id: randomUUID() };
+}
+
+export async function open(ws, ctx) {
+  await bus.hooks.open(ws, ctx);
+  await registry.hooks.open(ws, ctx);
+}
+
+export function subscribe(ws, topic, ctx) {
+  if (topic !== 'chat' && topic !== '__presence:chat') return false;
+  return presence.hooks.subscribe(ws, topic, ctx);
+}
+
+export const unsubscribe = presence.hooks.unsubscribe;
+
+export function message(ws, ctx) {
+  bus.wrap(ctx.platform).publish('chat', 'greeting', { id: ws.getUserData().id });
+}
+
+export async function close(ws, ctx) {
+  try {
+    await presence.hooks.close(ws, ctx);
+  } finally {
+    await registry.hooks.close(ws, ctx);
+  }
+}
+```
+
+Subscribe a client to `chat` and send a message. The [bus](pubsub.md) delivers
+the greeting on every instance. [Presence](presence.md) tracks room membership
+and the [registry](registry.md) tracks the open connection. Both close hooks
+receive the original close context, even if presence cleanup fails.
+
+For private rooms, [check membership](../operations/authorization.md) before
+every publish and before allowing either room or roster subscriptions.

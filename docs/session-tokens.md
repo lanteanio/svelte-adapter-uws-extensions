@@ -2,13 +2,14 @@
 
 [Package overview](../README.md) | [Public entry points](public-entries.md)
 
-The exact, case-sensitive token prefix `byuser:` belongs to the right-to-erasure
-index. `get`, `set`, `touch` and `delete` reject such tokens before Redis access,
+Use a nonempty string of at most 4096 UTF-16 code units. The case-sensitive
+prefixes `byuser:` and `identity:` belong to the erasure index and identity
+records. `get`, `set`, `touch` and `delete` reject invalid tokens before Redis access,
 including with a custom or empty store `keyPrefix`. Lifecycle cookie loads apply
 `onLoadError`: the default rejects the upgrade; `anonymous` loads no session.
 These validation failures do not count as Redis circuit-breaker failures.
-Server-minted tokens from `create()` remain valid. A token containing `byuser:`
-later in its value is allowed; this rule does not replace token authorization.
+Server-minted tokens from `create()` remain valid. Either string may appear
+later in a token. You still need to authenticate the caller.
 
 Normal session and index layouts stay unchanged. Applications that previously
 issued reserved tokens must stop doing so. The guard cannot repair an index

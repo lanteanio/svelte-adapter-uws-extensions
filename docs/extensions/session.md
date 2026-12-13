@@ -2,7 +2,15 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Cluster-wide session store with sliding TTL. The adapter ships an in-memory `Session` plugin (`svelte-adapter-uws/plugins/session`) that holds `Map<token, data>` in process memory; the Redis implementation lets a session created on instance A be read on instance B after a load-balancer hop. All store operations are asynchronous and can fail on backend access. Await `get`, `set`, `touch`, `delete`, and `clear`; there is no `size()` method for the distributed keyspace. Stored data must be JSON-serializable. Tokens beginning with `byuser:` are reserved; see [token rules and migration](../session-tokens.md).
+The adapter's in-memory session plugin stores data in a process-local map.
+Redis lets a session created on one instance follow the user to another.
+Store JSON-serializable data and await `get`, `set`, `touch`, `delete` and
+`clear`. Any of them can fail on backend access. There is no distributed
+`size()` method.
+
+Tokens must be nonempty strings of at most 4096 UTF-16 code units.
+The prefixes `byuser:` and `identity:` are reserved. See
+[token rules and migration](../session-tokens.md).
 
 Pairs with [Connection registry](registry.md): when both are wired, the session provides the durable per-user state (survives disconnect, persists across reconnect, available before a WS even opens), while the registry provides the live "where is this user right now" pointer (only meaningful while the WS is connected). They answer different questions and compose without overlap.
 

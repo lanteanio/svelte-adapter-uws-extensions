@@ -2,6 +2,8 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
+[Register connections alongside the bus and presence](combined-hooks.md).
+
 The adapter's `platform.request(ws, ...)` is single-instance: it takes a local `ws` reference, so it only works against connections owned by the calling instance. `createConnectionRegistry` is the cluster-routed counterpart - a `userId -> {instanceId, sessionId, ts}` map in Redis plus a per-instance push channel that lets any instance route a request to whichever one currently owns a given user's WebSocket. To close every matching socket and fence late arrivals across replicas, use [Redis identity revocation](../redis-revocation.md).
 
 ### Setup

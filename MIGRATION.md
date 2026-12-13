@@ -2355,8 +2355,6 @@ This guide is organized by **tier**. Most apps only need to read the first two s
 
 `svelte-adapter-uws-extensions` 0.5 requires `svelte-adapter-uws` version `^0.5.0`. See the [adapter migration index](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md) for the 0.4.x to 0.5.x guide.
 
-If you have a small app and want the 5-minute version, see the [docs site upgrade quickstart](https://svelte-realtime.dev/docs/upgrade-quickstart).
-
 ---
 
 ## Critical (read first)
@@ -2474,7 +2472,7 @@ These won't run cleanly until you make the change.
 **How to migrate.** Upgrade the adapter first, then this package:
 
 ```sh
-npm install svelte-adapter-uws@latest svelte-adapter-uws-extensions@latest
+npm install svelte-adapter-uws@0.5 svelte-adapter-uws-extensions@0.5
 ```
 
 See the [adapter migration index](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md) for adapter-side breaking changes.
