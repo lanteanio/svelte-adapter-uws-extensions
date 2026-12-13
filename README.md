@@ -36,14 +36,16 @@ export default { plugins: [sveltekit({ adapter: adapter({ websocket: true }) }),
 ```js
 // src/lib/server/redis.js
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
-export const redis = createRedisClient({ url: 'redis://127.0.0.1:26379' });
+export function connectRedis() {
+  return createRedisClient({ url: 'redis://127.0.0.1:26379' });
+}
 ```
 
 ```js
 // src/lib/server/bus.js
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
-import { redis } from './redis.js';
-export const bus = createPubSubBus(redis);
+import { connectRedis } from './redis.js';
+export const bus = createPubSubBus(connectRedis());
 ```
 
 ```js
@@ -72,12 +74,13 @@ HOST=127.0.0.1 PORT=24342 ORIGIN=http://127.0.0.1:24342 node build
 
 Open each HTTP address in a separate tab and run this in both consoles.
 
-```js
-const chat = new globalThis.WebSocket('ws://' + globalThis.location.host + '/ws');
+```plain
+const chat = new WebSocket('ws://' + location.host + '/ws');
 chat.onmessage = event => console.log(event.data);
 ```
 
-When both tabs print `ready`, run `chat.send('hi')` in the first.
+Each tab prints a welcome message, then `ready`. Once both are ready,
+run `chat.send('hi')` in the first.
 The second prints `{"topic":"chat","event":"message","data":"hello"}`.
 Stop both servers with Ctrl+C and run `docker stop chat-redis`.
 
