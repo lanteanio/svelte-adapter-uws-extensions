@@ -69,7 +69,6 @@ links to individual options and examples.
 - Redis presence checks a missing lease on the primary so a worker that missed a leave can retire stale local membership after erasure, expiry or `clear()`.
 - Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
 - Redis topic broadcasts keep settled replies through an event loop delay. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip.
-- The erasure guide explains how to select the same Redis client for room writes and erasure on Realtime versions that expect raw ioredis.
 - Topic broadcasts and notifications still send once if the reply subscription stalls. Expired probes cannot change the breaker.
 - Topic broadcasts leave time for `requestTopic` to return successful replies alongside individual subscriber timeouts.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
@@ -82,7 +81,7 @@ links to individual options and examples.
 - Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
-- `createForgetStore` now uses the Redis wrapper's key prefix for room owners, presence and cursor publishers. Pass the same client as `platform.redis` to erase only that app's rooms.
+- `createForgetStore` erases room owners, presence and cursor publishers through the client and key builder that Realtime names with the purge, so only the rooms of that application are touched. With a Realtime version that names none, a wrapper with a `keyPrefix` covers its own rooms and the unprefixed ones. Each room announces one new owner.
 - The [PostgreSQL grants table](docs/postgres-support.md#runtime-grants) includes both cluster erasure tables and the request sequence needed by runtime workers.
 - The [shared helpers reference](docs/public-entries.md#shared-helpers) describes `isAddressSafe` alongside `classifyAddress`.
 - Realtime integration guides now use the package peer range instead of obsolete per-feature minimum versions.

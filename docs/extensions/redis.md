@@ -33,7 +33,9 @@ export const redis = createRedisClient({
 | `redis.duplicate(overrides?)` | New subscriber connection with bounded offline buffering and finite deadlines. Pass ioredis options to override defaults. |
 | `redis.quit()` | Gracefully disconnect all connections and remove the `sveltekit:shutdown` listener |
 
-For Realtime rooms, set `platform.redis = redis` and pass the same wrapper to
+For Realtime rooms, pass the wrapper to
 [`createForgetStore`](erasure.md#cluster-room-state-owner-succession-and-presence-rosters).
+Set `platform.redis = redis` as well. svelte-realtime `0.6.0-next.93` and earlier
+need the raw handle there, `platform.redis = redis.redis`.
 The raw handle `redis.redis` bypasses the wrapper's prefix. For direct commands,
 build keys with `redis.key(k)` first.

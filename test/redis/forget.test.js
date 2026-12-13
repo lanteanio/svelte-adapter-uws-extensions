@@ -363,42 +363,112 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(res.rowsAffected.roomOwners).toBe(6); // 5 composed + 1 evicted room
 	});
 
-	it('accepts a wrapper without a key builder and rejects a non-redis option', async () => {
+	it.each([
+		['a prefixed client wrapper', () => client],
+		['a wrapper without a key builder', () => ({ redis })]
+	])('erases rooms written through the raw client when given %s', async (_, given) => {
 		await seedOwnerRoom('room1', { o: 'u1', q: 1, 'j:u1': 1, 'n:u1': 1 });
-		const store = createForgetStore({}, { redis: { redis } });
+		await redis.hset('__live-presence:room1', 'c:u1', '1', 'd:u1', '{}');
+		const store = createForgetStore({}, { redis: given() });
 		const res = await store.purgeUser(null, 'u1');
 		expect(res.ownerSuccessions).toEqual([{ topic: 'room1', owner: null, reason: 'vacated' }]);
+		expect(res.presenceTopics).toEqual(['room1']);
+		expect(await redis.exists('__live-presence:room1')).toBe(0);
+	});
 
+	it('rejects a non-redis option', () => {
 		expect(() => createForgetStore({}, { redis: { not: 'redis' } })).toThrow(/ioredis/);
 	});
 
-	it.each(['app:', 'app*:', 'app[1]?\\:'])('erases only the wrapper namespace %s and reports wire topics', async (prefix) => {
+	const families = ['__live-room-owner:', '__live-presence:', '__live-presence:\0cursors:'];
+	async function seedNamespace(db, ns, topic) {
+		await db.hset(ns + families[0] + topic, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
+		for (const family of families.slice(1)) await db.hset(ns + family + topic, 'c:u1', '1', 'd:u1', '{}');
+	}
+	async function remains(db, ns, topic) {
+		const owner = (await db.hget(ns + families[0] + topic, 'o')) === 'u1';
+		const rosters = await Promise.all(families.slice(1).map((family) => db.hget(ns + family + topic, 'c:u1')));
+		return [owner, ...rosters.map((count) => count === '1')];
+	}
+	const KEPT = [true, true, true], ERASED = [false, false, false];
+
+	it.each(['app:', 'app*:', 'app[1]?\\:'])('erases the wrapper namespace %s and the unprefixed one, each owner change once', async (prefix) => {
 		const wrapper = mockRedisClient(prefix);
 		const db = wrapper.redis;
 		const topic = '@t/team/board';
-		const families = ['__live-room-owner:', '__live-presence:', '__live-presence:\0cursors:'];
-		for (const ns of [prefix, '', 'app2:']) {
-			await db.hset(ns + families[0] + topic, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
-			for (const family of families.slice(1)) {
-				await db.hset(ns + family + topic, 'c:u1', '1', 'd:u1', '{}');
-			}
-		}
+		for (const ns of [prefix, '', 'app2:']) await seedNamespace(db, ns, topic);
+		// The unprefixed room names another successor, which must not be announced too.
+		await db.hset(families[0] + topic, 'j:u0', '0');
 		const other = wrapper.key(families[1] + '@t/team2/board');
 		await db.hset(other, 'c:u1', '1');
 		const result = await createForgetStore({}, { redis: wrapper }).purgeUser('team', 'u1');
 		expect(result).toEqual({
-			rowsAffected: { roomOwners: 1, presenceRoster: 4 },
+			rowsAffected: { roomOwners: 2, presenceRoster: 8 },
 			ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
 			presenceTopics: [topic], cursorTopics: [topic]
 		});
 		expect(await db.hget(wrapper.key(families[0] + topic), 'o')).toBe('u2');
 		expect(await db.hget(other, 'c:u1')).toBe('1');
-		for (const ns of ['', 'app2:']) {
-			expect(await db.hget(ns + families[0] + topic, 'o')).toBe('u1');
-			for (const family of families.slice(1)) {
-				expect(await db.hget(ns + family + topic, 'c:u1')).toBe('1');
+		expect(await remains(db, prefix, topic)).toEqual(ERASED);
+		expect(await remains(db, '', topic)).toEqual(ERASED);
+		expect(await remains(db, 'app2:', topic)).toEqual(KEPT);
+	});
+
+	it('erases only the rooms of the writer handed over with the purge', async () => {
+		const topic = 'board';
+		const raw = (name) => name;
+		// [client given to the store, writer handed over, namespace the writer uses]
+		const layouts = [
+			[client, client, 'app:'],
+			[client, { redis, key: raw }, ''],
+			[redis, client, 'app:'],
+			[redis, { redis, key: raw }, '']
+		];
+		for (const [given, roomStore, written] of layouts) {
+			for (const ns of ['app:', '', 'app2:']) await seedNamespace(redis, ns, topic);
+			const received = [];
+			const context = { signal: new AbortController().signal, roomStore };
+			const store = createForgetStore({ own: { purgeUser(...args) { received.push(args); return 1; } } }, { redis: given });
+			expect(await store.purgeUser(null, 'u1', { hard: true }, context)).toEqual({
+				rowsAffected: { own: 1, roomOwners: 1, presenceRoster: 4 },
+				ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
+				presenceTopics: [topic], cursorTopics: [topic]
+			});
+			expect(received).toEqual([[null, 'u1', { hard: true }, context]]);
+			for (const ns of ['app:', '', 'app2:']) {
+				expect(await remains(redis, ns, topic)).toEqual(ns === written ? ERASED : KEPT);
 			}
 		}
+	});
+
+	it('falls back to its own client when the writer handed over cannot be scanned', async () => {
+		await seedNamespace(redis, '', 'board');
+		const store = createForgetStore({}, { redis });
+		const result = await store.purgeUser(null, 'u1', undefined, { roomStore: { redis: {}, key: (name) => name } });
+		expect(result.rowsAffected).toEqual({ roomOwners: 1, presenceRoster: 4 });
+		expect(await remains(redis, '', 'board')).toEqual(ERASED);
+	});
+
+	it('leaves the plain breakdown alone when the store has no Redis client', async () => {
+		await seedNamespace(redis, 'app:', 'board');
+		const store = createForgetStore({ own: { purgeUser: () => 2 } });
+		expect(await store.purgeUser(null, 'u1', undefined, { roomStore: client })).toEqual({ own: 2 });
+		expect(await remains(redis, 'app:', 'board')).toEqual(KEPT);
+	});
+
+	it('reports a failed namespace and keeps what the other one erased', async () => {
+		await seedNamespace(redis, 'app:', 'board');
+		await seedNamespace(redis, '', 'board');
+		const scan = redis.scan.bind(redis);
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		const error = await createForgetStore({}, { redis: client }).purgeUser(null, 'u1').catch((e) => e);
+		expect(error).toMatchObject({
+			code: 'ERASURE_INCOMPLETE', failedStores: ['roomOwners', 'presenceRoster'],
+			partialCounts: { roomOwners: 1, presenceRoster: 4 },
+			ownerSuccessions: [{ topic: 'board', owner: 'u2', reason: 'succeeded' }], presenceTopics: ['board']
+		});
+		expect(await remains(redis, '', 'board')).toEqual(ERASED);
 	});
 
 	it.each(['', 'app:'])('combines ioredis keyPrefix with wrapper prefix "%s" exactly once', async (appPrefix) => {

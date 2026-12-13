@@ -41,6 +41,12 @@ import { operationError } from './errors.js';
  * `options.redis` the return shape is the plain per-store breakdown,
  * byte-identical to before.
  *
+ * The realtime layer writes those hashes, so it also knows which client and
+ * key builder it used. It hands both over as `roomStore` in the fourth
+ * argument of `purgeUser`, and the sweep then covers exactly that namespace.
+ * A version that hands nothing over writes either the wrapper's namespace or
+ * the unprefixed one, and the store sweeps both.
+ *
  * The realtime layer never imports this; it only sees `{ purgeUser }`.
  *
  * @example
@@ -65,7 +71,7 @@ import { isTenantId, MAX_TENANT_ID_LEN } from './forget-identity.js';
 import { defineOptions, describeArgument, option } from './options.js';
 
 // The realtime layer's cluster key shapes (room-owner.js / presence.js /
-// tenant.js). The client key builder prefixes each family, leaving the
+// tenant.js). A client key builder can prefix each family, leaving the
 // wire topic and hash fields unchanged. The owner hash carries
 // 'o' (owner) / 'q' (join-seq allocator) / 'j:<key>' (member join seq) /
 // 'n:<key>' (cluster connection count), the presence roster carries
@@ -314,7 +320,7 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
 
 /**
  * @typedef {Object} ForgetableStore
- * @property {(tenantId: string | null, userId: string, cascade?: any) => Promise<number | Record<string, number>> | number | Record<string, number>} purgeUser
+ * @property {(tenantId: string | null, userId: string, cascade?: any, context?: any) => Promise<number | Record<string, number>> | number | Record<string, number>} purgeUser
  */
 
 /**
@@ -323,6 +329,57 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
  * @property {string | null} owner the successor, or null when the room emptied
  * @property {string} reason 'succeeded' | 'vacated'
  */
+
+/**
+ * The client and key prefixes the room sweep covers.
+ *
+ * @typedef {Object} RoomNamespaces
+ * @property {any} redis
+ * @property {string[]} owners
+ * @property {string[]} rosters
+ */
+
+/**
+ * The room namespace the realtime layer writes, when it hands its writer over.
+ * A writer this store cannot enumerate returns null, leaving the configured
+ * client in charge.
+ *
+ * @param {any} roomStore
+ * @returns {RoomNamespaces | null}
+ */
+function writerNamespaces(roomStore) {
+	if (!roomStore || typeof roomStore.key !== 'function' || typeof roomStore.redis?.scan !== 'function') return null;
+	return {
+		redis: roomStore.redis,
+		owners: [roomStore.key(OWNER_KEY_PREFIX)],
+		rosters: [roomStore.key(PRESENCE_KEY_PREFIX)]
+	};
+}
+
+/**
+ * Run one room leg over every namespace and merge the results. A topic stored
+ * in two namespaces hands over once on the wire: the first namespace that
+ * changed its owner speaks for it.
+ *
+ * @param {string[]} prefixes
+ * @param {(prefix: string) => Promise<any>} sweep
+ */
+async function sweepNamespaces(prefixes, sweep) {
+	if (prefixes.length === 1) return sweep(prefixes[0]);
+	const results = await Promise.all(prefixes.map(sweep));
+	const merged = results[0];
+	for (const result of results.slice(1)) {
+		merged.n += result.n;
+		merged.legFailures.push(...result.legFailures);
+		if (result.successions) {
+			const announced = new Set(merged.successions.map((/** @type {any} */ s) => s.topic));
+			merged.successions.push(...result.successions.filter((/** @type {any} */ s) => !announced.has(s.topic)));
+		}
+		if (result.presenceTopics) merged.presenceTopics.push(...result.presenceTopics);
+		if (result.cursorTopics) merged.cursorTopics.push(...result.cursorTopics);
+	}
+	return merged;
+}
 
 const validateOptions = defineOptions({
 	factory: 'createForgetStore',
@@ -348,7 +405,7 @@ const validateOptions = defineOptions({
  *
  * @param {Record<string, ForgetableStore | null | undefined> | Array<ForgetableStore | null | undefined>} stores
  * @param {{ redis?: any }} [options]
- * @returns {{ purgeUser: (tenantId: string | null, userId: string, cascade?: any) => Promise<Record<string, number> | { rowsAffected: Record<string, number>, ownerSuccessions: ForgetOwnerSuccession[], presenceTopics: string[], cursorTopics: string[] }> }}
+ * @returns {{ purgeUser: (tenantId: string | null, userId: string, cascade?: any, context?: { signal?: AbortSignal, roomStore?: { redis: unknown, key(name: string): string } }) => Promise<Record<string, number> | { rowsAffected: Record<string, number>, ownerSuccessions: ForgetOwnerSuccession[], presenceTopics: string[], cursorTopics: string[] }> }}
  */
 export function createForgetStore(stores, options) {
 	options = validateOptions(options);
@@ -367,35 +424,46 @@ export function createForgetStore(stores, options) {
 		throw new Error('createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)');
 	}
 	if (redis) keepCommandDataOutOfErrors(redis);
-	// Match platform.redis writes. Only ioredis adds its prefix automatically.
+	// Without a writer handed over, the rooms are under the wrapper's prefix or
+	// under none, depending on what the application put on platform.redis. The
+	// wrapper's namespace comes first, so its owner change is the one announced.
+	// Only ioredis adds its own prefix, and scanKeys accounts for that one.
 	const keyed = wrapped && typeof client.key === 'function';
-	const owners = keyed ? client.key(OWNER_KEY_PREFIX) : OWNER_KEY_PREFIX;
-	const rosters = keyed ? client.key(PRESENCE_KEY_PREFIX) : PRESENCE_KEY_PREFIX;
+	const namespaces = (/** @type {string} */ family) => keyed && client.key(family) !== family ? [client.key(family), family] : [family];
+	/** @type {RoomNamespaces} */
+	const configured = { redis, owners: namespaces(OWNER_KEY_PREFIX), rosters: namespaces(PRESENCE_KEY_PREFIX) };
 
 	return {
-		async purgeUser(tenantId, userId, cascade) {
+		async purgeUser(tenantId, userId, cascade, context) {
 			if (typeof userId !== 'string' || userId.length === 0) {
 				return redis
 					? { rowsAffected: {}, ownerSuccessions: [], presenceTopics: [], cursorTopics: [] }
 					: {};
 			}
 			tenantId = validateTenantId(tenantId);
+			const rooms = redis ? writerNamespaces(context?.roomStore) ?? configured : null;
 			const jobNames = entries.map(([name]) => name);
 			const jobs = entries.map(([name, s]) => {
 				try {
-					return Promise.resolve(/** @type {any} */ (s).purgeUser(tenantId, userId, cascade)).then((n) => ({ name, n }));
+					const purge = context === undefined
+						? /** @type {any} */ (s).purgeUser(tenantId, userId, cascade)
+						: /** @type {any} */ (s).purgeUser(tenantId, userId, cascade, context);
+					return Promise.resolve(purge).then((n) => ({ name, n }));
 				} catch (error) {
 					return Promise.reject(error);
 				}
 			});
-			if (redis) {
+			if (rooms) {
 				const scope = tenantId == null ? null : tenantId;
 				// The two cluster legs never reject the whole job: each surfaces
 				// its per-room/-roster failures in `legFailures` so a room that
 				// already committed still contributes its succession.
+				keepCommandDataOutOfErrors(rooms.redis);
 				jobNames.push('roomOwners', 'presenceRoster');
-				jobs.push(evictOwnerUser(redis, owners, scope, userId).then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures })));
-				jobs.push(purgePresenceRoster(redis, rosters, scope, userId).then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })));
+				jobs.push(sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
+					.then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures }))));
+				jobs.push(sweepNamespaces(rooms.rosters, (prefix) => purgePresenceRoster(rooms.redis, prefix, scope, userId)
+					.then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures }))));
 			}
 			const settled = await Promise.allSettled(jobs);
 			/** @type {Record<string, number>} */

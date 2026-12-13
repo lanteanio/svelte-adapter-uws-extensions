@@ -13,11 +13,23 @@
 
 export type { ForgetIdentity } from './forget-identity.js';
 
+/**
+ * What the realtime layer passes alongside a purge. `signal` fires when the
+ * erasure run was abandoned. `roomStore` is the client and key builder the
+ * platform writes room presence and ownership with. It applies to those two
+ * key families only. Every composed store receives the same object.
+ */
+export interface ForgetPurgeContext {
+	signal?: AbortSignal;
+	roomStore?: { redis: unknown; key(name: string): string };
+}
+
 export interface ForgetableStore {
 	purgeUser(
 		tenantId: string | null,
 		userId: string,
-		cascade?: unknown
+		cascade?: unknown,
+		context?: ForgetPurgeContext
 	): Promise<number | Record<string, number>> | number | Record<string, number>;
 }
 
@@ -49,13 +61,16 @@ export interface ForgetEnvelope {
 export interface ForgetStoreOptions {
 	/**
 	 * The same Redis client the app stashes on `platform.redis` (a raw ioredis
-	 * instance, or a client wrapper exposing one on `.redis`). Pass the wrapper
-	 * to both only if Realtime supports the `key()` prefix on room keys.
-	 * With raw-only Realtime versions, pass the raw instance to both. Opts the purge
+	 * instance, or a client wrapper exposing one on `.redis`). Opts the purge
 	 * into the cluster-wide room-owner force-evict (atomic per-room script
 	 * mirroring the realtime leave transition's successor rule, ownership
 	 * checked in-script) and the presence-roster field erasure, both scoped to
 	 * the purged tenant. Switches the resolved shape to {@link ForgetEnvelope}.
+	 *
+	 * When the caller passes `roomStore`, the sweep uses that client and key
+	 * builder and nothing else. Otherwise a wrapper with a `keyPrefix` sweeps
+	 * its own rooms and the unprefixed ones, because older Realtime versions
+	 * write rooms without the prefix.
 	 */
 	redis?: unknown;
 }
@@ -84,7 +99,8 @@ export interface ForgetStore {
 	purgeUser(
 		tenantId: string | null,
 		userId: string,
-		cascade?: unknown
+		cascade?: unknown,
+		context?: ForgetPurgeContext
 	): Promise<Record<string, number> | ForgetEnvelope>;
 }
 

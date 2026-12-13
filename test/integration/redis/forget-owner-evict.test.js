@@ -41,29 +41,54 @@ describe('createForgetStore cluster owner eviction (integration)', () => {
 		}
 	}
 
-	it('purges wrapped room hashes without touching raw rooms on the same backend', async () => {
+	// Two applications share one backend, and each layout puts a raw or wrapped
+	// client on platform.redis. `written` is the namespace that client writes.
+	const families = ['__live-room-owner:', '__live-presence:', '__live-presence:\0cursors:'];
+	const other = 'inttest-forget-other:';
+	const namespaces = () => [client.key(''), '', other];
+	async function seedEverywhere(topic) {
+		for (const ns of namespaces()) {
+			await redis.hset(ns + families[0] + topic, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
+			for (const family of families.slice(1)) await redis.hset(ns + family + topic, 'c:u1', '1', 'd:u1', '{}');
+		}
+	}
+	async function kept(ns, topic) {
+		return (await redis.hget(ns + families[0] + topic, 'o')) === 'u1'
+			&& (await redis.exists(ns + families[1] + topic)) === 1
+			&& (await redis.exists(ns + families[2] + topic)) === 1;
+	}
+
+	it('sweeps the wrapped and the unprefixed rooms when the writer is unknown', async () => {
 		const topic = '@t/team/board';
-		const owner = '__live-room-owner:' + topic;
-		const presence = '__live-presence:' + topic;
-		const cursor = '__live-presence:\0cursors:' + topic;
-		for (const key of [owner, client.key(owner)]) {
-			await redis.hset(key, 'o', 'u1', 'j:u1', '1', 'j:u2', '2');
-		}
-		for (const key of [presence, cursor, client.key(presence), client.key(cursor)]) {
-			await redis.hset(key, 'c:u1', '1', 'd:u1', '{}');
-		}
+		await resetBackendKeys(client, other + '*');
+		await seedEverywhere(topic);
 		const result = await createForgetStore({}, { redis: client }).purgeUser('team', 'u1');
 		expect(result).toEqual({
-			rowsAffected: { roomOwners: 1, presenceRoster: 4 },
+			rowsAffected: { roomOwners: 2, presenceRoster: 8 },
 			ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
 			presenceTopics: [topic], cursorTopics: [topic]
 		});
-		expect(await redis.hget(client.key(owner), 'o')).toBe('u2');
-		expect(await redis.hget(owner, 'o')).toBe('u1');
-		for (const key of [presence, cursor]) {
-			expect(await redis.exists(client.key(key))).toBe(0);
-			expect(await redis.hget(key, 'c:u1')).toBe('1');
+		for (const ns of [client.key(''), '']) {
+			expect(await redis.hget(ns + families[0] + topic, 'o')).toBe('u2');
+			expect(await redis.exists(ns + families[1] + topic)).toBe(0);
+			expect(await redis.exists(ns + families[2] + topic)).toBe(0);
 		}
+		expect(await kept(other, topic)).toBe(true);
+	});
+
+	it('erases only the rooms of the writer handed over, whatever client the store was given', async () => {
+		const topic = '@t/team/board';
+		const raw = { redis, key: (name) => name };
+		for (const [given, roomStore, written] of [
+			[client, client, client.key('')], [client, raw, ''], [redis, client, client.key('')], [redis, raw, '']
+		]) {
+			await seedEverywhere(topic);
+			const result = await createForgetStore({}, { redis: given }).purgeUser('team', 'u1', undefined, { roomStore });
+			expect(result.rowsAffected).toEqual({ roomOwners: 1, presenceRoster: 4 });
+			expect(result.ownerSuccessions).toEqual([{ topic, owner: 'u2', reason: 'succeeded' }]);
+			for (const ns of namespaces()) expect(await kept(ns, topic)).toBe(ns !== written);
+		}
+		await resetBackendKeys(client, other + '*');
 	});
 
 	it('evicts a remotely-owned room via the real Lua: successor, membership removal, TTL refresh', async () => {
