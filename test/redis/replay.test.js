@@ -1562,29 +1562,45 @@ describe('redis replay', () => {
 	});
 
 	describe('storage failure', () => {
-		function failEval(c, refused = true) {
+		function failEval(c, circuit = false) {
 			const orig = c.redis.eval;
 			const failure = new Error('redis down');
-			if (refused) failure.code = 'CIRCUIT_BROKEN';
+			if (circuit) failure.code = 'CIRCUIT_BROKEN';
 			c.redis.eval = async () => { throw failure; };
 			return { failure, restore: () => { c.redis.eval = orig; } };
 		}
 
-		it('reports an ambiguous append and preserves the storage error', async () => {
-			const r = createReplay(client);
-			const { failure, restore } = failEval(client, false);
+		it.each([false, true])('reports an ambiguous append and preserves the storage error (reused error %s)', async reused => {
+			const r = createReplay(client, { localFanoutOnStorageFailure: true });
+			let failure = new Error('redis down');
+			if (reused) {
+				const { restore } = failEval(client);
+				const durable = createReplay(client);
+				const outage = await durable.publish(platform, 'chat', 'created', { id: 0 });
+				durable.destroy();
+				expect(outage.outcome).toBe('storage-rejected');
+				failure = outage.error;
+				restore();
+			}
+			const evalScript = client.redis.eval;
+			client.redis.eval = async (...args) => {
+				const result = await evalScript(...args);
+				if (args[1] === 5 && Array.isArray(result)) throw failure;
+				return result;
+			};
 
 			const result = await r.publish(platform, 'chat', 'created', { id: 1 });
 			expect(result).toEqual({ outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false, error: failure });
 			expect(result.error).toBe(failure);
 			expect(platform.published).toHaveLength(0);
 
-			restore();
+			client.redis.eval = evalScript;
+			expect((await r.read('chat', 0)).events).toHaveLength(1);
 		});
 
-		it('falls back to platform.publish when localFanoutOnStorageFailure: true', async () => {
+		it.each([false, true])('falls back to platform.publish on a confirmed refusal (circuit open %s)', async circuit => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true });
-			const { restore } = failEval(client);
+			const { restore } = failEval(client, circuit);
 			platform.subscribers = () => 1;
 
 			const result = await r.publish(platform, 'chat', 'created', { id: 1 });
@@ -1598,9 +1614,9 @@ describe('redis replay', () => {
 			restore();
 		});
 
-		it('warns once carrying requestId on the localFanout fallback, then suppresses', async () => {
+		it.each([false, true])('warns once carrying requestId on fallback, then suppresses (circuit open %s)', async circuit => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true });
-			const { restore } = failEval(client);
+			const { restore } = failEval(client, circuit);
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));
 			try {
@@ -1613,16 +1629,18 @@ describe('redis replay', () => {
 			}
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-ss', error: { name: 'Error', code: 'CIRCUIT_BROKEN', message: 'redis down' } });
+			expect(record.attributes).toEqual({ requestId: 'req-ss', error: { name: 'Error', code: circuit ? 'CIRCUIT_BROKEN' : null, message: 'redis down' } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 		});
 
-		it('cuts the topic keys out of a fallback report whose error repeats them', async () => {
+		it.each([false, true])('cuts the topic keys out of a fallback report whose error repeats them (circuit open %s)', async circuit => {
 			const r = createReplay(client, { localFanoutOnStorageFailure: true });
 			const orig = client.redis.eval;
 			client.redis.eval = async (_script, _numKeys, ...keys) => {
-				throw Object.assign(new Error("backend refused '" + keys.join("', '") + "'"), { code: 'CIRCUIT_BROKEN' });
+				const failure = new Error("backend refused '" + keys.join("', '") + "'");
+				if (circuit) failure.code = 'CIRCUIT_BROKEN';
+				throw failure;
 			};
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));

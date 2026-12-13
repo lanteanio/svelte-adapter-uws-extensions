@@ -283,7 +283,7 @@ describe('causes', () => {
 		client.redis.xadd = failing;
 		client.redis.multi = () => { throw refused; };
 		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: RECORD });
-		expect(outcome).toBe('indeterminate');
+		expect(outcome).toBe('storage-rejected');
 		expect(error).toBeInstanceOf(ReplyError);
 		expect(error.message).toBe(refused.message);
 		expect(error.command).toEqual({ name: 'evalsha' });
@@ -298,7 +298,12 @@ describe('causes', () => {
 		const oldStack = refused.stack;
 		refused.message = 'storage command failed';
 		const outer = new Error('transaction failed', { cause: { attempts: [{ originalError: refused }] } });
-		client.redis.eval = async () => { throw outer; };
+		const evalScript = client.redis.eval;
+		client.redis.eval = async (...args) => {
+			const result = await evalScript(...args);
+			if (args[1] === 5 && Array.isArray(result)) throw outer;
+			return result;
+		};
 		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 });
 		expect(outcome).toBe('indeterminate');
 		const reported = error.cause.attempts[0].originalError;
@@ -315,7 +320,7 @@ describe('causes', () => {
 		const replay = track(createReplay(client, {}));
 		client.redis.eval = async () => { throw new ReplyError(`ERR unknown command 'EVALSHA', with args beginning with: 'app:replay:${TOKEN}' '${RECORD}' `); };
 		const { error, outcome } = await replay.publish(mockPlatform(), 'room', 'created', { body: 1 });
-		expect(outcome).toBe('indeterminate');
+		expect(outcome).toBe('storage-rejected');
 		expect(error.message).toBe("ERR unknown command 'EVALSHA', with args beginning with: <redacted>");
 		expectHandedOn(error);
 	});

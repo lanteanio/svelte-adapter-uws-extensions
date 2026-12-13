@@ -1,4 +1,17 @@
-import { evalCached } from '../shared/eval-cached.js';
+import { commandWasUnsent, evalCached } from '../shared/eval-cached.js';
+
+// Neither append script issues an unprotected command after ZADD or XADD.
+// A server refusal here precedes the append. Maintenance errors after the
+// append are returned separately, and a missing reply proves nothing.
+export function rejectedAppend(error) {
+	if (commandWasUnsent(error) || error?.code === 'CIRCUIT_BROKEN') return true;
+	if (error?.name !== 'ReplyError') return false;
+	// ioredis identifies the command that received the server response.
+	// Some clients retain only the Redis error code and message.
+	if (error.command?.name === 'eval' || error.command?.name === 'evalsha') return true;
+	return /^(?:OOM|READONLY|NOPERM|NOAUTH|LOADING|MISCONF|NOREPLICAS|BUSY|CLUSTERDOWN|TRYAGAIN|MOVED|ASK|WRONGTYPE|CROSSSLOT)\b/.test(error.message)
+		|| /^ERR (?:ACL failure in script|The user executing the script can't run this command)\b/.test(error.message);
+}
 
 // Keep one state key per topic. A numeric token represents a vacant generation,
 // 'c' an active counter, and 'f:<decimal>' a caller-numbered retention floor.

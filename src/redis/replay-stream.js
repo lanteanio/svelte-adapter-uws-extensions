@@ -26,7 +26,7 @@ import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topic
 import { evalCached } from '../shared/eval-cached.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, rejectedAppend } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -693,7 +693,7 @@ export function createStreamReplay(client, options = {}) {
 					}
 				}
 			} catch (err) {
-				const rejected = reserving || err?.code === 'CIRCUIT_BROKEN' || err?.code === REPLICATION_CAPACITY;
+				const rejected = rejectedAppend(err) || reserving || err?.code === REPLICATION_CAPACITY;
 				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc({ topic: mt(topic) });
 				if (!warnedStorageFallback) {

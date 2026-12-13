@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createMockLua } from './_mock-lua.js';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
+import { unsentCommand } from '../shared/eval-cached.js';
 
 /**
  * The matcher SCAN MATCH, KEYS and PSUBSCRIBE all run through in Redis,
@@ -486,6 +487,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	}
 
 	function mockRedis() {
+		let evalStarted = 0;
 		const listeners = new Map();
 		const subscribedChannels = new Set();
 		const subscribedPatterns = new Set();
@@ -1270,6 +1272,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			async eval(script, numKeys, ...args) {
+				evalStarted++;
 				if (!scriptDigests.has(script)) luaServer().compile(script);
 				cacheScript(script);
 				return runAtomic(() => luaServer().evaluate(script, args.slice(0, numKeys), args.slice(numKeys)));
@@ -1327,7 +1330,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			defineCommand(name, { lua }) {
-				r[name] = async (numKeys, ...args) => r.eval(lua, numKeys, ...args);
+				r[name] = async (numKeys, ...args) => {
+					// A connection double can refuse the send before delegating
+					// to eval. Once any script ran, assume a lost reply is possible.
+					const before = evalStarted;
+					try { return await r.eval(lua, numKeys, ...args); }
+					catch (error) { throw evalStarted === before ? unsentCommand(error) : error; }
+				};
 				// Record the eval shape so commandKeys slots a pipelined call of
 				// this command correctly (numKeys leads, then the keys).
 				evalShapedCommands.add(String(name).toLowerCase());

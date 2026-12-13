@@ -920,7 +920,7 @@ describe('redis replay (stream backend)', () => {
 
 			client.redis.eval = async () => { throw new Error('eval failed'); };
 
-			await expect(r.publish(platform, 'chat', 'msg', { id: 1 })).resolves.toMatchObject({ outcome: 'indeterminate', persisted: null, broadcasted: false, error: { message: 'eval failed' } });
+			await expect(r.publish(platform, 'chat', 'msg', { id: 1 })).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false, error: { message: 'eval failed' } });
 			expect(breaker.failures).toBe(1);
 
 			breaker.destroy();
@@ -929,18 +929,28 @@ describe('redis replay (stream backend)', () => {
 
 	describe('storage failure', () => {
 		it('reports an ambiguous append and preserves the storage error', async () => {
-			const r = createReplay(client, { storage: 'stream' });
+			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
 			const failure = new Error('redis down');
-			client.redis.eval = async () => { throw failure; };
+			const evalScript = client.redis.eval;
+			client.redis.eval = async (...args) => {
+				const result = await evalScript(...args);
+				if (args[1] === 5 && Array.isArray(result)) throw failure;
+				return result;
+			};
 
 			const result = await r.publish(platform, 'chat', 'msg', { id: 1 });
 			expect(result).toEqual({ outcome: 'indeterminate', phase: 'storage', persisted: null, broadcasted: false, error: failure });
 			expect(result.error).toBe(failure);
+			expect(platform.published).toHaveLength(0);
+			client.redis.eval = evalScript;
+			expect((await r.read('chat', 0)).events).toHaveLength(1);
 		});
 
-		it('publish falls back to platform.publish when localFanoutOnStorageFailure: true', async () => {
+		it.each([false, true])('falls back to platform.publish on a confirmed refusal (circuit open %s)', async circuit => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
-			client.redis.eval = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
+			const failure = new Error('redis down');
+			if (circuit) failure.code = 'CIRCUIT_BROKEN';
+			client.redis.eval = async () => { throw failure; };
 			platform.subscribers = () => 1;
 
 			const result = await r.publish(platform, 'chat', 'msg', { id: 1 });

@@ -1,9 +1,11 @@
 import { createServer, connect } from 'node:net';
+import { randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
 import { createBackendClient } from '../helpers/backend.js';
 import { createRedisClient } from '../../../src/redis/index.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from '../../../src/shared/caps.js';
 import { createRateLimit } from '../../../src/redis/ratelimit.js';
+import { createReplay } from '../../../src/redis/replay.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { captureRegistered } from '../../helpers/diagnostic-line.js';
@@ -184,6 +186,35 @@ async function proxyClient(options = {}, key) {
 		async close() { client.redis.disconnect(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); await admin.quit(); }
 	};
 }
+
+it.each(['sortedset', 'stream'])('distinguishes a lost %s reply from a publish during the outage', async storage => {
+	const topic = 'inttest-outage-' + randomUUID();
+	const fixture = await proxyClient({ lazyConnect: true }, 'replay:seq:{' + topic + '}');
+	const { client, admin, gate } = fixture;
+	const reader = createReplay(admin, { storage });
+	const store = createReplay(client, { storage, localFanoutOnStorageFailure: true });
+	const platform = { publish: vi.fn(() => true) };
+	try {
+		await expect(reader.publish({ publish: () => true }, topic, 'msg', 0)).resolves.toMatchObject({ outcome: 'committed' });
+		// The cold command first waits offline. Let the socket become ready
+		// and deliver that command, but withhold its reply from the writer.
+		client.redis.once('ready', () => { gate.inbound = true; });
+		const pending = store.publish(platform, topic, 'msg', 1);
+		await vi.waitFor(async () => expect((await reader.read(topic, 0)).events).toHaveLength(2), { timeout: 5000 });
+		gate.outbound = true;
+		const closed = new Promise(resolve => client.redis.once('close', resolve));
+		client.redis.stream.destroy();
+		await closed;
+		await expect(pending).resolves.toMatchObject({ outcome: 'indeterminate', persisted: null, broadcasted: false });
+		expect(platform.publish).not.toHaveBeenCalled();
+
+		await expect(store.publish(platform, topic, 'msg', 2)).resolves.toMatchObject({
+			outcome: 'degraded', persisted: false, broadcasted: true
+		});
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith(topic, 'msg', 2, { seq: false, relay: false });
+		expect((await reader.read(topic, 0)).events).toHaveLength(2);
+	} finally { store.destroy(); reader.destroy(); await fixture.close(); }
+});
 
 it('refuses an entire offline pipeline that straddles capacity, preserving later reply alignment', async () => {
 	const keys = ['inttest-pipeline:{capacity}:a', 'inttest-pipeline:{capacity}:b', 'inttest-pipeline:{capacity}:c'];

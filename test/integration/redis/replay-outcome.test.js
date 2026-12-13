@@ -53,6 +53,26 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		await expect(b.publish(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'indeterminate', phase: 'fanout', persisted: false, broadcasted: null });
 	});
 
+	it.each(['OOM', 'READONLY', 'NOPERM'])('delivers locally on a Redis %s refusal before append', async refusal => {
+		const store = setup({ localFanoutOnStorageFailure: true }, redis => {
+			const define = redis.defineCommand.bind(redis);
+			redis.defineCommand = (name, options) => {
+				// Return a real server error before the append without changing
+				// memory, failover or ACL settings for other users of the server.
+				const lua = options.lua.includes('local function maintain()')
+					? `do return redis.error_reply('${refusal} rejected') end\n` + options.lua
+					: options.lua;
+				return define(name, { ...options, lua });
+			};
+		});
+		const platform = { publish: vi.fn(() => true) };
+		await expect(store.publish(platform, 'a', 'e', 1)).resolves.toMatchObject({
+			outcome: 'degraded', persisted: false, broadcasted: true, error: { message: refusal + ' rejected' }
+		});
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('a', 'e', 1, { seq: false, relay: false });
+		expect((await store.read('a', 0)).events).toEqual([]);
+	});
+
 	it('does not deliver or retry when the real append succeeds and the reply is lost', async () => {
 		const lost = new Error('reply was disconnected'), platform = { publish: vi.fn() };
 		const store = setup({ localFanoutOnStorageFailure: true }, redis => {
