@@ -67,7 +67,7 @@ Every `set` resets the TTL to `ttl`. By default `get` and `touch` also extend th
 | `identify` | - | `(ctx) => token` for the lifecycle layer below: extract the token from the WS upgrade context (a cookie). Absent or falsy => anonymous connection. |
 | `maxAgeMs` | - | Absolute session lifetime (ms), independent of the sliding `ttl`. A session older than this loads as anonymous (forces re-auth regardless of activity). Off by default. |
 | `onLoadError` | `'reject'` | What `withHooks` does when the store is unreachable at connect (or `identify` throws): `'reject'` fails closed (refuse the upgrade), `'anonymous'` fails open. An unknown/expired token is never an error - always a clean anonymous connection. |
-| `breaker` | - | Optional circuit breaker for session operations. A custom breaker must implement `guard()`. Disconnect writes bypass the breaker. |
+| `breaker` | - | Optional circuit breaker for session operations. A custom observer with only `success()` and `failure()` receives results but cannot refuse a call. Disconnect writes bypass the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### Lifecycle wiring (`create` / `withHooks` / `of`)

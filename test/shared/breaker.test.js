@@ -15,6 +15,9 @@ import { createGroup } from '../../src/redis/groups.js';
 import { createCursor } from '../../src/redis/cursor.js';
 import { createCrdtCluster } from '../../src/redis/crdt.js';
 import { createTopicBroadcast } from '../../src/redis/topic-broadcast.js';
+import { createDistributedSession } from '../../src/redis/session.js';
+import { createDistributedLock } from '../../src/redis/lock.js';
+import { createLeader } from '../../src/redis/leader.js';
 
 function mockWs(userData = {}) {
 	const subscriptions = new Set();
@@ -28,6 +31,30 @@ function mockWs(userData = {}) {
 }
 
 describe('circuit breaker', () => {
+	it('reports results to a custom observer without an admission guard', async () => {
+		const client = mockRedisClient();
+		const breaker = { success: vi.fn(), failure: vi.fn() };
+		const session = createDistributedSession(client, { breaker });
+		const token = await session.create({ user: 'alice' });
+		expect(await session.get(token)).toEqual({ d: { user: 'alice' }, c: expect.any(Number) });
+		expect(breaker.success).toHaveBeenCalled();
+		breaker.success.mockClear();
+		const lock = createDistributedLock(client, { breaker });
+		await expect(lock.withLock('item', async () => 42)).resolves.toBe(42);
+		expect(breaker.success).toHaveBeenCalled();
+		breaker.success.mockClear();
+		const leader = createLeader(client, { breaker });
+		try {
+			await vi.waitFor(() => expect(leader.isLeader()).toBe(true));
+			expect(breaker.success).toHaveBeenCalled();
+		} finally {
+			await leader.stop();
+		}
+		const unavailable = new Error('unavailable');
+		await expect(withBreaker(breaker, async () => { throw unavailable; })).rejects.toBe(unavailable);
+		expect(breaker.failure).toHaveBeenCalledWith(unavailable, undefined);
+	});
+
 	describe('per-key isolation', () => {
 		it('one key can break without tripping another key or the default', () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 2 });

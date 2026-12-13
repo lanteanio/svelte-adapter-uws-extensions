@@ -9,7 +9,10 @@ export function admittedBreaker(b, release, key) {
 export const noCancellation = () => {};
 
 export function guardBreaker(b, key) {
-	if (!b) return noCancellation;
-	const release = b.guard(key);
+	// Older observers only implement success and failure. They record the
+	// outcome but have no admission decision or probe slot to release.
+	const guard = b?.guard;
+	if (guard === undefined) return noCancellation;
+	const release = guard.call(b, key);
 	return typeof release === 'function' ? release : noCancellation;
 }
