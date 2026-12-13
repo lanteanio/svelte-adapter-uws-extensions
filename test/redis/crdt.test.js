@@ -14,6 +14,7 @@ import { createCircuitBreaker } from '../../src/shared/breaker.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { createDocInstance, createBackend, itemsOf } from '../helpers/crdt-replica-harness.js';
+import { captureRegistered } from '../helpers/diagnostic-line.js';
 
 /** Let the deferred subscribe + publish + synchronous delivery settle. */
 const settle = async () => {
@@ -1892,6 +1893,56 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			client.redis.publish = publish;
 			a.destroy();
 			b.destroy();
+		}
+	});
+
+	it('counts incompatible peer frames and reports only the first until a valid peer frame arrives', async () => {
+		const client = mockRedisClient('crdtversion:');
+		const cluster = createCrdtCluster(client);
+		const peer = recorder();
+		cluster.onMessage(peer.handlers);
+		const capture = captureRegistered();
+		const send = fields => client.redis.publish(client.key('crdt:events'), JSON.stringify({
+			i: 'private-peer', k: 'u', d: 'private-key', t: 'private-doc', ...fields
+		}));
+		try {
+			await settle();
+			await send({ v: 'private-version', b: 'AQID' });
+			await send({ v: -1, b: 'AQID' });
+			await send({ v: 1, b: [256] });
+			await send({ v: 3, k: 'unknown', b: 'AQID' });
+			await send({ v: 3, b: 'invalid!' });
+			await send({ v: 3, t: '__system', b: 'AQID' });
+			await send({ v: 3, i: cluster.instanceId, b: 'AQID' });
+			expect(capture.records).toEqual([]);
+
+			// A byte array and a state vector in v both identify the original format.
+			await send({ b: [1, 2, 3] });
+			await send({ v: [1], k: 'sreq' });
+			await send({ v: 1, k: 'srep', to: cluster.instanceId, b: [2] });
+			await send({ v: 2, i: cluster.instanceId, b: 'AQID' });
+			await send({ v: 2, b: 'bad!' });
+			await send({ v: 3, k: 'part', p: 'private-part', n: 0, of: 1, e: { v: 3, k: 'u' }, x: 'AQID' });
+			expect(capture.records).toHaveLength(1);
+			expect(peer.updates).toEqual([]);
+			expect(peer.syncRequests).toEqual([]);
+			expect(peer.syncReplies).toEqual([]);
+
+			await send({ v: 2, b: 'AQID' });
+			await send({ v: 99, b: 'AQID' });
+			await send({ v: 99, k: 'sreq', sv: '' });
+			expect(peer.updates).toHaveLength(1);
+			expect(capture.records.map(r => r.attributes)).toEqual([
+				{ version: 1, expected: 2, dropped: 1 },
+				{ version: 99, expected: 2, dropped: 5 }
+			]);
+			for (const record of capture.records) {
+				expect(record).toMatchObject({ event: 'redis.crdt.version.mismatch', dataClass: 'operational', severity: 'warn' });
+				expect(JSON.stringify(record)).not.toMatch(/private|AQID/);
+			}
+		} finally {
+			capture.stop();
+			cluster.destroy();
 		}
 	});
 

@@ -191,6 +191,20 @@ function encodeBase64(bytes) {
 	return Buffer.from(bytes).toString('base64');
 }
 
+/** Check the wire form without allocating a buffer for rejected versions. */
+function validBase64(str) {
+	const len = str.length;
+	if (len === 0) return true;
+	if ((len & 3) !== 0) return false;
+	let end = len;
+	if (str.charCodeAt(end - 1) === 61) {
+		end--;
+		if (str.charCodeAt(end - 1) === 61) end--;
+	}
+	const body = end === len ? str : str.slice(0, end);
+	return !BASE64_INVALID_CHAR.test(body);
+}
+
 /**
  * Decode a standard padded base64 string into a Uint8Array (zero-copy view
  * over the decoded Buffer), or null when malformed.
@@ -198,16 +212,8 @@ function encodeBase64(bytes) {
  * @returns {Uint8Array | null}
  */
 function decodeBase64(str) {
-	const len = str.length;
-	if (len === 0) return EMPTY_BYTES;
-	if ((len & 3) !== 0) return null;
-	let end = len;
-	if (str.charCodeAt(end - 1) === 61) {
-		end--;
-		if (str.charCodeAt(end - 1) === 61) end--;
-	}
-	const body = end === len ? str : str.slice(0, end);
-	if (BASE64_INVALID_CHAR.test(body)) return null;
+	if (str.length === 0) return EMPTY_BYTES;
+	if (!validBase64(str)) return null;
 	const buf = Buffer.from(str, 'base64');
 	return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
@@ -927,9 +933,45 @@ export function createCrdtCluster(client, options = {}) {
 		if (started.some((p) => pending.has(p))) throw relayPending();
 	}
 
+	// Only inspect incompatible traffic or the first good frame after it.
+	// The original format had no version tag and put the state vector in v.
+	let versionMismatch = false;
+	let incompatibleFrames = 0;
+	function observeVersion(frame) {
+		const { v, i, d, k, t } = frame;
+		if (!i || typeof i !== 'string' || i === instanceId || typeof d !== 'string' || !validator.acceptEnvelope(t, k)) return;
+		const vector = k === KIND_SYNC_REQUEST && Array.isArray(v);
+		const version = v === undefined || vector ? 1 : v;
+		if (!Number.isSafeInteger(version) || version < 1) return;
+		if (k === KIND_PART) {
+			const { n, of, p, x, e } = frame;
+			if (typeof p !== 'string' || typeof x !== 'string' || !Number.isSafeInteger(n) || !Number.isSafeInteger(of) || n < 0 || n >= of) return;
+			if (n === 0 && (!e || e.v !== v || (e.k !== KIND_UPDATE && e.k !== KIND_SYNC_REPLY))) return;
+		} else {
+			if (k !== KIND_UPDATE && k !== KIND_SYNC_REQUEST && k !== KIND_SYNC_REPLY) return;
+			if (k === KIND_SYNC_REPLY && typeof frame.to !== 'string') return;
+			const bytes = vector ? v : k === KIND_SYNC_REQUEST ? frame.sv : frame.b;
+			if (version === 1) {
+				if (!Array.isArray(bytes) || !bytes.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
+			} else if (typeof bytes !== 'string' || !validBase64(bytes)) return;
+		}
+		if (version === ENVELOPE_VERSION) {
+			versionMismatch = false;
+			return;
+		}
+		incompatibleFrames++;
+		if (versionMismatch) return;
+		versionMismatch = true;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CRDT_VERSION, {
+			attributes: { version, expected: ENVELOPE_VERSION, dropped: incompatibleFrames }
+		});
+	}
+
 	/** Apply one relay envelope from a peer. */
 	function receive(parsed) {
-		if (!parsed || typeof parsed !== 'object' || parsed.v !== ENVELOPE_VERSION) return;
+		if (!parsed || typeof parsed !== 'object') return;
+		if (parsed.v !== ENVELOPE_VERSION || versionMismatch) observeVersion(parsed);
+		if (parsed.v !== ENVELOPE_VERSION) return;
 		if (parsed.i === instanceId) {
 			// This instance's subscriber received its own round request, so
 			// the receivers counted for the round include it.

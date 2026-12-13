@@ -125,6 +125,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe) | `redis.pubsub.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended) | `redis.pubsub.subscriber.ended` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-CRDT-VERSION](#extensions-err-crdt-version) | `redis.crdt.version.mismatch` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.version.mismatch severity=warn] The CRDT relay dropped a frame from an incompatible peer.` |
 | [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection) | `redis.aggregate-generations.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber) | `redis.smooth.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER](#extensions-err-topic-broadcast-subscriber) | `redis.topic-broadcast.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscriber.failed severity=error] The topic-broadcast subscriber connection reported an error.` |
@@ -1386,6 +1387,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure. Updates missed during the outage are not recovered automatically.
 - **Next action:** Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.
 - **Runtime help:** `docs/errors.md#extensions-err-crdt-subscriber`
+- **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
+
+<a id="extensions-err-crdt-version"></a>
+## `EXTENSIONS-ERR-CRDT-VERSION`
+
+- **Code/event:** `redis.crdt.version.mismatch`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.version.mismatch severity=warn] The CRDT relay dropped a frame from an incompatible peer.`
+- **Cause:** Workers sharing the Redis relay use different CRDT envelope versions.
+- **Consequence:** Edits may diverge. Each coordinator counts dropped frames and reports the first until a compatible peer frame arrives.
+- **Automatic recovery:** Compatible frames still pass. Redis does not replay dropped frames.
+- **Next action:** Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.
+- **Runtime help:** `docs/errors.md#extensions-err-crdt-version`
 - **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
 
 <a id="extensions-err-aggregate-generation-connection"></a>

@@ -131,6 +131,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBSUB_SUBSCRIBE: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBE',
 	PUBSUB_SUBSCRIBER_ENDED: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED',
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
+	CRDT_VERSION: 'EXTENSIONS-ERR-CRDT-VERSION',
 	AGGREGATE_GENERATION_CONNECTION: 'EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION',
 	CRDT_SUBSCRIBE: 'EXTENSIONS-ERR-CRDT-SUBSCRIBE',
 	SMOOTH_SUBSCRIBE: 'EXTENSIONS-ERR-SMOOTH-SUBSCRIBE',
@@ -1202,6 +1203,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: REDIS_RECONNECTS + ' Updates missed during the outage are not recovered automatically.',
 		nextAction: 'Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.',
 		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-subscriber'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.CRDT_VERSION,
+		event: 'redis.crdt.version.mismatch', component: 'runtime.redis.crdt', severity: 'warn',
+		problemPrefix: 'The CRDT relay dropped a frame from an incompatible peer.',
+		cause: 'Workers sharing the Redis relay use different CRDT envelope versions.',
+		consequence: 'Edits may diverge. Each coordinator counts dropped frames and reports the first until a compatible peer frame arrives.',
+		automaticRecovery: 'Compatible frames still pass. Redis does not replay dropped frames.',
+		nextAction: 'Stop all workers, deploy the same version on every instance and check that replicas agree before accepting new edits.',
+		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-version'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.AGGREGATE_GENERATION_CONNECTION,

@@ -110,6 +110,12 @@ with the key prefix. Those checks do not provide confidentiality.
 
 Use the same prerelease on all workers. The bus carries updates in version 2 envelopes with base64 payloads. See [the CRDT upgrade steps](../../MIGRATION.md#redis-crdt-bus-envelopes).
 
+The coordinator drops incompatible frames and reports
+[`redis.crdt.version.mismatch`](../errors.md#extensions-err-crdt-version)
+once until a compatible peer frame arrives. The diagnostic gives the peer
+version, the expected version and the coordinator's cumulative `dropped`
+count. It includes no document names or content.
+
 ## Coordinator options
 
 | Option | Default | Behavior |
