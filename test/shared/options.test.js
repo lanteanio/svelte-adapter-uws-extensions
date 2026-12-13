@@ -315,10 +315,19 @@ describe('option descriptions and masked arguments', () => {
 			'is this prose? ' + '&password=***'.repeat(repeats)
 		];
 		const samples = [inputs(2500), inputs(10000)];
+		// Exclude time spent descheduled. Windows can report CPU time in
+		// 15.6 ms ticks, so average over several ticks even on fast hosts.
+		const cpu = process.threadCpuUsage ?? process.cpuUsage;
 		const elapsed = values => {
-			const start = performance.now();
-			for (const value of values) describeArgument(value);
-			return performance.now() - start;
+			const start = cpu();
+			let used = 0, runs = 0;
+			do {
+				for (const value of values) describeArgument(value);
+				runs++;
+				const { user, system } = cpu(start);
+				used = user + system;
+			} while (used < 64_000);
+			return used / runs;
 		};
 		for (const values of samples) elapsed(values);
 		const times = [[], []];
@@ -328,7 +337,7 @@ describe('option descriptions and masked arguments', () => {
 		const [short, long] = times.map(values => values.sort((a, b) => a - b)[3]);
 		// Four times the input would take sixteen times as long with quadratic work.
 		expect(long / short).toBeLessThan(12);
-	});
+	}, 30_000);
 
 	it('describeArgument masks the userinfo, query and fragment of a URL wherever the rendering carries one', () => {
 		expect(describeArgument(URL_TEXT)).toBe('"postgres://***@db.internal:5432/app"');
