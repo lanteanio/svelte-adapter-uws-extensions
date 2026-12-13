@@ -95,7 +95,11 @@ import { defineOptions, option } from '../shared/options.js';
  * BEGIN
  *   PERFORM pg_notify('table_changes', json_build_object(
  *     'table', TG_TABLE_NAME,
- *     'op', lower(TG_OP),
+ *     'op', CASE TG_OP
+ *       WHEN 'INSERT' THEN 'created'
+ *       WHEN 'UPDATE' THEN 'updated'
+ *       WHEN 'DELETE' THEN 'deleted'
+ *     END,
  *     'data', CASE TG_OP
  *       WHEN 'DELETE' THEN row_to_json(OLD)
  *       ELSE row_to_json(NEW)
