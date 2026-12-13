@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
-import { installedCompatibility } from '../../scripts/check-compatibility.js';
 import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -22,15 +21,19 @@ const describeUWS = uWS ? describe : describe.skip;
 
 const CAPABILITY = 'test.shared:1';
 const TOPIC = 'world';
-// The oldest supported adapter forwards the sequence alone to JSON clients.
-// Check the Redis delivery boundary on every version, including that one.
-const legacyJson = installedCompatibility().adapter.version === '0.6.0-next.98';
 
-function expectSnapshot(c, tick, seq, epoch) {
+async function expectSnapshot(c, tick, seq, epoch) {
 	expect(c.generations).toEqual([{ seq, epoch }]);
 	const frame = { topic: TOPIC, event: 'snapshot', data: { tick }, seq };
+	// Published adapters and local builds can share a version but serialize
+	// epochs differently. Compare with a numbered JSON delivery that bypasses
+	// both the bus and the codec on the same connection.
+	const probe = { topic: TOPIC, event: 'probe', data: null, seq: seq + 1 };
+	c.server.platform.deliverReceived(TOPIC, probe.event, probe.data, { seq: probe.seq, epoch });
 	for (const client of [c.capable, c.plain]) {
-		expect(client.events()).toEqual([legacyJson ? frame : { ...frame, epoch }]);
+		await expect.poll(() => client.events().length, { timeout: 3000 }).toBe(2);
+		const carriesEpoch = Object.hasOwn(client.events()[1], 'epoch');
+		expect(client.events()).toEqual(carriesEpoch ? [{ ...frame, epoch }, { ...probe, epoch }] : [frame, probe]);
 		expect(client.binary).toEqual([]);
 	}
 }
@@ -149,7 +152,7 @@ for (const kind of Object.keys(buses)) {
 			c.send({ tick: 41 }, { seq: 9, epoch: 17001 });
 			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
-			expectSnapshot(c, 41, 9, 17001);
+			await expectSnapshot(c, 41, 9, 17001);
 
 			const reports = c.reports();
 			expect(reports).toHaveLength(1);
@@ -278,7 +281,7 @@ for (const kind of Object.keys(buses)) {
 			c.send({ tick: 99 }, { seq: 4, epoch: 17002 });
 			await expect.poll(() => c.capable.events().length, { timeout: 3000 }).toBe(1);
 			await expect.poll(() => c.plain.events().length, { timeout: 3000 }).toBe(1);
-			expectSnapshot(c, 99, 4, 17002);
+			await expectSnapshot(c, 99, 4, 17002);
 			expect(called).toBe(0);
 			expect(c.reports()).toEqual([]);
 		});
