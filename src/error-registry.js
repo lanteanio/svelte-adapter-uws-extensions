@@ -1066,9 +1066,9 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.HEALTH_POLICY,
 		event: 'health.policy.failed', component: 'runtime.health', severity: 'warn',
-		problemPrefix: 'The health notice was sent without its policy details.',
-		cause: 'The named policy callback threw or returned an invalid field.',
-		consequence: 'Clients receive the transition without the policy details. The first failure in a streak reports the field without values or exception text.',
+		problemPrefix: 'The health notice omitted a field or the policy details.',
+		cause: 'The named policy callback threw or returned a retired or invalid field.',
+		consequence: 'Clients still receive the transition. Only bannerCopy is removed from an otherwise valid result. Other failures omit all policy details. The first failure in a streak reports the field without values or exception text.',
 		automaticRecovery: 'The next transition retries the callback. A successful call resets reporting for that callback.',
 		nextAction: 'Check the named field in the mitigation or recovery callback. Replace bannerCopy with messageKey and messageParams.',
 		sources: ['src/shared/delivery-hints.js'], anchor: 'extensions-err-health-policy'

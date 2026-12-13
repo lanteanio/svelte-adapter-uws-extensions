@@ -18,11 +18,17 @@ Both `mitigation` and `recovery` accept these optional fields:
 Use a code such as `orders.unavailable` and parameters such as
 `{ service: 'orders', retry: 30 }`. The application decides how to present
 the service name and format the retry time. Keep display strings in the app.
-Remove the old `bannerCopy` field before upgrading. An invalid static policy
-throws at construction. If a dynamic policy fails, the bus still emits the
-transition without the optional details. The first failure emits
+
+Replace `bannerCopy` with `messageKey` and optional `messageParams`. Static
+policies reject the old field at construction. When a mitigation or recovery
+callback returns it, the bus drops only that field. The affected streams,
+RPCs, retry delay and jitter still reach clients. A callback that throws or
+returns any other invalid detail leaves the transition without policy details.
+
+The first failure emits
 [`health.policy.failed`](errors.md#extensions-err-health-policy) with the policy,
-field and reason. Values and exception text stay private. A successful call
+field and reason. For `bannerCopy`, the diagnostic names `messageKey` as its
+replacement. Values and exception text stay private. A successful call
 resets reporting for that callback.
 
 ## Observable state transitions

@@ -65,19 +65,19 @@ describe('shared health announcer', () => {
 		expect(frames(p, 'recovered').map((f) => f.data)).toEqual([{ at: expect.any(Number), recovery: { messageKey: 'live.restored' } }]);
 	});
 
-	it('announces both transitions without rejected details from a custom policy', async () => {
+	it('preserves both transitions and jitter when a custom policy supplies retired text', async () => {
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const { p } = await both([breaker, breaker], { policy: {
-			onDegraded: () => ({ mitigation: { bannerCopy: 'Unavailable' }, jitterMs: 150 }),
-			onRecovered: () => ({ recovery: { toJSON: () => ({ bannerCopy: 'Available' }) }, jitterMs: 250 })
+			onDegraded: () => ({ mitigation: { streams: ['orders'], bannerCopy: 'Unavailable' }, jitterMs: 150 }),
+			onRecovered: () => ({ recovery: { toJSON: () => ({ clearCache: true, bannerCopy: 'Available' }) }, jitterMs: 250 })
 		} });
 		breaker.failure();
 		breaker.reset();
 		await hold();
-		for (const event of ['degraded', 'recovered']) {
-			expect(frames(p, event).map(f => f.data)).toEqual([{ at: expect.any(Number) }]);
-			expect(frames(p, event)[0].options.jitterMs).toBeUndefined();
-		}
+		expect(frames(p, 'degraded').map(f => f.data.mitigation)).toEqual([{ streams: ['orders'] }]);
+		expect(frames(p, 'degraded')[0].options.jitterMs).toBe(150);
+		expect(frames(p, 'recovered').map(f => f.data.recovery)).toEqual([{ clearCache: true }]);
+		expect(frames(p, 'recovered')[0].options.jitterMs).toBe(250);
 	});
 
 	it('keeps the validated recovery snapshot while a refetch announcement waits', async () => {

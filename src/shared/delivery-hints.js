@@ -49,7 +49,7 @@
 
 import { now, monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { admittedBreaker, guardBreaker } from './breaker-admission.js';
-import { refusedPolicyField, snapshotPolicyEnvelope } from './health-envelope.js';
+import { omittedBannerCopy, refusedPolicyField, snapshotPolicyEnvelope } from './health-envelope.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 
@@ -197,6 +197,11 @@ function createAnnouncer(platform, topic, forget) {
 	}
 	// A successful recovery callback does not repair a failing mitigation.
 	const failures = { mitigation: new WeakSet(), recovery: new WeakSet() };
+	function reportPolicyFailure(p, key, attributes) {
+		if (failures[key].has(p)) return;
+		failures[key].add(p);
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.HEALTH_POLICY, { attributes: { policy: key, ...attributes } });
+	}
 	function policyOut(kind, transition) {
 		const p = policy();
 		if (!p) return null;
@@ -204,18 +209,15 @@ function createAnnouncer(platform, topic, forget) {
 		const key = degraded ? 'mitigation' : 'recovery';
 		try {
 			const out = degraded ? p.onDegraded(transition) : p.onRecovered(transition);
-			const detail = snapshotPolicyEnvelope(out?.[key], key);
+			const detail = snapshotPolicyEnvelope(out?.[key], key, true);
 			const result = detail ? { [key]: detail, jitterMs: out.jitterMs } : null;
-			failures[key].delete(p);
+			if (omittedBannerCopy(detail)) {
+				reportPolicyFailure(p, key, { field: 'bannerCopy', reason: 'retired', replacement: 'messageKey' });
+			} else failures[key].delete(p);
 			return result;
 		} catch (error) {
-			if (!failures[key].has(p)) {
-				failures[key].add(p);
-				const field = refusedPolicyField(error);
-				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.HEALTH_POLICY, {
-					attributes: { policy: key, field: field ?? key, reason: field ? 'invalid' : 'threw' }
-				});
-			}
+			const field = refusedPolicyField(error);
+			reportPolicyFailure(p, key, { field: field ?? key, reason: field ? 'invalid' : 'threw' });
 			return null;
 		}
 	}

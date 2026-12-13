@@ -99,7 +99,7 @@ export function createDegradationPolicy(spec = {}) {
 		 * @returns {{ mitigation: Mitigation, jitterMs: number } | null}
 		 */
 		onDegraded(transition) {
-			const env = validateEnvelope(mitigationFn ? mitigationFn(transition) : staticMitigation, 'mitigation');
+			const env = validateEnvelope(mitigationFn ? mitigationFn(transition) : staticMitigation, 'mitigation', !!mitigationFn);
 			if (!env) return null;
 			return { mitigation: env, jitterMs: resolveJitter(env, spec.jitterMs) };
 		},
@@ -109,7 +109,7 @@ export function createDegradationPolicy(spec = {}) {
 		 * @returns {{ recovery: any, jitterMs: number } | null}
 		 */
 		onRecovered(transition) {
-			const env = validateEnvelope(recoveryFn ? recoveryFn(transition) : staticRecovery, 'recovery');
+			const env = validateEnvelope(recoveryFn ? recoveryFn(transition) : staticRecovery, 'recovery', !!recoveryFn);
 			if (!env) return null;
 			return { recovery: env, jitterMs: resolveJitter(env, spec.recoveryJitterMs) };
 		}

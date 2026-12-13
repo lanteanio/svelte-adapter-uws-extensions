@@ -111,7 +111,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
-| [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice was sent without its policy details.` |
+| [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice omitted a field or the policy details.` |
 | [EXTENSIONS-ERR-PROMETHEUS-COLLECTOR](#extensions-err-prometheus-collector) | `prometheus.collector.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.collector.failed severity=warn] A gauge collector failed and the scrape omitted that gauge.` |
 | [EXTENSIONS-ERR-PROMETHEUS-SERIES-CAP](#extensions-err-prometheus-series-cap) | `prometheus.series.cap-reached` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.series.cap-reached severity=warn] A metric reached its maxSeries cap; new label sets for it are dropped.` |
 | [EXTENSIONS-ERR-POSTGRES-TASKS-SWEEP](#extensions-err-postgres-tasks-sweep) | `postgres.tasks.sweep.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.tasks event=postgres.tasks.sweep.failed severity=error] A background task sweep failed.` |
@@ -1224,9 +1224,9 @@ The adapter ships its own reference for its runtime at
 ## `EXTENSIONS-ERR-HEALTH-POLICY`
 
 - **Code/event:** `health.policy.failed`
-- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice was sent without its policy details.`
-- **Cause:** The named policy callback threw or returned an invalid field.
-- **Consequence:** Clients receive the transition without the policy details. The first failure in a streak reports the field without values or exception text.
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice omitted a field or the policy details.`
+- **Cause:** The named policy callback threw or returned a retired or invalid field.
+- **Consequence:** Clients still receive the transition. Only bannerCopy is removed from an otherwise valid result. Other failures omit all policy details. The first failure in a streak reports the field without values or exception text.
 - **Automatic recovery:** The next transition retries the callback. A successful call resets reporting for that callback.
 - **Next action:** Check the named field in the mitigation or recovery callback. Replace bannerCopy with messageKey and messageParams.
 - **Runtime help:** `docs/errors.md#extensions-err-health-policy`

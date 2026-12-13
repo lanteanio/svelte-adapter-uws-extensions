@@ -14,6 +14,14 @@ const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 // The policy and its announcer may come from separate bundles or reloads.
 const POLICY_FIELDS = Symbol.for('svelte-adapter-uws-extensions.policy-fields.v1');
 const refusedFields = globalThis[POLICY_FIELDS] ??= new WeakMap();
+// Track only the checked copies. A caller may reuse and correct its object.
+const COPY_OMITTED = Symbol.for('svelte-adapter-uws-extensions.policy-copy-omitted.v1');
+const omittedCopy = globalThis[COPY_OMITTED] ??= new WeakSet();
+
+export function omittedBannerCopy(detail) {
+	return omittedCopy.has(detail);
+}
+
 function invalid(field, message) {
 	const error = new Error(message);
 	refusedFields.set(error, field);
@@ -43,14 +51,28 @@ function isStringArray(value, max, maxItemUnits) {
  * never makes a parser create a prototype key.
  * @param {object} env
  * @param {string} label
+ * @param {{ omitted: boolean } | null} copyState
  * @returns {unknown}
  */
-function serializedEnvelope(env, label) {
+function serializedEnvelope(env, label, copyState) {
 	/** @type {string | undefined} */
 	let blocked;
 	let json;
 	try {
+		let root = true;
 		json = JSON.stringify(env, (key, value) => {
+			// The first value includes any toJSON result. Remove only the
+			// retired top-level field, without reading its getter or changing
+			// a frozen object. Nested application keys retain their meaning.
+			if (root) {
+				root = false;
+				if (copyState && value && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, 'bannerCopy')) {
+					copyState.omitted = true;
+					const kept = Object.create(null);
+					for (const name of Object.keys(value)) if (name !== 'bannerCopy') kept[name] = value[name];
+					return kept;
+				}
+			}
 			if (blocked === undefined && BLOCKED_KEYS.has(key)) blocked = key;
 			return value;
 		});
@@ -80,8 +102,9 @@ function validateMessageParams(params, label) {
  * Check the known fields of one envelope value.
  * @param {any} env
  * @param {string} label
+ * @param {boolean} [dynamic]
  */
-function checkEnvelope(env, label) {
+function checkEnvelope(env, label, dynamic = false) {
 	if (typeof env !== 'object' || Array.isArray(env)) throw invalid('envelope', 'degradation policy: ' + label + ' must be an object or null');
 	for (const key of BLOCKED_KEYS) {
 		if (Object.hasOwn(env, key)) throw invalid('envelope', 'degradation policy: ' + label + ' must not contain prototype key "' + key + '"');
@@ -95,7 +118,7 @@ function checkEnvelope(env, label) {
 	if (env.retryAfterMs !== undefined && (typeof env.retryAfterMs !== 'number' || !Number.isFinite(env.retryAfterMs) || env.retryAfterMs < 0)) {
 		throw invalid('retryAfterMs', 'degradation policy: ' + label + '.retryAfterMs must be a non-negative number');
 	}
-	if (Object.hasOwn(env, 'bannerCopy')) {
+	if (!dynamic && Object.hasOwn(env, 'bannerCopy')) {
 		throw invalid('bannerCopy', 'degradation policy: ' + label + '.bannerCopy is not supported. Supply messageKey and messageParams and render the notice in the application.');
 	}
 	if (env.messageKey !== undefined && !isMessageKey(env.messageKey)) {
@@ -114,10 +137,13 @@ function checkEnvelope(env, label) {
  * same version accepts every envelope its sender accepted.
  * @param {any} env
  * @param {string} label
+ * @param {boolean} [dynamic]
  * @returns {any}
  */
-export function validatePolicyEnvelope(env, label) {
-	snapshotPolicyEnvelope(env, label);
+export function validatePolicyEnvelope(env, label, dynamic = false) {
+	const snapshot = snapshotPolicyEnvelope(env, label, dynamic);
+	// Preserve the callback's original value unless it needs sanitizing.
+	if (dynamic && (omittedCopy.has(snapshot) || (env != null && Object.hasOwn(env, 'bannerCopy')))) return snapshot;
 	return env ?? null;
 }
 
@@ -126,17 +152,20 @@ export function validatePolicyEnvelope(env, label) {
  * the bus is waiting to announce a recovery.
  * @param {any} env
  * @param {string} label
+ * @param {boolean} [dynamic] Allow a callback to omit the retired display field.
  * @returns {any}
  */
-export function snapshotPolicyEnvelope(env, label) {
+export function snapshotPolicyEnvelope(env, label, dynamic = false) {
 	if (env == null) return null;
-	checkEnvelope(env, label);
-	const serialized = serializedEnvelope(env, label);
+	checkEnvelope(env, label, dynamic);
+	const copyState = dynamic ? { omitted: Object.hasOwn(env, 'bannerCopy') || omittedCopy.has(env) } : null;
+	const serialized = serializedEnvelope(env, label, copyState);
 	if (serialized != null) {
 		if (typeof serialized !== 'object' || Array.isArray(serialized)) {
 			throw invalid('envelope', 'degradation policy: ' + label + ' must serialize to a JSON object or null');
 		}
 		checkEnvelope(serialized, label);
+		if (copyState?.omitted) omittedCopy.add(serialized);
 	}
 	return serialized ?? null;
 }

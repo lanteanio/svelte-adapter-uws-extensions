@@ -36,8 +36,9 @@ describe('createDegradationPolicy', () => {
 	});
 
 	it('the function form receives the transition and can return null', () => {
-		const p = createDegradationPolicy({ mitigation: (t) => (t.to === 'broken' ? { messageKey: 'live.down' } : null) });
-		expect(p.onDegraded(degrade).mitigation).toEqual({ messageKey: 'live.down' });
+		const mitigation = { messageKey: 'live.down' };
+		const p = createDegradationPolicy({ mitigation: (t) => (t.to === 'broken' ? mitigation : null) });
+		expect(p.onDegraded(degrade).mitigation).toBe(mitigation);
 		expect(p.onDegraded({ from: 'healthy', to: 'probing' })).toBeNull();
 	});
 
@@ -53,13 +54,26 @@ describe('createDegradationPolicy', () => {
 	});
 
 	for (const field of ['mitigation', 'recovery']) {
-		it('rejects display copy on static, dynamic and serialized ' + field, () => {
-			const copy = { messageKey: 'live.status', bannerCopy: 'Status changed' };
+		it('strips display copy only from callback results for ' + field, () => {
+			const copy = Object.freeze({ messageKey: 'live.status', bannerCopy: 'Status changed' });
 			for (const envelope of [copy, { toJSON: () => copy }]) {
 				expect(() => createDegradationPolicy({ [field]: envelope })).toThrow(/bannerCopy/);
+				const event = field === 'mitigation' ? 'degraded' : 'recovered';
+				expect(isHealthEvent(event, { at: 1, [field]: envelope })).toBe(false);
 				const policy = createDegradationPolicy({ [field]: () => envelope });
-				expect(() => policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade)).toThrow(/bannerCopy/);
+				const out = policy[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade);
+				expect(out[field]).toEqual({ messageKey: 'live.status' });
 			}
+			expect(copy.bannerCopy).toBe('Status changed');
+		});
+
+		it('keeps checking the serialized ' + field + ' after omitting display copy', () => {
+			const resolve = (value) => createDegradationPolicy({ [field]: () => ({ toJSON: () => value }) })
+				[field === 'mitigation' ? 'onDegraded' : 'onRecovered'](degrade);
+			expect(() => resolve({ bannerCopy: 'private', streams: 42 })).toThrow(/streams/);
+			expect(() => resolve({ bannerCopy: 'private', extra: { constructor: true } })).toThrow(/prototype key/);
+			const params = { bannerCopy: 'catalog-parameter' };
+			expect(resolve({ bannerCopy: 'private', messageParams: params })[field]).toEqual({ messageParams: params });
 		});
 	}
 
@@ -168,7 +182,8 @@ describe('createPubSubBus degradationPolicy integration', () => {
 	const find = (platform, event) => platform.published.find((p) => p.topic === '__realtime' && p.event === event);
 
 	it('reports one refused field per failure streak without exposing policy values', () => {
-		let detail = { bannerCopy: 'private copy', messageParams: { id: 'private parameter' } };
+		const valid = { streams: ['orders'], rpcs: ['submit'], retryAfterMs: 1200, messageParams: { id: 'private parameter' } };
+		let detail = { ...valid, bannerCopy: 'private copy' };
 		const policy = createDegradationPolicy({ mitigation: () => detail });
 		const { platform, breaker } = wire({ degradationPolicy: policy });
 		const capture = captureRegistered();
@@ -176,32 +191,55 @@ describe('createPubSubBus degradationPolicy integration', () => {
 			function cycle() { breaker.failure(new Error('down')); breaker.reset(); }
 			cycle();
 			cycle();
-			detail = { retryAfterMs: 100 };
+			delete detail.bannerCopy;
+			detail.retryAfterMs = 100;
 			cycle();
-			detail = { messageParams: { key: ['private'] } };
+			detail = { bannerCopy: 'private copy', messageParams: { key: ['private'] } };
 			cycle();
 			const warnings = capture.records.filter(r => r.event === 'health.policy.failed');
 			expect(warnings.map(r => r.attributes)).toEqual([
-				{ policy: 'mitigation', field: 'bannerCopy', reason: 'invalid' },
+				{ policy: 'mitigation', field: 'bannerCopy', reason: 'retired', replacement: 'messageKey' },
 				{ policy: 'mitigation', field: 'messageParams', reason: 'invalid' }
 			]);
 			expect(JSON.stringify(warnings)).not.toContain('private');
-			expect(platform.published.filter(p => p.event === 'degraded')).toHaveLength(4);
+			const frames = platform.published.filter(p => p.event === 'degraded');
+			expect(frames.map(f => f.data.mitigation)).toEqual([valid, valid, { ...valid, retryAfterMs: 100 }, undefined]);
+			expect(frames.map(f => f.options.jitterMs)).toEqual([300, 300, 25, undefined]);
 			expect(platform.published.filter(p => p.event === 'recovered')).toHaveLength(4);
-			expect(find(platform, 'degraded').data).not.toHaveProperty('mitigation');
 		} finally { capture.stop(); }
 	});
 
-	it('recognizes refused fields from a reloaded policy module', async () => {
+	it('recognizes retired and invalid fields from a reloaded policy module', async () => {
 		vi.resetModules();
 		const reloaded = await import('../src/shared/degradation.js');
-		const policy = reloaded.createDegradationPolicy({ mitigation: () => ({ bannerCopy: 'private' }) });
+		const policy = reloaded.createDegradationPolicy({
+			mitigation: () => ({ bannerCopy: 'private' }),
+			recovery: () => ({ clearCache: 'private' })
+		});
 		const { breaker } = wire({ degradationPolicy: policy });
 		const capture = captureRegistered();
 		try {
 			breaker.failure(new Error('down'));
-			expect(capture.records.find(r => r.event === 'health.policy.failed')?.attributes)
-				.toEqual({ policy: 'mitigation', field: 'bannerCopy', reason: 'invalid' });
+			breaker.reset();
+			expect(capture.records.filter(r => r.event === 'health.policy.failed').map(r => r.attributes)).toEqual([
+				{ policy: 'mitigation', field: 'bannerCopy', reason: 'retired', replacement: 'messageKey' },
+				{ policy: 'recovery', field: 'clearCache', reason: 'invalid' }
+			]);
+		} finally { capture.stop(); }
+	});
+
+	it('drops retired display text without reading it or changing recovery jitter', () => {
+		const hint = { clearCache: true, get bannerCopy() { throw new Error('private'); } };
+		const policy = createDegradationPolicy({ recovery: () => hint, recoveryJitterMs: 875 });
+		const { platform, breaker } = wire({ degradationPolicy: policy });
+		const capture = captureRegistered();
+		try {
+			for (let i = 0; i < 2; i++) { breaker.failure(new Error('down')); breaker.reset(); }
+			const frames = platform.published.filter(p => p.event === 'recovered');
+			expect(frames.map(f => f.data.recovery)).toEqual([{ clearCache: true }, { clearCache: true }]);
+			expect(frames.map(f => f.options.jitterMs)).toEqual([875, 875]);
+			expect(capture.records.filter(r => r.event === 'health.policy.failed').map(r => r.attributes))
+				.toEqual([{ policy: 'recovery', field: 'bannerCopy', reason: 'retired', replacement: 'messageKey' }]);
 		} finally { capture.stop(); }
 	});
 
