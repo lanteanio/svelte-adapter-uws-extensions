@@ -298,6 +298,7 @@ function seqFromId(id) {
 }
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	// Reached through createReplay({ storage: 'stream' }); the shared name
 	// lets one unknown-key set warn once across both entry points.
 	factory: 'createReplay',

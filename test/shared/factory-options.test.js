@@ -478,10 +478,16 @@ it.each([
 	['presence', o => createPresence(redis, o)],
 	['cursor', o => createCursor(redis, o)],
 	['registry', o => createConnectionRegistry(redis, { identify: () => null, ...o })]
-])('%s checks ttlSeconds and ignores the unknown ttl option', (_name, build) => {
+])('%s refuses the old ttl spelling before applying a default', (_name, build) => {
 	expect(() => keep(build({ ttlSeconds: -1 }))).toThrow('ttlSeconds');
-	expect(() => keep(build({ ttl: -1 }))).not.toThrow();
+	for (const options of [{ ttl: 60 }, { ttl: 0 }, { ttl: undefined }, { ttl: 60, ttlSeconds: 30 }]) {
+		expect(() => keep(build(options))).toThrow(/ttl was renamed to ttlSeconds \(seconds, same value\)/);
+	}
 	expect(() => keep(build({ ttlSeconds: 30 }))).not.toThrow();
+});
+
+it('keeps ttl in milliseconds for distributed sessions', () => {
+	expect(() => keep(createDistributedSession(redis, { ttl: 3600000 }))).not.toThrow();
 });
 
 describe.each(nullDefaults)('%s: null means not set', (_factory, build, keys) => {

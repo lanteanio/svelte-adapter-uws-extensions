@@ -289,8 +289,9 @@ Rename `ttl` to `ttlSeconds` and keep the same numeric value for each of the fol
 
 For example, change `createReplay(redis, { ttl: 3600 })` to
 `createReplay(redis, { ttlSeconds: 3600 })` for one hour of retention.
-The old key triggers an unknown-option warning and is ignored. For replay,
-the default of zero disables expiry. Existing stored data needs no conversion.
+The old key throws at construction, even if you supply both names.
+Omitting the expiry keeps replay entries indefinitely. Existing stored data
+needs no conversion.
 
 Keep `createDistributedSession(redis, { ttl: 3600000 })` for a one-hour
 session. That option continues to use milliseconds.

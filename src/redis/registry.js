@@ -181,6 +181,7 @@ const MAX_INBOUND_REQUEST_TIMEOUT_MS = 60_000;
 const validateRequestTimeout = interval({ min: 1 });
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createConnectionRegistry',
 	label: 'registry',
 	types: 'RegistryOptions in redis/registry.d.ts'

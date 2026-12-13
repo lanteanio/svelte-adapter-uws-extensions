@@ -83,6 +83,7 @@ const PENDING_PREFIX = '__idem_pending__';
  */
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createIdempotencyStore',
 	label: 'redis idempotency',
 	types: 'RedisIdempotencyOptions in redis/idempotency.d.ts'

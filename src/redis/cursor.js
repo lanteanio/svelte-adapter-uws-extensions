@@ -167,6 +167,7 @@ const JSON_OPTIONS = Object.freeze({ relay: false, compress: false, seq: false }
  */
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createCursor',
 	label: 'redis cursor',
 	types: 'RedisCursorOptions in redis/cursor.d.ts'

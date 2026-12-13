@@ -33,7 +33,7 @@ links to individual options and examples.
 
 - Replace degradation and recovery `bannerCopy` with `messageKey` and optional `messageParams`. Applications provide all display text.
 
-- [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.
+- [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Passing `ttl` now throws at construction. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.
 
 - Redis and PostgreSQL replay `publish()` now returns a [structured outcome](docs/replay-publish-outcomes.md). Replace boolean checks and separate `publishOutcome()` calls. Check `buffer.features?.callerSeq` on the installed buffer before supplying a sequence. Ambiguous writes never trigger local fallback.
 - Redis cursor erasure uses a separate generation key in the room slot. Allow the cursor role to rename and retire these keys. See [cursor storage and permissions](MIGRATION.md#redis-cursor-erasure-receipts).

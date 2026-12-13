@@ -176,6 +176,7 @@ export { WsClosedError };
  */
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createPresence',
 	label: 'redis presence',
 	types: 'RedisPresenceOptions in redis/presence.d.ts'

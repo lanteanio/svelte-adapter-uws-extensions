@@ -192,6 +192,7 @@ return {seqNum, '0', 'retention', tostring(result)}
 
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createReplay',
 	label: 'redis replay',
 	types: 'RedisReplayOptions in redis/replay.d.ts'

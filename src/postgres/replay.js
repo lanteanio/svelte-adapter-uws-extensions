@@ -142,6 +142,7 @@ const TOPIC_RETENTION_STATEMENTS = 64;
  */
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createReplay',
 	label: 'postgres replay',
 	types: 'PgReplayOptions in postgres/replay.d.ts'

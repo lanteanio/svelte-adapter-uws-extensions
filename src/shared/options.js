@@ -938,7 +938,7 @@ export function inMemoryOnlyOption(reason, check) {
  * reported with its section, as `viewport.padd`.
  *
  * @template T
- * @param {{ factory: string, label: string, types: string }} names
+ * @param {{ factory: string, label: string, types: string, renamedTtl?: boolean }} names
  *   `factory` is the function users call (named in the unknown-key warning),
  *   `label` prefixes value errors the way the factory's own errors do, and
  *   `types` points at the documented options interface.
@@ -946,7 +946,7 @@ export function inMemoryOnlyOption(reason, check) {
  * @param {{ nested?: Record<string, Set<string>> }} [sections]
  * @returns {(bag: T) => T}
  */
-export function defineOptions({ factory, label, types }, schema, { nested } = {}) {
+export function defineOptions({ factory, label, types, renamedTtl }, schema, { nested } = {}) {
 	const known = new Set(Object.keys(schema));
 	const keepsNull = new Set(Object.keys(schema).filter((key) => schema[key] === option.nullable));
 	const entries = Object.entries(schema);
@@ -961,6 +961,9 @@ export function defineOptions({ factory, label, types }, schema, { nested } = {}
 	return function validateOptions(bag) {
 		if (bag === null || typeof bag !== 'object') return bag;
 		const options = /** @type {Record<string, unknown>} */ (bag);
+		if (renamedTtl && 'ttl' in options) {
+			throw new TypeError(`${factory}: ttl was renamed to ttlSeconds (seconds, same value)`);
+		}
 		for (const [key, check] of entries) {
 			const value = options[key];
 			if (value === undefined || value === null) continue;

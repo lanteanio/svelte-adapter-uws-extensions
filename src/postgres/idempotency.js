@@ -68,6 +68,7 @@ const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
  */
 
 const validateOptions = defineOptions({
+	renamedTtl: true,
 	factory: 'createIdempotencyStore',
 	label: 'postgres idempotency',
 	types: 'PgIdempotencyOptions in postgres/idempotency.d.ts'
