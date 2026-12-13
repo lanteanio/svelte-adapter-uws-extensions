@@ -130,18 +130,16 @@ export interface ShardedBus {
 	follow(topic: string): Promise<void>;
 
 	/**
-	 * Bulk follow. Groups input topics by shard channel and SSUBSCRIBE
-	 * the new channels in one round trip. Refcount semantics for
+	 * Bulk follow. Each SSUBSCRIBE includes up to 512 new channels,
+	 * grouped by slot on Redis Cluster. All callers and recovery share
+	 * a limit of 64 in-flight commands per subscriber. Refcount semantics for
 	 * individual topics match `follow`: each call bumps every input
 	 * topic's refcount by 1, and only channel transitions trigger Redis
 	 * traffic. Empty arrays no-op; duplicate topics in the input collapse
 	 * to one refcount bump.
 	 *
-	 * Pairs with the adapter's `subscribeBatch` hook so an N-topic
-	 * subscribe batch lands as one round-trip-per-channel rather than
-	 * one round-trip-per-topic. With the adapter's next.7 client-side
-	 * coalescing, the win covers initial-mount subscribes too, not just
-	 * reconnect resubscribes.
+	 * Pairs with the adapter's `subscribeBatch` hook on initial mount
+	 * and reconnect.
 	 */
 	followBatch(topics: string[]): Promise<void>;
 

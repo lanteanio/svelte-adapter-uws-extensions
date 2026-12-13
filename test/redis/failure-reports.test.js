@@ -2,6 +2,7 @@ import { refuseEraseCommand } from '../helpers/cursor-erasure.js';
 import { ERASE_FIELD } from '../../src/redis/cursor/erase.js';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import Redis from 'ioredis';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -621,6 +622,32 @@ function fakeCluster() {
 	};
 }
 
+it('limits individual follows on a standalone subscriber and chunks large batches', async () => {
+	const { client, duplicates } = recordingClient('bounded:');
+	const bus = createShardedBus(client);
+	await bus.activate(mockPlatform());
+	const gate = Promise.withResolvers();
+	const sub = duplicates[0];
+	const subscribe = sub.ssubscribe.bind(sub);
+	sub.ssubscribe = vi.fn(async (...channels) => {
+		await gate.promise;
+		return subscribe(...channels);
+	});
+	const follows = Promise.all(Array.from({ length: 140 }, (_, i) => bus.follow('room:' + i)));
+	try {
+		await new Promise(resolve => setImmediate(resolve));
+		expect(sub.ssubscribe).toHaveBeenCalledTimes(64);
+		gate.resolve();
+		await follows;
+		expect(sub.ssubscribe).toHaveBeenCalledTimes(140);
+		await bus.followBatch(Array.from({ length: 515 }, (_, i) => 'more:' + i));
+		expect(sub.ssubscribe.mock.calls.slice(140).map(call => call.length)).toEqual([512, 3]);
+	} finally {
+		gate.resolve();
+		await bus.deactivate();
+	}
+});
+
 const CHANNEL = 'uws:sharded:user:42:inbox';
 
 async function followedCluster() {
@@ -643,6 +670,100 @@ function moveSlot(cluster, slot, owner = 'node-b') {
 }
 
 describe('cluster-only failure paths', () => {
+	it('shares the physical subscriber limit across batches and recovery, including retries', async () => {
+		const { cluster, bus } = await followedCluster();
+		const gate = Promise.withResolvers();
+		const owner = cluster.conns.get('node-a');
+		const baseline = owner.attempts;
+		owner.gate = gate.promise;
+		const follow = id => bus.followBatch(Array.from({ length: 140 }, (_, i) => 'topic:' + id + ':' + i));
+		const batches = [follow(1), follow(2)];
+		try {
+			await new Promise(resolve => setImmediate(resolve));
+			expect(owner.attempts - baseline).toBe(64);
+			owner.refuse = true;
+			gate.resolve();
+			const failed = await Promise.allSettled(batches);
+			expect(failed.map(result => result.status)).toEqual(['rejected', 'rejected']);
+			owner.refuse = false;
+			await Promise.all([follow(1), follow(2)]);
+			expect(owner.subscribed.size).toBe(281);
+
+			// A move fills the replacement's budget. An ordinary follow
+			// waits on the same connection until a command completes.
+			const next = cluster.conns.get('node-b');
+			const move = Promise.withResolvers();
+			next.gate = move.promise;
+			cluster.setOwner('node-b');
+			cluster.redis.emit('-node');
+			try {
+				await expect.poll(() => next.attempts).toBe(64);
+				const extra = bus.follow('extra');
+				await new Promise(resolve => setImmediate(resolve));
+				expect(next.attempts).toBe(64);
+				move.resolve();
+				await extra;
+				await expect.poll(() => next.subscribed.size).toBe(282);
+			} finally { move.resolve(); }
+		} finally {
+			gate.resolve();
+			await Promise.allSettled(batches);
+			await bus.deactivate();
+		}
+	});
+
+	it('empties the queue when deactivated and leaves the next generation independent', async () => {
+		const { cluster, bus } = await followedCluster();
+		const gate = Promise.withResolvers();
+		const owner = cluster.conns.get('node-a');
+		const baseline = owner.attempts;
+		owner.gate = gate.promise;
+		const batch = bus.followBatch(Array.from({ length: 140 }, (_, i) => 'room:' + i)).catch(error => error);
+		const waiting = bus.follow('another').catch(error => error);
+		try {
+			await new Promise(resolve => setImmediate(resolve));
+			expect(owner.attempts - baseline).toBe(64);
+			await bus.deactivate();
+			await bus.activate(mockPlatform());
+			await bus.follow('another');
+			expect((await waiting).code).toBe('BUS_DEACTIVATED');
+			gate.resolve();
+			expect((await batch).code).toBe('BUS_DEACTIVATED');
+			expect(owner.attempts - baseline).toBe(64);
+			expect(cluster.conns.get('node-a').subscribed).toEqual(new Set(['uws:sharded:another']));
+		} finally {
+			gate.resolve();
+			await bus.deactivate();
+		}
+	});
+
+	it('checks ownership when the ioredis command timeout leaves a sent command on its queue', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const redis = new Redis({ lazyConnect: true, commandTimeout: 10 });
+		redis.status = 'ready';
+		redis.condition = { select: 0 };
+		redis.stream = { writable: true, write() {} };
+		owner.ssubscribe = redis.ssubscribe.bind(redis);
+		sink = captureRegistered();
+		try {
+			const done = bus.followBatch(Array.from({ length: 140 }, (_, i) => 'timeout:' + i)).catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(redis.commandQueue.length).toBe(64);
+			await vi.advanceTimersByTimeAsync(11);
+			expect(redis.commandQueue.length).toBe(64);
+			expect(owner.closes).toBe(1);
+			expect(await done).toBeUndefined();
+			expect(cluster.conns.get('node-a').subscribed.size).toBe(141);
+		} finally {
+			redis.stream = null;
+			redis.disconnect();
+			await bus.deactivate();
+		}
+	});
+
 	it('serializes topology changes while a moved subscription batch is pending', async () => {
 		const { cluster, bus } = await followedCluster();
 		const gate = Promise.withResolvers();
@@ -813,11 +934,13 @@ describe('cluster-only failure paths', () => {
 			else cluster.setOwner(null);
 			const done = bus.followBatch(topics).catch(error => error);
 			await vi.advanceTimersByTimeAsync(0);
+			const waiting = bus.follow('queued').catch(error => error);
 			await vi.advanceTimersByTimeAsync(4999);
 			expect(old.attempts - baseline).toBe(64);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(old.attempts - baseline).toBe(64);
 			expect((await done).message).toContain(reason);
+			expect((await waiting).message).toContain(reason);
 			const again = bus.followBatch(topics).catch(error => error);
 			await vi.advanceTimersByTimeAsync(0);
 			expect(old.attempts - baseline).toBe(64);

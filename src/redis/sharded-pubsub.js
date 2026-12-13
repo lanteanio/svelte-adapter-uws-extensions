@@ -270,6 +270,8 @@ export function createShardedBus(client, options = {}) {
 	const subIdOf = new WeakMap();
 	/** @type {WeakMap<object, Set<{ slot: number, redirect: () => void }>>} */
 	const shardRequests = new WeakMap();
+	/** @type {WeakMap<object, { active: number, head: number, waiting: Map<number, () => void> }>} */
+	const subscribeLimits = new WeakMap();
 	/** @type {Map<string, Set<{ slot: number }>>} timed-out commands awaiting an ownership check per connection */
 	const uncheckedRequests = new Map();
 	// Why a master the last topology refresh read did not give its id, if one did not.
@@ -954,6 +956,7 @@ export function createShardedBus(client, options = {}) {
 	function masterEnded(id, conn) {
 		if (subByNodeId.get(id) !== conn) return;
 		subByNodeId.delete(id);
+		cancelQueuedSubscriptions(conn);
 		uncheckedRequests.delete(id);
 		// The master may have restarted, moved or failed over.
 		refreshSlotMap();
@@ -1056,6 +1059,43 @@ export function createShardedBus(client, options = {}) {
 		}));
 	}
 
+	// Each batch has its own workers. Share a physical command limit
+	// across all batches, retries and recovery on the same connection.
+	async function sendSubscription(conn, send) {
+		let limit = subscribeLimits.get(conn);
+		if (!limit) {
+			limit = { active: 0, head: 0, waiting: new Map() };
+			subscribeLimits.set(conn, limit);
+		}
+		const { waiting } = limit;
+		if (limit.active === MAX_SHARD_SUB_CONCURRENCY) {
+			const generation = subGeneration;
+			await new Promise(resolve => waiting.set(limit.head + waiting.size, resolve));
+			if (generation !== subGeneration || subscribeLimits.get(conn) !== limit) {
+				throw operationError('SHARDED_OWNER_CLOSED', 'sharded bus: subscriber closed before ssubscribe');
+			}
+		} else limit.active++;
+		try {
+			return await send();
+		} finally {
+			// Hand the permit directly to the oldest waiter. A new caller
+			// cannot take it while the waiter is resuming.
+			const next = waiting.get(limit.head);
+			if (next) {
+				waiting.delete(limit.head++);
+				next();
+			} else limit.active--;
+		}
+	}
+
+	function cancelQueuedSubscriptions(conn) {
+		const limit = subscribeLimits.get(conn);
+		if (!limit) return;
+		subscribeLimits.delete(conn);
+		for (const wake of limit.waiting.values()) wake();
+		limit.waiting.clear();
+	}
+
 	// ioredis dequeues a redirected SSUBSCRIBE and emits 'moved' without
 	// settling its promise or identifying the command. A single listener
 	// per master checks only that socket's outstanding slots. Other slots
@@ -1087,7 +1127,7 @@ export function createShardedBus(client, options = {}) {
 	async function subscribeOnConnection(ownerId, conn, slot, channels, label) {
 		// The map can include this slot while still missing another one
 		// with a parked command on this same subscriber.
-		if (uncheckedRequests.get(ownerId)?.size) {
+		if (topologyDirty || ownerIdForSlot(slot) !== ownerId || uncheckedRequests.get(ownerId)?.size) {
 			throw operationError('SHARDED_OWNER_UNAVAILABLE', 'sharded bus: awaiting slot ownership check before ' + label);
 		}
 		const requests = shardRequests.get(conn);
@@ -1110,6 +1150,12 @@ export function createShardedBus(client, options = {}) {
 					resolve(result);
 				},
 				error => {
+					// ioredis can reject the caller at commandTimeout while
+					// leaving the command in its queue awaiting a reply.
+					if (error?.message === 'Command timed out' || error?.code === 'OPERATION_TIMEOUT') {
+						reject(operationError('SHARDED_OPERATION_TIMEOUT', 'sharded bus: ' + label + ' timed out (client deadline)'));
+						return;
+					}
 					pending = false;
 					uncheckedRequests.get(ownerId)?.delete(request);
 					reject(error);
@@ -1166,7 +1212,7 @@ export function createShardedBus(client, options = {}) {
 		let conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 		if (!conn) throw noOwner(slot);
 		try {
-			await subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot);
+			await sendSubscription(conn, () => subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot));
 		} catch {
 			if (generation !== subGeneration) return;
 			if (topologyDirty || ownerIdForSlot(slot) === ownerId) await subRefreshTopology();
@@ -1174,7 +1220,7 @@ export function createShardedBus(client, options = {}) {
 			ownerId = ownerIdForSlot(slot);
 			conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 			if (!conn) throw noOwner(slot);
-			await subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot + ' (retry)');
+			await sendSubscription(conn, () => subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot + ' (retry)'));
 		}
 		if (generation !== subGeneration) return;
 		if (subByNodeId.get(ownerId) !== conn) {
@@ -1476,6 +1522,7 @@ export function createShardedBus(client, options = {}) {
 	// refetch is announced; the restore that completes asks for one.
 	function standaloneEnded(sub) {
 		if (subStandalone !== sub || !subReady) return;
+		cancelQueuedSubscriptions(sub);
 		cancelReopen();
 		hints?.restoreStarted();
 		gapEverywhere = true;
@@ -1574,9 +1621,11 @@ export function createShardedBus(client, options = {}) {
 			const wanted = slice.filter((channel) => subscribedChannels.has(channel));
 			if (wanted.length === 0) return;
 			try {
-				const reply = sub.ssubscribe(...wanted);
-				outcome.sent = true;
-				await reply;
+				await sendSubscription(sub, () => {
+					const reply = sub.ssubscribe(...wanted);
+					outcome.sent = true;
+					return reply;
+				});
 				outcome.accepted += wanted.length;
 				return;
 			} catch (reason) {
@@ -1617,7 +1666,7 @@ export function createShardedBus(client, options = {}) {
 			const sub = subStandalone;
 			for (let i = 0; i < channels.length; i += MAX_SHARD_SUB_CHUNK) {
 				if (generation !== subGeneration || !sub) return;
-				await sub.ssubscribe(...channels.slice(i, i + MAX_SHARD_SUB_CHUNK));
+				await sendSubscription(sub, () => sub.ssubscribe(...channels.slice(i, i + MAX_SHARD_SUB_CHUNK)));
 			}
 			return;
 		}
@@ -1689,7 +1738,10 @@ export function createShardedBus(client, options = {}) {
 		slotRanges = null;
 		subReady = false;
 		// Closed at once: a QUIT waits forever on a master that stopped answering.
-		for (const s of all) closeConnection(s);
+		for (const s of all) {
+			cancelQueuedSubscriptions(s);
+			closeConnection(s);
+		}
 	}
 
 	async function activate(platform) {
@@ -2028,17 +2080,15 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	/**
-	 * Bulk follow. Groups input topics by shard channel, runs one
-	 * SSUBSCRIBE round trip for any channel transitioning from refcount 0
-	 * to active. Refcount semantics for individual topics match `follow`:
+	 * Bulk follow. Each SSUBSCRIBE includes up to 512 new channels,
+	 * grouped by slot on Redis Cluster. All callers and recovery share
+	 * a limit of 64 in-flight commands per subscriber.
+	 * Refcount semantics for individual topics match `follow`:
 	 * each call to `followBatch` bumps every input topic's refcount by 1,
 	 * and only the channel transitions trigger Redis traffic.
 	 *
-	 * Pairs with the adapter's `subscribeBatch` hook so an N-topic
-	 * subscribe batch turns into one round-trip-per-channel rather than
-	 * one round-trip-per-topic. With the adapter's next.7 client-side
-	 * coalescing, the win covers initial-mount subscribes too, not just
-	 * reconnect resubscribes.
+	 * Pairs with the adapter's `subscribeBatch` hook on initial mount
+	 * and reconnect.
 	 *
 	 * Empty arrays no-op. Duplicate topics in the input collapse to one
 	 * refcount bump. A batch that would take the distinct-topic count past

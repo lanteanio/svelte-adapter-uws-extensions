@@ -55,8 +55,9 @@ the last departure triggers `SUNSUBSCRIBE`.
 **Slot moves.** If the first follow of a channel reaches its old master,
 the bus refreshes the slot map and retries on the new owner. Other slots
 on the old connection stay subscribed. A command still hanging on the
-confirmed owner after five seconds causes the bus to replace that
-connection and restore its subscriptions. If the slot map cannot be read,
+confirmed owner after five seconds or an earlier client command deadline
+causes the bus to replace that connection and restore its subscriptions.
+If the slot map cannot be read,
 the bus keeps existing subscriptions live and checks the timed-out slots
 before sending more subscribe commands. A failed follow can be retried
 once the slot map is available.
@@ -73,16 +74,22 @@ every topic.
 
 ### Bulk follow (`followBatch`, `bus.hooks.subscribeBatch`)
 
-`bus.followBatch(topics)` groups the input topics by shard channel and `SSUBSCRIBE`s any new channels in one round trip. Pairs with the adapter's `subscribeBatch` hook (`hooks.ws.subscribeBatch`) so an N-topic subscribe batch lands as one round-trip-per-channel rather than one round-trip-per-topic. The adapter coalesces subscriptions on both initial mount and reconnect.
+`bus.followBatch(topics)` groups topics by shard channel. Each `SSUBSCRIBE`
+includes up to 512 new channels. Standalone Redis receives the chunks in
+sequence. Redis Cluster requires a separate command for each slot, so a
+batch spanning 140 slots needs at least 140 commands. Each subscriber
+connection runs up to 64 subscribe commands at once across all callers,
+retries and recovery. The adapter's `subscribeBatch` hook groups subscriptions
+on both initial mount and reconnect.
 
 <!-- doc-code: ambient names="bus" -->
 ```js
-// Sequential calls use one round trip per topic:
+// Sequential calls wait for each follow.
 const subscribeIndividually = async (ws, topics) => {
   for (const topic of topics) await bus.follow(topic);
 };
 
-// Recommended - one round trip per shard channel:
+// Let the bus group new channels and schedule the commands.
 export const { subscribeBatch } = bus.hooks;
 ```
 
