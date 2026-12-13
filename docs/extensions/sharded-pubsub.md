@@ -56,7 +56,10 @@ the last departure triggers `SUNSUBSCRIBE`.
 the bus refreshes the slot map and retries on the new owner. Other slots
 on the old connection stay subscribed. A command still hanging on the
 confirmed owner after five seconds causes the bus to replace that
-connection and restore its subscriptions.
+connection and restore its subscriptions. If the slot map cannot be read,
+the bus keeps existing subscriptions live and checks the timed-out slots
+before sending more subscribe commands. A failed follow can be retried
+once the slot map is available.
 
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate

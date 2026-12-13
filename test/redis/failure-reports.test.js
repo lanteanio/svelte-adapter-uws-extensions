@@ -631,6 +631,17 @@ async function followedCluster() {
 	return { cluster, bus };
 }
 
+function moveSlot(cluster, slot, owner = 'node-b') {
+	for (const master of cluster.masters) {
+		const command = master.cluster;
+		master.cluster = async sub => sub === 'SLOTS' ? [
+			[0, slot - 1, ['', 0, 'node-a']],
+			...(owner === null ? [] : [[slot, slot, ['', 0, owner]]]),
+			[slot + 1, 16383, ['', 0, 'node-a']]
+		] : command(sub);
+	}
+}
+
 describe('cluster-only failure paths', () => {
 	it('serializes topology changes while a moved subscription batch is pending', async () => {
 		const { cluster, bus } = await followedCluster();
@@ -740,14 +751,7 @@ describe('cluster-only failure paths', () => {
 			const done = bus.followBatch(['moved', 'stay']);
 			await vi.advanceTimersByTimeAsync(0);
 			expect(old.ssubscribe).toHaveBeenCalledTimes(2);
-			for (const master of cluster.masters) {
-				const command = master.cluster;
-				master.cluster = async sub => sub === 'SLOTS' ? [
-					[0, slot - 1, ['', 0, 'node-a']],
-					[slot, slot, ['', 0, 'node-b']],
-					[slot + 1, 16383, ['', 0, 'node-a']]
-				] : command(sub);
-			}
+			moveSlot(cluster, slot);
 			if (signal) {
 				old.emit('moved');
 				await vi.advanceTimersByTimeAsync(0);
@@ -767,7 +771,135 @@ describe('cluster-only failure paths', () => {
 		}
 	});
 
-	it('keeps an acknowledged shard subscription when the reply arrives during the owner check', async ({ onTestFinished }) => {
+	it.for([true, false])('keeps other slots subscribed when a redirect coincides with a failed owner check (moved event: %s)', async (signal, { onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const old = cluster.conns.get('node-a');
+		const moved = 'uws:sharded:moved';
+		sink = captureRegistered();
+		try {
+			old.hang = true;
+			cluster.setSlotsDown(true);
+			const done = bus.follow('moved').catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			if (signal) old.emit('moved');
+			await vi.advanceTimersByTimeAsync(5000);
+			expect((await done).message).toContain('CLUSTERDOWN');
+			expect(old.closes).toBe(0);
+			old.hang = false;
+			cluster.setSlotsDown(false);
+			moveSlot(cluster, keySlot(moved));
+			await bus.followBatch(['moved', 'stay']);
+			expect(old.closes).toBe(0);
+			expect(old.subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:stay']));
+			expect(cluster.conns.get('node-b').subscribed).toEqual(new Set([moved]));
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it.for(['CLUSTERDOWN', 'no owning node'])('keeps stalled subscriptions bounded while the slot owner is unknown (%s)', async (reason, { onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const old = cluster.conns.get('node-a');
+		const baseline = old.attempts;
+		const topics = Array.from({ length: 140 }, (_, i) => 'room:' + i);
+		sink = captureRegistered();
+		try {
+			old.hang = true;
+			if (reason === 'CLUSTERDOWN') cluster.setSlotsDown(true);
+			else cluster.setOwner(null);
+			const done = bus.followBatch(topics).catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			await vi.advanceTimersByTimeAsync(4999);
+			expect(old.attempts - baseline).toBe(64);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(old.attempts - baseline).toBe(64);
+			expect((await done).message).toContain(reason);
+			const again = bus.followBatch(topics).catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(old.attempts - baseline).toBe(64);
+			expect((await again).message).toContain(reason);
+			expect(old.closes).toBe(0);
+
+			// Only a successful refresh distinguishes the stalled owner
+			// from a healthy subscriber that redirected those commands.
+			cluster.setSlotsDown(false);
+			cluster.setOwner('node-a');
+			const retry = bus.followBatch(topics);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(old.closes).toBe(1);
+			expect(old.attempts - baseline).toBe(64);
+			await retry;
+			const replacement = cluster.conns.get('node-a');
+			expect(replacement.subscribed.has(CHANNEL)).toBe(true);
+			expect(replacement.subscribed.size).toBe(141);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('blocks more commands on a timed-out subscriber through a slow and then incomplete slot map', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const attempts = owner.attempts;
+		const release = cluster.holdSlots();
+		const missing = keySlot('uws:sharded:room');
+		sink = captureRegistered();
+		try {
+			owner.hang = true;
+			const done = bus.follow('room').catch(error => error);
+			await vi.advanceTimersByTimeAsync(5000);
+			const another = bus.follow('other').catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(owner.attempts - attempts).toBe(1);
+			cluster.setSlotsDown(true);
+			release();
+			expect((await done).message).toContain('CLUSTERDOWN');
+			expect((await another).message).toContain('CLUSTERDOWN');
+			cluster.setSlotsDown(false);
+			moveSlot(cluster, missing, null);
+			await expect(bus.follow('other')).rejects.toMatchObject({ code: 'SHARDED_OWNER_UNAVAILABLE' });
+			expect(owner.attempts - attempts).toBe(1);
+			expect(owner.closes).toBe(0);
+		} finally {
+			release();
+			await bus.deactivate();
+		}
+	});
+
+	it('undoes a late subscription after the failed owner check without closing a responsive subscriber', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const gate = Promise.withResolvers();
+		owner.gate = gate.promise;
+		sink = captureRegistered();
+		try {
+			cluster.setSlotsDown(true);
+			const done = bus.follow('room').catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect((await done).message).toContain('CLUSTERDOWN');
+			gate.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(owner.subscribed).toEqual(new Set([CHANNEL]));
+			cluster.setSlotsDown(false);
+			await bus.follow('room');
+			expect(owner.closes).toBe(0);
+			expect(owner.subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:room']));
+		} finally {
+			gate.resolve();
+			await bus.deactivate();
+		}
+	});
+
+	it.for([false, true])('keeps an acknowledged shard subscription when the reply arrives during the owner check (lookup failure: %s)', async (slotsDown, { onTestFinished }) => {
 		vi.useFakeTimers();
 		onTestFinished(() => { vi.useRealTimers(); });
 		const { cluster, bus } = await followedCluster();
@@ -777,6 +909,7 @@ describe('cluster-only failure paths', () => {
 		owner.gate = gate.promise;
 		const release = cluster.holdSlots();
 		try {
+			cluster.setSlotsDown(slotsDown);
 			const done = bus.follow('room');
 			await vi.advanceTimersByTimeAsync(5000);
 			expect(owner.closes).toBe(0);

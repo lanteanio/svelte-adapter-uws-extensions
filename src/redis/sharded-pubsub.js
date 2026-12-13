@@ -270,6 +270,8 @@ export function createShardedBus(client, options = {}) {
 	const subIdOf = new WeakMap();
 	/** @type {WeakMap<object, Set<{ slot: number, redirect: () => void }>>} */
 	const shardRequests = new WeakMap();
+	/** @type {Map<string, Set<{ slot: number }>>} timed-out commands awaiting an ownership check per connection */
+	const uncheckedRequests = new Map();
 	// Why a master the last topology refresh read did not give its id, if one did not.
 	/** @type {unknown} */
 	let masterUnread = null;
@@ -926,6 +928,21 @@ export function createShardedBus(client, options = {}) {
 		slotRanges = slots.map((e) => ({ start: e[0], end: e[1], nodeId: e[2][2] }));
 		masterUnread = unread;
 		topologyDirty = false;
+		// A failed refresh left these sockets delivering existing channels,
+		// but no new commands could be sent until ownership was known.
+		for (const [id, unchecked] of uncheckedRequests) {
+			for (const request of unchecked) {
+				const owner = ownerIdForSlot(request.slot);
+				if (owner === null) continue;
+				unchecked.delete(request);
+				if (owner !== id) continue;
+				const conn = subByNodeId.get(id);
+				masterEnded(id, conn);
+				closeConnection(conn);
+				break;
+			}
+			if (!unchecked.size) uncheckedRequests.delete(id);
+		}
 	}
 
 	// A master connection that ended took its shard channels with it. It is
@@ -937,6 +954,7 @@ export function createShardedBus(client, options = {}) {
 	function masterEnded(id, conn) {
 		if (subByNodeId.get(id) !== conn) return;
 		subByNodeId.delete(id);
+		uncheckedRequests.delete(id);
 		// The master may have restarted, moved or failed over.
 		refreshSlotMap();
 		let lost = false;
@@ -1060,12 +1078,18 @@ export function createShardedBus(client, options = {}) {
 			}
 			if (subByNodeId.get(ownerId) !== conn) return;
 			for (const request of requests) {
-				if (ownerIdForSlot(request.slot) !== ownerId) request.redirect();
+				const owner = ownerIdForSlot(request.slot);
+				if (owner !== null && owner !== ownerId) request.redirect();
 			}
 		});
 	}
 
 	async function subscribeOnConnection(ownerId, conn, slot, channels, label) {
+		// The map can include this slot while still missing another one
+		// with a parked command on this same subscriber.
+		if (uncheckedRequests.get(ownerId)?.size) {
+			throw operationError('SHARDED_OWNER_UNAVAILABLE', 'sharded bus: awaiting slot ownership check before ' + label);
+		}
 		const requests = shardRequests.get(conn);
 		const { promise, resolve, reject } = Promise.withResolvers();
 		const request = {
@@ -1076,15 +1100,44 @@ export function createShardedBus(client, options = {}) {
 		let pending = true;
 		try {
 			conn.ssubscribe(...channels).then(
-				result => { pending = false; resolve(result); },
-				error => { pending = false; reject(error); }
+				result => {
+					pending = false;
+					// Admission has already failed if the ownership check
+					// failed. Undo a late success before another follow.
+					if (uncheckedRequests.get(ownerId)?.delete(request)) {
+						withSubTimeout(conn.sunsubscribe(...channels), 'sunsubscribe on slot ' + slot).catch(() => {});
+					}
+					resolve(result);
+				},
+				error => {
+					pending = false;
+					uncheckedRequests.get(ownerId)?.delete(request);
+					reject(error);
+				}
 			);
 			await withSubTimeout(promise, label);
 		} catch (error) {
 			if (error?.code === 'SHARDED_OPERATION_TIMEOUT' && subByNodeId.get(ownerId) === conn) {
 				// A redirect can race a stale topology read. Retire a socket
 				// only if the command still hangs on the confirmed owner.
-				await subRefreshTopology();
+				topologyDirty = true;
+				try {
+					await subRefreshTopology();
+					if (subByNodeId.get(ownerId) === conn && ownerIdForSlot(slot) === null) throw noOwner(slot);
+				} catch (refreshError) {
+					if (subByNodeId.get(ownerId) !== conn) throw refreshError;
+					if (!pending) return promise;
+					// This could still be a redirect. Keep delivering the other
+					// channels but require a successful check before another
+					// batch or retry can queue work on this connection.
+					let unchecked = uncheckedRequests.get(ownerId);
+					if (!unchecked) {
+						uncheckedRequests.set(ownerId, unchecked = new Set());
+						if (!reconciling) scheduleReconcile();
+					}
+					unchecked.add(request);
+					throw refreshError;
+				}
 				if (ownerIdForSlot(slot) === ownerId && subByNodeId.get(ownerId) === conn) {
 					if (!pending) return promise;
 					masterEnded(ownerId, conn);
@@ -1206,7 +1259,7 @@ export function createShardedBus(client, options = {}) {
 		if (first === null) {
 			refreshFailing = false;
 			channelsFailing = false;
-			return true;
+			return uncheckedRequests.size === 0;
 		}
 		if (channelsFailing) return false;
 		channelsFailing = true;
@@ -1629,6 +1682,7 @@ export function createShardedBus(client, options = {}) {
 			? [...subByNodeId.values()]
 			: (subStandalone ? [subStandalone] : []);
 		subByNodeId.clear();
+		uncheckedRequests.clear();
 		channelNode.clear();
 		masterUnread = null;
 		subStandalone = null;
