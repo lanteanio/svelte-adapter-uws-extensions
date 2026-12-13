@@ -333,17 +333,26 @@ describe('redis leader', () => {
 	});
 
 	describe('breaker integration', () => {
-		it('counts a breaker failure on renewal error', async () => {
+		it('reports renewal failure and steps down without charging the acquisition breaker', async () => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
 			const breaker = createCircuitBreaker({ failureThreshold: 5 });
-			const l = track(createLeader(client, { leaseMs: 600, renewMs: 30, breaker }));
-			await waitFor(() => l.isLeader());
-
-			client.redis.eval = async () => { throw new Error('down'); };
-
-			await waitFor(() => breaker.failures > 0, { timeoutMs: 500 });
-			expect(breaker.failures).toBeGreaterThan(0);
-
-			breaker.destroy();
+			const onError = vi.fn();
+			const l = track(createLeader(client, { leaseMs: 600, renewMs: 30, breaker, onError }));
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(l.isLeader()).toBe(true);
+				client.redis.eval = async () => { throw new Error('down'); };
+				await vi.advanceTimersByTimeAsync(30);
+				expect(l.isLeader()).toBe(false);
+				expect(onError).toHaveBeenCalledOnce();
+				expect(breaker.failures).toBe(0);
+			} finally {
+				await l.stop();
+				breaker.destroy();
+				resetRuntimeEnv();
+				vi.useRealTimers();
+			}
 		});
 
 	});

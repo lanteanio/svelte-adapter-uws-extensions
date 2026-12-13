@@ -13,6 +13,8 @@ This guide describes how `createDistributedLock` holds its lease, what it guaran
 
 The `AbortSignal` is how a holder learns about loss: when a heartbeat detects it or the local lease deadline expires, your code can stop instead of continuing to change state another holder now owns. Listen for the `abort` event or check `signal.aborted` at long-running checkpoints.
 
+The optional circuit breaker gates acquisition, including fencing. If another store opens the circuit, the current holder still sends heartbeats and releases the lock. Neither operation changes the breaker. The usual ownership and deadline checks still apply.
+
 ## Stalled holders
 
 `withLock` is a TTL lease with cooperative release, not a fencing mutex. The lease expires after `ttlMs` so a crashed holder cannot block the cluster forever, and that same expiry means a holder that stalls past `ttlMs` (a long GC pause, a blocked event loop, a paused debugger) loses the lease while still executing. A successor can then acquire it and run the same critical section concurrently. The `AbortSignal` tells the stalled holder to stop, but it is advisory: code that ignores the signal, or is blocked and never observes it, keeps running.

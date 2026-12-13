@@ -82,7 +82,7 @@ The resource must store that integer atomically with the write and reject any va
 | `heartbeatMs` | `defaultTtlMs / 3` | Heartbeat refresh interval. Default keeps margin for one missed beat. |
 | `mapKey` | `() => 'all'` | Map lock key names to bounded label values for metric cardinality. |
 | `fence` | `false` | Pass a durable monotonic fence as the callback's second argument. Requires atomic stale-write rejection by the protected sink. |
-| `breaker` | - | Optional circuit breaker for the Redis ops. |
+| `breaker` | - | Gates acquisition, including fencing. An existing holder keeps renewing and releasing its lease without changing the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### Per-call options

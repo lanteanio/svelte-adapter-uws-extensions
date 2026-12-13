@@ -145,6 +145,7 @@ export interface DistributedSessionOptions<T = unknown> {
 	 */
 	forgetIdentity?: (data: T) => ForgetIdentity | null | undefined;
 
+	/** Gates connect and store operations, including logout. The final update on disconnect bypasses the breaker and cannot recreate a deleted session. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

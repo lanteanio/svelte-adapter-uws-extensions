@@ -14,8 +14,8 @@
  * lease, and a release call from one worker cannot delete somebody
  * else's lease.
  *
- * Failure model: fail-closed. A renewal that throws (Redis disconnect,
- * breaker open, network partition) drops `_isLeader` to false and surfaces
+ * Failure model: fail-closed. A renewal that throws (Redis disconnect
+ * or network partition) drops `_isLeader` to false and surfaces
  * via `onError`; the renewal interval keeps ticking so leadership can
  * recover when Redis recovers. Errors never escape the interval - a
  * losing-Redis event must not crash the worker. Across the cluster, a
@@ -184,7 +184,9 @@ export function createLeader(client, options = {}) {
 		const sentAt = monotonicNow();
 		try {
 			if (_isLeader) {
-				const r = await withBreaker(breaker, () => evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs));
+				// Another store can open the shared breaker while this lease is
+				// healthy. Keep renewing without settling another caller's probe.
+				const r = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs);
 				const deadline = sentAt + leaseMs;
 				if (Number(r) === 1) {
 					if (stopped) {

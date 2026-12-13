@@ -440,10 +440,10 @@ export function createDistributedSession(client, options = {}) {
 	// otherwise drop every field of the key at once.
 	// In qualified mode it resolves the identity's erasure counter, read in
 	// the same transaction.
-	async function indexOwner(owner, token) {
+	async function indexOwner(owner, token, gate = breaker) {
 		const idxKey = qualified ? byIdentityKey(owner) : byUserKey(owner);
 		let result;
-		const admission = guardBreaker(breaker);
+		const admission = guardBreaker(gate);
 		try {
 			const perField = await fieldExpiryReady();
 			const tx = redis.multi();
@@ -457,34 +457,34 @@ export function createDistributedSession(client, options = {}) {
 			if (qualified) tx.hget(idxKey, ERASURE_FIELD);
 			result = await tx.exec();
 		} catch (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
+			admittedBreaker(gate, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
 		if (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
+			admittedBreaker(gate, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
-		admittedBreaker(breaker, admission)?.success();
+		admittedBreaker(gate, admission)?.success();
 		return qualified ? result[result.length - 1][1] ?? null : undefined;
 	}
 
 	// Index the owner of a value about to be written. A no-op without an
 	// extractor or for a value with no owner.
-	async function indexValue(value, token) {
+	async function indexValue(value, token, gate = breaker) {
 		if (!forgetUserId) return null;
 		const owner = recordOwner(value);
-		if (owner !== null) await indexOwner(owner, token);
+		if (owner !== null) await indexOwner(owner, token, gate);
 		return owner;
 	}
 
 	// Index serialized data the way purgeUser will read it back, so a getter,
 	// a toJSON or anything else JSON does not carry cannot index a session
 	// under an owner the purge then fails to recognize.
-	async function indexStored(raw, token) {
+	async function indexStored(raw, token, gate = breaker) {
 		// An empty record holds no data and no owner, as purgeUser reads it.
 		if (!forgetUserId || raw === '') return null;
-		return indexValue(JSON.parse(raw), token);
+		return indexValue(JSON.parse(raw), token, gate);
 	}
 
 	// Slide a stored record's TTL after refreshing its owner's index field, and
@@ -542,13 +542,13 @@ export function createDistributedSession(client, options = {}) {
 	// its identity started after the index field was written (the counter
 	// moved), and restore the field when a concurrent erasure or replacement
 	// removed it. Rejects with the record deleted when it cannot be confirmed.
-	async function confirmIndexed(key, token, identity, raw, epoch) {
+	async function confirmIndexed(key, token, identity, raw, epoch, gate = breaker) {
 		const idxKey = byIdentityKey(identity);
 		let cause = null;
 		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
 			let result;
 			try {
-				await withBreaker(breaker, async () => {
+				await withBreaker(gate, async () => {
 					const tx = redis.multi();
 					tx.hget(idxKey, ERASURE_FIELD);
 					tx.hexists(idxKey, token);
@@ -568,7 +568,7 @@ export function createDistributedSession(client, options = {}) {
 			// Restore the field and check again; the counter stays the one read
 			// before the record was stored.
 			try {
-				await withBreaker(breaker, async () => {
+				await withBreaker(gate, async () => {
 					const perField = await fieldExpiryReady();
 					const tx = redis.multi();
 					tx.hset(idxKey, token, '1');
@@ -747,12 +747,16 @@ export function createDistributedSession(client, options = {}) {
 	function coverageKey() {
 		return client.key(keyPrefix + COVERAGE_KEY);
 	}
-	function renewCoverage() {
+	function renewCoverage(gate = breaker) {
 		if (coverage) return coverage;
+		// Share a Redis renewal, never a refused admission. A disconnect in
+		// this same turn may need to renew independently of the breaker.
+		let admission;
+		try { admission = guardBreaker(gate); } catch (error) { return Promise.reject(error); }
 		// Assigned before it can settle, and cleared only while it is still the
 		// renewal in flight, so a SET that throws synchronously cannot leave a
 		// settled promise behind.
-		const renewal = sendRenewal().finally(() => { if (coverage === renewal) coverage = null; });
+		const renewal = sendRenewal(gate, admission).finally(() => { if (coverage === renewal) coverage = null; });
 		coverage = renewal;
 		return renewal;
 	}
@@ -768,11 +772,10 @@ export function createDistributedSession(client, options = {}) {
 		}
 		await renewCoverageWithoutGT(client, key, COVERAGE_VALUE, COVERAGE_TTL);
 	}
-	async function sendRenewal() {
+	async function sendRenewal(gate, admission) {
 		const started = monotonicNow();
 		const wall = wallEpoch();
 		const key = coverageKey();
-		const admission = guardBreaker(breaker);
 		try {
 			const created = redis.set(key, COVERAGE_VALUE, 'NX', 'PX', COVERAGE_TTL);
 			let inserted;
@@ -789,32 +792,32 @@ export function createDistributedSession(client, options = {}) {
 				}
 			}
 			if (gtUnsupported && inserted !== 'OK') await extendLegacy(key);
-			admittedBreaker(breaker, admission)?.success();
+			admittedBreaker(gate, admission)?.success();
 			coveredUntil = started + COVERAGE_TTL;
 			renewedMono = started;
 			renewedWall = wall;
 		} catch (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
+			admittedBreaker(gate, admission)?.failure(err);
 			failedAt = monotonicNow();
 			throw err;
 		}
 	}
-	function renewInBackground() {
+	function renewInBackground(gate = breaker) {
 		if (coverage || monotonicNow() - failedAt < RETRY_AFTER_MS) return;
-		renewCoverage().catch(() => { /* the next command that needs it retries */ });
+		renewCoverage(gate).catch(() => { /* the next command that needs it retries */ });
 	}
-	function coverLegacyWrites() {
+	function coverLegacyWrites(gate = breaker) {
 		const mono = monotonicNow();
 		if (coveredUntil > -Infinity && (wallEpoch() - renewedWall) - (mono - renewedMono) > ttlMs / 4) coveredUntil = -Infinity;
 		const left = coveredUntil - mono;
 		if (left >= RENEW_BELOW) return null;
 		if (left >= AWAIT_BELOW) {
-			renewInBackground();
+			renewInBackground(gate);
 			return null;
 		}
-		return renewCoverage();
+		return renewCoverage(gate);
 	}
-	function checkCoverage() {
+	function checkCoverage(gate = breaker) {
 		const mono = monotonicNow();
 		if (checking || mono - checkedAt < CHECK_EVERY_MS) return;
 		checking = true;
@@ -823,18 +826,18 @@ export function createDistributedSession(client, options = {}) {
 			checking = false;
 			if (Number(found) === 0) {
 				coveredUntil = -Infinity;
-				renewInBackground();
+				renewInBackground(gate);
 			}
 		}, () => { checking = false; });
 	}
 
 	// One write or slide of a store without forgetIdentity, sent once the
 	// coverage above holds; rejects with the renewal's error otherwise.
-	async function legacyCommand([method, ...args]) {
-		const pending = coverLegacyWrites();
+	async function legacyCommand([method, ...args], gate = breaker) {
+		const pending = coverLegacyWrites(gate);
 		if (pending) await pending;
-		return withBreaker(breaker, () => {
-			checkCoverage();
+		return withBreaker(gate, () => {
+			checkCoverage(gate);
 			return redis[method](...args);
 		});
 	}
@@ -859,12 +862,12 @@ export function createDistributedSession(client, options = {}) {
 	// and read the one it replaced in one transaction, so the previous
 	// identity's index field can be dropped. `record` is what the legacy layout
 	// stores ('' for no data). Resolves whether the record was written.
-	async function writeQualified(key, token, record, onlyExisting) {
+	async function writeQualified(key, token, record, onlyExisting, gate = breaker) {
 		const identity = record === '' ? null : extractIdentity(unwrapData(JSON.parse(record)));
-		const epoch = identity !== null ? await indexOwner(identity, token) : null;
+		const epoch = identity !== null ? await indexOwner(identity, token, gate) : null;
 		const raw = record === '' ? '' : wrapQualified(identity, record);
 		let result;
-		const admission = guardBreaker(breaker);
+		const admission = guardBreaker(gate);
 		try {
 			const tx = redis.multi();
 			tx.get(key);
@@ -872,28 +875,28 @@ export function createDistributedSession(client, options = {}) {
 			else tx.set(key, raw, 'PX', ttlMs);
 			result = await tx.exec();
 		} catch (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
+			admittedBreaker(gate, admission)?.failure(err);
 			throw err;
 		}
 		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: write transaction discarded');
 		if (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
+			admittedBreaker(gate, admission)?.failure(err);
 			throw err;
 		}
-		admittedBreaker(breaker, admission)?.success();
+		admittedBreaker(gate, admission)?.success();
 		if (result[1][1] == null) {
 			// The record vanished before the conditional write: the field just
 			// written must not outlive it.
-			if (identity !== null) await dropIndexField(identity, token);
+			if (identity !== null) await dropIndexField(identity, token, gate);
 			return false;
 		}
-		await releasePrevious(key, result[0][1], identity, token);
-		if (identity !== null) await confirmIndexed(key, token, identity, raw, epoch);
+		await releasePrevious(key, result[0][1], identity, token, gate);
+		if (identity !== null) await confirmIndexed(key, token, identity, raw, epoch, gate);
 		return true;
 	}
 
-	async function dropIndexField(identity, token) {
-		await withBreaker(breaker, () => redis.hdel(byIdentityKey(identity), token));
+	async function dropIndexField(identity, token, gate = breaker) {
+		await withBreaker(gate, () => redis.hdel(byIdentityKey(identity), token));
 	}
 
 	// A replacement for another identity, or for none, removes the token from
@@ -902,18 +905,18 @@ export function createDistributedSession(client, options = {}) {
 	// checks the stored identity before deleting, so it only drops the field.
 	// A write for the previous identity can land between the replacement and
 	// the drop, so the record is read again and the field restored for it.
-	async function releasePrevious(key, previous, identity, token) {
+	async function releasePrevious(key, previous, identity, token, gate = breaker) {
 		if (previous == null || previous === '') return;
 		let stored;
 		try { stored = unwrapQualified(JSON.parse(previous)); } catch { return; }
 		if (stored === null || stored.identity === null) return;
 		if (identity !== null && sameIdentity(stored.identity, identity)) return;
 		try {
-			await dropIndexField(stored.identity, token);
-			const raw = await withBreaker(breaker, () => redis.get(key));
+			await dropIndexField(stored.identity, token, gate);
+			const raw = await withBreaker(gate, () => redis.get(key));
 			let current = null;
 			try { current = raw ? unwrapQualified(JSON.parse(raw)) : null; } catch { /* not a qualified record */ }
-			if (current?.identity && sameIdentity(current.identity, stored.identity)) await indexOwner(stored.identity, token);
+			if (current?.identity && sameIdentity(current.identity, stored.identity)) await indexOwner(stored.identity, token, gate);
 		} catch { /* reported to the breaker */ }
 	}
 
@@ -926,32 +929,32 @@ export function createDistributedSession(client, options = {}) {
 		return qualified ? unwrapQualified(value)?.identity ?? null : recordOwner(value);
 	}
 
-	async function reconcileOwner(key, token, owner) {
+	async function reconcileOwner(key, token, owner, gate = breaker) {
 		const index = qualified ? byIdentityKey(owner) : byUserKey(owner);
-		let raw = await withBreaker(breaker, () => redis.get(key));
+		let raw = await withBreaker(gate, () => redis.get(key));
 		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
 			const current = storedOwner(raw);
 			if (current !== null && (qualified ? sameIdentity(current, owner) : current === owner)) {
-				await indexOwner(owner, token);
+				await indexOwner(owner, token, gate);
 			} else {
-				await withBreaker(breaker, () => redis.hdel(index, token));
+				await withBreaker(gate, () => redis.hdel(index, token));
 			}
-			const latest = await withBreaker(breaker, () => redis.get(key));
+			const latest = await withBreaker(gate, () => redis.get(key));
 			if (latest === raw) return;
 			raw = latest;
 		}
 		throw incompleteIndex(new Error('session: the record kept changing during index cleanup'));
 	}
 
-	async function writeLegacy(key, token, raw, onlyExisting = false) {
-		const owner = await indexStored(raw, token);
+	async function writeLegacy(key, token, raw, onlyExisting = false, gate = breaker) {
+		const owner = await indexStored(raw, token, gate);
 		const flags = onlyExisting ? ['XX'] : [];
-		const result = await legacyCommand(['set', key, raw, 'PX', ttlMs, ...flags]);
+		const result = await legacyCommand(['set', key, raw, 'PX', ttlMs, ...flags], gate);
 		if (owner === null) return;
 		try {
 			// A logout may have removed the prewritten field before SET completed.
-			if (result === null || !Number(await withBreaker(breaker, () => redis.hexists(byUserKey(owner), token)))) {
-				await reconcileOwner(key, token, owner);
+			if (result === null || !Number(await withBreaker(gate, () => redis.hexists(byUserKey(owner), token)))) {
+				await reconcileOwner(key, token, owner, gate);
 			}
 		} catch (cause) {
 			// An unindexed record needs the same unconditional rollback as a qualified write.
@@ -1160,6 +1163,9 @@ export function createDistributedSession(client, options = {}) {
 		await writeLegacy(key, token, raw);
 	}
 
+	// Disconnect is the last chance to persist the socket's data. Pass a null
+	// breaker through both the record write and its indexing work. Neither
+	// should depend on, or settle, a probe owned by another operation.
 	// Update a record only while it still exists, so a session deleted while
 	// its socket was open (logout, or erasure purging the user) is never
 	// recreated by the close that follows. With an owner index, the existence
@@ -1171,14 +1177,14 @@ export function createDistributedSession(client, options = {}) {
 		const key = fullKey(token);
 		const raw = JSON.stringify({ d: data, c: createdAt });
 		if (qualified || forgetUserId) {
-			const present = Number(await withBreaker(breaker, () => redis.exists(key))) === 1;
+			const present = Number(await redis.exists(key)) === 1;
 			if (!present) return;
 		}
 		if (qualified) {
-			await writeQualified(key, token, raw, true);
+			await writeQualified(key, token, raw, true, null);
 			return;
 		}
-		await writeLegacy(key, token, raw, true);
+		await writeLegacy(key, token, raw, true, null);
 	}
 
 	/**
@@ -1230,7 +1236,7 @@ export function createDistributedSession(client, options = {}) {
 		if (!session || typeof session.token !== 'string') return;
 		// Best-effort: a close hook must never throw.
 		try { await updateRecord(session.token, session.data, session.createdAt); }
-		catch { /* not fatal at close; the next successful set re-persists */ }
+		catch { /* The socket is gone. A Redis failure cannot be retried here. */ }
 	}
 
 	/**

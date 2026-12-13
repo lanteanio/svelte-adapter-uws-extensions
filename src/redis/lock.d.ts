@@ -59,6 +59,7 @@ export interface DistributedLockOptions {
 	 */
 	mapKey?: (key: string) => string;
 
+	/** Gates acquisition and fencing. Lease renewal and release bypass the breaker. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

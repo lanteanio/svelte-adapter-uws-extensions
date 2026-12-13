@@ -45,7 +45,7 @@ The compare-on-mutate guard on both renew and release means a stale tick from a 
 
 ### Failure model: fail-closed
 
-A renewal that throws (Redis disconnect, breaker open, network partition) drops `_isLeader` to false and surfaces the error to `onError`. The renewal interval keeps ticking so leadership can recover when Redis recovers. Errors never escape the interval - a Redis blip cannot crash the worker.
+A renewal that throws (Redis disconnect or network partition) drops `_isLeader` to false and surfaces the error to `onError`. The renewal interval keeps ticking so leadership can recover when Redis recovers. Errors never escape the interval - a Redis blip cannot crash the worker.
 
 Across the cluster, a partitioned Redis means the lease expires server-side and no worker holds leadership until the partition heals - jobs miss ticks rather than double-fire. Better-safe-than-double-fire is the deliberate choice: across most cron consumers, missing one tick is acceptable while running a job twice is not.
 
@@ -61,7 +61,7 @@ GC-pause caveat: a long stop-the-world pause on the leader can cause brief overl
 | `renewMs` | `leaseMs / 3` | Renewal interval, also the interval at which non-leaders attempt fresh acquire. Must be `< leaseMs`. |
 | `onError` | - | Called on every Redis failure. Use for structured logging. Errors never escape the renewal interval regardless. |
 | `mapKey` | `() => 'all'` | Map the lease key to a bounded label value for cardinality control on the four `leader_*` counters. |
-| `breaker` | - | Optional circuit breaker. Renewal failures count via `breaker.failure(err)`; successes via `breaker.success()`. |
+| `breaker` | - | Gates acquisition and leader lookup. An existing holder keeps renewing and releasing its lease even when the circuit is open. Neither operation changes the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### API

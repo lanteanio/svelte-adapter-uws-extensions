@@ -285,7 +285,9 @@ export function createDistributedLock(client, options = {}) {
 			try {
 				if (lost || stopped) return;
 				const sentAt = monotonicNow();
-				const r = await withBreaker(breaker, () => evalCached(redis, HEARTBEAT_SCRIPT, 1, fullK, leaseToken, ttlMs));
+				// Renewal, like release, belongs to an already admitted lock.
+				// Another store's outage must not interrupt this callback's lease.
+				const r = await evalCached(redis, HEARTBEAT_SCRIPT, 1, fullK, leaseToken, ttlMs);
 				if (lost || (stopped && !finishWaiter)) return;
 				if (Number(r) !== 1 || (settledAt ?? monotonicNow()) >= leaseDeadline) {
 					lost = true;

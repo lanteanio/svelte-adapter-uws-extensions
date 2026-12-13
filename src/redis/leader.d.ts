@@ -37,6 +37,7 @@ export interface LeaderOptions {
 	 * on the four `leader_*` counters. Default: the identifier-free class `all`.
 	 */
 	mapKey?: (key: string) => string;
+	/** Gates acquisition and lookup. Lease renewal and release bypass the breaker. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }
