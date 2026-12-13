@@ -4,6 +4,12 @@
 
 The `svelte-adapter-uws-extensions/testing` entry point exports the same in-memory mocks used by the extensions' own test suite. Install the test runner and Lua interpreter with `npm install -D vitest fengari@0.1.5` to run these examples without Redis or Postgres.
 
+The presence plugin in `runRedisSim` also needs `fengari@0.1.5`. Check
+`invariantViolations` before using the results. A plugin hook that throws or
+rejects adds `plugin-hook-failed` with the instance, plugin and hook name.
+Repeated failures of the same hook on that instance count once.
+`replayRedisSim` can reproduce a failure as faithfully as a successful run.
+
 ```js
 import { mockRedisClient, mockPlatform, mockWs } from 'svelte-adapter-uws-extensions/testing';
 import { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';

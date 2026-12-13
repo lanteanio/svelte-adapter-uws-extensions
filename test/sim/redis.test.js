@@ -103,6 +103,17 @@ describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 		expect(r.invariantViolations).toEqual([]);
 	});
 
+	it('records rejected plugin hooks even when every subscription fails', async () => {
+		const result = await runRedisSim({
+			...presenceConfig, seed: 'failed-presence', clients: 2,
+			pluginOptions: { presence: { select() { throw new Error('private profile'); } } }
+		});
+		expect(result.invariantViolations).toEqual([0, 1].map(instance => ({
+			category: 'plugin-hook-failed', context: { instance, plugin: 'presence', hook: 'subscribe' }
+		})));
+		expect((await replayRedisSim(result)).reproduced).toBe(true);
+	});
+
 	it('reproduces a presence run bit-for-bit', async () => {
 		const scenario = async (api) => {
 			for (const [i, id] of [[0, 'alice'], [1, 'bob'], [0, 'carol']]) {

@@ -81,22 +81,36 @@ function resetBothSeams() {
  * @param {string[]} names e.g. ['replay', 'presence']
  * @param {Record<string, any>} opts per-plugin options keyed by name
  * @param {object} userHandler config.handler
+ * @param {(plugin: string, hook: string) => void} failed
  */
-function buildRedisInstance(client, names, opts, userHandler) {
+function buildRedisInstance(client, names, opts, userHandler, failed) {
 	const plugins = {};
 	const handler = Object.assign({}, userHandler);
+	// Observe the same result the adapter sees. An async wrapper would
+	// turn a synchronous hook into a promise and change the simulation.
+	function install(plugin, name, hook) {
+		if (!hook) return;
+		const report = () => failed(plugin, name);
+		handler[name] = function (...args) {
+			try {
+				const result = hook.apply(this, args);
+				if (result && typeof result.then === 'function') Promise.resolve(result).catch(report);
+				return result;
+			} catch (error) {
+				report();
+				throw error;
+			}
+		};
+	}
 	try {
 		if (names.includes('replay')) {
 			plugins.replay = createRedisReplay(client, opts.replay || { size: 1000 });
-			handler.resume = plugins.replay.resumeHook();
+			install('replay', 'resume', plugins.replay.resumeHook());
 		}
 		if (names.includes('presence')) {
 			plugins.presence = createRedisPresence(client, opts.presence || { key: 'id', select: (ud) => ud, heartbeat: 60000, ttlSeconds: 180 });
 			const ph = plugins.presence.hooks;
-			if (ph.subscribe) handler.subscribe = ph.subscribe;
-			if (ph.unsubscribe) handler.unsubscribe = ph.unsubscribe;
-			if (ph.close) handler.close = ph.close;
-			if (ph.message) handler.message = ph.message;
+			for (const name of ['subscribe', 'unsubscribe', 'close', 'message']) install('presence', name, ph[name]);
 		}
 	} catch (err) {
 		try { plugins.presence && plugins.presence.destroy && plugins.presence.destroy(); } catch { /* best effort */ }
@@ -376,6 +390,14 @@ export async function runRedisSim(config = {}) {
 		const allClients = [];
 		let totalSteps = 0;
 
+		/** @type {Array<{ category: string, context: any }>} */
+		const violations = [];
+		const seen = new Set();
+		function recordViolation(v) {
+			if (!v) return;
+			const key = v.category + ':' + JSON.stringify(v.context);
+			if (!seen.has(key)) { seen.add(key); violations.push(v); }
+		}
 		const pluginNames = config.plugins || [];
 		for (let i = 0; i < instances; i++) {
 			const wsFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':ws:' + i), faults: config.faults || {} });
@@ -383,7 +405,9 @@ export async function runRedisSim(config = {}) {
 			const uws = createInMemoryUwsHelpers(app);
 			const inst = { id: i, app, server: null, bus: null, wrapped: null, plugins: {}, clients: [] };
 			instancesArr.push(inst);
-			const { plugins, handler } = buildRedisInstance(sharedClient, pluginNames, config.pluginOptions || {}, config.handler || {});
+			const { plugins, handler } = buildRedisInstance(sharedClient, pluginNames, config.pluginOptions || {}, config.handler || {}, (plugin, hook) => {
+				recordViolation({ category: 'plugin-hook-failed', context: { instance: i, plugin, hook } });
+			});
 			inst.plugins = plugins;
 			const server = await createTestServer({ handler, __app: app, __uws: uws });
 			inst.server = server;
@@ -402,14 +426,6 @@ export async function runRedisSim(config = {}) {
 			await bus.activate(platform);
 		}
 
-		/** @type {Array<{ category: string, context: any }>} */
-		const violations = [];
-		const seen = new Set();
-		function recordViolation(v) {
-			if (!v) return;
-			const key = v.category + ':' + JSON.stringify(v.context);
-			if (!seen.has(key)) { seen.add(key); violations.push(v); }
-		}
 		// Whole-run trajectory recorder (folded into the steady-state pass at
 		// end-of-run). Each per-step accumulator is O(1). The virtual clock is
 		// sampled once per scheduler round, dedup'd on the value (dropping an
