@@ -192,6 +192,19 @@ describe('createPubSubBus degradationPolicy integration', () => {
 		} finally { capture.stop(); }
 	});
 
+	it('recognizes refused fields from a reloaded policy module', async () => {
+		vi.resetModules();
+		const reloaded = await import('../src/shared/degradation.js');
+		const policy = reloaded.createDegradationPolicy({ mitigation: () => ({ bannerCopy: 'private' }) });
+		const { breaker } = wire({ degradationPolicy: policy });
+		const capture = captureRegistered();
+		try {
+			breaker.failure(new Error('down'));
+			expect(capture.records.find(r => r.event === 'health.policy.failed')?.attributes)
+				.toEqual({ policy: 'mitigation', field: 'bannerCopy', reason: 'invalid' });
+		} finally { capture.stop(); }
+	});
+
 	it('keeps sending recovery when a callback throws an unreadable error', () => {
 		const policy = createDegradationPolicy({ recovery() {
 			throw new Proxy({}, { get() { throw new Error('private error'); } });

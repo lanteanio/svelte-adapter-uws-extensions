@@ -11,7 +11,9 @@ const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 // Only our own validation errors can supply a field name. Never inspect a
 // callback's thrown value, even if it looks like one of these errors.
-const refusedFields = new WeakMap();
+// The policy and its announcer may come from separate bundles or reloads.
+const POLICY_FIELDS = Symbol.for('svelte-adapter-uws-extensions.policy-fields.v1');
+const refusedFields = globalThis[POLICY_FIELDS] ??= new WeakMap();
 function invalid(field, message) {
 	const error = new Error(message);
 	refusedFields.set(error, field);
