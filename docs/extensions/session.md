@@ -67,7 +67,7 @@ Every `set` resets the TTL to `ttl`. By default `get` and `touch` also extend th
 | `identify` | - | `(ctx) => token` for the lifecycle layer below: extract the token from the WS upgrade context (a cookie). Absent or falsy => anonymous connection. |
 | `maxAgeMs` | - | Absolute session lifetime (ms), independent of the sliding `ttl`. A session older than this loads as anonymous (forces re-auth regardless of activity). Off by default. |
 | `onLoadError` | `'reject'` | What `withHooks` does when the store is unreachable at connect (or `identify` throws): `'reject'` fails closed (refuse the upgrade), `'anonymous'` fails open. An unknown/expired token is never an error - always a clean anonymous connection. |
-| `breaker` | - | Optional circuit breaker for the Redis ops. |
+| `breaker` | - | Optional circuit breaker for session operations. A custom breaker must implement `guard()`. Disconnect writes bypass the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### Lifecycle wiring (`create` / `withHooks` / `of`)
@@ -99,6 +99,7 @@ if (s) s.lastSeen = Date.now();   // persisted once, on disconnect
 ```
 
 - **One Redis read per connection, one write.** The session loads at upgrade onto `ws.userData` and `of(ws)` is a pure memory read - no per-message round-trip. The mutated object is flushed once, on `close`.
+- **Last write.** Close attempts the final update and index maintenance even when the circuit is open. It leaves another caller's probe alone. A Redis outage can still prevent the update. Ordinary calls, including `delete` and `purgeUser`, can be refused. Retry a refused revocation before treating the session as invalid.
 - **Composition.** `withHooks` runs your `upgrade` first; a `false` rejection short-circuits with no session load. Your `close` runs after the session is persisted. Return the `upgradeResponse()` wrapper directly from your hook to preserve the session and handshake headers. Copied wrappers are treated as ordinary connection data.
 - **Security - load-only, no fixation.** `withHooks` only ever *loads* a session; an unknown client-presented token is a clean anonymous connection, never an auto-created one. Sessions are minted exclusively server-side by `create()`, which generates a 256-bit CSPRNG token. Never trusting a client token is what closes the [session-fixation](https://community.owasp.org/attacks/Session_fixation) hole. Set the minted token as an `httpOnly` + `secure` + `sameSite` cookie (refresh it via the adapter's `authenticate` hook, which rides a normal HTTP response - a `Set-Cookie` on the 101 upgrade is dropped by some strict proxies).
 - **`maxAgeMs`** adds an absolute timeout on top of the sliding TTL: a session older than the cap loads as anonymous and the stale key is reaped, forcing periodic re-authentication.

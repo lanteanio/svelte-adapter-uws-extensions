@@ -9,6 +9,11 @@
 
 # 0.5.x to 0.6.x
 
+**Stop every worker before upgrading**, including when moving from
+`0.6.0-next.66`. Drain producers first. Old and new workers cannot safely
+mix CRDT envelopes, cursor positions or health frames. Restart together
+after the steps below.
+
 Start with the [prerequisites](#prerequisites-and-upgrade-order). Then check
 the changes in the order they affect your application. Review operational
 steps before you start any new workers, even if construction succeeds.
@@ -23,7 +28,7 @@ steps before you start any new workers, even if construction succeeds.
 ## Prerequisites and upgrade order
 
 Use Node.js 22 or later, the adapter's matching native addon, and the versions
-one dist-tag names for your series in the [README compatibility table](README.md#compatibility-and-requirements).
+one dist-tag names for your series in the [version table](docs/setup.md#matching-versions).
 The three packages of a series are qualified and published together; a peer
 range alone is the floor npm enforces, not a jointly qualified set. PostgreSQL 16 is the tested database baseline. Use the
 Redis/Valkey backend tier you actually deploy when rehearsing the upgrade. The
@@ -43,7 +48,28 @@ in one transaction so npm can resolve their new ranges together.
 npm install svelte-adapter-uws@next svelte-adapter-uws-extensions@next svelte-realtime@next
 ```
 
-Save the resulting lockfile and test the application build.
+Save the resulting lockfile. Before testing the build, check these breaking changes.
+
+- **Multiple adapters.** With more than one installed, entries that use an
+  adapter throw at import unless you select one. Set `SVELTE_REALTIME_ADAPTER`
+  to its package name, for example `svelte-adapter-uws`, in the environment
+  for the build and every worker. Setting it after static imports is too late.
+  Match the [TypeScript condition](docs/setup.md#multiple-adapters) to that name.
+- **PostgreSQL in TypeScript.** `createPgClient` rejects a connection string
+  typed as `string | undefined`. Save `const connectionString = process.env.DATABASE_URL`,
+  check `if (!connectionString) throw new Error('DATABASE_URL is required')`,
+  then call `createPgClient({ connectionString })`.
+- **Prometheus.** An async gauge `collect()` drops the gauge from that scrape.
+  Refresh data ahead of time and read the last value synchronously.
+- **PostgreSQL notifications.** Match the gap reason `reconnected` in place
+  of `reconnect` after LISTEN resumes.
+- **Webhook controls.** Numeric keys throw. Use stable, distinct string keys.
+- **Clock fencing.** Create the sampler with `fence: true` or a fence
+  configuration before calling `attachClockFence`. It now rejects an unfenced sampler.
+- **Redis sessions.** A custom circuit breaker must implement `guard()`.
+  Use the built-in breaker or update your implementation before reusing it for
+  sessions. If the breaker refuses a delete or purge, retry it. Logging out
+  the browser alone can leave a valid server session.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,
@@ -821,8 +847,24 @@ below the current sequence rejects with `REPLAY_SEQ_NOT_INCREASING`.
 the return value. The object is truthy even when storage rejected a write.
 `result.broadcasted` reports live delivery separately. An unknown commit
 or a failed delivery after persistence needs reconciliation before retrying.
-See [publish outcomes](docs/replay-publish-outcomes.md). Stream
-`publishIdempotent()` and PostgreSQL `publishBatch()` keep their contracts.
+
+Move storage and delivery error handling out of the `catch` around
+`replay.publish()`. A Redis or PostgreSQL outage, a missing replication
+acknowledgement or a throwing transport now **resolves** with a
+[publish outcome](docs/replay-publish-outcomes.md). A transport returning
+`false` can still mean `committed` with `broadcasted: false`. Keep the
+`catch` for invalid input and refused caller sequences.
+
+With `localFanoutOnStorageFailure: true`, a confirmed rejection such as a
+failed PostgreSQL checkout or a disconnected Redis client that never sent
+the write can trigger local delivery with `{ seq: false, relay: false }`.
+Do not repeat a fallback reported as `degraded`. A full replication writer,
+a lost write reply or a missing replication acknowledgement never triggers
+this fallback. Reconcile an `indeterminate` result before sending again.
+
+Stream `publishIdempotent()` and PostgreSQL `publishBatch()` keep their
+contracts. With fallback enabled, a PostgreSQL batch still attempts local
+delivery even after a lost reply. That can duplicate a committed batch.
 
 Remove extra publish options, and validate topic and event before
 calling replay `publish()`. Check `buffer.features?.callerSeq === true`
@@ -2630,7 +2672,9 @@ These change observable runtime behavior. Most apps are unaffected; a few will n
 
 ### `replay.publish()` storage failures throw `ReplayStorageError`
 
-For 0.6 and later, use [publish outcomes](docs/replay-publish-outcomes.md). This section covers the 0.5 API.
+**0.5 only.** In 0.6 the storage failure resolves with a
+[publish outcome](docs/replay-publish-outcomes.md). The catch below will
+no longer handle it.
 
 **What changed.** Storage failures in `publish()` (and `publishIdempotent` on the stream backend) now throw `ReplayStorageError` with the original error preserved on `.cause`. Pre-fix the underlying error propagated raw. Affects `redis/replay`, `redis/replay-stream`, and `postgres/replay`.
 

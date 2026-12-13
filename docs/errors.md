@@ -108,7 +108,7 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-SMOOTH-OWNER-FALLBACK](#extensions-err-smooth-owner-fallback) | `redis.smooth.relay-owner.unresolved` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay-owner.unresolved severity=warn] The smooth relay channel owner could not be resolved; publishes are pinned to a fallback master.` |
 | [EXTENSIONS-ERR-SMOOTH-EPOCH-MISSING](#extensions-err-smooth-epoch-missing) | `redis.smooth.epoch.missing` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.epoch.missing severity=error] A smooth cluster call arrived without an ownership epoch; the caller predates the SmoothCluster ownershipVersion 1 contract.` |
 | [EXTENSIONS-ERR-SMOOTH-LEASE-FAILED](#extensions-err-smooth-lease-failed) | `redis.smooth.lease.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.lease.failed severity=error] A smooth ownership lease call failed at Redis.` |
-| [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.` |
+| [EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG](#extensions-err-smooth-relay-backlog) | `redis.smooth.relay.backlog` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.` |
 | [EXTENSIONS-ERR-RESUME-TOPICS-TRUNCATED](#extensions-err-resume-topics-truncated) | `replay.resume.topics-truncated` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.topics-truncated severity=warn] A resume request presented more topics than the per-request bound; the remainder were not resumed.` |
 | [EXTENSIONS-ERR-RESUME-REPLAY-FAILED](#extensions-err-resume-replay-failed) | `replay.resume.replay-failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.replay event=replay.resume.replay-failed severity=error] A resume gap-fill failed for one or more topics; those topics were told to rehydrate.` |
 | [EXTENSIONS-ERR-HEALTH-POLICY](#extensions-err-health-policy) | `health.policy.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.health event=health.policy.failed severity=warn] The health notice was sent without its policy details.` |
@@ -605,7 +605,7 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `redis.leader.tick.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.tick.failed severity=error] A Redis leader election tick failed; leadership is fail-closed.`
-- **Cause:** Acquiring or renewing the leader lease threw, typically because Redis is unreachable or the breaker is open.
+- **Cause:** Redis failed to acquire or renew the leader lease. An open circuit breaker can also refuse acquisition. Renewal bypasses the breaker.
 - **Consequence:** A current leader steps down on the failed renewal being reported rather than assuming it still holds the lease; a candidate does not acquire. If the failure is local to this instance, another instance acquires the lease once it expires; if every instance fails, leader-gated work pauses until a tick succeeds.
 - **Automatic recovery:** The next tick retries; the Redis client owns reconnection.
 - **Next action:** Check Redis connectivity. The operation attribute says whether the failing step was acquire or renew.
@@ -1188,9 +1188,9 @@ The adapter ships its own reference for its runtime at
 ## `EXTENSIONS-ERR-SMOOTH-RELAY-BACKLOG`
 
 - **Code/event:** `redis.smooth.relay.backlog`
-- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.`
-- **Cause:** The topic's script call in flight did not settle (Redis slow, or reconnecting with the offline queue on) while its owner kept relaying. The frames and waiting attributes give the bound: waiting calls of up to frames frames each.
-- **Consequence:** Receivers miss the dropped updates and events: entity state catches up with the next update, one-shot events in the dropped frames are lost. Reported once until the topic's queue drains.
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.relay.backlog severity=warn] Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.`
+- **Cause:** Owners queued frames faster than Redis accepted them. Each topic can queue 64 waiting calls of up to 1024 frames each. All topics together can queue 32 MiB per relay.
+- **Consequence:** The relay drops the oldest waiting calls in affected queues. The shared limit can cause drops on other topics. The next update restores entity state, but one-shot events are lost. Reported once until a topic queue drains.
 - **Automatic recovery:** Relaying continues with the newest frames once the call in flight settles.
 - **Next action:** Check Redis latency and connectivity from this instance.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-relay-backlog`

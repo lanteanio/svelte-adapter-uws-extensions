@@ -555,7 +555,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		id: EXTENSIONS_ERROR_IDS.LEADER_TICK,
 		event: 'redis.leader.tick.failed', component: 'runtime.redis.leader', severity: 'error',
 		problemPrefix: 'A Redis leader election tick failed; leadership is fail-closed.',
-		cause: 'Acquiring or renewing the leader lease threw, typically because Redis is unreachable or the breaker is open.',
+		cause: 'Redis failed to acquire or renew the leader lease. An open circuit breaker can also refuse acquisition. Renewal bypasses the breaker.',
 		consequence: 'A current leader steps down on the failed renewal being reported rather than assuming it still holds the lease; a candidate does not acquire. If the failure is local to this instance, another instance acquires the lease once it expires; if every instance fails, leader-gated work pauses until a tick succeeds.',
 		automaticRecovery: 'The next tick retries; the Redis client owns reconnection.',
 		nextAction: 'Check Redis connectivity. The operation attribute says whether the failing step was acquire or renew.',
@@ -1036,9 +1036,9 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 	direct({
 		id: EXTENSIONS_ERROR_IDS.SMOOTH_RELAY_BACKLOG,
 		event: 'redis.smooth.relay.backlog', component: 'runtime.redis.smooth', severity: 'warn',
-		problemPrefix: 'Smooth owner frames for one topic queued past the backlog bound; the oldest queued frames were dropped.',
-		cause: 'The topic\'s script call in flight did not settle (Redis slow, or reconnecting with the offline queue on) while its owner kept relaying. The frames and waiting attributes give the bound: waiting calls of up to frames frames each.',
-		consequence: 'Receivers miss the dropped updates and events: entity state catches up with the next update, one-shot events in the dropped frames are lost. Reported once until the topic\'s queue drains.',
+		problemPrefix: 'Smooth owner frames exceeded a topic or shared backlog limit. The relay dropped queued frames.',
+		cause: 'Owners queued frames faster than Redis accepted them. Each topic can queue 64 waiting calls of up to 1024 frames each. All topics together can queue 32 MiB per relay.',
+		consequence: 'The relay drops the oldest waiting calls in affected queues. The shared limit can cause drops on other topics. The next update restores entity state, but one-shot events are lost. Reported once until a topic queue drains.',
 		automaticRecovery: 'Relaying continues with the newest frames once the call in flight settles.',
 		nextAction: 'Check Redis latency and connectivity from this instance.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-relay-backlog'

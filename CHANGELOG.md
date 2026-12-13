@@ -29,13 +29,20 @@ links to individual options and examples.
 
 ### Breaking Changes
 
+- Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. In TypeScript, check `DATABASE_URL` before passing it to `createPgClient`. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
+- Use synchronous Prometheus gauge collectors. Returning a promise omits the gauge from that scrape.
+- Change PostgreSQL notification gap handlers from `reconnect` to `reconnected`.
+- Use strings for named webhook control keys. Numeric keys throw.
+- Enable `fence` on a Redis clock-skew sampler before calling `attachClockFence`.
+- Implement `guard()` on custom circuit breakers used by Redis sessions. Retry refused deletes and purges before considering a session revoked.
+
 - Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. The epoch is `null` if no generation exists, for example immediately after `clear()`. Missing history in the same generation still reports truncation.
 
 - Replace degradation and recovery `bannerCopy` with `messageKey` and optional `messageParams`. Applications provide all display text.
 
 - [Rename `ttl` to `ttlSeconds`](MIGRATION.md#expiry-options-in-seconds) on Redis presence, cursor and connection registry, and on both Redis and PostgreSQL replay and idempotency stores. Passing `ttl` now throws at construction. Keep the same numeric value. Distributed sessions still use `ttl` in milliseconds.
 
-- Redis and PostgreSQL replay `publish()` now returns a [structured outcome](docs/replay-publish-outcomes.md). Replace boolean checks and separate `publishOutcome()` calls. Check `buffer.features?.callerSeq` on the installed buffer before supplying a sequence. Ambiguous writes never trigger local fallback.
+- Redis and PostgreSQL replay `publish()` now returns a [structured outcome](docs/replay-publish-outcomes.md). Handle storage, replication and transport failures in the result. A `catch` still handles invalid input and refused caller sequences. Replace boolean checks and separate `publishOutcome()` calls. Check `buffer.features?.callerSeq` on the installed buffer before supplying a sequence.
 - Redis cursor erasure uses a separate generation key in the room slot. Allow the cursor role to rename and retire these keys. See [cursor storage and permissions](MIGRATION.md#redis-cursor-erasure-receipts).
 - Redis cursor snapshots use pipelined `HSET` and `EXPIRE` between primary clock samples in new quiet rooms. Erasure retires the generation so delayed writes cannot restore a position. Existing hashes, rooms with erasure receipts and keys without a usable Cluster hash tag keep the atomic receipt check.
 - Redis CRDT coordinators now send and receive only version 2 envelopes with base64 payloads. `onUpdate`, `onSyncRequest` and `onSyncReply` receive `Uint8Array` views, including for large documents assembled from parts. [Upgrade all workers together](MIGRATION.md#redis-crdt-bus-envelopes). State digests hash `Uint8Array` views without copying them, the parts of one envelope are published in a single pipeline, and an optional `hasTopic` handler passed to `onMessage` lets the coordinator check whether a topic is held without encoding its full state.
@@ -54,15 +61,19 @@ links to individual options and examples.
 
 ### Fixed
 
+- Replay can deliver a single event locally after a confirmed storage refusal, including a failed PostgreSQL checkout or an unsent Redis command. A lost reply, failed replication confirmation or full replication writer never triggers this fallback. PostgreSQL `publishBatch()` retains its existing fallback on any storage failure.
+- PostgreSQL worker shutdown returns unstarted claims, including rows claimed during shutdown. An interrupted attempt that already started can be recovered after its lease expires.
+- Redis presence erasure treats user IDs literally and retires local tabs and heartbeats on workers that receive the leave. An incomplete Redis dead-letter purge identifies an unreadable record by `corruptRecordId` when available.
+- Redis registry routing and group subscriptions respect the shared circuit breaker. Replies to accepted requests, disconnect cleanup, the last session write and renewal of owned lock and leader leases can still run without settling another caller's probe.
 - An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
 - Redis simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
 - The NTP recovery test checks that the first request reached the responder and gives the second request the same reply deadline as the other loopback checks.
 - The smooth cluster lease test verifies renewal on the Redis primary without assuming a round trip takes less than 100 ms.
-- A timed-out sharded subscription closes its stalled subscriber socket before retrying so abandoned commands cannot accumulate across slot moves.
+- Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
 - PostgreSQL worker tests check that separate threads run concurrently even on a busy host.
-- Redis peers receive the time left after subscription setup so they can return partial results before a topic broadcast ends.
+- Redis topic broadcasts keep settled replies through an event loop delay. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip.
 - The erasure guide explains how to select the same Redis client for room writes and erasure on Realtime versions that expect raw ioredis.
-- Topic broadcasts wait for the Redis subscription before timing peer discovery and ignore breaker results from expired probes.
+- Topic broadcasts and notifications still send once if the reply subscription stalls. Expired probes cannot change the breaker.
 - Topic broadcasts leave time for `requestTopic` to return successful replies alongside individual subscriber timeouts.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
 - `withBreaker()` ignores late successes and failures from expired or superseded probes. The caller still receives its original result or error.
@@ -106,7 +117,7 @@ links to individual options and examples.
 - The PostgreSQL notification bridge now reports `reconnected` after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
 - Function-library version refusals now release a circuit-breaker probe without counting a local capability mismatch as an outage. Redis rate limits identify the NUL tenant delimiter consistently with the adapter.
 - Redis bus single JSON publications now reuse the application value serialized for the local adapter when building the remote envelope. An accessor or toJSON method that returns a different value on each call can no longer make peers observe different values.
-- Redis sessions, locks, leader election, clocks and publish-rate broadcasts now check the shared circuit breaker before reporting outcomes. A broken circuit or a probe held by another caller prevents new commands. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.
+- Redis sessions, locks, leader election, clocks and publish-rate broadcasts check the shared circuit breaker before reporting outcomes. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.
 - Redis presence reports RATE_LIMITED when the roster observer limit is reached and keeps topic and user keys containing delimiters distinct. Cursor relay drops report invalid_raw for a rejected frame and queue_overflow for a full queue.
 - Redis dead-letter readiness rebuilds page indexes when restored ids match stale entries. It refreshes known byte charges and invalidates cursors from the previous collection. Page and topic count reads stay bounded during preparation.
 - The webhook example configures Redis admission, budget and breaker together on svelte-realtime 0.6.0-next.93 and later.
