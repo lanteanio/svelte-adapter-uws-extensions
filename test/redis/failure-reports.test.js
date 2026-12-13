@@ -719,6 +719,81 @@ describe('cluster-only failure paths', () => {
 		await bus.deactivate();
 	});
 
+	it.each([true, false])('retries only the redirected slot on a busy subscriber (moved event: %s)', async signal => {
+		vi.useFakeTimers();
+		const { cluster, bus } = await followedCluster();
+		const old = cluster.conns.get('node-a');
+		const next = cluster.conns.get('node-b');
+		const gate = Promise.withResolvers();
+		const moved = 'uws:sharded:moved';
+		const stay = 'uws:sharded:stay';
+		const slot = keySlot(moved);
+		try {
+			// A 'moved' event names neither the command nor the slot. Both
+			// SSUBSCRIBEs are outstanding on the same connection at that point.
+			const subscribe = old.ssubscribe;
+			old.ssubscribe = vi.fn(async channel => {
+				if (channel === moved) return new Promise(() => {});
+				await gate.promise;
+				return subscribe(channel);
+			});
+			const done = bus.followBatch(['moved', 'stay']);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(old.ssubscribe).toHaveBeenCalledTimes(2);
+			for (const master of cluster.masters) {
+				const command = master.cluster;
+				master.cluster = async sub => sub === 'SLOTS' ? [
+					[0, slot - 1, ['', 0, 'node-a']],
+					[slot, slot, ['', 0, 'node-b']],
+					[slot + 1, 16383, ['', 0, 'node-a']]
+				] : command(sub);
+			}
+			if (signal) {
+				old.emit('moved');
+				await vi.advanceTimersByTimeAsync(0);
+				expect(next.subscribed.has(moved)).toBe(true);
+			}
+			gate.resolve();
+			await vi.advanceTimersByTimeAsync(signal ? 0 : 5000);
+			await done;
+			expect(old.closes).toBe(0);
+			expect(old.ssubscribe).toHaveBeenCalledTimes(2);
+			expect(old.subscribed.has(stay)).toBe(true);
+			expect(next.subscribed).toEqual(new Set([moved]));
+		} finally {
+			gate.resolve();
+			vi.useRealTimers();
+			await bus.deactivate();
+		}
+	});
+
+	it('keeps an acknowledged shard subscription when the reply arrives during the owner check', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const previous = owner.attempts;
+		const gate = Promise.withResolvers();
+		owner.gate = gate.promise;
+		const release = cluster.holdSlots();
+		try {
+			const done = bus.follow('room');
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(owner.closes).toBe(0);
+			gate.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			release();
+			await done;
+			expect(owner.closes).toBe(0);
+			expect(owner.attempts).toBe(previous + 1);
+			expect(owner.subscribed.has('uws:sharded:room')).toBe(true);
+		} finally {
+			gate.resolve();
+			release();
+			await bus.deactivate();
+		}
+	});
+
 	it('a shard subscribe that hangs on its new owner times out naming the slot, not the channel', async ({ onTestFinished }) => {
 		vi.useFakeTimers();
 		onTestFinished(() => { vi.useRealTimers(); });

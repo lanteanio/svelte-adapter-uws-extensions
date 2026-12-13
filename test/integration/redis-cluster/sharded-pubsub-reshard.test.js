@@ -136,6 +136,71 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 		}
 	}, 30000);
 
+	it('keeps the existing subscriber when the first follow of another slot gets MOVED', async () => {
+		const channelPrefix = 'first-follow:';
+		const slots = await ctrl.cluster('SLOTS');
+		const stay = 'stay';
+		const staySlot = keySlot(channelPrefix + stay);
+		const fromId = slotOwner(slots, staySlot);
+		const toId = [...mastersById.keys()].find(id => id !== fromId);
+		const moved = Array.from({ length: 256 }, (_, i) => 'm' + i).find(topic => {
+			const slot = keySlot(channelPrefix + topic);
+			return slot !== staySlot && slotOwner(slots, slot) === fromId;
+		});
+		expect(moved).toBeTruthy();
+		const slot = keySlot(channelPrefix + moved);
+		const sender = busClient(clusterClient()), receiver = busClient(clusterClient());
+		const a = mockPlatform(), b = mockPlatform();
+		const busA = createShardedBus(sender, { channelPrefix });
+		const busB = createShardedBus(receiver, { channelPrefix });
+		const originalOwner = [];
+		let redirects = 0;
+		try {
+			await receiver.redis.cluster('info');
+			for (const node of receiver.redis.nodes('master')) {
+				if (await node.cluster('MYID') !== fromId) continue;
+				const duplicate = node.duplicate.bind(node);
+				node.duplicate = (...args) => {
+					const subscriber = duplicate(...args);
+					subscriber.on('moved', () => { redirects++; });
+					originalOwner.push(subscriber);
+					return subscriber;
+				};
+			}
+			await busA.activate(a);
+			await busB.activate(b);
+			await busB.follow(stay);
+			const platform = busA.wrap(a);
+			platform.publish(stay, 'msg', 1);
+			await waitFor(() => b.published.some(p => p.data === 1));
+
+			// Nothing follows the moved slot yet. Its old master will redirect
+			// SSUBSCRIBE without dropping any of the receiver's channels.
+			await importSlotKeys(mastersById, slot, fromId, toId);
+			await finishSlotMigration(mastersById, slot, fromId, toId);
+			try {
+				const following = busB.follow(moved);
+				platform.publish(stay, 'msg', 2);
+				await following;
+				platform.publish(stay, 'msg', 3);
+				platform.publish(moved, 'msg', 4);
+				await waitFor(() => b.published.some(p => p.data === 4));
+				expect(redirects).toBe(1);
+				expect(originalOwner.length).toBe(1);
+				expect(originalOwner[0].status).toBe('ready');
+				await waitFor(() => b.published.some(p => p.data === 3));
+				expect(b.published.filter(p => p.topic === stay).map(p => p.data)).toEqual([1, 2, 3]);
+			} finally {
+				await busB.unfollow(moved);
+				await importSlotKeys(mastersById, slot, toId, fromId);
+				await finishSlotMigration(mastersById, slot, toId, fromId);
+			}
+		} finally {
+			await Promise.all([busA.deactivate(), busB.deactivate()]);
+			await Promise.all([sender.redis.quit(), receiver.redis.quit()]);
+		}
+	}, 30000);
+
 	it('gets a followed channel back after its master drops the subscriber connection', async () => {
 		const channelPrefix = 'inttest-reconnect:';
 		const topic = 'room';

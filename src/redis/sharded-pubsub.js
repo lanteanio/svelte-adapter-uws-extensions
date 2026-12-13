@@ -58,11 +58,8 @@ import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
 
-// A node.ssubscribe() / sunsubscribe() aimed at a master that does not own the
-// channel's slot never resolves - the command hangs instead of returning a MOVED
-// redirect. So every shard (un)subscribe is bounded by this timeout; a timeout
-// means the resolved owner was stale, and the call is retried on the true owner
-// after a topology refresh.
+// Bound every shard (un)subscribe, including on an unresponsive master.
+// ioredis signals a redirected SSUBSCRIBE separately via 'moved'.
 const SHARD_SUBSCRIBE_TIMEOUT_MS = 5000;
 
 // A reconciliation that leaves a wanted channel unsubscribed (its new owner
@@ -271,6 +268,8 @@ export function createShardedBus(client, options = {}) {
 	let subLiveness = null;
 	/** @type {WeakMap<object, string>} subscriber connection -> its master's node id */
 	const subIdOf = new WeakMap();
+	/** @type {WeakMap<object, Set<{ slot: number, redirect: () => void }>>} */
+	const shardRequests = new WeakMap();
 	// Why a master the last topology refresh read did not give its id, if one did not.
 	/** @type {unknown} */
 	let masterUnread = null;
@@ -905,6 +904,7 @@ export function createShardedBus(client, options = {}) {
 				// duplicate inherits it, so this connection never reconnects: one
 				// the master drops ends for good.
 				s.on('end', () => masterEnded(id, s));
+				watchRedirects(id, s);
 				subByNodeId.set(id, s);
 				subIdOf.set(s, id);
 			}
@@ -1038,25 +1038,68 @@ export function createShardedBus(client, options = {}) {
 		}));
 	}
 
-	// A timeout alone leaves SSUBSCRIBE pending in the driver's command queue.
-	// Retire that socket before opening another batch. Other slots on the same
-	// socket will be restored by the usual subscriber-loss reconciliation.
-	async function subscribeOnConnection(ownerId, conn, channels, label) {
+	// ioredis dequeues a redirected SSUBSCRIBE and emits 'moved' without
+	// settling its promise or identifying the command. A single listener
+	// per master checks only that socket's outstanding slots. Other slots
+	// keep receiving messages throughout the topology refresh.
+	function watchRedirects(ownerId, conn) {
+		const requests = new Set();
+		shardRequests.set(conn, requests);
+		let checking = false;
+		conn.on('moved', async () => {
+			if (checking || !requests.size || subByNodeId.get(ownerId) !== conn) return;
+			checking = true;
+			topologyDirty = true;
+			try {
+				await subRefreshTopology();
+			} catch {
+				// The command deadline still bounds every pending subscription.
+				return;
+			} finally {
+				checking = false;
+			}
+			if (subByNodeId.get(ownerId) !== conn) return;
+			for (const request of requests) {
+				if (ownerIdForSlot(request.slot) !== ownerId) request.redirect();
+			}
+		});
+	}
+
+	async function subscribeOnConnection(ownerId, conn, slot, channels, label) {
+		const requests = shardRequests.get(conn);
+		const { promise, resolve, reject } = Promise.withResolvers();
+		const request = {
+			slot,
+			redirect: () => reject(operationError('SHARDED_OWNER_UNAVAILABLE', 'sharded bus: slot ' + slot + ' moved during ssubscribe'))
+		};
+		requests.add(request);
+		let pending = true;
 		try {
-			await withSubTimeout(conn.ssubscribe(...channels), label);
+			conn.ssubscribe(...channels).then(
+				result => { pending = false; resolve(result); },
+				error => { pending = false; reject(error); }
+			);
+			await withSubTimeout(promise, label);
 		} catch (error) {
 			if (error?.code === 'SHARDED_OPERATION_TIMEOUT' && subByNodeId.get(ownerId) === conn) {
-				masterEnded(ownerId, conn);
-				closeConnection(conn);
+				// A redirect can race a stale topology read. Retire a socket
+				// only if the command still hangs on the confirmed owner.
+				await subRefreshTopology();
+				if (ownerIdForSlot(slot) === ownerId && subByNodeId.get(ownerId) === conn) {
+					if (!pending) return promise;
+					masterEnded(ownerId, conn);
+					closeConnection(conn);
+				}
 			}
 			throw error;
+		} finally {
+			requests.delete(request);
 		}
 	}
 
 	// Subscribe one or more same-slot channels on the master that currently owns
 	// their slot, recording the owner so a later reshard can be detected and
-	// reconciled. A stale cache would resolve the old owner, where ssubscribe
-	// hangs, so a timeout triggers one topology refresh + retry on the true owner.
+	// reconciled. A redirect or timeout triggers a retry on the current owner.
 	async function subscribeSlotBatchOnOwner(slot, channels, admissionOwnsCleanup = false) {
 		const generation = subGeneration;
 		if (topologyDirty) await subRefreshTopology();
@@ -1070,15 +1113,15 @@ export function createShardedBus(client, options = {}) {
 		let conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 		if (!conn) throw noOwner(slot);
 		try {
-			await subscribeOnConnection(ownerId, conn, channels, 'ssubscribe on slot ' + slot);
+			await subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot);
 		} catch {
 			if (generation !== subGeneration) return;
-			await subRefreshTopology();
+			if (topologyDirty || ownerIdForSlot(slot) === ownerId) await subRefreshTopology();
 			if (generation !== subGeneration) return;
 			ownerId = ownerIdForSlot(slot);
 			conn = ownerId !== null ? subByNodeId.get(ownerId) : null;
 			if (!conn) throw noOwner(slot);
-			await subscribeOnConnection(ownerId, conn, channels, 'ssubscribe on slot ' + slot + ' (retry)');
+			await subscribeOnConnection(ownerId, conn, slot, channels, 'ssubscribe on slot ' + slot + ' (retry)');
 		}
 		if (generation !== subGeneration) return;
 		if (subByNodeId.get(ownerId) !== conn) {

@@ -52,6 +52,12 @@ while activation fails. The sharded bus does not retry startup on its own.
 maintain reference counts. The first follower triggers `SSUBSCRIBE` and
 the last departure triggers `SUNSUBSCRIBE`.
 
+**Slot moves.** If the first follow of a channel reaches its old master,
+the bus refreshes the slot map and retries on the new owner. Other slots
+on the old connection stay subscribed. A command still hanging on the
+confirmed owner after five seconds causes the bus to replace that
+connection and restore its subscriptions.
+
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate
 still refuses ungranted topics before the hook runs. A `resume` frame
