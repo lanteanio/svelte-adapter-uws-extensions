@@ -59,6 +59,12 @@ first, then extensions, then Realtime. Use [ttlSeconds](../MIGRATION.md#expiry-o
 for presence, cursor, registry, replay and idempotency. Distributed sessions
 still use `ttl` in milliseconds.
 
+## Deprecated names
+
+A deprecated name keeps working until the next major version. This does not cover prereleases (`-next`): names can change between them.
+
+The promise starts with the stable 0.6.0. While the version starts with 0, the next major version is 1.0.
+
 ## Before production
 
 The quick start uses a public room. Before exposing a private topic, check
