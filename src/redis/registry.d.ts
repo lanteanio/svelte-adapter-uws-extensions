@@ -63,11 +63,11 @@ export interface RegistryOptions {
 
 	/**
 	 * Refresh interval in ms. Each tick `EXPIRE`s every locally-owned
-	 * entry back to `ttlSeconds` and revalidates expired remote attribute-cache entries.
-	 * Remote attributes are retained for at most `ttlSeconds` seconds since their last
-	 * observed open or Redis read, plus the next heartbeat scheduling delay.
-	 * Expired entries are removed before reads; failed reads suppress cohort
-	 * routing until a later bootstrap succeeds.
+	 * entry back to `ttlSeconds` and rechecks remote attribute-cache entries last
+	 * confirmed more than `ttlSeconds` seconds ago. `sendTo` keeps using an entry
+	 * during that check and while Redis reads fail. Once a read finds the user's
+	 * row gone, the entry is removed. Remote attributes can therefore stay in
+	 * memory for as long as Redis is unreachable.
 	 * @default 30000
 	 */
 	heartbeat?: number;
