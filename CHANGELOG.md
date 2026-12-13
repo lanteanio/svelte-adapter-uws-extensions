@@ -129,7 +129,6 @@ links to individual options and examples.
 - Redis Stream `publishIdempotent()` validates topic names, event names and payload serialization before reserving a request ID. A corrected retry can reuse the same ID.
 - Fallback receipts for failed task cache writes distinguish stamped owners even when callers reuse a key.
 - Prometheus gauges retain samples set before the first `await`. A synchronous throw or a promise without an immediate sample omits the gauge and reports one diagnostic per failure streak.
-- **Application close codes share a Prometheus series.** Codes 3000 through 4999 now contribute to `ws_connection_close_total{code="app"}`. Update selectors such as `code="4001"` to match the aggregate.
 - Prometheus metrics reuse stable labels and require own enumerable labels. A failing gauge collector no longer interrupts other metrics.
 - The replay guide explains why clients need to keep each live sequence paired with its generation. The resume guide explains how to recover a single topic after a replay failure. The assertion API documentation now attaches to `assert()`.
 - The tenant erasure guide distinguishes direct store identifiers from the narrower svelte-realtime tenant format. It explains how to purge untenanted dead letters with `null`.

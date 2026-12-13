@@ -140,12 +140,16 @@ the physical keys, so move existing data before switching clients.
 
 **Action.** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
 
-### Degradation policy affected streams and RPCs
+### Degradation display text uses `messageKey`
 
-Replace `bannerCopy` with `messageKey` and optional `messageParams`.
-Static policies refuse the retired field. A callback that still returns it
-keeps its other valid fields and jitter. The bus reports the retired field
-once per failure streak. Other invalid results lose the whole envelope.
+**Symptom.** A policy with a static `bannerCopy` throws at construction. A
+callback that returns it loses only that text and keeps its other fields and
+the jitter. The bus reports the retired field once per failure streak.
+
+**Action.** Replace `bannerCopy` with `messageKey` and optional
+`messageParams`. The application turns the key into display text.
+
+### Degradation policy affected streams and RPCs
 
 **Symptom.** A degradation policy throws if a `mitigation` or `recovery` value
 lists more than 256 entries in `streams` or `rpcs`, or an entry longer than
@@ -158,9 +162,8 @@ policy runs, and a refused result announces the event without an envelope.
 
 **Action.** Limit each list to 256 entries of at most 256 UTF-16 code units,
 and pass an object that serializes to a JSON object. Other fields still pass
-through to clients unchanged. Redis bus receivers drop health events that fail the same
-checks, which senders and receivers share. Apply the limits to senders before
-upgrading receivers in a mixed-version fleet.
+through to clients unchanged. Redis bus receivers drop health events that fail the
+same checks.
 
 ### PostgreSQL notify advisory gapTopics
 
@@ -1790,7 +1793,7 @@ registry's `request()` and `requestSession()` errors for an invalid target or
 event, an offline target, the pending cap and a cross-instance timeout, the
 invalid-target errors of `send()` and `sendCoalesced()`, and the circuit
 breaker's `CircuitBrokenError` - end with ` [EXTENSIONS-ERR-...] See:
-docs/errors.md#...`. The text before the suffix is unchanged. Other registry
+https://svti.me/...`. The text before the suffix is unchanged. Other registry
 errors, including the other `send()`, `sendCoalesced()` and `sendTo()`
 validation errors, carry no suffix.
 
@@ -1886,10 +1889,10 @@ data under its own entry. The in-memory plugin refuses the same names.
 `createPresence(redis, { clientUpdateFields: ['typing', 'selection'] })`.
 That list is then also the whole rule for server calls, and every name on it
 is one clients can write. A server `update()` that set `role` during a
-session no longer does: `select` is read once per connection, at join, so a
-server-owned value that changes later goes under a name of its own that is not
-reserved, such as `isHost`, written with `update()` while `clientUpdateFields`
-is unset. Code that read only the identity from `list()` should pick the
+session no longer does. `select` runs when a connection joins a topic, so a
+server-owned value that changes while the user stays there goes under a name
+of its own that is not reserved, such as `isHost`, written with `update()`
+while `clientUpdateFields` is unset. Code that read only the identity from `list()` should pick the
 fields it needs.
 
 ### Authorization now fails closed
