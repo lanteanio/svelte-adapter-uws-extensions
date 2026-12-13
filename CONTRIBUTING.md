@@ -85,7 +85,7 @@ line with locked, minimum and latest client versions. Each backend job records
 the runtime, installed clients and image digests. Onboarding runs preflight and
 smoke on Node 22.0.0. See the [CI support matrix](./docs/ci-support.md) for all tested versions.
 
-Plan for seconds for static checks, roughly 1-3 minutes for the unit suite, and
+Plan for seconds for static checks, roughly 4-7 minutes for the unit suite, and
 10-60 seconds for smoke after the image is cached. Standalone backend suites
 usually take 1-5 minutes each, and each cluster lane 3-10 minutes. These are planning
 ranges, not deadlines or pass criteria; record actual elapsed time with results.
@@ -108,9 +108,9 @@ npm run test:integration:cluster-mirror   # the same Redis suites against a real
 
 ### Mock layer (`test/`)
 
-In-memory mocks for Redis and Postgres that mirror the public APIs closely enough to drive the extensions through their happy paths and edge cases. Fast feedback (~15s for the full suite), no Docker required.
+In-memory mocks for Redis and Postgres that mirror the public APIs closely enough to drive the extensions through their happy paths and edge cases. No Docker required.
 
-The mocks live at `testing/mock-redis.js` and `testing/mock-pg.js` and are exported as `svelte-adapter-uws-extensions/testing` so consumers of this package can use them too. See [Testing your own code](docs/extensions/testing.md).
+The mocks live at `src/testing/mock-redis.js` and `src/testing/mock-pg.js` and are exported as `svelte-adapter-uws-extensions/testing` so consumers of this package can use them too. See [Testing your own code](docs/extensions/testing.md).
 
 ### Integration layer (`test/integration/`)
 
@@ -150,7 +150,7 @@ Project name auto-derives from the port when overridden, so unique ports also me
 
    ```js
    import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
-   // Postgres suites: import { createPgClient } from '../../../postgres/index.js';
+   // Postgres suites: import { createPgClient } from '../../../src/postgres/index.js';
 
    beforeAll(() => {
      client = createBackendClient({ keyPrefix: 'inttest-yourmodule:' }); // namespace per file
@@ -380,7 +380,7 @@ breaking changes first. Keep setup instructions and examples in the guides.
   rewrites files. Literal string content is preserved. `.gitattributes` commits
   text as LF even on Windows.
 - Keep commits small, with an imperative subject describing behavior, such as
-  `fix(cursor): preserve the latest position`. Explain a non-obvious reason in
+  `Preserve the latest cursor position`. Explain a non-obvious reason in
   a short body. No required signoff, DCO trailer, CLA or commit-signing policy
   exists; submitting a contribution licenses it under the repository's MIT license.
 - Keep code and documentation typography to straight quotes and ASCII hyphens.
