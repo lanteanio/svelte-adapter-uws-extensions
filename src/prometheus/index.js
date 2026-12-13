@@ -297,10 +297,10 @@ class Gauge {
 			try {
 				const result = this.collectFn();
 				if (typeof result?.then === 'function') {
-					// A scrape is synchronous. Observe a returned promise's
-					// rejection and omit the unfinished sample set.
+					// The scrape ends before the first await. Preserve samples
+					// already set and observe any later rejection.
 					Promise.resolve(result).catch(() => {});
-					throw new TypeError('gauge.collect requires a synchronous callback');
+					if (this.samples.size === 0) throw new TypeError('gauge.collect returned a promise without setting a sample');
 				}
 				this._collectorFailed = false;
 			} catch {

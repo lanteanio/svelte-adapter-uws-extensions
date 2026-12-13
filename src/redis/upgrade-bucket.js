@@ -180,7 +180,7 @@ export function createUpgradeBucket(client, options) {
 	const b = options.breaker;
 	const m = options.metrics;
 	const mAdmitted = m?.counter('upgrade_bucket_admitted_total', 'Upgrades admitted by the per-IP bucket');
-	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket', ['reason']);
+	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
 	const mFailOpen = m?.counter('upgrade_bucket_fail_open_total', 'Upgrades admitted because the Redis bucket was unavailable');
 
 	function bucketKey(ip) {
@@ -218,7 +218,7 @@ export function createUpgradeBucket(client, options) {
 			if (allowed) {
 				mAdmitted?.inc();
 			} else {
-				mRejected?.inc({ reason: 'rate' });
+				mRejected?.inc();
 			}
 			return allowed;
 		},
@@ -282,7 +282,8 @@ export function createLocalUpgradeBucket(options) {
 
 	const m = options.metrics;
 	const mAdmitted = m?.counter('upgrade_bucket_admitted_total', 'Upgrades admitted by the per-IP bucket');
-	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket', ['reason']);
+	const mRejected = m?.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
+	const mCapacity = m?.counter('upgrade_bucket_capacity_rejected_total', 'Upgrades rejected because the local bucket had no eligible slot');
 	const mEvicted = m?.counter('upgrade_bucket_evicted_total', 'IP entries evicted from the local bucket by the size cap');
 
 	// Only buckets with spare tokens take part in ordinary LRU eviction.
@@ -340,7 +341,8 @@ export function createLocalUpgradeBucket(options) {
 			let e = entries.get(key);
 			if (!e) {
 				if (!makeRoom()) {
-					mRejected?.inc({ reason: 'capacity' });
+					mRejected?.inc();
+					mCapacity?.inc();
 					return false;
 				}
 				e = { key, tokens: 0, resetAt: 0, bannedUntil: 0, prev: null, next: null };
@@ -351,7 +353,7 @@ export function createLocalUpgradeBucket(options) {
 			const nowTs = monotonicNow();
 			if (e.bannedUntil !== 0) {
 				if (e.bannedUntil > nowTs) {
-					mRejected?.inc({ reason: 'rate' });
+					mRejected?.inc();
 					return false;
 				}
 				e.bannedUntil = 0;
@@ -379,7 +381,7 @@ export function createLocalUpgradeBucket(options) {
 			if (budget.blockDuration > 0) {
 				e.bannedUntil = nowTs + budget.blockDuration;
 			}
-			mRejected?.inc({ reason: 'rate' });
+			mRejected?.inc();
 			return false;
 		},
 

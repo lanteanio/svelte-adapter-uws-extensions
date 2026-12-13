@@ -628,15 +628,46 @@ describe('prometheus metrics', () => {
 		} finally { cap.stop(); }
 	});
 
-	it('contains rejected async collectors and skips unfinished samples', async () => {
+	it('exports samples set before an async collector yields, including on rejected returns', async () => {
 		const registry = createMetrics();
 		const gauge = registry.gauge('depth', 'Depth');
 		const cap = captureRegistered();
 		try {
-			gauge.collect(async () => { gauge.set(1); throw new Error('private'); });
+			let value = 0;
+			gauge.collect(async () => {
+				gauge.set(++value);
+				await Promise.resolve();
+				gauge.set(99);
+				throw new Error('private');
+			});
+			expect(registry.serialize()).toContain('depth 1\n');
+			await Promise.resolve();
+			expect(registry.serialize()).toContain('depth 2\n');
+			await Promise.resolve();
+			expect(cap.ids()).toEqual([]);
+		} finally { cap.stop(); }
+	});
+
+	it('reports async collectors with no synchronous sample once per streak', async () => {
+		const registry = createMetrics();
+		const gauge = registry.gauge('depth', 'Depth');
+		const cap = captureRegistered();
+		let ready = false;
+		try {
+			gauge.collect(async () => {
+				if (ready) gauge.set(12);
+				await Promise.resolve();
+				gauge.set(99);
+			});
 			expect(registry.serialize()).not.toContain('depth');
 			await Promise.resolve();
+			expect(registry.serialize()).not.toContain('depth');
 			expect(cap.ids()).toEqual([EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR]);
+			ready = true;
+			expect(registry.serialize()).toContain('depth 12\n');
+			ready = false;
+			expect(registry.serialize()).not.toContain('depth');
+			expect(cap.ids()).toHaveLength(2);
 		} finally { cap.stop(); }
 	});
 

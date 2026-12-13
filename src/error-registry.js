@@ -1077,7 +1077,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		id: EXTENSIONS_ERROR_IDS.PROMETHEUS_COLLECTOR,
 		event: 'prometheus.collector.failed', component: 'runtime.prometheus', severity: 'warn',
 		problemPrefix: 'A gauge collector failed and the scrape omitted that gauge.',
-		cause: 'The collector threw or returned a promise instead of completing synchronously.',
+		cause: 'The collector threw synchronously or returned a promise without setting a sample.',
 		consequence: 'Other metrics remain available. The first failure in a streak reports the metric name without any samples or exception text.',
 		automaticRecovery: 'Each scrape retries collection. A successful collection restores the gauge and resets reporting.',
 		nextAction: 'Check the named gauge. Fetch remote values outside the collector and publish a synchronous snapshot.',

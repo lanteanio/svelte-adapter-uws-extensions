@@ -1237,7 +1237,7 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `prometheus.collector.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.prometheus event=prometheus.collector.failed severity=warn] A gauge collector failed and the scrape omitted that gauge.`
-- **Cause:** The collector threw or returned a promise instead of completing synchronously.
+- **Cause:** The collector threw synchronously or returned a promise without setting a sample.
 - **Consequence:** Other metrics remain available. The first failure in a streak reports the metric name without any samples or exception text.
 - **Automatic recovery:** Each scrape retries collection. A successful collection restores the gauge and resets reporting.
 - **Next action:** Check the named gauge. Fetch remote values outside the collector and publish a synchronous snapshot.

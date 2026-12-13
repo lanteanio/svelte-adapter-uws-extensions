@@ -82,7 +82,9 @@ On a standalone uWebSockets.js server you hold the raw `app`, so mount the bundl
 app.get('/metrics', metrics.handler);
 ```
 
-Or use `metrics.serialize()` to get the raw text and serve it however you like. Gauge `collect()` callbacks run synchronously. If one throws or returns a promise, the scrape omits that gauge and includes the other metrics. The next scrape retries the callback. The first failure in a streak reports `EXTENSIONS-ERR-PROMETHEUS-COLLECTOR` with the metric name. Fetch remote values outside the callback and use the latest snapshot during collection.
+Or use `metrics.serialize()` to get the raw text and serve it however you like.
+
+Gauge `collect()` runs at scrape time. An async callback contributes only the samples it sets before its first `await`. A later rejection is observed. If the callback throws synchronously or returns a promise without setting any samples, the scrape omits that gauge and includes the other metrics. The next scrape retries the callback. The first failure in a streak reports `EXTENSIONS-ERR-PROMETHEUS-COLLECTOR` with the metric name. Fetch remote values outside the callback and use the latest snapshot during collection.
 
 **Recommended deployment shape:** mount the metrics endpoint behind a network barrier whenever possible - a private scrape-only port, an internal load balancer, or a sidecar scrape target. The default `metrics.handler` does no auth; the assumption is that your scraper is the only thing that can reach the listener.
 
@@ -275,7 +277,8 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `upgrade_bucket_admitted_total` | counter | | Upgrades admitted by the per-IP bucket |
-| `upgrade_bucket_rejected_total` | counter | `reason` | Per-IP rate or ban refusal (`rate`), or no eligible local slot (`capacity`) |
+| `upgrade_bucket_rejected_total` | counter | - | All per-IP bucket refusals |
+| `upgrade_bucket_capacity_rejected_total` | counter | - | Subset of refusals caused by a lack of eligible slots in the local bucket |
 | `upgrade_bucket_fail_open_total` | counter | | Upgrades admitted because the Redis bucket was unavailable |
 | `upgrade_bucket_evicted_total` | counter | | LRU evictions under the entry cap (local variant) |
 

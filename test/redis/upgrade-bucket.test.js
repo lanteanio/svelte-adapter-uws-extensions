@@ -403,6 +403,7 @@ describe('createLocalUpgradeBucket', () => {
 
 	it('separates rate and capacity refusals in a shared metrics registry', async () => {
 		const metrics = createMetrics();
+		metrics.counter('upgrade_bucket_rejected_total', 'Upgrades rejected by the per-IP bucket');
 		const local = createLocalUpgradeBucket({ perMinute: 1, maxEntries: 1, metrics });
 		const remote = createUpgradeBucket(mockRedisClient(), { perMinute: 1, metrics });
 		for (const bucket of [local, remote]) {
@@ -411,8 +412,9 @@ describe('createLocalUpgradeBucket', () => {
 		}
 		expect(await local.admit('two')).toBe(false);
 		const out = metrics.serialize();
-		expect(out).toContain('upgrade_bucket_rejected_total{reason="rate"} 2');
-		expect(out).toContain('upgrade_bucket_rejected_total{reason="capacity"} 1');
+		expect(out).toContain('upgrade_bucket_rejected_total 3');
+		expect(out).toContain('upgrade_bucket_capacity_rejected_total 1');
+		expect(out).not.toContain('upgrade_bucket_rejected_total{');
 	});
 
 	it('counts evictions via metrics', async () => {
