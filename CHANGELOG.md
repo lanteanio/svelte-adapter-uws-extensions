@@ -30,11 +30,9 @@ links to individual options and examples.
 ### Breaking Changes
 
 - Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
-- Use synchronous Prometheus gauge collectors. Returning a promise omits the gauge from that scrape.
-- Change PostgreSQL notification gap handlers from `reconnect` to `reconnected`.
 - Use strings for named webhook control keys. Numeric keys throw.
 - Enable `fence` on a Redis clock-skew sampler before calling `attachClockFence`.
-- Implement `guard()` on custom circuit breakers used by Redis sessions. Retry refused deletes and purges before considering a session revoked.
+- Retry refused Redis session deletes and purges before considering a session revoked. Custom observers without `guard()` still receive outcomes.
 
 - Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. The epoch is `null` if no generation exists, for example immediately after `clear()`. Missing history in the same generation still reports truncation.
 
@@ -55,7 +53,6 @@ links to individual options and examples.
 
 ### Added
 
-- Redis integration tests exercise same-process echo suppression in two workers for both the standard and sharded buses.
 - PostgreSQL `createForgetClusterStore` on `/postgres/forget-jobs` persists per-worker erasure requests and confirmations. The [worker setup guide](docs/extensions/erasure.md#confirm-erasure-on-every-worker) also covers Realtime's Redis store with the Redis or Valkey client. Both require a Realtime build with `startForgetCluster`.
 - Redis `createRateLimit` now offers [`consumeKey()` and `peekKey()`](docs/extensions/ratelimit.md#share-a-bucket-with-http) so HTTP handlers can share a bucket with WebSocket clients.
 
@@ -68,10 +65,9 @@ links to individual options and examples.
 - Redis registry routing and group subscriptions respect the shared circuit breaker. Replies to accepted requests, disconnect cleanup, the last session write and renewal of owned lock and leader leases can still run without settling another caller's probe.
 - An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
 - Redis simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
-- The NTP recovery test checks that the first request reached the responder and gives the second request the same reply deadline as the other loopback checks.
-- The smooth cluster lease test verifies renewal on the Redis primary without assuming a round trip takes less than 100 ms.
+- A degradation policy callback that returns `bannerCopy` keeps its other valid fields, including retry hints and jitter. The warning names `messageKey` as its replacement.
+- Redis presence checks a missing lease on the primary so a worker that missed a leave can retire stale local membership after erasure, expiry or `clear()`.
 - Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
-- PostgreSQL worker tests check that separate threads run concurrently even on a busy host.
 - Redis topic broadcasts keep settled replies through an event loop delay. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip.
 - The erasure guide explains how to select the same Redis client for room writes and erasure on Realtime versions that expect raw ioredis.
 - Topic broadcasts and notifications still send once if the reply subscription stalls. Expired probes cannot change the breaker.
@@ -109,13 +105,13 @@ links to individual options and examples.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.
 - Count reads that skip malformed Redis dead-letter records without exposing their payloads.
-- Separate upgrade bucket rate and capacity rejections by reason, and evict idle replay ASK sockets in least recently used order.
+- Keep all upgrade refusals in the unlabelled `upgrade_bucket_rejected_total`. The new `upgrade_bucket_capacity_rejected_total` counts the subset caused by local capacity. Evict idle replay ASK sockets in least recently used order.
 - Use the support matrix service images for local integration runs and include declared odd Node releases in CI.
 - Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.
 - Use the ioredis 5 AUTH handshake directly and document the cause of authentication refusals.
 - Document Redis Cluster prefix migration and verify idempotent replay slot routing and assembled group scripts on Redis 6.
 - The Redis pub/sub open hook now reports a platform mismatch as `EXTENSIONS-ERR-PUBSUB-ACTIVATION` so it can be distinguished from a Redis subscription failure.
-- The PostgreSQL notification bridge now reports `reconnected` after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
+- The PostgreSQL notification bridge keeps the `reconnect` gap reason after restoring LISTEN and requires both `lockId` and `gapTopics` in advisory mode in TypeScript. On multi-worker adapters the Redis bus now reports success when a JSON publish reaches the sibling relay queue even without a local recipient.
 - Function-library version refusals now release a circuit-breaker probe without counting a local capability mismatch as an outage. Redis rate limits identify the NUL tenant delimiter consistently with the adapter.
 - Redis bus single JSON publications now reuse the application value serialized for the local adapter when building the remote envelope. An accessor or toJSON method that returns a different value on each call can no longer make peers observe different values.
 - Redis sessions, locks, leader election, clocks and publish-rate broadcasts check the shared circuit breaker before reporting outcomes. Releasing an owned lease and rolling back unconfirmed session writes still run without changing the breaker.
@@ -133,7 +129,7 @@ links to individual options and examples.
 - Topic broadcasts collect available replies under one deadline, including Redis presence discovery and local subscriber callbacks. A slow lookup no longer delays publication.
 - Redis Stream `publishIdempotent()` validates topic names, event names and payload serialization before reserving a request ID. A corrected retry can reuse the same ID.
 - Fallback receipts for failed task cache writes distinguish stamped owners even when callers reuse a key.
-- A failing Prometheus gauge collector reports one diagnostic per failure streak and leaves the rest of the scrape intact. A returned promise is treated as an incomplete collection.
+- Prometheus gauges retain samples set before the first `await`. A synchronous throw or a promise without an immediate sample omits the gauge and reports one diagnostic per failure streak.
 - **Application close codes share a Prometheus series.** Codes 3000 through 4999 now contribute to `ws_connection_close_total{code="app"}`. Update selectors such as `code="4001"` to match the aggregate.
 - Prometheus metrics reuse stable labels and require own enumerable labels. A failing gauge collector no longer interrupts other metrics.
 - The replay guide explains why clients need to keep each live sequence paired with its generation. The resume guide explains how to recover a single topic after a replay failure. The assertion API documentation now attaches to `assert()`.

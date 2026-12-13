@@ -60,16 +60,21 @@ Save the resulting lockfile. Before testing the build, check these breaking chan
   compiles under strict settings. A missing variable fails at construction
   without a pool. For an earlier configuration error, use
   `if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required')`.
-- **Prometheus.** An async gauge `collect()` drops the gauge from that scrape.
-  Refresh data ahead of time and read the last value synchronously.
-- **PostgreSQL notifications.** Match the gap reason `reconnected` in place
-  of `reconnect` after LISTEN resumes.
+- **Prometheus.** Async gauge collectors keep samples set before the first
+  `await`. Without a synchronous sample the scrape omits the gauge and reports
+  the first failure in a streak. The unlabelled `upgrade_bucket_rejected_total`
+  still includes all refusals. Use `upgrade_bucket_capacity_rejected_total`
+  for the subset caused by local capacity.
+- **PostgreSQL notifications.** Keep matching `reconnect` when LISTEN resumes.
+  The Redis buses use `reconnected`. For advisory mode supply both `lockId`
+  and `gapTopics`. Extend the new options union with an intersection such as
+  `type Settings = NotifyBridgeOptions & { appName: string }`.
 - **Webhook controls.** Numeric keys throw. Use stable, distinct string keys.
 - **Clock fencing.** Create the sampler with `fence: true` or a fence
   configuration before calling `attachClockFence`. It now rejects an unfenced sampler.
-- **Redis sessions.** A custom circuit breaker must implement `guard()`.
-  Use the built-in breaker or update your implementation before reusing it for
-  sessions. If the breaker refuses a delete or purge, retry it. Logging out
+- **Redis sessions.** A custom observer without `guard()` still receives
+  outcomes. Implement `guard()` to control admission. If the breaker refuses
+  a delete or purge, retry it. Logging out
   the browser alone can leave a valid server session.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
@@ -136,6 +141,11 @@ the physical keys, so move existing data before switching clients.
 **Action.** Configure matching Redis ACL credentials. For an intentionally passwordless development server, remove the password from the URL and client options. The authentication gate covers `createRedisClient()` and its duplicates. Application-owned connections, including node connections derived from an application-built Redis Cluster, rely on their driver and Redis ACL configuration. See the [Redis outage guide](docs/redis-outages.md#authentication-during-startup).
 
 ### Degradation policy affected streams and RPCs
+
+Replace `bannerCopy` with `messageKey` and optional `messageParams`.
+Static policies refuse the retired field. A callback that still returns it
+keeps its other valid fields and jitter. The bus reports the retired field
+once per failure streak. Other invalid results lose the whole envelope.
 
 **Symptom.** A degradation policy throws if a `mitigation` or `recovery` value
 lists more than 256 entries in `streams` or `rpcs`, or an entry longer than
@@ -317,6 +327,9 @@ Rename `ttl` to `ttlSeconds` and keep the same numeric value for each of the fol
 For example, change `createReplay(redis, { ttl: 3600 })` to
 `createReplay(redis, { ttlSeconds: 3600 })` for one hour of retention.
 The old key throws at construction, even if you supply both names.
+For a lazily created store this happens on the first request. If you roll
+back to next.66, restore `ttl` too. That version ignores `ttlSeconds`,
+which can leave replay data without a time limit.
 Omitting the expiry keeps replay entries indefinitely. Existing stored data
 needs no conversion.
 
@@ -845,7 +858,8 @@ below the current sequence rejects with `REPLAY_SEQ_NOT_INCREASING`.
 
 **Action.** Await `buffer.publish()` and inspect `result.outcome`. Replace
 `publishOutcome()` calls with `publish()` and remove boolean checks on
-the return value. The object is truthy even when storage rejected a write.
+the return value. Remove checks for the retired `features.publishOutcome`.
+The object is truthy even when storage rejected a write.
 `result.broadcasted` reports live delivery separately. An unknown commit
 or a failed delivery after persistence needs reconciliation before retrying.
 
