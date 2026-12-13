@@ -1,4 +1,4 @@
-import type { Platform, WebSocket } from '#adapter';
+import type { Platform, SubscribeContext, WebSocket } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
@@ -157,6 +157,8 @@ export interface PubSubBus {
 	 */
 	hooks: {
 		open(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
+		/** After authorization, read the generation of a replay store on the platform before the adapter acknowledges the topic. */
+		subscribe(ws: WebSocket<any>, topic: string, ctx: SubscribeContext): Promise<void>;
 	};
 }
 

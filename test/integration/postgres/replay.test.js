@@ -1,5 +1,6 @@
 import { mockWs, subscribedWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
+import { replaySubscribeCase } from '../helpers/replay-subscribe.js';
 import { forgetFixtureMigrations } from '../helpers/postgres-schema.js';
 /**
  * Integration tests for postgres/replay against a real Postgres 16 server.
@@ -22,6 +23,7 @@ describe('postgres replay (integration)', () => {
 	let platform;
 	let replay;
 	replayGenerationCases(() => ({ replay, platform }));
+	replaySubscribeCase(() => ({ replay, peer: createReplay(client, { table: TABLE, size: 5, cleanupInterval: 0 }) }));
 
 	it('raises the floor when caller-numbered history is erased', async () => {
 		const store = createReplay(client, { size: 5, table: TABLE, cleanupInterval: 0, forgetUserId: ({ data }) => data.user });

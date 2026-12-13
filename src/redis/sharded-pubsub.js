@@ -57,6 +57,7 @@ import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_M
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { prepareReplayEpoch } from './_replay-subscribe.js';
 
 // Bound every shard (un)subscribe, including on an unresponsive master.
 // ioredis signals a redirected SSUBSCRIBE separately via 'moved'.
@@ -2176,11 +2177,13 @@ export function createShardedBus(client, options = {}) {
 	 * @param {{ pending: Promise<void> | null }} owner
 	 * @param {ReturnType<typeof reserveBatch>} reservation
 	 * @param {Set<Promise<void>> | null} waits
+	 * @param {() => Promise<void>} prime
 	 */
-	async function admitSocketBatch(ws, wsTopics, owner, reservation, waits) {
+	async function admitSocketBatch(ws, wsTopics, owner, reservation, waits, prime) {
 		try {
 			await admitFollowBatch(reservation, false);
 			if (waits) await Promise.all(waits);
+			await prime();
 		} catch (err) {
 			const releases = [];
 			if (wsFollows.get(ws) === wsTopics) {
@@ -2689,23 +2692,36 @@ export function createShardedBus(client, options = {}) {
 					// The socket counts a topic once; until that count is admitted,
 					// this call succeeds or fails with it.
 					if (held.pending) await held.pending;
+					else if (ctx?.platform?.replay) await prepareReplayEpoch(ctx.platform, topic);
 					return;
 				}
 				/** @type {{ pending: Promise<void> | null }} */
 				const owner = { pending: null };
 				topics.set(topic, owner);
+				let followed = false;
 				owner.pending = follow(topic);
+				if (ctx?.platform?.replay) owner.pending = owner.pending.then(() => {
+					followed = true;
+					return prepareReplayEpoch(ctx.platform, topic);
+				});
 				try {
 					await owner.pending;
 					owner.pending = null;
 				} catch (err) {
-					if (topics.get(topic) === owner) topics.delete(topic);
+					if (topics.get(topic) === owner) {
+						topics.delete(topic);
+						if (followed) await unfollow(topic);
+					}
 					if (topics.size === 0 && wsFollows.get(ws) === topics) wsFollows.delete(ws);
 					throw err;
 				}
 			},
 			async subscribeBatch(ws, topics, ctx) {
 				if (ctx?.authorizationOnly || !Array.isArray(topics) || topics.length === 0 || closedSockets.has(ws)) return;
+				const prime = async () => {
+					if (!ctx?.platform?.replay) return;
+					await Promise.all(topics.map((topic, i) => prepareReplayEpoch(ctx.platform, ctx?.wireTopics?.[i] ?? topic)));
+				};
 				const held = wsFollows.get(ws);
 				const fresh = new Set();
 				/** @type {Set<Promise<void>> | null} */
@@ -2723,6 +2739,7 @@ export function createShardedBus(client, options = {}) {
 				const reservation = fresh.size ? reserveBatch(fresh) : null;
 				if (!reservation || reservation.touchedTopics.size === 0) {
 					if (waits) await Promise.all(waits);
+					await prime();
 					return;
 				}
 				let wsTopics = held;
@@ -2733,7 +2750,7 @@ export function createShardedBus(client, options = {}) {
 				/** @type {{ pending: Promise<void> | null }} */
 				const owner = { pending: null };
 				for (const topic of reservation.touchedTopics) wsTopics.set(topic, owner);
-				owner.pending = admitSocketBatch(ws, wsTopics, owner, reservation, waits);
+				owner.pending = admitSocketBatch(ws, wsTopics, owner, reservation, waits, prime);
 				await owner.pending;
 				owner.pending = null;
 			},

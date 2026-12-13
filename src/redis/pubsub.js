@@ -40,7 +40,8 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, markSideEffectHooks, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
+import { prepareReplayEpoch } from './_replay-subscribe.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
@@ -70,6 +71,7 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusHooks
+ * @property {(ws: import('#adapter').WS, topic: string, ctx: import('#adapter').SubscribeContext) => Promise<void>} subscribe - Read the replay generation before the subscribe acknowledgement.
  * @property {(ws: import('#adapter').WS, ctx: { platform: import('#adapter').Platform }) => Promise<void>} open -
  *   Drop-in `hooks.ws.open` that subscribes `ws` to the bus's `systemChannel`
  *   (so `degraded` / `recovered` events reach this connection) and activates
@@ -1462,7 +1464,11 @@ export function createPubSubBus(client, options = {}) {
 			if (sub) closeConnection(sub);
 		},
 
-		hooks: {
+		hooks: markSideEffectHooks({
+			async subscribe(ws, topic, ctx) {
+				if (ctx?.authorizationOnly) return;
+				await prepareReplayEpoch(ctx?.platform, ctx?.wireTopic ?? topic);
+			},
 			async open(ws, ctx) {
 				const platform = ctx && ctx.platform;
 				if (!platform) return;
@@ -1489,7 +1495,7 @@ export function createPubSubBus(client, options = {}) {
 					}
 				}
 			}
-		}
+		}, ['subscribe'])
 	};
 	return bus;
 }

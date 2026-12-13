@@ -89,6 +89,30 @@ export async function message(ws, { data, platform }) {
 
 ### Session resumption (`resumeHook`)
 
+**Before the first acknowledgement**, give the connection platform its
+replay store and await the bus's subscribe hook after authorizing the topic.
+Both Redis buses read the stored generation, including on reconnect. A
+failed read rejects the subscription. The sharded bus also does this in
+`subscribeBatch`. Keep the original wire topic in the hook context.
+
+```js
+import { bus } from '#lib/server/bus.js';
+import { replay } from '#lib/server/replay.js';
+
+export async function subscribe(ws, topic, ctx) {
+  if (topic !== 'public-chat') return false;
+  ctx.platform.replay = replay;
+  await bus.hooks.subscribe(ws, topic, ctx);
+}
+```
+
+Without a bus, await `replay.currentEpoch(ctx.wireTopic ?? topic)` after
+authorization and before returning from the subscribe hook, and wire
+`platform.topicEpoch` to `replay.cachedEpoch`. A cold cache returns 0,
+which can prevent the client from saving its first offset. If an active
+topic resets or expires while the socket stays open, resubscribe and
+reload its state. Set the retention window to cover idle subscriptions.
+
 The adapter's WebSocket `resume` hook fires on reconnect when the client presents per-topic `lastSeenSeqs` from `sessionStorage`. `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
 
 <!-- doc-code: ambient names="createReplay,redis" -->

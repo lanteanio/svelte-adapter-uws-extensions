@@ -1,5 +1,6 @@
 import { subscribedWs } from '../../helpers/mock-ws.js';
 import { replayGenerationCases } from '../../helpers/replay-generations.js';
+import { replaySubscribeCase } from '../helpers/replay-subscribe.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 /**
  * Integration tests for redis/replay-stream against a real Redis 7 server.
@@ -35,6 +36,7 @@ describeIntegration('redis replay (stream backend, integration)', () => {
 	let platform;
 	let replay;
 	replayGenerationCases(() => ({ replay, platform }));
+	replaySubscribeCase(() => ({ replay, peer: createReplay(client, { size: 5, storage: 'stream' }) }));
 
 	it('raises the floor when caller-numbered history is erased', async () => {
 		const store = createReplay(client, { size: 5, storage: 'stream', forgetUserId: ({ data }) => data.user });

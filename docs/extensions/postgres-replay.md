@@ -24,6 +24,8 @@ On resume the hook compares the client's presented epoch to the stored one: a ma
 
 Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync).
 
+Before acknowledging a subscription, [read the generation in the subscribe hook](redis-replay.md#session-resumption-resumehook) so the first live frame and the client offset agree.
+
 Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
 
 ### Setup
