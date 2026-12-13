@@ -111,27 +111,33 @@ Sessions and the [Connection registry](registry.md) answer different questions:
 - **Session:** "What does the system know about this user across HTTP and WS?" Survives disconnect; persists across reconnect; available even when the user has no live WS.
 - **Registry:** "Which instance currently owns this user's WS, and what attributes did the connection register with?" Lives only while the WS is connected; cleared on close (compare-and-delete).
 
-Wire them together by storing the auth token both on the WS userData (so the registry can identify the user) and using the same token to look up session data:
+Read the cookie from the upgrade context, where `cookies` is a plain record.
+Let the session store load the user. The registry needs only the user ID.
+It skips anonymous connections. If the endpoint requires a signed-in user,
+close an anonymous connection before subscribing it to any topics.
 
 ```js
-// hooks.ws.js
-import { sessions } from '#lib/server/sessions.js';
-import { registry } from '#lib/server/registry.js';
+// src/lib/server/connections.js
+import { createDistributedSession } from 'svelte-adapter-uws-extensions/redis/session';
+import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
+import { redis } from './redis.js';
 
-export async function upgrade({ cookies }) {
-  const token = cookies.get('session_id');
-  if (!token) return false;
-  const session = await sessions.get(token);
-  if (!session) return false;
-  return { token, userId: session.userId };
-}
+export const sessions = createDistributedSession(redis, {
+  identify: ({ cookies }) => cookies.session_id
+});
+export const registry = createConnectionRegistry(redis, {
+  identify: ws => sessions.of(ws)?.userId
+});
+```
 
+```js
+// src/hooks.ws.js
+import { sessions, registry } from '#lib/server/connections.js';
+
+export const { upgrade, close } = sessions.withHooks({
+  close: registry.hooks.close
+});
 export const open = registry.hooks.open;
-export const close = registry.hooks.close;
-
-export async function message(ws) {
-  await sessions.touch(ws.getUserData().token);
-}
 ```
 
 ### Metrics
