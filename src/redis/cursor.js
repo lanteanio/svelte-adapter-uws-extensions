@@ -63,8 +63,8 @@ import { WsClosedError, SubscribeDeniedError, operationError } from '../shared/e
 import { isFramableTopic } from '../shared/frame-topic.js';
 import { removeWsSubscription, hasWsSubscription, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
-const { createCursorWireCodec } = await adapterModule('plugins/cursor');
-const { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions');
+const { createCursorWireCodec } = await adapterModule('plugins/cursor', () => import('svelte-adapter-uws/plugins/cursor'));
+const { isSubscriptionSettled, observeSubscriptionRemovals, pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { ERASE_FIELD, erasureReader, parseSnapshot, readSnapshot } from './cursor/erase.js';
 import { EVENTS } from './cursor/events.js';
 import { createRenewals } from './cursor/renewals.js';

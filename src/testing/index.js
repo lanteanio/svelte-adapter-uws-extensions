@@ -32,7 +32,7 @@ export const {
 	WS_STATS,
 	WS_PLATFORM,
 	WS_CAPS
-} = await adapterModule('testing');
+} = await adapterModule('testing', () => import('svelte-adapter-uws/testing'));
 
 /** @deprecated Read request IDs through userData[WS_PLATFORM].requestId. */
-export const { WS_REQUEST_ID_KEY } = await adapterModule('testing');
+export const { WS_REQUEST_ID_KEY } = await adapterModule('testing', () => import('svelte-adapter-uws/testing'));

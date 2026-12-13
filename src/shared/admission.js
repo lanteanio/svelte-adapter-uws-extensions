@@ -16,7 +16,7 @@
  */
 
 import { adapterModule } from './adapter.js';
-const { PRESSURE_REASON_CODES } = await adapterModule('observability');
+const { PRESSURE_REASON_CODES } = await adapterModule('observability', () => import('svelte-adapter-uws/observability'));
 import { admissionRateReader } from './_publish-rate-admission.js';
 import { defineOptions, option } from './options.js';
 

@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 function consumer(peers, selected) {
@@ -50,3 +51,22 @@ describe('adapter selection in an isolated application', () => {
 		expect(consumer([peers[0]], peers[1]).stderr).toContain('must name an installed adapter');
 	});
 });
+
+it('carries the adapter in a server bundle that runs without an installed adapter', async () => {
+	const { build } = await import('vite');
+	const root = mkdtempSync(join(tmpdir(), 'extensions-bundle-'));
+	try {
+		const result = await build({
+			configFile: false, logLevel: 'silent', root,
+			build: { ssr: fileURLToPath(new URL('../src/redis/ratelimit.js', import.meta.url)), outDir: root, emptyOutDir: false, minify: false },
+			ssr: { noExternal: true }
+		});
+		writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+		const entry = [result].flat().flatMap(bundle => bundle.output).find(chunk => chunk.isEntry).fileName;
+		const run = spawnSync(process.execPath, [join(root, entry)], { cwd: root, encoding: 'utf8' });
+		expect(run.stderr).toBe('');
+		expect(run.status).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}, 60000);

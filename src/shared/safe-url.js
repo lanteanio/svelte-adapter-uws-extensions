@@ -1,6 +1,6 @@
 import { adapterModule } from './adapter.js';
 
-const policy = await adapterModule('safe-url');
+const policy = await adapterModule('safe-url', () => import('svelte-adapter-uws/safe-url'));
 export const { checkUrl, checkUrlResolved, classifyAddress, isAddressSafe, isSafeUrl } = policy;
 
 // Never replace a missing transport safeguard with an ordinary DNS lookup.

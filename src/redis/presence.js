@@ -75,7 +75,7 @@ import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js'
 import { holdsOnClose } from '../shared/close-codes.js';
 import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
-const { createPresenceWireCodec } = await adapterModule('plugins/presence');
+const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, INTERNAL_EVENTS, PREPARE_ERASURE_LEAVE, ACK_ERASURE_LEAVE } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';

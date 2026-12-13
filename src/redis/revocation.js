@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { adapterModule } from '../shared/adapter.js';
-const { createRevocation: localRevocation, RevocationError } = await adapterModule('plugins/revocation');
-const { REVOCATION_CLOSE_CODE, REVOCATION_REASONS } = await adapterModule('connection');
+const { createRevocation: localRevocation, RevocationError } = await adapterModule('plugins/revocation', () => import('svelte-adapter-uws/plugins/revocation'));
+const { REVOCATION_CLOSE_CODE, REVOCATION_REASONS } = await adapterModule('connection', () => import('svelte-adapter-uws/connection'));
 import { evalCached } from '../shared/eval-cached.js';
 import { holdsOnClose } from '../shared/close-codes.js';
 import { clearTimer, monotonicNow, randomUuid, setTimer } from '../shared/runtime.js';

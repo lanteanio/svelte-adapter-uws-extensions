@@ -5,7 +5,7 @@ const {
 	INVALID_PLATFORM_CONTRACT,
 	PLATFORM_CONTRACT,
 	PLATFORM_ACTIVATION_FAILED
-} = await adapterModule('platform-contract');
+} = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
 
 export { PLATFORM_ACTIVATION_FAILED };
 

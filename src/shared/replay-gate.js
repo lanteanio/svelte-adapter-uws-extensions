@@ -17,7 +17,7 @@ async function replayAdmission() {
 			if (typeof realtime.authorizeReplay === 'function') return realtime.authorizeReplay;
 		}
 	}
-	const provider = await adapterModule('plugins/replay');
+	const provider = await adapterModule('plugins/replay', () => import('svelte-adapter-uws/plugins/replay'));
 	if (typeof provider.authorizeReplay !== 'function') {
 		throw new TypeError('Replay requires confirmed membership support in ' + adapter + '/plugins/replay.');
 	}

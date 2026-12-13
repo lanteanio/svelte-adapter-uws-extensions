@@ -22,9 +22,9 @@ const {
 	createScheduler, createSeededRng, createFaultEngine, createInMemoryApp,
 	createInMemoryUwsHelpers, setRuntimeEnv: adapterSetRuntimeEnv,
 	resetRuntimeEnv: adapterResetRuntimeEnv, resetProcessEpoch, FIXED_EPOCH
-} = await adapterModule('sim');
-const { createTestServer } = await adapterModule('testing');
-const { TEST_PLATFORM_CONTRACT } = await adapterModule('platform-contract');
+} = await adapterModule('sim', () => import('svelte-adapter-uws/sim'));
+const { createTestServer } = await adapterModule('testing', () => import('svelte-adapter-uws/testing'));
+const { TEST_PLATFORM_CONTRACT } = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
 import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv } from './shared/runtime.js';
 import { checkSubscriptionBookkeeping, checkRedisReplaySeqRegression, checkSharedStoreConvergence } from './shared/invariants.js';
 import { runSteadyState, faultClasses } from './shared/steadystate.js';

@@ -18,7 +18,7 @@ import { randomBytes } from '../../shared/runtime.js';
 import { isSensitiveFieldName, isStructurallyUnsafeFieldName } from '../../shared/sensitive-names.js';
 import { hashFieldTTLSupport } from '../../shared/redis-version.js';
 import { adapterModule } from '../../shared/adapter.js';
-const { createPresenceWireCodec } = await adapterModule('plugins/presence');
+const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
 import { makeKeys } from './keys.js';
 import { parseEntries, makePublicData, makeDefaultPresenceSelect } from './data.js';
 import { createFieldNameRule, createReservedFieldWarner } from './field-policy.js';

@@ -14,7 +14,7 @@
  */
 
 import { adapterModule } from './adapter.js';
-const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions');
+const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 
 export const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
 
