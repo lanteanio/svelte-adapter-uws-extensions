@@ -101,6 +101,7 @@ links to individual options and examples.
 - Return the sharded bus breaker probe when INFO replies but the local version check refuses activation.
 - Exclude final gap notices from local-only message counts and warn when queued relays expire without a metrics registry.
 - Discover sockets that plugins subscribe through the mock platform, reject a second socket close and keep wire calls out of publish spies.
+- `instanceof WebhookCircuitOpenError` from `/redis/webhook-controls` also matches the error of an adapter that carries the same brand, and the reverse. The code stays `WEBHOOK_CIRCUIT_OPEN`.
 - Reject non-string named webhook control keys before they can consume or reset another endpoint's allowance.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.
 - Count reads that skip malformed Redis dead-letter records without exposing their payloads.

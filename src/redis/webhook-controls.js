@@ -34,6 +34,7 @@
 import { needsClusterTag } from '../shared/cluster.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { withBreaker } from '../shared/breaker.js';
+import { brandedInstance } from '../shared/errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { scanAndUnlink } from '../shared/redis-scan.js';
@@ -72,12 +73,14 @@ const removed = (message) => () => {
 	throw new Error(message);
 };
 
+const CIRCUIT_OPEN_BRAND = Symbol.for('lantean.error.webhook-circuit-open.v1');
+
 /**
  * Thrown by a cluster breaker's `guard` when an endpoint's circuit is open.
  * Mirrors the adapter's error code (`WEBHOOK_CIRCUIT_OPEN`) so a consumer sees
- * the same contract whether the in-process or the cluster breaker is wired; the
- * class is defined locally to keep this module free of an adapter runtime import
- * (extensions references the adapter for types only).
+ * the same contract whether the in-process or the cluster breaker is wired. The
+ * class is defined locally to keep this module free of an adapter runtime import,
+ * and the shared brand lets `instanceof` match across both packages.
  */
 export class WebhookCircuitOpenError extends Error {
 	constructor() {
@@ -85,6 +88,12 @@ export class WebhookCircuitOpenError extends Error {
 		this.name = 'WebhookCircuitOpenError';
 		/** @type {'WEBHOOK_CIRCUIT_OPEN'} */
 		this.code = 'WEBHOOK_CIRCUIT_OPEN';
+		Object.defineProperty(this, CIRCUIT_OPEN_BRAND, { value: true });
+	}
+
+	/** @param {unknown} value */
+	static [Symbol.hasInstance](value) {
+		return brandedInstance(this, WebhookCircuitOpenError, CIRCUIT_OPEN_BRAND, value);
 	}
 }
 

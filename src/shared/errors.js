@@ -4,12 +4,14 @@ const WS_CLOSED_BRAND = Symbol.for('lantean.error.ws-closed.v1');
 const SUBSCRIBE_DENIED_BRAND = Symbol.for('lantean.error.subscribe-denied.v1');
 
 /**
+ * Brand check for a class's own `instanceof`, so the same error thrown by the
+ * adapter matches. A subclass keeps the ordinary prototype check.
  * @param {Function} self
  * @param {Function} base
  * @param {symbol} brand
  * @param {unknown} value
  */
-function brandedInstance(self, base, brand, value) {
+export function brandedInstance(self, base, brand, value) {
 	if (self !== base) return Function.prototype[Symbol.hasInstance].call(self, value);
 	if (value === null || typeof value !== 'object' || /** @type {any} */ (value)[brand] !== true) return false;
 	return typeof Error.isError === 'function' ? Error.isError(value) : utilTypes.isNativeError(value);
