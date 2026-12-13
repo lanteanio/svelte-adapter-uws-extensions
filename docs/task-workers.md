@@ -33,8 +33,14 @@ them immediately. The unused claim does not count as a handler attempt.
 If the worker already entered the handler, the claim stays running until its
 fence expires. Recovery then starts another attempt. Make handler side effects
 idempotent because shutdown can interrupt the thread after a side effect.
-If PostgreSQL is unavailable for the handoff, the regular fence expiry still
-allows recovery.
+`destroy()` does not wait for the returns. `await pg.end()` waits up to five
+seconds for them, also when the client wraps a pool you supplied, so await it
+before you close that pool or exit. If PostgreSQL is unavailable for the handoff,
+the regular fence expiry still allows recovery.
+
+`pg.end()` and `sveltekit:shutdown` also destroy the dispatching and recovering
+task runners of a client that owns its pool. A worker `run()` interrupted this way rejects with
+`TASK_RUNNER_DESTROYED` and its row stays recoverable.
 
 With the runner's metrics registry enabled, `tasks_worker_queue_jobs`,
 `tasks_worker_active` and `tasks_worker_reserved_bytes` expose current pressure.

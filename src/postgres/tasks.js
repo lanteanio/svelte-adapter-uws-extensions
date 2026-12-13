@@ -45,7 +45,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { assertPgOpen } from './_client-lifecycle.js';
+import { PG_CLOSE_WAIT_MS, assertPgOpen, holdPgClose, onPgShutdown } from './_client-lifecycle.js';
 import {
 	randomUuid,
 	monotonicNow,
@@ -494,6 +494,28 @@ export function createTaskRunner(client, options = {}) {
 	let dispatchTimer = null;
 	let destroyed = false;
 	const destroyController = new AbortController();
+	let clientClosing = false;
+	let offShutdown = () => {};
+
+	// Sweeps and claims with database work of their own left to do: a claim not
+	// yet handed to its handler, a return, or an outcome to record. A running
+	// inline handler is not listed. Closing the client waits for this set.
+	const unsettled = new Set();
+	let releaseClose = null;
+	function holdClose() {
+		if (!destroyed || releaseClose || unsettled.size === 0) return;
+		holdPgClose(client, new Promise(resolve => { releaseClose = resolve; }));
+	}
+	function trackWork(work) {
+		unsettled.add(work);
+		holdClose();
+	}
+	function settleWork(work) {
+		unsettled.delete(work);
+		if (unsettled.size > 0 || !releaseClose) return;
+		releaseClose();
+		releaseClose = null;
+	}
 
 	// Gates `cause` on BOTH surfaces that re-serve a handler error: the
 	// persisted row and the state-change event. A cause routinely carries
@@ -582,18 +604,24 @@ export function createTaskRunner(client, options = {}) {
 		try {
 			if (lease.isLost()) throw lease.controller.signal.reason;
 			metricsStarted = background?.start();
-			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
+			const result = await runTraceOperation(tracePlatform, 'postgres.tasks.execute', 'consumer', traceContext, POSTGRES_TRACE_ATTRIBUTES, async (currentTraceContext) => {
 				// Shutdown can also race the external fence or tracing callback.
 				if (claim && destroyed) throw retiredBeforeStart;
-				return reg.executor({
-					input,
-					idempotencyKey,
-					requestId: requestId ?? null,
-					traceContext: currentTraceContext,
-					fence,
-					signal: attemptController.signal,
-					attempt
-				}, workerPermit);
+				// destroy() cannot stop an inline handler, so closing the client
+				// must not wait for it. It does settle every worker job.
+				const inline = claim && !reg.pool;
+				if (inline) settleWork(claim);
+				try {
+					return await reg.executor({
+						input,
+						idempotencyKey,
+						requestId: requestId ?? null,
+						traceContext: currentTraceContext,
+						fence,
+						signal: attemptController.signal,
+						attempt
+					}, workerPermit);
+				} finally { if (inline) trackWork(claim); }
 			});
 			if (fenceProvider) await lease.heartbeat.finish();
 			if (lease.isLost()) throw lease.controller.signal.reason;
@@ -608,6 +636,9 @@ export function createTaskRunner(client, options = {}) {
 				// Leave its attempt fenced for the regular recovery sweep.
 				throw new AbandonedTaskAttempt(error);
 			}
+			// The closing client interrupted a run() the application did not
+			// retire itself. Its row stays recoverable, not failed.
+			if (clientClosing && error instanceof WorkerShutdownError) throw new AbandonedTaskAttempt(error);
 			if (error !== retiredBeforeStart && lease.isLost()) throw new AbandonedTaskAttempt(error);
 			throw error;
 		} finally {
@@ -671,7 +702,7 @@ export function createTaskRunner(client, options = {}) {
 	// one pool slot across their returns and the untouched tail of any sweep.
 	let returning = Promise.resolve();
 	async function returnClaims(rows, status) {
-		const released = returning.then(() => sql.releaseClaims(rows, status));
+		const released = returning.then(() => sql.releaseClaims(rows, status, destroyed && PG_CLOSE_WAIT_MS));
 		returning = released.catch(() => {}); // A failed return must not block later ones.
 		const updated = await released;
 		if (onStateChange) for (const row of updated) fireClaimChange(row, 'running', status);
@@ -790,7 +821,9 @@ export function createTaskRunner(client, options = {}) {
 						}
 						if (err instanceof AbandonedTaskAttempt) {
 							lease.stop();
-							const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
+							// Nobody reads the outcome of a claim this runner gave up,
+							// and a pool that has ended would only delay the rejection.
+							const canonical = clientClosing || (claim && destroyed) ? null : await readCanonicalTerminal(taskId, name, awaitCanonical, fence);
 							if (canonical) return canonical.result;
 							throw err.error;
 						}
@@ -925,7 +958,10 @@ export function createTaskRunner(client, options = {}) {
 					lease.stop();
 				}
 			}
-		} finally { workerPermit?.release(); }
+		} finally {
+			workerPermit?.release();
+			if (claim) settleWork(claim);
+		}
 	}
 
 	// A sweep that throws is otherwise visible only as a breaker failure, and
@@ -947,20 +983,23 @@ export function createTaskRunner(client, options = {}) {
 		const dispatch = method === 'claimPending';
 		async function claimRows(count, eligible) {
 			if (!current()) return;
-			const claim = { started: monotonicNow(), status: dispatch ? 'pending' : 'running' };
+			const started = monotonicNow();
+			const status = dispatch ? 'pending' : 'running';
 			const rows = await sql[method](count, eligible, destroyController.signal);
 			if (!destroyed) admittedBreaker(b, admission)?.success();
-			if (onStateChange) for (const row of rows) fireClaimChange(row, claim.status, 'running');
+			if (onStateChange) for (const row of rows) fireClaimChange(row, status, 'running');
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i];
 				// Launching a handler would take a fresh admission. If the
 				// sweep lost its own, leave these rows for a live sweep.
 				if (!current()) {
-					await returnClaims(rows.slice(i), claim.status);
+					await returnClaims(rows.slice(i), status);
 					return;
 				}
 				if (dispatch) mDispatched?.inc(taskLabels(row.name));
 				else mRecovered?.inc(taskLabels(row.name));
+				const claim = { started, status };
+				trackWork(claim);
 				runRegisteredTask(
 					row.name, row.input, row.idempotency_key, row.id, row.attempts, row.fence,
 					row.request_id, carriedTraceContext(row), defaultTracePlatform, false, undefined,
@@ -1009,6 +1048,7 @@ export function createTaskRunner(client, options = {}) {
 		return async () => {
 			if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
 			running = true;
+			trackWork(sweep);
 			let admission;
 			try {
 				admission = guardBreaker(b);
@@ -1019,6 +1059,7 @@ export function createTaskRunner(client, options = {}) {
 				reportSweepFailure(sweep, error);
 			} finally {
 				running = false;
+				settleWork(sweep);
 			}
 		};
 	}
@@ -1073,6 +1114,44 @@ export function createTaskRunner(client, options = {}) {
 		if (dispatchTimer.unref) dispatchTimer.unref();
 	}
 
+	function destroy() {
+		destroyed = true;
+		offShutdown();
+		holdClose();
+		if (!destroyController.signal.aborted) {
+			destroyController.abort(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed'));
+		}
+		if (recoveryTimer) {
+			clearIntervalTimer(recoveryTimer);
+			recoveryTimer = null;
+		}
+		if (dispatchTimer) {
+			clearIntervalTimer(dispatchTimer);
+			dispatchTimer = null;
+		}
+		cleanup.stop();
+		backgroundQueue?.stop();
+		background?.stop();
+		for (const reg of handlers.values()) {
+			if (reg.pool) reg.pool.destroy();
+		}
+	}
+
+	// Only a runner that claims rows has to stop before its client closes.
+	if (recoveryInterval > 0 || dispatchInterval > 0) {
+		try {
+			offShutdown = onPgShutdown(client, () => {
+				if (destroyed) return;
+				clientClosing = true;
+				destroy();
+			});
+		} catch {
+			// The client is already closing. Do not claim rows it cannot return.
+			clearIntervalTimer(recoveryTimer);
+			clearIntervalTimer(dispatchTimer);
+			recoveryTimer = dispatchTimer = null;
+		}
+	}
 
 	return {
 		register(name, handler, registrationOptions = {}) {
@@ -1497,26 +1576,7 @@ export function createTaskRunner(client, options = {}) {
 			return true;
 		},
 
-		destroy() {
-			destroyed = true;
-			if (!destroyController.signal.aborted) {
-				destroyController.abort(operationError('TASK_RUNNER_DESTROYED', 'task runner destroyed'));
-			}
-			if (recoveryTimer) {
-				clearIntervalTimer(recoveryTimer);
-				recoveryTimer = null;
-			}
-			if (dispatchTimer) {
-				clearIntervalTimer(dispatchTimer);
-				dispatchTimer = null;
-			}
-			cleanup.stop();
-			backgroundQueue?.stop();
-			background?.stop();
-			for (const reg of handlers.values()) {
-				if (reg.pool) reg.pool.destroy();
-			}
-		}
+		destroy
 	};
 
 	function runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, taskId = randomUuid(), retryScope) {

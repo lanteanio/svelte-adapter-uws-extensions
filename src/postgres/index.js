@@ -9,7 +9,7 @@
 
 import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboard.js';
 import pg from 'pg';
-import { registerPgLifecycle } from './_client-lifecycle.js';
+import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
 import { createPoolOperations, isPgTimeout, stripPreparedName } from './_pool-operations.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
@@ -147,13 +147,15 @@ export function createPgClient(opts) {
 		// A client released by a development reload must not keep its listener.
 		if (typeof process !== 'undefined') process.removeListener('sveltekit:shutdown', end);
 		// An externally supplied pool and its standalone sessions remain caller-owned.
-		if (!ownedPool) return Promise.resolve();
+		// The owner may close the pool next, so let destroyed runners return claims.
+		if (!ownedPool) return settlePgWork(api);
 		if (ending) return ending;
 		ended = true;
 		lifecycle.closing = true;
 		ending = (async () => {
 			const stops = await Promise.allSettled([...lifecycle.stoppers].map((stop) => Promise.resolve().then(stop)));
 			lifecycle.stoppers.clear();
+			await settlePgWork(api);
 			const closes = await Promise.allSettled([...dedicated].map((client) => client.end()));
 			const poolClose = await Promise.allSettled([pool.end()]);
 			const failed = [...stops, ...closes, ...poolClose].find((result) => result.status === 'rejected');

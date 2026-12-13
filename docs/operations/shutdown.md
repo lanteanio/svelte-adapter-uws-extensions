@@ -30,6 +30,8 @@ Use the calls for the components you created. Each `await` below marks a Promise
 | Shared circuit breaker, after its last user stops | `breaker.destroy()` |
 | Clients | `await redis.quit()` and `await pg.end()` |
 
-If you supplied a Postgres pool, its owner must also call `await pool.end()` after the last user disconnects. Close any standalone sessions you own first.
+A task runner's `destroy()` returns at once. `await pg.end()` then waits up to five seconds while the runner [returns claims that never started](../task-workers.md), so the next process can take them. It does not wait for a handler that is still running on the main thread. `pg.end()` also destroys the remaining task runners of a client that owns its pool.
+
+If you supplied a Postgres pool, its owner must also call `await pool.end()` after the last user disconnects. Await `pg.end()` first: it leaves the pool open, but waits for the claims of destroyed task runners. Close any standalone sessions you own before the pool.
 
 Avoid `clear()` during shutdown. It can erase data for other instances. Similarly, `await group.close(platform)` dissolves the group for everyone. Use `group.destroy()` to stop only this instance's subscriber.

@@ -24,7 +24,7 @@ import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 
 export const pool = new PgDriver.Pool({ connectionString: env.DATABASE_URL });
 export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
-// pg.end() leaves pool open. await pool.end() when the last user has stopped.
+// pg.end() leaves pool open. await pg.end(), then pool.end() when the last user has stopped.
 ```
 
 ### Options
@@ -46,7 +46,7 @@ export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
 | `pg.query(textOrConfig, values?, { signal }?)` | Run a query. An optional signal cancels the caller wait; SQL can still execute. |
 | `pg.connect({ signal }?)` | Acquire a dedicated pooled connection with error redaction on checkout and query. Call `release()` as usual. With `preparedStatements: false`, release restores statement naming before returning the client to the pool. |
 | `pg.createClient()` | New standalone pg.Client. With an owned or supplied pool, standalone connections default to `keepAlive: true` and `keepAliveInitialDelayMillis: 30000` unless overridden. Throws when only `pool` was provided - pass `connectionString` alongside `pool` to enable this path. |
-| `pg.end()` | Gracefully close the pool and remove the `sveltekit:shutdown` listener. An externally-provided pool stays open. |
+| `pg.end()` | Wait up to five seconds for task runners to return unstarted claims, close the pool and remove the `sveltekit:shutdown` listener. An externally-provided pool stays open. |
 
 ### Schema conventions
 

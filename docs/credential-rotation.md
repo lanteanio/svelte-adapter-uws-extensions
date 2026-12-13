@@ -81,11 +81,12 @@ budget and ownership rules.
    duplicates as well as Redis command connections; replacing only the command
    client leaves subscription connections on their old configuration. Retain
    bounded teardown deadlines and report failure to drain.
-4. For an owned PostgreSQL wrapper, await `pg.end()`: it stops registered bridges,
+4. For an owned PostgreSQL wrapper, await `pg.end()`: it stops registered bridges and task runners,
    closes tracked standalone sessions and then closes the pool. Release checked
    out clients so shutdown can complete. For a supplied external pool, wrapper
-   `end()` is a no-op: the application must await bridge deactivation, close its
-   standalone clients and then await the external pool's `end()` itself. See
+   `end()` leaves the pool open: the application must await bridge deactivation,
+   await the wrapper's `end()`, close its standalone clients and then await the
+   external pool's `end()` itself. See
    [notification shutdown](./postgres-support.md#notification-sessions-and-shutdown).
 5. Confirm every replica, worker, subscriber and administrative job has switched.
    Test another genuinely fresh connection after a controlled reconnect. Remove

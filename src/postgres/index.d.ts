@@ -69,9 +69,10 @@ export interface PgClient {
 	 */
 	createClient(): Client;
 	/**
-	 * Stop registered notification bridges, close owned standalone sessions, then close the pool,
-	 * and remove the `sveltekit:shutdown` listener. Leaves an externally-provided pool and its
-	 * sessions open (the caller owns that lifecycle).
+	 * Stop registered notification bridges and task runners, close owned standalone sessions,
+	 * then close the pool, and remove the `sveltekit:shutdown` listener. Leaves an
+	 * externally-provided pool, its sessions and its runners open (the caller owns that lifecycle).
+	 * Waits up to five seconds until destroyed task runners have returned unstarted claims.
 	 */
 	end(): Promise<void>;
 }

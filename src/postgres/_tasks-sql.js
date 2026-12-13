@@ -789,7 +789,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// Undo only claims this runner still owns. Dispatch must restore pending
 	// rows even when recovery is disabled. A recovered row gets an expired
 	// fence so the next live sweep can take it immediately.
-	async function releaseClaims(rows, status) {
+	async function releaseClaims(rows, status, timeout) {
 		const res = await client.query({
 			name: 'tasks_release_claims_' + table,
 			text: `UPDATE ${table} t
@@ -798,7 +798,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			         FROM unnest($1::uuid[], $2::uuid[]) AS c(id, fence)
 			        WHERE t.svti_tasks_id = c.id AND t.fence = c.fence AND t.status = 'running'
 			    RETURNING t.svti_tasks_id AS id, t.name, t.attempts, t.request_id, t.traceparent, t.tracestate`,
-			values: [rows.map(row => row.id), rows.map(row => row.fence), status]
+			values: [rows.map(row => row.id), rows.map(row => row.fence), status],
+			...(timeout && { query_timeout: timeout })
 		});
 		return res.rows;
 	}

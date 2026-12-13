@@ -1599,13 +1599,15 @@ stays a no-op there.
 **Symptom.** Awaited advisory-mode notification activation now rejects a real
 connection or LISTEN failure; a healthy follower still resolves. Owned
 PostgreSQL factory shutdown also closes its standalone clients and notification
-bridges, so those sessions no longer survive the pool that created them.
+bridges and destroys its task runners, so none of them survive the pool that
+created them.
 
 **Action.** Await notification activation in the adapter's init hook and handle
 startup failure before serving traffic. Keep standalone sessions under the
 owning factory's lifetime. With an external pool, explicitly await bridge
-deactivation and standalone client closure before closing that pool; wrapper
-end remains a no-op. Use direct or session-pooled PostgreSQL connections for
+deactivation, the wrapper's `end()` and standalone client closure before closing
+that pool; `end()` leaves it open and only waits, up to five seconds, for claims
+that destroyed task runners return. Use direct or session-pooled PostgreSQL connections for
 LISTEN/advisory locks. See [session budgets and shutdown](docs/postgres-support.md#notification-sessions-and-shutdown).
 
 ### Idempotent replay retries are confirmed under `replicated`

@@ -475,7 +475,7 @@ export interface TaskRunner extends PostgresStoreReadiness {
 
 	/**
 	 * Stop recovery, dispatch, cleanup and background metrics sampling.
-	 * Late sweep claims return to the queue without starting a handler.
+	 * Unstarted sweep claims return to the queue; await the client's `end()` to let them finish.
 	 */
 	destroy(): void;
 }
