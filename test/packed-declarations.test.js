@@ -158,6 +158,7 @@ declare const nativePlatform: Platform;
 for (const replay of [redisReplay(redis), redisReplay(redis, { storage: 'stream' }), pgReplay(jobPgClient)]) {
   const callerSeq: true = replay.features.callerSeq;
   const generated: Promise<ReplayPublishOutcome> = replay.publish(nativePlatform, 'room', 'event', 1);
+  const defaultOptions: Promise<ReplayPublishOutcome> = replay.publish(nativePlatform, 'room', 'event', 1, null);
   const supplied: Promise<ReplayPublishOutcome> = replay.publish(nativePlatform, 'other', 'event', 2, { seq: 42 });
   // @ts-expect-error a publish result must be inspected before treating it as success
   const legacy: Promise<boolean> = generated;

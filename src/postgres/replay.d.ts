@@ -157,7 +157,7 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
 	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<ReplayPublishOutcome>;
 
 	/**
 	 * Publish a burst of messages (one or more topics) through the buffer in a

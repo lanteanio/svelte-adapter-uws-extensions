@@ -223,7 +223,7 @@ export interface RedisReplayBuffer {
 	 * with `REPLAY_SEQ_NOT_INCREASING`. Only `seq` is accepted in a plain options
 	 * object, and malformed options or seq values reject with `TypeError`.
 	 */
-	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions): Promise<ReplayPublishOutcome>;
+	publish(platform: Platform, topic: string, event: string, data?: unknown, options?: ReplayPublishOptions | null): Promise<ReplayPublishOutcome>;
 
 	/** Get the current sequence number for a topic. Returns 0 if unknown. */
 	seq(topic: string): Promise<number>;
