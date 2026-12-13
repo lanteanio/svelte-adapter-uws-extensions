@@ -150,6 +150,8 @@ export async function close(ws, context) {
 | `destroy()` | Stop heartbeat and subscriber |
 | `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
 
+On active channels each worker keeps a fingerprint of a recently erased key for one roster TTL, up to one million fingerprints. During this window a delayed heartbeat or join can restore the member only from its current Redis row. Late field changes alone cannot restore the member.
+
 ### Field-level updates
 
 `update(ws, topic, fields, platform)` sets dynamic fields on the present user (typing, a selection range, a lock map) as a field-level delta - only fields whose value actually changed are merged and broadcast, in the next `diff` under `updates[key]`. The update applies to the *user* (per dedup key), so any of a multi-tab user's connections, on any instance, may call it; a connection that is not present on the topic is a silent no-op.

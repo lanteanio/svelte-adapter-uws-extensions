@@ -69,7 +69,7 @@ import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS } from '../shared/caps.js';
+import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_PRESENCE_RECENT_ERASURES } from '../shared/caps.js';
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
@@ -320,12 +320,60 @@ export function createPresence(client, options = {}) {
 		return omitted;
 	}
 
+	// Messages already published by another connection can arrive after
+	// an erasure, even if the sender drops the member on its next turn.
+	// Keep only a digest of the key on active channels for one roster TTL.
+	// Hash lookups stay off the heartbeat path of unaffected topics.
+	const erasures = new Map(), erasureCounts = new Map();
+	function fingerprint(topic, key) {
+		return createHash('sha256').update(JSON.stringify([topic, key])).digest('base64url');
+	}
+	function dropErasure(id) {
+		const receipt = erasures.get(id);
+		if (!receipt) return;
+		erasures.delete(id);
+		const remaining = erasureCounts.get(receipt.topic) - 1;
+		if (remaining) erasureCounts.set(receipt.topic, remaining);
+		else erasureCounts.delete(receipt.topic);
+	}
+	function rememberErasure(topic, key) {
+		if (!channelHeld(topic)) return;
+		const id = fingerprint(topic, key);
+		dropErasure(id);
+		if (erasures.size >= MAX_PRESENCE_RECENT_ERASURES) dropErasure(erasures.keys().next().value);
+		erasures.set(id, { topic, until: monotonicNow() + presenceTtlMs });
+		erasureCounts.set(topic, (erasureCounts.get(topic) || 0) + 1);
+	}
+	function recentlyErased(topic, key, event) {
+		if (!erasureCounts.has(topic)) return false;
+		const id = fingerprint(topic, key);
+		const receipt = erasures.get(id);
+		if (!receipt) return false;
+		// A JOIN may itself predate erasure. Only reintroduce a member
+		// from its current Redis row. A heartbeat can recover a missed JOIN.
+		if (!receipt.reading && (event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.HEARTBEAT)) {
+			receipt.reading = true;
+			void withBreaker(b, () => redis.hget(topicHashKey(topic), key)).then(raw => {
+				if (!raw || erasures.get(id) !== receipt || !channelHeld(topic)) return;
+				const entry = parseEntries({ [key]: raw }, fieldNames.fromServer).get(key);
+				if (entry) bufferDiff(topic, 'join', key, publicData(entry), subscriberCtx.activePlatform);
+			}).catch(() => { /* Keep the exclusion until Redis confirms a new member. */ })
+				.finally(() => { receipt.reading = false; });
+		}
+		return true;
+	}
+
 	function bufferDiff(topic, op, key, data, platform) {
 		// A later observer must not join a read started before this local
 		// or remote departure, even while the diff is still buffered.
 		if (op === 'leave') {
 			hgetallInflight.delete(topicHashKey(topic));
-			if (data === null) eraseLocalMember(topic, key);
+			if (data === null) {
+				eraseLocalMember(topic, key);
+				rememberErasure(topic, key);
+			}
+		} else if (op === 'join' && erasureCounts.has(topic)) {
+			dropErasure(fingerprint(topic, key));
 		}
 		if (!platform) return;
 		queueDiff(topic, op, key, data, platform);
@@ -398,6 +446,10 @@ export function createPresence(client, options = {}) {
 	});
 	const heartbeatTick = coalescedWork(() => {
 		const tickStart = monotonicNow();
+		for (const [id, receipt] of erasures) {
+			if (receipt.until > tickStart) break;
+			dropErasure(id);
+		}
 		mHeartbeats?.inc();
 		// Detect dead connections whose close handler never fired.
 		// Under mass disconnect, the runtime may drop close events.
@@ -572,6 +624,7 @@ export function createPresence(client, options = {}) {
 		keyspaceNotifications,
 		bufferDiff,
 		bufferUpdate,
+		recentlyErased,
 		localData,
 		hasRecipients: topic => localCounts.has(topic) || syncCounts.has(topic),
 		emit,
@@ -2273,6 +2326,8 @@ export function createPresence(client, options = {}) {
 		async clear() {
 			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
 			hgetallInflight.clear();
+			erasures.clear();
+			erasureCounts.clear();
 
 			for (const [ws, connTopics] of wsTopics) {
 				for (const topic of connTopics.keys()) {
@@ -2307,6 +2362,8 @@ export function createPresence(client, options = {}) {
 			refreshTopics.stop();
 			destroyed = true;
 			hgetallInflight.clear();
+			erasures.clear();
+			erasureCounts.clear();
 			heartbeatTick.stop();
 			if (heartbeatTimer !== null) {
 				clearIntervalTimer(heartbeatTimer);

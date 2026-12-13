@@ -72,6 +72,9 @@ export const MAX_PRESENCE_SYNC_OBSERVERS = 1_000_000;
 /** In-flight HGETALL coalesce on the presence module. */
 export const MAX_PRESENCE_INFLIGHT_HGETALL = 1_000_000;
 
+/** Recent erasure fingerprints protecting active presence channels from late frames. */
+export const MAX_PRESENCE_RECENT_ERASURES = 1_000_000;
+
 /** Per-topic dirty cursor entries before flush-and-evict. */
 export const MAX_CURSOR_DIRTY_PER_TOPIC = 1_000_000;
 

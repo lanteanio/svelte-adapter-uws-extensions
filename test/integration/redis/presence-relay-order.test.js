@@ -104,6 +104,31 @@ describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () 
 		expect((await row()).fields).toEqual({ color: 'red' });
 	});
 
+	it.each(['heartbeat', 'fields', 'join'])('drops delayed %s data after erasure but accepts a new join', async kind => {
+		const reader = connection(), held = parkFrame(reader, frame => {
+			if (kind === 'heartbeat') return frame.event === 'heartbeat' && frame.payload?.alice?.name === 'Old';
+			if (kind === 'join') return frame.event === 'join' && frame.payload?.key === 'alice';
+			return frame.payload?.durable?.color === 'red';
+		});
+		const a = worker(), b = worker(reader);
+		await join(b, 'observer', 'Observer');
+		const first = await join(a, 'alice', 'Old');
+		await join(a, 'bob', 'Bob');
+		await a.tracker.update(first, 'room', { color: 'red' }, a.platform);
+		const release = await held;
+		expect(await b.tracker.purgeUser(null, 'alice')).toBe(1);
+		await expect.poll(() => b.platform.published.some(frame => frame.data.leaves?.alice === null)).toBe(true);
+		await expect.poll(() => a.platform.published.some(frame => frame.data.leaves?.alice === null)).toBe(true);
+		b.platform.reset();
+		release();
+		b.tracker.flushDiffs();
+		await expect.poll(() => b.platform.published.some(frame => frame.event === 'heartbeat' && frame.data.bob)).toBe(true);
+		expect(JSON.stringify(b.platform.published)).not.toContain('alice');
+		await join(a, 'alice', 'New');
+		await expect.poll(() => b.platform.published.some(frame => frame.data.joins?.alice?.name === 'New')).toBe(true);
+		await expect.poll(() => b.platform.published.some(frame => frame.event === 'heartbeat' && frame.data.alice?.name === 'New')).toBe(true);
+	});
+
 	it('recovers observer-only public diffs through an authorized snapshot without presenting an absent user', async () => {
 		const reader = connection(), held = parkFrame(reader, frame => frame.payload?.durable?.color === 'red');
 		const observer = worker(reader), owner = worker();

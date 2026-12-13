@@ -133,6 +133,7 @@ function isValidPresencePayload(event, payload) {
  *   bufferDiff: (topic: string, op: string, key: any, data: any, platform: any) => void,
  *   bufferUpdate: (topic: string, key: string, changed: Record<string, any>, platform: any) => void,
  *   hasRecipients: (topic: string) => boolean,
+ *   recentlyErased?: (topic: string, key: string, event: string) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   eventChannel: (topic: string) => string,
@@ -142,7 +143,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, key: string) => void
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, recentlyErased, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const publicData = makePublicData(transientFields);
 	const fieldReads = new Map();
 	function reconcileFields(topic, key, entry) {
@@ -680,13 +681,14 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						const local = localData.get(topic);
 						const roster = Object.create(null);
 						for (const key of Object.keys(payload)) {
-							if (!local?.has(key)) roster[key] = mergeFields(newFieldMap(), payload[key]);
+							if (!local?.has(key) && !recentlyErased?.(topic, key, ev)) roster[key] = mergeFields(newFieldMap(), payload[key]);
 						}
 						if (Object.keys(roster).length) emit('__presence:' + topic, 'heartbeat', roster, activePlatform, { relay: false });
 						return;
 					}
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
+					if (!(ev === INTERNAL_EVENTS.LEAVE && payload.data === null) && recentlyErased?.(topic, payload.key, ev)) return;
 					onRemoteMember?.(topic, payload.key);
 					// Relayed entry data gets the reserved-name rule of the local
 					// join and the Redis read-back. A peer's join and leave data is
