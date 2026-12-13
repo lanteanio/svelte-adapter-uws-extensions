@@ -144,7 +144,7 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 		const replay = createReplay(client, {});
 		stoppers.push(() => replay.destroy?.());
 		const { error: stored, outcome } = await replay.publish({ publish() { return 0; } }, '@t/tenant-77/' + token, 'created', { body: RECORD });
-		expect(outcome).toBe('indeterminate');
+		expect(outcome).toBe('storage-rejected');
 		expect(stored).toBeInstanceOf(Error);
 		expect(stored.message).toMatch(/^NOPERM/);
 		expect(typeof stored.command.name).toBe('string');
