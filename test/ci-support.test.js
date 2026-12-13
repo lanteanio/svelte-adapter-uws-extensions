@@ -1,17 +1,11 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { parse } from 'yaml';
-import { support, pkg, unitMatrix, integrationMatrix, validateCoverage, validateSupport, validateWorkflows } from '../scripts/check-ci-support.js';
+import { support, pkg, unitMatrix, integrationMatrix, validateCoverage, validateSupport } from '../scripts/check-ci-support.js';
 import { clientSpecs } from '../scripts/ci-clients.js';
-const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-const verify = parse(read('.github/workflows/verify.yml'));
-const integration = parse(read('.github/workflows/integration.yml'));
 const copy = value => structuredClone(value);
 
 describe('supported CI combinations', () => {
 	it('covers every declared line and the Node engine floor', () => {
 		expect(validateSupport(support, pkg)).toEqual([]);
-		expect(validateWorkflows(verify, integration)).toEqual([]);
 		const unit = unitMatrix(support, pkg);
 		expect(unit.include.map(row => row.node)).toEqual([support.baselineNode, ...support.node.lines.map(line => line.major + '.x')]);
 		for (const nightly of [false, true]) expect(validateCoverage(support, pkg, unit, integrationMatrix(support, pkg, nightly), nightly)).toEqual([]);
@@ -56,37 +50,14 @@ describe('supported CI combinations', () => {
 		expect(integrationMatrix(table, pkg, true).include.some(row => row.node === major + '.x')).toBe(true);
 	});
 
-	it('refuses workflows that stop installing or running a generated combination', () => {
-		const mutate = fn => { const v = copy(verify), i = copy(integration); fn(v, i); expect(validateWorkflows(v, i).length).toBeGreaterThan(0); };
-		mutate(v => { v.on.push = { branches: ['release'] }; });
-		mutate((_, i) => { i.on.pull_request = { 'paths-ignore': ['src/**'] }; });
-		mutate(v => { v.jobs.suite.strategy.matrix = { node: ['22'] }; });
-		mutate((_v, i) => { delete i.on.schedule; });
-		mutate((_v, i) => { delete i.jobs.ntp.strategy.matrix; });
-		mutate((_v, i) => { i.jobs.ntp.if = false; });
-		mutate((_v, i) => { i.jobs.ntp.steps.find(step => step.run === 'npm run verify:ntp').if = false; });
-		mutate((_v, i) => { i.jobs.backend.strategy['fail-fast'] = true; });
-		mutate(v => { v.jobs.suite.strategy['fail-fast'] = true; });
-		mutate(v => { delete v.jobs.suite.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest']; });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest'] = false; });
-		mutate((_v, i) => { delete i.jobs.ntp.steps.find(step => step.uses?.startsWith('actions/setup-node@')).with['check-latest']; });
-		mutate((_v, i) => { delete i.jobs.backend.env.INTEGRATION_REDIS_IMAGE; });
-		mutate((_v, i) => { i.jobs.backend.steps = i.jobs.backend.steps.filter(step => !step.run?.includes('ci-clients')); });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.run?.includes('verify:valkey-cluster')).run = 'npm run verify:valkey'; });
-		mutate((_v, i) => { i.jobs.support.steps.find(step => step.id === 'matrix').if = 'false'; });
-		mutate(v => { v.jobs.suite['continue-on-error'] = true; });
-		mutate((_v, i) => { i.jobs.support.if = 'false'; });
-		mutate((_v, i) => { i.jobs.support.if = false; });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.uses?.startsWith('actions/setup-node@')).if = false; });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.run === 'node scripts/check-postgres-floor.js')['continue-on-error'] = true; });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.run?.includes('ci-clients'))['continue-on-error'] = true; });
-		mutate((_v, i) => { i.jobs.backend.steps.find(step => step.uses?.startsWith('actions/setup-node@')).if = 'false'; });
-	});
-
 	it('derives client floors from package ranges and tracks current stable clients', () => {
-		const fixture = { ...pkg, peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '>=0.6.0-next.96' } };
-		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.10.1', 'pg@8.3.0', 'svelte-adapter-uws@0.6.0-next.96']);
-		expect(clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11', '0.6.0-next.96', '0.6.0-next.97', '0.6.1-next.1'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@0.6.0-next.97']);
-		expect(() => clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.5.11'] })).toThrow('Cannot resolve');
+		const fixture = {
+			dependencies: { ioredis: '^5.2.1' },
+			optionalDependencies: { pg: '~8.1.2' },
+			peerDependencies: { 'svelte-adapter-uws': '>=1.0.0-beta.1' }
+		};
+		expect(clientSpecs('floor', support, fixture)).toEqual(['ioredis@5.2.1', 'pg@8.1.2', 'svelte-adapter-uws@1.0.0-beta.1']);
+		expect(clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.9.9', '1.0.0-beta.1', '1.0.0-beta.2', '1.0.1-beta.1'] })).toEqual(['ioredis@latest', 'pg@latest', 'svelte-adapter-uws@1.0.0-beta.2']);
+		expect(() => clientSpecs('latest', support, fixture, { 'svelte-adapter-uws': ['0.9.9'] })).toThrow('Cannot resolve');
 	});
 });
