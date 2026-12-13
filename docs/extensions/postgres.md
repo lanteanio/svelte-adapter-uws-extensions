@@ -31,7 +31,7 @@ export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
 
 | Option | Default | Description |
 |---|---|---|
-| `connectionString` | - | Postgres connection string. Required UNLESS `pool` is provided. |
+| `connectionString` | - | Required unless you pass `pool`. TypeScript accepts `process.env.DATABASE_URL` directly. Without a pool, a missing or empty value throws at construction. |
 | `pool` | - | An existing `pg.Pool` to wrap. When provided, `autoShutdown` defaults to `false` and `end()` never closes the pool. Pass `connectionString` alongside `pool` if you also need `createClient()`. |
 | `preparedStatements` | `true` | Set to `false` to omit statement names through PgBouncer with tracking disabled or RDS Proxy. Parameter binding stays enabled. |
 | `autoShutdown` | `true` (owned pool) / `false` (wrapped pool) | Call `end()` on `sveltekit:shutdown`. Only an owned pool is closed. |

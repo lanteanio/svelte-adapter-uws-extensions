@@ -231,6 +231,9 @@ inferred.set('token', { userId: 5 });
 // @ts-expect-error Explicit writes require the complete data shape.
 explicit.set('token', { userId: 'user' });
 createPgClient({ connectionString: 'postgres://localhost/example' }).query('SELECT 1').then(result => result.rows);
+createPgClient({ connectionString: process.env.DATABASE_URL });
+const pgFromEnv = { connectionString: process.env.DATABASE_URL };
+createPgClient(pgFromEnv);
 declare const pool: PgClient['pool'];
 createPgClient({ pool, autoShutdown: false });
 createPgClient({ pool, connectionString: 'postgres://localhost/example' }).createClient();

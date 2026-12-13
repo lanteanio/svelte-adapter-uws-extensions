@@ -29,7 +29,7 @@ links to individual options and examples.
 
 ### Breaking Changes
 
-- Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. In TypeScript, check `DATABASE_URL` before passing it to `createPgClient`. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
+- Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
 - Use synchronous Prometheus gauge collectors. Returning a promise omits the gauge from that scrape.
 - Change PostgreSQL notification gap handlers from `reconnect` to `reconnected`.
 - Use strings for named webhook control keys. Numeric keys throw.
@@ -61,6 +61,7 @@ links to individual options and examples.
 
 ### Fixed
 
+- TypeScript accepts `createPgClient({ connectionString: process.env.DATABASE_URL })` while still requiring a connection string property or an existing pool. A missing value without a pool throws at construction.
 - Replay can deliver a single event locally after a confirmed storage refusal, including a failed PostgreSQL checkout or an unsent Redis command. A lost reply, failed replication confirmation or full replication writer never triggers this fallback. PostgreSQL `publishBatch()` retains its existing fallback on any storage failure.
 - PostgreSQL worker shutdown returns unstarted claims, including rows claimed during shutdown. An interrupted attempt that already started can be recovered after its lease expires.
 - Redis presence erasure treats user IDs literally and retires local tabs and heartbeats on workers that receive the leave. An incomplete Redis dead-letter purge identifies an unreadable record by `corruptRecordId` when available.

@@ -55,10 +55,11 @@ Save the resulting lockfile. Before testing the build, check these breaking chan
   to its package name, for example `svelte-adapter-uws`, in the environment
   for the build and every worker. Setting it after static imports is too late.
   Match the [TypeScript condition](docs/setup.md#multiple-adapters) to that name.
-- **PostgreSQL in TypeScript.** `createPgClient` rejects a connection string
-  typed as `string | undefined`. Save `const connectionString = process.env.DATABASE_URL`,
-  check `if (!connectionString) throw new Error('DATABASE_URL is required')`,
-  then call `createPgClient({ connectionString })`.
+- **PostgreSQL in TypeScript.** Pass a pool or a `connectionString` property.
+  `createPgClient({ connectionString: process.env.DATABASE_URL })` still
+  compiles under strict settings. A missing variable fails at construction
+  without a pool. For an earlier configuration error, use
+  `if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required')`.
 - **Prometheus.** An async gauge `collect()` drops the gauge from that scrape.
   Refresh data ahead of time and read the last value synchronously.
 - **PostgreSQL notifications.** Match the gap reason `reconnected` in place
@@ -1493,7 +1494,8 @@ must be at most 1000`, `postgres jobs: at most 1000 claims per call, got N` from
 redelivered - re-running each job's side effects every cycle.
 
 **Action.** The task cap is now configurable: pass `maxPayloadBytes` to
-`createTaskRunner`. Read the note on it in the README first - an oversized
+`createTaskRunner`. Read the [task size limits](docs/extensions/tasks.md#options)
+before raising it. An oversized
 **result** is terminal and not retried, and by then your handler has already run
 and its side effects have landed. A task that returns a report or an export sits
 under the 256KB default on an ordinary run and passes it on a large one, so
@@ -2570,7 +2572,7 @@ export const { subscribe, unsubscribe, close } = presence.hooks;
 
 **What changed.** `svelte-adapter-uws@0.5.0-next.21` closed the wire-level path that put connections into `__`-prefixed subscriber sets. Pre-next.21, the `svelte-realtime` client store wire-subscribed to `__realtime` and the server-side subscriber set was populated as a side effect; the pub/sub bus's auto-emitted `degraded` / `recovered` events reached every connected client through that membership. After the wire-gate change, nothing populated the subscriber set on the server, so the bus published into an empty set and clients never saw the events - any `{#if $health === 'degraded'}` banner was silently dead. `bus.hooks.open` (new in this release) puts every connection into `systemChannel`'s subscriber set via the platform-trust path (`platform.subscribe`), which intentionally bypasses the wire-level gate.
 
-**How to migrate.** If you use `createPubSubBus` with a `breaker` and follow the README's degradation-banner pattern, swap your open hook from:
+**How to migrate.** If you use `createPubSubBus` with a `breaker` and show a degradation banner, replace this open hook:
 
 ```js
 // before

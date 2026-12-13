@@ -43,6 +43,7 @@ describe('createPgClient', () => {
 	it('throws if neither connectionString nor pool is provided', () => {
 		expect(() => createPgClient()).toThrow('connectionString or pool is required');
 		expect(() => createPgClient({})).toThrow('connectionString or pool is required');
+		expect(() => createPgClient({ connectionString: undefined })).toThrow('connectionString or pool is required');
 	});
 
 	it('wraps an externally-provided pool', () => {

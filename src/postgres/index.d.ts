@@ -1,9 +1,9 @@
 import type { Pool, PoolClient, PoolConfig, QueryResult, QueryConfig, Client } from 'pg';
 import type { MetricsRegistry } from '../prometheus/index.js';
 
-export type PgClientOptions = ({ connectionString: string } | { pool: Pool }) & {
-	/** Postgres connection string. Required UNLESS `pool` is provided. */
-	connectionString?: string;
+export type PgClientOptions = ({ connectionString: string | undefined } | { pool: Pool }) & {
+	/** Accepts an environment variable. Construction fails if it is missing and no pool is supplied. */
+	connectionString?: string | undefined;
 	/**
 	 * An existing `pg.Pool` to wrap instead of constructing a new one. Use
 	 * when your app already maintains a pool (raw `pg` use elsewhere,
