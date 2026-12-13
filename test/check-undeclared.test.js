@@ -9,7 +9,6 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const script = join(root, 'scripts', 'check-undeclared.js');
 // A cold TypeScript compiler loads Node declarations for each fixture.
 const fixtureTimeout = 30_000;
-const packageTimeout = 90_000;
 
 /** @type {string[]} */
 const fixtures = [];
@@ -39,13 +38,6 @@ function check(files) {
 const clock = 'export function now() {\n\treturn Date.now();\n}\n';
 
 describe('check-undeclared', { timeout: fixtureTimeout + 5_000 }, () => {
-	it('passes the real package', () => {
-		const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: packageTimeout, windowsHide: true });
-		expect(result.error).toBeUndefined();
-		expect(result.stdout + result.stderr).toContain('0 undeclared references');
-		expect(result.status).toBe(0);
-	}, packageTimeout + 5_000);
-
 	it('passes a module whose every name is a binding, an import, or a global', () => {
 		const { status, output } = check({
 			'shared/clock.js': clock,

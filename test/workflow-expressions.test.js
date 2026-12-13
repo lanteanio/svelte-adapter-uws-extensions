@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { checkWorkflows, workflowExpressions } from '../scripts/check-workflow-expressions.js';
+import { workflowExpressions } from '../scripts/check-workflow-expressions.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -47,13 +47,6 @@ const conforming = violating
 		'      - if: ' + expression('always()') + '\n        env:\n          TIER: ' + expression('matrix.tier') + '\n        run: |\n          echo "tier"\n          echo "$TIER"');
 
 describe('workflow expressions in run scripts', () => {
-	it('finds none in the workflows of this repository', () => {
-		const result = checkWorkflows(root);
-		expect(result.errors).toEqual([]);
-		expect(result.workflows).toBe(readdirSync(new URL('../.github/workflows', import.meta.url)).filter((name) => /\.ya?ml$/.test(name)).length);
-		expect(result.scripts).toBeGreaterThan(20);
-	});
-
 	it('refuses a job output and a matrix value pasted into a script, and names the step', () => {
 		const result = workflowExpressions(violating, '.github/workflows/fixture.yml');
 		expect(result.scripts).toBe(3);

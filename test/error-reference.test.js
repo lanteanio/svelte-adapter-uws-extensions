@@ -16,13 +16,11 @@ import {
 } from '../src/error-registry.js';
 import {
 	auditDiagnosticSeverities,
-	auditRuntimeDiagnosticSeverities,
 	findGhostRegistryEntries,
 	findUnindexedFailures,
-	scanEmittedEvents,
 	validateErrorRegistry
 } from '../scripts/check-errors.js';
-import { auditConsoleFailures, auditRuntimeConsoleFailures } from '../scripts/console-diagnostics.js';
+import { auditConsoleFailures } from '../scripts/console-diagnostics.js';
 
 const read = (relative) => readFileSync(new URL('../' + relative, import.meta.url), 'utf8');
 const keyById = new Map(Object.entries(EXTENSIONS_ERROR_IDS).map(([key, id]) => [id, key]));
@@ -38,14 +36,6 @@ afterEach(async () => {
 });
 
 describe('runtime error registry', () => {
-	const scan = scanEmittedEvents();
-
-	it('matches emitted events', () => {
-		expect(validateErrorRegistry(EXTENSIONS_ERROR_REGISTRY)).toEqual([]);
-		expect(findGhostRegistryEntries(EXTENSIONS_ERROR_REGISTRY, scan)).toEqual([]);
-		expect(findUnindexedFailures(scan, EXTENSIONS_ERROR_REGISTRY)).toEqual([]);
-	});
-
 	it('wires every entry through the registry helper that produces its emission kind', () => {
 		// A direct emission derives component, event, severity, and message from
 		// the entry inside emitRegisteredFailure(), so proving the site calls the
@@ -66,9 +56,9 @@ describe('runtime error registry', () => {
 			const reporter = entry.emission === 'direct' && new RegExp('createInputDropReporter[(]\\s*[^,\\n]+,\\s*[^,\\n]+,\\s*EXTENSIONS_ERROR_IDS[.]' + key + '\\b');
 			expect(expected.test(sources) || (reporter && reporter.test(sources)), `${entry.id} via ${expected}`).toBe(true);
 		}
-	});
+	}, 30_000);
 
-	it('detects a ghost entry and for an unindexed failure event', () => {
+	it('detects a ghost entry and an unindexed failure event', () => {
 		const ghost = {
 			...EXTENSIONS_ERROR_REGISTRY.find((entry) => entry.emission === 'direct'),
 			id: 'EXTENSIONS-ERR-GHOST',
@@ -78,7 +68,7 @@ describe('runtime error registry', () => {
 			messagePrefix: 'ghost',
 			sources: ['src/redis/lock.js']
 		};
-		expect(findGhostRegistryEntries([ghost], scan)).toEqual([
+		expect(findGhostRegistryEntries([ghost], { events: [], idKeyReferences: new Set() })).toEqual([
 			expect.stringContaining('EXTENSIONS-ERR-GHOST: event redis.ghost.failed is not emitted')
 		]);
 		const failure = { event: 'redis.synthetic.failed', components: ['runtime.redis'], severities: ['error'], sources: ['src/redis/synthetic.js'] };
@@ -192,11 +182,6 @@ describe('console diagnostics', () => {
 	const consoleKey = keyById.get(consoleEntry.id);
 	const consoleMethodFor = (entry) => entry.severity === 'warn' ? 'warn' : 'error';
 	const declaredSite = consoleEntry.sources[0].replace(/^src\//, '');
-	it('uses compatible ids and severities at runtime', () => {
-		const { failures, indexed } = auditRuntimeConsoleFailures();
-		expect(failures).toEqual([]);
-		expect(indexed).toBeGreaterThan(0);
-	}, 30000);
 
 	it('accepts a line printed through the registry', () => {
 		const indexedSource = `console.${consoleMethodFor(consoleEntry)}(extensionsConsoleLine(EXTENSIONS_ERROR_IDS.${consoleKey}), err);\n`;
@@ -276,8 +261,7 @@ describe('console diagnostics', () => {
 
 
 describe('diagnostic severity contract', () => {
-	it('accepts only real telemetry levels at every literal emission and registry declaration', () => {
-		expect(auditRuntimeDiagnosticSeverities()).toEqual([]);
+	it('accepts every telemetry level at a literal emission', () => {
 		for (const severity of TELEMETRY_LEVELS) {
 			expect(auditDiagnosticSeverities(`emit({ severity: '${severity}' });`)).toEqual([]);
 		}

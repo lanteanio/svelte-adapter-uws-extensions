@@ -261,13 +261,15 @@ export function validateErrorRegistry(entries) {
 
 if (isMain(import.meta)) {
 	const scan = scanEmittedEvents();
+	const printers = auditRuntimeConsoleFailures();
 	const errors = [
 		...validateErrorRegistry(EXTENSIONS_ERROR_REGISTRY),
 		...findGhostRegistryEntries(EXTENSIONS_ERROR_REGISTRY, scan),
 		...findUnindexedFailures(scan, EXTENSIONS_ERROR_REGISTRY),
 		...auditRuntimeDiagnosticSeverities(),
-		...auditRuntimeConsoleFailures().failures
+		...printers.failures
 	];
+	if (!printers.indexed && EXTENSIONS_ERROR_REGISTRY.some(entry => entry.emission === 'console')) errors.push('No indexed console failures found in the runtime');
 	if (errors.length) throw new Error(errors.join('\n'));
 	console.log('check-errors: validated emitted diagnostics and registry entries');
 }
