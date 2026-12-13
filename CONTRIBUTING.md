@@ -329,11 +329,11 @@ each repository's own checkout. Use `--strict` when missing prerequisites must f
 The `--quick` gate packs and installs the three working trees, checks their peers
 and declarations, then runs a native WebSocket contract from that clean consumer.
 The gate installs the uWebSockets.js release archive of the version the adapter
-declares as a root dependency of that consumer, also when the adapter bundles it. Realtime's message hook routes through two extension buses sharing
-the Redis test helper, and both local and remote clients must receive the exact
-ordered values. This contract requires no backend service; native backend lanes
-remain separate. Use `--rungs contracts` to run only this contract and its packing
-and installation prerequisites.
+declares as a root dependency of that consumer. Realtime's message hook routes
+through two extension buses sharing the Redis test helper, and both local and
+remote clients must receive the exact ordered values. This contract requires no
+backend service; native backend lanes remain separate. Use `--rungs contracts` to
+run only this contract and its packing and installation prerequisites.
 The full gate also runs `smooth-contracts` against the packed realtime and Redis
 coordinator. It checks that a continuing owner retains its epoch and that a
 failed renewal, disconnect or reload ends the local tenure even while its Redis

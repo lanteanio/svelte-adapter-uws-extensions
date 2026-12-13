@@ -60,7 +60,7 @@ const clock = createClusterClock(redis, {
 
 Off by default. One IPv4 or IPv6 SNTP read per sampling round joins the median, so a lone wrong source - a stepped local clock, a drifting Redis host - is outvoted. A failed NTP read drops the source from the median until it reads again (stale offsets never keep voting) and surfaces via `onError`. Built on `node:dgram`: no new dependency.
 
-The default transport accepts a reply only from the IPv4 address and port the host resolved to, and only if it echoes the transmit timestamp this read sent; other datagrams are ignored and do not extend the timeout. An accepted reply that is not from a synchronized NTPv3 or NTPv4 server (leap indicator 0-2, stratum 1-15) fails the read.
+The default transport accepts a reply only from the address and port the host resolved to, and only if it echoes the transmit timestamp this read sent; other datagrams are ignored and do not extend the timeout. An accepted reply that is not from a synchronized NTPv3 or NTPv4 server (leap indicator 0-2, stratum 1-15) fails the read.
 
 With a custom `transport`, the reply it resolves with must carry request bytes 40-47 in bytes 24-31 (a real server echoes them; a canned reply must copy them), and the transport does its own peer filtering and timeout.
 
