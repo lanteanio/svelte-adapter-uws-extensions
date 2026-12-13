@@ -397,14 +397,14 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		const db = wrapper.redis;
 		const topic = '@t/team/board';
 		for (const ns of [prefix, '', 'app2:']) await seedNamespace(db, ns, topic);
-		// The unprefixed room names another successor, which must not be announced too.
+		// Only the unprefixed room can be live. It names another successor.
 		await db.hset(families[0] + topic, 'j:u0', '0');
 		const other = wrapper.key(families[1] + '@t/team2/board');
 		await db.hset(other, 'c:u1', '1');
 		const result = await createForgetStore({}, { redis: wrapper }).purgeUser('team', 'u1');
 		expect(result).toEqual({
 			rowsAffected: { roomOwners: 2, presenceRoster: 8 },
-			ownerSuccessions: [{ topic, owner: 'u2', reason: 'succeeded' }],
+			ownerSuccessions: [{ topic, owner: 'u0', reason: 'succeeded' }],
 			presenceTopics: [topic], cursorTopics: [topic]
 		});
 		expect(await db.hget(wrapper.key(families[0] + topic), 'o')).toBe('u2');
@@ -439,6 +439,33 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 				expect(await remains(redis, ns, topic)).toEqual(ns === written ? ERASED : KEPT);
 			}
 		}
+	});
+
+	it('never announces the leftover room of another namespace, also when only a retry reaches it', async () => {
+		await seedNamespace(redis, 'app:', 'board');
+		await seedNamespace(redis, '', 'board');
+		await redis.hset(families[0] + 'board', 'j:u0', '0');
+		const scan = redis.scan.bind(redis);
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		const store = createForgetStore({}, { redis: client });
+		const error = await store.purgeUser(null, 'u1').catch((e) => e);
+		expect(error.ownerSuccessions).toEqual([{ topic: 'board', owner: 'u0', reason: 'succeeded' }]);
+		redis.scan = scan;
+		const retried = await store.purgeUser(null, 'u1');
+		expect(retried.rowsAffected).toEqual({ roomOwners: 1, presenceRoster: 4 });
+		expect(retried.ownerSuccessions).toEqual([]);
+		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
+	});
+
+	it.each([
+		['throws', () => { throw new Error('no prefix yet'); }],
+		['does not prepend', (name) => '{' + name + '}'],
+		['returns no string', () => undefined]
+	])('reports the rooms as failed and still erases the stores when the writer key builder %s', async (_, key) => {
+		const store = createForgetStore({ own: { purgeUser: () => 3 } }, { redis });
+		const error = await store.purgeUser(null, 'u1', undefined, { roomStore: { redis, key } }).catch((e) => e);
+		expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', failedStores: ['roomOwners', 'presenceRoster'], partialCounts: { own: 3 } });
 	});
 
 	it('falls back to its own client when the writer handed over cannot be scanned', async () => {

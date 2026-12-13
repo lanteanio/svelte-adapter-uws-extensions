@@ -148,9 +148,11 @@ Protect storage and backups as sensitive data. Pending requests include the raw 
 
 Pass the `createRedisClient` wrapper as `redis`. Realtime tells the store with
 each erasure which client and key builder it writes rooms with, and the store
-erases exactly those rooms. Rooms of another application on the same Redis
-stay untouched, even when the store was given a different client than
-`platform.redis`.
+erases exactly those rooms, even when it was given a different client than
+`platform.redis`. If several applications share one Redis, put a wrapper with
+its own `keyPrefix` on `platform.redis` in each of them. Their rooms are then
+separate, and an erasure in one leaves the others alone. Applications that put
+the raw client there share the unprefixed rooms.
 
 svelte-realtime `0.6.0-next.93` and earlier do not name their writer and store
 rooms without the wrapper's `keyPrefix`. When no writer is named, the store erases
@@ -162,6 +164,8 @@ server if their user IDs can collide.
 Changing the prefix on `platform.redis` selects a different set of rooms. Stop the old workers
 and handle any outstanding erasures in the old namespace before switching.
 Restart workers together and have members rejoin to populate the new keys.
+Later erasures miss the old rows until they expire, see
+[the migration steps](../../MIGRATION.md#room-keys-when-platformredis-becomes-the-wrapper).
 
 `purgeUser(tenantId, userId, cascade, context)` receives the writer as
 `context.roomStore`, an object with the `redis` client and its `key(name)`

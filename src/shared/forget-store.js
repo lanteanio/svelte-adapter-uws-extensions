@@ -242,7 +242,7 @@ async function scanTenantTopics(redis, keyPrefix, tenantId, controlPrefix) {
  * @param {string} keyPrefix
  * @param {string | null} tenantId
  * @param {string} userId
- * @returns {Promise<{ touched: number, successions: Array<{ topic: string, owner: string | null, reason: string }>, failures: any[] }>}
+ * @returns {Promise<{ touched: number, topics: Set<string>, successions: Array<{ topic: string, owner: string | null, reason: string }>, failures: any[] }>}
  */
 async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	let rooms;
@@ -251,7 +251,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	} catch (err) {
 		// The enumeration itself failed: nothing was committed, the whole leg
 		// failed. Report it so the erasure is retried.
-		return { touched: 0, successions: [], failures: [err] };
+		return { touched: 0, topics: new Set(), successions: [], failures: [err] };
 	}
 	const successions = [];
 	const failures = [];
@@ -274,7 +274,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 			});
 		}
 	}
-	return { touched, successions, failures };
+	return { touched, topics: new Set(rooms.map(({ topic }) => topic)), successions, failures };
 }
 
 /**
@@ -349,17 +349,22 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
  */
 function writerNamespaces(roomStore) {
 	if (!roomStore || typeof roomStore.key !== 'function' || typeof roomStore.redis?.scan !== 'function') return null;
-	return {
-		redis: roomStore.redis,
-		owners: [roomStore.key(OWNER_KEY_PREFIX)],
-		rosters: [roomStore.key(PRESENCE_KEY_PREFIX)]
+	const namespace = (/** @type {string} */ family) => {
+		const prefix = roomStore.key(family);
+		// The sweep enumerates by prefix. A builder that does not prepend
+		// would find nothing and report a complete erasure.
+		if (typeof prefix !== 'string' || roomStore.key(family + 'x') !== prefix + 'x') {
+			throw new TypeError('forget-store: roomStore.key must prepend a prefix to the key name');
+		}
+		return [prefix];
 	};
+	return { redis: roomStore.redis, owners: namespace(OWNER_KEY_PREFIX), rosters: namespace(PRESENCE_KEY_PREFIX) };
 }
 
 /**
- * Run one room leg over every namespace and merge the results. A topic stored
- * in two namespaces hands over once on the wire: the first namespace that
- * changed its owner speaks for it.
+ * Run one room leg over every namespace and merge the results. Only one
+ * namespace holds the live room of a topic, so a topic found in the first one
+ * never announces an owner change from a later one, not even on a retry.
  *
  * @param {string[]} prefixes
  * @param {(prefix: string) => Promise<any>} sweep
@@ -372,8 +377,7 @@ async function sweepNamespaces(prefixes, sweep) {
 		merged.n += result.n;
 		merged.legFailures.push(...result.legFailures);
 		if (result.successions) {
-			const announced = new Set(merged.successions.map((/** @type {any} */ s) => s.topic));
-			merged.successions.push(...result.successions.filter((/** @type {any} */ s) => !announced.has(s.topic)));
+			merged.successions.push(...result.successions.filter((/** @type {any} */ s) => !merged.topics.has(s.topic)));
 		}
 		if (result.presenceTopics) merged.presenceTopics.push(...result.presenceTopics);
 		if (result.cursorTopics) merged.cursorTopics.push(...result.cursorTopics);
@@ -424,12 +428,12 @@ export function createForgetStore(stores, options) {
 		throw new Error('createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)');
 	}
 	if (redis) keepCommandDataOutOfErrors(redis);
-	// Without a writer handed over, the rooms are under the wrapper's prefix or
-	// under none, depending on what the application put on platform.redis. The
-	// wrapper's namespace comes first, so its owner change is the one announced.
+	// A Realtime version that names no writer stores its rooms unprefixed, so
+	// that namespace comes first and its owner changes are the ones announced.
+	// The wrapper's namespace can hold rooms of a newer version or its leftovers.
 	// Only ioredis adds its own prefix, and scanKeys accounts for that one.
 	const keyed = wrapped && typeof client.key === 'function';
-	const namespaces = (/** @type {string} */ family) => keyed && client.key(family) !== family ? [client.key(family), family] : [family];
+	const namespaces = (/** @type {string} */ family) => keyed && client.key(family) !== family ? [family, client.key(family)] : [family];
 	/** @type {RoomNamespaces} */
 	const configured = { redis, owners: namespaces(OWNER_KEY_PREFIX), rosters: namespaces(PRESENCE_KEY_PREFIX) };
 
@@ -441,7 +445,6 @@ export function createForgetStore(stores, options) {
 					: {};
 			}
 			tenantId = validateTenantId(tenantId);
-			const rooms = redis ? writerNamespaces(context?.roomStore) ?? configured : null;
 			const jobNames = entries.map(([name]) => name);
 			const jobs = entries.map(([name, s]) => {
 				try {
@@ -453,17 +456,22 @@ export function createForgetStore(stores, options) {
 					return Promise.reject(error);
 				}
 			});
-			if (rooms) {
+			if (redis) {
 				const scope = tenantId == null ? null : tenantId;
 				// The two cluster legs never reject the whole job: each surfaces
 				// its per-room/-roster failures in `legFailures` so a room that
 				// already committed still contributes its succession.
-				keepCommandDataOutOfErrors(rooms.redis);
 				jobNames.push('roomOwners', 'presenceRoster');
-				jobs.push(sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
-					.then((r) => ({ name: 'roomOwners', n: r.touched, successions: r.successions, legFailures: r.failures }))));
-				jobs.push(sweepNamespaces(rooms.rosters, (prefix) => purgePresenceRoster(rooms.redis, prefix, scope, userId)
-					.then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures }))));
+				// A writer that cannot be read fails these legs, not the purge.
+				const writer = Promise.resolve().then(() => {
+					const rooms = writerNamespaces(context?.roomStore) ?? configured;
+					keepCommandDataOutOfErrors(rooms.redis);
+					return rooms;
+				});
+				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
+					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, successions: r.successions, legFailures: r.failures })))));
+				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.rosters, (prefix) => purgePresenceRoster(rooms.redis, prefix, scope, userId)
+					.then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })))));
 			}
 			const settled = await Promise.allSettled(jobs);
 			/** @type {Record<string, number>} */

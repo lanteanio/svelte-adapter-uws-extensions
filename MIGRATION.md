@@ -434,6 +434,19 @@ The `onUpdate`, `onSyncRequest` and `onSyncReply` handlers receive a
 that checks only `Array.isArray(sv)` can discard a valid state vector and
 send the full document. Use `sv instanceof Uint8Array` to recognize it.
 
+### Room keys when `platform.redis` becomes the wrapper
+
+**Symptom.** After `platform.redis` changes from `client.redis` to the
+`createRedisClient` wrapper with a `keyPrefix`, rooms live under the prefix.
+An erasure covers the prefixed rooms and misses rows that were written before
+the change. Realtime lets such rows expire an hour after their last update.
+
+**Action.** Nothing changes while you keep the raw client on `platform.redis`.
+To switch, finish outstanding erasures, stop every worker, change
+`platform.redis` and start all workers again. Repeat any erasure you run within
+the first hour with a store built on the raw client:
+`createForgetStore({}, { redis: client.redis }).purgeUser(tenantId, userId)`.
+
 ### Redis dead-letter maintenance
 
 **Symptom.** Capture or repair can fail with `NOPERM` under a restrictive Redis ACL.
