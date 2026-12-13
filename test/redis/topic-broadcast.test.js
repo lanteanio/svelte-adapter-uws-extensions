@@ -169,14 +169,41 @@ describe('redis topic-broadcast coordinator', () => {
 			expect(done).toHaveBeenCalledOnce();
 		});
 
-		it('ignores a local reply that arrives after the deadline before the timer runs', async () => {
+		it.each(['local', 'remote'])('keeps the settled %s socket results when the event loop stalls past the deadline', async where => {
 			let elapsed = 0;
 			setRuntimeEnv({ clock: { monotonic: () => elapsed } });
 			const origin = make({ requestTimeoutMs: 20 });
-			origin.onRequest(async () => { elapsed += 21; return ['late']; });
+			const host = where === 'local' ? origin : make();
+			const replies = [{ ok: true, reply: 'ready' }, { ok: false, error: 'timeout' }];
+			host.onRequest(async () => {
+				await new Promise(resolve => setTimeout(resolve, 16));
+				elapsed += 21;
+				return replies;
+			});
+			await vi.advanceTimersByTimeAsync(0);
 			const result = origin.broadcast('room', 'ping');
 			await vi.advanceTimersByTimeAsync(20);
-			expect(await result).toEqual([]);
+			expect(await result).toEqual(replies);
+		});
+
+		it('waits for listed peers after the publish takes the only recovery probe', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 30 });
+			try {
+				const origin = make({ breaker }), peer = make();
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				breaker.failure(new Error('down'));
+				await vi.advanceTimersByTimeAsync(30);
+				const done = vi.fn();
+				origin.broadcast('room', 'ping', null, { timeoutMs: 1000 }).then(done);
+				await vi.advanceTimersByTimeAsync(150);
+				expect(done).toHaveBeenCalledWith(['local', 'peer']);
+				expect(breaker.state).toBe('healthy');
+			} finally { breaker.destroy(); }
 		});
 
 		it('advertises only subscribed peers and discovers them when the origin can send', async () => {
@@ -254,7 +281,11 @@ describe('redis topic-broadcast coordinator', () => {
 			expect(toJSON).toHaveBeenCalledOnce();
 		});
 
-		it('cancels a request waiting on subscribe and releases its breaker probe', async () => {
+		it('sends a notification once even if the origin is still subscribing at the deadline', async () => {
+			const peer = make();
+			const servePeer = vi.fn(async () => []);
+			peer.onRequest(servePeer);
+			await vi.advanceTimersByTimeAsync(0);
 			const subscribe = Promise.withResolvers();
 			const duplicate = client.duplicate.bind(client);
 			client.duplicate = (...args) => {
@@ -269,15 +300,15 @@ describe('redis topic-broadcast coordinator', () => {
 				await vi.advanceTimersByTimeAsync(0);
 				breaker.failure(new Error('down'));
 				await vi.advanceTimersByTimeAsync(10);
-				const publish = vi.spyOn(client.redis, 'publish');
 				const out = origin.broadcast('room', 'ping', null, { timeoutMs: 10 });
 				expect(() => breaker.guard()).toThrow();
 				await vi.advanceTimersByTimeAsync(10);
 				expect(await out).toEqual(['local']);
+				expect(servePeer).toHaveBeenCalledOnce();
 				const release = breaker.guard();
 				subscribe.resolve(1);
 				await vi.advanceTimersByTimeAsync(0);
-				expect(publish).not.toHaveBeenCalled();
+				expect(servePeer).toHaveBeenCalledOnce();
 				release();
 			} finally { breaker.destroy(); }
 		});

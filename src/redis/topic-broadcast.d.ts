@@ -79,7 +79,10 @@ export interface TopicBroadcast {
 	 * Resolves as soon as every live instance has answered, or at `timeoutMs`,
 	 * whichever comes first; a non-answering subscriber/instance simply does
 	 * not contribute (partial-success). The budget includes discovery and
-	 * local replies. A `timeoutMs` above 2147483647 ms is rejected.
+	 * local replies. If the reply subscription is still starting at the
+	 * deadline, the coordinator still publishes the request and finishes
+	 * without waiting for more replies. A `timeoutMs` above 2147483647 ms
+	 * is rejected.
 	 * Rejects with RangeError for an oversized request, or Error for an invalid
 	 * topic or event, before serving local subscribers or publishing to Redis.
 	 */

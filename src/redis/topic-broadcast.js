@@ -199,8 +199,6 @@ export function createTopicBroadcast(client, options = {}) {
 	let handler = null;
 	/** @type {any} */
 	let subscriber = null;
-	/** @type {Promise<any> | null} */
-	let subscriberReady = null;
 	let listening = false;
 	// One report per failure streak: every broadcast retries a failed subscribe.
 	let subscribeFailing = false;
@@ -214,11 +212,11 @@ export function createTopicBroadcast(client, options = {}) {
 	 * @type {Map<string, { collect: (from: string, replies: any[]) => void, finish: () => void }>}
 	 */
 	const pending = new Map();
-	/** @type {Set<() => void>} parked publish admissions waiting on subscriberReady */
+	/** @type {Set<() => void>} requests waiting for their reply subscription */
 	const waitingPublishes = new Set();
 
 	let envelopeOversized = false;
-	function publish(msg, deadline = Infinity, encodeRequest = null) {
+	function publish(msg, deadline = Infinity, encodeRequest = null, discover = null) {
 		if (destroyed) return;
 		if (!validator.acceptRaw(msg)) {
 			if (!envelopeOversized) {
@@ -233,33 +231,27 @@ export function createTopicBroadcast(client, options = {}) {
 		let release;
 		try { release = guardBreaker(b); } catch { return; }
 		let settled = false;
-		const cancel = () => {
+		const send = () => {
 			if (settled) return;
 			settled = true;
-			waitingPublishes.delete(cancel);
-			release();
-		};
-		const send = () => {
-			waitingPublishes.delete(cancel);
+			waitingPublishes.delete(send);
+			if (destroyed || (b && !admittedBreaker(b, release))) { release(); return; }
 			const left = deadline - monotonicNow();
-			if (destroyed || settled || left <= 0) { cancel(); return; }
-			settled = true;
 			try {
-				redis.publish(channel, encodeRequest ? encodeRequest(left) : msg).then(
-					() => admittedBreaker(b, release)?.success(),
-					err => admittedBreaker(b, release)?.failure(err)
+				const ack = redis.publish(channel, encodeRequest ? encodeRequest(left) : msg).then(
+					() => { admittedBreaker(b, release)?.success(); return true; },
+					err => { admittedBreaker(b, release)?.failure(err); return false; }
 				);
+				if (left > 0) discover?.(ack);
 			} catch (err) {
 				admittedBreaker(b, release)?.failure(err);
 			}
 		};
-		if (subscriberReady) {
-			waitingPublishes.add(cancel);
-			subscriberReady.then(send, () => cancel());
-			return cancel;
-		} else {
-			send();
-		}
+		// One removable entry per parked publish. A stalled subscription
+		// must not retain every expired request via promise callbacks.
+		if (subscriber && !listening) waitingPublishes.add(send);
+		else send();
+		return send;
 	}
 
 	/** Stamp this instance's presence and evict instances stale beyond the TTL. */
@@ -281,19 +273,19 @@ export function createTopicBroadcast(client, options = {}) {
 
 	/**
 	 * Read the live instance ids (those stamped within the TTL window). On a
-	 * Redis error returns `[]`, so the origin allows a short discovery window.
-	 * @returns {Promise<string[]>}
+	 * failed lookup the number of peers remains unknown.
+	 * @returns {Promise<string[] | null>}
 	 */
 	async function liveInstances() {
 		let admission;
-		try { admission = guardBreaker(b); } catch { return []; }
+		try { admission = guardBreaker(b); } catch { return null; }
 		try {
 			const members = await evalCached(redis, READ_PRESENCE, 1, presenceKey, presenceTtlMs);
 			admittedBreaker(b, admission)?.success();
-			return Array.isArray(members) ? members : [];
+			return Array.isArray(members) ? members : null;
 		} catch (err) {
 			admittedBreaker(b, admission)?.failure(err);
-			return [];
+			return null;
 		}
 	}
 
@@ -312,15 +304,19 @@ export function createTopicBroadcast(client, options = {}) {
 			if (parsed.k === KIND_REQUEST) handleInboundRequest(parsed);
 			else if (parsed.k === KIND_REPLY) handleInboundReply(parsed);
 		});
-		subscriberReady = sub.subscribe(channel).then(() => {
+		sub.subscribe(channel).then(() => {
 			if (destroyed || subscriber !== sub) return;
 			subscribeFailing = false;
 			listening = true;
+			for (const send of waitingPublishes) send();
 			if (heartbeatTimer) void refreshPresence();
 		}, (err) => {
 			// Failed subscribe: tear down so the next broadcast re-subscribes fresh.
 			try { sub.quit().catch(() => sub.disconnect()); } catch { /* already gone */ }
-			if (subscriber === sub) { subscriber = null; subscriberReady = null; }
+			if (subscriber === sub) {
+				subscriber = null;
+				for (const send of waitingPublishes) send();
+			}
 			if (typeof options.onError === 'function') { try { options.onError(withoutCommandData(err)); } catch { /* host handler */ } }
 			if (!subscribeFailing) {
 				subscribeFailing = true;
@@ -430,7 +426,7 @@ export function createTopicBroadcast(client, options = {}) {
 			let localReplies = null;
 			let peerResult = overflow ? 'overflow' : null;
 			let finished = false;
-			let resolveDone, grace, cancelPublish;
+			let resolveDone, grace, send;
 			const done = new Promise((resolve) => { resolveDone = resolve; });
 			const timer = setTimer(() => finish('timeout'), timeoutMs);
 			if (timer.unref) timer.unref();
@@ -440,8 +436,11 @@ export function createTopicBroadcast(client, options = {}) {
 				finished = true;
 				clearTimer(timer);
 				if (grace) clearTimer(grace);
-				cancelPublish?.();
 				if (!overflow) pending.delete(ref);
+				// The deadline bounds reply collection. A slow SUBSCRIBE must
+				// not suppress delivery, including live.notify's one-way request.
+				// The same send runs at most once, even if SUBSCRIBE resolves later.
+				send?.();
 				mBroadcasts?.inc({ result: overflow ? 'overflow' : result });
 				resolveDone((localReplies || []).concat(collected));
 			}
@@ -453,10 +452,10 @@ export function createTopicBroadcast(client, options = {}) {
 
 			function collect(from, replies) {
 				if (peerResult || received.has(from)) return;
-				if (monotonicNow() >= deadline) return finish('timeout');
 				received.add(from);
 				for (const item of replies) collected.push(item);
 				mReplies?.inc();
+				if (monotonicNow() >= deadline) return finish('timeout');
 				if (remaining?.delete(from) && !remaining.size) peersDone('complete');
 			}
 
@@ -467,22 +466,27 @@ export function createTopicBroadcast(client, options = {}) {
 				return serve?.(topic, event, data, { timeoutMs: subscriberBudget(left) });
 			}).catch(() => []).then(replies => {
 				if (finished) return;
-				if (monotonicNow() >= deadline) return finish('timeout');
+				// An event-loop stall may have delayed the timeout callback.
+				// Keep the socket results already in hand when we finish.
 				localReplies = Array.isArray(replies) ? replies : [];
+				if (monotonicNow() >= deadline) return finish('timeout');
 				if (peerResult) finish(peerResult);
 			});
 			if (overflow) return done;
 
 			pending.set(ref, { collect, finish: () => finish('complete') });
-			cancelPublish = publish(encodedRequest, deadline, encodeRequest);
-			// Discover alongside send(). A peer may have started listening
-			// while this instance was waiting for its own SUBSCRIBE.
-			Promise.resolve(subscriberReady).then(() => {
-				if (finished || monotonicNow() >= deadline) return [];
-				return liveInstances();
-			}).then(live => {
+			send = publish(encodedRequest, deadline, encodeRequest, discover);
+			if (!send) peersDone('complete'); // Breaker refused the request.
+			// Discover alongside the send. If PUBLISH took the only probe,
+			// retry discovery once it closes the breaker. Until a read succeeds
+			// keep collecting through the deadline, even after the 50 ms grace.
+			async function discover(ack) {
 				if (finished) return;
-				if (monotonicNow() >= deadline) return finish('timeout');
+				let live = await liveInstances();
+				if (live === null && await ack && !finished && monotonicNow() < deadline) {
+					live = await liveInstances();
+				}
+				if (live === null || finished || monotonicNow() >= deadline) return;
 				remaining = new Set(live.filter(id => id !== instanceId));
 				if (remaining.size) {
 					for (const id of received) remaining.delete(id);
@@ -492,7 +496,7 @@ export function createTopicBroadcast(client, options = {}) {
 					grace = setTimer(() => peersDone('timeout'), NO_KNOWN_PEER_GRACE_MS);
 					grace.unref?.();
 				}
-			});
+			}
 			return done;
 		},
 
@@ -502,7 +506,7 @@ export function createTopicBroadcast(client, options = {}) {
 			destroyed = true;
 			let finishDestroy;
 			destroyPromise = new Promise((resolve) => { finishDestroy = resolve; });
-			for (const cancel of [...waitingPublishes]) cancel();
+			for (const send of waitingPublishes) send(); // Releases admission without sending.
 			for (const slot of pending.values()) slot.finish();
 			pending.clear();
 			if (heartbeatTimer) {
@@ -516,7 +520,6 @@ export function createTopicBroadcast(client, options = {}) {
 					if (subscriber) {
 						const s = subscriber;
 						subscriber = null;
-						subscriberReady = null;
 						try { await s.quit().catch(() => s.disconnect()); } catch { /* already gone */ }
 					}
 				} finally {
