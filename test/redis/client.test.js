@@ -4,7 +4,8 @@ import { describe, it, expect, vi } from 'vitest';
 // Instead, test the factory logic by mocking ioredis.
 
 vi.mock('ioredis', () => {
-	const MockRedis = vi.fn(function () {
+	const MockRedis = vi.fn(function (_url, opts) {
+		this.options = opts || {};
 		this.listeners = {};
 		this.status = 'ready';
 		this.duplicate = vi.fn(() => new MockRedis());
@@ -152,5 +153,37 @@ describe('createRedisClient duplicate bound', () => {
 		} finally {
 			warn.mockRestore();
 		}
+	});
+});
+
+describe('createRedisClient reconnectOnError', () => {
+	it('defaults to reconnecting without replay on READONLY errors only', () => {
+		const client = createRedisClient({ autoShutdown: false });
+		const reconnect = client.redis.options.reconnectOnError;
+		expect(typeof reconnect).toBe('function');
+
+		expect(reconnect(new Error("READONLY You can't write against a read only replica."))).toBe(1);
+		expect(reconnect(new Error('READONLY'))).toBe(1);
+		expect(reconnect(new Error('READONLY: replica'))).toBe(1);
+
+		expect(reconnect(new Error('CLUSTERDOWN Hash slot not served'))).toBe(false);
+		expect(reconnect(new Error('ERR unknown command'))).toBe(false);
+		expect(reconnect(new Error('ERR READONLY replica'))).toBe(false);
+		expect(reconnect(new Error('READONLYX replica'))).toBe(false);
+		expect(reconnect(new Error(''))).toBe(false);
+		expect(reconnect(null)).toBe(false);
+		expect(reconnect(undefined)).toBe(false);
+		expect(reconnect({})).toBe(false);
+		expect(reconnect({ message: 123 })).toBe(false);
+		expect(reconnect({ message: null })).toBe(false);
+	});
+
+	it('preserves caller-supplied reconnectOnError', () => {
+		const custom = vi.fn(() => 2);
+		const withCustom = createRedisClient({ autoShutdown: false, options: { reconnectOnError: custom } });
+		expect(withCustom.redis.options.reconnectOnError).toBe(custom);
+
+		const disabled = createRedisClient({ autoShutdown: false, options: { reconnectOnError: null } });
+		expect(disabled.redis.options.reconnectOnError).toBeNull();
 	});
 });

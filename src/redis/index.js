@@ -22,7 +22,7 @@ import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connect
  * @property {string} [url='redis://localhost:6379'] - Redis connection URL
  * @property {string} [keyPrefix=''] - Prefix for all keys written by extensions
  * @property {boolean} [autoShutdown=true] - Listen for `sveltekit:shutdown` and disconnect
- * @property {import('ioredis').RedisOptions} [options] - Override ioredis defaults: one retry, 5s command/connect/socket deadlines, no automatic replay of unanswered commands, bounded startup buffering and no offline buffering after first ready
+ * @property {import('ioredis').RedisOptions} [options] - Override ioredis defaults: one retry, 5s command/connect/socket deadlines, no automatic replay of unanswered commands, reconnect without replay on READONLY errors, bounded startup buffering and no offline buffering after first ready
  */
 
 /**
@@ -33,6 +33,19 @@ import { guardRedisConnection, reportRedisErrors } from '../shared/redis-connect
  * @property {(overrides?: import('ioredis').RedisOptions) => import('ioredis').Redis} duplicate - Create a new connection with the same config (for subscribers)
  * @property {() => Promise<void>} quit - Gracefully disconnect and remove the `sveltekit:shutdown` listener
  */
+
+const READONLY_ERROR = /^READONLY\b/;
+
+/**
+ * Reconnect without replaying the failing command when a demoted primary
+ * answers READONLY after failover.
+ *
+ * @param {Error} err
+ * @returns {boolean | 1 | 2}
+ */
+function reconnectOnReadonly(err) {
+	return typeof err?.message === 'string' && READONLY_ERROR.test(err.message) ? 1 : false;
+}
 
 const validateOptions = defineOptions({
 	factory: 'createRedisClient',
@@ -78,6 +91,7 @@ export function createRedisClient(options = {}) {
 		socketTimeout: 5000,
 		enableReadyCheck: true,
 		lazyConnect: false,
+		reconnectOnError: reconnectOnReadonly,
 		...(options.options || {})
 	};
 

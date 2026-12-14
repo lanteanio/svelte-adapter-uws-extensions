@@ -175,4 +175,39 @@ describe('replicated writer admission across cluster owners', () => {
 		expect(duplicatedOptions.retryDelayOnClusterDown).toBe(0);
 		expect(duplicatedOptions.redisOptions.autoResendUnfulfilledCommands).toBe(false);
 	});
+
+	it('wraps inherited reconnectOnError without replaying commands on standalone duplicates', async () => {
+		let receivedOptions;
+		const owned = Object.assign(new EventEmitter(), {
+			status: 'ready',
+			disconnect() {},
+			pipeline() {
+				return {
+					eval() {},
+					evalsha() {},
+					wait() {},
+					async exec() { return [[null, 1], [null, 1]]; }
+				};
+			}
+		});
+		const inheritedReconnect = (err) => {
+			if (typeof err?.message === 'string' && /^READONLY\b/.test(err.message)) return 1;
+			if (typeof err?.message === 'string' && /^CUSTOM_REPLAY\b/.test(err.message)) return 2;
+			return false;
+		};
+		const client = {
+			redis: { status: 'ready', options: { reconnectOnError: inheritedReconnect } },
+			duplicate(opts) {
+				receivedOptions = opts;
+				return owned;
+			}
+		};
+		const writer = createReplicatedWriter(client, { minReplicas: 1, timeoutMs: 100 });
+		expect((await writer.run(undefined, 'return 1', ['k'], [], () => true)).reply).toBe(1);
+		expect(typeof receivedOptions.reconnectOnError).toBe('function');
+		expect(receivedOptions.reconnectOnError(new Error("READONLY You can't write against a read only replica."))).toBe(1);
+		expect(receivedOptions.reconnectOnError(new Error('CUSTOM_REPLAY retry'))).toBe(1);
+		expect(receivedOptions.reconnectOnError(new Error('CLUSTERDOWN Hash slot not served'))).toBe(false);
+		writer.destroy();
+	});
 });

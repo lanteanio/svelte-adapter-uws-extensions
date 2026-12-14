@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,5 +90,30 @@ describe('check-types', () => {
 			}
 		);
 		expect(status).toBe(0);
+	});
+
+	it('maps #adapter imports without fallback arrays and keeps @types/pg as a caret range', () => {
+		const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+		const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+
+		for (const [key, expectedTypes] of [
+			['#adapter', './src/adapter-types/index.d.ts'],
+			['#adapter/*', './src/adapter-types/*.d.ts']
+		]) {
+			const entry = pkg.imports[key];
+			expect(Array.isArray(entry.types)).toBe(false);
+			expect(entry.types).toBe(expectedTypes);
+			expect(Object.hasOwn(entry, 'default')).toBe(false);
+			const keys = Object.keys(entry);
+			const typesIndex = keys.indexOf('types');
+			for (const condition of ['svelte-adapter-bunserve', 'svelte-adapter-uws', 'svelte-adapter-ws']) {
+				expect(keys.indexOf(condition)).toBeGreaterThanOrEqual(0);
+				expect(keys.indexOf(condition)).toBeLessThan(typesIndex);
+			}
+		}
+
+		expect(pkg.dependencies['@types/pg']).toMatch(/^\^8\.\d+\.\d+$/);
+		expect(lock.packages[''].dependencies['@types/pg']).toBe(pkg.dependencies['@types/pg']);
+		expect(lock.packages['node_modules/@types/pg'].version).toMatch(/^8\.\d+\.\d+$/);
 	});
 });
