@@ -376,7 +376,7 @@ describe('operational event emission', () => {
 
 	it('sanitizes connection URLs, auth tokens, and JWTs in diagnosticError before capping at 512 chars', () => {
 		const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.secretSigPart987654';
-		const head = 'a'.repeat(495) + ' postgres://svc:';
+		const head = 'a'.repeat(475) + ' postgres://svc:';
 		const capped = diagnosticError(new Error(head + 'secretpass@db.internal:5432/main'));
 		expect(capped.message).toHaveLength(512);
 		expect(capped.message).not.toContain('secretpass');

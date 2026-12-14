@@ -623,7 +623,9 @@ export function createShardedBus(client, options = {}) {
 			// lane, and then each message goes out on its own. So does a batch of
 			// one: `publishBatched` counts against this instance's own egress
 			// limits, `deliverReceived` does not.
-			if (receiving.batch && (local.length > 1 || receiving.receive !== 'deliverReceived')) {
+			if (receiving.receiveBatch && (local.length > 1 || receiving.receive !== 'deliverReceived')) {
+				platform.deliverReceivedBatch(local, parsed.compress === true ? { compress: true } : undefined);
+			} else if (receiving.batch && (local.length > 1 || receiving.receive !== 'deliverReceived')) {
 				platform.publishBatched(local, parsed.compress === true ? { compress: true } : undefined);
 			} else {
 				for (let i = 0; i < local.length; i++) {
@@ -2784,6 +2786,8 @@ export function createShardedBus(client, options = {}) {
 				get processId() { return platform.processId; },
 				deliverReceived: receiving.receive === 'deliverReceived' && typeof platform.deliverReceived === 'function'
 					? (...args) => platform.deliverReceived(...args) : undefined,
+				deliverReceivedBatch: receiving.receiveBatch && typeof platform.deliverReceivedBatch === 'function'
+					? (...args) => platform.deliverReceivedBatch(...args) : undefined,
 				publish(topic, event, data, opts) {
 					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);

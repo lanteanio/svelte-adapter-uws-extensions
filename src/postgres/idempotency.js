@@ -325,6 +325,17 @@ export function createIdempotencyStore(client, options = {}) {
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
 			const tenantId = meta && meta.tenant != null ? String(meta.tenant) : null;
 
+			const existingFlight = inFlightZeroTtl.get(idempotencyKey);
+			if (existingFlight) {
+				const settled = await existingFlight.promise;
+				if (settled.committed) {
+					mHits?.inc();
+					return { acquired: false, result: settled.value };
+				}
+				mPending?.inc();
+				return { acquired: false, pending: true };
+			}
+
 			const outcome = await withBreaker(b, async () => {
 				await ensureTable();
 				// Retry once if a row was deleted between the conflict and the read.

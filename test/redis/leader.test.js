@@ -735,13 +735,17 @@ describe('redis leader', () => {
 
 		it('recovers without self-lockout when renewal fails past reclaimUntil while our own key is still live', async () => {
 			vi.useFakeTimers();
-			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+			let mono = 1000;
+			setRuntimeEnv({ clock: { monotonic: () => mono } });
 			const l = track(createLeader(client, { key: 'past-reclaim', leaseMs: 300, renewMs: 100, onError() {} }));
 			await vi.advanceTimersByTimeAsync(0);
 			expect(l.isLeader()).toBe(true);
 
 			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('transient outage'));
-			await vi.advanceTimersByTimeAsync(500);
+			// Advance the local monotonic clock past reclaimUntil while the Redis key's
+			// server TTL (300 ms) is still live.
+			mono += 500;
+			await vi.advanceTimersByTimeAsync(100);
 			expect(l.isLeader()).toBe(false);
 			expect(await client.redis.get('app:past-reclaim')).toBe(l.instanceId);
 

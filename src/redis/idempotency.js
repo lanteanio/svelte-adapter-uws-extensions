@@ -240,6 +240,17 @@ export function createIdempotencyStore(client, options = {}) {
 			const forgetTenant = meta && meta.tenant != null ? String(meta.tenant) : null;
 			if (forgetUser !== null) validateForgetIdentity(forgetTenant, forgetUser);
 
+			const existingFlight = inFlightZeroTtl.get(userKey);
+			if (existingFlight) {
+				const settled = await existingFlight.promise;
+				if (settled.committed) {
+					mHits?.inc();
+					return { acquired: false, result: settled.value };
+				}
+				mPending?.inc();
+				return { acquired: false, pending: true };
+			}
+
 			// A distinct token per acquire. The pending slot stores this token so
 			// commit/abort can compare-and-set/delete against it: an owner whose
 			// acquireTtl expired and whose slot a successor re-acquired holds a

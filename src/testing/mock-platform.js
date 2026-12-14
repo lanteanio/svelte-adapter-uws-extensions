@@ -8,6 +8,7 @@ const { trackedSubscribe, trackedUnsubscribe } = await adapterModule('subscripti
 import { WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { assertEnvelopeName, isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { collapseByCoalesceKey } from '../shared/_coalesce-batch.js';
+import { createMetrics } from '../prometheus/index.js';
 
 /** Re-exported from the adapter. A member added there fails the parity test until the mock and both bus wraps provide it. */
 export const PLATFORM_KEYS = PLATFORM_MEMBERS;
@@ -143,6 +144,7 @@ export function mockPlatform({ sockets } = {}) {
 	const topicSeqs = new Map();
 	const connected = new Set(sockets);
 	let strictWireSubscribe = false;
+	let customMetrics = false;
 	// Each wire call forwards its verified value with a fresh options object.
 	// A spy may make other calls before forwarding the original arguments.
 	const serializedValues = new WeakMap();
@@ -222,12 +224,13 @@ export function mockPlatform({ sockets } = {}) {
 		checkSubscribeDenial: null,
 		wireSubscribeAuthorized: false,
 		assertions: new Map(),
-		metrics: null,
+		metrics: createMetrics(),
 		setMetrics(registry) {
 			if (typeof registry?.counter !== 'function' || typeof registry?.gauge !== 'function') {
 				throw new TypeError('setMetrics requires a metrics registry with counter() and gauge() methods');
 			}
-			if (p.metrics !== null && p.metrics !== registry) throw new Error('Metrics registry is already configured');
+			if (customMetrics && p.metrics !== registry) throw new Error('Metrics registry is already configured');
+			customMetrics = true;
 			p.metrics = registry;
 		},
 		connections: 0,
@@ -446,6 +449,44 @@ export function mockPlatform({ sockets } = {}) {
 			assertJsonData(data);
 			p.published.push({ topic, event, data, options });
 			return p.subscribers(topic) > 0;
+		},
+		deliverReceivedBatch(messages, options) {
+			if (!Array.isArray(messages) || messages.length === 0) return;
+			for (let i = 0; i < messages.length; i++) {
+				const m = messages[i];
+				if (m == null || typeof m !== 'object' || typeof m.topic !== 'string' || typeof m.event !== 'string') {
+					throw new TypeError('Topic/event names must be strings.');
+				}
+			}
+			const retained = collapseByCoalesceKey(messages);
+			if (retained.length === 0) return;
+			for (let i = 0; i < retained.length; i++) {
+				const m = retained[i];
+				const o = m.options;
+				const seq = o?.seq;
+				const epoch = o?.epoch;
+				if (epoch != null && (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff)) {
+					throw new TypeError(`publish epoch must be an unsigned 32-bit integer (0..4294967295), or null/absent; received ${typeof epoch === 'string' ? JSON.stringify(epoch) : String(epoch)}`);
+				}
+				if (seq != null && seq !== false && typeof seq !== 'number' && typeof seq !== 'bigint') {
+					throw new TypeError("deliverReceived seq must be an explicit positive integer number or bigint (an external authority's value), " +
+						'or false/null/absent for no seq; deliverReceived never draws the in-memory counter');
+				}
+				if (seq != null) publishSequence(seq);
+				assertEnvelopeNames(m.topic, m.event);
+				assertJsonData(m.data);
+			}
+			p.publishedBatches.push({ messages, options });
+			for (let i = 0; i < retained.length; i++) {
+				const m = retained[i];
+				p.published.push({
+					topic: m.topic,
+					event: m.event,
+					data: m.data,
+					options: m.options,
+					batched: true
+				});
+			}
 		},
 		publish(topic, event, data, options) {
 			const report = commitHook(options, 'publish');

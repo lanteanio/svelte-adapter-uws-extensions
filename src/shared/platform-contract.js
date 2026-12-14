@@ -47,6 +47,7 @@ export function resolvePlatformContract(input, label, required = []) {
 	return {
 		commitReceipts: /^svelte-adapter-(?:uws|ws|bunserve)(?:\/testing)?$/.test(contract.adapter),
 		receive: hasWorkerFunction('deliverReceived') ? 'deliverReceived' : 'publish',
+		receiveBatch: hasWorkerFunction('deliverReceivedBatch'),
 		publishWire: hasWorkerFunction('publishWire'),
 		batch: hasWorkerFunction('publishBatched'),
 		coalesced: hasWorkerFunction('forEachSubscriber') && hasWorkerFunction('sendCoalesced'),

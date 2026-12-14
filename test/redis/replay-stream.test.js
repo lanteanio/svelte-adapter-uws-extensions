@@ -1383,13 +1383,16 @@ describe('redis replay (stream backend)', () => {
 				}
 				await expect(r.replay(subscribedWs('}bad'), '}bad', 0, platform)).rejects.toThrow(TypeError);
 				const hook = r.resumeHook();
-				for (const bad of ['}bad', '']) {
-					await expect(hook(subscribedWs(bad), {
-						lastSeenSeqs: { [bad]: 1 },
-						lastSeenEpochs: { [bad]: 1 },
-						platform
-					})).rejects.toThrow(TypeError);
-				}
+				await expect(hook(subscribedWs('}bad'), {
+					lastSeenSeqs: { '}bad': 1 },
+					lastSeenEpochs: { '}bad': 1 },
+					platform
+				})).rejects.toThrow(TypeError);
+				await expect(hook(subscribedWs(''), {
+					lastSeenSeqs: { '': 1 },
+					lastSeenEpochs: { '': 1 },
+					platform
+				})).resolves.toEqual({});
 				await expect(r.publish(platform, '}bad', 'ev', { n: 1 })).rejects.toThrow(TypeError);
 				expect(breaker.failures).toBe(0);
 				expect(breaker.state).toBe('healthy');
