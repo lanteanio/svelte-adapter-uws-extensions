@@ -544,7 +544,10 @@ export function createTopicBroadcast(client, options = {}) {
 					live = await liveInstances();
 				}
 				if (finished || monotonicNow() >= deadline) return;
-				live ??= recallPeers(timeoutMs);
+				// Compare against the peer reply budget rather than the outer
+				// timeout so normal PUBLISH round-trip latency does not defeat
+				// the fallback on subsequent calls with the same timeoutMs.
+				live ??= recallPeers(subscriberBudget(timeoutMs));
 				if (live === null) { peersUnknown = true; return; }
 				remaining = new Set(live.filter(id => id !== instanceId));
 				if (remaining.size) {

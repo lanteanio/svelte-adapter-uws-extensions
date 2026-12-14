@@ -58,26 +58,29 @@ it.runIf(hashFieldTtl)('discovers and erases presence rows through both prefixes
 
 it.runIf(hashFieldTtl)('keeps only an expiring receipt through which another worker retries a failed leave', async () => {
 	const options = isClusterBackend() ? { keyPrefix: driver, scaleReads: 'slave' } : { keyPrefix: driver };
+	// Dedicated client so evalCached has not already defined the erasure script
+	// on it from an earlier test in this file.
+	const issuer = createBackendClient({ keyPrefix: app, options: { keyPrefix: driver } });
 	const worker = createBackendClient({ keyPrefix: app, options });
-	const original = createPresence(client), retry = createPresence(worker);
-	const pending = client.key('presence:pending:{withdraw}'), roster = client.key('presence:topic:{withdraw}');
+	const original = createPresence(issuer), retry = createPresence(worker);
+	const pending = issuer.key('presence:pending:{withdraw}'), roster = issuer.key('presence:topic:{withdraw}');
 	// Refuse the announcement the way an ACL does, where only that command of
 	// the erasure script answers with an error.
-	const define = client.redis.defineCommand.bind(client.redis);
-	const refused = vi.spyOn(client.redis, 'defineCommand').mockImplementation((name, { lua }) =>
+	const define = issuer.redis.defineCommand.bind(issuer.redis);
+	const refused = vi.spyOn(issuer.redis, 'defineCommand').mockImplementation((name, { lua }) =>
 		define(name, { lua: lua.replace("try('PUBLISH'", "try('REFUSED'") }));
 	const heard = [];
-	const listener = client.duplicate();
+	const listener = issuer.duplicate();
 	listener.on('message', (_, raw) => heard.push(JSON.parse(raw)));
 	try {
-		await listener.subscribe(client.key('presence:events:withdraw'));
-		await client.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
+		await listener.subscribe(issuer.key('presence:events:withdraw'));
+		await issuer.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
 		await expect(original.purgeUser(null, 'survivor')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
-		expect(await client.redis.hget(roster, 'survivor')).toBeNull();
-		const fields = await client.redis.hgetall(pending);
+		expect(await issuer.redis.hget(roster, 'survivor')).toBeNull();
+		const fields = await issuer.redis.hgetall(pending);
 		expect(Object.keys(fields)).toHaveLength(1);
 		expect(JSON.stringify(fields)).not.toContain('survivor');
-		const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, Object.keys(fields)[0]);
+		const [ttl] = await issuer.redis.hpttl(pending, 'FIELDS', 1, Object.keys(fields)[0]);
 		expect(ttl).toBeGreaterThan(0);
 		expect(heard).toEqual([]);
 		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
@@ -85,13 +88,13 @@ it.runIf(hashFieldTtl)('keeps only an expiring receipt through which another wor
 			event: 'leave', payload: { key: 'survivor', data: null, erased: Number(Object.values(fields)[0]) }
 		})]);
 		// The receipt outlives the announcement, for workers that missed it.
-		expect(await client.redis.hgetall(pending)).toEqual(fields);
+		expect(await issuer.redis.hgetall(pending)).toEqual(fields);
 	} finally {
 		refused.mockRestore();
 		await listener.quit();
 		original.destroy();
 		retry.destroy();
-		await worker.quit();
+		await Promise.all([issuer.quit(), worker.quit()]);
 	}
 });
 

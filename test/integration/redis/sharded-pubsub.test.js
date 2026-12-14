@@ -361,15 +361,16 @@ describeIntegration('redis sharded pubsub bus (integration)', () => {
 			busA.wrap(platformA).publishBatched([
 				{ topic: 'chat:room1', event: 'msg', data: { kind: 'chat-1' } },
 				{ topic: 'chat:room1', event: 'msg', data: { kind: 'chat-2' } },
-				{ topic: 'audit:org1', event: 'created', data: { kind: 'audit-1' } }
+				{ topic: 'audit:org1', event: 'created', data: { kind: 'audit-1' } },
+				{ topic: 'audit:org1', event: 'created', data: { kind: 'audit-2' } }
 			]);
 
 			// Two batched envelopes (one per shard channel) arrive on B.
 			await waitFor(() => platformB.publishedBatches.length === 2);
 			const allLocal = platformB.publishedBatches.flatMap((b) => b.messages);
-			expect(allLocal).toHaveLength(3);
+			expect(allLocal).toHaveLength(4);
 			const kinds = new Set(allLocal.map((m) => m.data.kind));
-			expect(kinds).toEqual(new Set(['chat-1', 'chat-2', 'audit-1']));
+			expect(kinds).toEqual(new Set(['chat-1', 'chat-2', 'audit-1', 'audit-2']));
 		});
 
 		it('echo suppression: emitter is not double-delivered for batched envelopes', async () => {

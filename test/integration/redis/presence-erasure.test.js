@@ -4,7 +4,7 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
-import { scanKeys } from '../../../src/shared/cluster.js';
+import { scanKeys } from '../../../src/shared/redis-scan.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
 import { announcesErasure, clientRoster, parkFrame } from '../../helpers/park-frame.js';
@@ -168,6 +168,7 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		const a = worker({ grace: 300 }), b = worker();
 		const alice = await a.join('alice');
 		await b.join('bob');
+		await expect.poll(() => 'alice' in b.roster()).toBe(true);
 		const pipeline = a.client.redis.pipeline;
 		a.client.redis.pipeline = () => {
 			a.client.redis.pipeline = pipeline;
@@ -185,6 +186,7 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		const a = worker({ breaker, grace: 300 }), b = worker();
 		const alice = await a.join('alice');
 		await b.join('bob');
+		await expect.poll(() => 'alice' in b.roster()).toBe(true);
 		breaker.failure(new Error('redis down'));
 		await a.tracker.hooks.close(alice, { platform: a.platform, code: 1006 });
 		breaker.reset();

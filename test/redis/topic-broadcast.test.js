@@ -317,6 +317,27 @@ describe('redis topic-broadcast coordinator', () => {
 				expect(waited).toBeGreaterThanOrEqual(1000);
 			});
 
+			it('recalls known peers on subsequent same-timeout calls despite normal publish RTT', async () => {
+				const origin = make(), peer = make();
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				const origPublish = client.redis.publish.bind(client.redis);
+				vi.spyOn(client.redis, 'publish').mockImplementation(async (ch, msg) => {
+					await new Promise(resolve => setTimeout(resolve, 5));
+					return origPublish(ch, msg);
+				});
+				const [first, waited] = await timed(origin, 1000);
+				expect(first).toEqual(['local', 'peer']);
+				expect(waited).toBeGreaterThanOrEqual(1000);
+				const [second, took] = await timed(origin, 1000);
+				expect(second).toEqual(['local', 'peer']);
+				expect(took).toBeLessThan(300);
+			});
+
 			it('does not downgrade knownFor when a shorter fallback finishes after a successful presence read', async () => {
 				// Use a fresh client so we can toggle presence read failures deterministically.
 				const freshClient = mockRedisClient('downgrade:');
