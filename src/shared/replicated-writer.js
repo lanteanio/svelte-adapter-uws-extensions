@@ -29,6 +29,7 @@ import { emitRegisteredFailure } from './diagnostic.js';
 import { keepClientCommandDataOutOfErrors, keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { ReplicationTimeoutError } from './replay-helpers.js';
 import { closeConnection } from './redis-subscriber.js';
+import { followQueued } from './script-write.js';
 
 /** A redirect or a transient Cluster state: the script did not run. */
 const REDIRECT = /^(MOVED|ASK|TRYAGAIN|CLUSTERDOWN)\b/;
@@ -111,6 +112,7 @@ function commandDeadline(err) {
  * @property {Array<string | number>} args
  * @property {boolean} body - Send the script text (EVAL) rather than its digest.
  * @property {number} attempts - Sends that came back redirected.
+ * @property {import('./script-write.js').ScriptWrite | undefined} follow
  * @property {string | null} ask - The node an ASK redirect named, for the next send.
  * @property {(outcome: { reply: any, ack: number, waitError: any }) => void} resolve
  * @property {(err: any) => void} reject
@@ -428,6 +430,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 				const keys = prefix === '' ? write.keys : write.keys.map((k) => prefix + k);
 				if (write.body) pipe.eval(write.script, keys.length, ...keys, ...write.args);
 				else pipe.evalsha(digest(write.script), keys.length, ...keys, ...write.args);
+				if (write.follow) followQueued(pipe, write.follow);
 			}
 			pipe.wait(minReplicas, timeoutMs);
 			results = await pipe.exec();
@@ -440,6 +443,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			if (onCluster && batch.length > 1 && messageOf(err) === SPLIT_PIPELINE) {
 				for (let i = batch.length - 1; i >= 0; i--) {
 					const write = batch[i];
+					write.follow?.refused();
 					if (++write.attempts < maxAttempts) enqueue(write, true);
 					else write.reject(err);
 				}
@@ -471,11 +475,13 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 			}
 			const message = messageOf(err);
 			if (!write.body && message.startsWith('NOSCRIPT')) {
+				write.follow?.refused();
 				write.body = true;
 				again.push(write);
 				continue;
 			}
 			if (onCluster && REDIRECT.test(message) && ++write.attempts < maxAttempts) {
+				write.follow?.refused();
 				if (message.startsWith('ASK ')) write.ask = message.split(' ')[2] ?? null;
 				else moved = moved ?? err;
 				again.push(write);
@@ -520,9 +526,10 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 		 * @param {string[]} keys - one slot, as a Lua script on a Cluster needs
 		 * @param {Array<string | number>} args
 		 * @param {(reply: any) => boolean} wrote - whether a reply means the script wrote
+		 * @param {import('./script-write.js').ScriptWrite} [follow] - judges a failure of this call
 		 * @returns {Promise<ReplicatedOutcome>}
 		 */
-		async run(b, script, keys, args, wrote) {
+		async run(b, script, keys, args, wrote, follow) {
 			if (destroyed) throw stoppedError();
 			const cancelProbe = guardBreaker(b);
 			const bytes = argumentBytes(keys) + argumentBytes(args);
@@ -547,7 +554,7 @@ export function createReplicatedWriter(client, { minReplicas, timeoutMs, onConne
 					}
 				}
 				outcome = await new Promise((resolve, reject) => {
-					write = { script, keys, args, body: !sent.has(script), attempts: 0, ask: null, owner: null, resolve, reject };
+					write = { script, keys, args, body: !sent.has(script), attempts: 0, ask: null, owner: null, follow, resolve, reject };
 					enqueue(write);
 				});
 			} catch (err) {

@@ -26,7 +26,7 @@ export function rejectedStatement(error) {
 	const code = reply?.code;
 	return typeof reply?.severity === 'string' && reply.severity !== 'FATAL' && reply.severity !== 'PANIC'
 		&& typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)
-		&& !/^(?:08|57P|40003)/.test(code);
+		&& !/^(?:08|57P|40003|XX)/.test(code);
 }
 
 function labelsForOperation(operation) {
@@ -57,8 +57,13 @@ export function stripPreparedName(queryConfig) {
 	if (!queryConfig || typeof queryConfig !== 'object' || typeof queryConfig.submit === 'function' || !('name' in queryConfig)) {
 		return queryConfig;
 	}
-	const { name: _drop, ...rest } = queryConfig;
-	return /** @type {T} */ (rest);
+	const copy = Object.create(Object.getPrototypeOf(queryConfig));
+	for (const key of Object.keys(queryConfig)) {
+		if (key === 'name') continue;
+		Object.defineProperty(copy, key, /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(queryConfig, key)));
+	}
+	if ('name' in copy) Object.defineProperty(copy, 'name', { value: undefined, writable: true, enumerable: false, configurable: true });
+	return /** @type {T} */ (copy);
 }
 
 export function createPoolOperations(pool, maxInFlight, metrics, redactError, preparedStatements = true) {

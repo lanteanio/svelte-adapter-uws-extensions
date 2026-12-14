@@ -64,7 +64,7 @@ export const actions = {
 };
 ```
 
-The buffer publishes the sequence and generation from the same durable write. Keep the `seq` and `epoch` of each numbered live frame together. A topic reset can reuse a sequence under a different generation. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](pubsub.md#multi-worker-adapters)). A frame published without a buffer seq, such as the local fan-out `localFanoutOnStorageFailure` can attempt after a confirmed refusal, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
+The buffer publishes the sequence and generation from the same durable write. Keep the `seq` and `epoch` of each numbered live frame together. A topic reset can reuse a sequence under a different generation. Pass the bus-wrapped platform (`bus.wrap(platform)`) to reach the clients of the other instances; on a multi-worker adapter that is required, because the adapter only accepts an external seq when something other than its own relay fans the frame out (see [Multi-worker adapters](pubsub.md#multi-worker-adapters)). A frame published without a buffer seq, such as the fallback `localFanoutOnStorageFailure` can attempt after a confirmed refusal, carries `seq: false`: a local counter value could move a client's watermark past entries the buffer still holds.
 
 <!-- doc-code: ambient names="db,replay" -->
 ```js

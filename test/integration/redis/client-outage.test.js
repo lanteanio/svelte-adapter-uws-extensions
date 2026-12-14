@@ -211,7 +211,7 @@ it.each(['sortedset', 'stream'])('distinguishes a lost %s reply from a publish d
 		await expect(store.publish(platform, topic, 'msg', 2)).resolves.toMatchObject({
 			outcome: 'degraded', persisted: false, broadcasted: true
 		});
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith(topic, 'msg', 2, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith(topic, 'msg', 2, { seq: false });
 		expect((await reader.read(topic, 0)).events).toHaveLength(2);
 	} finally { store.destroy(); reader.destroy(); await fixture.close(); }
 });

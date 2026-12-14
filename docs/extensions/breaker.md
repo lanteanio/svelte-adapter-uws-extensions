@@ -73,7 +73,7 @@ Fire-and-forget operations (heartbeat refresh, relay flush, cursor broadcast) ar
 
 The replay buffer reports an open circuit as a confirmed storage rejection.
 With `localFanoutOnStorageFailure: true`, the buffer can try one unsequenced
-local delivery itself. Check the [publish outcome](../replay-publish-outcomes.md)
+delivery itself. Check the [publish outcome](../replay-publish-outcomes.md)
 before retrying a write or delivering the event again.
 
 <!-- doc-code: ambient names="data,platform,replay" -->

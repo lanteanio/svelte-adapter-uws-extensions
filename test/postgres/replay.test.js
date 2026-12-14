@@ -3,6 +3,9 @@ import { replayGenerationCases } from '../helpers/replay-generations.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createPubSubBus } from '../../src/redis/pubsub.js';
+import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { createReplay, ReplayStorageError, ReplaySerializationError } from '../../src/postgres/replay.js';
 import { EXTENSIONS_ERROR_IDS } from '../../src/error-registry.js';
 import { registeredRecord } from '../helpers/diagnostic-line.js';
@@ -1093,6 +1096,37 @@ describe('postgres replay', () => {
 		});
 	});
 
+	it.each([
+		['pubsub', createPubSubBus, null],
+		['sharded bus', createShardedBus, bus => bus.follow('chat')]
+	])('reaches the other instances over %s while only PostgreSQL is down', async (_label, makeBus, subscribe) => {
+		const redis = mockRedisClient('replay-outage:');
+		const here = makeBus(redis), there = makeBus(redis);
+		const other = mockPlatform();
+		await here.activate(platform);
+		await there.activate(other);
+		if (subscribe) await subscribe(there);
+		const wrapped = here.wrap(platform);
+		const r = createReplay(client, { localFanoutOnStorageFailure: true, cleanupInterval: 0 });
+		await r.ready();
+		const origQuery = client.query;
+		client.query = async () => { throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); };
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			await expect(r.publish(wrapped, 'chat', 'created', 1)).resolves.toMatchObject({ outcome: 'degraded' });
+			await expect(r.publishBatch(wrapped, [{ topic: 'chat', event: 'created', data: 2 }])).resolves.toBe(true);
+			await vi.waitFor(() => expect(other.published.map(frame => frame.data)).toEqual([1, 2]));
+			expect(platform.published.map(frame => frame.data)).toEqual([1, 2]);
+			for (const frame of other.published) expect(frame.options).toMatchObject({ seq: false, relay: false });
+		} finally {
+			client.query = origQuery;
+			warn.mockRestore();
+			r.destroy();
+			await here.deactivate();
+			await there.deactivate();
+		}
+	});
+
 	describe('serialization failure (caller-input bug)', () => {
 		it('throws ReplaySerializationError when data contains a BigInt', async () => {
 			let caught;
@@ -1285,6 +1319,78 @@ describe('postgres replay', () => {
 				{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: false } }
 			]);
 			expect(await replay.seq('chat')).toBe(0);
+		});
+
+		it.each([undefined, 'ECONNRESET', '08006'])('does not deliver a batch again whose reply was lost (%s)', async code => {
+			const r = createReplay(client, { localFanoutOnStorageFailure: true, cleanupInterval: 0 });
+			const origQuery = client.query.bind(client);
+			const lost = Object.assign(new Error('Connection terminated unexpectedly'), { code });
+			client.query = async (textOrObj, values) => {
+				const result = await origQuery(textOrObj, values);
+				if (textOrObj?.name?.startsWith('replay_publishbatch_')) throw lost;
+				return result;
+			};
+			const burst = [{ topic: 'chat', event: 'created', data: { id: 1 } }, { topic: 'news', event: 'created', data: { id: 2 } }];
+			await expect(r.publishBatch(platform, burst)).rejects.toMatchObject({ code: 'REPLAY_STORAGE_FAILED', op: 'publishBatch', cause: lost });
+			client.query = origQuery;
+			r.destroy();
+			expect(platform.published).toHaveLength(0);
+			expect(platform.publishedBatches).toHaveLength(0);
+			expect([await replay.seq('chat'), await replay.seq('news')]).toEqual([1, 1]);
+		});
+
+		it.each([
+			['read-only', { code: '25006', severity: 'ERROR' }],
+			['missing privilege', { code: '42501', severity: 'ERROR' }],
+			['localized check refusal', { code: '23514', severity: 'FEHLER' }]
+		])('falls back on a confirmed PostgreSQL statement refusal for publishBatch (%s)', async (_label, fields) => {
+			const r = createReplay(client, { localFanoutOnStorageFailure: true, cleanupInterval: 0 });
+			const origQuery = client.query.bind(client);
+			const refusal = Object.assign(new Error('statement refused'), fields);
+			client.query = async (textOrObj, values) => {
+				if (textOrObj?.name?.startsWith('replay_publishbatch_')) {
+					void textOrObj.values;
+					throw refusal;
+				}
+				return origQuery(textOrObj, values);
+			};
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			try {
+				await expect(r.publishBatch(platform, [
+					{ topic: 'chat', event: 'created', data: { id: 1 } }
+				])).resolves.toBe(true);
+			} finally {
+				warn.mockRestore();
+				client.query = origQuery;
+				r.destroy();
+			}
+			expect(platform.publishedBatches).toHaveLength(1);
+			expect(platform.publishedBatches[0].messages).toEqual([
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: false } }
+			]);
+			expect(await replay.seq('chat')).toBe(0);
+		});
+
+		it('does not fall back when PostgreSQL terminates the backend mid-statement', async () => {
+			const r = createReplay(client, { localFanoutOnStorageFailure: true, cleanupInterval: 0 });
+			const origQuery = client.query.bind(client);
+			const terminated = Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01', severity: 'FATAL' });
+			client.query = async (textOrObj, values) => {
+				if (textOrObj?.name?.startsWith('replay_publish')) {
+					void textOrObj.values;
+					throw terminated;
+				}
+				return origQuery(textOrObj, values);
+			};
+			try {
+				await expect(r.publish(platform, 'chat', 'created', 1)).resolves.toMatchObject({ outcome: 'indeterminate', persisted: null, broadcasted: false });
+				await expect(r.publishBatch(platform, [{ topic: 'chat', event: 'created', data: 2 }])).rejects.toMatchObject({ code: 'REPLAY_STORAGE_FAILED', op: 'publishBatch', cause: terminated });
+			} finally {
+				client.query = origQuery;
+				r.destroy();
+			}
+			expect(platform.published).toHaveLength(0);
+			expect(platform.publishedBatches).toHaveLength(0);
 		});
 
 		it('throws ReplayStorageError on storage failure without the fallback', async () => {

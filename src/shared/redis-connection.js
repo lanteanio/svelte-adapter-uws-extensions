@@ -6,7 +6,6 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
-import { unsentCommand } from './eval-cached.js';
 
 // Verify the private completion seam once per connection. If ioredis changes
 // it, keep its native per-command timers instead of risking lost deadlines.
@@ -432,21 +431,7 @@ function boundOfflineQueue(redis, keepOfflineQueue) {
 		if ((!sharedDeadlines || this.status !== 'ready' || !this.stream?.writable) && !classified.has(command)) {
 			classified.add(command);
 			const reject = command.reject;
-			if ((command.name === 'evalsha' || command.name === 'eval') && this.options.autoResendUnfulfilledCommands === false && typeof command.toWritable === 'function') {
-				// A cold or reconnecting socket can refuse an EVAL immediately or
-				// queue it until ready. Once ioredis serializes it, a disconnect
-				// alone cannot tell us whether the server ran it.
-				let sent = false;
-				const write = command.toWritable;
-				command.toWritable = function (...args) {
-					sent = true;
-					return write.apply(this, args);
-				};
-				command.reject = error => {
-					const failure = redisFailure(redis, error);
-					reject.call(command, sent ? failure : unsentCommand(failure));
-				};
-			} else command.reject = error => reject.call(command, redisFailure(redis, error));
+			command.reject = error => reject.call(command, redisFailure(redis, error));
 		}
 		if (prepareDeadline(command) && !sharedDeadlines) command.promise.catch(error => {
 			if (error?.code === 'OPERATION_TIMEOUT' && wasSent(command)) retireConnection(error);

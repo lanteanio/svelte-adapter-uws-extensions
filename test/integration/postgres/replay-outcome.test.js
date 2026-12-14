@@ -45,7 +45,7 @@ it('distinguishes confirmed storage rejection, fallback and partial transport fa
 	await expect(available.publish(platform, 'new', 'reject', 2)).resolves.toMatchObject({
 		outcome: 'degraded', persisted: false, broadcasted: false, error: { code: '23514' }
 	});
-	expect(platform.publish).toHaveBeenCalledExactlyOnceWith('new', 'reject', 2, { seq: false, relay: false });
+	expect(platform.publish).toHaveBeenCalledExactlyOnceWith('new', 'reject', 2, { seq: false });
 	const failure = new Error('transport stopped');
 	platform.publish.mockImplementation(() => { throw failure; });
 	await expect(durable.publish(platform, 'new', 'ok', 2)).resolves.toEqual({
@@ -70,7 +70,7 @@ it('distinguishes local admission refusal from an unacknowledged write in both d
 			await expect(available.publish(platform, 'busy', 'ok', 1)).resolves.toMatchObject({
 				outcome: 'degraded', persisted: false, broadcasted: true, error: { code: 'PG_CAPACITY_EXCEEDED' }
 			});
-			expect(platform.publish).toHaveBeenCalledExactlyOnceWith('busy', 'ok', 1, { seq: false, relay: false });
+			expect(platform.publish).toHaveBeenCalledExactlyOnceWith('busy', 'ok', 1, { seq: false });
 			expect(query).toHaveBeenCalledTimes(1);
 		} finally {
 			query.mockRestore();
@@ -119,7 +119,7 @@ it.each([true, false])('delivers locally when the pool cannot open a connection 
 			outcome: 'degraded', persisted: false, broadcasted: true
 		});
 		expect(drop).toHaveBeenCalledOnce();
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('offline', 'ok', 1, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('offline', 'ok', 1, { seq: false });
 		expect((await durable.read('offline', 0)).events).toEqual([]);
 	} finally { store.destroy(); await db.end(); await new Promise(resolve => offline.close(resolve)); }
 });
@@ -134,7 +134,7 @@ it('delivers locally when a live PostgreSQL server refuses writes in read-only m
 		await expect(store.publish(platform, 'standby', 'ok', 1)).resolves.toMatchObject({
 			outcome: 'degraded', persisted: false, broadcasted: true, error: { code: '25006' }
 		});
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('standby', 'ok', 1, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('standby', 'ok', 1, { seq: false });
 		expect((await durable.read('standby', 0)).events).toEqual([]);
 	} finally { store.destroy(); await db.end(); }
 });
@@ -152,7 +152,7 @@ it('distinguishes a server-cancelled insert from a lost reply', async () => {
 		await expect(store.publish(platform, 'locked', 'ok', 1)).resolves.toMatchObject({
 			outcome: 'degraded', persisted: false, broadcasted: true, error: { cause: { code: '57014' } }
 		});
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('locked', 'ok', 1, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('locked', 'ok', 1, { seq: false });
 		expect((await durable.read('locked', 0)).events).toEqual([]);
 	} finally {
 		await locker.query('ROLLBACK');

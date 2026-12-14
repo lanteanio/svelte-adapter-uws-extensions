@@ -6,7 +6,7 @@ The Redis replay buffer's methods, backed by a Postgres table, with three differ
 
 Await `publish()` and check its [outcome](../replay-publish-outcomes.md). A lost reply can leave the commit unknown. A live delivery or trim failure after persistence includes the stored sequence. Retrying an ordinary publish can duplicate an event.
 
-`publishBatch()` keeps its boolean result. With `localFanoutOnStorageFailure: true`, the batch attempts fallback on any storage failure, including a lost reply. A committed batch can therefore reach recipients twice. Use single publishes when you need to distinguish a rejected write from an unknown commit.
+`publishBatch()` keeps its boolean result. With `localFanoutOnStorageFailure: true`, a batch that was provably not stored is delivered live without sequence numbers, as for `publish()`. When the reply was lost the batch may be stored: it is not delivered, and the call rejects with `ReplayStorageError`. Without the option every storage failure rejects. Use single publishes when you need to tell a rejected write from an unknown commit.
 
 Buffer trimming runs after a publish. Counter-numbered topics delete rows with `seq <= currentSeq - maxSize`. Caller-numbered topics count the retained rows and advance their retention floor to the highest sequence removed. If a trim fails, periodic cleanup (`cleanupInterval`) catches any excess rows later.
 

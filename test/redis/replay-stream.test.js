@@ -958,13 +958,15 @@ describe('redis replay (stream backend)', () => {
 			expect(result).toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
 			// No authoritative seq, and no counter seq in the buffer's seq space.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'msg', data: { id: 1 }, options: { seq: false, relay: false } }
+				{ topic: 'chat', event: 'msg', data: { id: 1 }, options: { seq: false } }
 			]);
 		});
 
-		it('warns once carrying requestId on the localFanout fallback, then suppresses', async () => {
+		it.each([false, true])('warns once carrying requestId on fallback, then suppresses (circuit open %s)', async circuit => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
-			client.redis.eval = async () => { throw Object.assign(new Error('redis down'), { code: 'CIRCUIT_BROKEN' }); };
+			const failure = new Error('redis down');
+			if (circuit) failure.code = 'CIRCUIT_BROKEN';
+			client.redis.eval = async () => { throw failure; };
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));
 			try {
@@ -976,15 +978,17 @@ describe('redis replay (stream backend)', () => {
 			}
 			expect(warns).toHaveLength(1);
 			const record = registeredRecord(warns[0], EXTENSIONS_ERROR_IDS.REDIS_REPLAY_STREAM_STORAGE_FALLBACK);
-			expect(record.attributes).toEqual({ requestId: 'req-st', error: { name: 'Error', code: 'CIRCUIT_BROKEN', message: 'redis down' } });
+			expect(record.attributes).toEqual({ requestId: 'req-st', error: { name: 'Error', code: circuit ? 'CIRCUIT_BROKEN' : null, message: 'redis down' } });
 			// The raw topic is deliberately not logged (it can embed user ids).
 			expect(warns[0]).not.toContain('chat');
 		});
 
-		it('cuts the topic keys out of a fallback report whose error repeats them', async () => {
+		it.each([false, true])('cuts the topic keys out of a fallback report whose error repeats them (circuit open %s)', async circuit => {
 			const r = createReplay(client, { storage: 'stream', localFanoutOnStorageFailure: true });
 			client.redis.eval = async (_script, _numKeys, ...keys) => {
-				throw Object.assign(new Error("backend refused '" + keys.join("', '") + "'"), { code: 'CIRCUIT_BROKEN' });
+				const failure = new Error("backend refused '" + keys.join("', '") + "'");
+				if (circuit) failure.code = 'CIRCUIT_BROKEN';
+				throw failure;
 			};
 			const warns = [];
 			const spy = vi.spyOn(console, 'warn').mockImplementation((msg) => warns.push(msg));

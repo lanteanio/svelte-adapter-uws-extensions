@@ -888,14 +888,17 @@ acknowledgement or a throwing transport now **resolves** with a
 
 With `localFanoutOnStorageFailure: true`, a confirmed rejection such as a
 failed PostgreSQL checkout or a disconnected Redis client that never sent
-the write can trigger local delivery with `{ seq: false, relay: false }`.
-Do not repeat a fallback reported as `degraded`. A full replication writer,
-a lost write reply or a missing replication acknowledgement never triggers
-this fallback. Reconcile an `indeterminate` result before sending again.
+the write still sends the event once with `{ seq: false }`, also to the other
+instances when you publish on the bus-wrapped platform. Do not repeat a
+fallback reported as `degraded`. A full replication writer, a lost write
+reply or a missing replication acknowledgement never triggers this fallback.
+Reconcile an `indeterminate` result before sending again.
 
-Stream `publishIdempotent()` and PostgreSQL `publishBatch()` keep their
-contracts. With fallback enabled, a PostgreSQL batch still attempts local
-delivery even after a lost reply. That can duplicate a committed batch.
+Stream `publishIdempotent()` keeps its contract. PostgreSQL `publishBatch()`
+keeps its boolean result and its rejection with `ReplayStorageError`. With
+fallback enabled it used to deliver the batch even after a lost reply, so
+clients could receive a stored batch twice. It now rejects in that case.
+Check whether the events are stored before sending them again.
 
 Remove extra publish options, and validate topic and event before
 calling replay `publish()`. Check `buffer.features?.callerSeq === true`

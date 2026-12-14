@@ -64,9 +64,11 @@ export interface RedisReplayOptions {
 	 */
 	idempotencyTtl?: number;
 	/**
-	 * When enabled, a confirmed pre-commit refusal can trigger one local
-	 * delivery with `{ seq: false, relay: false }`. The unsequenced frame
-	 * cannot move a client's watermark. Ambiguous writes never fall back.
+	 * When Redis is unavailable or refuses the write, publish() still sends
+	 * the event through the platform once, with `{ seq: false }`. A
+	 * bus-wrapped platform carries it to the other instances its Redis can
+	 * reach. The unsequenced frame cannot move a client's watermark. A write
+	 * whose reply was lost may be stored and never falls back.
 	 * `replay_storage_fallbacks_total{topic}` counts these attempts.
 	 * Replication capacity refusals and publishIdempotent never fall back.
 	 * @default false

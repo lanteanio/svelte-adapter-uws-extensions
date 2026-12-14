@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createMockLua } from './_mock-lua.js';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
-import { unsentCommand } from '../shared/eval-cached.js';
+import { FOLLOWS_WRITES, ScriptWrite } from '../shared/script-write.js';
 
 /**
  * The matcher SCAN MATCH, KEYS and PSUBSCRIBE all run through in Redis,
@@ -1331,12 +1331,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 			defineCommand(name, { lua }) {
 				r[name] = async (numKeys, ...args) => {
+					const write = args[args.length - 1] instanceof ScriptWrite ? args.pop() : null;
 					// A connection double can refuse the send before delegating
 					// to eval. Once any script ran, assume a lost reply is possible.
 					const before = evalStarted;
 					try { return await r.eval(lua, numKeys, ...args); }
-					catch (error) { throw evalStarted === before ? unsentCommand(error) : error; }
+					finally { if (evalStarted !== before) write?.sent(); }
 				};
+				r[name][FOLLOWS_WRITES] = true;
 				// Record the eval shape so commandKeys slots a pipelined call of
 				// this command correctly (numKeys leads, then the keys).
 				evalShapedCommands.add(String(name).toLowerCase());

@@ -25,11 +25,12 @@ export interface PgReplayOptions {
 	/** Maximum jitter delay between bounded maintenance passes, in ms. 0 disables; integer up to 2147483647. @default 60000 */
 	cleanupInterval?: number;
 	/**
-	 * For a single publish(), a confirmed pre-commit refusal can trigger
-	 * one local delivery with `{ seq: false, relay: false }`. The unsequenced
-	 * frame cannot move a client's watermark. Ambiguous writes never fall back.
+	 * When PostgreSQL is unavailable or refuses the write, publish() and
+	 * publishBatch() still send the event through the platform once, with
+	 * `{ seq: false }`. A bus-wrapped platform carries it to the other
+	 * instances. The unsequenced frame cannot move a client's watermark. A
+	 * write whose reply was lost may be stored and never falls back.
 	 * `replay_storage_fallbacks_total{topic}` counts these attempts.
-	 * With this option publishBatch() also falls back on a lost reply.
 	 * @default false
 	 */
 	localFanoutOnStorageFailure?: boolean;
@@ -167,10 +168,10 @@ export interface PgReplayBuffer extends PostgresStoreReadiness {
 	 * through `publish()` individually. Broadcasts live via
 	 * `platform.publishBatched()` (per-message `platform.publish()` when the
 	 * adapter lacks it), stamping each frame with its authoritative seq.
-	 * With localFanoutOnStorageFailure enabled, a storage error sends the
-	 * burst without sequence numbers, even when the commit reply was lost.
-	 * A later replay may deliver the same events. Use individual publish()
-	 * calls when the distinction between refusal and uncertainty matters.
+	 * With localFanoutOnStorageFailure enabled, a batch that was not stored
+	 * is sent without sequence numbers. Rejects with ReplayStorageError when
+	 * the commit reply was lost, because the batch may be stored. Without the
+	 * option it rejects on every storage failure.
 	 *
 	 * Fail-closed: one unserializable payload rejects the whole batch with
 	 * nothing persisted. An empty array is a no-op returning `true`.

@@ -20,24 +20,6 @@
 /** @type {WeakMap<any, { commands: Map<string, string>, names: Set<string>, seq: number }>} */
 const registries = new WeakMap();
 
-// A single disconnect can reject both offline and already-written commands
-// with the same error. Mark only a private copy for the unsent operation.
-const unsent = new WeakSet();
-
-export function unsentCommand(error) {
-	if (!(error instanceof Error)) return error;
-	const copy = Object.setPrototypeOf(new Error(), Object.getPrototypeOf(error));
-	Object.defineProperties(copy, Object.getOwnPropertyDescriptors(error));
-	unsent.add(copy);
-	return copy;
-}
-
-export function commandWasUnsent(error) {
-	// Consume the marker before handing the error to the caller. A wrapper
-	// may reuse that same error on a subsequent request that was sent.
-	return unsent.delete(error);
-}
-
 /** Whether a method was defined by this cache, with a dynamic key count first. */
 export function isCachedCommand(redis, name) {
 	return registries.get(redis)?.names.has(name) ?? false;

@@ -798,7 +798,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		id: EXTENSIONS_ERROR_IDS.POSTGRES_REPLAY_STORAGE_FALLBACK,
 		event: 'postgres.replay.storage-fallback', component: 'runtime.postgres.replay', severity: 'warn',
 		problemPrefix: 'Replay storage failed. Attempting live delivery without a replay sequence.',
-		cause: 'Postgres replay confirmed a refusal before commit or a batch failed and the buffer was created with localFanoutOnStorageFailure.',
+		cause: 'Postgres replay confirmed a refusal before commit and the buffer was created with localFanoutOnStorageFailure.',
 		consequence: 'Live delivery may reach current subscribers. Reconnecting clients cannot rely on replaying this message. Only the first fallback is reported. replay_storage_fallbacks_total counts every attempt.',
 		automaticRecovery: 'Yes for later publishes: each one tries the store first and is stored again once Postgres answers. Messages that fell back are not backfilled.',
 		nextAction: 'Check Postgres connectivity and the breaker, then read replay_storage_fallbacks_total for how many publishes went unstored. The requestId attribute correlates the first one with its request.',

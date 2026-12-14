@@ -1073,7 +1073,7 @@ describe('redis replay', () => {
 			store.destroy();
 			store.destroy();
 			expect(close).toHaveBeenCalledOnce();
-			await expect(publish()).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: expect.any(Error) });
+			await expect(publish()).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false, error: expect.any(Error) });
 			expect(platform.published).toHaveLength(1);
 			expect(waits.connections).toHaveLength(1);
 		});
@@ -1295,8 +1295,8 @@ describe('redis replay', () => {
 			releases[0]();
 
 			await a;
-			await expect(b).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
-			await expect(c).resolves.toMatchObject({ outcome: 'indeterminate', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
+			await expect(b).resolves.toMatchObject({ outcome: 'storage-rejected', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
+			await expect(c).resolves.toMatchObject({ outcome: 'storage-rejected', broadcasted: false, error: { message: expect.stringContaining('client is shut down') } });
 		});
 
 		it('resends a script refused with NOSCRIPT as text ahead of a new WAIT, and ignores the WAIT behind the refusal', async () => {
@@ -1320,6 +1320,29 @@ describe('redis replay', () => {
 			expect(conns.pipelines).toEqual([['evalsha', 'wait'], ['eval', 'wait']]);
 			expect(platform.published).toHaveLength(1);
 			expect(await r.seq('chat')).toBe(2);
+		});
+
+		it('falls back when a NOSCRIPT resend on the replicated connection is refused by the server', async () => {
+			const conns = stubReplicatedConnections(client);
+			const r = createReplay(client, { durability: 'replicated', minReplicas: 1, replicationTimeoutMs: 500, localFanoutOnStorageFailure: true });
+			await r.publish(platform, 'chat', 'created', { id: 1 });
+			const conn = conns.connections[0].conn;
+			const evalsha = conn.evalsha;
+			const evalScript = conn.eval;
+			conn.evalsha = async () => { throw new Error('NOSCRIPT No matching script. Please use EVAL.'); };
+			const refusal = Object.assign(new Error('READONLY You cannot write against a read only replica.'), { name: 'ReplyError', command: { name: 'eval' } });
+			conn.eval = async () => { throw refusal; };
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			platform.reset();
+			try {
+				await expect(r.publish(platform, 'chat', 'created', { id: 2 })).resolves.toMatchObject({ outcome: 'degraded', persisted: false, error: refusal });
+			} finally {
+				warn.mockRestore();
+				conn.evalsha = evalsha;
+				conn.eval = evalScript;
+			}
+			expect(platform.published).toEqual([{ topic: 'chat', event: 'created', data: { id: 2 }, options: { seq: false } }]);
+			expect(await r.seq('chat')).toBe(1);
 		});
 
 		it('publishes and broadcasts when enough replicas ack', async () => {
@@ -1608,7 +1631,7 @@ describe('redis replay', () => {
 			expect(result).toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
 			// No authoritative seq, and no counter seq in the buffer's seq space.
 			expect(platform.published).toEqual([
-				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: false, relay: false } }
+				{ topic: 'chat', event: 'created', data: { id: 1 }, options: { seq: false } }
 			]);
 
 			restore();

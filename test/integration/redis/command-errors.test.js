@@ -255,7 +255,7 @@ describe.skipIf(isClusterBackend())('errors handed to application code (integrat
 			const replay = createReplay(client, {});
 			stoppers.push(() => replay.destroy?.());
 			const { error: stored, outcome } = await replay.publish({ publish() { return 0; } }, 'room', 'created', { body: RECORD });
-			expect(outcome).toBe('indeterminate');
+			expect(outcome).toBe('storage-rejected');
 			expectHandedOn(stored, [token]);
 			crdt.relayUpdate('decl', 'doc-' + token, DOC);
 			await sleep(400);

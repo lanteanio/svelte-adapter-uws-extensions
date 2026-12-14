@@ -13,7 +13,7 @@ afterEach(async () => {
 
 describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 	function setup(options = {}, instrument) {
-		const client = createBackendClient({ keyPrefix: 'rt301:' + randomUUID() + ':' });
+		const client = createBackendClient({ keyPrefix: 'inttest-replay-outcome:' + randomUUID() + ':' });
 		clients.push(client);
 		instrument?.(client.redis);
 		const store = createReplay(client, { storage, ...options });
@@ -48,7 +48,7 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		await expect(a.publish(platform, 'a', 'e', 1)).resolves.toMatchObject({ outcome: 'storage-rejected', persisted: false, broadcasted: false });
 		expect(platform.publish).not.toHaveBeenCalled();
 		await expect(b.publish(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'degraded', persisted: false, broadcasted: true });
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('b', 'e', 1, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('b', 'e', 1, { seq: false });
 		platform.publish.mockImplementation(() => { throw new Error('partial delivery'); });
 		await expect(b.publish(platform, 'b', 'e', 1)).resolves.toMatchObject({ outcome: 'indeterminate', phase: 'fanout', persisted: false, broadcasted: null });
 	});
@@ -69,7 +69,7 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 		await expect(store.publish(platform, 'a', 'e', 1)).resolves.toMatchObject({
 			outcome: 'degraded', persisted: false, broadcasted: true, error: { message: refusal + ' rejected' }
 		});
-		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('a', 'e', 1, { seq: false, relay: false });
+		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('a', 'e', 1, { seq: false });
 		expect((await store.read('a', 0)).events).toEqual([]);
 	});
 

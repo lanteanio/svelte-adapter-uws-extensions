@@ -896,7 +896,7 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `postgres.replay.storage-fallback`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.replay event=postgres.replay.storage-fallback severity=warn] Replay storage failed. Attempting live delivery without a replay sequence.`
-- **Cause:** Postgres replay confirmed a refusal before commit or a batch failed and the buffer was created with localFanoutOnStorageFailure.
+- **Cause:** Postgres replay confirmed a refusal before commit and the buffer was created with localFanoutOnStorageFailure.
 - **Consequence:** Live delivery may reach current subscribers. Reconnecting clients cannot rely on replaying this message. Only the first fallback is reported. replay_storage_fallbacks_total counts every attempt.
 - **Automatic recovery:** Yes for later publishes: each one tries the store first and is stored again once Postgres answers. Messages that fell back are not backfilled.
 - **Next action:** Check Postgres connectivity and the breaker, then read replay_storage_fallbacks_total for how many publishes went unstored. The requestId attribute correlates the first one with its request.

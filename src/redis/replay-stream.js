@@ -24,9 +24,10 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanUnlinkExcept } from '../shared/redis-scan.js';
 import { createReplayTopics, parseMaxTopics, FRESH_EPOCH } from './_replay-topics.js';
 import { evalCached } from '../shared/eval-cached.js';
+import { ScriptWrite, evalWrite } from '../shared/script-write.js';
 import { parseReplayOptions, ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
 import { createReplicatedWriter, REPLICATION_CAPACITY } from '../shared/replicated-writer.js';
-import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE, rejectedAppend } from './_replay-sequence.js';
+import { CALLER_FLOOR, CHECK_SEQUENCE, ALLOCATE_SEQUENCE } from './_replay-sequence.js';
 import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayOptions } from '../shared/replay-sequence.js';
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
@@ -41,7 +42,7 @@ import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
-import { UNSEQUENCED_DELIVERY, UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
+import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 
 /** A publish script reply of -1 means it wrote nothing (fresh seq space, no epoch yet). */
@@ -661,6 +662,7 @@ export function createStreamReplay(client, options = {}) {
 			const publish = replayPublisher(platform);
 			let seq;
 			let reserving = false;
+			let write = new ScriptWrite();
 			/** @type {import('../shared/replicated-writer.js').ReplicatedOutcome | null} */
 			let replication = null;
 			try {
@@ -669,31 +671,35 @@ export function createStreamReplay(client, options = {}) {
 				// registered (and may evict another topic past maxTopics) and
 				// the write is retried with a drawn epoch.
 				if (writer) {
-					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq);
+					replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, 0, seqArg], wroteSeq, write);
 					seq = replication.reply;
 					if (seq === -1) {
 						reserving = true;
 						await topics.reserve(topic);
 						reserving = false;
-						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq);
+						write = new ScriptWrite();
+						replication = await writer.run(b, PUBLISH_SCRIPT, [sk, bk, ek, uk, vacantKey(topic)], [maxSize, ttl, event, payload, topics.drawEpoch(), seqArg], wroteSeq, write);
 						seq = replication.reply;
 					}
 				} else {
 					seq = await withBreaker(b, () =>
-						evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0, seqArg)
+						evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, 0, seqArg)
 					);
 					if (seq === -1) {
 						reserving = true;
 						await topics.reserve(topic);
 						reserving = false;
+						write = new ScriptWrite();
 						const epoch = topics.drawEpoch();
 						seq = await withBreaker(b, () =>
-							evalCached(redis, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch, seqArg)
+							evalWrite(redis, write, PUBLISH_SCRIPT, 5, sk, bk, ek, uk, vacantKey(topic), maxSize, ttl, event, payload, epoch, seqArg)
 						);
 					}
 				}
 			} catch (err) {
-				const rejected = rejectedAppend(err) || reserving || err?.code === REPLICATION_CAPACITY;
+				// Neither append script has a command after its ZADD or XADD that
+				// can fail it, so an error reply means the event was not stored.
+				const rejected = reserving || write.failedUnapplied(err);
 				if (!rejected || !localFanoutOnStorageFailure || err?.code === REPLICATION_CAPACITY) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc({ topic: mt(topic) });
 				if (!warnedStorageFallback) {
@@ -705,7 +711,7 @@ export function createStreamReplay(client, options = {}) {
 						attributes: platform?.requestId ? { requestId: platform.requestId } : null
 					});
 				}
-				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_DELIVERY, undefined, err);
+				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 			}
 			const retentionError = Array.isArray(seq) && seq[2] === 'retention' ? new Error(seq[3]) : null;
 			const epoch = Array.isArray(seq) ? seq[1] : null;

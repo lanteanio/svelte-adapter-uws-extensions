@@ -34,6 +34,7 @@
 
 import { types as utilTypes } from 'node:util';
 import { redactConnectionUrl } from './sensitive.js';
+import { ANSWERED_WITH_ERROR } from './script-write.js';
 
 // ioredis reports a reply that matches no queued command as "Command queue
 // state error. ... Last reply: <the reply>" (or "Last error: <its text>"),
@@ -269,6 +270,8 @@ export function keepCommandDataOutOfErrors(redis) {
 	const handle = redis?.handleReconnection;
 	if (typeof handle === 'function') {
 		redis.handleReconnection = function (error, item) {
+			// The command may go out again instead of failing with this reply.
+			item?.command?.[ANSWERED_WITH_ERROR]?.();
 			return handle.call(this, stripCommandData(error), item);
 		};
 	}

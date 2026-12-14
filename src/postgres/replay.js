@@ -61,7 +61,7 @@ import { serveReplay } from '../shared/replay-gate.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
-import { UNSEQUENCED_DELIVERY, UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
+import { UNSEQUENCED_PUBLISH } from '../shared/sequence-authority.js';
 import { replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { defineOptions, describeArgument, describeValue, option } from '../shared/options.js';
 export { ReplayStorageError, ReplaySerializationError };
@@ -664,6 +664,12 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
+	// Whether a failed INSERT cannot have stored anything: its parameters were
+	// never read for sending, or PostgreSQL rolled the statement back.
+	function writeRefused(bound, err) {
+		return !bound || refusedBeforeAdmission(err) || rejectedStatement(err);
+	}
+
 	// Only the two SQLSTATEs emitted by migration 5 are caller refusals.
 	// Their detail is the decimal sequence of the tuple locked by the upsert.
 	async function publishQuery(statement) {
@@ -803,11 +809,11 @@ export function createReplay(client, options = {}) {
 					});
 				});
 			} catch (err) {
-				const rejected = !bound || refusedBeforeAdmission(err) || rejectedStatement(err);
+				const rejected = writeRefused(bound, err);
 				if (!rejected || !localFanoutOnStorageFailure) return storageOutcome(err, rejected);
 				mStorageFallbacks?.inc(topicLabels(mt(topic)));
 				warnStorageFallbackOnce(platform, err);
-				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_DELIVERY, undefined, err);
+				return reportedFanout(platform, publish, topic, event, data, UNSEQUENCED_PUBLISH, undefined, err);
 			}
 			if (!res?.rows?.[0]) return storageOutcome(new Error('Missing PostgreSQL replay publish acknowledgement'), false);
 			if (res.rows[0].refusal) publishedSeq([res.rows[0].refusal, res.rows[0].seq], given);
@@ -868,6 +874,7 @@ export function createReplay(client, options = {}) {
 			}
 
 			let res;
+			let bound = false;
 			try {
 				res = await withBreaker(b, async () => {
 					await ensureTable();
@@ -883,6 +890,7 @@ export function createReplay(client, options = {}) {
 					// path exactly (existing topic: UPDATE seq+=n, epoch carried,
 					// last use stamped; new topic: INSERT seq=n with the next
 					// generation).
+					const values = [topics, events, payloads, userIds, epochs];
 					return publishQuery({
 						name: 'replay_publishbatch_' + table,
 						text: `WITH input AS (
@@ -913,14 +921,17 @@ export function createReplay(client, options = {}) {
 						)
 						SELECT b.topic, b.new_high, b.epoch, (b.new_high = c.n) AS created
 						  FROM bumped b JOIN counts c ON c.topic = b.topic`,
-						values: [topics, events, payloads, userIds, epochs]
+						// As in publish(): read only once a connection is there.
+						get values() { bound = true; return values; }
 					});
 				});
 			} catch (err) {
-				if (localFanoutOnStorageFailure) {
+				// After a lost reply the batch may be stored, and a replay would
+				// deliver it a second time.
+				if (localFanoutOnStorageFailure && writeRefused(bound, err)) {
 					for (const topic of topics) mStorageFallbacks?.inc(topicLabels(mt(topic)));
 					warnStorageFallbackOnce(platform, err);
-					// Degraded local fan-out: no authoritative seq, so seq: false
+					// Degraded fan-out: no authoritative seq, so seq: false
 					// (as on the single path's fallback).
 					if (typeof platform.publishBatched === 'function') {
 						return platform.publishBatched(messages.map((msg) => ({
