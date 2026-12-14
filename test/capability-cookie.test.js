@@ -117,6 +117,16 @@ describe('capabilityCookie', () => {
 			expect(() => capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c', ttlSeconds: 0 })).toThrow('ttlSeconds must be a positive number');
 		});
 
+		it('validates maxClockSkewMs as a non-negative finite number', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			for (const bad of [-1, -0.5, NaN, Infinity, -Infinity, '30000', true, false, {}]) {
+				expect(() => capabilityCookie({ secret, maxClockSkewMs: bad })).toThrow('maxClockSkewMs must be a non-negative finite number');
+			}
+			for (const ok of [0, 500, 30000, 1.5, undefined, null]) {
+				expect(() => capabilityCookie({ secret, maxClockSkewMs: ok })).not.toThrow();
+			}
+		});
+
 		it('returns the issue/refresh/verify API', () => {
 			const cap = capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c' });
 			expect(typeof cap.issue).toBe('function');
@@ -264,6 +274,74 @@ describe('capabilityCookie', () => {
 			// Expired after TTL.
 			Date.now.mockReturnValue(t0 + 61000);
 			expect(cap.verify(header, { required: true })).toBe(false);
+		});
+
+		it('accepts cookies within the default 30s future clock skew and rejects beyond it after HMAC verification', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const cap = capabilityCookie({ secret, ttlSeconds: 60 });
+			const t0 = Date.now();
+			const nowSpy = vi.spyOn(Date, 'now');
+
+			// Issue at t0 + 30000 (at the default skew boundary), verify at t0.
+			nowSpy.mockReturnValue(t0 + 30000);
+			const resAtBound = mockResponse();
+			cap.issue(mockEvent(), resAtBound);
+			const atBound = cookieValueFrom(resAtBound.setCookies[0]);
+
+			nowSpy.mockReturnValue(t0);
+			expect(cap.verify(atBound, { required: true })).toBe(true);
+
+			// Issue at t0 + 30001 (1ms beyond default skew), verify at t0.
+			nowSpy.mockReturnValue(t0 + 30001);
+			const resOverBound = mockResponse();
+			cap.issue(mockEvent(), resOverBound);
+			const overBound = cookieValueFrom(resOverBound.setCookies[0]);
+
+			nowSpy.mockReturnValue(t0);
+			createHmac.mockClear();
+			expect(cap.verify(overBound, { required: true })).toBe(false);
+			// Constant-work HMAC still ran before the timestamp bound rejected it.
+			expect(createHmac).toHaveBeenCalledTimes(1);
+
+			// Far-future issuedAt with valid HMAC is rejected even when not required.
+			nowSpy.mockReturnValue(t0 + 86_400_000);
+			const resFarFuture = mockResponse();
+			cap.issue(mockEvent(), resFarFuture);
+			const farFuture = cookieValueFrom(resFarFuture.setCookies[0]);
+
+			nowSpy.mockReturnValue(t0);
+			expect(cap.verify(farFuture, { required: false })).toBe(false);
+		});
+
+		it('honors custom maxClockSkewMs including zero skew tolerance', () => {
+			const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+			const strictCap = capabilityCookie({ secret, ttlSeconds: 60, maxClockSkewMs: 0 });
+			const customCap = capabilityCookie({ secret, ttlSeconds: 60, maxClockSkewMs: 5000 });
+			const t0 = Date.now();
+			const nowSpy = vi.spyOn(Date, 'now');
+
+			nowSpy.mockReturnValue(t0);
+			const resNow = mockResponse();
+			strictCap.issue(mockEvent(), resNow);
+			expect(strictCap.verify(cookieValueFrom(resNow.setCookies[0]), { required: true })).toBe(true);
+
+			nowSpy.mockReturnValue(t0 + 1);
+			const resPlus1 = mockResponse();
+			strictCap.issue(mockEvent(), resPlus1);
+			nowSpy.mockReturnValue(t0);
+			expect(strictCap.verify(cookieValueFrom(resPlus1.setCookies[0]), { required: true })).toBe(false);
+
+			nowSpy.mockReturnValue(t0 + 5000);
+			const resPlus5s = mockResponse();
+			customCap.issue(mockEvent(), resPlus5s);
+			nowSpy.mockReturnValue(t0);
+			expect(customCap.verify(cookieValueFrom(resPlus5s.setCookies[0]), { required: true })).toBe(true);
+
+			nowSpy.mockReturnValue(t0 + 5001);
+			const resPlus5s1 = mockResponse();
+			customCap.issue(mockEvent(), resPlus5s1);
+			nowSpy.mockReturnValue(t0);
+			expect(customCap.verify(cookieValueFrom(resPlus5s1.setCookies[0]), { required: true })).toBe(false);
 		});
 	});
 

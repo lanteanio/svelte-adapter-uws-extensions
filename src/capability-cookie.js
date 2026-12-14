@@ -29,6 +29,9 @@ const DEFAULT_COOKIE_NAME = 'sauws_cap';
 /** Default cookie lifetime, in seconds. */
 const DEFAULT_TTL_SECONDS = 300;
 
+/** Default tolerated future clock skew between issuer and verifier, in milliseconds. */
+const DEFAULT_MAX_CLOCK_SKEW_MS = 30000;
+
 /** Bytes of random salt mixed into every signature. */
 const SALT_BYTES = 9; // 12 base64url chars, no padding
 
@@ -149,6 +152,7 @@ function appendSetCookie(response, value) {
  * @typedef {Object} CapabilityCookieOptions
  * @property {string} secret - HMAC secret. Required, non-empty.
  * @property {number} [ttlSeconds=300] - Cookie lifetime in seconds, at least one.
+ * @property {number} [maxClockSkewMs=30000] - Maximum tolerated future `issuedAt` clock skew during verification, in milliseconds.
  * @property {string} [previousSecret] - Immediately-previous secret, accepted during a rotation window.
  * @property {string} [cookieName] - Defaults to __Host-sauws_cap for Secure cookies at /, otherwise sauws_cap.
  * @property {boolean} [secure=true] - Set the `Secure` attribute.
@@ -246,6 +250,7 @@ const validateOptions = defineOptions({
 	secret: credential(option.known),
 	previousSecret: credential(option.known),
 	ttlSeconds: option.known,
+	maxClockSkewMs: option.known,
 	cookieName: option.known,
 	// Read as a truthy flag: 0 or '' would drop the Secure attribute.
 	secure: option.boolean,
@@ -270,6 +275,11 @@ export function capabilityCookie(options) {
 	}
 	if (ttlSeconds < 1) {
 		throw new Error('capability-cookie: ttlSeconds must be at least 1 second (sub-second values emit Max-Age=0)');
+	}
+
+	const maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
+	if (typeof maxClockSkewMs !== 'number' || !Number.isFinite(maxClockSkewMs) || maxClockSkewMs < 0) {
+		throw new Error('capability-cookie: maxClockSkewMs must be a non-negative finite number');
 	}
 
 	const secure = options.secure ?? true;
@@ -410,12 +420,13 @@ export function capabilityCookie(options) {
 
 		// Signature FIRST: authentication is the constant-work step, so every
 		// parseable cookie costs the same HMAC work whether it turns out to be
-		// expired, forged, or signed with the current vs previous secret.
+		// expired, future-dated, forged, or signed with the current vs previous secret.
 		const expectCurrent = sign(secret, nonce, issuedAt, salt);
 		const matchCurrent = safeEqual(expectCurrent, presentedSig);
 		const matchPrev = previousSecret ? safeEqual(sign(previousSecret, nonce, issuedAt, salt), presentedSig) : false;
 		if (!matchCurrent && !matchPrev) return false;
-		return wallEpoch() - issuedAt <= ttlMs;
+		const now = wallEpoch();
+		return now - issuedAt <= ttlMs && issuedAt - now <= maxClockSkewMs;
 	}
 
 	function serializeCookie(value) {

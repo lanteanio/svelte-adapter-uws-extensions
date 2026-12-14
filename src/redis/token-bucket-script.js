@@ -106,9 +106,12 @@ end
 -- Exhausted
 if blockDuration > 0 then
   bannedUntil = now + blockDuration
+  local existingPttl = redis.call('pttl', key)
   redis.call('hset', key, 'points', points, 'resetAt', resetAt, 'bannedUntil', bannedUntil)
-  local ttlMs = blockDuration + 60000
-  redis.call('pexpire', key, math.ceil(ttlMs))
+  local minTtl = math.max(interval + 60000, blockDuration + 60000)
+  if existingPttl ~= -1 and existingPttl < minTtl then
+    redis.call('pexpire', key, math.ceil(minTtl))
+  end
   return {0, 0, blockDuration}
 end
 
@@ -256,8 +259,12 @@ end
 
 if blockDuration > 0 then
   bannedUntil = now + blockDuration
+  local existingPttl = redis.call('pttl', key)
   redis.call('hset', key, 'curr', curr, 'prev', prev, 'windowStart', windowStart, 'bannedUntil', bannedUntil)
-  redis.call('pexpire', key, math.ceil(blockDuration + 60000))
+  local minTtl = math.max(interval * 2 + 60000, blockDuration + 60000)
+  if existingPttl ~= -1 and existingPttl < minTtl then
+    redis.call('pexpire', key, math.ceil(minTtl))
+  end
   return {0, 0, blockDuration}
 end
 
@@ -402,8 +409,12 @@ end
 
 if blockDuration > 0 then
   bannedUntil = now + blockDuration
+  local existingPttl = redis.call('pttl', key)
   redis.call('hset', key, 'tat', tatEff, 'bannedUntil', bannedUntil)
-  redis.call('pexpire', key, math.ceil(blockDuration + 60000))
+  local minTtl = math.max(burst + 60000, blockDuration + 60000)
+  if existingPttl ~= -1 and existingPttl < minTtl then
+    redis.call('pexpire', key, math.ceil(minTtl))
+  end
   return {0, 0, blockDuration}
 end
 

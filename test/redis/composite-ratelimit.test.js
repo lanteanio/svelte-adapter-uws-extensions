@@ -504,4 +504,50 @@ describe('composite ratelimit keyBy results', () => {
 		await expect(unguarded.unban('account', 'alice', 'acme', 'extra')).rejects.toThrow(TypeError);
 		await expect(unguarded.clear('acme', 'extra')).rejects.toThrow(TypeError);
 	});
+
+	it('reports zero remaining for the tripped dimension on a ban-triggering deny in Redis and floor modes', async () => {
+		const dims = {
+			account: { points: 5, interval: 60000, blockDuration: 30000, keyBy: (ws) => ws.getUserData().user },
+			ip: { points: 10, interval: 60000, keyBy: 'ip' }
+		};
+		const ws = mockWs({ user: 'alice', ip: '1.2.3.4' });
+
+		// Redis path: spend 3 of 5 points, then trip with cost 3 so 2 points remain unspent.
+		const client = mockRedisClient('test-ban-rem:');
+		const composite = createCompositeRateLimit(client, { dimensions: dims });
+		expect(await composite.consume(ws, 3)).toMatchObject({
+			allowed: true, tripped: null, remaining: { account: 2, ip: 7 }
+		});
+		const peeked = await composite.peek(ws, 3);
+		expect(peeked).toEqual({
+			allowed: false, tripped: 'account', remaining: { account: 0, ip: 7 }, resetMs: 30000
+		});
+		// Peek must not have written the ban; a cost-1 peek still succeeds.
+		expect((await composite.peek(ws, 1)).allowed).toBe(true);
+
+		const denied = await composite.consume(ws, 3);
+		expect(denied).toEqual({
+			allowed: false, tripped: 'account', remaining: { account: 0, ip: 7 }, resetMs: 30000
+		});
+
+		// In-process floor path: exact parity on peek and consume.
+		const downClient = mockRedisClient('test-ban-floor:');
+		vi.spyOn(downClient.redis, 'eval').mockRejectedValue(new Error('down'));
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const floored = createCompositeRateLimit(downClient, { dimensions: dims, localFloorOnStorageFailure: true });
+			expect(await floored.consume(ws, 3)).toMatchObject({
+				allowed: true, tripped: null, remaining: { account: 2, ip: 7 }
+			});
+			expect(await floored.peek(ws, 3)).toEqual({
+				allowed: false, tripped: 'account', remaining: { account: 0, ip: 7 }, resetMs: 30000
+			});
+			expect((await floored.peek(ws, 1)).allowed).toBe(true);
+			expect(await floored.consume(ws, 3)).toEqual({
+				allowed: false, tripped: 'account', remaining: { account: 0, ip: 7 }, resetMs: 30000
+			});
+		} finally {
+			warn.mockRestore();
+		}
+	});
 });

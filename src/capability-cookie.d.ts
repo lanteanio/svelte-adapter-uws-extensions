@@ -5,6 +5,8 @@ export interface CapabilityCookieOptions {
 	secret: string;
 	/** Cookie lifetime in seconds, at least 1. @default 300 */
 	ttlSeconds?: number;
+	/** Maximum tolerated future `issuedAt` clock skew during verification, in milliseconds. @default 30000 */
+	maxClockSkewMs?: number;
 	/** Immediately-previous secret, accepted during a rotation window; the same strength checks as secret apply. */
 	previousSecret?: string;
 	/**
@@ -27,9 +29,9 @@ export interface CapabilityCookieOptions {
 	 * Prometheus metrics registry. Registers
 	 * `capability_cookie_misses_total{reason}` with reasons `missing` (cookie
 	 * absent while `required`) and `invalid` (cookie presented but failed to
-	 * verify - bad signature, malformed, or expired). Expired is deliberately
-	 * not its own reason; expired and unauthentic cookies share the same
-	 * admission failure signal.
+	 * verify - bad signature, malformed, expired, or future-dated). Expired is
+	 * deliberately not its own reason; expired and unauthentic cookies share
+	 * the same admission failure signal.
 	 */
 	metrics?: MetricsRegistry;
 }

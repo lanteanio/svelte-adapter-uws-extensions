@@ -1653,13 +1653,29 @@ describe('prometheus metrics', () => {
 			});
 
 			const out = m.serialize();
-			expect(out).toContain('ws_connection_duration_seconds_count 1');
-			expect(out).toContain('ws_connection_duration_seconds_sum 5');
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 5');
 			expect(out).toContain('ws_connection_messages_in_count 1');
 			expect(out).toContain('ws_connection_messages_in_sum 12');
 			expect(out).toContain('ws_connection_messages_out_sum 8');
 			expect(out).toContain('ws_connection_bytes_in_sum 2048');
 			expect(out).toContain('ws_connection_bytes_out_sum 1024');
+		});
+
+		it('labels standalone duration observations as clean (1000/1001) or abnormal', async () => {
+			const m = createMetrics();
+			const close = connectionMetricsHook(m);
+
+			await close({}, { code: 1000, duration: 2000 });
+			await close({}, { code: 1001, duration: 3000 });
+			await close({}, { code: 1006, duration: 4000 });
+			await close({}, { duration: 1000 });
+
+			const out = m.serialize();
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 2');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 5');
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="abnormal"} 2');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="abnormal"} 5');
 		});
 
 		it('counts close codes as labels', async () => {
@@ -1731,6 +1747,108 @@ describe('prometheus metrics', () => {
 			const m = createMetrics();
 			const close = connectionMetricsHook(m);
 			await expect(close({}, undefined)).resolves.toBeUndefined();
+		});
+
+		it('shares ws_connection_duration_seconds without colliding or double-counting when the adapter registers first', async () => {
+			const m = createMetrics();
+			const adapterDuration = m.histogram(
+				'ws_connection_duration_seconds',
+				'WebSocket connection lifetime in seconds',
+				{
+					labelNames: ['outcome'],
+					buckets: [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400]
+				}
+			);
+			const close = connectionMetricsHook(m);
+
+			adapterDuration.observe({ outcome: 'clean' }, 5);
+			await close({}, {
+				code: 1000,
+				duration: 5000,
+				messagesIn: 4,
+				messagesOut: 3,
+				bytesIn: 512,
+				bytesOut: 256
+			});
+
+			const out = m.serialize();
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 5');
+			expect(out).toContain('ws_connection_messages_in_sum 4');
+			expect(out).toContain('ws_connection_messages_out_sum 3');
+			expect(out).toContain('ws_connection_bytes_in_sum 512');
+			expect(out).toContain('ws_connection_bytes_out_sum 256');
+			expect(out).toContain('ws_connection_close_total{code="1000"} 1');
+		});
+
+		it('shares ws_connection_duration_seconds without colliding or double-counting when the adapter registers after the hook', async () => {
+			const m = createMetrics({ prefix: 'app_' });
+			const close = connectionMetricsHook(m);
+			const adapterDuration = m.histogram(
+				'ws_connection_duration_seconds',
+				'WebSocket connection lifetime in seconds',
+				{
+					labelNames: ['outcome'],
+					buckets: [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400]
+				}
+			);
+
+			adapterDuration.observe({ outcome: 'abnormal' }, 12);
+			await close({}, {
+				code: 1006,
+				duration: 12000,
+				messagesIn: 7,
+				messagesOut: 2,
+				bytesIn: 1024,
+				bytesOut: 128
+			});
+
+			const out = m.serialize();
+			expect(out).toContain('app_ws_connection_duration_seconds_count{outcome="abnormal"} 1');
+			expect(out).toContain('app_ws_connection_duration_seconds_sum{outcome="abnormal"} 12');
+			expect(out).toContain('app_ws_connection_messages_in_sum 7');
+			expect(out).toContain('app_ws_connection_close_total{code="1006"} 1');
+		});
+
+		it('still observes standalone duration when multiple hooks share a registry without an adapter', async () => {
+			const m = createMetrics();
+			const closeA = connectionMetricsHook(m);
+			const closeB = connectionMetricsHook(m);
+
+			await closeA({}, { code: 1000, duration: 2000 });
+			await closeB({}, { code: 1006, duration: 3000 });
+
+			const out = m.serialize();
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 2');
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="abnormal"} 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="abnormal"} 3');
+		});
+
+		it('deduplicates duration through a forwarding wrapper over createMetrics', async () => {
+			const base = createMetrics();
+			const wrapped = Object.freeze({
+				counter: base.counter,
+				gauge: base.gauge,
+				histogram: base.histogram,
+				serialize: base.serialize
+			});
+			const close = connectionMetricsHook(wrapped);
+			const adapterDuration = wrapped.histogram(
+				'ws_connection_duration_seconds',
+				'WebSocket connection lifetime in seconds',
+				{
+					labelNames: ['outcome'],
+					buckets: [1, 5, 15, 30, 60, 300, 900, 3600, 21600, 86400]
+				}
+			);
+
+			adapterDuration.observe({ outcome: 'clean' }, 8);
+			await close({}, { code: 1000, duration: 8000 });
+
+			const out = wrapped.serialize();
+			expect(out).toContain('ws_connection_duration_seconds_count{outcome="clean"} 1');
+			expect(out).toContain('ws_connection_duration_seconds_sum{outcome="clean"} 8');
 		});
 	});
 

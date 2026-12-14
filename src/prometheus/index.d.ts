@@ -175,7 +175,7 @@ export function wireClusterPublishRateMetrics(
  * with a user-provided close hook by passing it as the second argument.
  *
  * Emitted metrics:
- *   - `ws_connection_duration_seconds` (histogram)
+ *   - `ws_connection_duration_seconds{outcome}` (histogram; deferred when the adapter already registers it on the same registry)
  *   - `ws_connection_messages_in` / `ws_connection_messages_out` (histograms)
  *   - `ws_connection_bytes_in` / `ws_connection_bytes_out` (histograms)
  *   - `ws_connection_close_total{code}` (counter)

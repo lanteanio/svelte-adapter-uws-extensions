@@ -157,7 +157,7 @@ export const close = connectionMetricsHook(metrics);
 
 `wirePublishRateMetrics` registers `ws_topic_publish_rate{topic="..."}` and `ws_topic_publish_bytes{topic="..."}` gauges that read `platform.pressure.topPublishers` at scrape time - no continuous accounting on the publish hot path. The `topN` cap (default 10) bounds gauge cardinality; topic labels default to `all`, including custom registries without `mapTopic`. An explicit `mapTopic` (on the registry or inline) can opt into bounded topic categories.
 
-`connectionMetricsHook(metrics, userClose?)` returns a close-hook that emits per-connection histograms (`ws_connection_duration_seconds`, `ws_connection_messages_in` / `_out`, `ws_connection_bytes_in` / `_out`) plus a `ws_connection_close_total{code}` counter from the close-ctx fields the adapter populates. Compose with your own close logic by passing a function as the second argument; it runs after the metrics are recorded:
+`connectionMetricsHook(metrics, userClose?)` returns a close-hook that emits per-connection histograms (`ws_connection_duration_seconds{outcome}`, `ws_connection_messages_in` / `_out`, `ws_connection_bytes_in` / `_out`) plus a `ws_connection_close_total{code}` counter from the close-ctx fields the adapter populates. When the adapter also registers `ws_connection_duration_seconds` on the same registry, the hook shares its descriptor and defers duration observations to the adapter so closes are not double-counted. Compose with your own close logic by passing a function as the second argument; it runs after the metrics are recorded:
 
 <!-- doc-code: ambient names="connectionMetricsHook,metrics" -->
 ```js
@@ -199,7 +199,7 @@ The adapter provides `topPublishers` on the pressure snapshot and duration, mess
 |---|---|---|---|
 | `ws_topic_publish_rate` | gauge | `topic` | Messages per second sampled from `platform.pressure.topPublishers` (top N) |
 | `ws_topic_publish_bytes` | gauge | `topic` | Bytes per second sampled from `platform.pressure.topPublishers` (top N) |
-| `ws_connection_duration_seconds` | histogram | | Connection duration in seconds at close |
+| `ws_connection_duration_seconds` | histogram | `outcome` | WebSocket connection lifetime in seconds (`clean` for close codes 1000/1001, `abnormal` otherwise; deferred to the adapter when sharing a registry) |
 | `ws_connection_messages_in` | histogram | | Messages received per connection at close |
 | `ws_connection_messages_out` | histogram | | Messages sent per connection at close |
 | `ws_connection_bytes_in` | histogram | | Bytes received per connection at close |

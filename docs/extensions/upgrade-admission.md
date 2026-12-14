@@ -147,6 +147,7 @@ const cap = capabilityCookie({
 |---|---|---|
 | `secret` | *required* | HMAC secret. At least 16 characters with at least 8 distinct ones - length is not entropy, and a padded placeholder is the shape a weak secret takes. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
 | `ttlSeconds` | `300` | Cookie lifetime in seconds, at least 1. Server-side expiry retains fractions. The cookie's `Max-Age` rounds down. An expired cookie is invalid even under the current secret. |
+| `maxClockSkewMs` | `30000` | Maximum future `issuedAt` clock skew tolerated during verification, in milliseconds. Non-negative finite number; `0` rejects any future-dated cookie. |
 | `previousSecret` | - | Immediately-previous secret, accepted during a rotation window. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
 | `cookieName` | `'__Host-sauws_cap'` when secure at `/`, otherwise `'sauws_cap'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
 | `secure` | `true` | Set the `Secure` attribute. |

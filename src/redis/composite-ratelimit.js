@@ -160,8 +160,13 @@ if tripped ~= 0 then
   -- Nothing is consumed on a deny; the tripped dimension's auto-ban (when
   -- configured and not already banned) is the one write.
   if blockOf[tripped] > 0 and banned[tripped] <= now then
-    redis.call('hset', KEYS[tripped], 'points', pts[tripped], 'resetAt', resetAt[tripped], 'bannedUntil', now + blockOf[tripped])
-    redis.call('pexpire', KEYS[tripped], math.ceil(blockOf[tripped] + 60000))
+    banned[tripped] = now + blockOf[tripped]
+    local existingPttl = redis.call('pttl', KEYS[tripped])
+    redis.call('hset', KEYS[tripped], 'points', pts[tripped], 'resetAt', resetAt[tripped], 'bannedUntil', banned[tripped])
+    local minTtl = math.max(intervalOf[tripped] + 60000, blockOf[tripped] + 60000)
+    if existingPttl ~= -1 and existingPttl < minTtl then
+      redis.call('pexpire', KEYS[tripped], math.ceil(minTtl))
+    end
   end
   local out = {0, tripped, retryMs}
   for i = 1, n do
@@ -251,6 +256,7 @@ for i = 1, n do
       tripped = i
       if blockDuration > 0 then
         retryMs = blockDuration
+        banned[i] = now + blockDuration
       else
         retryMs = r - now
       end
@@ -572,7 +578,12 @@ export function createCompositeRateLimit(client, options) {
 					retryMs = bannedUntil - nowMs;
 				} else if (points < cost) {
 					tripped = i + 1;
-					retryMs = d.blockDuration > 0 ? d.blockDuration : resetAt - nowMs;
+					if (d.blockDuration > 0) {
+						retryMs = d.blockDuration;
+						states[i].bannedUntil = nowMs + d.blockDuration;
+					} else {
+						retryMs = resetAt - nowMs;
+					}
 				}
 			}
 		}
