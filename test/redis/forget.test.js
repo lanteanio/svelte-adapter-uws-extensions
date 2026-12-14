@@ -490,10 +490,39 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		const retried = await store.purgeUser(null, 'u1');
 		expect(retried.ownerSuccessions).toEqual([]);
 		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
+
+		// NUL bytes in user ids or topic names must never collide in primary tracking.
+		await seedNamespace(redis, 'app:', 'a\0b');
+		await redis.hset(families[0] + 'a\0b', 'o', 'u1', 'j:u1', '1');
+		await redis.hset('app:' + families[0] + 'b', 'o', 'u1\0a', 'j:u1\0a', '1', 'j:u2', '2');
+		await redis.hset(families[0] + 'b', 'o', 'u1\0a', 'j:u1\0a', '1');
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		await store.purgeUser(null, 'u1\0a').catch(() => {});
+		await store.purgeUser(null, 'u1').catch(() => {});
+		redis.scan = scan;
+		// Clean retry for u1 must not disturb u1\0a's tracked vacated room.
+		const nulU1 = await store.purgeUser(null, 'u1');
+		expect(nulU1.ownerSuccessions).toEqual([]);
+		const nulU1a = await store.purgeUser(null, 'u1\0a');
+		expect(nulU1a.ownerSuccessions).toEqual([]);
+
+		// Untouched primary rooms must not crowd out a vacated room from the LRU bound.
+		await seedNamespace(redis, 'app:', 'crowded');
+		await redis.hset(families[0] + 'crowded', 'o', 'u1', 'j:u1', '1');
+		for (let i = 0; i < 4100; i++) {
+			await redis.hset(families[0] + 'other-' + i, 'o', 'u2', 'j:u2', '1');
+		}
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		await store.purgeUser(null, 'u1').catch(() => {});
+		redis.scan = scan;
+		const afterCrowd = await store.purgeUser(null, 'u1');
+		expect(afterCrowd.ownerSuccessions).toEqual([]);
 	});
 
 	it('isolates primary eviction tracking per user and clears stale entries on clean retry', async () => {
-		// Reproduction A: interleaved purge for u2 must not clear u1's vacated primary suppression.
+		// An interleaved purge for u2 must not clear u1's vacated primary suppression.
 		await seedNamespace(redis, 'app:', 'board');
 		await redis.hset(families[0] + 'board', 'o', 'u1', 'j:u1', '1');
 		const scan = redis.scan.bind(redis);
@@ -510,7 +539,7 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(retried.ownerSuccessions).toEqual([]);
 		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
 
-		// Reproduction B: primary room absent from secondary must not leave stale suppression after retry.
+		// A primary room absent from secondary must not leave stale suppression after a clean retry.
 		await redis.hset(families[0] + 'only-primary', 'o', 'u1', 'j:u1', '1');
 		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
 			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);

@@ -255,6 +255,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	}
 	const successions = [];
 	const failures = [];
+	const touchedTopics = new Set();
 	let touched = 0;
 	const settled = await mapBounded(rooms, PURGE_CONCURRENCY, async ({ key, topic }) => {
 		const res = await evalCached(redis, OWNER_FORGET_EVICT_SCRIPT, 1, key, userId, String(OWNER_TTL_SEC));
@@ -265,7 +266,9 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 		const { res, topic } = s.value;
 		if (!res || !Array.isArray(res)) continue;
 		const reason = res[1] == null ? '' : String(res[1]);
-		if ((Number(res[2]) || 0) > 0) touched++;
+		const removed = Number(res[2]) || 0;
+		if (removed > 0) touched++;
+		if (removed > 0 || reason !== '') touchedTopics.add(topic);
 		if (reason !== '') {
 			successions.push({
 				topic,
@@ -274,7 +277,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 			});
 		}
 	}
-	return { touched, topics: new Set(rooms.map(({ topic }) => topic)), successions, failures, scanFailed: false };
+	return { touched, topics: new Set(rooms.map(({ topic }) => topic)), touchedTopics, successions, failures, scanFailed: false };
 }
 
 /**
@@ -393,8 +396,8 @@ async function sweepNamespaces(prefixes, sweep, tracker) {
 		if (result.cursorTopics) merged.cursorTopics.push(...result.cursorTopics);
 	}
 	if (tracker) {
-		if (secondaryFailed && merged.topics) {
-			for (const topic of merged.topics) tracker.remember?.(topic);
+		if (secondaryFailed && merged.touchedTopics) {
+			for (const topic of merged.touchedTopics) tracker.remember?.(topic);
 		} else if (!secondaryFailed && merged.legFailures.length === 0) {
 			tracker.clear?.();
 		}
@@ -459,10 +462,10 @@ export function createForgetStore(stores, options) {
 	// with unrelated users or leaking stale suppressions after a clean retry.
 	/** @type {Map<string, Set<string>>} */
 	const primaryByUser = new Map();
-	/** @type {Set<string>} */
-	const primaryOrder = new Set();
+	/** @type {Map<string, [string, string]>} */
+	const primaryOrder = new Map();
 	const primaryUserKey = (/** @type {string | null} */ scope, /** @type {string} */ id) => (scope ?? '') + '\0' + id;
-	const primaryEntryKey = (/** @type {string} */ userKey, /** @type {string} */ topic) => userKey + '\0' + topic;
+	const primaryEntryKey = (/** @type {string} */ userKey, /** @type {string} */ topic) => `${userKey.length}:${userKey}${topic}`;
 	const MAX_PRIMARY_TRACKED = 4096;
 
 	return {
@@ -503,11 +506,8 @@ export function createForgetStore(stores, options) {
 						const entryKey = primaryEntryKey(uKey, topic);
 						primaryOrder.delete(entryKey);
 						if (primaryOrder.size >= MAX_PRIMARY_TRACKED) {
-							const oldest = primaryOrder.values().next().value;
-							primaryOrder.delete(oldest);
-							const sep = oldest.lastIndexOf('\0');
-							const oldUser = oldest.slice(0, sep);
-							const oldTopic = oldest.slice(sep + 1);
+							const [oldestKey, [oldUser, oldTopic]] = primaryOrder.entries().next().value;
+							primaryOrder.delete(oldestKey);
 							const set = primaryByUser.get(oldUser);
 							if (set) {
 								set.delete(oldTopic);
@@ -520,7 +520,7 @@ export function createForgetStore(stores, options) {
 							primaryByUser.set(uKey, topics);
 						}
 						topics.add(topic);
-						primaryOrder.add(entryKey);
+						primaryOrder.set(entryKey, [uKey, topic]);
 					},
 					clear: () => {
 						const topics = primaryByUser.get(uKey);
@@ -530,7 +530,7 @@ export function createForgetStore(stores, options) {
 					}
 				};
 				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
-					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, successions: r.successions, legFailures: r.failures, scanFailed: r.scanFailed })), ownerTracker)));
+					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, touchedTopics: r.touchedTopics, successions: r.successions, legFailures: r.failures, scanFailed: r.scanFailed })), ownerTracker)));
 				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.rosters, (prefix) => purgePresenceRoster(rooms.redis, prefix, scope, userId)
 					.then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })))));
 			}
