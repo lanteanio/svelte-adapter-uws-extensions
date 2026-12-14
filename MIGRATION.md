@@ -2,7 +2,7 @@
 
 [Package overview](./README.md) | [Release history](./CHANGELOG.md)
 
-- **[0.5.x to 0.6.x](#05x-to-06x)** - current prerelease migration.
+- **[0.5.x to 0.6.x](#05x-to-06x)** - current prerelease migration (includes [From 0.6.0-next.66](#from-060-next66)).
 - **[0.4.x to 0.5.x](#04x-to-05x)** - previous release.
 
 ---
@@ -18,12 +18,110 @@ Start with the [prerequisites](#prerequisites-and-upgrade-order). Then check
 the changes in the order they affect your application. Review operational
 steps before you start any new workers, even if construction succeeds.
 
+- [From 0.6.0-next.66](#from-060-next66)
 - [Startup failures](#1-fails-at-startup)
 - [Operational steps](#2-needs-an-operational-step)
 - [Calls that can now fail](#3-fails-on-a-call-that-used-to-succeed)
 - [Silent behaviour changes](#4-silent-behaviour-changes-to-audit)
 - [Test changes](#5-test-only)
 - [Optional features](#6-new-no-action-required)
+
+## From 0.6.0-next.66
+
+If you are already running `0.6.0-next.66`, start here instead of reading the
+full 0.5-to-0.6 sections below. A full stop-and-upgrade from `0.6.0-next.66`
+data was tested on PostgreSQL, Redis, and a 6-node Redis Cluster; nothing
+stored is lost.
+
+1. **Stop every worker and upgrade peers together.** Stop all workers before
+   restarting on this release so old and new workers do not mix CRDT
+   envelopes, cursor positions, or health frames. Upgrade `svelte-adapter-uws`,
+   `svelte-adapter-uws-extensions`, and `svelte-realtime` together in one
+   install so replay `rehydrate` handling, `Uint8Array` CRDT state vectors,
+   and room erasure forwarding stay aligned. See
+   [Prerequisites and upgrade order](#prerequisites-and-upgrade-order).
+2. **Rename `ttl` to `ttlSeconds` (seconds).** Update Redis `createPresence`,
+   `createCursor`, `createConnectionRegistry`, and Redis/PostgreSQL
+   `createReplay` and `createIdempotencyStore` (keep the same numeric value;
+   `createDistributedSession` keeps `ttl` in milliseconds). Passing `ttl`
+   (including `ttl: undefined`) now throws at construction, or on the first
+   request for lazily built stores. If you roll back to `0.6.0-next.66`,
+   restore `ttl` too because `0.6.0-next.66` ignores `ttlSeconds`. See
+   [Expiry options in seconds](#expiry-options-in-seconds).
+3. **Update `replay.publish()` callers and error handling.** `publish()` now
+   resolves a structured outcome instead of a boolean and no longer throws on
+   storage, replication, or delivery failures (`catch` still fires for invalid
+   input and refused caller sequences). Remove `publishOutcome()` and
+   `features.publishOutcome`. With `localFanoutOnStorageFailure: true`, live
+   fallback runs once only after a confirmed storage refusal (never after a
+   lost reply or ambiguous error) across Redis standalone, Redis Cluster,
+   `autoResendUnfulfilledCommands: true`, application-owned Redis connections,
+   and PostgreSQL `publish()` / `publishBatch()`. See
+   [Replay publish validation and caller numbering](#replay-publish-validation-and-caller-numbering).
+4. **Replay stale-epoch `rehydrate` wire frames.** Reconnecting against a
+   stale or cleared generation now emits `rehydrate` with `{ epoch, reqId? }`
+   (`epoch: null` when absent or cleared) instead of `end { truncated: true }`.
+   Upgrade the adapter replay client together with this package. Cold
+   subscribe acknowledgements omit `epoch` without reading the replay store.
+   See [Replay epochs are opaque random integers](#replay-epochs-are-opaque-random-integers).
+5. **Multiple adapters and ESM imports.** When more than one adapter is
+   installed, set `SVELTE_REALTIME_ADAPTER` in the environment before static
+   imports and builds. Entries that load the adapter (`redis/pubsub`,
+   `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`, `redis/replay`,
+   `redis/ratelimit`, `redis/registry`, `postgres/replay`, `postgres/notify`,
+   `admission`, `safe-url`) use top-level `await` and require ESM `import`
+   (Node `require()` fails with `ERR_REQUIRE_ASYNC_MODULE`).
+6. **Replace degradation `bannerCopy` with `messageKey`.** Static `bannerCopy`
+   throws at construction. A dynamic callback that returns `bannerCopy` drops
+   only that field, keeps `streams`, `rpcs`, `retryAfterMs`, `clearCache`, and
+   jitter, and reports one diagnostic per streak. See
+   [Degradation display text uses `messageKey`](#degradation-display-text-uses-messagekey).
+7. **Capability cookie default name.** Secure cookies at path `/` now default
+   to `__Host-sauws_cap` instead of `sauws_cap`. Set `cookieName: 'sauws_cap'`
+   explicitly during rollout if `verify({ required: true })` is enabled. See
+   [Capability cookie name and browser requirements](#capability-cookie-name-and-browser-requirements).
+8. **CRDT v2 envelopes and `Uint8Array` views.** Workers send and accept only
+   version 2 base64 envelopes (other versions are dropped, counted, and
+   reported once per streak per peer) and pass `Uint8Array` views to
+   `onUpdate`, `onSyncRequest`, and `onSyncReply`. See
+   [Redis CRDT bus envelopes](#redis-crdt-bus-envelopes).
+9. **Database error wrapping.** Redis and PostgreSQL outages and timeouts now
+   reject with `ConnectionError` (`CONNECTION_FAILED`) or `TimeoutError`
+   (`OPERATION_TIMEOUT`) with the redacted driver error in `error.cause`.
+   Missing connection settings throw `TypeError`. See
+   [Database error codes](#database-error-codes).
+10. **Shared circuit breaker admission.** While a shared breaker is open,
+    awaited operations on Redis locks, sessions, clocks, publish-rate, and
+    registry lookups fail fast with `CircuitBrokenError` (and leader election
+    returns `false`). Owned lease renewals, session revocations (`delete`,
+    `purgeUser`, `clear`), disconnect cleanup, and custom observers without
+    `guard()` continue working without settling another caller's probe.
+11. **Room erasure and cursor ACLs.** `createForgetStore` accepts
+    `options.roomStore = { redis, key }` from Realtime (and forwards it
+    through composed stores); without it, a prefixed wrapper sweeps both its
+    prefixed and unprefixed room keys and deduplicates owner successions. For
+    Redis cursors, ensure ACLs allow renaming and retiring generation keys.
+    See [Room keys when `platform.redis` becomes the wrapper](#room-keys-when-platformredis-becomes-the-wrapper)
+    and [Redis cursor erasure receipts](#redis-cursor-erasure-receipts).
+12. **Publish middleware, validation, metrics, and TypeScript.**
+    - Middleware below `bus.wrap()` keeps receiving the original application
+      `data`; use `resolvePublishData(data)` when inspecting publishes that
+      carry an `onCommit` callback.
+    - `createPgClient({ connectionString: process.env.DATABASE_URL })`
+      compiles under strict TypeScript; `createPgClient({})` stays a compile
+      error. Extend `PgClientOptions` or `NotifyBridgeOptions` with `&`
+      intersections. `ws` parameters use `WebSocket<any>` (type custom fields
+      on `ws` or store them in `ws.getUserData()`).
+    - Named webhook control keys must be strings (numeric keys throw).
+      `attachClockFence` refuses a sampler created without `fence`.
+    - Prometheus async `gauge.collect()` keeps samples set before the first
+      `await` and omits the gauge with a diagnostic otherwise;
+      `upgrade_bucket_rejected_total` stays unlabelled and
+      `upgrade_bucket_capacity_rejected_total` tracks local-capacity refusals.
+    - PostgreSQL notifications preserve gap reason `'reconnect'`.
+    - Test helpers: `_resetCountersForTesting` was removed from `/assert`, and
+      calling `mockWs.close()` twice now throws like a real socket. See
+      [Test-only](#5-test-only).
 
 ## Prerequisites and upgrade order
 
@@ -329,7 +427,7 @@ Rename `ttl` to `ttlSeconds` and keep the same numeric value for each of the fol
 
 For example, change `createReplay(redis, { ttl: 3600 })` to
 `createReplay(redis, { ttlSeconds: 3600 })` for one hour of retention.
-The old key throws at construction, even if you supply both names.
+The old key throws at construction, including `ttl: undefined` and when you supply both names.
 For a lazily created store this happens on the first request. If you roll
 back to next.66, restore `ttl` too. That version ignores `ttlSeconds`,
 which can leave replay data without a time limit.
@@ -1133,7 +1231,7 @@ on each request and redirect.
 
 ### WebSocket arguments
 
-TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.
+TypeScript now checks socket arguments against the adapter's `WebSocket<T>`. Pass the socket from the hook, as in `presence.join(ws, topic, platform)`. Passing `ws.getUserData()` or the platform in place of the socket is a type error, and reading or assigning custom fields directly on `ws` inside hooks requires typing the socket or storing per-connection data on `ws.getUserData()`. For tests, use `mockWs(userData)` from `svelte-adapter-uws-extensions/testing` in place of a partial socket.
 
 ### Presence selection must return an object
 
