@@ -84,7 +84,7 @@ when constructing a shared store. Await its backend operations.
 | [svelte-adapter-uws-extensions/redis/webhook-controls](../src/redis/webhook-controls.d.ts) | Share webhook admission, retry budgets and endpoint ejection | Redis | Redis client and authorized keys/topics | Supported API | [Webhook delivery controls](extensions/webhook-controls.md) |
 | [svelte-adapter-uws-extensions/safe-url](../src/shared/safe-url.d.ts) | Validate outbound destination URLs | None | Server integration | Supported API | [URL safety (SSRF)](extensions/safe-url.md) |
 | [svelte-adapter-uws-extensions/sensitive](../src/shared/sensitive.d.ts) | Strip sensitive diagnostic fields | None | Server integration | Supported API | [Sensitive data](extensions/sensitive.md) |
-| [svelte-adapter-uws-extensions/sim](../src/sim.d.ts) | Run seeded multi-instance fault simulations | Install `fengari@0.1.5` for Redis presence | Development or test process | Testing utility | [Testing](extensions/testing.md) |
+| [svelte-adapter-uws-extensions/sim](../src/sim.d.ts) | Run seeded multi-instance fault simulations | Install `fengari@0.1.5` for Redis presence and replay | Development or test process | Testing utility | [Testing](extensions/testing.md) |
 | [svelte-adapter-uws-extensions/testing](../src/testing/index.d.ts) | Use deterministic client and platform doubles | None | Development or test process | Testing utility | [Testing](extensions/testing.md) |
 
 ## Shared helpers

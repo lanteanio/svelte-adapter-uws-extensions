@@ -1,4 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
 import {
 	judge,
@@ -7,7 +9,7 @@ import {
 	installSignalCleanup,
 	SIGNAL_EXIT_CODES,
 	ROSTER_KEYS,
-	readFlag,
+	readOptions,
 	quantile,
 	retainedBytes,
 	HANDLE_TOLERANCE,
@@ -291,12 +293,23 @@ describe('leak lane interrupt', () => {
 
 describe('leak lane helpers', () => {
 	it('reads flags in both spellings and refuses a missing value', () => {
-		expect(readFlag(['--minutes', '2'], 'minutes', '3')).toBe('2');
-		expect(readFlag(['--minutes=5'], 'minutes', '3')).toBe('5');
-		expect(readFlag([], 'minutes', '3')).toBe('3');
-		expect(() => readFlag(['--minutes'], 'minutes', '3')).toThrow('requires a value');
-		expect(() => readFlag(['--minutes', '--backend'], 'minutes', '3')).toThrow('requires a value');
+		expect(readOptions([])).toMatchObject({ minutes: 3, backend: 'redis' });
+		expect(readOptions(['--minutes', '2', '--out', 'records'])).toMatchObject({ minutes: 2, outDir: 'records' });
+		expect(readOptions(['--minutes=5', '--backend=cluster'])).toMatchObject({ minutes: 5, backend: 'cluster' });
+		for (const argv of [['--minutes'], ['--minutes='], ['--minutes', '--backend'], ['--minutes', '61'], ['--backend', 'valkey'], ['--out='], ['--out', '--backend']]) {
+			expect(() => readOptions(argv), argv.join(' ')).toThrow();
+		}
 	});
+
+	it.each([['--nope'], ['--minute=1'], ['cluster']])('refuses %s before starting anything', argument => {
+		// Without a PATH the lane could not reach Docker even if it tried.
+		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH'));
+		const script = fileURLToPath(new URL('../scripts/leak-lane.js', import.meta.url));
+		const run = spawnSync(process.execPath, [script, argument], { encoding: 'utf8', env, windowsHide: true });
+		expect(run.status).toBe(2);
+		expect(run.stderr).toContain(argument.split('=')[0]);
+		expect(run.stdout).toBe('');
+	}, 30_000);
 
 	it('takes quantiles and retained bytes the way the verdict reads them', () => {
 		expect(quantile([], 0.95)).toBe(0);

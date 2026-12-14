@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { runSim } from 'svelte-adapter-uws/sim';
 import { createCursor } from '../../src/redis/cursor.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
@@ -235,7 +236,6 @@ describeUWS('viewport reports on the adapter test server', () => {
 	afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 	it('records nothing for a socket whose connection has closed', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		const cursor = createCursor(mockRedisClient('viewport-release-server:'), { ...options, viewport: true });
 		const sockets = [], closes = [];

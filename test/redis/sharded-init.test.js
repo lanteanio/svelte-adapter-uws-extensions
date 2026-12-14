@@ -4,6 +4,7 @@
 // every connection for as long as activation fails. `init` runs once at
 // startup and activates the bus for every connection after it.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
@@ -76,7 +77,6 @@ function probedBus(refuse) {
 }
 
 async function serve(handler) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const server = await createTestServer({ handler });
 	cleanups.push(() => server.close());
 	return server;

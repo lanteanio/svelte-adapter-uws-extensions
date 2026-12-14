@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createPresence } from '../../src/redis/presence.js';
 import { createPresence as createMemoryPresence } from 'svelte-adapter-uws/plugins/presence';
 import { createMetrics } from '../../src/prometheus/index.js';
@@ -41,7 +42,6 @@ async function connect(url) {
 }
 
 async function start(redis, key, clientUpdateFields) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const presence = createPresence(redis, { key, clientUpdateFields, topicThrottle: 0, binary: false });
 	const server = await createTestServer({
 		handler: {
@@ -76,7 +76,6 @@ async function snapshot(server) {
 
 describeUWS('wire subscription to a Redis presence tap', () => {
 	it('refuses the tap at the cap and admits it after a slot opens', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const tracker = createPresence(mockRedisClient('presence-cap:'), {});
 		let socket;
 		let first = true;
@@ -113,7 +112,6 @@ describeUWS('wire subscription to a Redis presence tap', () => {
 	});
 
 	it('reports participant cap refusal like the adapter on the wire and on direct join', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const redis = mockRedisClient('presence-join-cap:');
 		const metrics = createMetrics();
 		const tracker = createPresence(redis, { metrics, binary: false });

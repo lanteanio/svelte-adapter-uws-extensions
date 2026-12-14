@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { createCursor as createMemoryCursor, WsClosedError as AdapterWsClosedError } from 'svelte-adapter-uws/plugins/cursor';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -561,7 +562,6 @@ describeUWS('cursor subscriptions on the adapter test server', () => {
 	 * through `platform.checkSubscribe`.
 	 */
 	async function serve() {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		const cursor = createCursor(mockRedisClient('withdrawal-server:'), options);
 		let park = null;

@@ -14,6 +14,10 @@
   <a href="https://svelte-realtime-demo.lantean.io/">Live demo</a>
 </p>
 
+When clients connect to different servers, an in-memory publish on one cannot
+reach the other. This package relays messages and shared state through Redis
+and stores replay history, tasks and jobs in PostgreSQL.
+
 ## Quick start
 
 ```sh
@@ -33,19 +37,18 @@ import uws from 'svelte-adapter-uws/vite';
 export default { plugins: [sveltekit({ adapter: adapter({ websocket: true }) }), uws()] };
 ```
 
+<!-- doc-code: no-run reason="external-service: connects to the local Redis container" -->
 ```js
 // src/lib/server/redis.js
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
-export function connectRedis() {
-  return createRedisClient({ url: 'redis://127.0.0.1:26379' });
-}
+export const redis = createRedisClient({ url: 'redis://127.0.0.1:26379' });
 ```
 
 ```js
 // src/lib/server/bus.js
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
-import { connectRedis } from './redis.js';
-export const bus = createPubSubBus(connectRedis());
+import { redis } from './redis.js';
+export const bus = createPubSubBus(redis);
 ```
 
 ```js
@@ -74,7 +77,7 @@ HOST=127.0.0.1 PORT=24342 ORIGIN=http://127.0.0.1:24342 node build
 
 Open each HTTP address in a separate tab and run this in both consoles.
 
-```plain
+```js
 const chat = new WebSocket('ws://' + location.host + '/ws');
 chat.onmessage = event => console.log(event.data);
 ```
@@ -86,10 +89,11 @@ Stop both servers with Ctrl+C and run `docker stop chat-redis`.
 
 ## Why share state?
 
-When two clients connect to different servers, an in-memory publish on one
-cannot reach the other. Redis relays messages between them. PostgreSQL can
-keep history for clients that reconnect. See [how adapter plugins map to
-shared stores](docs/public-entries.md#from-adapter-plugins-to-shared-state).
+Single-instance plugins in the adapter keep rosters, rate limits, locks and
+replay buffers in one process. Once you run multiple workers or servers, move
+those stores onto Redis or PostgreSQL so every instance shares the same state
+and durable data survives restarts. See [how adapter plugins map to shared
+stores](docs/public-entries.md#from-adapter-plugins-to-shared-state).
 
 <a id="what-is-in-the-box"></a>
 ## What you get
@@ -101,12 +105,13 @@ shared stores](docs/public-entries.md#from-adapter-plugins-to-shared-state).
 - Coordinate [shared documents](docs/extensions/crdt.md) and [moving entities](docs/extensions/smooth.md).
 - [Collect replies](docs/extensions/topic-broadcast.md) from subscribers on every instance.
 - [Store sessions](docs/extensions/session.md), [find connections](docs/extensions/registry.md) and [revoke access](docs/redis-revocation.md).
-- [Acquire locks](docs/extensions/lock.md), [elect a leader](docs/extensions/leader.md) and [share a clock](docs/extensions/clock.md).
+- [Acquire locks](docs/extensions/lock.md), [elect a leader](docs/extensions/leader.md), [share a clock](docs/extensions/clock.md) and [sample clock skew](docs/extensions/clock-skew.md).
 - [Reuse completed results](docs/extensions/idempotency.md) and [erase user data](docs/extensions/erasure.md).
 - Run [tasks](docs/extensions/tasks.md), [jobs](docs/extensions/jobs.md) and [alarms](docs/extensions/alarm-store.md) after restarts.
 - [Keep failed deliveries](docs/extensions/dead-letter.md) and [limit webhook retries](docs/extensions/webhook-controls.md).
-- [Limit requests](docs/extensions/ratelimit.md), [upgrades](docs/extensions/upgrade-admission.md) and [publishes](docs/extensions/publish-rate.md).
-- [Isolate outages](docs/extensions/breaker.md) and [collect metrics](docs/reference/metrics.md).
+- [Limit requests](docs/extensions/ratelimit.md), [upgrades and capability cookies](docs/extensions/upgrade-admission.md), [publish admission](docs/extensions/admission.md) and [publish rate](docs/extensions/publish-rate.md).
+- [Isolate outages](docs/extensions/breaker.md), [collect metrics](docs/reference/metrics.md) and [check runtime invariants](docs/extensions/assert.md).
+- [Validate bus envelopes](docs/extensions/bus-validate.md), [strip sensitive fields](docs/extensions/sensitive.md) and [load Redis functions](docs/extensions/functions.md).
 
 See [all imports](docs/public-entries.md), [combined hooks](docs/extensions/combined-hooks.md)
 and [production setup](docs/setup.md#before-production).

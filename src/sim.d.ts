@@ -82,6 +82,8 @@ export interface SimPgInstanceApi {
 	clients(): SimClientFacade[];
 	platform: any;
 	server: any;
+	/** The replay tracker constructed against the shared client (when plugins includes 'replay'). */
+	replay?: any;
 }
 
 export interface SimPgApi {
@@ -109,10 +111,29 @@ export interface SimPgConfig {
 	faults?: SimFaults;
 	/** Faults applied to the cross-instance LISTEN/NOTIFY relay. */
 	relayFaults?: SimFaults;
+	/** Stateful plugins to wire per instance against the shared client. */
+	plugins?: Array<'replay'>;
+	/** Per-plugin options keyed by plugin name. */
+	pluginOptions?: Record<string, any>;
 	handler?: Record<string, any>;
 	scenario?: (api: SimPgApi, opts: { instances: number; clients: number; topics: string[] }) => void | Promise<void>;
 	gitCommit?: string;
 }
+
+/** Known simulation violation categories (open to future categories). */
+export type SimViolationCategory =
+	| 'plugin-hook-failed'
+	| 'subs.shape'
+	| 'subs.bookkeeping'
+	| 'subs.bookkeeping.missing'
+	| 'cluster.state-divergence'
+	| 'redis.replay.seq-regression'
+	| 'steady.time-nonmonotonic'
+	| 'steady.no-quiescence'
+	| 'steady.delivery-nonmonotonic'
+	| 'steady.starvation'
+	| 'topic.zero-subscribers'
+	| (string & {});
 
 export interface SimResult {
 	seed: string;
@@ -121,13 +142,15 @@ export interface SimResult {
 	steps: number;
 	virtualTimeMs: number;
 	/**
-	 * Per-step auditor violations plus the end-of-run passes, de-duplicated.
-	 * Steady-state hypothesis categories (whole-run predicates over the recorded
-	 * trajectory): `steady.time-nonmonotonic`, `steady.no-quiescence`,
-	 * `steady.delivery-nonmonotonic`, `steady.starvation`, and the terminal
+	 * Per-step auditor violations plus plugin hook failures and end-of-run
+	 * passes, de-duplicated. Includes `plugin-hook-failed` (an unexpected
+	 * throw or rejection from a requested plugin hook), `cluster.state-divergence`,
+	 * `redis.replay.seq-regression`, the steady-state hypothesis categories
+	 * (`steady.time-nonmonotonic`, `steady.no-quiescence`,
+	 * `steady.delivery-nonmonotonic`, `steady.starvation`), and the terminal
 	 * `topic.zero-subscribers`. A clean run is `[]`.
 	 */
-	invariantViolations: Array<{ category: string; context: any }>;
+	invariantViolations: Array<{ category: SimViolationCategory; context: any }>;
 	metrics: { instances: number; clients: number; framesDelivered: number };
 	/** Per-instance client frames, sorted by instance. */
 	clusterFrames: Array<{ instance: number; clients: any[][] }>;
@@ -151,7 +174,7 @@ export interface SimSwarmRun {
 	violations: number;
 	fatals: number;
 	uncaught: number;
-	violationCategories: string[];
+	violationCategories: SimViolationCategory[];
 	reproduced: boolean | null;
 }
 

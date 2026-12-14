@@ -3,6 +3,7 @@
 // bus subscribes each connection to its systemChannel with the adapter's
 // tracked server-side helper, independently of application subscribe hooks.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -48,7 +49,6 @@ async function connect(url) {
 
 /** The bus's open hook and the given subscribe hook on a real test server. */
 async function start(subscribe) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });
 	const bus = createPubSubBus(mockRedisClient('system-channel:'), { breaker, platformContract: TEST_PLATFORM_CONTRACT });
 	const server = await createTestServer({ handler: { open: (ws, ctx) => bus.hooks.open(ws, ctx), subscribe } });
@@ -95,7 +95,6 @@ describeUWS('pub/sub bus systemChannel through the real adapter', () => {
 
 	it('an application subscribeBatch refusal does not block the bus-owned channel', async () => {
 		const lines = refusals();
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const breaker = createCircuitBreaker({ failureThreshold: 1 });
 		const bus = createPubSubBus(mockRedisClient('system-channel:'), { breaker, platformContract: TEST_PLATFORM_CONTRACT });
 		let asked = 0;

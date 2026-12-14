@@ -6,6 +6,7 @@
 // before the client connects, so every `msg` frame the client sees came out
 // of the buffer.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockWs, subscribedWs } from '../helpers/mock-ws.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -104,7 +105,6 @@ const settled = (topic, reqId) => (f) =>
  *   give three buffered events, and further topics to grant on open
  */
 async function start(store, posture, { topics = [], grants = [] } = {}) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const handler = {
 		// The connection is granted GRANTED (and `grants`) server-side and nothing else.
 		open(ws, { platform }) {

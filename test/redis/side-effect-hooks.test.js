@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCursor } from '../../src/redis/cursor.js';
@@ -53,7 +54,6 @@ const plugins = {
 };
 
 async function start(plugin, wrap, options = {}) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const subscribe = wrap ? (ws, topic, ctx) => plugin.hooks.subscribe(ws, topic, ctx) : plugin.hooks.subscribe;
 	const server = await createTestServer({
 		authorizeWireSubscribe: true,
@@ -93,7 +93,6 @@ describeUWS('plugin subscribe hooks keep the server-grant gate armed', () => {
 // The sharded bus wired as its README shows: activated in init, its hooks
 // exported from the handler module. `pick` selects and optionally wraps them.
 async function startSharded(pick, extra = {}) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const redis = mockRedisClient('sharded-se:');
 	const bus = createShardedBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
 	const sockets = [];

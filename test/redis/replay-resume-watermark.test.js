@@ -10,6 +10,7 @@ import { interceptReplayRead } from '../helpers/replay-generations.js';
 // exact I/O boundary where real network latency opens the window) on a pair
 // of deferreds: the test publishes while the read is held, then releases it.
 import { describe, it, expect, afterEach } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createReplay } from '../../src/redis/replay.js';
 
@@ -102,7 +103,6 @@ const BACKENDS = [
 describeUWS('resume covered watermark through the real adapter barrier', () => {
 	for (const backend of BACKENDS) {
 		it(`${backend.name}: a publish landing in the resume window reaches the client exactly once`, async () => {
-			const { createTestServer } = await import('svelte-adapter-uws/testing');
 			const client = mockRedisClient('t:');
 			const replay = createReplay(client, backend.options);
 			const server = await createTestServer({ handler: { resume: replay.resumeHook() } });
@@ -139,7 +139,6 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 
 	for (const backend of BACKENDS) {
 		it(`${backend.name}: an offset above the counter never becomes a trusted watermark (in-window publish still arrives)`, async () => {
-			const { createTestServer } = await import('svelte-adapter-uws/testing');
 			const client = mockRedisClient('t:');
 			const replay = createReplay(client, backend.options);
 			const server = await createTestServer({ handler: { resume: replay.resumeHook() } });
@@ -175,7 +174,6 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 	}
 
 	it('contrast: swallowing the watermark degrades to at-least-once (the duplicate the report exists to remove)', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const client = mockRedisClient('t:');
 		const replay = createReplay(client);
 		const hook = replay.resumeHook();
@@ -208,7 +206,6 @@ describeUWS('resume covered watermark through the real adapter barrier', () => {
 	});
 
 	it('batch resume: each topic dedups against its own watermark', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const client = mockRedisClient('t:');
 		const replay = createReplay(client);
 		const server = await createTestServer({ handler: { resume: replay.resumeHook() } });

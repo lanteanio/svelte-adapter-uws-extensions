@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -957,7 +958,6 @@ describeUWS('gap notices on the adapter test server', () => {
 	it('gives each subscribed client the notice the realtime client reads, on its own topic', async () => {
 		// The hold before a round, shortened; every other timer keeps its delay.
 		setRuntimeEnv({ timers: { set: (cb, ms, ...args) => setTimeout(cb, Math.abs(ms - GAP_HOLD_MS) < 1 ? 10 : ms, ...args) } });
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const redis = mockRedisClient('gap-server:');
 		const subs = [];
 		const bus = createPubSubBus({ ...redis, duplicate: (o) => { const dup = redis.duplicate(o); subs.push(dup); return dup; } }, { platformContract: TEST_PLATFORM_CONTRACT });

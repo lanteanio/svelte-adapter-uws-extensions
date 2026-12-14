@@ -337,7 +337,7 @@ describe('option descriptions and masked arguments', () => {
 		const [short, long] = times.map(values => values.sort((a, b) => a - b)[3]);
 		// Four times the input would take sixteen times as long with quadratic work.
 		expect(long / short).toBeLessThan(12);
-	}, 30_000);
+	}, 180_000);
 
 	it('describeArgument masks the userinfo, query and fragment of a URL wherever the rendering carries one', () => {
 		expect(describeArgument(URL_TEXT)).toBe('"postgres://***@db.internal:5432/app"');

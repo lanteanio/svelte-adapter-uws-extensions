@@ -64,7 +64,6 @@ describe('scheduled external documentation checks', () => {
 	});
 });
 
-
 it('retains and verifies owned sibling Markdown fragments', async () => {
 	const base = 'https://github.com/lanteanio/svelte-adapter-uws';
 	const links = collectExternalUrls([{ relative: 'README.md', text: '[live](' + base + '#testing) [dead](' + base + '#retired)' }]);

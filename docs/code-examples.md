@@ -5,7 +5,7 @@ The documentation check reads fenced examples directly from the [README](../READ
 | Class | Validation |
 | --- | --- |
 | `executed` | The complete module runs in a fresh Node process against the extracted `npm pack` tarball. Exported handlers are defined, not automatically invoked. |
-| `syntax` | JavaScript parses with Acorn; TypeScript is type-checked; Svelte compiles in runes mode; JSON and YAML parse. Application-provided identifiers are recorded. |
+| `syntax` | JavaScript parses with Acorn; TypeScript is type-checked; Svelte compiles in runes mode; JSON and YAML parse. Browser snippets using standard browser globals and blocks with application-provided identifiers stay here instead of running under Node. |
 | `tutorial` | Code with application imports is parsed, package imports and immediate imported members are checked, and TypeScript is type-checked with application import shims. It needs the surrounding application to run. |
 | `fragment` | An explicitly marked handler-body excerpt cannot parse as a standalone module. The marker explains its context, so readers know where it belongs. |
 | `command` | Shell and SQL commands are reviewed instructions requiring their stated environment; the documentation check does not execute them. |

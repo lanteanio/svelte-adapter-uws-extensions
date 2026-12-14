@@ -3,6 +3,7 @@
 // would meet them on the adapter.
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { assertPlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { trackedSubscribe, trackedUnsubscribe } from 'svelte-adapter-uws/subscriptions';
 import { once } from 'node:events';
@@ -141,7 +142,6 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 	}
 
 	beforeAll(async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		server = await createTestServer({ handler: { open: (ws) => { serverWs = ws; } } });
 		client = new WebSocket(server.wsUrl);
@@ -474,7 +474,6 @@ describeUWS('mockPlatform against the adapter test platform: refused names and v
 	});
 
 	it('matches open and closed socket operations and return values across platform members', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		let real;
 		let resolveClose;

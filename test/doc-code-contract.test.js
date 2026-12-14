@@ -99,4 +99,31 @@ describe('documentation examples', () => {
 		expect(() => checkExamples({ 'README.md': badReason })).toThrow(/no-run reason/);
 	});
 
+	it('accepts browser globals without running client snippets under Node', () => {
+		const browserJs = [
+			'```js',
+			"const chat = new WebSocket('ws://' + location.host + '/ws');",
+			'chat.onmessage = event => console.log(event.data);',
+			'```'
+		].join('\n');
+		const jsBlocks = checkExamples({ 'README.md': browserJs });
+		expect(jsBlocks[0]).toMatchObject({ classification: 'syntax', reason: 'not runnable: requires-browser' });
+
+		const browserTs = [
+			'```ts',
+			"const chat = new WebSocket('ws://' + location.host + '/ws');",
+			'chat.onmessage = (event: MessageEvent) => console.log(event.data);',
+			'```'
+		].join('\n');
+		const tsBlocks = checkExamples({ 'README.md': browserTs });
+		expect(tsBlocks[0]).toMatchObject({ classification: 'syntax', reason: 'not runnable: requires-browser' });
+
+		const broken = [
+			'```js',
+			"const chat = new WebSocket('ws://' + location.host + '/ws');",
+			'missingHelper(chat);',
+			'```'
+		].join('\n');
+		expect(() => checkExamples({ 'README.md': broken })).toThrow('missing import or declaration for missingHelper');
+	});
 });

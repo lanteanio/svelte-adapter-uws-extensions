@@ -68,6 +68,18 @@ const STANDARD_AMBIENT = new Set([
 	'DecompressionStream', 'DOMException', 'reportError'
 ]);
 
+/**
+ * Standard browser globals that client snippets may reference without an
+ * import or ambient marker. Kept separate from STANDARD_AMBIENT so blocks
+ * using them parse and type-check as `syntax` rather than running under Node.
+ */
+const BROWSER_AMBIENT = new Set([
+	'window', 'self', 'document', 'navigator', 'location', 'history',
+	'WebSocket', 'EventSource', 'localStorage', 'sessionStorage',
+	'CustomEvent', 'CloseEvent', 'ErrorEvent', 'HTMLElement',
+	'requestAnimationFrame', 'cancelAnimationFrame'
+]);
+
 function normalized(source) {
 	return source.replace(/\r\n?/g, '\n');
 }
@@ -669,8 +681,17 @@ export function classifyBlock(block, rootDirectory = root) {
 	const examplePage = block.document === 'README.md' || /^docs\/(extensions|reference|operations)\//.test(block.document);
 	if (examplePage || marker?.directive === 'ambient') {
 		const provided = new Set(ambientNamesOf(block));
-		const missing = analysis.free.filter(name => !provided.has(name));
+		const missing = analysis.free.filter(name => !provided.has(name) && !BROWSER_AMBIENT.has(name));
 		if (missing.length) return { errors: [where + ': missing import or declaration for ' + missing.join(', ')] };
+	}
+	if (analysis.free.some(name => BROWSER_AMBIENT.has(name))) {
+		return {
+			record: {
+				classification: 'syntax',
+				channel: compiler,
+				reason: 'not runnable: requires-browser'
+			}
+		};
 	}
 	if (analysis.free.length || !examplePage) return { record: { classification: 'syntax', channel: compiler } };
 	if (!analysis.hasRuntimeCode) {

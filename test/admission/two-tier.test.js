@@ -7,6 +7,7 @@
 // tier sheds at the layer it owns.
 
 import { describe, it, expect, afterEach } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createAdmissionControl } from '../../src/shared/admission.js';
 
 let uWS;
@@ -98,7 +99,6 @@ describeUWS('two-tier admission (handshake + message)', { timeout: 30_000 }, () 
 		const maxConcurrent = 2;
 		const handshakes = handshakeBurst(maxConcurrent);
 
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		server = await createTestServer({
 			upgradeAdmission: { maxConcurrent },
 			handler: {
@@ -133,7 +133,6 @@ describeUWS('two-tier admission (handshake + message)', { timeout: 30_000 }, () 
 		});
 		const pressure = makePressureRef(NO_PRESSURE);
 
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		server = await createTestServer({
 			upgradeAdmission: { maxConcurrent: 16 },
 			handler: {
@@ -179,7 +178,6 @@ describeUWS('two-tier admission (handshake + message)', { timeout: 30_000 }, () 
 
 		const maxConcurrent = 1;
 		const handshakes = handshakeBurst(maxConcurrent);
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		server = await createTestServer({
 			upgradeAdmission: { maxConcurrent },
 			handler: {

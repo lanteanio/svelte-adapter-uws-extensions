@@ -8,6 +8,7 @@
 // the caller's options untouched.
 
 import { describe, it, expect } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
 import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
@@ -178,7 +179,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it('hands middleware below the bus the original data of an ordinary publish', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
 		const { b, busA, close } = await pair('middleware-data:');
 		const platform = Object.create(server.platform);
@@ -202,7 +202,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each([false, true])('resolves exact observer inputs across nested publishes (outer commit callback: %s)', async committed => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
 		const { b, busA, close } = await pair('observer-input:');
 		const platform = Object.create(server.platform);
@@ -240,7 +239,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it('preserves a callable input and its single projection through batch middleware', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
 		const { b, busA, close } = await pair('observer-batch:');
 		const platform = Object.create(server.platform);
@@ -268,7 +266,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		['publish', 'svelte-adapter-ws/testing'],
 		['publish', 'svelte-adapter-bunserve/testing']
 	])('keeps a committed %s relay on %s when its caller callback throws', async (lane, adapter) => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
 		const { b, busA, close } = await pair('single-receipts:', mockPlatform, {}, {
 			platformContract: { ...TEST_PLATFORM_CONTRACT, adapter }
@@ -290,7 +287,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each(['batch', 'publishBatched'])('preserves %s delivery when its commit callback throws', async lane => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {} });
 		const { b, busA, close } = await pair('batch-receipts:');
 		const platform = Object.create(server.platform);
@@ -334,7 +330,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it('keeps native validation and skips JSON lane serialization on egress refusal with receipts', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const server = await createTestServer({ handler: {}, egress: { topic: { messages: 1 }, windowMs: 30000 } });
 		const { b, busA, close } = await pair('refused-receipts:');
 		const platform = Object.create(server.platform);
@@ -367,7 +362,6 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 
 	it.each(['batch', 'deferred batch', 'deferred publish', 'deferred publishWire'])(
 		'keeps native and sibling data, topic and authority together for a %s receipt', async lane => {
-			const { createTestServer } = await import('svelte-adapter-uws/testing');
 			const { WebSocket } = await import('ws');
 			let serverWs;
 			const server = await createTestServer({ handler: { open(ws) { serverWs = ws; } } });

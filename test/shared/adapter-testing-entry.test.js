@@ -15,7 +15,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as acorn from 'acorn';
-import { WS_SESSION_ID } from 'svelte-adapter-uws/testing';
+import { createTestServer, WS_SESSION_ID } from 'svelte-adapter-uws/testing';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createConnectionRegistry } from '../../src/redis/registry.js';
 
@@ -135,7 +135,6 @@ try {
 	});
 
 	it('registers the session id the adapter stamped on the connection', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { WebSocket } = await import('ws');
 		const client = mockRedisClient('entry:');
 		const registry = createConnectionRegistry(client, { identify: () => 'user-a', heartbeat: 60000, ttlSeconds: 90 });

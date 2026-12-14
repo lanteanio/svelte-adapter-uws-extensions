@@ -26,6 +26,7 @@ const {
 const { createTestServer } = await adapterModule('testing', () => import('svelte-adapter-uws/testing'));
 const { TEST_PLATFORM_CONTRACT } = await adapterModule('platform-contract', () => import('svelte-adapter-uws/platform-contract'));
 import { setRuntimeEnv as extSetRuntimeEnv, resetRuntimeEnv as extResetRuntimeEnv } from './shared/runtime.js';
+import { WsClosedError } from './shared/errors.js';
 import { checkSubscriptionBookkeeping, checkRedisReplaySeqRegression, checkSharedStoreConvergence } from './shared/invariants.js';
 import { runSteadyState, faultClasses } from './shared/steadystate.js';
 import { mockRedisClient } from './testing/mock-redis.js';
@@ -70,6 +71,49 @@ function resetBothSeams() {
 }
 
 /**
+ * Expected closed-socket exits during an async hook (such as a client closing
+ * mid-join) are normal churn rather than a broken plugin hook.
+ *
+ * @param {unknown} error
+ */
+function isExpectedClosedSocketError(error) {
+	return error instanceof WsClosedError || (error instanceof Error && /** @type {any} */ (error).code === 'WS_CLOSED');
+}
+
+/**
+ * Wrap a plugin hook so unexpected throws or rejections record a
+ * `plugin-hook-failed` invariant violation while preserving synchronous return
+ * behavior, own symbol properties (such as the adapter's side-effect-only
+ * marker), and expected closed-socket exits.
+ *
+ * @param {string} plugin
+ * @param {string} name
+ * @param {Function} hook
+ * @param {(plugin: string, hook: string) => void} failed
+ */
+function wrapPluginHook(plugin, name, hook, failed) {
+	const report = (error) => {
+		if (isExpectedClosedSocketError(error)) return;
+		failed(plugin, name);
+	};
+	const wrapped = function (...args) {
+		try {
+			const result = hook.apply(this, args);
+			if (result && typeof result.then === 'function') Promise.resolve(result).catch(report);
+			return result;
+		} catch (error) {
+			report(error);
+			throw error;
+		}
+	};
+	for (const sym of Object.getOwnPropertySymbols(hook)) {
+		const desc = Object.getOwnPropertyDescriptor(hook, sym);
+		if (desc) Object.defineProperty(wrapped, sym, desc);
+	}
+	return wrapped;
+}
+
+/**
  * Construct the requested stateful redis plugins against the ONE shared client
  * and compose their createTestServer handler hooks. `replay` adds a `resume`
  * hook (gap-fill from the shared ring); `presence` ships subscribe/unsubscribe/
@@ -86,21 +130,9 @@ function resetBothSeams() {
 function buildRedisInstance(client, names, opts, userHandler, failed) {
 	const plugins = {};
 	const handler = Object.assign({}, userHandler);
-	// Observe the same result the adapter sees. An async wrapper would
-	// turn a synchronous hook into a promise and change the simulation.
 	function install(plugin, name, hook) {
 		if (!hook) return;
-		const report = () => failed(plugin, name);
-		handler[name] = function (...args) {
-			try {
-				const result = hook.apply(this, args);
-				if (result && typeof result.then === 'function') Promise.resolve(result).catch(report);
-				return result;
-			} catch (error) {
-				report();
-				throw error;
-			}
-		};
+		handler[name] = wrapPluginHook(plugin, name, hook, failed);
 	}
 	try {
 		if (names.includes('replay')) {
@@ -670,6 +702,15 @@ export async function runPgSim(config = {}) {
 		const allClients = [];
 		let totalSteps = 0;
 
+		/** @type {Array<{ category: string, context: any }>} */
+		const violations = [];
+		const seen = new Set();
+		function recordViolation(v) {
+			if (!v) return;
+			const key = v.category + ':' + JSON.stringify(v.context);
+			if (!seen.has(key)) { seen.add(key); violations.push(v); }
+		}
+
 		const pluginNames = config.plugins || [];
 		for (let i = 0; i < instances; i++) {
 			const wsFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':ws:' + i), faults: config.faults || {} });
@@ -684,7 +725,9 @@ export async function runPgSim(config = {}) {
 				// lives in the ONE shared mock-pg, so a publish on instance A is
 				// resumable from instance B.
 				plugins.replay = createPgReplay(sharedClient, (config.pluginOptions && config.pluginOptions.replay) || { size: 1000, cleanupInterval: 0 });
-				handler.resume = plugins.replay.resumeHook();
+				handler.resume = wrapPluginHook('replay', 'resume', plugins.replay.resumeHook(), (plugin, hook) => {
+					recordViolation({ category: 'plugin-hook-failed', context: { instance: i, plugin, hook } });
+				});
 			}
 			const server = await createTestServer({ handler, __app: app, __uws: uws });
 			inst.server = server;
@@ -697,15 +740,6 @@ export async function runPgSim(config = {}) {
 			const bridge = createNotifyBridge(sharedClient, { channel, multiListener: 'all', autoReconnect: false, platformContract: TEST_PLATFORM_CONTRACT });
 			inst.bridge = bridge;
 			await bridge.activate(platform);
-		}
-
-		/** @type {Array<{ category: string, context: any }>} */
-		const violations = [];
-		const seen = new Set();
-		function recordViolation(v) {
-			if (!v) return;
-			const key = v.category + ':' + JSON.stringify(v.context);
-			if (!seen.has(key)) { seen.add(key); violations.push(v); }
 		}
 		// Whole-run trajectory recorder (folded into the steady-state pass at
 		// end-of-run), mirroring the redis runner: dedup'd clock samples plus the

@@ -18,12 +18,12 @@ To share a pool with other SvelteKit server modules, use this file instead. Set 
 
 ```js
 // src/lib/server/pg.js
-import { env } from '$env/dynamic/private';
 import PgDriver from 'pg';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 
-export const pool = new PgDriver.Pool({ connectionString: env.DATABASE_URL });
-export const pg = createPgClient({ pool, connectionString: env.DATABASE_URL });
+const connectionString = process.env.DATABASE_URL;
+export const pool = new PgDriver.Pool({ connectionString });
+export const pg = createPgClient({ pool, connectionString });
 // pg.end() leaves pool open. await pg.end(), then pool.end() when the last user has stopped.
 ```
 

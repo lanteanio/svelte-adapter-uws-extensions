@@ -61,8 +61,10 @@ it('runs a linked CLI and propagates its failure even on the older Node entry ch
 			const helper = new URL('../scripts/is-main.js', import.meta.url);
 			const target = new URL('../scripts/check-packed-tree.js', import.meta.url);
 			const probe = 'import { isMain } from ' + JSON.stringify(helper.href) + '; if (!isMain({ url: ' + JSON.stringify(target.href) + ' }) || isMain({ url: ' + JSON.stringify(helper.href) + ' })) process.exitCode = 1;';
-			const fallback = spawnSync(process.execPath, ['--input-type=module', '-e', probe, entry], { encoding: 'utf8', windowsHide: true });
-			expect(fallback.status, fallback.stderr).toBe(0);
+			for (const [typed, cwd] of [[entry, undefined], [join(link, 'check-packed-tree'), undefined], ['scripts/check-packed-tree', dir]]) {
+				const fallback = spawnSync(process.execPath, ['--input-type=module', '-e', probe, typed], { cwd, encoding: 'utf8', windowsHide: true });
+				expect(fallback.status, typed + ' ' + fallback.stderr).toBe(0);
+			}
 		} finally { unlinkSync(link); }
 	} finally { rmdirSync(dir); }
 }, 20000);

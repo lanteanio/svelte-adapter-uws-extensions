@@ -7,6 +7,7 @@
 // failure streak, and the bus activates on a later open or when the breaker
 // lets a probe through.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
@@ -102,7 +103,6 @@ async function connect(url) {
 }
 
 async function serve(bus) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const server = await createTestServer({ handler: { open: (ws, ctx) => bus.hooks.open(ws, ctx), subscribe: () => null } });
 	cleanups.push(() => server.close(), () => bus.deactivate());
 	return server;

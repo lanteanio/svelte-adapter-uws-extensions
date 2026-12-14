@@ -66,7 +66,7 @@ links to individual options and examples.
 - An incomplete Redis dead-letter purge names the first unreadable record's ID in its error message. A record without a string `topic` now counts as unreadable, where the purge used to skip it and report success.
 - Redis registry routing and group subscriptions respect the shared circuit breaker. Replies to accepted requests, disconnect cleanup, the last session write and renewal of owned lock and leader leases can still run without settling another caller's probe.
 - An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
-- Redis simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
+- Redis and PostgreSQL simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects, while keeping side-effect hook markers intact and excluding expected `WsClosedError` disconnects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
 - A degradation policy callback that returns `bannerCopy` keeps its other valid fields, including retry hints and jitter. The warning names `messageKey` as its replacement.
 - Redis presence writes the rows of connected members back on the next heartbeat after Redis loses them, for example in a restart without persistence, an outage longer than `ttlSeconds` or another instance's `clear()`. Until now `list()` and new snapshots lacked those members until they rejoined.
 - Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
@@ -108,7 +108,6 @@ links to individual options and examples.
 - Single Redis rate limiters with `budget: 'tenant'` separate tenant IDs containing lone surrogates from literal replacement characters. [Reapply bans](MIGRATION.md#rate-limit-no-key-bucket-encoding-and-admin-validation) for malformed IDs after upgrading.
 - Count reads that skip malformed Redis dead-letter records without exposing their payloads.
 - Keep all upgrade refusals in the unlabelled `upgrade_bucket_rejected_total`. The new `upgrade_bucket_capacity_rejected_total` counts the subset caused by local capacity. Evict idle replay ASK sockets in least recently used order.
-- Use the support matrix service images for local integration runs and include declared odd Node releases in CI.
 - Pin PostgreSQL replay cleanup to READ COMMITTED and align replay publish options with the adapter.
 - Use the ioredis 5 AUTH handshake directly and document the cause of authentication refusals.
 - Document Redis Cluster prefix migration and verify idempotent replay slot routing and assembled group scripts on Redis 6.

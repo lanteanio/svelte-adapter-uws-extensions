@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRelayCodecs } from '../../src/redis/_relay-codec.js';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
@@ -97,7 +98,6 @@ async function connect(url, caps) {
  * bus) and one publishing peer on the same Redis.
  */
 async function cluster(kind, codec) {
-	const { createTestServer } = await import('svelte-adapter-uws/testing');
 	const redis = mockRedisClient(kind + '-codec:');
 	const server = await createTestServer({ handler: {} });
 	const receiver = buses[kind].create(redis);

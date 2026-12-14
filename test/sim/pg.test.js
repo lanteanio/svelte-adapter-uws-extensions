@@ -52,6 +52,32 @@ describe('runPgSim - replay (cross-instance resume over the shared durable ring)
 		const original = await runPgSim({ instances: 2, clients: 0, topics: ['room'], plugins: ['replay'], seed: 'pg-replay-repro', scenario: replayScenario });
 		expect((await replayPgSim(original)).reproduced).toBe(true);
 	});
+
+	it('records plugin-hook-failed when the replay resume hook rejects', async () => {
+		const result = await runPgSim({
+			instances: 1, clients: 0, topics: ['room'], plugins: ['replay'], seed: 'pg-resume-fail',
+			scenario: async (api) => {
+				const late = api.instance(0).connect();
+				await api.advance();
+				late.subscribe('room');
+				await api.advance();
+				const origQuery = api.client.query.bind(api.client);
+				api.client.query = (sql, params, opts) => {
+					const text = typeof sql === 'string' ? sql : sql?.text || '';
+					if (text.includes('svti_replay_seq')) {
+						return Promise.reject(new Error('pg epoch read failed'));
+					}
+					return origQuery(sql, params, opts);
+				};
+				late.send({ type: 'resume', sessionId: 's1', lastSeenSeqs: { room: 0 }, lastSeenEpochs: { room: 1 } });
+				await api.advance();
+			}
+		});
+		expect(result.invariantViolations).toEqual([
+			{ category: 'plugin-hook-failed', context: { instance: 0, plugin: 'replay', hook: 'resume' } }
+		]);
+		expect((await replayPgSim(result)).reproduced).toBe(true);
+	});
 });
 
 describe('runPgSim - advisory-lock leader election (cross-instance contention)', () => {

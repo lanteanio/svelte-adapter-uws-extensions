@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import {
 	definePlatformContract,
 	INVALID_PLATFORM_CONTRACT,
@@ -324,7 +325,6 @@ describe('platform capability activation contracts', () => {
 
 	describeUWS('against real createTestServer', () => {
 		it('rejects createTestServer under default production contract and accepts it under TEST_PLATFORM_CONTRACT', async () => {
-			const { createTestServer } = await import('svelte-adapter-uws/testing');
 			const server = await createTestServer({ handler: {} });
 			cleanups.push(() => server.close());
 

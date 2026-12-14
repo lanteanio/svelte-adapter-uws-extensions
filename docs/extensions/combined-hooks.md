@@ -33,7 +33,7 @@ export async function open(ws, ctx) {
 }
 
 export function subscribe(ws, topic, ctx) {
-  if (topic !== 'chat' && topic !== '__presence:chat') return false;
+  if (topic !== 'chat') return false;
   return presence.hooks.subscribe(ws, topic, ctx);
 }
 

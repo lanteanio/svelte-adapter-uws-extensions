@@ -114,6 +114,48 @@ describe('runRedisSim - presence (cross-instance roster convergence)', () => {
 		expect((await replayRedisSim(result)).reproduced).toBe(true);
 	});
 
+	it('keeps an armed server-grant gate closed for an ungranted topic when presence is enabled', async () => {
+		let roster;
+		const result = await runRedisSim({
+			instances: 1, clients: 0, topics: ['secret', 'allowed'], plugins: ['presence'], seed: 'presence-gate',
+			handler: { upgrade: () => ({ id: 'u1' }) },
+			scenario: async (api) => {
+				const inst = api.instance(0);
+				inst.platform.authorizeWireSubscribe();
+				const c = inst.connect();
+				await api.advance();
+				c.subscribe('secret', 1);
+				await api.advance();
+				expect(await inst.platform.subscribe(c.serverWs, 'allowed')).toBe(null);
+				await api.advance();
+				roster = await inst.presence.list('allowed');
+			}
+		});
+		expect(result.finalState[0].topicCounts).toEqual({ '__presence:allowed': 1, allowed: 1 });
+		expect(roster.map((u) => u.id)).toEqual(['u1']);
+		expect(result.invariantViolations).toEqual([]);
+		expect(result.clusterFrames[0].clients[0]).toContainEqual(
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'secret', ref: 1, reason: 'FORBIDDEN' })
+		);
+		expect((await replayRedisSim(result)).reproduced).toBe(true);
+	});
+
+	it('does not record WsClosedError as a failed hook when a client closes during its join', async () => {
+		const result = await runRedisSim({
+			instances: 1, clients: 0, topics: ['secret'], plugins: ['presence'], seed: 'presence-close-during-join',
+			handler: { upgrade: () => ({ id: 'u1' }) },
+			scenario: async (api) => {
+				const c = api.instance(0).connect();
+				await api.advance();
+				c.subscribe('secret');
+				c.close();
+				await api.advance();
+			}
+		});
+		expect(result.invariantViolations).toEqual([]);
+		expect((await replayRedisSim(result)).reproduced).toBe(true);
+	});
+
 	it('reproduces a presence run bit-for-bit', async () => {
 		const scenario = async (api) => {
 			for (const [i, id] of [[0, 'alice'], [1, 'bob'], [0, 'carol']]) {

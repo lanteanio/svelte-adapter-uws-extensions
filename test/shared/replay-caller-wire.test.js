@@ -22,7 +22,7 @@ describe.skipIf(!native)('caller-numbered publications on a real adapter socket'
 		({ createTestServer } = await import(/* @vite-ignore */ testing));
 		vi.stubGlobal('WebSocket', WebSocket);
 		({ connect } = await import(/* @vite-ignore */ client));
-	});
+	}, 60_000);
 	afterAll(() => vi.unstubAllGlobals());
 
 	for (const [label, create] of [

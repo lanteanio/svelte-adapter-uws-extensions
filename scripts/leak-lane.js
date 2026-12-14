@@ -66,6 +66,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { parseArgs } from 'node:util';
 import { detectGrowth } from 'svelte-adapter-uws/sim';
 import { isCluster } from '../src/shared/cluster.js';
 
@@ -394,17 +395,30 @@ export function installSignalCleanup({ target = process, children, teardown, exi
 	};
 }
 
-/** Read either --name value or --name=value without silently dropping a value. */
-export function readFlag(argv, name, fallback) {
-	const key = `--${name}`;
-	const at = argv.findIndex((arg) => arg === key || arg.startsWith(key + '='));
-	if (at < 0) return fallback;
-	const inline = argv[at].startsWith(key + '=');
-	const value = inline ? argv[at].slice(key.length + 1) : argv[at + 1];
-	if (value === undefined || value === '' || (!inline && value.startsWith('--'))) {
-		throw new Error(`${key} requires a value`);
+/**
+ * Read the command line. A run takes minutes and boots a backend, so anything
+ * it does not recognize is refused here, before the first side effect.
+ *
+ * @param {string[]} argv
+ */
+export function readOptions(argv) {
+	const { values } = parseArgs({
+		args: argv,
+		options: {
+			minutes: { type: 'string', default: '3' },
+			backend: { type: 'string', default: 'redis' },
+			out: { type: 'string', default: DEFAULT_OUT }
+		}
+	});
+	const minutes = Number(values.minutes);
+	if (!Number.isFinite(minutes) || minutes < 1 || minutes > 60) {
+		throw new Error(`--minutes must be a number from 1 to 60, got "${values.minutes}"`);
 	}
-	return value;
+	if (values.backend !== 'redis' && values.backend !== 'cluster') {
+		throw new Error(`--backend must be redis or cluster, got "${values.backend}"`);
+	}
+	if (!values.out?.trim() || values.out.startsWith('--')) throw new Error('--out requires a directory');
+	return { minutes, backend: values.backend, outDir: values.out };
 }
 
 // ---------------------------------------------------------------------------
@@ -910,19 +924,14 @@ function report(record) {
 }
 
 async function main() {
-	const argv = process.argv.slice(2);
-	const minutesText = readFlag(argv, 'minutes', '3');
-	const minutes = Number(minutesText);
-	if (!Number.isFinite(minutes) || minutes < 1 || minutes > 60) {
-		console.error(`--minutes must be a number from 1 to 60, got "${minutesText}"`);
+	let options;
+	try {
+		options = readOptions(process.argv.slice(2));
+	} catch (err) {
+		console.error(`[leak-lane] ${err.message}`);
 		process.exit(2);
 	}
-	const backend = readFlag(argv, 'backend', 'redis');
-	if (backend !== 'redis' && backend !== 'cluster') {
-		console.error(`--backend must be redis or cluster, got "${backend}"`);
-		process.exit(2);
-	}
-	const outDir = readFlag(argv, 'out', DEFAULT_OUT);
+	const { minutes, backend, outDir } = options;
 
 	console.log(`[leak-lane] ${backend}: warmup ${WARMUP_MS / 1000}s, collect, resettle ${RESETTLE_MS / 1000}s unsampled, ` +
 		`settle until steady, then a ${minutes} minute window`);
