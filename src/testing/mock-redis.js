@@ -703,6 +703,12 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const entry = sortedSets.get(key)?.find((e) => String(e.member) === String(member));
 				return entry ? scoreText(entry.score) : null;
 			},
+			zrank(key, member) {
+				const set = sortedSets.get(key);
+				if (!set) return null;
+				const idx = set.findIndex((e) => String(e.member) === String(member));
+				return idx === -1 ? null : idx;
+			},
 			zcount(key, min, max) {
 				const matches = scoreRange(min, max);
 				return (sortedSets.get(key) ?? []).filter(entry => matches(entry.score)).length;
@@ -717,7 +723,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				const e = stop < 0 ? len + stop : Math.min(stop, len - 1);
 				if (s > e) return [];
 				const entries = set.slice(s, e + 1);
-				return String(scores).toUpperCase() === 'WITHSCORES' ? entries.flatMap(entry => [entry.member, String(entry.score)]) : entries.map(entry => entry.member);
+				return String(scores).toUpperCase() === 'WITHSCORES' ? entries.flatMap(entry => [entry.member, scoreText(entry.score)]) : entries.map(entry => entry.member);
 			},
 			zrevrange(key, start, stop) {
 				const set = sortedSets.get(key);

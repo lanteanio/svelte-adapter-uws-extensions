@@ -168,6 +168,32 @@ describe.each([false, true])('redis ordered alarms (cluster=%s)', cluster => {
 		expect(seen[0]).toBe('same:000');
 		expect(seen[269]).toBe('same:269');
 		expect(seen[270]).toBe('after:valid');
+
+		// Binary-search fallback: if the cursor topic was deleted or rescheduled
+		// to another score between pages, pagination still resumes at the exact
+		// next lexicographic member in the same-score bucket without scanning.
+		await client.redis.zrem(dueKey, 'same:150');
+		const afterDeleted = await bounded.due(2000, { after: { fireAt: 1000, topic: 'same:150' }, limit: 3 });
+		expect(afterDeleted.map(r => r.topic)).toEqual(['same:151', 'same:152', 'same:153']);
+
+		await client.redis.zadd(dueKey, 5000, 'same:160');
+		const afterMoved = await bounded.due(2000, { after: { fireAt: 1000, topic: 'same:160' }, limit: 2 });
+		expect(afterMoved.map(r => r.topic)).toEqual(['same:161', 'same:162']);
+
+		// Non-existent score bucket resumes at the next higher score.
+		const afterEmptyBucket = await bounded.due(2000, { after: { fireAt: 999, topic: 'zzz' }, limit: 2 });
+		expect(afterEmptyBucket.map(r => r.topic)).toEqual(['same:000', 'same:001']);
+	});
+	it('clamps per-call due() limit to the maximum page bound', async () => {
+		const bounded = createAlarmStore(client, { dueBatch: 100 });
+		const dueKey = client.key('alarm:{alarms}:due');
+		const entries = [];
+		for (let i = 0; i < 1050; i++) {
+			entries.push(1000, 'cap:' + String(i).padStart(4, '0'));
+		}
+		await client.redis.zadd(dueKey, ...entries);
+		const page = await bounded.due(2000, { limit: 5000 });
+		expect(page).toHaveLength(1000);
 	});
 	it('validates due() pagination options', async () => {
 		for (const bad of [

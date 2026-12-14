@@ -168,7 +168,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each([undefined, { compress: false }, { compress: true }])('keeps compression %j when a peer falls back from a batch to individual publishes', async options => {
-		const { b, wrapped, close } = await pair('batch-compression-fallback:', mockPlatform, { platformContract: mockPlatformContractWithout('publishBatched') });
+		const { b, wrapped, close } = await pair('batch-compression-fallback:', mockPlatform, { platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') });
 		try {
 			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data: 1, options: { seq: false } }], options);
 			await until(() => b.published.length === 1);
@@ -446,7 +446,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	});
 
 	it.each([false, true])('coalesces before relay filtering and shard routing (individual fallback=%s)', async fallback => {
-		const { a, b, busB, wrapped, close } = await pair('batch-coalesce:', mockPlatform, fallback ? { platformContract: mockPlatformContractWithout('publishBatched') } : {});
+		const { a, b, busB, wrapped, close } = await pair('batch-coalesce:', mockPlatform, fallback ? { platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') } : {});
 		await follow(busB, 'other');
 		try {
 			wrapped.publishBatched([

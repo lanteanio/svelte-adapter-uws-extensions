@@ -1784,23 +1784,29 @@ export function createCrdtCluster(client, options = {}) {
 			throw err;
 		}
 
+		const abortLease = async () => {
+			freshLeases.delete(topic);
+			await releaseOwner(key, owner);
+		};
+
 		if (newlyAcquired) {
 			freshLeases.add(topic);
 			if (!synced && known.has(topic)) {
+				let owned;
 				try {
 					reached = await syncRound(topic);
 					if (destroyed) {
-						await releaseOwner(key, owner);
+						await abortLease();
 						return { acquired: false, fresh: false, fence: null };
 					}
 					await awaitRelayed(topic);
 					assertSynced(topic, reached);
+					sentAt = monotonicNow();
+					owned = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, owner, persistLeaseMs);
 				} catch (err) {
-					await releaseOwner(key, owner);
+					await abortLease();
 					throw err;
 				}
-				sentAt = monotonicNow();
-				const owned = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, owner, persistLeaseMs);
 				if (Number(owned) !== 1) {
 					freshLeases.delete(topic);
 					return { acquired: false, fresh: false, fence: null };
@@ -1808,17 +1814,17 @@ export function createCrdtCluster(client, options = {}) {
 			}
 		}
 		if (destroyed || monotonicNow() - sentAt >= persistLeaseMs) {
-			await releaseOwner(key, owner);
+			await abortLease();
 			return { acquired: false, fresh: false, fence: null };
 		}
 		if (inflight.has(topic)) {
-			await releaseOwner(key, owner);
+			await abortLease();
 			throw relayPending();
 		}
 		try {
 			assertSynced(topic, reached);
 		} catch (err) {
-			await releaseOwner(key, owner);
+			await abortLease();
 			throw err;
 		}
 		const fresh = freshLeases.delete(topic);
@@ -1889,9 +1895,10 @@ export function createCrdtCluster(client, options = {}) {
 					leaseDeadline = tickSentAt + persistLeaseMs;
 					mLeaseRenewals?.inc();
 				}
-			}, () => {
+			}, (err) => {
 				renewing = false;
 				if (stopped || lost) return;
+				report(err);
 				if (destroyed || monotonicNow() >= leaseDeadline) markLost();
 			});
 		}, renewIntervalMs);

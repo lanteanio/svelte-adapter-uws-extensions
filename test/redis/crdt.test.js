@@ -2613,4 +2613,67 @@ describe('createCrdtCluster renewed and fenced persist lease', () => {
 			a.destroy();
 		}
 	});
+
+	it('clears freshLeases on aborted acquire and reports renewal errors to onError', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtrenewerr:');
+		const errors = [];
+		const a = createCrdtCluster(client, { persistLeaseMs: 3000, onError: (err) => errors.push(err) });
+		try {
+			// Inject a renewal error on the first renewal tick and verify it surfaces to onError.
+			const origEvalsha = client.redis.evalsha.bind(client.redis);
+			const origEval = client.redis.eval.bind(client.redis);
+			let failNextRenew = false;
+			const wrapEval = (orig) => async (...args) => {
+				if (failNextRenew) {
+					failNextRenew = false;
+					throw new Error('redis renew blip');
+				}
+				return orig(...args);
+			};
+			client.redis.evalsha = wrapEval(origEvalsha);
+			client.redis.eval = wrapEval(origEval);
+
+			const gate = Promise.withResolvers();
+			const running = a.withPersistLease('board:err', async () => {
+				failNextRenew = true;
+				await gate.promise;
+				return 'ok';
+			});
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(errors.some((e) => e instanceof Error && e.message.includes('redis renew blip'))).toBe(true);
+			gate.resolve();
+			const res = await running;
+			expect(res.acquired).toBe(true);
+			expect(res.value).toBe('ok');
+
+			// A failed/aborted lease acquisition must clear freshLeases so a
+			// subsequent non-fresh upgrade never erroneously reports fresh: true.
+			let stallNextAcquire = true;
+			const wrapStall = (orig) => async (...args) => {
+				const out = await orig(...args);
+				if (stallNextAcquire && Array.isArray(out) && Number(out[0]) === 1) {
+					stallNextAcquire = false;
+					await vi.advanceTimersByTimeAsync(4000);
+				}
+				return out;
+			};
+			client.redis.evalsha = wrapStall(origEvalsha);
+			client.redis.eval = wrapStall(origEval);
+
+			const timedOut = await a.withPersistLease('board:stale-fresh', () => 'never');
+			expect(timedOut.acquired).toBe(false);
+			client.redis.evalsha = origEvalsha;
+			client.redis.eval = origEval;
+
+			// Simulate an already-owned lease (newlyAcquired === false upgrade):
+			// if freshLeases had leaked above, fresh would falsely be true here.
+			const leaseKey = client.key('crdt:persist:board:stale-fresh');
+			await client.redis.set(leaseKey, a.instanceId, 'PX', 3000);
+			const upgraded = await a.withPersistLease('board:stale-fresh', ({ fresh }) => fresh);
+			expect(upgraded.acquired).toBe(true);
+			expect(upgraded.fresh).toBe(false);
+		} finally {
+			a.destroy();
+		}
+	}));
 });

@@ -15,6 +15,9 @@ export const MAX_ALARM_EXECUTIONS_PAGE = 1000;
 /** Maximum zero-based offset for offset-based `due()` pagination. */
 export const MAX_ALARM_DUE_OFFSET = 100000;
 
+/** Maximum page size accepted by per-call `due(nowMs, { limit })`. */
+export const MAX_ALARM_DUE_LIMIT = 1000;
+
 export function assertAlarmGeneration(value, moduleLabel = 'alarm-store') {
 	if (typeof value !== 'string' || value.length > MAX_ALARM_GENERATION.length || !/^[1-9][0-9]*$/.test(value) || (value.length === MAX_ALARM_GENERATION.length && value > MAX_ALARM_GENERATION)) {
 		throw new TypeError(`${moduleLabel}: generation must be a positive decimal string no greater than ${MAX_ALARM_GENERATION}`);
@@ -84,10 +87,11 @@ export function alarmDueOptions(options, defaultLimit, moduleLabel = 'alarm-stor
 	if (typeof options !== 'object' || Array.isArray(options)) {
 		throw new TypeError(`${moduleLabel}: due options must be an object`);
 	}
-	const limit = options.limit ?? defaultLimit;
-	if (!Number.isSafeInteger(limit) || limit < 1) {
+	const rawLimit = options.limit ?? defaultLimit;
+	if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) {
 		throw new TypeError(`${moduleLabel}: limit must be a positive integer`);
 	}
+	const limit = Math.min(rawLimit, Math.max(defaultLimit, MAX_ALARM_DUE_LIMIT));
 	const hasOffset = options.offset !== undefined && options.offset !== null;
 	if (hasOffset && !allowOffset) {
 		throw new TypeError(`${moduleLabel}: due does not support offset pagination; use after: { fireAt, topic }`);

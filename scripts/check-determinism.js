@@ -132,7 +132,7 @@ function walk(dir, out) {
 const SEAM_SUPPRESSIBLE = new Set(['randomBytes', 'randomUUID', 'randomInt', 'getRandomValues']);
 
 // Names imported from the injectable runtime module: a leading `import { ... }`
-// whose source path ends in `runtime.js` or the `shared/time.js` re-export.
+// whose source path ends in `runtime.js`.
 // Multi-line import blocks are handled by scanning to the closing brace.
 function runtimeImportedNames(text) {
 	const names = new Set();
@@ -140,7 +140,7 @@ function runtimeImportedNames(text) {
 	let mm;
 	while ((mm = re.exec(text)) !== null) {
 		const source = mm[2];
-		if (!/(^|\/)runtime\.js$/.test(source) && !/(^|\/)time\.js$/.test(source)) continue;
+		if (!/(^|\/)runtime\.js$/.test(source)) continue;
 		for (const raw of mm[1].split(',')) {
 			const part = raw.trim();
 			if (!part) continue;

@@ -357,12 +357,13 @@ describe('redis sharded bus', () => {
 			await busB.deactivate();
 		});
 
-		it('cross-instance: a receiver without publishBatched publishes each batched message on its own', async () => {
+		it('cross-instance: a receiver without a batch receiver publishes each batched message on its own', async () => {
 			const busA = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
-			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0], platformContract: mockPlatformContractWithout('publishBatched') });
+			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0], platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') });
 			const platformA = mockPlatform();
 			const platformB = mockPlatform();
 			delete platformB.publishBatched;
+			delete platformB.deliverReceivedBatch;
 
 			await busA.activate(platformA);
 			await busB.activate(platformB);
@@ -379,6 +380,31 @@ describe('redis sharded bus', () => {
 				{ topic: 'chat:room1', event: 'msg', data: { id: 1 }, options: { relay: false, compress: false } },
 				{ topic: 'chat:room2', event: 'msg', data: { id: 2 }, options: { relay: false, compress: false } }
 			]);
+
+			await busA.deactivate();
+			await busB.deactivate();
+		});
+
+		it('cross-instance: a receiver without deliverReceivedBatch falls back to publishBatched', async () => {
+			const busA = createShardedBus(client, { shardKey: (t) => t.split(':')[0] });
+			const busB = createShardedBus(client, { shardKey: (t) => t.split(':')[0], platformContract: mockPlatformContractWithout('deliverReceivedBatch') });
+			const platformA = mockPlatform();
+			const platformB = mockPlatform();
+			delete platformB.deliverReceivedBatch;
+
+			await busA.activate(platformA);
+			await busB.activate(platformB);
+			await busB.follow('chat:room1');
+			await busB.follow('chat:room2');
+
+			busA.wrap(platformA).publishBatched([
+				{ topic: 'chat:room1', event: 'msg', data: { id: 1 } },
+				{ topic: 'chat:room2', event: 'msg', data: { id: 2 } }
+			]);
+			await new Promise((r) => setTimeout(r, 5));
+
+			expect(platformB.publishedBatches).toHaveLength(1);
+			expect(platformB.publishedBatches[0].messages).toHaveLength(2);
 
 			await busA.deactivate();
 			await busB.deactivate();
@@ -1629,10 +1655,11 @@ describe('redis sharded bus delivery across a reactivation', () => {
 
 	it('publishes the rest of a batch envelope to the platform it arrived on', async () => {
 		const client = mockRedisClient();
-		const bus = createShardedBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
+		const bus = createShardedBus(client, { platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') });
 		const first = mockPlatform();
 		const next = mockPlatform();
 		delete first.publishBatched;
+		delete first.deliverReceivedBatch;
 		await bus.activate(first);
 		await bus.follow(TOPIC);
 		first.reset();

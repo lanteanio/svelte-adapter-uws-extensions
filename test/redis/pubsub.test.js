@@ -290,9 +290,10 @@ describe('redis pubsub bus', () => {
 			expect(local[1].options).toEqual({ relay: false });
 		});
 
-		it('receiver publishes each batched message on its own when the platform has no publishBatched', async () => {
-			bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
+		it('receiver publishes each batched message on its own when the platform has no batch receiver', async () => {
+			bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') });
 			delete platform.publishBatched;
+			delete platform.deliverReceivedBatch;
 			await bus.activate(platform);
 			platform.reset();
 
@@ -308,6 +309,24 @@ describe('redis pubsub bus', () => {
 				{ topic: 'a', event: 'x', data: 1, options: { relay: false, compress: false } },
 				{ topic: 'b', event: 'y', data: 2, options: { relay: false, compress: false } }
 			]);
+		});
+
+		it('receiver falls back to publishBatched when deliverReceivedBatch is absent', async () => {
+			bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('deliverReceivedBatch') });
+			delete platform.deliverReceivedBatch;
+			await bus.activate(platform);
+			platform.reset();
+
+			await client.redis.publish('uws:pubsub', JSON.stringify({
+				instanceId: 'other-instance',
+				batch: [
+					{ topic: 'a', event: 'x', data: 1 },
+					{ topic: 'b', event: 'y', data: 2 }
+				]
+			}));
+
+			expect(platform.publishedBatches).toHaveLength(1);
+			expect(platform.publishedBatches[0].messages).toHaveLength(2);
 		});
 
 		it('receiver echo-suppresses the whole batched envelope on instanceId match', async () => {
@@ -2260,10 +2279,11 @@ describe('redis pubsub delivery across a reactivation', () => {
 	it('publishes the rest of a batch envelope to the platform it arrived on', async () => {
 		const client = mockRedisClient();
 		const deliver = trackSubscribers(client);
-		const bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched') });
+		const bus = createPubSubBus(client, { platformContract: mockPlatformContractWithout('publishBatched', 'deliverReceivedBatch') });
 		const first = mockPlatform();
 		const next = mockPlatform();
 		delete first.publishBatched;
+		delete first.deliverReceivedBatch;
 		await bus.activate(first);
 		first.reset();
 		const pending = [];

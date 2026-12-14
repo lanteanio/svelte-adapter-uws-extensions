@@ -456,11 +456,9 @@ describe('postgres idempotency', () => {
 				}
 			};
 
-			const flushMicrotasks = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 			const first = await store.acquire('zero-ttl:thenable', 0);
 			expect(first.acquired).toBe(true);
 			const waiter = store.acquire('zero-ttl:thenable', 0);
-			await flushMicrotasks();
 			await first.commit(thenable);
 
 			const second = await waiter;
@@ -470,16 +468,13 @@ describe('postgres idempotency', () => {
 		});
 
 		it('resolves concurrent waiters as pending on abort, purgeUser, or destroy', async () => {
-			const flushMicrotasks = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 			const first = await store.acquire('zero-ttl:abort', 0);
 			const waiter = store.acquire('zero-ttl:abort', 0);
-			await flushMicrotasks();
 			await first.abort();
 			expect(await waiter).toEqual({ acquired: false, pending: true });
 
 			const owner = await store.acquire('zero-ttl:erased', 0, { user: 'u1', tenant: 42 });
 			const waiter2 = store.acquire('zero-ttl:erased', 0, { user: 'u1', tenant: 42 });
-			await flushMicrotasks();
 			expect(await store.purgeUser(42, 'u1')).toBe(1);
 			expect(await waiter2).toEqual({ acquired: false, pending: true });
 			await expect(owner.commit({ secret: true })).rejects.toMatchObject({ code: 'IDEMPOTENCY_LEASE_LOST' });
@@ -487,9 +482,16 @@ describe('postgres idempotency', () => {
 			const local = createIdempotencyStore(client, { cleanupInterval: 0 });
 			await local.acquire('zero-ttl:destroy', 0);
 			const waiter3 = local.acquire('zero-ttl:destroy', 0);
-			await flushMicrotasks();
 			local.destroy();
 			expect(await waiter3).toEqual({ acquired: false, pending: true });
+		});
+
+		it('does not double-execute when owner commits immediately after waiter starts', async () => {
+			const first = await store.acquire('zero-ttl:immediate-commit', 0);
+			expect(first.acquired).toBe(true);
+			const waiter = store.acquire('zero-ttl:immediate-commit', 0);
+			await first.commit({ charged: 1 });
+			expect(await waiter).toEqual({ acquired: false, result: { charged: 1 } });
 		});
 	});
 

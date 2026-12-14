@@ -452,6 +452,14 @@ describe('redis idempotency', () => {
 			expect(await waiter2).toEqual({ acquired: false, pending: true });
 			await expect(owner.commit({ secret: true })).rejects.toMatchObject({ code: 'IDEMPOTENCY_LEASE_LOST' });
 		});
+
+		it('does not double-execute when owner commits immediately after waiter starts', async () => {
+			const first = await store.acquire('zero-ttl:immediate-commit', 0);
+			expect(first.acquired).toBe(true);
+			const waiter = store.acquire('zero-ttl:immediate-commit', 0);
+			await first.commit({ charged: 1 });
+			expect(await waiter).toEqual({ acquired: false, result: { charged: 1 } });
+		});
 	});
 
 	describe('ready()', () => {

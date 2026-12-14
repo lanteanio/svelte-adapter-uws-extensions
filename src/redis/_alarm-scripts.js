@@ -217,26 +217,33 @@ if operation == 'due' then
     local afterScore = ARGV[5]
     local afterTopic = ARGV[6]
     entries = {}
-    if tonumber(afterScore) <= tonumber(ARGV[2]) then
-      local skip = 0
-      while #entries < count * 2 do
-        local chunk = redis.call('ZRANGEBYSCORE', KEYS[1], afterScore, afterScore, 'WITHSCORES', 'LIMIT', skip, 256)
-        for index = 1, #chunk, 2 do
-          if chunk[index] > afterTopic then
-            entries[#entries + 1] = chunk[index]
-            entries[#entries + 1] = chunk[index + 1]
-            if #entries >= count * 2 then break end
+    local cutoff = tonumber(ARGV[2])
+    if tonumber(afterScore) <= cutoff then
+      local startRank
+      local curScore = redis.call('ZSCORE', KEYS[1], afterTopic)
+      if curScore ~= false and tonumber(curScore) == tonumber(afterScore) then
+        startRank = redis.call('ZRANK', KEYS[1], afterTopic) + 1
+      else
+        local bucketStart = redis.call('ZCOUNT', KEYS[1], '-inf', '(' .. afterScore)
+        local bucketSize = redis.call('ZCOUNT', KEYS[1], afterScore, afterScore)
+        local lo = bucketStart
+        local hi = bucketStart + bucketSize
+        while lo < hi do
+          local mid = math.floor((lo + hi) / 2)
+          local item = redis.call('ZRANGE', KEYS[1], mid, mid)[1]
+          if item <= afterTopic then
+            lo = mid + 1
+          else
+            hi = mid
           end
         end
-        if #chunk < 512 then break end
-        skip = skip + 256
+        startRank = lo
       end
-      if #entries < count * 2 then
-        local remaining = count - (#entries / 2)
-        local more = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. afterScore, ARGV[2], 'WITHSCORES', 'LIMIT', 0, remaining)
-        for index = 1, #more do
-          entries[#entries + 1] = more[index]
-        end
+      local candidate = redis.call('ZRANGE', KEYS[1], startRank, startRank + count - 1, 'WITHSCORES')
+      for index = 1, #candidate, 2 do
+        if tonumber(candidate[index + 1]) > cutoff then break end
+        entries[#entries + 1] = candidate[index]
+        entries[#entries + 1] = candidate[index + 1]
       end
     end
   else

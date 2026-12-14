@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { now, monotonicNow } from '../../src/shared/time.js';
+import { now, monotonicNow } from '../../src/shared/runtime.js';
 
-describe('shared/time', () => {
+describe('shared/runtime time helpers', () => {
 	describe('now()', () => {
 		it('returns a number close to Date.now()', () => {
 			const wall = Date.now();

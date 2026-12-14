@@ -173,6 +173,64 @@ export function serialiseError(err, opts, depth = 0) {
 	if (stack) {
 		out.stack = typeof stack === 'string' ? bound(stack, MAX_TASK_ERROR_STACK_CHARS) : stack;
 	}
+	const MAX_CAUSE_ENTRIES = 64;
+	/**
+	 * Recursively sanitize and bound non-Error `cause` payloads while preserving
+	 * plain-object/array structure. Unserializable values (BigInt, cycles, throwing
+	 * getters/toJSON) are allowed to propagate or be flagged so callers never
+	 * persist raw credentials or unbounded blobs.
+	 */
+	const sanitizeCause = (value, currentDepth, seen) => {
+		if (value instanceof Error) return serialiseError(value, opts, currentDepth);
+		if (typeof value === 'string') return bound(value, MAX_TASK_ERROR_MESSAGE_CHARS);
+		if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+		if (typeof value === 'bigint') {
+			throw new TypeError('Do not know how to serialize a BigInt');
+		}
+		if (typeof value !== 'object') return value;
+		if (seen.has(value)) {
+			// Preserve circular-cause rejection semantics for encodeTaskError.
+			throw new TypeError('Converting circular structure to JSON');
+		}
+		if (currentDepth >= MAX_TASK_ERROR_CAUSE_DEPTH) {
+			truncated = true;
+			return '[Truncated]';
+		}
+		seen.add(value);
+		try {
+			if (typeof value.toJSON === 'function') {
+				const jsonVal = value.toJSON();
+				if (jsonVal !== value) return sanitizeCause(jsonVal, currentDepth + 1, seen);
+			}
+			if (Array.isArray(value)) {
+				const len = Math.min(value.length, MAX_CAUSE_ENTRIES);
+				if (value.length > MAX_CAUSE_ENTRIES) truncated = true;
+				const arr = new Array(len);
+				for (let i = 0; i < len; i++) {
+					arr[i] = sanitizeCause(value[i], currentDepth + 1, seen);
+				}
+				return arr;
+			}
+			const keys = Object.keys(value);
+			const len = Math.min(keys.length, MAX_CAUSE_ENTRIES);
+			if (keys.length > MAX_CAUSE_ENTRIES) truncated = true;
+			/** @type {Record<string, any>} */
+			const obj = {};
+			for (let i = 0; i < len; i++) {
+				const k = keys[i];
+				const safeKey = bound(k, MAX_TASK_ERROR_NAME_CHARS);
+				Object.defineProperty(obj, safeKey, {
+					value: sanitizeCause(value[k], currentDepth + 1, seen),
+					enumerable: true,
+					configurable: true,
+					writable: true
+				});
+			}
+			return obj;
+		} finally {
+			seen.delete(value);
+		}
+	};
 	// cause is opt-in: handlers routinely attach config-bearing
 	// causes (connection errors carry DSNs/credentials) and the persisted
 	// row is re-served to dashboards via await()/list().
@@ -181,9 +239,7 @@ export function serialiseError(err, opts, depth = 0) {
 		if (cause !== undefined) {
 			if (depth < MAX_TASK_ERROR_CAUSE_DEPTH) {
 				try {
-					if (cause instanceof Error) out.cause = serialiseError(cause, opts, depth + 1);
-					else if (typeof cause === 'string') out.cause = bound(cause, MAX_TASK_ERROR_MESSAGE_CHARS);
-					else out.cause = cause;
+					out.cause = sanitizeCause(cause, depth + 1, new Set());
 				} catch { /* skip un-serialisable cause */ }
 			} else {
 				truncated = true;

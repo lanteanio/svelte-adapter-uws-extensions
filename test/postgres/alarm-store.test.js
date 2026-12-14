@@ -187,6 +187,16 @@ describe('postgres durable alarm store', () => {
 		// Per-call limit override is honored without mutating dueBatch.
 		const limited = await s.due(2000, { limit: 2 });
 		expect(limited.map((r) => r.topic)).toEqual(['pill:01', 'pill:02']);
+
+		// Oversized per-call limit is clamped to the maximum page bound (1000).
+		const pgCap = mockPgClient();
+		const capStore = createAlarmStore(pgCap, { dueBatch: 100 });
+		for (let i = 0; i < 1010; i++) {
+			const topic = 'cap:' + String(i).padStart(4, '0');
+			await capStore.set(topic, 1000, null, await capStore.nextGeneration(topic));
+		}
+		const capped = await capStore.due(2000, { limit: 5000 });
+		expect(capped).toHaveLength(1000);
 	});
 
 	it('validates due() pagination options', async () => {

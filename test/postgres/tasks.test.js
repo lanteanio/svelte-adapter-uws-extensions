@@ -1323,6 +1323,46 @@ describe('postgres tasks mapTask metrics and error sanitization', () => {
 			expect(oversizedRow.error.code.length).toBeLessThanOrEqual(256);
 			expect(oversizedRow.error.stack.length).toBeLessThanOrEqual(8192);
 			expect(oversizedRow.error.cause).toBeDefined();
+
+			// Non-Error object causes must also be recursively sanitized and bounded.
+			r.register('obj-cause', async () => {
+				const big = {};
+				for (let i = 0; i < 100; i++) big['k' + i] = 'v'.repeat(3000);
+				const err = new Error('upstream failed');
+				err.cause = {
+					dsn: 'postgres://svc:objsecret@db.internal:5432/app',
+					headers: { authorization: 'Bearer tok_obj_secret_42' },
+					nested: big
+				};
+				throw err;
+			});
+			await r.run('obj-cause').catch(() => {});
+			const [objRow] = await r.list({ name: 'obj-cause', includeStack: true });
+			const objJson = JSON.stringify(objRow.error);
+			expect(objJson).not.toContain('objsecret');
+			expect(objJson).not.toContain('tok_obj_secret_42');
+			expect(objRow.error.cause.dsn).toContain('postgres://svc:***@db.internal:5432/app');
+			expect(objRow.error.cause.headers.authorization).toContain('Bearer ***');
+			expect(Object.keys(objRow.error.cause.nested).length).toBeLessThanOrEqual(64);
+			expect(objRow.error.cause.nested.k0.length).toBeLessThanOrEqual(2048);
+			expect(objRow.error.truncated).toBe(true);
+
+			// Sensitive object keys and self-generating toJSON() chains are also bounded.
+			r.register('hostile-cause', async () => {
+				const err = new Error('hostile cause');
+				const chain = { toJSON() { return { toJSON: this.toJSON }; } };
+				err.cause = {
+					'postgres://svc:keysecret@db.internal:5432/app': 'timeout',
+					chain
+				};
+				throw err;
+			});
+			await r.run('hostile-cause').catch(() => {});
+			const [hostileRow] = await r.list({ name: 'hostile-cause', includeStack: true });
+			const hostileJson = JSON.stringify(hostileRow.error);
+			expect(hostileJson).not.toContain('keysecret');
+			expect(hostileRow.error.cause['postgres://svc:***@db.internal:5432/app']).toBe('timeout');
+			expect(hostileRow.error.cause.chain).toBe('[Truncated]');
 		} finally {
 			r.destroy();
 		}

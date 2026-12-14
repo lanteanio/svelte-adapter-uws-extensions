@@ -31,7 +31,7 @@
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { randomUuid, setTimer, clearTimer } from '../shared/runtime.js';
+import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
@@ -128,7 +128,7 @@ export function createIdempotencyStore(client, options = {}) {
 
 	// In-flight dedup strictly for ttlSec === 0 owners so concurrent callers
 	// receive the committed result without persisting any post-commit cache.
-	/** @type {Map<string, { key: string, userId: string | null, tenantId: string | null, promise: Promise<{ committed: true, value: unknown } | { committed: false }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false }) => void, timer: any, settled: boolean }>} */
+	/** @type {Map<string, { key: string, userId: string | null, tenantId: string | null, expiresAt: number, promise: Promise<{ committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean }) => void, timer: any, settled: boolean }>} */
 	const inFlightZeroTtl = new Map();
 
 	function settleZeroTtl(entry, outcome) {
@@ -149,8 +149,8 @@ export function createIdempotencyStore(client, options = {}) {
 		if (previous) settleZeroTtl(previous, { committed: false });
 		let resolve;
 		const promise = new Promise((r) => { resolve = r; });
-		const entry = { key, userId, tenantId, promise, resolve, timer: null, settled: false };
 		const delayMs = Math.min(0x7fffffff, acquireTtl * 1000);
+		const entry = { key, userId, tenantId, expiresAt: monotonicNow() + delayMs, promise, resolve, timer: null, settled: false };
 		entry.timer = setTimer(() => settleZeroTtl(entry, { committed: false }), delayMs);
 		entry.timer?.unref?.();
 		inFlightZeroTtl.set(key, entry);
@@ -291,13 +291,10 @@ export function createIdempotencyStore(client, options = {}) {
 		});
 
 		if (ins.rowCount > 0) {
-			let inFlightEntry = null;
-			if (resultTtl === 0) {
-				inFlightEntry = registerZeroTtl(idempotencyKey, userId, tenantId);
-			} else {
+			if (resultTtl !== 0) {
 				settleZeroTtl(inFlightZeroTtl.get(idempotencyKey), { committed: false });
 			}
-			return { acquired: true, ownerToken: ins.rows[0].owner_token, inFlightEntry };
+			return { acquired: true, ownerToken: ins.rows[0].owner_token };
 		}
 
 		const sel = await client.query({
@@ -330,36 +327,62 @@ export function createIdempotencyStore(client, options = {}) {
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
 			const tenantId = meta && meta.tenant != null ? String(meta.tenant) : null;
 
-			const outcome = await withBreaker(b, async () => {
-				await ensureTable();
-				// Retry once if a row was deleted between the conflict and the read.
-				return await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
-					?? await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
-					?? { acquired: false, pending: true };
-			});
+			// Coalesce concurrent same-process ttlSec === 0 callers before issuing
+			// a DB write so a mid-flight commit cannot race with an incoming waiter
+			// and trigger double-execution. Never bypass an already-broken breaker
+			// or an expired local lease.
+			let inFlightEntry = null;
+			if (resultTtl === 0) {
+				while (!b || b.state !== 'broken') {
+					const existing = inFlightZeroTtl.get(idempotencyKey);
+					if (!existing) break;
+					if (monotonicNow() >= existing.expiresAt) {
+						settleZeroTtl(existing, { committed: false });
+						break;
+					}
+					const settled = await existing.promise;
+					if (settled.committed) {
+						mHits?.inc();
+						return { acquired: false, result: settled.value };
+					}
+					if (!settled.fallbackToDb) {
+						mPending?.inc();
+						return { acquired: false, pending: true };
+					}
+				}
+				if (!b || b.state !== 'broken') {
+					inFlightEntry = registerZeroTtl(idempotencyKey, userId, tenantId);
+				}
+			}
+
+			let outcome;
+			try {
+				outcome = await withBreaker(b, async () => {
+					await ensureTable();
+					// Retry once if a row was deleted between the conflict and the read.
+					return await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
+						?? await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
+						?? { acquired: false, pending: true };
+				});
+			} catch (err) {
+				settleZeroTtl(inFlightEntry, { committed: false, fallbackToDb: true });
+				throw err;
+			}
 
 			if (outcome.acquired) {
 				mAcquired?.inc();
 				return {
 					acquired: true,
-					commit: commitFor(idempotencyKey, outcome.ownerToken, resultTtl, outcome.inFlightEntry),
-					abort: abortFor(idempotencyKey, outcome.ownerToken, outcome.inFlightEntry)
+					commit: commitFor(idempotencyKey, outcome.ownerToken, resultTtl, inFlightEntry),
+					abort: abortFor(idempotencyKey, outcome.ownerToken, inFlightEntry)
 				};
 			}
 			if (outcome.pending) {
-				if (resultTtl === 0) {
-					const active = inFlightZeroTtl.get(idempotencyKey);
-					if (active) {
-						const settled = await active.promise;
-						if (settled.committed) {
-							mHits?.inc();
-							return { acquired: false, result: settled.value };
-						}
-					}
-				}
+				settleZeroTtl(inFlightEntry, { committed: false });
 				mPending?.inc();
 				return { acquired: false, pending: true };
 			}
+			settleZeroTtl(inFlightEntry, { committed: true, value: outcome.result });
 			mHits?.inc();
 			return { acquired: false, result: outcome.result };
 		},

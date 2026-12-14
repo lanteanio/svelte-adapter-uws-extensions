@@ -15,10 +15,9 @@
  * merges over the native defaults, so a harness can override just the clock
  * and keep native RNG and timers.
  *
- * This module also owns the proven cached wall clock + monotonic source that
- * back `shared/time.js` (which is now a thin re-export): a 1Hz unref'd
- * refresher keeps `now()` a single variable read, and a process-start epoch
- * snapshot makes `monotonicNow()` advance strictly forward.
+ * This module also owns the cached wall clock and monotonic source: a 1Hz
+ * unref'd refresher keeps `now()` a single variable read, and a process-start
+ * epoch snapshot makes `monotonicNow()` advance strictly forward.
  *
  * @module svelte-adapter-uws-extensions/shared/runtime
  */
