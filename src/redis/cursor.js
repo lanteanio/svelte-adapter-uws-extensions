@@ -75,7 +75,7 @@ import { createRemoveBuffer } from './cursor/remove-buffer.js';
 import { createRedisIo } from './cursor/redis-io.js';
 import { createRoster } from './cursor/roster.js';
 import { createInputDropReporter } from '../shared/input-drops.js';
-import { guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { createScheduler } from './cursor/scheduler.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
@@ -577,10 +577,11 @@ export function createCursor(client, options = {}) {
 		}
 		stopCleanupTimer();
 		if (rows.length === 0) return;
-		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return; }
+		let release;
+		try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return; }
 		// Bound each Redis pipeline even when the oldest room has many movers.
 		for (let offset = 0; offset < rows.length; offset += 128) {
-			void removeEntriesBatch(rows.slice(offset, offset + 128));
+			void removeEntriesBatch(rows.slice(offset, offset + 128), release);
 		}
 	}
 
@@ -1156,15 +1157,16 @@ export function createCursor(client, options = {}) {
 	async function read(topic) {
 		const admission = redisIo.pendingAdmission(topic);
 		if (admission) await admission;
-		try { guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
+		let release;
+		try { release = guardBreaker(b); } catch (err) { inputDropped('breaker_open', 'snapshot_read'); throw err; }
 		try {
 			const key = hashKey(topic);
 			const [all, now] = await Promise.all([redis.hgetall(key).then(rows => readSnapshot(redis, key, rows)), evalCached(redis, READ_REDIS_NOW, 1, key)]);
-			b?.success();
+			admittedBreaker(b, release)?.success();
 			return { all, now };
 		} catch (err) {
 			inputDropped('redis_failure', 'snapshot_read');
-			b?.failure(err);
+			admittedBreaker(b, release)?.failure(err);
 			throw err;
 		}
 	}
@@ -1613,9 +1615,9 @@ export function createCursor(client, options = {}) {
 				}
 				state.topics.clear();
 				if (removedTopics.length > 0) {
-					let redisUp = true;
-					try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); redisUp = false; }
-					if (redisUp) await removeKeysBatch(removedTopics, state.key);
+					let release;
+					try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); }
+					if (release) await removeKeysBatch(removedTopics, state.key, release);
 				}
 			} finally {
 				dropViewport(state);
@@ -1845,13 +1847,13 @@ export function createCursor(client, options = {}) {
 		},
 
 		async clear() {
-			guardBreaker(b);
+			const release = guardBreaker(b);
 			clearing++;
 			try {
 				await scanAndUnlink(redis, escapeScanLiteral(client.key('cursor:')) + '*');
-				b?.success();
+				admittedBreaker(b, release)?.success();
 			} catch (err) {
-				b?.failure(err);
+				admittedBreaker(b, release)?.failure(err);
 				throw err;
 			} finally {
 				clearing--;

@@ -145,7 +145,8 @@ describe('redis topic-broadcast coordinator', () => {
 			const result = origin.broadcast('room', 'ping').then(done);
 			await vi.advanceTimersByTimeAsync(9);
 			expect(done).not.toHaveBeenCalled();
-			await vi.advanceTimersByTimeAsync(1);
+			// The fake clock charges 1 ms for the turn that empties the socket.
+			await vi.advanceTimersByTimeAsync(2);
 			expect(done).toHaveBeenCalledWith(['peer']);
 			local.resolve(['late']);
 			await result;
@@ -161,7 +162,7 @@ describe('redis topic-broadcast coordinator', () => {
 			const read = vi.spyOn(client.redis, 'eval').mockImplementationOnce(() => lookup.promise);
 			const done = vi.fn();
 			origin.broadcast('room', 'ping', null, { timeoutMs: 10 }).then(done);
-			await vi.advanceTimersByTimeAsync(10);
+			await vi.advanceTimersByTimeAsync(11);
 			expect(read).toHaveBeenCalledOnce();
 			expect(done).toHaveBeenCalledWith(['local', 'peer']);
 			lookup.resolve([]);
@@ -184,6 +185,193 @@ describe('redis topic-broadcast coordinator', () => {
 			const result = origin.broadcast('room', 'ping');
 			await vi.advanceTimersByTimeAsync(20);
 			expect(await result).toEqual(replies);
+		});
+
+		it('collects peer replies that were in the socket when the event loop stalled past the deadline', async () => {
+			const origin = make({ requestTimeoutMs: 1000 });
+			origin.onRequest(serve(['local']));
+			const peers = ['a', 'b'].map(reply => {
+				const peer = make();
+				peer.onRequest(serve([reply]));
+				return peer;
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			// Hold the replies back as an unread socket does, and deliver them
+			// in the turn after the overdue deadline timer.
+			const publish = client.redis.publish.bind(client.redis);
+			const unread = [];
+			client.redis.publish = async (channel, payload) => JSON.parse(payload).k === 'trep'
+				? void unread.push(() => publish(channel, payload)) : publish(channel, payload);
+			const out = origin.broadcast('room', 'ping');
+			setTimeout(() => setImmediate(() => { for (const read of unread) read(); }), 999);
+			await vi.advanceTimersByTimeAsync(1001);
+			expect(peers).toHaveLength(2);
+			expect((await out).sort()).toEqual(['a', 'b', 'local']);
+		});
+
+		describe('when the presence read fails every time', () => {
+			beforeEach(() => {
+				const run = client.redis.eval.bind(client.redis);
+				client.redis.eval = async (script, ...args) => {
+					if (String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+					return run(script, ...args);
+				};
+			});
+
+			async function timed(origin, timeoutMs = 2000) {
+				const started = performance.now();
+				const out = origin.broadcast('room', 'ping', null, { timeoutMs }).then(replies => [replies, performance.now() - started]);
+				await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+				return out;
+			}
+
+			it('waits out the budget once, then ends with the last peer that answered before', async () => {
+				const origin = make(), peer = make();
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				const [first, waited] = await timed(origin);
+				expect(first).toEqual(['local', 'peer']);
+				expect(waited).toBeGreaterThanOrEqual(2000);
+				for (let i = 0; i < 3; i++) {
+					const [replies, took] = await timed(origin);
+					expect(replies).toEqual(['local', 'peer']);
+					expect(took).toBeLessThan(200);
+				}
+			});
+
+			it('takes the short grace period once it knows that nobody else answers', async () => {
+				const origin = make();
+				origin.onRequest(serve(['local']));
+				await vi.advanceTimersByTimeAsync(0);
+				expect((await timed(origin))[1]).toBeGreaterThanOrEqual(2000);
+				expect((await timed(origin))[1]).toBeLessThan(60);
+				// A wait of 2 s says nothing about a call that allows 5 s.
+				expect((await timed(origin, 5000))[1]).toBeGreaterThanOrEqual(5000);
+			});
+
+			it('discovers a peer that joins later once presenceTtlMs elapses despite steady traffic', async () => {
+				const origin = make({ heartbeat: 1000, presenceTtlMs: 3000 });
+				origin.onRequest(serve(['local']));
+				await vi.advanceTimersByTimeAsync(0);
+				const [initial, waited] = await timed(origin, 500);
+				expect(initial).toEqual(['local']);
+				expect(waited).toBeGreaterThanOrEqual(500);
+				// Steady traffic before presenceTtlMs expires must not slide knownAt forever.
+				await vi.advanceTimersByTimeAsync(1000);
+				expect((await timed(origin, 500))[1]).toBeLessThan(60);
+				await vi.advanceTimersByTimeAsync(1000);
+				expect((await timed(origin, 500))[1]).toBeLessThan(60);
+				const peer = make({ heartbeat: 1000, presenceTtlMs: 3000 });
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				const [rediscovered, fullWait] = await timed(origin, 500);
+				expect(rediscovered).toEqual(['local', 'peer']);
+				expect(fullWait).toBeGreaterThanOrEqual(500);
+				const [fast, took] = await timed(origin, 500);
+				expect(fast).toEqual(['local', 'peer']);
+				expect(took).toBeLessThan(200);
+			});
+
+			it('does not cache an empty peer list when publish itself fails', async () => {
+				const origin = make(), peer = make();
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(new Error('offline'));
+				const [failed] = await timed(origin, 500);
+				expect(failed).toEqual(['local']);
+				const [recovered, waited] = await timed(origin, 500);
+				expect(recovered).toEqual(['local', 'peer']);
+				expect(waited).toBeGreaterThanOrEqual(500);
+			});
+
+			it('does not poison knownPeers for a full timeoutMs when a slow publish consumes most of the budget', async () => {
+				const origin = make(), peer = make();
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 150));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				const origPublish = client.redis.publish.bind(client.redis);
+				vi.spyOn(client.redis, 'publish').mockImplementationOnce(async (ch, msg) => {
+					await new Promise(resolve => setTimeout(resolve, 950));
+					return origPublish(ch, msg);
+				});
+				// First broadcast spends 950 ms in publish, leaving only 50 ms for the 150 ms peer.
+				const [first] = await timed(origin, 1000);
+				expect(first).toEqual(['local']);
+				// Next 1000 ms broadcast must NOT cut off at 50 ms grace; it must wait and receive peer.
+				const [second, waited] = await timed(origin, 1000);
+				expect(second).toEqual(['local', 'peer']);
+				expect(waited).toBeGreaterThanOrEqual(1000);
+			});
+
+			it('does not downgrade knownFor when a shorter fallback finishes after a successful presence read', async () => {
+				// Use a fresh client so we can toggle presence read failures deterministically.
+				const freshClient = mockRedisClient('downgrade:');
+				const freshEval = freshClient.redis.eval.bind(freshClient.redis);
+				let failReads = true;
+				freshClient.redis.eval = async (script, ...args) => {
+					if (failReads && String(script).includes('ZRANGEBYSCORE')) throw new Error('NOPERM');
+					return freshEval(script, ...args);
+				};
+				const origin = createTopicBroadcast(freshClient);
+				const peer = createTopicBroadcast(freshClient);
+				coordinators.push(origin, peer);
+				origin.onRequest(serve(['local']));
+				peer.onRequest(async () => {
+					await new Promise(resolve => setTimeout(resolve, 120));
+					return ['peer'];
+				});
+				await vi.advanceTimersByTimeAsync(0);
+				// Broadcast 1 (200 ms) hits presence failure; Broadcast 2 reads presence cleanly at t=50 ms.
+				const b1 = origin.broadcast('room', 'ping', null, { timeoutMs: 200 });
+				await vi.advanceTimersByTimeAsync(50);
+				failReads = false;
+				const b2 = origin.broadcast('room', 'ping', null, { timeoutMs: 2000 });
+				await vi.advanceTimersByTimeAsync(200);
+				await b1;
+				expect(await b2).toEqual(['local', 'peer']);
+
+				// Subsequent 5000 ms broadcast during another presence failure must keep knownFor=Infinity
+				// and finish once the known peer answers (~120 ms) rather than waiting the full 5000 ms.
+				failReads = true;
+				const started = performance.now();
+				const b3 = origin.broadcast('room', 'ping', null, { timeoutMs: 5000 }).then(r => [r, performance.now() - started]);
+				await vi.advanceTimersByTimeAsync(5001);
+				const [replies, took] = await b3;
+				expect(replies).toEqual(['local', 'peer']);
+				expect(took).toBeLessThan(300);
+			});
+		});
+
+		it('waits for the peers of the last successful presence read when one read fails', async () => {
+			const origin = make(), peer = make();
+			origin.onRequest(serve(['local']));
+			peer.onRequest(async () => {
+				await new Promise(resolve => setTimeout(resolve, 150));
+				return ['peer'];
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const first = origin.broadcast('room', 'ping', null, { timeoutMs: 2000 });
+			await vi.advanceTimersByTimeAsync(151);
+			expect(await first).toEqual(['local', 'peer']);
+			const lost = async () => { throw new Error('offline'); };
+			vi.spyOn(client.redis, 'eval').mockImplementationOnce(lost).mockImplementationOnce(lost);
+			const second = origin.broadcast('room', 'ping', null, { timeoutMs: 2000 });
+			await vi.advanceTimersByTimeAsync(151);
+			expect(await second).toEqual(['local', 'peer']);
 		});
 
 		it('waits for listed peers after the publish takes the only recovery probe', async () => {
@@ -302,7 +490,7 @@ describe('redis topic-broadcast coordinator', () => {
 				await vi.advanceTimersByTimeAsync(10);
 				const out = origin.broadcast('room', 'ping', null, { timeoutMs: 10 });
 				expect(() => breaker.guard()).toThrow();
-				await vi.advanceTimersByTimeAsync(10);
+				await vi.advanceTimersByTimeAsync(11);
 				expect(await out).toEqual(['local']);
 				expect(servePeer).toHaveBeenCalledOnce();
 				const release = breaker.guard();

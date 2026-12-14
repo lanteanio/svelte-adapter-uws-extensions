@@ -58,15 +58,6 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 		await expect(lock.withLock('item', vi.fn())).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' });
 	});
 
-	it('declines registry user and session writes', async () => {
-		const registry = createConnectionRegistry(client, {
-			identify: () => 'alice', sessionIdentify: () => 'app-session', breaker
-		});
-		try {
-			await registry.hooks.open(mockWs({ sessionId: 'ws-session' }), { platform: mockPlatform() });
-		} finally { await registry.destroy(); }
-	});
-
 	it('refuses a group join before opening its subscriber', async () => {
 		const group = createGroup(client, 'room', { breaker });
 		const duplicate = vi.spyOn(client, 'duplicate');
@@ -98,13 +89,9 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 		for (const opts of options) {
 			const store = createDistributedSession(client, { breaker, ...opts });
 			for (const call of [
-				() => store.get('token'), () => store.touch('token'), () => store.delete('token'),
-				() => store.set('token', { id: 'alice' }), () => store.create({ id: 'alice' }),
-				() => store.clear()
+				() => store.get('token'), () => store.touch('token'),
+				() => store.set('token', { id: 'alice' }), () => store.create({ id: 'alice' })
 			]) await expect(call()).rejects.toThrow();
-			if (opts.forgetIdentity || opts.forgetUserId) {
-				await expect(store.purgeUser('t', 'alice')).rejects.toMatchObject({ removed: 0 });
-			}
 		}
 	});
 });
@@ -184,6 +171,27 @@ describe.each(['broken', 'probing'])('existing work while the breaker is %s', (s
 		expect(await reader.get(gone.token)).toBeNull();
 	});
 
+	it('routes a user and an app session to their newest connection', async () => {
+		const identity = { identify: ws => ws.getUserData().userId, sessionIdentify: ws => ws.getUserData().app };
+		const owner = createConnectionRegistry(client, { ...identity, breaker });
+		const previous = createConnectionRegistry(client, identity);
+		const peer = createConnectionRegistry(client, identity);
+		const platform = mockPlatform();
+		const socket = id => mockWs({ userId: 'alice', app: 'app-session', sessionId: id });
+		try {
+			await peer.hooks.open(mockWs({}), { platform: mockPlatform() });
+			await previous.hooks.open(socket('old'), { platform: mockPlatform() });
+			trip();
+			const newest = socket('new');
+			await owner.hooks.open(newest, { platform });
+			expect(await peer.lookup('alice')).toMatchObject({ instanceId: owner.instanceId, sessionId: 'new' });
+			expect(await peer.lookupSession('app-session')).toMatchObject({ instanceId: owner.instanceId });
+			await peer.request('alice', 'ping');
+			await peer.requestSession('app-session', 'ping');
+			expect(platform.requested.map(r => r.ws)).toEqual([newest, newest]);
+		} finally { for (const r of [owner, previous, peer]) await r.destroy(); }
+	});
+
 	it('withdraws both registry bindings on close without a verdict', async () => {
 		const registry = createConnectionRegistry(client, {
 			identify: () => 'alice', sessionIdentify: () => 'app-session', breaker
@@ -214,6 +222,59 @@ describe.each(['broken', 'probing'])('existing work while the breaker is %s', (s
 			await pending;
 		} finally { await target.destroy(); }
 	});
+});
+
+describe.each(['broken', 'probing'])('logout while the breaker is %s', state => {
+	it.each([
+		['plain', {}],
+		['indexed', { forgetUserId: data => data.id }],
+		['tenant', { forgetIdentity: data => ({ tenantId: 't', userId: data.id }) }]
+	])('revokes %s sessions by token, by user and all at once without settling another probe', async (_, opts) => {
+		vi.useFakeTimers();
+		const client = mockRedisClient('gated:');
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: state === 'probing' ? 10 : 30_000 });
+		const store = createDistributedSession(client, { breaker, ...opts });
+		const reader = createDistributedSession(client, { ...opts, refreshOnGet: false });
+		try {
+			await store.set('one', { id: 'alice' });
+			await store.set('two', { id: 'alice' });
+			await store.set('three', { id: 'bob' });
+			breaker.failure(new Error('another store failed'));
+			if (state === 'probing') {
+				vi.advanceTimersByTime(10);
+				breaker.guard();
+			}
+			expect(await store.delete('one')).toBe(true);
+			expect(await reader.get('one')).toBeNull();
+			expect(await reader.get('two')).toEqual({ id: 'alice' });
+			if (opts.forgetIdentity || opts.forgetUserId) {
+				expect(await store.purgeUser('t', 'alice')).toBe(1);
+				expect(await reader.get('two')).toBeNull();
+			}
+			await store.clear();
+			expect(await reader.get('two')).toBeNull();
+			expect(await reader.get('three')).toBeNull();
+			expect(breaker.state).toBe(state);
+			expect(() => breaker.guard()).toThrow();
+		} finally {
+			breaker.destroy();
+			vi.useRealTimers();
+		}
+	});
+});
+
+it('reports a failed logout to the breaker that admitted it', async () => {
+	const client = mockRedisClient('gated:');
+	const breaker = createCircuitBreaker({ failureThreshold: 1 });
+	const store = createDistributedSession(client, { breaker });
+	vi.spyOn(client.redis, 'unlink').mockRejectedValueOnce(new Error('offline'));
+	try {
+		await expect(store.delete('token')).rejects.toThrow('offline');
+		expect(breaker.state).toBe('broken');
+	} finally {
+		breaker.destroy();
+		vi.restoreAllMocks();
+	}
 });
 
 it('does not share a refused coverage renewal with a concurrent disconnect', async () => {

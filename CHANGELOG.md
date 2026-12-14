@@ -32,7 +32,7 @@ links to individual options and examples.
 - Stop all workers before moving from next.66. Upgrade CRDT envelopes, cursor positions and health frames together. With multiple adapters installed, set `SVELTE_REALTIME_ADAPTER` before building or importing adapter-dependent entries. See [upgrade order](MIGRATION.md#prerequisites-and-upgrade-order).
 - Use strings for named webhook control keys. Numeric keys throw.
 - Enable `fence` on a Redis clock-skew sampler before calling `attachClockFence`.
-- Retry refused Redis session deletes and purges before considering a session revoked. Custom observers without `guard()` still receive outcomes.
+- Custom Redis session breaker observers without `guard()` still receive outcomes. Implement `guard()` to gate reads and writes.
 
 - Update replay clients and storage workers together. A stale generation now returns a terminal `rehydrate` with the current epoch and optional request ID. The epoch is `null` if no generation exists, for example immediately after `clear()`. Missing history in the same generation still reports truncation.
 
@@ -66,13 +66,13 @@ links to individual options and examples.
 - PostgreSQL worker shutdown returns unstarted claims, including rows claimed during shutdown. `pg.end()` waits up to five seconds for these returns, also for a wrapper around a supplied pool, and destroys the remaining task runners of a client that owns its pool. An interrupted attempt that already started can be recovered after its lease expires.
 - Redis presence erasure treats user IDs literally. It deletes the rows and publishes the leave in one atomic step, and every worker retires the member's earlier tabs and heartbeats, including a worker that missed the leave. A join right after `purgeUser()` is kept, and a join it overlaps runs again instead of failing.
 - An incomplete Redis dead-letter purge names the first unreadable record's ID in its error message. A record without a string `topic` now counts as unreadable, where the purge used to skip it and report success.
-- Redis registry routing and group subscriptions respect the shared circuit breaker. Replies to accepted requests, disconnect cleanup, the last session write and renewal of owned lock and leader leases can still run without settling another caller's probe.
+- Redis registry lookups, heartbeats, erasure and group subscriptions respect the shared circuit breaker. Registrations, `sendTo` and post-lookup deliveries, replies to accepted requests, disconnect cleanup, refused tenant-erasure `forget` announcements, session revocations (`delete`, `purgeUser`, `clear`), the last session write, renewal of owned lock and leader leases, and bounded leader lease reclaim after a failed or late renewal still run without settling another caller's probe.
 - An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
 - Redis and PostgreSQL simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects, while keeping side-effect hook markers intact and excluding expected `WsClosedError` disconnects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
 - A degradation policy callback that returns `bannerCopy` keeps its other valid fields, including retry hints and jitter. The warning names `messageKey` as its replacement.
 - Redis presence writes the rows of connected members back on the next heartbeat after Redis loses them, for example in a restart without persistence, an outage longer than `ttlSeconds` or another instance's `clear()`. Until now `list()` and new snapshots lacked those members until they rejoined.
-- Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
-- Redis topic broadcasts keep settled replies through an event loop delay. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip.
+- Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership and closes a Cluster master subscriber only when nothing arrived on its socket for 5 s, keeping healthy connections alive past an earlier client `commandTimeout`. Standalone follows are no longer queued behind the Cluster 64-command per-master limit.
+- Redis topic broadcasts keep settled replies through an event loop delay and yield one turn at the deadline so peer replies already buffered in the socket are collected. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip. When presence reads fail, broadcasts wait out `timeoutMs` once after a successful publish and reuse the discovered peer list for `presenceTtlMs`.
 - Topic broadcasts and notifications still send once if the reply subscription stalls. Expired probes cannot change the breaker.
 - Topic broadcasts leave time for `requestTopic` to return successful replies alongside individual subscriber timeouts.
 - Sharded Redis subscriptions share one recovery pass during a burst of slot changes. A move during recovery triggers a fresh lookup after the pending subscriptions settle.
@@ -82,7 +82,7 @@ links to individual options and examples.
 
 - Destroying a PostgreSQL task runner stops late dispatch and recovery claims from starting handlers. Unstarted claims return through one pool slot even when fence acquisition fails or outlasts the lease. `onStateChange` reports each successful return, and a live runner can pick up the rows without spending a retry.
 
-- Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
+- Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe. Cursor commands that finish late leave a newer probe alone, and periodic snapshot `WRONGTYPE` checks keep probing admission open until retirement is verified.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
 - `createForgetStore` erases room owners, presence and cursor publishers through the client and key builder that Realtime names with the purge; applications sharing Redis isolate their rooms by putting a prefixed wrapper or driver prefix on `platform.redis`, while raw clients share unprefixed rooms. With a Realtime version that names no writer, a wrapper with a `keyPrefix` sweeps both the live unprefixed rooms and leftovers under its prefix, announcing only the live room's new owner.

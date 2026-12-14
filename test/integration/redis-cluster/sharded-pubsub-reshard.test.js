@@ -9,12 +9,13 @@ import { shardedPubsub } from '../helpers/capabilities.js';
  * drives a real `CLUSTER SETSLOT` migration of a followed channel's slot and
  * asserts the bus re-resolves the new owner and keeps delivering.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { finishSlotMigration, importSlotKeys, slotOwner } from '../helpers/cluster-reshard.js';
 import { clusterClient } from '../helpers/cluster-client.js';
 import { createShardedBus } from '../../../src/redis/sharded-pubsub.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
+import { mockWs } from '../../helpers/mock-ws.js';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(fn, timeoutMs = 10000) {
@@ -240,4 +241,151 @@ describe.skipIf(!shardedPubsub)('sharded bus survives a live slot migration (clu
 			await clientB.redis.quit().catch(() => clientB.redis.disconnect());
 		}
 	}, 30000);
+
+	// One receiving bus with many topics on one master, and a sender that
+	// publishes to all of them in turn without a pause.
+	async function busyMaster(channelPrefix, redisOptions, count, work) {
+		const slots = await ctrl.cluster('SLOTS');
+		const fromId = slotOwner(slots, keySlot(channelPrefix + 't0'));
+		const onMaster = (name, n) => {
+			const topics = [];
+			for (let i = 0; topics.length < n; i++) {
+				if (slotOwner(slots, keySlot(channelPrefix + name + i)) === fromId) topics.push(name + i);
+			}
+			return topics;
+		};
+		const topics = onMaster('t', count);
+		const sender = busClient(clusterClient());
+		const receiver = busClient(clusterClient(redisOptions ? { redisOptions } : {}));
+		const a = mockPlatform(), b = mockPlatform();
+		const ws = mockWs({});
+		for (const topic of topics) b.subscribe(ws, topic);
+		const busA = createShardedBus(sender, { channelPrefix });
+		const busB = createShardedBus(receiver, { channelPrefix });
+		const subscribers = [];
+		const sentByTopic = new Map();
+		let timer, sent = 0;
+		try {
+			await receiver.redis.cluster('info');
+			for (const node of receiver.redis.nodes('master')) {
+				if (await node.cluster('MYID') !== fromId) continue;
+				const duplicate = node.duplicate.bind(node);
+				node.duplicate = (...args) => {
+					const subscriber = duplicate(...args);
+					// ioredis duplicates nodes for its own slot map reads too.
+					if (args[0]?.enableReadyCheck === false) subscribers.push(subscriber);
+					return subscriber;
+				};
+			}
+			await busA.activate(a);
+			await busB.activate(b);
+			await busB.followBatch(topics);
+			const platform = busA.wrap(a);
+			timer = setInterval(() => {
+				for (let i = 0; i < 20; i++, sent++) {
+					const topic = topics[sent % topics.length];
+					sentByTopic.set(topic, (sentByTopic.get(topic) || 0) + 1);
+					platform.publish(topic, 'msg', sent);
+				}
+			}, 10);
+			await work({ fromId, onMaster, topics, platform, busB, b, subscribers });
+			clearInterval(timer);
+			const last = sent;
+			const received = () => new Set(b.published.filter(p => p.event === 'msg').map(p => p.data));
+			const receivedByTopic = () => {
+				const counts = new Map();
+				for (const p of b.published) {
+					if (p.event !== 'msg') continue;
+					counts.set(p.topic, (counts.get(p.topic) || 0) + 1);
+				}
+				return counts;
+			};
+			const gaps = () => b.published.filter(p => p.event === '__realtime.gap');
+			return { last, sentByTopic, received, receivedByTopic, gaps, subscribers };
+		} finally {
+			clearInterval(timer);
+			close.push(async () => {
+				await Promise.allSettled([busA.deactivate(), busB.deactivate()]);
+				sender.redis.disconnect();
+				receiver.redis.disconnect();
+			});
+		}
+	}
+
+	/** @type {Array<() => Promise<void>>} */
+	const close = [];
+	afterEach(async () => { for (const stop of close.splice(0)) await stop(); });
+
+	it('delivers every message of 3000 busy topics while other slots of their master move away', async () => {
+		const toIds = [...mastersById.keys()];
+		const channelPrefix = 'busy-reshard:';
+		const moves = [];
+		const { last, sentByTopic, received, receivedByTopic, gaps, subscribers } = await busyMaster(channelPrefix, null, 3000, async ({ fromId, onMaster, topics, busB }) => {
+			const held = new Set(topics.map(topic => keySlot(channelPrefix + topic)));
+			const free = onMaster('free', 400).filter(topic => {
+				const slot = keySlot(channelPrefix + topic);
+				return !held.has(slot) && held.add(slot);
+			}).slice(0, 4);
+			expect(free).toHaveLength(4);
+			try {
+				for (const topic of free) {
+					const slot = keySlot(channelPrefix + topic);
+					const toId = toIds.filter(id => id !== fromId)[moves.length % (toIds.length - 1)];
+					await importSlotKeys(mastersById, slot, fromId, toId);
+					await finishSlotMigration(mastersById, slot, fromId, toId);
+					moves.push({ slot, fromId, toId });
+					// The bus holds nothing in that slot, so its map is stale here.
+					await busB.follow(topic);
+					await wait(200);
+				}
+			} finally {
+				for (const { slot, fromId: home, toId } of moves) {
+					await importSlotKeys(mastersById, slot, toId, home);
+					await finishSlotMigration(mastersById, slot, toId, home);
+				}
+			}
+			await wait(300);
+		});
+		await waitFor(() => received().size >= last);
+		expect(last).toBeGreaterThan(1000);
+		expect(received().size).toBe(last);
+		const byTopic = receivedByTopic();
+		let mismatchedTopics = 0;
+		for (const [topic, expected] of sentByTopic) {
+			if (byTopic.get(topic) !== expected) mismatchedTopics++;
+		}
+		expect(mismatchedTopics).toBe(0);
+		expect(gaps().length).toBe(0);
+		expect(subscribers.map(subscriber => subscriber.status)).toEqual(['ready']);
+	}, 60000);
+
+	it('delivers every message through a master that is slower than the client commandTimeout once', async () => {
+		const { last, received, gaps, subscribers } = await busyMaster('busy-timeout:', { commandTimeout: 1000 }, 1000, async ({ fromId, onMaster, busB }) => {
+			await wait(200);
+			await mastersById.get(fromId).client('PAUSE', 2500, 'ALL');
+			await busB.followBatch(onMaster('late', 20));
+			await wait(500);
+		});
+		await waitFor(() => received().size >= last);
+		expect(received().size).toBe(last);
+		expect(gaps().length).toBe(0);
+		expect(subscribers.map(subscriber => subscriber.status)).toEqual(['ready']);
+	}, 60000);
+
+	it('replaces a subscriber on which nothing arrived for the whole subscription deadline', async () => {
+		const { gaps, subscribers } = await busyMaster('busy-silent:', null, 1000, async ({ fromId, onMaster, topics, platform, busB, b }) => {
+			await wait(200);
+			// The deadline, then the master's own chance to give its node id.
+			await mastersById.get(fromId).client('PAUSE', 13000, 'ALL');
+			await busB.followBatch(onMaster('late', 20)).catch(() => {});
+			await waitFor(() => {
+				platform.publish(topics[0], 'again', 1);
+				return b.published.some(p => p.event === 'again');
+			}, 25000);
+			await waitFor(() => b.published.some(p => p.event === '__realtime.gap' && p.topic === topics[0]), 15000);
+		});
+		expect(subscribers[0].status).toBe('end');
+		expect(subscribers.at(-1).status).toBe('ready');
+		expect(gaps().length).toBeGreaterThan(0);
+	}, 60000);
 });

@@ -78,7 +78,7 @@ Compare-and-delete on `close` removes a routing row only when its stored `instan
 | `ttlSeconds` | `90` | Expiry in seconds. Allow at least `3 * heartbeat / 1000`. The default covers three 30-second intervals. After two missed beats the next refresh is due at expiry, so add headroom for delays. |
 | `heartbeat` | `30000` | TTL refresh interval in ms. Each tick `EXPIRE`s every locally-owned entry. |
 | `requestTimeoutMs` | `5000` | Default timeout for `request(...)` calls. Overridable per call via `options.timeoutMs`. |
-| `breaker` | - | Gates Redis registration, lookups, routing and erasure. After recovery, the next heartbeat restores missing user and app-session routes for connected sockets, including anonymous sessions. A different owner's row keeps its own expiry. Disconnect cleanup and replies to accepted requests still run without changing the breaker. |
+| `breaker` | - | Gates lookups, heartbeats, index refreshes and erasure. Registrations (`hooks.open`), disconnect cleanup and replies to accepted requests still run without changing the breaker; after a failed registration, the next heartbeat restores missing user and app-session routes for connected sockets, including anonymous sessions, while another owner's row keeps its own expiry. `sendTo` and post-lookup deliveries still send while open, reporting outcomes only when admitted. A refused tenant-qualified erasure still announces `forget` so owning peers drop their local rows. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### API

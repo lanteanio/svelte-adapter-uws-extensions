@@ -47,7 +47,7 @@ import { createBusValidator } from '../shared/bus-validate.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { withBreaker } from '../shared/breaker.js';
-import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import {
@@ -752,34 +752,35 @@ export function createConnectionRegistry(client, options) {
 			instanceId, sessionId, now, rawAttrs, ttl, announceChannel, announcedUser
 		]);
 		// Apply the fields and expiry in one MULTI/EXEC so readers cannot
-		// observe a new registration before its TTL is set.
-		await withBreaker(breaker, async () => {
-			const tx = redis.multi();
-			if (rawAttrs) {
-				tx.hset(
-					key,
-					'instanceId', instanceId,
-					'sessionId', sessionId,
-					'ts', now,
-					'attrs', rawAttrs
-				);
-			} else {
-				tx.hset(key, 'instanceId', instanceId, 'sessionId', sessionId, 'ts', now);
-				// Best-effort clear: a previous registration may have left an
-				// attrs field; HDEL on a missing field is a no-op.
-				tx.hdel(key, 'attrs');
-			}
-			tx.expire(key, ttl);
-			// On the wire before the open hook's first await and atomic with
-			// the row, so a close of this socket is always announced after it.
-			// Keyless, it travels with the transaction to the row's node.
-			if (openEnvelope) tx.publish(eventsChannel, openEnvelope);
-			const results = await tx.exec();
-			const txErr = !Array.isArray(results) || results.length === 0
-				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: transaction aborted')
-				: firstCommandError(results);
-			if (txErr) throw txErr;
-		});
+		// observe a new registration before its TTL is set. Only this write
+		// moves the route to the newest socket: the heartbeat never takes a
+		// row from another owner. So it is sent even with an open breaker,
+		// without a verdict.
+		const tx = redis.multi();
+		if (rawAttrs) {
+			tx.hset(
+				key,
+				'instanceId', instanceId,
+				'sessionId', sessionId,
+				'ts', now,
+				'attrs', rawAttrs
+			);
+		} else {
+			tx.hset(key, 'instanceId', instanceId, 'sessionId', sessionId, 'ts', now);
+			// Best-effort clear: a previous registration may have left an
+			// attrs field; HDEL on a missing field is a no-op.
+			tx.hdel(key, 'attrs');
+		}
+		tx.expire(key, ttl);
+		// On the wire before the open hook's first await and atomic with
+		// the row, so a close of this socket is always announced after it.
+		// Keyless, it travels with the transaction to the row's node.
+		if (openEnvelope) tx.publish(eventsChannel, openEnvelope);
+		const results = await tx.exec();
+		const txErr = !Array.isArray(results) || results.length === 0
+			? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: transaction aborted')
+			: firstCommandError(results);
+		if (txErr) throw txErr;
 	}
 
 	function parseAttrsField(raw) {
@@ -793,10 +794,15 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	// Erasure also has to reach peers. A missed forget can leave a remote
-	// owner refreshing the very row that was deleted.
-	async function announceForget(userId) {
+	// owner refreshing the very row that was deleted, so send it even while
+	// the shared breaker is broken or probing without settling another probe.
+	// When an earlier del already recorded a breaker failure, skip sendRegardless
+	// so a surviving publish does not reset breaker.failures back to zero.
+	async function announceForget(userId, recordOutcome = true) {
 		const raw = encodeEnvelope(userEvent('forget', userId));
-		await withBreaker(breaker, () => evalCached(redis, ANNOUNCE_EVENT, 1, userKey(userId), eventsChannel, raw));
+		const send = () => evalCached(redis, ANNOUNCE_EVENT, 1, userKey(userId), eventsChannel, raw);
+		if (recordOutcome) await sendRegardless(breaker, send);
+		else await send();
 	}
 
 	function incompleteErasure(removed, cause) {
@@ -832,20 +838,19 @@ export function createConnectionRegistry(client, options) {
 	 * transport id is stored because the inbound `request-session` path resolves
 	 * the socket by app-session id (via `appSessionToWs`) on the owning instance.
 	 * Most-recent-open-wins: a session that resumes on a new socket (anywhere in
-	 * the cluster) overwrites the owner field, exactly like the userId entry.
+	 * the cluster) overwrites the owner field, exactly like the userId entry,
+	 * and is sent the same way: whatever the breaker says, without a verdict.
 	 */
 	async function setSessionEntry(sessionId, now) {
 		const key = sessionKey(sessionId);
-		await withBreaker(breaker, async () => {
-			const tx = redis.multi();
-			tx.hset(key, 'instanceId', instanceId, 'ts', now);
-			tx.expire(key, ttl);
-			const results = await tx.exec();
-			const txErr = !Array.isArray(results) || results.length === 0
-				? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: session transaction aborted')
-				: firstCommandError(results);
-			if (txErr) throw txErr;
-		});
+		const tx = redis.multi();
+		tx.hset(key, 'instanceId', instanceId, 'ts', now);
+		tx.expire(key, ttl);
+		const results = await tx.exec();
+		const txErr = !Array.isArray(results) || results.length === 0
+			? operationError('REGISTRY_TRANSACTION_ABORTED', 'registry: session transaction aborted')
+			: firstCommandError(results);
+		if (txErr) throw txErr;
 	}
 
 	async function lookupSession(sessionId) {
@@ -1633,7 +1638,7 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
+			sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
 				.catch((err) => {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
@@ -1733,7 +1738,7 @@ export function createConnectionRegistry(client, options) {
 			if (timer.unref) timer.unref();
 			pending.set(ref, { resolve, reject, timer, startTime: monotonicNow() });
 
-			withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
+			sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw))
 				.catch((err) => {
 					if (!pending.delete(ref)) return;
 					clearTimer(timer);
@@ -1797,7 +1802,7 @@ export function createConnectionRegistry(client, options) {
 		// caller is told nothing about.
 		const raw = encodeRoute(envelope);
 		try {
-			await withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
+			await sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
 			mCoalesced?.inc({ result: 'ok' });
 		} catch {
 			mCoalesced?.inc({ result: 'error' });
@@ -1857,7 +1862,7 @@ export function createConnectionRegistry(client, options) {
 		// contract (see encodeEnvelope), so it belongs to the caller.
 		const raw = encodeRoute(envelope);
 		try {
-			await withBreaker(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
+			await sendRegardless(breaker, () => redis.publish(pushChannel(entry.instanceId), raw));
 			mSends?.inc({ result: 'ok' });
 		} catch {
 			mSends?.inc({ result: 'error' });
@@ -2001,7 +2006,7 @@ export function createConnectionRegistry(client, options) {
 			}
 			requireActive();
 			remotePublishes.push(
-				withBreaker(breaker, () => redis.publish(pushChannel(owner), raw))
+				sendRegardless(breaker, () => redis.publish(pushChannel(owner), raw))
 					.then(() => {
 						recipients += userIds.length;
 					})
@@ -2033,7 +2038,12 @@ export function createConnectionRegistry(client, options) {
 		let failure;
 		let residue = false;
 		const release = tryGuardBreaker();
-		if (!release) throw incompleteErasure(0, operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure'));
+		if (!release) {
+			// The row stays until the caller retries, but a peer that owns it
+			// has to let go now, or its heartbeat keeps renewing the row.
+			await publishEvent(userEvent('forget', userId), userId);
+			throw incompleteErasure(0, operationError('CIRCUIT_BROKEN', 'registry: the circuit breaker refused the erasure'));
+		}
 		try {
 			const [row, legacy] = await Promise.allSettled([
 				redis.del(userKey(userId)),
@@ -2049,7 +2059,7 @@ export function createConnectionRegistry(client, options) {
 			failure = incompleteErasure(removed, err);
 			admittedBreaker(breaker, release)?.failure(err);
 		}
-		try { await announceForget(userId); }
+		try { await announceForget(userId, !failure); }
 		catch (err) { failure ??= incompleteErasure(removed, err); }
 		if (failure) throw failure;
 		if (residue) throw legacyResidueError('ERASURE_INCOMPLETE', 'registry: a registration written by identify() names no tenant and may hold this user id', removed);

@@ -76,9 +76,12 @@ export interface TopicBroadcast {
 	 * Broadcast a request to every subscriber of `topic` across the cluster
 	 * and resolve with the flat list of per-subscriber outcomes - this
 	 * instance's own subscribers first, then every other live instance's.
-	 * Resolves as soon as every live instance has answered, or at `timeoutMs`,
-	 * whichever comes first; a non-answering subscriber/instance simply does
-	 * not contribute (partial-success). The budget includes discovery and
+	 * Resolves as soon as every live instance has answered, or after one final
+	 * event-loop turn past `timeoutMs` so replies already buffered in the socket
+	 * are collected; a non-answering subscriber/instance simply does not
+	 * contribute (partial-success). When presence reads fail, the coordinator
+	 * falls back to peers known within `presenceTtlMs`, or waits out one full
+	 * `timeoutMs` to discover who answers. The budget includes discovery and
 	 * local replies. If the reply subscription is still starting at the
 	 * deadline, the coordinator still publishes the request and finishes
 	 * without waiting for more replies. A `timeoutMs` above 2147483647 ms

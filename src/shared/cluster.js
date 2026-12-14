@@ -215,7 +215,7 @@ function ownerName(owners) {
  * Skipped commands have null results and do not count toward cycle.total.
  *
  * `onError(error, context)` hears the first failure of each cycle when it happens, and
- * `onSettled(commands, results)` each refresh once it answers (`results` is
+ * `onSettled(commands, results, context)` each refresh once it answers (`results` is
  * null when the call failed as a whole). `onComplete` receives `{ context,
  * error, failed, total, failedCommand, deferred }` once every refresh the
  * cycle started has settled: `total` and `failed` count its commands, and
@@ -230,22 +230,23 @@ function ownerName(owners) {
  *   current?: ((item: any) => boolean) | null,
  *   currentCommand?: ((command: any[]) => boolean) | null,
  *   admit?: (() => boolean) | null,
+ *   contextForPending?: ((previous: any) => any) | null,
  *   onError?: ((error: any, context: any) => void) | null,
- *   onSettled?: ((commands: Array<[string, ...any]>, results: Array<[Error | null, any] | null> | null) => void) | null,
+ *   onSettled?: ((commands: Array<[string, ...any]>, results: Array<[Error | null, any] | null> | null, context: any, error?: any) => void) | null,
  *   onComplete?: ((cycle: { context: any, error: any, failed: number, total: number, failedCommand: any[] | null, deferred: number }) => void) | null
  * }} options
  */
 export function coalescedByOwner(redis, {
-	key, commands = null, current = null, currentCommand = null, admit = null, onError = null, onSettled = null, onComplete = null
+	key, commands = null, current = null, currentCommand = null, admit = null, contextForPending = null, onError = null, onSettled = null, onComplete = null
 }) {
 	/** @type {Map<string | null, { since: number | null, pending: { items: any[], context: any } | null }>} */
 	const owners = new Map();
 	let stopped = false;
 	const cycleFor = context => ({ context, error: null, failed: 0, total: 0, failedCommand: null, deferred: 0, open: 1 });
 	// An observer that throws must not leave an owner marked busy.
-	function notify(callback, a, b) {
+	function notify(callback, a, b, c, d) {
 		if (callback === null) return;
-		try { callback(a, b); } catch { /* the refresh state stays consistent */ }
+		try { callback(a, b, c, d); } catch { /* the refresh state stays consistent */ }
 	}
 	function admitted() {
 		if (admit === null) return true;
@@ -267,13 +268,13 @@ export function coalescedByOwner(redis, {
 			const error = results[i] && results[i][0];
 			if (error) { cycle.failed++; fail(cycle, error, list[i]); }
 		}
-		notify(onSettled, list, results);
+		notify(onSettled, list, results, cycle.context);
 	}
 	function rejected(cycle, list, error) {
 		cycle.total += list.length;
 		cycle.failed += list.length;
 		fail(cycle, error, list[0]);
-		notify(onSettled, list, null);
+		notify(onSettled, list, null, cycle.context, error);
 	}
 	function run(owner, state, list, cycle) {
 		cycle.open++;
@@ -291,7 +292,12 @@ export function coalescedByOwner(redis, {
 		const next = state.pending;
 		state.pending = null;
 		if (stopped || next === null || !admitted()) { owners.delete(owner); return; }
-		const cycle = cycleFor(next.context);
+		let context = next.context;
+		if (contextForPending !== null) {
+			try { context = contextForPending(next.context); } catch { owners.delete(owner); return; }
+			if (context === undefined) { owners.delete(owner); return; }
+		}
+		const cycle = cycleFor(context);
 		const list = [];
 		try {
 			for (const item of next.items) {

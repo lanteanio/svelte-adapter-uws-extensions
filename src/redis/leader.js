@@ -16,8 +16,9 @@
  *
  * Failure model: fail-closed. A renewal that throws (Redis disconnect
  * or network partition) drops `_isLeader` to false and surfaces
- * via `onError`; the renewal interval keeps ticking so leadership can
- * recover when Redis recovers. Errors never escape the interval - a
+ * via `onError`; the renewal interval keeps ticking. The next tick extends
+ * the lease again if it is still this worker's, so one lost renewal costs at
+ * most one renewal interval. Errors never escape the interval - a
  * losing-Redis event must not crash the worker. Across the cluster, a
  * partitioned Redis means the lease expires server-side and no worker
  * holds leadership until the partition heals - jobs miss ticks rather
@@ -156,6 +157,9 @@ export function createLeader(client, options = {}) {
 
 	let _isLeader = false;
 	let leaseDeadline = 0;
+	// A worker that just led may claim the lease again without breaker
+	// admission until then. Only a first leadership is new work.
+	let reclaimUntil = 0;
 	let stopped = false;
 	let stopPromise = null;
 	let timer = null;
@@ -171,68 +175,89 @@ export function createLeader(client, options = {}) {
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_TICK, { error: err, attributes: { operation, keyClass } });
 	}
 
+	function dropLeadership(mayStillHold = false) {
+		if (_isLeader) {
+			_isLeader = false;
+			if (!stopped) mLost?.inc({ key_class: keyClass });
+		}
+		if (mayStillHold && !stopped) reclaimUntil = Math.max(reclaimUntil, monotonicNow() + leaseMs);
+	}
+
+	// The compare-and-extend script. Another store can open the shared breaker
+	// while this lease is healthy, so it takes no admission and settles nobody
+	// else's probe.
+	async function extendOwnLease() {
+		return Number(await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs)) === 1;
+	}
+
+	async function acquireLease(reclaiming) {
+		const acquire = () => redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
+		return (reclaiming ? await acquire() : await withBreaker(breaker, acquire)) === 'OK';
+	}
+
 	async function tick() {
 		if (stopped) return;
-		if (_isLeader && monotonicNow() >= leaseDeadline) {
-			_isLeader = false;
-			leaseDeadline = 0;
-			mLost?.inc({ key_class: keyClass });
-		}
-		// Captured before the await: a failure clears _isLeader, and the report
-		// names the step that failed, not the state after it.
-		const operation = _isLeader ? 'renew' : 'acquire';
-		const sentAt = monotonicNow();
+		let sentAt = monotonicNow();
+		// The last confirmed lease outlives a failed renewal. Until it ends the
+		// key can only be ours, and SET NX would lose against our own key.
+		const ownLease = sentAt < leaseDeadline;
+		if (!ownLease) dropLeadership();
+		const reclaiming = sentAt < reclaimUntil;
+		let step = ownLease || reclaiming ? 'renew' : 'acquire';
 		try {
-			if (_isLeader) {
-				// Another store can open the shared breaker while this lease is
-				// healthy. Keep renewing without settling another caller's probe.
-				const r = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, fullKey, instanceId, leaseMs);
-				const deadline = sentAt + leaseMs;
-				if (Number(r) === 1) {
-					if (stopped) {
-						// Clean stop raced with an in-flight renew that succeeded on Redis:
-						// keep _isLeader true (with isLeader() false via !stopped) so stop()
-						// releases the freshly extended lease without emitting leader_lost_total.
-						leaseDeadline = 0;
-					} else if (monotonicNow() < deadline) {
-						leaseDeadline = deadline;
-						mRenewals?.inc({ key_class: keyClass });
-					} else {
-						// Reply arrived after the monotonic lease deadline had elapsed.
-						_isLeader = false;
-						leaseDeadline = 0;
-						mLost?.inc({ key_class: keyClass });
-					}
-				} else {
+			let held = false;
+			if (ownLease || reclaiming) {
+				held = await extendOwnLease();
+				if (!held) {
 					// Lease vanished or was taken over by another worker.
-					_isLeader = false;
 					leaseDeadline = 0;
-					if (!stopped) mLost?.inc({ key_class: keyClass });
-				}
-			} else {
-				const r = await withBreaker(breaker, () => redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs));
-				const deadline = sentAt + leaseMs;
-				if (r === 'OK') {
-					if (stopped) {
-						// Clean stop raced with an in-flight acquire that succeeded on Redis:
-						// mark _isLeader so stop() runs LEASE_RELEASE_SCRIPT instead of
-						// orphaning the lease for leaseMs. isLeader() stays false via !stopped.
-						_isLeader = true;
-						leaseDeadline = 0;
-					} else if (monotonicNow() < deadline) {
-						_isLeader = true;
-						leaseDeadline = deadline;
-						mAcquired?.inc({ key_class: keyClass });
+					if (_isLeader || stopped) {
+						reclaimUntil = 0;
+						dropLeadership();
+						return;
 					}
+					// An earlier renewal failed or arrived late: claim a vanished key now.
+					step = 'acquire';
+					sentAt = monotonicNow();
+				}
+			}
+			if (!held) {
+				held = await acquireLease(reclaiming);
+				if (!held) {
+					// Another worker holds the key: stop bypassing the breaker.
+					if (reclaiming) reclaimUntil = 0;
+					return;
+				}
+			}
+			const deadline = sentAt + leaseMs;
+			if (stopped) {
+				// Clean stop raced with an in-flight renew or acquire that succeeded
+				// on Redis: keep _isLeader true (with isLeader() false via !stopped)
+				// so stop() releases the lease instead of orphaning it for leaseMs.
+				_isLeader = true;
+				leaseDeadline = 0;
+				reclaimUntil = 0;
+			} else if (monotonicNow() >= deadline) {
+				// Reply arrived after the monotonic lease deadline had elapsed.
+				// Redis just extended or created our key, so the next tick may
+				// extend it without waiting for the breaker.
+				leaseDeadline = 0;
+				dropLeadership(true);
+			} else {
+				leaseDeadline = deadline;
+				reclaimUntil = 0;
+				if (_isLeader) mRenewals?.inc({ key_class: keyClass });
+				else {
+					_isLeader = true;
+					mAcquired?.inc({ key_class: keyClass });
 				}
 			}
 		} catch (err) {
-			if (_isLeader) {
-				_isLeader = false;
-				leaseDeadline = 0;
-				if (!stopped) mLost?.inc({ key_class: keyClass });
-			}
-			reportError(err, operation);
+			// Only an unanswered renewal of a confirmed lease may have extended
+			// our key on Redis; repeated failures must not extend reclaimUntil.
+			leaseDeadline = 0;
+			dropLeadership(ownLease && step === 'renew');
+			reportError(err, step);
 		}
 	}
 
@@ -268,6 +293,7 @@ export function createLeader(client, options = {}) {
 		if (stopPromise) return stopPromise;
 		stopped = true;
 		leaseDeadline = 0;
+		reclaimUntil = 0;
 		stopDashboard();
 		if (timer) {
 			clearIntervalTimer(timer);

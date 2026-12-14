@@ -38,14 +38,14 @@ export async function shutdown() {
 
 1. **Acquire.** `SET <fullKey> <instanceId> NX PX <leaseMs>` on construction. If the key was free, this worker holds the lease and `_isLeader` flips true.
 2. **Renew.** Every `renewMs` (default `leaseMs / 3`), Lua-atomic `if get == instanceId then pexpire end`. Returns 1 -> still ours, refreshed; returns 0 -> we lost it (force-takeover or TTL elapsed before renewal could land), `_isLeader` flips false.
-3. **Re-acquire.** When `_isLeader` is false, the same renewal tick attempts a fresh `SET NX`. As soon as the holder releases or the lease expires server-side, the next non-leader to tick wins.
+3. **Re-acquire.** After a failed or late renewal, while this worker's own lease may still be live in Redis (bounded to `leaseMs`), ticks retry the compare-and-pexpire script first and fall through to `SET NX` if the key vanished, without waiting for the circuit breaker. Once another worker owns the key or that window elapses, non-leader ticks attempt a gated `SET NX` and wait for the breaker if open. As soon as the holder releases or the lease expires server-side, the next admitted non-leader to tick wins.
 4. **Release.** `stop()` runs Lua-atomic `if get == instanceId then del end`. Skipped if we already lost ownership; the compare guard means we never accidentally delete a sibling's lease.
 
 The compare-on-mutate guard on both renew and release means a stale tick from a worker that already lost leadership cannot extend or release somebody else's lease. Same shape and the same shared Lua scripts as `redis/lock`'s heartbeat - intentionally identical so the two primitives can't drift on lease semantics.
 
 ### Failure model: fail-closed
 
-A renewal that throws (Redis disconnect or network partition) drops `_isLeader` to false and surfaces the error to `onError`. The renewal interval keeps ticking so leadership can recover when Redis recovers. Errors never escape the interval - a Redis blip cannot crash the worker.
+A renewal that throws (Redis disconnect or network partition) drops `_isLeader` to false and surfaces the error to `onError`. On the following ticks within `leaseMs`, the worker retries compare-and-pexpire (and falls back to `SET NX` if the key vanished) so it can reclaim its own lease on the next tick after a transient blip even when the shared breaker is open. Once another worker claims the key or the `leaseMs` window passes, further acquisition ticks respect the breaker. Errors never escape the interval - a Redis blip cannot crash the worker.
 
 Across the cluster, a partitioned Redis means the lease expires server-side and no worker holds leadership until the partition heals - jobs miss ticks rather than double-fire. Better-safe-than-double-fire is the deliberate choice: across most cron consumers, missing one tick is acceptable while running a job twice is not.
 
@@ -61,7 +61,7 @@ GC-pause caveat: a long stop-the-world pause on the leader can cause brief overl
 | `renewMs` | `leaseMs / 3` | Renewal interval, also the interval at which non-leaders attempt fresh acquire. Must be `< leaseMs`. |
 | `onError` | - | Called on every Redis failure. Use for structured logging. Errors never escape the renewal interval regardless. |
 | `mapKey` | `() => 'all'` | Map the lease key to a bounded label value for cardinality control on the four `leader_*` counters. |
-| `breaker` | - | Gates acquisition and leader lookup. An existing holder keeps renewing and releasing its lease even when the circuit is open. Neither operation changes the breaker. |
+| `breaker` | - | Gates initial acquisition and leader lookup. An existing holder keeps renewing and releasing its lease, and may reclaim its own lease within `leaseMs` after a failed or late renewal, even when the circuit is open. None of those operations change the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### API

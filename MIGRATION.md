@@ -73,9 +73,9 @@ Save the resulting lockfile. Before testing the build, check these breaking chan
 - **Clock fencing.** Create the sampler with `fence: true` or a fence
   configuration before calling `attachClockFence`. It now rejects an unfenced sampler.
 - **Redis sessions.** A custom observer without `guard()` still receives
-  outcomes. Implement `guard()` to control admission. If the breaker refuses
-  a delete or purge, retry it. Logging out
-  the browser alone can leave a valid server session.
+  outcomes. Implement `guard()` to control admission. Revocations (`delete`,
+  `purgeUser` and `clear`) and disconnect writes still run when the circuit is
+  open, though a Redis outage can still prevent them.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,
@@ -612,7 +612,11 @@ gives each family's restore rule.
 When using `createTopicBroadcast`, allow `EVALSHA`, `EVAL`, `TIME`, `PTTL` and
 `PEXPIRE` alongside the sorted-set commands for `{topic-broadcast}:instances`.
 Presence checks and expiry now run on the owning Redis server. If Redis
-refuses discovery, the coordinator uses a short grace period for peer replies.
+refuses discovery, the coordinator reuses the peer list known within
+`presenceTtlMs` when a prior read or full-timeout wait covered `timeoutMs`;
+otherwise it waits out one full `timeoutMs` after a successful publish so
+answering peers are discovered and remembered for the next `presenceTtlMs`
+window.
 
 ### Presence keyspace cleanup listens for `del` events
 

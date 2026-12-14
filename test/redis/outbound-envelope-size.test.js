@@ -101,7 +101,8 @@ it('reports oversized topic replies without publishing them and re-arms after a 
 	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 	async function request() {
 		const replies = requester.broadcast('chat', 'msg', null);
-		await vi.advanceTimersByTimeAsync(requestTimeoutMs);
+		// The fake clock charges 1 ms for the turn that empties the socket.
+		await vi.advanceTimersByTimeAsync(requestTimeoutMs + 1);
 		return replies;
 	}
 	try {

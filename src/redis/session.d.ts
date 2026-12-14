@@ -145,7 +145,11 @@ export interface DistributedSessionOptions<T = unknown> {
 	 */
 	forgetIdentity?: (data: T) => ForgetIdentity | null | undefined;
 
-	/** Gates connect and store operations, including logout. The final update on disconnect bypasses the breaker and cannot recreate a deleted session. */
+	/**
+	 * Gates upgrade loads, `get`, `set`, `touch` and `create`.
+	 * Revocations (`delete`, `purgeUser` and `clear`) still run while open and report outcomes only when admitted.
+	 * The final update on disconnect bypasses the breaker without a verdict and cannot recreate a deleted session.
+	 */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

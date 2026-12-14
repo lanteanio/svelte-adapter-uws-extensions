@@ -86,7 +86,11 @@ export interface RegistryOptions {
 	 */
 	maxEnvelopeBytes?: number;
 
-	/** Gates registration, lookups, routing and erasure. Disconnect cleanup and replies bypass the breaker. */
+	/**
+	 * Gates lookups, heartbeats, index refreshes and erasure.
+	 * Registrations (`hooks.open`), disconnect cleanup and replies bypass the breaker without a verdict;
+	 * `sendTo` and post-lookup deliveries still send while open and report outcomes only when admitted.
+	 */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

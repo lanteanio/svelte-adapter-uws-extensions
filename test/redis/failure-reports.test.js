@@ -622,7 +622,7 @@ function fakeCluster() {
 	};
 }
 
-it('limits individual follows on a standalone subscriber and chunks large batches', async () => {
+it('sends individual follows on a standalone subscriber at once and chunks large batches', async () => {
 	const { client, duplicates } = recordingClient('bounded:');
 	const bus = createShardedBus(client);
 	await bus.activate(mockPlatform());
@@ -636,10 +636,9 @@ it('limits individual follows on a standalone subscriber and chunks large batche
 	const follows = Promise.all(Array.from({ length: 140 }, (_, i) => bus.follow('room:' + i)));
 	try {
 		await new Promise(resolve => setImmediate(resolve));
-		expect(sub.ssubscribe).toHaveBeenCalledTimes(64);
+		expect(sub.ssubscribe).toHaveBeenCalledTimes(140);
 		gate.resolve();
 		await follows;
-		expect(sub.ssubscribe).toHaveBeenCalledTimes(140);
 		await bus.followBatch(Array.from({ length: 515 }, (_, i) => 'more:' + i));
 		expect(sub.ssubscribe.mock.calls.slice(140).map(call => call.length)).toEqual([512, 3]);
 	} finally {
@@ -753,6 +752,8 @@ describe('cluster-only failure paths', () => {
 			await vi.advanceTimersByTimeAsync(0);
 			expect(redis.commandQueue.length).toBe(64);
 			await vi.advanceTimersByTimeAsync(11);
+			expect(owner.closes).toBe(0);
+			await vi.advanceTimersByTimeAsync(4990);
 			expect(redis.commandQueue.length).toBe(64);
 			expect(owner.closes).toBe(1);
 			expect(await done).toBeUndefined();
@@ -760,6 +761,197 @@ describe('cluster-only failure paths', () => {
 		} finally {
 			redis.stream = null;
 			redis.disconnect();
+			await bus.deactivate();
+		}
+	});
+
+	// A socket as ioredis exposes it: it counts what it read and emits 'data'.
+	function answeringSocket(conn) {
+		const stream = Object.assign(new EventEmitter(), { bytesRead: 100 });
+		conn.stream = stream;
+		return { stream, receive() { stream.bytesRead += 64; stream.emit('data', Buffer.alloc(64)); } };
+	}
+
+	it('retries on the same subscriber once a master answers after the ioredis command timeout', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { stream, receive } = answeringSocket(owner);
+		const subscribe = owner.ssubscribe;
+		let slow = true;
+		owner.ssubscribe = vi.fn(async (...channels) => {
+			if (!slow) return subscribe(...channels);
+			await new Promise(resolve => setTimeout(resolve, 1000));
+			throw new Error('Command timed out');
+		});
+		try {
+			const done = bus.followBatch(Array.from({ length: 20 }, (_, i) => 'room:' + i));
+			await vi.advanceTimersByTimeAsync(1400);
+			expect(owner.ssubscribe).toHaveBeenCalledTimes(20);
+			expect(stream.listenerCount('data')).toBe(1);
+			slow = false;
+			receive();
+			await vi.advanceTimersByTimeAsync(1);
+			await done;
+			expect(owner.ssubscribe).toHaveBeenCalledTimes(40);
+			expect(stream.listenerCount('data')).toBe(0);
+			expect(owner.closes).toBe(0);
+			expect(owner.subscribed.size).toBe(21);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('keeps a master that redirected while the slot map is still stale', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const old = cluster.conns.get('node-a');
+		const { receive } = answeringSocket(old);
+		const moved = 'uws:sharded:moved';
+		const redirected = () => { receive(); old.emit('moved'); };
+		old.hang = true;
+		try {
+			const done = bus.follow('moved').catch(error => error);
+			await vi.advanceTimersByTimeAsync(0);
+			redirected();
+			await vi.advanceTimersByTimeAsync(5001);
+			expect(old.closes).toBe(0);
+			expect(old.subscribed).toEqual(new Set([CHANNEL]));
+			moveSlot(cluster, keySlot(moved));
+			redirected();
+			await vi.advanceTimersByTimeAsync(1);
+			// Both tries met the stale owner. The next follow uses the fresh map.
+			expect((await done).code).toBe('SHARDED_OWNER_UNAVAILABLE');
+			await bus.follow('moved');
+			expect(cluster.conns.get('node-b').subscribed).toEqual(new Set([moved]));
+			expect(old.closes).toBe(0);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it.for([true, false])('closes a timed-out subscriber after a failed owner check only if it stayed silent (answered: %s)', async (answered, { onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { receive } = answeringSocket(owner);
+		sink = captureRegistered();
+		try {
+			owner.hang = true;
+			cluster.setSlotsDown(true);
+			const done = bus.follow('room').catch(error => error);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect((await done).message).toContain('CLUSTERDOWN');
+			if (answered) receive();
+			owner.hang = false;
+			cluster.setSlotsDown(false);
+			const again = bus.follow('room');
+			await vi.advanceTimersByTimeAsync(1);
+			await again;
+			expect(owner.closes).toBe(answered ? 0 : 1);
+			expect(cluster.conns.get('node-a').subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:room']));
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('wakes commandTimeout-parked subscriptions immediately when their master connection ends', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		answeringSocket(owner);
+		owner.ssubscribe = vi.fn(async () => {
+			await new Promise(resolve => setTimeout(resolve, 100));
+			throw new Error('Command timed out');
+		});
+		sink = captureRegistered();
+		try {
+			const done = bus.follow('room');
+			await vi.advanceTimersByTimeAsync(150);
+			expect(owner.closes).toBe(0);
+			owner.emit('end');
+			await vi.advanceTimersByTimeAsync(10);
+			await done;
+			expect(cluster.conns.get('node-a')).not.toBe(owner);
+			expect(cluster.conns.get('node-a').subscribed).toEqual(new Set([CHANNEL, 'uws:sharded:room']));
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('ignores pre-stall traffic when commandTimeout fires during a master pause and retries once the master answers', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { receive } = answeringSocket(owner);
+		let calls = 0;
+		const origSub = owner.ssubscribe.bind(owner);
+		owner.ssubscribe = vi.fn(async (...channels) => {
+			if (++calls === 1) {
+				await new Promise(resolve => setTimeout(resolve, 1000));
+				throw new Error('Command timed out');
+			}
+			return origSub(...channels);
+		});
+		sink = captureRegistered();
+		try {
+			const done = bus.follow('busy-room');
+			// Normal traffic arrives on the busy master BEFORE commandTimeout fires.
+			await vi.advanceTimersByTimeAsync(10);
+			receive();
+			// Master pauses across commandTimeout (1000 ms) until 2500 ms.
+			await vi.advanceTimersByTimeAsync(1200);
+			expect(calls).toBe(1);
+			// Master unpauses and sends data; retry runs and succeeds without closing owner.
+			receive();
+			await vi.advanceTimersByTimeAsync(10);
+			await done;
+			expect(calls).toBe(2);
+			expect(owner.closes).toBe(0);
+			expect(owner.subscribed.has('uws:sharded:busy-room')).toBe(true);
+		} finally {
+			await bus.deactivate();
+		}
+	});
+
+	it('unsubscribes orphaned channels on a kept-open master when both timeout attempts fail', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		const { cluster, bus } = await followedCluster();
+		const owner = cluster.conns.get('node-a');
+		const { receive } = answeringSocket(owner);
+		const origSub = owner.ssubscribe.bind(owner);
+		owner.ssubscribe = vi.fn(async (...channels) => {
+			// Server accepts the subscription internally, but the caller times out.
+			for (const ch of channels) owner.subscribed.add(ch);
+			return new Promise(() => {});
+		});
+		const unsubs = [];
+		const origUnsub = owner.sunsubscribe.bind(owner);
+		owner.sunsubscribe = vi.fn(async (...channels) => {
+			unsubs.push(...channels);
+			return origUnsub(...channels);
+		});
+		sink = captureRegistered();
+		try {
+			const done = bus.follow('ephemeral').catch(err => err);
+			await vi.advanceTimersByTimeAsync(100);
+			receive();
+			await vi.advanceTimersByTimeAsync(5000);
+			receive();
+			await vi.advanceTimersByTimeAsync(5000);
+			const err = await done;
+			expect(err.code).toBe('SHARDED_OPERATION_TIMEOUT');
+			expect(owner.closes).toBe(0);
+			expect(unsubs).toContain('uws:sharded:ephemeral');
+			expect(owner.subscribed.has('uws:sharded:ephemeral')).toBe(false);
+		} finally {
+			owner.ssubscribe = origSub;
 			await bus.deactivate();
 		}
 	});

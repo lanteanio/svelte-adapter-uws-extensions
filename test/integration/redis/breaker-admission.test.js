@@ -46,8 +46,9 @@ it('keeps leases exclusive and persists disconnects while a different store has 
 		expect(await peer.redis.get(peer.key('lock:item'))).toBeNull();
 		expect(breaker.state).toBe('broken');
 		expect(await hooks.upgrade({ token })).toBe(false);
-		await expect(store.delete(token)).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' });
-		expect(await peer.redis.exists(peer.key('sess:' + token))).toBe(1);
+		expect(await store.delete(token)).toBe(true);
+		expect(await peer.redis.exists(peer.key('sess:' + token))).toBe(0);
+		expect(breaker.state).toBe('broken');
 	} finally {
 		await leader?.stop();
 		breaker.destroy();

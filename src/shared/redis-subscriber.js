@@ -280,6 +280,26 @@ function answersPing(conn) {
 }
 
 /**
+ * Mark `conn`'s socket and return whether anything came in over it since, the
+ * same proof of life answersPing() takes. Without a socket nothing did. A
+ * stream that does not count its bytes is taken for alive, which leaves it to
+ * the PING watchdog. Ask only after the event loop had a turn to read what
+ * already arrived.
+ *
+ * @param {any} conn
+ * @returns {() => boolean}
+ */
+export function heardSince(conn) {
+	const marked = conn.stream;
+	const read = typeof marked?.bytesRead === 'number' ? marked.bytesRead : 0;
+	return () => {
+		const stream = conn.stream;
+		if (!stream) return false;
+		return typeof stream.bytesRead !== 'number' || stream.bytesRead > (stream === marked ? read : 0);
+	};
+}
+
+/**
  * A PING command without a deadline. ioredis arms the connection's
  * commandTimeout through the command's setTimeout, and a client from
  * createRedisClient closes a connection whose sent command outlives it; on a

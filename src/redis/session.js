@@ -31,7 +31,7 @@
  */
 
 import { withBreaker } from '../shared/breaker.js';
-import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker, sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
@@ -610,7 +610,7 @@ export function createDistributedSession(client, options = {}) {
 	}
 
 	async function legacyMayExist() {
-		const [stored, covered] = await withBreaker(breaker, () => Promise.all([redis.get(markerKey()), redis.exists(coverageKey())]));
+		const [stored, covered] = await sendRegardless(breaker, () => Promise.all([redis.get(markerKey()), redis.exists(coverageKey())]));
 		// A store without forgetIdentity wrote or slid a session recently.
 		if (Number(covered) === 1) return true;
 		let marker = readMarker(stored);
@@ -622,23 +622,18 @@ export function createDistributedSession(client, options = {}) {
 	async function establishMarker() {
 		const since = wallEpoch();
 		const scanning = JSON.stringify({ since, state: 'scanning', id: randomBytes(8).toString('hex') });
-		const admission = guardBreaker(breaker);
-		try {
-			if (await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS, 'NX') === null) {
-				const current = readMarker(await redis.get(markerKey()));
-				// Another purge is establishing it, or did: use its answer.
-				if (current) { admittedBreaker(breaker, admission)?.success(); return current; }
-				// An unreadable marker is replaced.
-				await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS);
-			}
-			admittedBreaker(breaker, admission)?.success();
-		} catch (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
-			throw err;
-		}
+		const established = await sendRegardless(breaker, async () => {
+			if (await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS, 'NX') !== null) return null;
+			const current = readMarker(await redis.get(markerKey()));
+			// An unreadable marker is replaced.
+			if (!current) await redis.set(markerKey(), scanning, 'PX', SCAN_LEASE_MS);
+			return current;
+		});
+		// Another purge is establishing it, or did: use its answer.
+		if (established) return established;
 		let state;
 		try {
-			state = await withBreaker(breaker, scanForLegacy);
+			state = await sendRegardless(breaker, scanForLegacy);
 		} catch (err) {
 			// Give the marker back, so the next purge scans again instead of
 			// reporting residue for the rest of the lease.
@@ -647,7 +642,7 @@ export function createDistributedSession(client, options = {}) {
 		}
 		const marker = { since, state };
 		// Only replace this scan's own marker. A legacy write can remove it.
-		const settled = await withBreaker(breaker, () => evalCached(redis, SETTLE_MARKER, 1, markerKey(), scanning, JSON.stringify(marker)));
+		const settled = await sendRegardless(breaker, () => evalCached(redis, SETTLE_MARKER, 1, markerKey(), scanning, JSON.stringify(marker)));
 		return Number(settled) === 1 ? marker : { since, state: 'residue' };
 	}
 
@@ -1065,12 +1060,14 @@ export function createDistributedSession(client, options = {}) {
 		return refreshed;
 	}
 
+	// A logout must reach Redis while the circuit is open: refusing it would
+	// leave a valid session behind. The index cleanup after it decides nothing.
 	async function del(token) {
 		validateToken(token);
 		const key = fullKey(token);
 		let r;
 		if (qualified || forgetUserId) {
-			const result = await withBreaker(breaker, async () => {
+			const result = await sendRegardless(breaker, async () => {
 				const replies = await redis.multi().get(key).unlink(key).exec();
 				const error = Array.isArray(replies) ? firstCommandError(replies) : new Error('session: delete transaction discarded');
 				if (error) throw error;
@@ -1078,9 +1075,9 @@ export function createDistributedSession(client, options = {}) {
 			});
 			r = result[1][1];
 			const owner = storedOwner(result[0][1]);
-			if (owner !== null) await reconcileOwner(key, token, owner);
+			if (owner !== null) await reconcileOwner(key, token, owner, null);
 		} else {
-			r = await withBreaker(breaker, () => redis.unlink(key));
+			r = await sendRegardless(breaker, () => redis.unlink(key));
 		}
 		const removed = Number(r) === 1;
 		mDelete?.inc({ result: removed ? 'present' : 'absent' });
@@ -1099,8 +1096,9 @@ export function createDistributedSession(client, options = {}) {
 		// and span hash slots, so a batched multi-key UNLINK would
 		// CROSSSLOT). On standalone it batches into a single SCAN loop with
 		// batched UNLINK, preserving the original throughput shape.
+		// It revokes every session, so like delete it runs with an open circuit.
 		const pattern = escapeScanLiteral(client.key(keyPrefix)) + '*';
-		await withBreaker(breaker, async () => {
+		await sendRegardless(breaker, async () => {
 			// The coverage key is put back: stores without forgetIdentity that
 			// still run rely on it until it expires.
 			const left = Number(await redis.pttl(coverageKey()));
@@ -1306,21 +1304,19 @@ export function createDistributedSession(client, options = {}) {
 
 	// One pipelined round trip of independent single-key commands, routed per
 	// slot on a Cluster. Never rejects: a failure fills every row. Counts once
-	// against the breaker.
+	// against the breaker, and only an erasure uses it, so it is always sent.
 	async function batch(commands) {
 		if (!commands.length) return [];
-		let admission;
-		try { admission = guardBreaker(breaker); }
-		catch (err) { return commands.map(() => [err, undefined]); }
 		let results;
 		try {
-			results = await execMultiSlot(redis, commands);
+			await sendRegardless(breaker, async () => {
+				results = await execMultiSlot(redis, commands);
+				const err = firstCommandError(results);
+				if (err) throw err;
+			});
 		} catch (err) {
-			results = commands.map(() => [err, undefined]);
+			results ??= commands.map(() => [err, undefined]);
 		}
-		const err = firstCommandError(results);
-		if (err) admittedBreaker(breaker, admission)?.failure(err);
-		else admittedBreaker(breaker, admission)?.success();
 		return results;
 	}
 
@@ -1376,7 +1372,7 @@ export function createDistributedSession(client, options = {}) {
 		if (pending.length > 0) failure ??= new Error('session: records kept changing during erasure');
 		if (resolved.length > 0) {
 			try {
-				await withBreaker(breaker, () => redis.hdel(idxKey, ...resolved));
+				await sendRegardless(breaker, () => redis.hdel(idxKey, ...resolved));
 			} catch (err) {
 				failure ??= err;
 			}
@@ -1389,7 +1385,7 @@ export function createDistributedSession(client, options = {}) {
 	// it names no tenant: it may belong to any tenant's user of that id, and a
 	// qualified purge can neither delete nor rule it out.
 	async function legacyResidue(userId) {
-		const tokens = await withBreaker(breaker, () => redis.hkeys(byUserKey(userId)));
+		const tokens = await sendRegardless(breaker, () => redis.hkeys(byUserKey(userId)));
 		for (const token of tokens) validateToken(token);
 		for (let i = 0; i < tokens.length; i += PURGE_CHUNK) {
 			const chunk = tokens.slice(i, i + PURGE_CHUNK);
@@ -1439,6 +1435,9 @@ export function createDistributedSession(client, options = {}) {
 	 * purge addresses exactly `(tenantId, userId)`, null being only the
 	 * untenanted scope, and rejects as incomplete while the legacy index of
 	 * that raw user id still lists a record written before qualified mode.
+	 *
+	 * Like delete, it is sent whatever the breaker says: a refused revocation
+	 * would leave every session of the user valid.
 	 * @param {string | null} tenantId
 	 * @param {string} userId
 	 * @returns {Promise<number>} sessions revoked
@@ -1449,7 +1448,7 @@ export function createDistributedSession(client, options = {}) {
 		const idxKey = qualified ? byIdentityKey(target) : byUserKey(userId);
 		let tokens;
 		try {
-			tokens = await withBreaker(breaker, () => qualified ? fenceAndList(idxKey) : redis.hkeys(idxKey));
+			tokens = await sendRegardless(breaker, () => qualified ? fenceAndList(idxKey) : redis.hkeys(idxKey));
 		} catch (err) {
 			throw Object.assign(incompleteIndex(err), { removed: 0 });
 		}

@@ -227,7 +227,7 @@ it('expires a cached row naming this instance when no local socket owns it', asy
 	expect(reads).toEqual([]);
 });
 
-it('validates MULTI/EXEC per-command errors and null replies in setEntry and setSessionEntry', async () => {
+it.each(['cmd-err', 'null'])('repairs registrations after a failed EXEC (%s) without a breaker verdict', async mode => {
 	const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
 	const breaker = createCircuitBreaker({ failureThreshold: 5 });
 	const reg = createConnectionRegistry(client, {
@@ -236,7 +236,6 @@ it('validates MULTI/EXEC per-command errors and null replies in setEntry and set
 		breaker
 	});
 	const origMulti = client.redis.multi.bind(client.redis);
-	let mode = 'cmd-err';
 	client.redis.multi = () => {
 		const tx = origMulti();
 		return new Proxy(tx, { get(target, key) {
@@ -248,12 +247,12 @@ it('validates MULTI/EXEC per-command errors and null replies in setEntry and set
 	};
 	try {
 		await reg.hooks.open(mockWs({ userId: 'u-err', sessionId: 's1', appSid: 'app-1' }), { platform });
-		// Both setSessionEntry and setEntry saw WRONGTYPE and recorded breaker failures instead of success.
-		expect(breaker.failures).toBeGreaterThanOrEqual(2);
-		const before = breaker.failures;
-		mode = 'null';
-		await reg.hooks.open(mockWs({ userId: 'u-null', sessionId: 's2', appSid: 'app-2' }), { platform });
-		expect(breaker.failures).toBeGreaterThanOrEqual(before + 2);
+		expect(breaker.failures).toBe(0);
+		expect(await reg.lookup('u-err')).toBeNull();
+		expect(await reg.lookupSession('app-1')).toBeNull();
+		await tick();
+		expect(await reg.lookup('u-err')).toMatchObject({ instanceId: reg.instanceId });
+		expect(await reg.lookupSession('app-1')).toMatchObject({ instanceId: reg.instanceId });
 	} finally {
 		client.redis.multi = origMulti;
 		await reg.destroy();

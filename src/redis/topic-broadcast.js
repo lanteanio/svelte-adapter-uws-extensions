@@ -50,7 +50,7 @@
  * @module svelte-adapter-uws-extensions/redis/topic-broadcast
  */
 
-import { monotonicNow, randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { monotonicNow, randomBytes, setTimer, clearTimer, setImmediateTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
@@ -212,6 +212,36 @@ export function createTopicBroadcast(client, options = {}) {
 	 * @type {Map<string, { collect: (from: string, replies: any[]) => void, finish: () => void }>}
 	 */
 	const pending = new Map();
+
+	// The peers as last known, for a broadcast whose presence read fails: from
+	// the last successful read, or from who answered a broadcast that waited
+	// out `knownFor` ms without one. Replies add a peer and keep it on the list.
+	/** @type {Map<string, number>} instance id -> monotonic time it was last seen */
+	const knownPeers = new Map();
+	let knownAt = -Infinity;
+	let knownFor = 0;
+
+	function rememberPeers(ids, coversMs) {
+		const now = monotonicNow();
+		if (knownAt < now - presenceTtlMs || coversMs >= knownFor) {
+			knownAt = now;
+			knownFor = coversMs;
+		}
+		for (const id of ids) sawPeer(id);
+	}
+
+	function sawPeer(id) {
+		if (knownPeers.has(id) || knownPeers.size < MAX_REGISTRY_PENDING_REQUESTS) knownPeers.set(id, monotonicNow());
+	}
+
+	/** The peers to wait for within `timeoutMs`, or null when nothing recent says. */
+	function recallPeers(timeoutMs) {
+		const oldest = monotonicNow() - presenceTtlMs;
+		for (const [id, seen] of knownPeers) if (seen < oldest) knownPeers.delete(id);
+		if (knownAt < oldest || timeoutMs > knownFor) return null;
+		return [...knownPeers.keys()];
+	}
+
 	/** @type {Set<() => void>} requests waiting for their reply subscription */
 	const waitingPublishes = new Set();
 
@@ -242,7 +272,7 @@ export function createTopicBroadcast(client, options = {}) {
 					() => { admittedBreaker(b, release)?.success(); return true; },
 					err => { admittedBreaker(b, release)?.failure(err); return false; }
 				);
-				if (left > 0) discover?.(ack);
+				if (left > 0) discover?.(ack, left);
 			} catch (err) {
 				admittedBreaker(b, release)?.failure(err);
 			}
@@ -282,7 +312,10 @@ export function createTopicBroadcast(client, options = {}) {
 		try {
 			const members = await evalCached(redis, READ_PRESENCE, 1, presenceKey, presenceTtlMs);
 			admittedBreaker(b, admission)?.success();
-			return Array.isArray(members) ? members : null;
+			if (!Array.isArray(members)) return null;
+			knownPeers.clear();
+			rememberPeers(members, Infinity);
+			return members;
 		} catch (err) {
 			admittedBreaker(b, admission)?.failure(err);
 			return null;
@@ -356,7 +389,9 @@ export function createTopicBroadcast(client, options = {}) {
 		const { ref, to, r: replies, i: from } = env;
 		if (typeof ref !== 'string') return;
 		if (to !== instanceId) return; // targeted: only the origin collects
-		if (typeof from === 'string' && Array.isArray(replies)) pending.get(ref)?.collect(from, replies);
+		if (typeof from !== 'string' || from.length === 0 || !Array.isArray(replies)) return;
+		sawPeer(from);
+		pending.get(ref)?.collect(from, replies);
 	}
 
 	return {
@@ -428,10 +463,23 @@ export function createTopicBroadcast(client, options = {}) {
 			let localReplies = null;
 			let peerResult = overflow ? 'overflow' : null;
 			let finished = false;
+			let expiring = false;
+			let peersUnknown = false;
+			let publishedAt = Infinity;
+			let sentLeft = 0;
 			let resolveDone, grace, send;
 			const done = new Promise((resolve) => { resolveDone = resolve; });
-			const timer = setTimer(() => finish('timeout'), timeoutMs);
+			const timer = setTimer(expire, timeoutMs);
 			if (timer.unref) timer.unref();
+
+			// A busy event loop can pass the deadline with replies already in
+			// the socket, and timers run before sockets are read. Finish after
+			// one more turn, which collects what has arrived.
+			function expire() {
+				if (finished || expiring) return;
+				expiring = true;
+				setImmediateTimer(() => finish('timeout'));
+			}
 
 			function finish(result) {
 				if (finished) return;
@@ -443,6 +491,10 @@ export function createTopicBroadcast(client, options = {}) {
 				// not suppress delivery, including live.notify's one-way request.
 				// The same send runs at most once, even if SUBSCRIBE resolves later.
 				send?.();
+				if (peersUnknown && expiring && publishedAt < deadline) {
+					const waited = Math.min(timeoutMs, sentLeft, Math.max(0, deadline - publishedAt));
+					if (waited > 0) rememberPeers(received, waited);
+				}
 				mBroadcasts?.inc({ result: overflow ? 'overflow' : result });
 				resolveDone((localReplies || []).concat(collected));
 			}
@@ -457,8 +509,8 @@ export function createTopicBroadcast(client, options = {}) {
 				received.add(from);
 				for (const item of replies) collected.push(item);
 				mReplies?.inc();
-				if (monotonicNow() >= deadline) return finish('timeout');
 				if (remaining?.delete(from) && !remaining.size) peersDone('complete');
+				else if (monotonicNow() >= deadline) expire();
 			}
 
 			const serve = handler;
@@ -471,8 +523,8 @@ export function createTopicBroadcast(client, options = {}) {
 				// An event-loop stall may have delayed the timeout callback.
 				// Keep the socket results already in hand when we finish.
 				localReplies = Array.isArray(replies) ? replies : [];
-				if (monotonicNow() >= deadline) return finish('timeout');
 				if (peerResult) finish(peerResult);
+				else if (monotonicNow() >= deadline) expire();
 			});
 			if (overflow) return done;
 
@@ -480,15 +532,20 @@ export function createTopicBroadcast(client, options = {}) {
 			send = publish(encodedRequest, deadline, encodeRequest, discover);
 			if (!send) peersDone('complete'); // Breaker refused the request.
 			// Discover alongside the send. If PUBLISH took the only probe,
-			// retry discovery once it closes the breaker. Until a read succeeds
-			// keep collecting through the deadline, even after the 50 ms grace.
-			async function discover(ack) {
+			// retry discovery once it closes the breaker. While a read is open, or
+			// failed with no recent list of peers to fall back on, keep collecting
+			// through the deadline, even after the 50 ms grace.
+			async function discover(ack, left) {
 				if (finished) return;
+				sentLeft = left;
+				ack.then(ok => { if (ok) publishedAt = monotonicNow(); });
 				let live = await liveInstances();
 				if (live === null && await ack && !finished && monotonicNow() < deadline) {
 					live = await liveInstances();
 				}
-				if (live === null || finished || monotonicNow() >= deadline) return;
+				if (finished || monotonicNow() >= deadline) return;
+				live ??= recallPeers(timeoutMs);
+				if (live === null) { peersUnknown = true; return; }
 				remaining = new Set(live.filter(id => id !== instanceId));
 				if (remaining.size) {
 					for (const id of received) remaining.delete(id);
@@ -512,6 +569,7 @@ export function createTopicBroadcast(client, options = {}) {
 			for (const send of waitingPublishes) send(); // Releases admission without sending.
 			for (const slot of pending.values()) slot.finish();
 			pending.clear();
+			knownPeers.clear();
 			if (heartbeatTimer) {
 				clearIntervalTimer(heartbeatTimer);
 				heartbeatTimer = null;

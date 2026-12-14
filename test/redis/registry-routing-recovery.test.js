@@ -85,13 +85,16 @@ it('repairs a failed initial registration without requiring another open', async
 	await reach(a, pa, wa);
 });
 
-it.each([true, false])('restores a refused app-session registration after breaker recovery, anonymous=%s', async anonymous => {
+it.each([true, false])('restores a lost app-session registration after breaker recovery, anonymous=%s', async anonymous => {
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });
 	const owner = registry({ breaker, sessionIdentify: () => 'app' }), peer = registry();
 	const ws = anonymous ? mockWs({}) : socket('first'), platform = mockPlatform();
 	try {
 		breaker.failure();
+		const multi = client.redis.multi;
+		client.redis.multi = () => { throw new Error('offline'); };
 		await owner.hooks.open(ws, { platform });
+		client.redis.multi = multi;
 		await tick();
 		expect(await peer.lookupSession('app')).toBeNull();
 		breaker.reset();

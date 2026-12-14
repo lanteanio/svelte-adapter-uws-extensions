@@ -222,7 +222,8 @@ describe('redis leader', () => {
 				client.redis.eval = async () => { throw new Error('renew down'); };
 				await waitFor(() => !l.isLeader(), { timeoutMs: 500 });
 				client.redis.set = async () => { throw new Error('acquire down'); };
-				await waitFor(() => lines.filter((line) => line.includes('event=redis.leader.tick.failed')).length >= 2, { timeoutMs: 500 });
+				// Inside the confirmed lease a retry still renews; afterwards it acquires.
+				await waitFor(() => lines.some((line) => line.includes('"operation":"acquire"')), { timeoutMs: 2000 });
 			} finally {
 				console.warn = warn;
 				console.error = error;
@@ -329,6 +330,124 @@ describe('redis leader', () => {
 			}
 			expect(l.isLeader()).toBe(false);
 			expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.LEADER_RELEASE]);
+		});
+	});
+
+	describe('after one lost renewal', () => {
+		let breaker, acquired;
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+			breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+		});
+
+		afterEach(async () => {
+			for (const l of leaders) await l.stop();
+			breaker.destroy();
+			resetRuntimeEnv();
+			vi.useRealTimers();
+		});
+
+		async function loseOneRenewal(renewMs = 100) {
+			const l = track(createLeader(client, { leaseMs: 300, renewMs, breaker, onError() {} }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l.isLeader()).toBe(true);
+			breaker.failure(new Error('another store failed'));
+			vi.spyOn(client.redis, 'evalsha').mockRejectedValueOnce(new Error('connection lost'));
+			vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('connection lost'));
+			acquired = vi.spyOn(client.redis, 'set');
+			await vi.advanceTimersByTimeAsync(renewMs);
+			expect(l.isLeader()).toBe(false);
+			vi.restoreAllMocks();
+			acquired = vi.spyOn(client.redis, 'set');
+			return l;
+		}
+
+		it('leads again on the next tick by extending its own lease, even with an open breaker', async () => {
+			const l = await loseOneRenewal();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			expect(acquired).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('claims a lease that vanished meanwhile on the same tick', async () => {
+			const l = await loseOneRenewal();
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('claims a lease that ended before the next tick without waiting for the breaker', async () => {
+			const l = await loseOneRenewal(200);
+			await client.redis.del('app:leader');
+			await vi.advanceTimersByTimeAsync(200);
+			expect(l.isLeader()).toBe(true);
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('never takes the lease from a worker that holds it now, and stops trying without admission', async () => {
+			const l = await loseOneRenewal();
+			await client.redis.del('app:leader');
+			await client.redis.set('app:leader', 'other', 'PX', 60_000);
+			await vi.advanceTimersByTimeAsync(400);
+			expect(l.isLeader()).toBe(false);
+			expect(await client.redis.get('app:leader')).toBe('other');
+			acquired.mockClear();
+			await vi.advanceTimersByTimeAsync(400);
+			expect(acquired).not.toHaveBeenCalled();
+		});
+
+		it('stops bypassing the open breaker after leaseMs of sustained Redis failures', async () => {
+			const l = await loseOneRenewal(100);
+			const evalsha = vi.spyOn(client.redis, 'evalsha').mockRejectedValue(new Error('still down'));
+			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('still down'));
+			acquired.mockRejectedValue(new Error('still down'));
+			await vi.advanceTimersByTimeAsync(400);
+			expect(l.isLeader()).toBe(false);
+			evalsha.mockClear();
+			evalSpy.mockClear();
+			acquired.mockClear();
+			await vi.advanceTimersByTimeAsync(400);
+			expect(evalsha).not.toHaveBeenCalled();
+			expect(evalSpy).not.toHaveBeenCalled();
+			expect(acquired).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('extends its own live key when an unanswered renewal outlived the local deadline', async () => {
+			const l = await loseOneRenewal(200);
+			await client.redis.set('app:leader', l.instanceId, 'PX', 60_000);
+			acquired.mockClear();
+			await vi.advanceTimersByTimeAsync(200);
+			expect(l.isLeader()).toBe(true);
+			expect(acquired).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('broken');
+		});
+
+		it('reclaims its own live key after a renewal reply arrives past the local deadline', async () => {
+			const l = track(createLeader(client, { leaseMs: 300, renewMs: 100, breaker, onError() {} }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l.isLeader()).toBe(true);
+			breaker.failure(new Error('another store failed'));
+			const origEval = client.redis.eval.bind(client.redis);
+			vi.spyOn(client.redis, 'eval').mockImplementationOnce(async (...args) => {
+				// Simulate a slow command that reaches Redis late (extending the key
+				// to t = 550) and returns its reply after the local deadline (t = 400).
+				await new Promise(resolve => setTimeout(resolve, 150));
+				const res = await origEval(...args);
+				await new Promise(resolve => setTimeout(resolve, 200));
+				return res;
+			});
+			acquired = vi.spyOn(client.redis, 'set');
+			await vi.advanceTimersByTimeAsync(450);
+			expect(l.isLeader()).toBe(false);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			expect(acquired).not.toHaveBeenCalled();
+			expect(breaker.state).toBe('broken');
 		});
 	});
 

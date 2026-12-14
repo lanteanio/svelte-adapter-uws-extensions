@@ -21,7 +21,7 @@ import { monotonicNow, randomBytes, randomUuid, microtask, setIntervalTimer, cle
 import { evalCached, evalCachedName } from '../../shared/eval-cached.js';
 import { CLEANUP_SCRIPT, READ_REDIS_NOW } from '../../shared/scripts.js';
 import { execMultiSlot, firstCommandError, coalescedByOwner, isCluster, keySlot } from '../../shared/cluster.js';
-import { guardBreaker } from '../../shared/breaker-admission.js';
+import { admittedBreaker, guardBreaker } from '../../shared/breaker-admission.js';
 import { ERASE_FIELD, ERASE_SCRIPT, REMOVE_SNAPSHOT_SCRIPT, REFRESH_RETIREMENT, PREPARE_SNAPSHOT, SNAPSHOT_SCRIPT, erasureStateKey, generationKey, readSnapshot, encodeSnapshot, parseSnapshot } from './erase.js';
 import { EVENTS } from './events.js';
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
@@ -192,12 +192,13 @@ export function createRedisIo({
 		const topicList = [...new Set([...activeTopics, ...watchedTopics()])];
 		if (topicList.length === 0) { recoveryNeeded = false; return Promise.resolve(); }
 		const run = (async () => {
-			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
+			let release;
+			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return; }
 			let results;
 			try {
 				results = await readRosters(topicList);
-				b?.success();
-			} catch (error) { inputDropped('redis_failure', 'catch_up'); b?.failure(error); return; }
+				admittedBreaker(b, release)?.success();
+			} catch (error) { inputDropped('redis_failure', 'catch_up'); admittedBreaker(b, release)?.failure(error); return; }
 			if (disposed || !activePlatform || generation !== recoveryGeneration || !relayOnline) return;
 			if (localRefreshNeeded) {
 				localRefreshNeeded = false;
@@ -221,12 +222,13 @@ export function createRedisIo({
 		if (topicList.length === 0) return true;
 		if (disposed || !relayOnline || !activePlatform) return false;
 		const generation = recoveryGeneration;
-		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
+		let release;
+		try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'catch_up'); return false; }
 		let results;
 		try {
 			results = await readRosters(topicList);
-			b?.success();
-		} catch (error) { inputDropped('redis_failure', 'catch_up'); b?.failure(error); return false; }
+			admittedBreaker(b, release)?.success();
+		} catch (error) { inputDropped('redis_failure', 'catch_up'); admittedBreaker(b, release)?.failure(error); return false; }
 		if (disposed || generation !== recoveryGeneration || !relayOnline) return false;
 		for (const [topic, { all, now }] of results) mergeRoster(topic, all, activePlatform, now);
 		return true;
@@ -480,26 +482,36 @@ export function createRedisIo({
 		return evalCached(redis, SNAPSHOT_SCRIPT, ...keys, ERASE_FIELD + issued, cursorTtl, ...entries);
 	}
 
-	function snapshotFailed(error) {
+	function snapshotFailed(error, release) {
 		inputDropped('redis_failure', 'snapshot_write');
-		b?.failure(error);
+		admittedBreaker(b, release)?.failure(error);
 		retryLocalRestore();
+	}
+
+	function reportCycleFailure(error, admission) {
+		if (admission) {
+			if (admission.failed) return;
+			admission.failed = true;
+		}
+		snapshotFailed(error, admission?.release);
 	}
 
 	// A retired generation is a normal race, not a Redis outage. Confirm
 	// the marker before treating WRONGTYPE as an expected refusal. The
 	// receipt check filters erased movers even before their relay arrives.
-	async function refusedSnapshot(topic, command, error) {
+	async function refusedSnapshot(topic, command, error, release, releaseOnRetire = true, admission = null) {
 		generations.delete(topic);
 		if (command[0] === 'hset' && error.message?.startsWith('WRONGTYPE')) {
 			try {
 				if (await evalCached(redis, REFRESH_RETIREMENT, 1, command[1], cursorTtl * 2)) {
 					if (!disposed && activeTopics.has(topic)) await retrySnapshot(topic, command[1], command, 2);
+					if (releaseOnRetire) release?.();
 					return;
 				}
 			} catch { /* Report the original command refusal. */ }
 		}
-		snapshotFailed(error);
+		if (admission) reportCycleFailure(error, admission);
+		else snapshotFailed(error, release);
 	}
 
 	// A topic's pending values stay in redisPending, merging the newest ones
@@ -551,20 +563,48 @@ export function createRedisIo({
 			return kept > 0;
 		} : null,
 		admit: b ? () => b.isHealthy : null,
-		onError(error) {
-			if (!error.message?.startsWith('WRONGTYPE')) snapshotFailed(error);
+		contextForPending() {
+			if (disposed) return undefined;
+			let releaseAdmission;
+			try { releaseAdmission = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); retryLocalRestore(); return undefined; }
+			return { release: releaseAdmission, pending: 0, completed: false, failed: false };
 		},
-		onSettled(commands, results) {
+		onError(error, admission) {
+			if (!error.message?.startsWith('WRONGTYPE')) reportCycleFailure(error, admission);
+		},
+		onSettled(commands, results, admission, rejectedError) {
+			if (results === null) {
+				reportCycleFailure(rejectedError ?? new Error('cursor snapshot write failed'), admission);
+				for (let i = 0; i < commands.length; i++) {
+					const owner = snapshotOwners.get(commands[i]);
+					if (!owner || owner.epoch !== clearEpoch) continue;
+					generations.delete(owner.topic);
+					writing.delete(hashKey(owner.topic));
+				}
+				return;
+			}
 			for (let i = 0; i < commands.length; i++) {
+				const result = results[i];
 				const owner = snapshotOwners.get(commands[i]);
-				if (!owner || owner.epoch !== clearEpoch) continue;
+				if (!owner) {
+					if (result?.[0]) reportCycleFailure(result[0], admission);
+					continue;
+				}
+				if (owner.epoch !== clearEpoch) continue;
 				const { topic, command, started } = owner;
-				const result = results?.[i];
 				let pending;
-				if (result?.[0]?.message?.startsWith('WRONGTYPE')) pending = refusedSnapshot(topic, command, result[0]);
-				else if (result?.[0]) generations.delete(topic);
-				else pending = observeSnapshot(topic, result?.[1], command, started);
-				if (pending) pending.catch(snapshotFailed).finally(() => {
+				if (result?.[0]?.message?.startsWith('WRONGTYPE')) {
+					if (admission) admission.pending++;
+					pending = refusedSnapshot(topic, command, result[0], admission?.release, false, admission).finally(() => {
+						if (admission && --admission.pending === 0 && admission.completed) admission.release?.();
+					});
+				} else if (result?.[0]) {
+					generations.delete(topic);
+					reportCycleFailure(result[0], admission);
+				} else {
+					pending = observeSnapshot(topic, result?.[1], command, started);
+				}
+				if (pending) pending.catch(error => reportCycleFailure(error, admission)).finally(() => {
 					if (owner.epoch !== clearEpoch) return;
 					writing.delete(hashKey(topic));
 					if (redisPending.has(topic) && (!b || b.isHealthy)) flushSnapshot();
@@ -573,9 +613,12 @@ export function createRedisIo({
 			}
 		},
 		onComplete(write) {
-			if (write.total > 0 && write.error === null) b?.success();
-			// A flush that reached no owner returns the probe it was admitted with.
-			write.context?.();
+			const admission = write.context;
+			if (admission) admission.completed = true;
+			if (write.total > 0 && write.error === null) admittedBreaker(b, admission?.release)?.success();
+			// A flush that reached no owner returns the probe it was admitted with;
+			// wait for any async WRONGTYPE checks before releasing it.
+			if (!admission?.pending) admission?.release?.();
 		}
 	});
 
@@ -584,7 +627,7 @@ export function createRedisIo({
 		if (redisPending.size === 0) return;
 		let releaseAdmission;
 		try { releaseAdmission = guardBreaker(b); } catch { inputDropped('breaker_open', 'snapshot_write'); redisPending = new Map(); retryLocalRestore(); return; }
-		writeSnapshots(Array.from(redisPending.keys()), releaseAdmission);
+		writeSnapshots(Array.from(redisPending.keys()), { release: releaseAdmission, pending: 0, completed: false, failed: false });
 	}
 
 	function queueSnapshot(topic, key, user, data) {
@@ -607,7 +650,10 @@ export function createRedisIo({
 						const error = firstCommandError(results);
 						if (error) throw error;
 					});
-				const settled = result.then(() => b?.success(), error => epoch === clearEpoch ? refusedSnapshot(topic, command, error) : undefined);
+				const settled = result.then(() => admittedBreaker(b, release)?.success(), error => {
+					if (epoch === clearEpoch) return refusedSnapshot(topic, command, error, release);
+					release();
+				});
 				if (prepare) {
 					// Keep immediate reads ordered behind both steps of the initial
 					// write, as they are for a single pipelined warm write.
@@ -615,7 +661,7 @@ export function createRedisIo({
 					settled.finally(() => { if (admissions.get(topic) === settled) admissions.delete(topic); });
 				}
 			} catch (err) {
-				snapshotFailed(err);
+				snapshotFailed(err, release);
 			}
 			return;
 		}
@@ -649,17 +695,22 @@ export function createRedisIo({
 	let pendingMoves = null;
 	let moveFlushQueued = false;
 
-	function publishCluster(topic, message, count) {
-		if (!acceptRaw(message)) { inputDropped('invalid_raw', 'relay_send'); return; }
+	// One breaker admission per relayed move or event in the message.
+	function publishCluster(topic, message, releases) {
+		if (!acceptRaw(message)) {
+			inputDropped('invalid_raw', 'relay_send');
+			for (const release of releases) release();
+			return;
+		}
 		function failed(error) {
-			for (let i = 0; i < count; i++) {
+			for (const release of releases) {
 				inputDropped('redis_failure', 'relay_send');
-				b?.failure(error);
+				admittedBreaker(b, release)?.failure(error);
 			}
 		}
 		try {
 			redis.sendCommand(new TopicPublish(channel, message, relaySlot(topic)))
-				.then(() => { if (b) for (let i = 0; i < count; i++) b.success(); }, failed);
+				.then(() => { if (b) for (const release of releases) admittedBreaker(b, release)?.success(); }, failed);
 		} catch (error) { failed(error); }
 	}
 
@@ -667,20 +718,21 @@ export function createRedisIo({
 		const batch = pendingMoves;
 		if (!batch) return;
 		pendingMoves = null;
-		const { topic, header, moves } = batch;
+		const { topic, header, moves, releases } = batch;
 		const message = moves.length === 1
 			? header + ',"event":"update","payload":' + moves[0] + '}'
 			: header + ',"event":"bulk","payload":[' + moves.join(',') + ']}';
-		publishCluster(topic, message, moves.length);
+		publishCluster(topic, message, releases);
 	}
 
-	function queueClusterMove(topic, json) {
+	function queueClusterMove(topic, json, release) {
 		if (pendingMoves && (pendingMoves.topic !== topic || pendingMoves.chars + json.length + 1 > maxMoveChars)) flushClusterMoves();
 		if (!pendingMoves) {
 			const header = JSON.stringify({ instanceId, topic }).slice(0, -1);
-			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [] };
+			pendingMoves = { topic, header, chars: header.length + ',"event":"bulk","payload":[]}'.length, moves: [], releases: [] };
 		}
 		pendingMoves.moves.push(json);
+		pendingMoves.releases.push(release);
 		pendingMoves.chars += json.length + 1;
 		if (pendingMoves.moves.length >= 64 || pendingMoves.chars >= maxMoveChars) flushClusterMoves();
 		else if (!moveFlushQueued) {
@@ -739,19 +791,20 @@ export function createRedisIo({
 		if (!acceptRaw(msg)) { inputDropped('invalid_raw', 'relay_send'); return; }
 		const send = (msg) => {
 			if (disposed) return;
-			try { guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
+			let release;
+			try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'relay_send'); return; }
 			if (clustered) {
-				if (move) queueClusterMove(topic, msg);
+				if (move) queueClusterMove(topic, msg, release);
 				else {
 					flushClusterMoves();
-					publishCluster(topic, msg, 1);
+					publishCluster(topic, msg, [release]);
 				}
 			} else {
 				try {
-					redis.publish(channel, msg).then(() => b?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); b?.failure(error); });
+					redis.publish(channel, msg).then(() => admittedBreaker(b, release)?.success(), (error) => { inputDropped('redis_failure', 'relay_send'); admittedBreaker(b, release)?.failure(error); });
 				} catch (error) {
 					inputDropped('redis_failure', 'relay_send');
-					b?.failure(error);
+					admittedBreaker(b, release)?.failure(error);
 				}
 			}
 		};
@@ -761,7 +814,8 @@ export function createRedisIo({
 
 	async function broadcastRemove(topic, key, platform, activation = undefined) {
 		dropKeyPending(topic, key);
-		try { guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return false; }
+		let release;
+		try { release = guardBreaker(b); } catch { inputDropped('breaker_open', 'remove'); return false; }
 
 		let removed;
 		try {
@@ -775,10 +829,10 @@ export function createRedisIo({
 			}
 			if (typeof removed === 'string') throw new Error('Cursor generation changed during removal');
 			invalidateRead?.(topic);
-			b?.success();
+			admittedBreaker(b, release)?.success();
 		} catch (err) {
 			inputDropped('redis_failure', 'remove');
-			b?.failure(err);
+			admittedBreaker(b, release)?.failure(err);
 			return false;
 		}
 
@@ -883,7 +937,7 @@ export function createRedisIo({
 	 * Redis did not take an HDEL; a refused REMOVE publish still reaches the
 	 * breaker but does not undo the erasure (other instances age the entry out).
 	 */
-	async function removeEntriesBatch(rows) {
+	async function removeEntriesBatch(rows, release) {
 		if (clustered) flushClusterMoves();
 		const hdelCommands = [];
 		const initialActivations = activationOf ? new Map() : null;
@@ -936,8 +990,8 @@ export function createRedisIo({
 		for (const [topic] of rows) invalidateRead?.(topic);
 		const publishError = await published;
 		const err = hdelError || publishError;
-		if (err) { inputDropped('redis_failure', 'remove'); b?.failure(err); }
-		else b?.success();
+		if (err) { inputDropped('redis_failure', 'remove'); admittedBreaker(b, release)?.failure(err); }
+		else admittedBreaker(b, release)?.success();
 		return !hdelError;
 	}
 
@@ -1020,7 +1074,7 @@ export function createRedisIo({
 		dropKeyPending,
 		eraseKey,
 		removeEntriesBatch,
-		removeKeysBatch(topics, key) { return removeEntriesBatch(topics.map(topic => [topic, key])); },
+		removeKeysBatch(topics, key, release) { return removeEntriesBatch(topics.map(topic => [topic, key]), release); },
 		resetPending,
 		dispose
 	};

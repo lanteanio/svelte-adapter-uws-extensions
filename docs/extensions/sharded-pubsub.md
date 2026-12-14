@@ -58,13 +58,15 @@ the last departure triggers `SUNSUBSCRIBE`.
 
 **Slot moves.** If the first follow of a channel reaches its old master,
 the bus refreshes the slot map and retries on the new owner. Other slots
-on the old connection stay subscribed. A command still hanging on the
-confirmed owner after five seconds or an earlier client command deadline
-causes the bus to replace that connection and restore its subscriptions.
-If the slot map cannot be read,
-the bus keeps existing subscriptions live and checks the timed-out slots
-before sending more subscribe commands. A failed follow can be retried
-once the slot map is available.
+on the old connection stay subscribed. When a client `commandTimeout`
+rejects an `SSUBSCRIBE` early while the command stays queued, the bus
+waits for socket traffic and retries on the same connection once the
+master answers. A command still hanging on the confirmed owner after
+five seconds with no bytes arriving on that socket causes the bus to
+replace that connection and restore its subscriptions. If the slot map
+cannot be read, the bus keeps existing subscriptions live and checks the
+timed-out slots before sending more subscribe commands. A failed follow
+can be retried once the slot map is available.
 
 **Authorization.** The exported `subscribe` and `subscribeBatch` follow
 channels as plugin side effects. An armed `authorizeWireSubscribe` gate
@@ -81,10 +83,11 @@ every topic.
 `bus.followBatch(topics)` groups topics by shard channel. Each `SSUBSCRIBE`
 includes up to 512 new channels. Standalone Redis receives the chunks in
 sequence. Redis Cluster requires a separate command for each slot, so a
-batch spanning 140 slots needs at least 140 commands. Each subscriber
-connection runs up to 64 subscribe commands at once across all callers,
-retries and recovery. The adapter's `subscribeBatch` hook groups subscriptions
-on both initial mount and reconnect.
+batch spanning 140 slots needs at least 140 commands. On Redis Cluster,
+each master subscriber connection runs up to 64 subscribe commands at
+once across all callers, retries and recovery. The adapter's
+`subscribeBatch` hook groups subscriptions on both initial mount and
+reconnect.
 
 <!-- doc-code: ambient names="bus" -->
 ```js
