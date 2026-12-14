@@ -773,12 +773,14 @@ export function createShardedBus(client, options = {}) {
 			commands[i] = ['spublish', chunk[i].channel, chunk[i].msg];
 			commandTopics[i] = chunk[i].topics;
 		}
+		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
+		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
 		const started = relayMetrics?.start();
 		let sending;
 		try { sending = execMultiSlot(client.redis, commands); }
 		catch (err) {
 			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
-			b?.failure(err);
+			onFailure(err);
 			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
 			return false;
 		}
@@ -791,9 +793,12 @@ export function createShardedBus(client, options = {}) {
 				return DEADLINE_EXCEEDED;
 			}
 			let failedEnvelopes = 0, failedMessages = 0;
+			let err = null;
 			for (let c = 0; c < commandTopics.length; c++) {
 				const topics = commandTopics[c];
-				if (results[c] && results[c][0]) {
+				const reply = results?.[c];
+				if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
+					err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
 					failedEnvelopes++; failedMessages += chunk[c].count;
 					collectApplicationTopics(topics, lostTopics);
 					continue;
@@ -801,13 +806,12 @@ export function createShardedBus(client, options = {}) {
 				for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
 			}
 			relayMetrics?.settled(started, commands.length, failedEnvelopes, failedMessages);
-			const err = firstCommandError(results);
-			if (err) { b?.failure(err); return false; }
-			b?.success();
+			if (failedEnvelopes > 0) { onFailure(err); return false; }
+			onSuccess();
 			return true;
 		} catch (err) {
 			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
-			b?.failure(err);
+			onFailure(err);
 			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
 			return false;
 		}
@@ -855,6 +859,11 @@ export function createShardedBus(client, options = {}) {
 			commands[i] = ['spublish', batch[i].channel, batch[i].msg];
 			commandTopics[i] = batch[i].topics;
 		}
+		const allBatchTopics = () => {
+			const out = new Set();
+			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], out);
+			return [...out];
+		};
 		const started = relayMetrics?.start();
 		const failed = (err) => {
 			hints?.lostOutbound();
@@ -865,30 +874,36 @@ export function createShardedBus(client, options = {}) {
 			}
 			b?.failure(err);
 			for (let i = 0; i < commandTopics.length; i++) gapNotices.lostOutbound(commandTopics[i], submitted);
+			return allBatchTopics();
 		};
 		try {
 			return execMultiSlot(client.redis, commands).then((results) => {
 				let failedEnvelopes = 0, failedMessages = 0;
+				let err = null;
+				const failedTopics = new Set();
 				for (let c = 0; c < commandTopics.length; c++) {
 					const topics = commandTopics[c];
-					if (results[c] && results[c][0]) {
+					const reply = results?.[c];
+					if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
+						err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
 						failedEnvelopes++; failedMessages += topics.length;
 						gapNotices.lostOutbound(topics, submitted);
+						collectApplicationTopics(topics, failedTopics);
 						continue;
 					}
 					for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
 				}
 				relayMetrics?.settled(started, commands.length, failedEnvelopes, failedMessages);
-				const err = firstCommandError(results);
-				if (err) {
+				if (failedEnvelopes > 0) {
 					hints?.lostOutbound();
 					b?.failure(err);
-				} else {
-					b?.success();
-					relayedOk(submitted);
+					return [...failedTopics];
 				}
+				b?.success();
+				relayedOk(submitted);
+				return null;
 			}).catch(failed);
-		} catch (err) { failed(err); }
+		} catch (err) { return failed(err); }
 	}
 	function handleSMessage(ch, message) {
 			if (!ch.startsWith(channelPrefix) || !validator.acceptRaw(message)) {
@@ -2146,8 +2161,8 @@ export function createShardedBus(client, options = {}) {
 		// slate and new publishes never enter the draining snapshot.
 		stopDashboard?.();
 		stopDashboard = null;
-		const stolen = relayQueue.steal();
 		const inFlight = relayQueue.inFlight();
+		const stolen = relayQueue.steal();
 		let pendingLostTopics = [];
 		let gapData = { source: GAP_SOURCE, reason: 'relay-dropped' };
 		let gapJitterMs = GAP_MAX_JITTER_MS;
@@ -2198,7 +2213,7 @@ export function createShardedBus(client, options = {}) {
 		}
 
 		try {
-			if (stolen.length === 0 && pendingLostTopics.length === 0) return;
+			if (stolen.length === 0 && pendingLostTopics.length === 0 && !inFlight) return;
 			const lostTopics = new Set();
 			collectApplicationTopics(pendingLostTopics, lostTopics);
 			const recordUnsent = (entries, fromIndex) => {
@@ -2213,34 +2228,33 @@ export function createShardedBus(client, options = {}) {
 
 			const drainDeadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
 			let canDrain = true;
-			if (stolen.length > 0) {
-				if (inFlight) {
-					const waited = await raceDeadline(inFlight, drainDeadline - monotonicNow());
-					if (waited === DEADLINE_EXCEEDED) {
-						canDrain = false;
-						recordUnsent(stolen, 0);
+			if (inFlight) {
+				const waited = await raceDeadline(inFlight.done, drainDeadline - monotonicNow());
+				if (waited === DEADLINE_EXCEEDED) {
+					canDrain = false;
+					for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
+					recordUnsent(stolen, 0);
+				} else if (inFlight.failedTopics) {
+					collectApplicationTopics(inFlight.failedTopics, lostTopics);
+				}
+			}
+			if (canDrain && stolen.length > 0) {
+				const chunks = chunkRelayEntries(stolen);
+				let sentEntries = 0;
+				for (let c = 0; c < chunks.length; c++) {
+					const chunk = chunks[c];
+					const remaining = drainDeadline - monotonicNow();
+					if (remaining <= 0) {
+						recordUnsent(stolen, sentEntries);
+						break;
+					}
+					const outcome = await drainShardedChunk(chunk, remaining, lostTopics);
+					sentEntries += chunk.length;
+					if (outcome === DEADLINE_EXCEEDED || outcome === false) {
+						recordUnsent(stolen, sentEntries);
+						break;
 					}
 				}
-				if (canDrain) {
-					const chunks = chunkRelayEntries(stolen);
-					let sentEntries = 0;
-					for (let c = 0; c < chunks.length; c++) {
-						const chunk = chunks[c];
-						const remaining = drainDeadline - monotonicNow();
-						if (remaining <= 0) {
-							recordUnsent(stolen, sentEntries);
-							break;
-						}
-						const outcome = await drainShardedChunk(chunk, remaining, lostTopics);
-						sentEntries += chunk.length;
-						if (outcome === DEADLINE_EXCEEDED || outcome === false) {
-							recordUnsent(stolen, sentEntries);
-							break;
-						}
-					}
-				}
-			} else if (inFlight && pendingLostTopics.length > 0) {
-				await raceDeadline(inFlight, drainDeadline - monotonicNow());
 			}
 
 			if (lostTopics.size > 0) {

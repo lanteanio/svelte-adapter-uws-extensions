@@ -732,13 +732,15 @@ export function createPubSubBus(client, options = {}) {
 			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
 			return false;
 		}
+		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
+		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
 		const started = relayMetrics?.start();
 		if (chunk.length === 1) {
 			let sending;
 			try { sending = target.publish(channel, chunk[0].msg); }
 			catch (err) {
 				relayMetrics?.settled(started, 1, 1, totalMessages);
-				b?.failure(err);
+				onFailure(err);
 				collectApplicationTopics(chunk[0].topics, lostTopics);
 				return false;
 			}
@@ -753,11 +755,11 @@ export function createPubSubBus(client, options = {}) {
 				mBatchSize?.observe(1);
 				mRelayed?.inc(totalMessages);
 				relayMetrics?.settled(started, 1, 0, 0);
-				b?.success();
+				onSuccess();
 				return true;
 			} catch (err) {
 				relayMetrics?.settled(started, 1, 1, totalMessages);
-				b?.failure(err);
+				onFailure(err);
 				collectApplicationTopics(chunk[0].topics, lostTopics);
 				return false;
 			}
@@ -769,7 +771,7 @@ export function createPubSubBus(client, options = {}) {
 			sending = pipe.exec();
 		} catch (err) {
 			relayMetrics?.settled(started, chunk.length, chunk.length, totalMessages);
-			b?.failure(err);
+			onFailure(err);
 			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
 			return false;
 		}
@@ -788,19 +790,19 @@ export function createPubSubBus(client, options = {}) {
 				const reply = results?.[i];
 				if (Array.isArray(reply) && reply.length === 2 && reply[0] === null) relayed += chunk[i].count;
 				else {
-					err ??= reply?.[0];
+					err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
 					failedEnvelopes++;
 					collectApplicationTopics(chunk[i].topics, lostTopics);
 				}
 			}
 			if (relayed > 0) mRelayed?.inc(relayed);
 			relayMetrics?.settled(started, chunk.length, failedEnvelopes, totalMessages - relayed);
-			if (failedEnvelopes > 0) { b?.failure(err); return false; }
-			b?.success();
+			if (failedEnvelopes > 0) { onFailure(err); return false; }
+			onSuccess();
 			return true;
 		} catch (err) {
 			relayMetrics?.settled(started, chunk.length, chunk.length, totalMessages);
-			b?.failure(err);
+			onFailure(err);
 			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
 			return false;
 		}
@@ -841,7 +843,7 @@ export function createPubSubBus(client, options = {}) {
 					for (let i = 0; i < slice.length; i++) {
 						const reply = res?.[i];
 						if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
-							err = reply?.[0] ?? new Error('incomplete pipeline reply');
+							err = reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
 							break;
 						}
 					}
@@ -866,17 +868,23 @@ export function createPubSubBus(client, options = {}) {
 			lostEntries(batch, submitted);
 			return;
 		}
+		const allBatchTopics = () => {
+			const out = new Set();
+			for (let i = 0; i < batch.length; i++) collectApplicationTopics(batch[i].topics, out);
+			return [...out];
+		};
 		const started = relayMetrics?.start();
 		const failed = (err) => {
 			if (publisherStartupCancelled(err)) {
 				release();
 				relayMetrics?.dropped('deactivated', batch.length, totalMessages);
-				return;
+				return allBatchTopics();
 			}
 			hints?.lostOutbound();
 			relayMetrics?.settled(started, batch.length, batch.length, totalMessages);
 			b?.failure(err);
 			lostEntries(batch, submitted);
+			return allBatchTopics();
 		};
 		const publish = redis => {
 			if (batch.length === 1) {
@@ -886,6 +894,7 @@ export function createPubSubBus(client, options = {}) {
 					relayMetrics?.settled(started, 1, 0, 0);
 					b?.success();
 					relayedOk(submitted);
+					return null;
 				});
 			}
 			const pipe = redis.pipeline();
@@ -894,25 +903,33 @@ export function createPubSubBus(client, options = {}) {
 				mBatchSize?.observe(batch.length);
 				let relayed = 0, failedEnvelopes = 0;
 				let err = null;
+				const failedTopics = new Set();
 				for (let i = 0; i < batch.length; i++) {
 					const reply = results?.[i];
 					if (Array.isArray(reply) && reply.length === 2 && reply[0] === null) relayed += batch[i].count;
 					else {
-						err ??= reply?.[0];
+						err ??= reply?.[0] ?? operationError('REDIS_PIPELINE_INCOMPLETE', 'incomplete pipeline reply');
 						failedEnvelopes++;
 						gapNotices.lostOutbound(batch[i].topics, submitted);
+						collectApplicationTopics(batch[i].topics, failedTopics);
 					}
 				}
 				if (relayed > 0) mRelayed?.inc(relayed);
 				relayMetrics?.settled(started, batch.length, failedEnvelopes, totalMessages - relayed);
-				if (failedEnvelopes > 0) { hints?.lostOutbound(); b?.failure(err); }
-				else { b?.success(); relayedOk(submitted); }
+				if (failedEnvelopes > 0) {
+					hints?.lostOutbound();
+					b?.failure(err);
+					return [...failedTopics];
+				}
+				b?.success();
+				relayedOk(submitted);
+				return null;
 			});
 		};
 		try {
 			const sending = clusterPublisher ? clusterPublisher.submit(publish, batch[0].enqueued) : publish(client.redis);
 			return sending.catch(failed);
-		} catch (err) { failed(err); }
+		} catch (err) { return failed(err); }
 	}
 
 	// Runs the server-side callbacks from activate() until deactivate(), and
@@ -1617,8 +1634,8 @@ export function createPubSubBus(client, options = {}) {
 				unsubscribeBreaker();
 				unsubscribeBreaker = null;
 			}
-			const stolen = relayQueue.steal();
 			const inFlight = relayQueue.inFlight();
+			const stolen = relayQueue.steal();
 			let pendingLostTopics = [];
 			let gapData = { source: GAP_SOURCE, reason: 'relay-dropped' };
 			let gapJitterMs = GAP_MAX_JITTER_MS;
@@ -1645,7 +1662,7 @@ export function createPubSubBus(client, options = {}) {
 			subscriber = null;
 
 			try {
-				if (stolen.length === 0 && pendingLostTopics.length === 0) return;
+				if (stolen.length === 0 && pendingLostTopics.length === 0 && (!inFlight || discoveryCancelled)) return;
 				const lostTopics = new Set();
 				collectApplicationTopics(pendingLostTopics, lostTopics);
 				const recordUnsent = (entries, fromIndex) => {
@@ -1662,21 +1679,25 @@ export function createPubSubBus(client, options = {}) {
 				let canDrain = !discoveryCancelled;
 				if (discoveryCancelled) {
 					recordUnsent(stolen, 0);
-				} else if (stolen.length > 0) {
+				} else {
 					if (inFlight) {
 						const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
 						if (!target) {
 							canDrain = false;
+							for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
 							recordUnsent(stolen, 0);
 						} else {
-							const waited = await raceDeadline(inFlight, drainDeadline - monotonicNow());
+							const waited = await raceDeadline(inFlight.done, drainDeadline - monotonicNow());
 							if (waited === DEADLINE_EXCEEDED) {
 								canDrain = false;
+								for (let i = 0; i < inFlight.batch.length; i++) collectApplicationTopics(inFlight.batch[i].topics, lostTopics);
 								recordUnsent(stolen, 0);
+							} else if (inFlight.failedTopics) {
+								collectApplicationTopics(inFlight.failedTopics, lostTopics);
 							}
 						}
 					}
-					if (canDrain) {
+					if (canDrain && stolen.length > 0) {
 						const chunks = chunkRelayEntries(stolen);
 						let sentEntries = 0;
 						for (let c = 0; c < chunks.length; c++) {
@@ -1699,9 +1720,6 @@ export function createPubSubBus(client, options = {}) {
 							}
 						}
 					}
-				} else if (inFlight && pendingLostTopics.length > 0) {
-					const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
-					if (target) await raceDeadline(inFlight, drainDeadline - monotonicNow());
 				}
 
 				if (lostTopics.size > 0 && !discoveryCancelled) {

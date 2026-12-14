@@ -209,4 +209,64 @@ describe('sharded pubsub bus deactivate() relay queue drain and gap notices', ()
 		}));
 		expect(platform2.published.filter(f => f.topic === 'new-room' && f.data?.from === 'remote')).toHaveLength(1);
 	});
+
+	it('waits for an already in-flight chunk when stolen queue is empty and emits __realtime.gap if it fails', async () => {
+		const sender = await openBus();
+		const receiver = await openBus();
+		await receiver.bus.follow('inflight-fail');
+		receiver.counts.set('inflight-fail', 1);
+
+		const failGate = Promise.withResolvers();
+		const origSpublish = client.redis.spublish.bind(client.redis);
+		vi.spyOn(client.redis, 'spublish').mockImplementation((ch, raw) => {
+			const env = JSON.parse(raw);
+			if (env.topic === 'inflight-fail' && env.event !== GAP_EVENT) return failGate.promise;
+			return origSpublish(ch, raw);
+		});
+
+		sender.wrapped.publish('inflight-fail', 'msg', { n: 1 });
+		await vi.advanceTimersByTimeAsync(0);
+		const deactivating = sender.bus.deactivate();
+		let done = false;
+		deactivating.then(() => { done = true; });
+		await Promise.resolve();
+		expect(done).toBe(false);
+
+		failGate.reject(new Error('write failed mid-flight'));
+		await deactivating;
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(receiver.platform.published.filter(f => f.event === GAP_EVENT).map(f => f.topic)).toEqual(['inflight-fail']);
+	});
+
+	it('emits __realtime.gap when an already in-flight chunk times out during deactivate() and unblocks re-activation', async () => {
+		const sender = await openBus();
+		const receiver = await openBus();
+		for (const topic of ['inflight-timeout', 'after-reopen']) {
+			await receiver.bus.follow(topic);
+			receiver.counts.set(topic, 1);
+		}
+
+		const origSpublish = client.redis.spublish.bind(client.redis);
+		vi.spyOn(client.redis, 'spublish').mockImplementation((ch, raw) => {
+			const env = JSON.parse(raw);
+			if (env.topic === 'inflight-timeout' && env.event !== GAP_EVENT) return new Promise(() => {});
+			return origSpublish(ch, raw);
+		});
+
+		sender.wrapped.publish('inflight-timeout', 'msg', { n: 1 });
+		await vi.advanceTimersByTimeAsync(0);
+		const deactivating = sender.bus.deactivate();
+		await vi.advanceTimersByTimeAsync(DEACTIVATE_DRAIN_DEADLINE_MS);
+		await deactivating;
+		await vi.advanceTimersByTimeAsync(GAP_HOLD_MS);
+		expect(receiver.platform.published.filter(f => f.event === GAP_EVENT).map(f => f.topic)).toEqual(['inflight-timeout']);
+
+		// Re-activating must not be blocked by the previous stalled flight.
+		const platform2 = mockPlatform();
+		platform2.subscribers = () => 1;
+		await sender.bus.activate(platform2);
+		sender.bus.wrap(platform2).publish('after-reopen', 'msg', { n: 2 });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(receiver.platform.published.filter(f => f.topic === 'after-reopen').map(f => f.data)).toEqual([{ n: 2 }]);
+	});
 });

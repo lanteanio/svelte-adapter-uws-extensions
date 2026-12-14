@@ -19,14 +19,14 @@ export const DEADLINE_EXCEEDED = Symbol('relay-deactivate-deadline');
  * @returns {Promise<T | typeof DEADLINE_EXCEEDED>}
  */
 export function raceDeadline(promise, ms) {
+	const guarded = Promise.resolve(promise);
+	guarded.catch(() => {});
 	if (ms <= 0) return Promise.resolve(DEADLINE_EXCEEDED);
 	let timer = null;
 	const timeout = new Promise((resolve) => {
 		timer = setTimer(() => resolve(DEADLINE_EXCEEDED), ms);
 		timer?.unref?.();
 	});
-	const guarded = Promise.resolve(promise);
-	guarded.catch(() => {});
 	return Promise.race([guarded, timeout]).finally(() => {
 		if (timer !== null) clearTimer(timer);
 	});
@@ -164,9 +164,11 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			});
 		}
 	}
-	function settled() {
-		retained -= flight.batch.length;
-		retainedBytes -= flight.bytes;
+	function settled(active, failedTopics) {
+		if (Array.isArray(failedTopics) && failedTopics.length > 0) active.failedTopics = failedTopics;
+		if (flight !== active) return;
+		retained -= active.batch.length;
+		retainedBytes -= active.bytes;
 		flight = null;
 		stopExpiry();
 		// One burst report per overload episode: only an empty queue re-arms it.
@@ -195,11 +197,17 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			}
 			compactPending();
 		}
-		const active = { oldest, batch, bytes, normalized: false, done: null };
+		const active = { oldest, batch, bytes, normalized: false, done: null, failedTopics: null };
 		flight = active;
 		scheduleExpiry();
-		try { active.done = Promise.resolve(submit(batch)).then(settled, settled); }
-		catch { settled(); }
+		try {
+			active.done = Promise.resolve(submit(batch)).then(
+				(outcome) => settled(active, outcome),
+				() => settled(active, null)
+			);
+		} catch {
+			settled(active, null);
+		}
 	}
 	// The first refusal of an episode reports it, unless the previous report
 	// is younger than the interval; then the episode is only counted.
@@ -301,24 +309,25 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			if (retained === 0) warned = false;
 		},
 		/**
-		 * Synchronously extract all queued (not yet in-flight) entries and reset
-		 * the pending queue state without recording deactivation drops yet, so
-		 * `deactivate()` can flip bus state cleanly before draining the snapshot.
+		 * Synchronously extract all queued (not yet in-flight) entries and detach
+		 * any in-flight chunk without recording deactivation drops yet, so
+		 * `deactivate()` can flip bus state cleanly before draining the snapshot
+		 * and a back-to-back `activate()` is never blocked by a prior flight.
 		 */
 		steal() {
 			if (timer !== null) { clearImmediateTimer(timer); timer = null; }
 			stopExpiry();
-			if (head === entries.length) return [];
-			const stolen = head === 0 ? entries : entries.slice(head);
-			retained -= stolen.length;
-			retainedBytes = flight?.bytes ?? 0;
+			const stolen = head === entries.length ? [] : (head === 0 ? entries : entries.slice(head));
+			flight = null;
+			retained = 0;
+			retainedBytes = 0;
 			entries = []; head = 0; normalizationHead = 0;
-			if (retained === 0) warned = false;
+			warned = false;
 			return stolen;
 		},
-		/** Promise that settles when the currently in-flight chunk completes, or null. */
+		/** Snapshot of the currently in-flight chunk (`{ done, batch, failedTopics }`), or null. */
 		inFlight() {
-			return flight?.done ?? null;
+			return flight;
 		},
 		clear() {
 			if (timer !== null) { clearImmediateTimer(timer); timer = null; }

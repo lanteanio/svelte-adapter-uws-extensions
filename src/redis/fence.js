@@ -48,10 +48,13 @@ if string.sub(v, 1, #prefix) == prefix then
   local rest = string.sub(v, #prefix + 1)
   local sep = string.find(rest, ':', 1, true)
   if sep then
-    local g = tonumber(string.sub(rest, 1, sep - 1))
-    if g and g >= 1 and g == math.floor(g) then
-      curGen = g
-      curFence = string.sub(rest, sep + 1)
+    local genStr = string.sub(rest, 1, sep - 1)
+    if string.match(genStr, '^[1-9]%d*$') then
+      local g = tonumber(genStr)
+      if g and g <= 9007199254740991 then
+        curGen = g
+        curFence = string.sub(rest, sep + 1)
+      end
     end
   end
 end
@@ -87,9 +90,12 @@ if string.sub(v, 1, #prefix) == prefix then
   local rest = string.sub(v, #prefix + 1)
   local sep = string.find(rest, ':', 1, true)
   if sep then
-    local g = tonumber(string.sub(rest, 1, sep - 1))
-    if g and g >= 1 and g == math.floor(g) then
-      curFence = string.sub(rest, sep + 1)
+    local genStr = string.sub(rest, 1, sep - 1)
+    if string.match(genStr, '^[1-9]%d*$') then
+      local g = tonumber(genStr)
+      if g and g <= 9007199254740991 then
+        curFence = string.sub(rest, sep + 1)
+      end
     end
   end
 end
@@ -119,9 +125,12 @@ if string.sub(v, 1, #prefix) == prefix then
   local rest = string.sub(v, #prefix + 1)
   local sep = string.find(rest, ':', 1, true)
   if sep then
-    local g = tonumber(string.sub(rest, 1, sep - 1))
-    if g and g >= 1 and g == math.floor(g) then
-      curFence = string.sub(rest, sep + 1)
+    local genStr = string.sub(rest, 1, sep - 1)
+    if string.match(genStr, '^[1-9]%d*$') then
+      local g = tonumber(genStr)
+      if g and g <= 9007199254740991 then
+        curFence = string.sub(rest, sep + 1)
+      end
     end
   end
 end
@@ -179,6 +188,9 @@ export function createRedisFence(client, options = {}) {
 	function validateFence(fence) {
 		if (typeof fence !== 'string' || fence.length === 0) {
 			throw new Error('redis fence: fence must be a non-empty string');
+		}
+		if (fence.startsWith('__fence_v1__:')) {
+			throw new Error('redis fence: fence must not start with reserved prefix "__fence_v1__:"');
 		}
 	}
 

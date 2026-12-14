@@ -115,8 +115,7 @@
 				"version 5: nullable capture_key, capture_identity and capture_hash TEXT, all three present or absent together, a unique capture_hash index over keyed rows; nullable data_bytes BIGINT, the UTF-8 length of the data JSON text written with each new row",
 				"version 6: stable cursor identity in svti_dead_letter_pages and ordered indexes on (failed_at, id) and (topic, failed_at, id)",
 				"version 7: nullable traceparent and tracestate TEXT columns for replay trace parenting",
-				"version 8 adds the pooled sampler lease",
-				"version 9: fence_seq BIGINT NOT NULL DEFAULT 0 with CHECK fence_seq >= 0 for monotonic fence generation ordering"
+				"version 8 adds the pooled sampler lease"
 			],
 			"rollbackLimit": "Old writers do not fence racing captures and store their rows in the '' scope. Grant the runtime role its privileges on svti_dead_letter_scopes in the same step as version 4, or every write fails. Stop old writers and drain deliveries before downgrade; preserve captures, tombstones and scope counts together."
 		},

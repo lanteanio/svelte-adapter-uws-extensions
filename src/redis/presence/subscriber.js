@@ -279,7 +279,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	// (driver keyPrefix + application keyPrefix + `presence:topic:{`). When
 	// re-checking key existence on `client.redis`, the driver keyPrefix must be
 	// stripped so ioredis does not prepend it a second time.
-	const driverPrefix = typeof client.redis.options?.keyPrefix === 'string'
+	const driverPrefix = typeof client.redis.options?.keyPrefix === 'string' && client.redis.options.keyPrefix.length > 0
 		? client.redis.options.keyPrefix
 		: (typeof client.redis.options?.redisOptions?.keyPrefix === 'string' ? client.redis.options.redisOptions.keyPrefix : '');
 	const fullTopicPrefix = driverPrefix + client.key('presence:topic:{');
