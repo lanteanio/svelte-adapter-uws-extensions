@@ -118,12 +118,13 @@ it('sends the request once at the deadline when the first reply subscription sta
 	const first = createBackendClient(options);
 	const second = createBackendClient(options);
 	await resetBackendKeys(first);
+	const releaseSubscribe = Promise.withResolvers();
 	const duplicate = first.duplicate.bind(first);
 	first.duplicate = (...args) => {
 		const sub = duplicate(...args);
 		const subscribe = sub.subscribe.bind(sub);
 		sub.subscribe = async (...channels) => {
-			await new Promise(resolve => setTimeout(resolve, 300));
+			await releaseSubscribe.promise;
 			return subscribe(...channels);
 		};
 		return sub;
@@ -141,9 +142,11 @@ it('sends the request once at the deadline when the first reply subscription sta
 		expect(performance.now() - started).toBeLessThan(250);
 		expect(replies).toEqual(['local']);
 		await expect.poll(() => served).toBe(1);
-		await new Promise(resolve => setTimeout(resolve, 350));
+		releaseSubscribe.resolve();
+		await new Promise(resolve => setTimeout(resolve, 150));
 		expect(served).toBe(1);
 	} finally {
+		releaseSubscribe.resolve();
 		await Promise.all([origin.destroy(), peer.destroy()]);
 		await Promise.all([first.quit(), second.quit()]);
 	}

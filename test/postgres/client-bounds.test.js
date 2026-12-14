@@ -2,6 +2,7 @@ import { createServer } from 'node:net';
 import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPgClient } from '../../src/postgres/index.js';
+import { poolAtCapacity } from '../../src/postgres/_pool-operations.js';
 import { ConnectionError, TimeoutError } from '../../src/shared/errors.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
@@ -336,5 +337,16 @@ describe('PostgreSQL pool admission and deadlines', () => {
 			expect(pool.query).toHaveBeenCalledTimes(1);
 			await expect(client.query('SELECT 3')).rejects.toHaveProperty('code', 'PG_CAPACITY_EXCEEDED');
 		} finally { breaker.destroy(); }
+	});
+
+	it('preserves poolAtCapacity introspection on client.query', async () => {
+		const gate = deferred();
+		const client = createPgClient({ pool: poolWith(gate), maxInFlight: 1 });
+		expect(poolAtCapacity(client)).toBe(false);
+		const pending = client.query('SELECT 1');
+		expect(poolAtCapacity(client)).toBe(true);
+		gate.resolve({ rows: [] });
+		await pending;
+		expect(poolAtCapacity(client)).toBe(false);
 	});
 });

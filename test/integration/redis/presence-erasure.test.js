@@ -144,7 +144,7 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		}
 		await expect.poll(() => ids(a.tracker), { timeout: 5000 }).toEqual(['alice', 'bob', 'eve']);
 		expect(await a.tracker.list('room')).toContainEqual({ id: 'alice', name: 'alice', color: 'red' });
-		for (const w of [a, b]) expect(w.platform.published.some(frame => Object.keys(frame.data?.leaves ?? {}).length > 0)).toBe(false);
+		for (const w of [a, b]) expect(w.platform.published.filter(frame => Object.keys(frame.data?.leaves ?? {}).length > 0)).toEqual([]);
 		for (const ws of [bob, alice, eve]) expect(ws.isSubscribed(ROOM)).toBe(true);
 		expect(b.tracker.metrics().totalOnline).toBe(2);
 		await b.tracker.leave(alice, b.platform);

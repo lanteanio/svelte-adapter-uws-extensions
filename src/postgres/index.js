@@ -211,18 +211,22 @@ export function createPgClient(opts) {
 		? { connectionString: opts.connectionString, ...clientOptions }
 		: null;
 
+	const query = function query(text, values, options) {
+		const pending = operations.query(text, values, options);
+		if (poolFailedAt === null) return pending;
+		return pending.then((result) => {
+			reportPoolRecovered();
+			return result;
+		});
+	};
+	const capacityCheck = Object.getOwnPropertyDescriptor(operations.query, Symbol.for('svti.pg.atCapacity'));
+	if (capacityCheck) Object.defineProperty(query, Symbol.for('svti.pg.atCapacity'), capacityCheck);
+
 	const api = {
 		pool,
 		preparedStatements,
 
-		query(text, values, options) {
-			const pending = operations.query(text, values, options);
-			if (poolFailedAt === null) return pending;
-			return pending.then((result) => {
-				reportPoolRecovered();
-				return result;
-			});
-		},
+		query,
 
 		async check({ timeoutMs = 5000 } = {}) {
 			if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw new TypeError('postgres check: timeoutMs must be a positive timer-sized integer');

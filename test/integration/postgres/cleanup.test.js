@@ -13,7 +13,13 @@ afterEach(async () => { resetRuntimeEnv(); for (const table of tables) await cli
 afterAll(async () => { await client.end(); });
 function timers() {
 	const ticks = [];
-	setRuntimeEnv({ rng: { float: () => 1 }, timers: { set(cb, ms) { const handle = { cb, ms }; ticks.push(handle); return handle; }, clear() {} } });
+	setRuntimeEnv({
+		rng: { float: () => 1 },
+		timers: {
+			set(cb, ms) { const handle = { cb, ms }; ticks.push(handle); return handle; },
+			clear(handle) { const idx = ticks.indexOf(handle); if (idx >= 0) ticks.splice(idx, 1); }
+		}
+	});
 	return ticks;
 }
 function metric(metrics, store, rows) { expect(metrics.serialize()).toContain(`postgres_cleanup_rows_total{store="${store}"} ${rows}`); }
