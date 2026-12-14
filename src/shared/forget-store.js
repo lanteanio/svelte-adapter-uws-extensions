@@ -251,7 +251,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 	} catch (err) {
 		// The enumeration itself failed: nothing was committed, the whole leg
 		// failed. Report it so the erasure is retried.
-		return { touched: 0, topics: new Set(), successions: [], failures: [err] };
+		return { touched: 0, topics: new Set(), successions: [], failures: [err], scanFailed: true };
 	}
 	const successions = [];
 	const failures = [];
@@ -274,7 +274,7 @@ async function evictOwnerUser(redis, keyPrefix, tenantId, userId) {
 			});
 		}
 	}
-	return { touched, topics: new Set(rooms.map(({ topic }) => topic)), successions, failures };
+	return { touched, topics: new Set(rooms.map(({ topic }) => topic)), successions, failures, scanFailed: false };
 }
 
 /**
@@ -348,7 +348,9 @@ async function purgePresenceRoster(redis, keyPrefix, tenantId, userId) {
  * @returns {RoomNamespaces | null}
  */
 function writerNamespaces(roomStore) {
-	if (!roomStore || typeof roomStore.key !== 'function' || typeof roomStore.redis?.scan !== 'function') return null;
+	if (!roomStore || typeof roomStore.key !== 'function') return null;
+	const writerRedis = roomStore.redis;
+	if (typeof writerRedis?.scan !== 'function') return null;
 	const namespace = (/** @type {string} */ family) => {
 		const prefix = roomStore.key(family);
 		// The sweep enumerates by prefix. A builder that does not prepend
@@ -358,29 +360,46 @@ function writerNamespaces(roomStore) {
 		}
 		return [prefix];
 	};
-	return { redis: roomStore.redis, owners: namespace(OWNER_KEY_PREFIX), rosters: namespace(PRESENCE_KEY_PREFIX) };
+	return { redis: writerRedis, owners: namespace(OWNER_KEY_PREFIX), rosters: namespace(PRESENCE_KEY_PREFIX) };
 }
 
 /**
- * Run one room leg over every namespace and merge the results. Only one
- * namespace holds the live room of a topic, so a topic found in the first one
- * never announces an owner change from a later one, not even on a retry.
+ * Run one room leg over every namespace and merge the results. When Realtime
+ * names no writer, the unprefixed namespace runs first so a failed primary scan
+ * never lets a secondary leftover namespace announce a ghost owner, and topics
+ * seen in the primary namespace stay suppressed across retries even if the
+ * primary room was vacated and removed by Redis before a secondary retry.
  *
  * @param {string[]} prefixes
  * @param {(prefix: string) => Promise<any>} sweep
+ * @param {{ seen?: (topic: string) => boolean, remember?: (topic: string) => void, forget?: (topic: string) => void }} [tracker]
  */
-async function sweepNamespaces(prefixes, sweep) {
+async function sweepNamespaces(prefixes, sweep, tracker) {
 	if (prefixes.length === 1) return sweep(prefixes[0]);
-	const results = await Promise.all(prefixes.map(sweep));
-	const merged = results[0];
-	for (const result of results.slice(1)) {
+	const merged = await sweep(prefixes[0]);
+	if (merged.scanFailed) return merged;
+	const rest = await Promise.all(prefixes.slice(1).map(sweep));
+	let secondaryFailed = false;
+	for (const result of rest) {
 		merged.n += result.n;
 		merged.legFailures.push(...result.legFailures);
+		if (result.legFailures.length > 0) secondaryFailed = true;
 		if (result.successions) {
-			merged.successions.push(...result.successions.filter((/** @type {any} */ s) => !merged.topics.has(s.topic)));
+			merged.successions.push(...result.successions.filter(
+				(/** @type {any} */ s) => !merged.topics.has(s.topic) && !tracker?.seen?.(s.topic)
+			));
 		}
 		if (result.presenceTopics) merged.presenceTopics.push(...result.presenceTopics);
 		if (result.cursorTopics) merged.cursorTopics.push(...result.cursorTopics);
+	}
+	if (tracker) {
+		if (secondaryFailed && merged.topics) {
+			for (const topic of merged.topics) tracker.remember?.(topic);
+		} else if (!secondaryFailed && merged.legFailures.length === 0) {
+			for (const result of rest) {
+				if (result.topics) for (const topic of result.topics) tracker.forget?.(topic);
+			}
+		}
 	}
 	return merged;
 }
@@ -436,6 +455,13 @@ export function createForgetStore(stores, options) {
 	const namespaces = (/** @type {string} */ family) => keyed && client.key(family) !== family ? [family, client.key(family)] : [family];
 	/** @type {RoomNamespaces} */
 	const configured = { redis, owners: namespaces(OWNER_KEY_PREFIX), rosters: namespaces(PRESENCE_KEY_PREFIX) };
+	// Topics evicted from the primary (unprefixed) namespace while a secondary
+	// sweep failed, kept bounded so a retry never announces a ghost owner after
+	// Redis removes a vacated primary hash.
+	/** @type {Set<string>} */
+	const primaryEvicted = new Set();
+	const primaryKey = (/** @type {string | null} */ scope, /** @type {string} */ topic) => (scope ?? '') + '\0' + topic;
+	const MAX_PRIMARY_TRACKED = 4096;
 
 	return {
 		async purgeUser(tenantId, userId, cascade, context) {
@@ -468,8 +494,20 @@ export function createForgetStore(stores, options) {
 					keepCommandDataOutOfErrors(rooms.redis);
 					return rooms;
 				});
+				const ownerTracker = {
+					seen: (topic) => primaryEvicted.has(primaryKey(scope, topic)),
+					remember: (topic) => {
+						const k = primaryKey(scope, topic);
+						primaryEvicted.delete(k);
+						if (primaryEvicted.size >= MAX_PRIMARY_TRACKED) {
+							primaryEvicted.delete(primaryEvicted.values().next().value);
+						}
+						primaryEvicted.add(k);
+					},
+					forget: (topic) => primaryEvicted.delete(primaryKey(scope, topic))
+				};
 				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
-					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, successions: r.successions, legFailures: r.failures })))));
+					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, successions: r.successions, legFailures: r.failures, scanFailed: r.scanFailed })), ownerTracker)));
 				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.rosters, (prefix) => purgePresenceRoster(rooms.redis, prefix, scope, userId)
 					.then((r) => ({ name: 'presenceRoster', n: r.removed, presenceTopics: r.presenceTopics, cursorTopics: r.cursorTopics, legFailures: r.failures })))));
 			}

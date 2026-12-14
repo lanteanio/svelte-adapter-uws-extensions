@@ -458,6 +458,40 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
 	});
 
+	it('never announces a leftover room when the unprefixed scan fails first', async () => {
+		await seedNamespace(redis, 'app:', 'board');
+		await seedNamespace(redis, '', 'board');
+		await redis.hset(families[0] + 'board', 'j:u0', '0');
+		const scan = redis.scan.bind(redis);
+		redis.scan = (cursor, match, pattern, ...rest) => !pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		const store = createForgetStore({}, { redis: client });
+		const error = await store.purgeUser(null, 'u1').catch((e) => e);
+		expect(error.code).toBe('ERASURE_INCOMPLETE');
+		expect(error.ownerSuccessions).toEqual([]);
+		redis.scan = scan;
+		const retried = await store.purgeUser(null, 'u1');
+		expect(retried.ownerSuccessions).toEqual([{ topic: 'board', owner: 'u0', reason: 'succeeded' }]);
+		expect(await remains(redis, '', 'board')).toEqual(ERASED);
+		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
+	});
+
+	it('never resurrects a leftover owner on retry after a live room was vacated', async () => {
+		await seedNamespace(redis, 'app:', 'board');
+		await redis.hset(families[0] + 'board', 'o', 'u1', 'j:u1', '1');
+		const scan = redis.scan.bind(redis);
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		const store = createForgetStore({}, { redis: client });
+		const error = await store.purgeUser(null, 'u1').catch((e) => e);
+		expect(error.code).toBe('ERASURE_INCOMPLETE');
+		expect(error.ownerSuccessions).toEqual([{ topic: 'board', owner: null, reason: 'vacated' }]);
+		redis.scan = scan;
+		const retried = await store.purgeUser(null, 'u1');
+		expect(retried.ownerSuccessions).toEqual([]);
+		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
+	});
+
 	it.each([
 		['throws', () => { throw new Error('no prefix yet'); }],
 		['does not prepend', (name) => '{' + name + '}'],

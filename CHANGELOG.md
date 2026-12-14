@@ -81,7 +81,7 @@ links to individual options and examples.
 - Redis cursor erasure can complete while the circuit is open without changing the shared breaker's state or settling another request's probe.
 
 - `npm run siblings` installs the local Realtime package even when npm treats it as an optional peer.
-- `createForgetStore` erases room owners, presence and cursor publishers through the client and key builder that Realtime names with the purge, so only the rooms of that application are touched. With a Realtime version that names none, a wrapper with a `keyPrefix` covers its own rooms and the unprefixed ones. Each room announces one new owner.
+- `createForgetStore` erases room owners, presence and cursor publishers through the client and key builder that Realtime names with the purge; applications sharing Redis isolate their rooms by putting a prefixed wrapper or driver prefix on `platform.redis`, while raw clients share unprefixed rooms. With a Realtime version that names no writer, a wrapper with a `keyPrefix` sweeps both the live unprefixed rooms and leftovers under its prefix, announcing only the live room's new owner.
 - The [PostgreSQL grants table](docs/postgres-support.md#runtime-grants) includes both cluster erasure tables and the request sequence needed by runtime workers.
 - The [shared helpers reference](docs/public-entries.md#shared-helpers) describes `isAddressSafe` alongside `classifyAddress`.
 - Realtime integration guides now use the package peer range instead of obsolete per-feature minimum versions.

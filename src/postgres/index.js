@@ -24,7 +24,7 @@ const { Pool, Client } = pg;
 /**
  * @typedef {Object} PgClientOptions
  * @property {string} [connectionString] - Postgres connection string. Required UNLESS `pool` is provided.
- * @property {import('pg').Pool} [pool] - An existing `pg.Pool` to wrap instead of constructing a new one. Use when your app already maintains a pool (raw `pg` use elsewhere, another framework integration) and you want a single connection footprint against the database. When provided, `autoShutdown` defaults to `false` (the caller owns the pool's lifecycle) and `end()` never closes it.
+ * @property {import('pg').Pool} [pool] - An existing `pg.Pool` to wrap instead of constructing a new one. Use when your app already maintains a pool (raw `pg` use elsewhere, another framework integration) and you want a single connection footprint against the database. When provided, `autoShutdown` defaults to `false` (the caller owns the pool's lifecycle); `end()` waits up to five seconds for destroyed task runners to return unstarted claims and never closes the pool.
  * @property {boolean} [autoShutdown=true] - Call `end()` on `sveltekit:shutdown`; only an owned pool is closed. Defaults to `false` when `pool` is provided.
  * @property {import('pg').PoolConfig} [options] - Extra pg Pool options. Owned defaults: 10s checkout, 30s query and statement deadlines; each accepts 0 to disable. Does not reconfigure an external pool; still configures standalone createClient() sessions when connectionString is supplied.
  * @property {number} [maxInFlight] - Maximum unsettled query/connect operations (100 owned, 0 external). 0 disables admission bounds.
@@ -37,7 +37,7 @@ const { Pool, Client } = pg;
  * @property {import('pg').Pool} pool - The underlying pg Pool
  * @property {boolean} preparedStatements - Whether named prepared statements are sent to PostgreSQL
  * @property {(text: string | import('pg').QueryConfig, values?: any[], options?: { signal?: AbortSignal }) => Promise<import('pg').QueryResult>} query - Run a query
- * @property {() => Promise<void>} end - Stop registered notification bridges, close owned standalone sessions, then close the pool, and remove the `sveltekit:shutdown` listener. When the pool was provided externally, the pool and its sessions stay open (the caller owns the lifecycle).
+ * @property {() => Promise<void>} end - Stop registered notification bridges and task runners, wait up to five seconds for unstarted claims to return, close owned standalone sessions, then close the pool and remove the `sveltekit:shutdown` listener. When the pool was provided externally, waits for destroyed task runners to return unstarted claims and leaves the pool, live runners and standalone sessions open.
  */
 
 const validateOptions = defineOptions({
@@ -62,12 +62,15 @@ const validateOptions = defineOptions({
  * Two construction modes:
  *
  *   1. Pass `connectionString`: a fresh `pg.Pool` is created and owned by
- *      this client. `end()` stops notification bridges and closes standalone sessions before the pool; `autoShutdown` (default `true`)
- *      attaches a `sveltekit:shutdown` listener.
+ *      this client. `end()` stops notification bridges and task runners, waits
+ *      up to five seconds for unstarted claims to return, and closes standalone
+ *      sessions before the pool; `autoShutdown` (default `true`) attaches a
+ *      `sveltekit:shutdown` listener.
  *
  *   2. Pass `pool` (an existing `pg.Pool`): the client wraps the provided
  *      pool without constructing its own. `autoShutdown` defaults to `false`
- *      and `end()` never closes it - the caller is responsible for closing the
+ *      and `end()` waits for destroyed task runners to return unstarted claims
+ *      without closing the pool - the caller is responsible for closing the
  *      pool. Use this when your app already maintains a pool (e.g. shared
  *      with raw `pg` use elsewhere) and wants a single connection footprint
  *      against the database.

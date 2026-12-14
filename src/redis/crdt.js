@@ -959,7 +959,6 @@ export function createCrdtCluster(client, options = {}) {
 				if (!Array.isArray(bytes) || !bytes.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
 			} else if (typeof bytes !== 'string' || !validBase64(bytes)) return;
 		}
-		if (version === ENVELOPE_VERSION) return;
 		incompatibleFrames++;
 		const now = monotonicNow();
 		const reported = now - incompatibleAt < VERSION_STREAK_MS;
