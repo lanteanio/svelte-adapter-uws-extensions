@@ -122,11 +122,18 @@ it('sends the request once at the deadline when the first reply subscription sta
 	const duplicate = first.duplicate.bind(first);
 	first.duplicate = (...args) => {
 		const sub = duplicate(...args);
-		const subscribe = sub.subscribe.bind(sub);
-		sub.subscribe = async (...channels) => {
-			await releaseSubscribe.promise;
-			return subscribe(...channels);
-		};
+		// Intercept subscribe even after guardCluster replaces sub.subscribe on Cluster clients.
+		let rawSubscribe = sub.subscribe.bind(sub);
+		Object.defineProperty(sub, 'subscribe', {
+			configurable: true,
+			get() {
+				return async (...channels) => {
+					await releaseSubscribe.promise;
+					return rawSubscribe(...channels);
+				};
+			},
+			set(fn) { rawSubscribe = fn.bind(sub); }
+		});
 		return sub;
 	};
 	const origin = createTopicBroadcast(first, { heartbeat: 60000 });
