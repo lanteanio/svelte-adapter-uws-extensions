@@ -79,6 +79,7 @@ import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { createScheduler } from './cursor/scheduler.js';
 import { defineOptions, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { createSnapshotRateLimiter, SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
 
 export { WsClosedError, SubscribeDeniedError };
 
@@ -192,6 +193,7 @@ const validateOptions = defineOptions({
 	dictionary: option.known,
 	// The roster confirmation timer waits twice this.
 	snapshotIntervalMs: timerCeiling({ scale: 2 }),
+	snapshotRateLimit: option.known,
 	// Sent to Redis EXPIRE in seconds, and paces the cleanup and prune timers
 	// in milliseconds.
 	ttlSeconds: wholeExpiry({ unit: 'seconds', also: timerCeiling({ scale: 1000, unit: 'seconds' }) }),
@@ -201,7 +203,8 @@ const validateOptions = defineOptions({
 }, {
 	nested: {
 		viewport: new Set(['enabled', 'padding', 'cell']),
-		backpressure: new Set(['enabled', 'maxBufferedBytes'])
+		backpressure: new Set(['enabled', 'maxBufferedBytes']),
+		snapshotRateLimit: SNAPSHOT_RATE_LIMIT_KEYS
 	}
 });
 
@@ -287,8 +290,10 @@ export function createCursor(client, options = {}) {
 		viewportEnabled,
 		viewportPadding,
 		viewportCell,
-		perSubscriberWalk
+		perSubscriberWalk,
+		snapshotRateLimit
 	} = resolveCursorOptions(options);
+	const allowSnapshot = createSnapshotRateLimiter(snapshotRateLimit);
 
 	const instanceId = Buffer.from(randomBytes(8)).toString('hex');
 	let nextActivation = 0;
@@ -1982,9 +1987,11 @@ export function createCursor(client, options = {}) {
 				// and bulk state even when the adapter deduplicates a reconnecting
 				// tab's subscribe-batch and skips the subscribe hook.
 				if (data && data.type === 'cursor-snapshot' && typeof data.topic === 'string') {
-					// Fire-and-forget, so the rejection needs an owner here: an
-					// unhandled one terminates the worker.
-					tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
+					if (allowSnapshot(ws, data.topic)) {
+						// Fire-and-forget, so the rejection needs an owner here: an
+						// unhandled one terminates the worker.
+						tracker.snapshot(ws, data.topic, platform).catch(() => { /* snapshot is best-effort */ });
+					}
 					return;
 				}
 				// Client-reported viewport rect for culling. Routes ONLY to local

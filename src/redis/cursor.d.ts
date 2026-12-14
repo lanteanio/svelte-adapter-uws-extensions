@@ -73,6 +73,21 @@ export interface RedisCursorOptions {
 	snapshotIntervalMs?: number;
 
 	/**
+	 * Rate limit for client-initiated wire `cursor-snapshot` requests.
+	 * Combines a per-`(ws, topic)` cooldown (default `250` ms) with a
+	 * burst-capable per-socket token bucket (default burst `240`, refill
+	 * `40`/sec) so a reconnect across many rooms passes immediately while
+	 * rapid repeat polls or floods are dropped before hitting Redis.
+	 * Set `false` to disable.
+	 * @default { cooldownMs: 250, burst: 240, refillPerSec: 40 }
+	 */
+	snapshotRateLimit?: boolean | {
+		cooldownMs?: number;
+		burst?: number;
+		refillPerSec?: number;
+	};
+
+	/**
 	 * TTL in seconds for Redis hash entries.
 	 * Entries are refreshed on every snapshot tick. Stale cursors from crashed
 	 * instances are cleaned up automatically after this period.

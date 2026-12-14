@@ -168,6 +168,20 @@ export interface RedisPresenceOptions {
 		onChange?: (active: boolean, info: { held: number; total: number }) => void;
 	};
 	/**
+	 * Rate limit for client-initiated wire `presence-snapshot` requests.
+	 * Combines a per-`(ws, topic)` cooldown (default `250` ms) with a
+	 * burst-capable per-socket token bucket (default burst `240`, refill
+	 * `40`/sec) so a reconnect across many rooms passes immediately while
+	 * rapid repeat polls or floods are dropped before hitting Redis.
+	 * Set `false` to disable.
+	 * @default { cooldownMs: 250, burst: 240, refillPerSec: 40 }
+	 */
+	snapshotRateLimit?: boolean | {
+		cooldownMs?: number;
+		burst?: number;
+		refillPerSec?: number;
+	};
+	/**
 	 * Binary wire transport for presence frames, as in the adapter's presence
 	 * plugin: a client that advertised `presence.protocol:1` receives compact
 	 * `0x03` frames and every other client the identical JSON frames. Set

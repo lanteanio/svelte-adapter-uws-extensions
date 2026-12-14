@@ -349,14 +349,16 @@ export function createSmoothCluster(client, options = {}) {
 	const roomPrefix = client.key('smooth:room:');
 	const roomTopics = options.roomTopics ? new Set(options.roomTopics.map(topic => {
 		if (!isValidBusTopic(topic)) throw new TypeError('smooth cluster: roomTopics requires valid wire topics');
-		return leaseTopic(topic);
+		const base = leaseTopic(topic);
+		if (shardMode) clusterTag(base, tagRequired);
+		return base;
 	})) : null;
 	const roomPattern = roomPrefix.replace(/[\\*?\[\]]/g, '\\$&') + '*';
 	const roomChannel = topic => roomPrefix + topic;
 	const shardPrefix = client.key('smooth:shard:');
 	const driverPrefix = redis.options?.keyPrefix ?? '';
-	const shardRoom = topic => shardPrefix + 'room:{' + topic + '}';
-	const shardInbox = (topic, id) => shardPrefix + 'inbox:{' + topic + '}:' + id;
+	const shardRoom = topic => shardPrefix + 'room:{' + clusterTag(topic, tagRequired) + '}';
+	const shardInbox = (topic, id) => shardPrefix + 'inbox:{' + clusterTag(topic, tagRequired) + '}:' + id;
 	const shardPublishing = shardMode === 'publish';
 	function destination(topic, to) {
 		if (to !== undefined) {
@@ -619,11 +621,12 @@ export function createSmoothCluster(client, options = {}) {
 	/** Publish one unfenced envelope (a request to the owner). */
 	function publish(obj) {
 		if (destroyed) return;
+		const topic = leaseTopicOf(obj.t);
+		const target = shardPublishing ? shardRoom(topic) : destination(topic);
+		const msg = JSON.stringify(obj);
+		if (destroyed || !validator.acceptRaw(msg)) return;
 		let releaseAdmission;
 		try { releaseAdmission = guardBreaker(b); } catch { return; }
-		let msg;
-		try { msg = JSON.stringify(obj); } catch (err) { releaseAdmission(); throw err; }
-		if (destroyed || !validator.acceptRaw(msg)) { releaseAdmission(); return; }
 		afterSubscribed(releaseAdmission, (begin, failed) => {
 			const send = (t) => {
 				if (!begin()) return;
@@ -634,8 +637,8 @@ export function createSmoothCluster(client, options = {}) {
 				} : failed;
 				try {
 					const result = shardPublishing
-						? t.spublish(shardRoom(leaseTopicOf(obj.t)), msg)
-						: t.publish(destination(leaseTopicOf(obj.t)), msg);
+						? t.spublish(target, msg)
+						: t.publish(target, msg);
 					Promise.resolve(result).then(publishSucceeded, rejected);
 				} catch (err) { rejected(err); }
 			};
@@ -693,6 +696,7 @@ export function createSmoothCluster(client, options = {}) {
 		const msg = JSON.stringify(obj);
 		if (!validator.acceptRaw(msg)) return;
 		const topic = leaseTopicOf(wireTopic);
+		leaseKey(topic);
 		const target = destination(topic, obj.to);
 		const bytes = Buffer.byteLength(msg) + (target === channel ? 0 : Buffer.byteLength(target));
 		let lane = fencedLanes.get(topic);
@@ -834,11 +838,12 @@ export function createSmoothCluster(client, options = {}) {
 			// envelope-topic gate, which rejects the `__` prefix.
 			if (typeof kind !== 'string' || !isValidBusTopic(topic)) return;
 			const targeted = kind === KIND_ACK || kind === KIND_SYNC_REPLY;
+			const base = leaseTopicOf(topic);
+			if (shardMode && tagRequired && (base === '' || base[0] === '}')) return;
 			if (!targeted) {
-				const base = leaseTopicOf(topic);
 				if (roomTopics && !roomTopics.has(base)) return;
 				if (ch !== channel && ch !== roomChannel(base) && (!shardMode || ch !== shardRoom(base))) return;
-			} else if (ch !== inbox && ch !== channel && (!shardMode || ch !== shardInbox(leaseTopicOf(topic), instanceId))) return;
+			} else if (ch !== inbox && ch !== channel && (!shardMode || ch !== shardInbox(base, instanceId))) return;
 			let result;
 			try {
 				if (kind === KIND_COMMAND) {
@@ -1117,10 +1122,12 @@ export function createSmoothCluster(client, options = {}) {
 			const explicit = heldEpoch !== undefined;
 			const keep = explicit ? (isEpoch(heldEpoch) ? heldEpoch : '') : heldTenureEpoch(topic, started);
 			const previous = held.get(topic);
+			const lk = leaseKey(topic);
+			const ek = epochKey(topic);
 			let reply;
 			try {
 				reply = await evalCached(redis, SMOOTH_ACQUIRE_SCRIPT, 2,
-					leaseKey(topic), epochKey(topic), instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, keep);
+					lk, ek, instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, keep);
 			} catch (err) {
 				if (held.get(topic) === previous) held.delete(topic);
 				leaseFailed('acquireOwner', err);
@@ -1197,10 +1204,12 @@ export function createSmoothCluster(client, options = {}) {
 				handBack(topic, epoch);
 				return null;
 			}
+			const lk = leaseKey(topic);
+			const ek = epochKey(topic);
 			let renewed;
 			try {
 				renewed = await evalCached(redis, SMOOTH_RENEW_SCRIPT, 2,
-					leaseKey(topic), epochKey(topic), epoch + ' ' + instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, epoch);
+					lk, ek, epoch + ' ' + instanceId, leaseMs, EPOCH_COUNTER_TTL_MS, epoch);
 			} catch (err) {
 				if (held.get(topic)?.epoch === epoch) held.delete(topic);
 				leaseFailed('renewOwner', err);
@@ -1275,14 +1284,15 @@ export function createSmoothCluster(client, options = {}) {
 		async writeSnapshot(wireTopic, payload, epoch) {
 			if (destroyed || typeof wireTopic !== 'string') return;
 			if (!isEpoch(epoch)) { reportMissingEpoch('writeSnapshot'); return; }
-			let releaseAdmission;
-			try { releaseAdmission = guardBreaker(b); } catch { return; }
 			let encoded;
-			try { encoded = JSON.stringify(payload); } catch { releaseAdmission(); return; }
-			if (encoded === undefined || destroyed) { releaseAdmission(); return; }
+			try { encoded = JSON.stringify(payload); } catch { return; }
+			if (encoded === undefined || destroyed) return;
 			const topic = leaseTopicOf(wireTopic);
+			let lk, sk;
+			try { lk = leaseKey(topic); sk = snapKey(topic); } catch { return; }
+			try { guardBreaker(b); } catch { return; }
 			try {
-				await evalCached(redis, SMOOTH_SNAPSHOT_SCRIPT, 2, leaseKey(topic), snapKey(topic), epoch + ' ' + instanceId, encoded, snapshotTtlMs);
+				await evalCached(redis, SMOOTH_SNAPSHOT_SCRIPT, 2, lk, sk, epoch + ' ' + instanceId, encoded, snapshotTtlMs);
 				if (b) b.success();
 			} catch (err) { if (b) b.failure(err); }
 		},
@@ -1297,10 +1307,12 @@ export function createSmoothCluster(client, options = {}) {
 		 */
 		async readSnapshot(wireTopic) {
 			if (destroyed || typeof wireTopic !== 'string') return null;
+			let key;
+			try { key = snapKey(leaseTopicOf(wireTopic)); } catch { return null; }
 			try { guardBreaker(b); } catch { return null; }
 			let raw;
 			try {
-				raw = await redis.get(snapKey(leaseTopicOf(wireTopic)));
+				raw = await redis.get(key);
 				if (b) b.success();
 			} catch (err) {
 				if (b) b.failure(err);

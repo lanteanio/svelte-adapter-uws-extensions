@@ -705,5 +705,85 @@ describe('redis leader', () => {
 			expect(out).toMatch(/leader_lost_total\{key_class="all"\} 1/);
 			expect(out).toMatch(/leader_acquired_total\{key_class="all"\} 2/);
 		});
+
+		it('recovers immediately on the next tick instead of self-locking out after an unanswered initial acquire', async () => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+			const origSet = client.redis.set.bind(client.redis);
+			let first = true;
+			client.redis.set = async (...args) => {
+				if (first) {
+					first = false;
+					// Redis writes our key, then the reply is lost on the wire.
+					await origSet(...args);
+					throw new Error('reply lost');
+				}
+				return origSet(...args);
+			};
+
+			const l = track(createLeader(client, { key: 'unanswered-acq', leaseMs: 30_000, renewMs: 100, onError() {} }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l.isLeader()).toBe(false);
+			expect(await client.redis.get('app:unanswered-acq')).toBe(l.instanceId);
+
+			// Next tick must re-acquire our own unexpired lease via owner-aware Lua
+			// rather than failing SET NX against our own instanceId for leaseMs.
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			await l.stop();
+		});
+
+		it('recovers without self-lockout when renewal fails past reclaimUntil while our own key is still live', async () => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+			const l = track(createLeader(client, { key: 'past-reclaim', leaseMs: 300, renewMs: 100, onError() {} }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l.isLeader()).toBe(true);
+
+			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('transient outage'));
+			await vi.advanceTimersByTimeAsync(500);
+			expect(l.isLeader()).toBe(false);
+			expect(await client.redis.get('app:past-reclaim')).toBe(l.instanceId);
+
+			// Redis recovers while our own key is still present.
+			evalSpy.mockRestore();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			await l.stop();
+		});
+
+		it('stop() releases an owned lease even when _isLeader is false after a transient renewal error or unanswered acquire', async () => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+
+			// Case 1: transient renewal error flipped _isLeader to false while key is still ours.
+			const l1 = createLeader(client, { key: 'stop-after-err', leaseMs: 30_000, renewMs: 100, onError() {} });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l1.isLeader()).toBe(true);
+
+			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('blip'));
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l1.isLeader()).toBe(false);
+			expect(await client.redis.get('app:stop-after-err')).toBe(l1.instanceId);
+
+			evalSpy.mockRestore();
+			await l1.stop();
+			expect(await client.redis.get('app:stop-after-err')).toBeNull();
+
+			// Case 2: unanswered initial acquire wrote our key before rejecting.
+			const origSet = client.redis.set.bind(client.redis);
+			client.redis.set = async (...args) => {
+				await origSet(...args);
+				throw new Error('reply lost');
+			};
+			const l2 = createLeader(client, { key: 'stop-after-acq-err', leaseMs: 30_000, renewMs: 100, onError() {} });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(l2.isLeader()).toBe(false);
+			expect(await client.redis.get('app:stop-after-acq-err')).toBe(l2.instanceId);
+
+			client.redis.set = origSet;
+			await l2.stop();
+			expect(await client.redis.get('app:stop-after-acq-err')).toBeNull();
+		});
 	});
 });

@@ -14,6 +14,25 @@
  */
 
 /**
+ * Owner-aware compare-and-set: acquire the lease when absent or already held
+ * by this holder's identity, refreshing the TTL in either case.
+ *
+ * KEYS[1] = lease key
+ * ARGV[1] = holder's identity
+ * ARGV[2] = TTL in milliseconds
+ *
+ * Returns 1 if acquired or extended, 0 if held by a different holder.
+ */
+export const LEASE_ACQUIRE_SCRIPT = `
+local v = redis.call('GET', KEYS[1])
+if not v or v == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return 1
+end
+return 0
+`;
+
+/**
  * Compare-and-pexpire: refresh the TTL only if the value still matches.
  *
  * KEYS[1] = lease key

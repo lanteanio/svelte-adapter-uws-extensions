@@ -2896,3 +2896,109 @@ describe('redis presence purgeUser failures', () => {
 		expect(breaker.state).toBe('healthy');
 	});
 });
+
+describe('redis presence - wire presence-snapshot rate limiting', () => {
+	let client;
+	let platform;
+	let presence;
+	let mono;
+
+	beforeEach(() => {
+		mono = 10_000;
+		setRuntimeEnv({ clock: { monotonic: () => mono } });
+		client = mockRedisClient('snap-rl:');
+		platform = mockPlatform();
+		presence = createPresence(client, {
+			key: 'id',
+			select: (ud) => ({ id: ud.id, name: ud.name }),
+			heartbeat: 60000,
+			ttlSeconds: 180
+		});
+	});
+
+	afterEach(() => {
+		presence.destroy();
+		resetRuntimeEnv();
+		vi.restoreAllMocks();
+	});
+
+	it('allows a 100-topic reconnect burst on one socket immediately', async () => {
+		const ws = mockWs({ id: 'viewer' });
+		const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+		for (let i = 0; i < 100; i++) {
+			presence.hooks.message(ws, {
+				data: { type: 'presence-snapshot', topic: `board-${i}` },
+				platform
+			});
+		}
+		await new Promise((r) => setTimeout(r, 20));
+		expect(hgetallSpy).toHaveBeenCalledTimes(100);
+		expect(platform.sent.filter((s) => s.event === 'state')).toHaveLength(100);
+	});
+
+	it('drops rapid repeated presence-snapshot requests for the same (ws, topic) within cooldown without hitting Redis', async () => {
+		const ws = mockWs({ id: 'viewer' });
+		const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+
+		presence.hooks.message(ws, { data: { type: 'presence-snapshot', topic: 'room-1' }, platform });
+		for (let i = 0; i < 5; i++) {
+			mono += 20;
+			presence.hooks.message(ws, { data: { type: 'presence-snapshot', topic: 'room-1' }, platform });
+		}
+		await new Promise((r) => setTimeout(r, 20));
+		expect(hgetallSpy).toHaveBeenCalledTimes(1);
+
+		// Once the 250ms per-(ws, topic) cooldown elapses, the next request passes.
+		mono += 250;
+		presence.hooks.message(ws, { data: { type: 'presence-snapshot', topic: 'room-1' }, platform });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(hgetallSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it('throttles distinct-topic floods beyond per-socket burst and recovers after refill', async () => {
+		const limited = createPresence(client, {
+			heartbeat: 60000,
+			ttlSeconds: 180,
+			snapshotRateLimit: { cooldownMs: 250, burst: 5, refillPerSec: 10 }
+		});
+		try {
+			const ws = mockWs({ id: 'flooder' });
+			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+
+			for (let i = 0; i < 10; i++) {
+				limited.hooks.message(ws, { data: { type: 'presence-snapshot', topic: `t-${i}` }, platform });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			expect(hgetallSpy).toHaveBeenCalledTimes(5);
+
+			// Advance 200ms at 10 tokens/sec -> 2 tokens refilled.
+			mono += 200;
+			for (let i = 10; i < 14; i++) {
+				limited.hooks.message(ws, { data: { type: 'presence-snapshot', topic: `t-${i}` }, platform });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			expect(hgetallSpy).toHaveBeenCalledTimes(7);
+		} finally {
+			limited.destroy();
+		}
+	});
+
+	it('validates snapshotRateLimit options and allows disabling with false', async () => {
+		expect(() => createPresence(client, { snapshotRateLimit: { burst: 0 } })).toThrow(/burst/);
+		expect(() => createPresence(client, { snapshotRateLimit: { cooldownMs: -1 } })).toThrow(/cooldownMs/);
+		expect(() => createPresence(client, { snapshotRateLimit: { refillPerSec: 0 } })).toThrow(/refillPerSec/);
+
+		const unlimited = createPresence(client, { heartbeat: 60000, ttlSeconds: 180, snapshotRateLimit: false });
+		try {
+			const ws = mockWs({ id: 'viewer' });
+			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+			unlimited.hooks.message(ws, { data: { type: 'presence-snapshot', topic: 'room' }, platform });
+			await new Promise((r) => setTimeout(r, 10));
+			unlimited.hooks.message(ws, { data: { type: 'presence-snapshot', topic: 'room' }, platform });
+			await new Promise((r) => setTimeout(r, 10));
+			expect(hgetallSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			unlimited.destroy();
+		}
+	});
+});

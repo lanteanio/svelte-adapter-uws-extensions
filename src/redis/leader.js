@@ -37,7 +37,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
-import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
+import { LEASE_ACQUIRE_SCRIPT, LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -156,6 +156,12 @@ export function createLeader(client, options = {}) {
 	const mRenewalFailures = m?.counter('leader_renewal_failures_total', 'Renewal calls that threw or returned 0 by key class', ['key_class']);
 
 	let _isLeader = false;
+	// True once this worker has attempted to write or extend the lease key and
+	// has not yet observed a confirmed non-error miss. Drives owner-aware
+	// re-acquire (preventing self-lockout against our own unexpired key) and
+	// ensures stop() still runs compare-and-delete even after _isLeader flipped
+	// false on a transient error or late reply.
+	let mayHoldLease = false;
 	let leaseDeadline = 0;
 	// A worker that just led may claim the lease again without breaker
 	// admission until then. Only a first leadership is new work.
@@ -191,8 +197,15 @@ export function createLeader(client, options = {}) {
 	}
 
 	async function acquireLease(reclaiming) {
-		const acquire = () => redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
-		return (reclaiming ? await acquire() : await withBreaker(breaker, acquire)) === 'OK';
+		const ownerAware = mayHoldLease || options.instanceId !== undefined;
+		const acquire = () => {
+			mayHoldLease = true;
+			return ownerAware
+				? evalCached(redis, LEASE_ACQUIRE_SCRIPT, 1, fullKey, instanceId, leaseMs)
+				: redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
+		};
+		const reply = reclaiming ? await acquire() : await withBreaker(breaker, acquire);
+		return ownerAware ? Number(reply) === 1 : reply === 'OK';
 	}
 
 	async function tick() {
@@ -211,6 +224,7 @@ export function createLeader(client, options = {}) {
 				if (!held) {
 					// Lease vanished or was taken over by another worker.
 					leaseDeadline = 0;
+					mayHoldLease = false;
 					if (_isLeader || stopped) {
 						reclaimUntil = 0;
 						dropLeadership();
@@ -224,7 +238,8 @@ export function createLeader(client, options = {}) {
 			if (!held) {
 				held = await acquireLease(reclaiming);
 				if (!held) {
-					// Another worker holds the key: stop bypassing the breaker.
+					// Confirmed non-error miss: another worker holds the key.
+					mayHoldLease = false;
 					if (reclaiming) reclaimUntil = 0;
 					return;
 				}
@@ -304,7 +319,7 @@ export function createLeader(client, options = {}) {
 			// renewal landing right as we try to release.
 			try { await inFlight; } catch { /* swallow */ }
 
-			if (_isLeader) {
+			if (_isLeader || mayHoldLease) {
 				try {
 					// A final compare-and-delete must still free an owned lease
 					// during an outage. It reports no shared breaker verdict.
@@ -316,6 +331,7 @@ export function createLeader(client, options = {}) {
 					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.LEADER_RELEASE, { error: err, attributes: { keyClass } });
 				}
 				_isLeader = false;
+				mayHoldLease = false;
 				leaseDeadline = 0;
 			}
 		})();

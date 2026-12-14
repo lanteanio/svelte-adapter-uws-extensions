@@ -486,11 +486,17 @@ describe('postgres replay', () => {
 			expect(await replay.gap('nonexistent', 5)).toEqual({ truncated: true, missingFrom: 6 });
 		});
 
-		it('returns not truncated when consumer is ahead of the buffer', async () => {
+		it('returns truncated when consumer is ahead of the buffer', async () => {
 			for (let i = 1; i <= 3; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			expect(await replay.gap('chat', 10)).toEqual({ truncated: false, missingFrom: null });
+			expect(await replay.gap('chat', 10)).toEqual({ truncated: true, missingFrom: 11 });
+		});
+
+		it('stays truncated when currentSeq moves from 0 to 1 behind sinceSeq', async () => {
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
+			await replay.publish(platform, 'chat', 'created', { id: 1 });
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
 		});
 	});
 
@@ -754,18 +760,27 @@ describe('postgres replay', () => {
 			expect(platform.sent.filter((s) => s.event === 'end')).toHaveLength(2);
 		});
 
-		it('replay() resolves undefined when sinceSeq exceeds the seq counter (unverifiable claim)', async () => {
-			// An inflated client offset must never become a trusted watermark, or
-			// a frame published inside the resume window is silently skipped at
-			// the barrier flush.
+		it('replay() reports truncated and resolves undefined when sinceSeq exceeds a positive seq counter', async () => {
+			// An inflated client offset must never become a trusted watermark, and
+			// against a positive counter it signals truncation so the client
+			// rehydrates. A topic with no history stays plain-end.
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.reset();
 			expect(await replay.replay(subscribedWs('chat'), 'chat', 999, platform)).toBeUndefined();
-			// No truncated marker (nothing provably trimmed); the end marker
-			// still arrives. A topic with no history is equally unverifiable.
+			expect(platform.sent.find((s) => s.event === 'truncated')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'end')?.data).toEqual({ reqId: undefined, truncated: true });
+			platform.reset();
+			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'truncated')).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'end')).toBeDefined();
-			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
+		});
+
+		it('replay() reports truncated for sinceSeq: 5 against currentSeq: 1', async () => {
+			await replay.publish(platform, 'chat', 'msg', { id: 1 });
+			platform.reset();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 5, platform)).toBeUndefined();
+			expect(platform.sent.find((s) => s.event === 'truncated')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'end')?.data).toEqual({ reqId: undefined, truncated: true });
 		});
 
 		it('resumeHook omits a liar-offset topic but still reports the others', async () => {

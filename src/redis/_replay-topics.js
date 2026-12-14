@@ -38,7 +38,7 @@
  */
 
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
-import { execMultiSlot } from '../shared/cluster.js';
+import { clusterTag, execMultiSlot, needsClusterTag } from '../shared/cluster.js';
 import { escapeScanLiteral, scanNodes } from '../shared/redis-scan.js';
 import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
@@ -458,6 +458,7 @@ function nodeName(redis, node, index) {
  */
 export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onEvicted, onSeeded }) {
 	const redis = client.redis;
+	const tagRequired = needsClusterTag(client);
 	const seedKey = client.key('replay:seed:{replay-topics}');
 	const registryKey = client.key('replay:topics:{replay-topics}');
 	const driverPrefix = redis.options?.keyPrefix || '';
@@ -466,12 +467,12 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	const statePrefix = driverPrefix + client.key('replay:vacant:{');
 
 	const keys = {
-		seq: (topic) => client.key('replay:seq:{' + topic + '}'),
-		buf: (topic) => client.key('replay:buf:{' + topic + '}'),
-		streambuf: (topic) => client.key('replay:streambuf:{' + topic + '}'),
-		epoch: (topic) => client.key('replay:epoch:{' + topic + '}'),
-		used: (topic) => client.key('replay:used:{' + topic + '}'),
-		vacant: (topic) => client.key('replay:vacant:{' + topic + '}')
+		seq: (topic) => client.key('replay:seq:{' + clusterTag(topic, tagRequired) + '}'),
+		buf: (topic) => client.key('replay:buf:{' + clusterTag(topic, tagRequired) + '}'),
+		streambuf: (topic) => client.key('replay:streambuf:{' + clusterTag(topic, tagRequired) + '}'),
+		epoch: (topic) => client.key('replay:epoch:{' + clusterTag(topic, tagRequired) + '}'),
+		used: (topic) => client.key('replay:used:{' + clusterTag(topic, tagRequired) + '}'),
+		vacant: (topic) => client.key('replay:vacant:{' + clusterTag(topic, tagRequired) + '}')
 	};
 
 	// An epoch for a new seq space: random, 1 .. 2^32 - 1 (0 is the baseline
@@ -511,7 +512,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 					else if (key.startsWith(epochPrefix)) topics.add(key.slice(epochPrefix.length, -1));
 					else if (key.startsWith(statePrefix)) topics.add(key.slice(statePrefix.length, -1));
 				}
-				const list = [...topics];
+				const list = [...topics].filter((t) => !tagRequired || (t !== '' && t[0] !== '}'));
 				const pairs = [];
 				if (list.length > 0) {
 					const probe = evalCachedName(redis, SEED_PROBE_SCRIPT);
@@ -543,7 +544,10 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 		for (let round = 0; round < EVICTION_ROUNDS; round++) {
 			const candidates = [];
 			for (let i = 0; i + 1 < flat.length; i += 2) {
-				if (flat[i] !== topic) candidates.push([String(flat[i]), String(flat[i + 1])]);
+				const candidate = String(flat[i]);
+				if (candidate !== topic && (!tagRequired || (candidate !== '' && candidate[0] !== '}'))) {
+					candidates.push([candidate, String(flat[i + 1])]);
+				}
 			}
 			if (candidates.length === 0) return;
 			const name = evalCachedName(redis, EVICT_SCRIPT);
@@ -587,6 +591,7 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 * @returns {Promise<void>}
 	 */
 	async function reserve(topic) {
+		clusterTag(topic, tagRequired);
 		const reply = await withBreaker(b, () =>
 			evalCached(redis, RESERVE_SCRIPT, 2, seedKey, registryKey, topic, maxTopics, EVICTION_BATCH));
 		let candidates = reply.slice(1);
@@ -630,9 +635,13 @@ export function createReplayTopics(client, { maxTopics, ttl = 0, breaker: b, onE
 	 * @returns {Promise<number>} the new epoch
 	 */
 	async function clearTopic(topic, bufKey, ttl) {
+		const sk = keys.seq(topic);
+		const ek = keys.epoch(topic);
+		const uk = keys.used(topic);
+		const vk = keys.vacant(topic);
 		await reserve(topic);
 		return Number(await withBreaker(b, () => evalCached(redis, CLEAR_TOPIC_SCRIPT, 5,
-			keys.seq(topic), bufKey, keys.epoch(topic), keys.used(topic), keys.vacant(topic), drawEpoch(), ttl)));
+			sk, bufKey, ek, uk, vk, drawEpoch(), ttl)));
 	}
 
 	return {

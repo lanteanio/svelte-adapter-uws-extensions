@@ -1108,4 +1108,60 @@ describe('createSmoothCluster degraded relay owner', () => {
 			a.destroy();
 		}
 	});
+
+	it('rejects leading "}" and empty topics on Cluster sharded rooms before tripping the circuit breaker', async () => {
+		const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
+		const client = mockRedisClient('smooth-cluster-tag:');
+		client.redis.nodes = () => [client.redis];
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+
+		expect(() => createSmoothCluster(client, {
+			roomTopics: ['__smooth:}bad'],
+			shardedRooms: 'publish'
+		})).toThrow(TypeError);
+		expect(() => createSmoothCluster(client, {
+			roomTopics: ['__smooth:'],
+			shardedRooms: 'receive'
+		})).toThrow(TypeError);
+
+		const a = createSmoothCluster(client, {
+			roomTopics: ['__smooth:room:1'],
+			shardedRooms: 'publish',
+			breaker
+		});
+		try {
+			expect(() => a.relayCommand('__smooth:}bad', 'p1', a.instanceId, [{ id: 1 }])).toThrow(TypeError);
+			expect(() => a.relayCommand('__smooth:', 'p1', a.instanceId, [{ id: 1 }])).toThrow(TypeError);
+			expect(() => a.relayBroadcast('__smooth:}bad', 'ev', { x: 1 }, [], 1, '1')).toThrow(TypeError);
+			await expect(a.acquireOwner('__smooth:}bad')).rejects.toThrow(TypeError);
+			expect(breaker.failures).toBe(0);
+			expect(breaker.state).toBe('healthy');
+		} finally {
+			a.destroy();
+			breaker.destroy();
+		}
+	});
+
+	it('returns null from readSnapshot and no-ops writeSnapshot when snapKey throws, without tripping the breaker', async () => {
+		const { createCircuitBreaker } = await import('../../src/shared/breaker.js');
+		const client = mockRedisClient('smooth-snap-tag:');
+		client.redis.nodes = () => [client.redis];
+		const breaker = createCircuitBreaker({ failureThreshold: 1 });
+		const getSpy = vi.spyOn(client.redis, 'get');
+		const evalSpy = vi.spyOn(client.redis, 'eval');
+		const a = createSmoothCluster(client, { breaker });
+		try {
+			expect(await a.readSnapshot('__smooth:}bad')).toBeNull();
+			expect(await a.readSnapshot('__smooth:')).toBeNull();
+			await expect(a.writeSnapshot('__smooth:}bad', [{ key: 'k', state: {} }], '1')).resolves.toBeUndefined();
+			await expect(a.writeSnapshot('__smooth:', [{ key: 'k', state: {} }], '1')).resolves.toBeUndefined();
+			expect(getSpy).not.toHaveBeenCalled();
+			expect(evalSpy).not.toHaveBeenCalled();
+			expect(breaker.failures).toBe(0);
+			expect(breaker.state).toBe('healthy');
+		} finally {
+			a.destroy();
+			breaker.destroy();
+		}
+	});
 });

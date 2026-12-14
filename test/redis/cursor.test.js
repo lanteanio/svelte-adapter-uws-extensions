@@ -9,7 +9,7 @@ import { createCursor, WsClosedError } from '../../src/redis/cursor.js';
 import { PREPARE_SNAPSHOT, REMOVE_SNAPSHOT_SCRIPT, SNAPSHOT_SCRIPT } from '../../src/redis/cursor/erase.js';
 import { createCircuitBreaker, CircuitBrokenError } from '../../src/shared/breaker.js';
 import { createMetrics } from '../../src/prometheus/index.js';
-import { setRuntimeEnv } from '../../src/shared/runtime.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 
 it('shares simultaneous snapshot reads for the same topic and refreshes the next read', async () => {
@@ -3102,5 +3102,112 @@ describe('redis cursor: after destroy()', () => {
 		watcher.destroy();
 		await attaching.catch(() => {});
 		expect(opened).toBe(0);
+	});
+});
+
+describe('redis cursor: wire cursor-snapshot rate limiting', () => {
+	let client;
+	let platform;
+	let cursors;
+	let mono;
+
+	beforeEach(() => {
+		mono = 10_000;
+		setRuntimeEnv({ clock: { monotonic: () => mono } });
+		client = mockRedisClient('cursor-snap-rl:');
+		platform = mockPlatform();
+		cursors = createCursor(client, { throttle: 0, topicThrottle: 0, snapshotIntervalMs: 0 });
+	});
+
+	afterEach(() => {
+		cursors.destroy();
+		resetRuntimeEnv();
+		vi.restoreAllMocks();
+	});
+
+	it('allows a 100-topic reconnect burst on one socket immediately', async () => {
+		const ws = mockWs({ id: 'viewer' });
+		const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+		for (let i = 0; i < 100; i++) {
+			cursors.hooks.message(ws, {
+				data: { type: 'cursor-snapshot', topic: `board-${i}` },
+				platform
+			});
+		}
+		await new Promise((r) => setTimeout(r, 30));
+		expect(hgetallSpy).toHaveBeenCalledTimes(100);
+		expect(platform.sent.filter((s) => s.event === 'time')).toHaveLength(100);
+	});
+
+	it('drops rapid repeated cursor-snapshot requests for the same (ws, topic) within cooldown without hitting Redis', async () => {
+		const ws = mockWs({ id: 'viewer' });
+		const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+
+		cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
+		for (let i = 0; i < 5; i++) {
+			mono += 20;
+			cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
+		}
+		await new Promise((r) => setTimeout(r, 20));
+		expect(hgetallSpy).toHaveBeenCalledTimes(1);
+
+		// After the 250ms per-(ws, topic) cooldown elapses, the next request passes.
+		mono += 250;
+		cursors.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas-1' }, platform });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(hgetallSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it('throttles distinct-topic floods beyond per-socket burst and recovers after refill', async () => {
+		const limited = createCursor(client, {
+			throttle: 0,
+			topicThrottle: 0,
+			snapshotIntervalMs: 0,
+			snapshotRateLimit: { cooldownMs: 250, burst: 5, refillPerSec: 10 }
+		});
+		try {
+			const ws = mockWs({ id: 'flooder' });
+			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+
+			for (let i = 0; i < 10; i++) {
+				limited.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: `c-${i}` }, platform });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			expect(hgetallSpy).toHaveBeenCalledTimes(5);
+
+			// Advance 200ms at 10 tokens/sec -> 2 tokens refilled.
+			mono += 200;
+			for (let i = 10; i < 14; i++) {
+				limited.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: `c-${i}` }, platform });
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			expect(hgetallSpy).toHaveBeenCalledTimes(7);
+		} finally {
+			limited.destroy();
+		}
+	});
+
+	it('validates snapshotRateLimit options and allows disabling with false', async () => {
+		expect(() => createCursor(client, { snapshotRateLimit: { burst: 0 } })).toThrow(/burst/);
+		expect(() => createCursor(client, { snapshotRateLimit: { cooldownMs: -1 } })).toThrow(/cooldownMs/);
+		expect(() => createCursor(client, { snapshotRateLimit: { refillPerSec: 0 } })).toThrow(/refillPerSec/);
+
+		const unlimited = createCursor(client, {
+			throttle: 0,
+			topicThrottle: 0,
+			snapshotIntervalMs: 0,
+			snapshotRateLimit: false
+		});
+		try {
+			const ws = mockWs({ id: 'viewer' });
+			const hgetallSpy = vi.spyOn(client.redis, 'hgetall');
+			unlimited.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas' }, platform });
+			await new Promise((r) => setTimeout(r, 10));
+			unlimited.hooks.message(ws, { data: { type: 'cursor-snapshot', topic: 'canvas' }, platform });
+			await new Promise((r) => setTimeout(r, 10));
+			expect(hgetallSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			unlimited.destroy();
+		}
 	});
 });

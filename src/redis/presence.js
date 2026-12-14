@@ -92,6 +92,7 @@ import { checkRedisPresenceLocalIndex } from '../shared/invariants.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { assertPositiveInteger, defineOptions, inMemoryOnlyOption, interval, option, timerCeiling, wholeExpiry } from '../shared/options.js';
+import { createSnapshotRateLimiter, SNAPSHOT_RATE_LIMIT_KEYS } from '../shared/snapshot-rate-limit.js';
 
 // trackedSubscribe returns one boolean for every refusal. Mirror the adapter's
 // cap to preserve the rate_limited reason and refuse a full socket before I/O.
@@ -203,12 +204,17 @@ const validateOptions = defineOptions({
 	// Sent to Redis in milliseconds (HPEXPIRE / PX).
 	ttlSeconds: wholeExpiry({ scale: 1000, unit: 'seconds' }),
 	selfPreservation: option.known,
+	snapshotRateLimit: option.known,
 	keyspaceNotifications: option.boolean,
 	maxEnvelopeBytes: option.known,
 	// 0 disables the auditor, as the adapter's own auditor interval does.
 	consistencyAuditIntervalMs: interval(),
 	breaker: option.collaborator,
 	metrics: option.collaborator
+}, {
+	nested: {
+		snapshotRateLimit: SNAPSHOT_RATE_LIMIT_KEYS
+	}
 });
 
 /**
@@ -228,10 +234,11 @@ export function createPresence(client, options = {}) {
 		emit, emitTo, instanceId, redis, keyspaceNotifications, maxEnvelopeBytes, ensureRedis74, b, mt,
 		mJoins, mJoinsAborted, mLeaves, mHeartbeats, mTotalOnline, mHeartbeatLatency,
 		mKeyspaceCleanups, mDiffFrames, mDiffCoalesced, mSelfPreserveActive, mSelfPreserveHeld,
-		mSelfPreserveActivations, selfPreservation, wsTopics, localCounts,
+		mSelfPreserveActivations, selfPreservation, snapshotRateLimit, wsTopics, localCounts,
 		localData, syncObservers, syncCounts, topicHashKey, userHashKey, pendingHashKey, leaseHashKey, eventChannel,
 		readRoster, hgetallInflight
 	} = ctx;
+	const allowSnapshot = createSnapshotRateLimiter(snapshotRateLimit);
 
 	let lastHeartbeatLatency = 0;
 	// Set while heartbeat publishes keep failing, so a failure streak is
@@ -2713,7 +2720,9 @@ export function createPresence(client, options = {}) {
 				// which fires on every reconnect; per-board presence does
 				// not have an equivalent auto-rejoin.
 				if (env && env.type === 'presence-snapshot' && typeof env.topic === 'string') {
-					tracker.sync(ws, env.topic, platform).catch(() => { /* surfaced via breaker */ });
+					if (allowSnapshot(ws, env.topic)) {
+						tracker.sync(ws, env.topic, platform).catch(() => { /* surfaced via breaker */ });
+					}
 					return true;
 				}
 				if (env && env.type === 'presence-update' && typeof env.topic === 'string' && env.fields && typeof env.fields === 'object') {

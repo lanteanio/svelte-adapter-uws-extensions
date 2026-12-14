@@ -78,8 +78,9 @@ export function createReplayReads({ redis, topics, epochCache, ttl, b, bufKey, s
 	// cross slots, which execMultiSlot handles). A topic with no generation to
 	// compare reads as -1, which no presented epoch matches.
 	async function currentEpochs(names) {
+		const commands = names.map((t) => epochCommand(t, false));
 		const res = await withBreaker(b, async () => {
-			const results = await execMultiSlot(redis, names.map((t) => epochCommand(t, false)));
+			const results = await execMultiSlot(redis, commands);
 			const error = firstCommandError(results);
 			if (error) throw error;
 			return results;

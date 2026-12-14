@@ -356,6 +356,7 @@ export function createReplay(client, options = {}) {
 			send('end', { reqId: reqId ?? undefined });
 			return;
 		}
+		clusterTag(topic, tagRequired);
 		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
 		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
@@ -524,7 +525,8 @@ export function createReplay(client, options = {}) {
 		},
 
 		async seq(topic) {
-			const val = await withBreaker(b, () => readStamped(topic, 'get', seqKey(topic)));
+			const sk = seqKey(topic);
+			const val = await withBreaker(b, () => readStamped(topic, 'get', sk));
 			return val ? parseInt(val, 10) : 0;
 		},
 
@@ -534,6 +536,7 @@ export function createReplay(client, options = {}) {
 			}
 			if (lastSeenSeq === 0) return { truncated: false, missingFrom: null };
 
+			clusterTag(topic, tagRequired);
 			const read = await withBreaker(b, () => readGeneration(topic, lastSeenSeq, null, false, false, true));
 			const first = decodeMembers(topic, read.raw);
 			return replayGap(lastSeenSeq, read.seq, read.floor, first[0]?.seq, read.raw.length > first.length);
@@ -552,11 +555,13 @@ export function createReplay(client, options = {}) {
 			// A cursor from another generation points into a sequence that no
 			// longer exists: null is the gap answer, checked in the same read.
 			if (epoch !== undefined && epoch !== null) {
+				clusterTag(topic, tagRequired);
 				const read = await withBreaker(b, () => readGeneration(topic, since, epoch, true));
 				if (read.stale) return null;
 				return safe ? decodeMembers(topic, read.raw) : [];
 			}
-			const raw = await withBreaker(b, () => readStamped(topic, 'zrangebyscore', bufKey(topic), since + 1, '+inf'));
+			const bk = bufKey(topic);
+			const raw = await withBreaker(b, () => readStamped(topic, 'zrangebyscore', bk, since + 1, '+inf'));
 			return decodeMembers(topic, raw);
 		},
 
@@ -565,6 +570,7 @@ export function createReplay(client, options = {}) {
 			// Every early answer is incomplete; with a generation the run is
 			// complete when the buffer holds every seq after the cursor.
 			const valid = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0;
+			clusterTag(topic, tagRequired);
 			const read = await withBreaker(b, () => readGeneration(topic, valid ? sinceSeq : Number.MAX_SAFE_INTEGER, epoch, true, true));
 			const answer = { events: [], seq: read.seq, epoch: read.epoch ?? 0, complete: false };
 			if (!valid || sinceSeq > read.seq || read.stale) return answer;

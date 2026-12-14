@@ -607,14 +607,20 @@ describe('redis replay', () => {
 			expect(await replay.gap('nonexistent', 5)).toEqual({ truncated: true, missingFrom: 6 });
 		});
 
-		it('returns not truncated when consumer is ahead of the buffer', async () => {
+		it('returns truncated when consumer is ahead of the buffer', async () => {
 			// Buffer seq counter is at 3, but consumer claims to have seen 10.
-			// Inconsistent state, but no truncation has occurred from the
-			// buffer's perspective, so report no gap.
+			// The store cannot verify continuity for a cursor ahead of its
+			// counter (e.g. counter regressed or restarted), so report a gap.
 			for (let i = 1; i <= 3; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			expect(await replay.gap('chat', 10)).toEqual({ truncated: false, missingFrom: null });
+			expect(await replay.gap('chat', 10)).toEqual({ truncated: true, missingFrom: 11 });
+		});
+
+		it('stays truncated when currentSeq moves from 0 to 1 behind sinceSeq', async () => {
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
+			await replay.publish(platform, 'chat', 'created', { id: 1 });
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
 		});
 
 		it('skips corrupt entries and reports truncated when first valid is past target', async () => {
@@ -908,22 +914,25 @@ describe('redis replay', () => {
 			expect(await replay.replay(subscribedWs('chat'), 'chat', 1.5, platform)).toBeUndefined();
 		});
 
-		it('replay() resolves undefined when sinceSeq exceeds the seq counter (unverifiable claim)', async () => {
+		it('replay() reports truncated and resolves undefined when sinceSeq exceeds a positive seq counter', async () => {
 			// The offset is client-controlled wire input: an inflated claim must
-			// never become a trusted watermark, or a frame published inside the
-			// resume window is silently skipped at the barrier flush. The buffer
-			// still holds valid entries here, so this also pins the counter read
-			// on the buffer-not-empty path (which truncation detection alone
-			// never needed).
+			// never become a trusted watermark, and against a positive counter
+			// it signals truncation so the client rehydrates.
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			await replay.publish(platform, 'chat', 'msg', { id: 2 });
 			platform.reset();
 			expect(await replay.replay(subscribedWs('chat'), 'chat', 999, platform)).toBeUndefined();
-			// The wire stays protocol-shaped: no frames, no truncated marker
-			// (nothing provably trimmed), and the end marker still arrives.
 			expect(platform.sent.filter((s) => s.event === 'msg')).toHaveLength(0);
-			expect(platform.sent.find((s) => s.event === 'truncated')).toBeUndefined();
-			expect(platform.sent.find((s) => s.event === 'end')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'truncated')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'end')?.data).toEqual({ reqId: undefined, truncated: true });
+		});
+
+		it('replay() reports truncated for sinceSeq: 5 against currentSeq: 1', async () => {
+			await replay.publish(platform, 'chat', 'msg', { id: 1 });
+			platform.reset();
+			expect(await replay.replay(subscribedWs('chat'), 'chat', 5, platform)).toBeUndefined();
+			expect(platform.sent.find((s) => s.event === 'truncated')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'end')?.data).toEqual({ reqId: undefined, truncated: true });
 		});
 
 		it('replay() resolves undefined for an inflated claim on a topic with no history', async () => {
@@ -1797,6 +1806,49 @@ describe('redis replay', () => {
 			await replay.replay(ws, 'chat', NaN, platform, 'r2');
 			const msgFrames = platform.sent.filter((s) => s.topic === '__replay:chat' && s.event === 'msg');
 			expect(msgFrames).toHaveLength(0);
+		});
+	});
+
+	describe('Redis Cluster hash-tag validation', () => {
+		it('rejects leading "}" and empty topics before tripping the circuit breaker', async () => {
+			const clusterClient = mockRedisClient('test:');
+			clusterClient.redis.nodes = () => [clusterClient.redis];
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const r = createReplay(clusterClient, { size: 5, breaker });
+			try {
+				for (const bad of ['}bad', '']) {
+					await expect(r.seq(bad)).rejects.toThrow(TypeError);
+					await expect(r.gap(bad, 1)).rejects.toThrow(TypeError);
+					await expect(r.since(bad, 0)).rejects.toThrow(TypeError);
+					await expect(r.since(bad, 0, 1)).rejects.toThrow(TypeError);
+					await expect(r.read(bad, 0)).rejects.toThrow(TypeError);
+					await expect(r.currentEpoch(bad)).rejects.toThrow(TypeError);
+					await expect(r.clearTopic(bad)).rejects.toThrow(TypeError);
+				}
+				await expect(r.replay(subscribedWs('}bad'), '}bad', 0, platform)).rejects.toThrow(TypeError);
+				const hook = r.resumeHook();
+				for (const bad of ['}bad', '']) {
+					await expect(hook(subscribedWs(bad), {
+						lastSeenSeqs: { [bad]: 1 },
+						lastSeenEpochs: { [bad]: 1 },
+						platform
+					})).rejects.toThrow(TypeError);
+				}
+				await expect(r.publish(platform, '}bad', 'ev', { n: 1 })).rejects.toThrow(TypeError);
+				expect(breaker.failures).toBe(0);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				breaker.destroy();
+			}
+		});
+
+		it('allows leading "}" topics on Cluster when the key prefix supplies an outer hash tag', async () => {
+			const taggedClient = mockRedisClient('{app}:');
+			taggedClient.redis.nodes = () => [taggedClient.redis];
+			const r = createReplay(taggedClient, { size: 5 });
+			await r.publish(platform, '}ok', 'ev', { n: 1 });
+			expect(await r.seq('}ok')).toBe(1);
+			expect((await r.since('}ok', 0)).length).toBe(1);
 		});
 	});
 });

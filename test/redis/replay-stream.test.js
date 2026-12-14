@@ -278,11 +278,17 @@ describe('redis replay (stream backend)', () => {
 			expect(await replay.gap('chat', 1)).toEqual({ truncated: true, missingFrom: 2 });
 		});
 
-		it('returns not truncated when consumer is ahead of the buffer', async () => {
+		it('returns truncated when consumer is ahead of the buffer', async () => {
 			for (let i = 1; i <= 3; i++) {
 				await replay.publish(platform, 'chat', 'created', { id: i });
 			}
-			expect(await replay.gap('chat', 10)).toEqual({ truncated: false, missingFrom: null });
+			expect(await replay.gap('chat', 10)).toEqual({ truncated: true, missingFrom: 11 });
+		});
+
+		it('stays truncated when currentSeq moves from 0 to 1 behind sinceSeq', async () => {
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
+			await replay.publish(platform, 'chat', 'created', { id: 1 });
+			expect(await replay.gap('chat', 5)).toEqual({ truncated: true, missingFrom: 6 });
 		});
 
 		it('reports a gap when the entry at the next seq is corrupt (decodes it, not just id-matches)', async () => {
@@ -1157,18 +1163,19 @@ describe('redis replay (stream backend)', () => {
 			expect(await replay.replay(subscribedWs('chat'), 'chat', 0, platform)).toBeUndefined();
 		});
 
-		it('replay() resolves undefined when sinceSeq exceeds the seq counter (unverifiable claim)', async () => {
-			// An inflated client offset must never become a trusted watermark, or
-			// a frame published inside the resume window is silently skipped at
-			// the barrier flush.
+		it('replay() reports truncated and resolves undefined when sinceSeq exceeds a positive seq counter', async () => {
+			// An inflated client offset must never become a trusted watermark, and
+			// against a positive counter it signals truncation so the client
+			// rehydrates. A topic with no history stays plain-end.
 			await replay.publish(platform, 'chat', 'msg', { id: 1 });
 			platform.reset();
 			expect(await replay.replay(subscribedWs('chat'), 'chat', 999, platform)).toBeUndefined();
-			// No truncated marker (nothing provably trimmed); the end marker
-			// still arrives. A topic with no history is equally unverifiable.
+			expect(platform.sent.find((s) => s.event === 'truncated')).toBeDefined();
+			expect(platform.sent.find((s) => s.event === 'end')?.data).toEqual({ reqId: undefined, truncated: true });
+			platform.reset();
+			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'truncated')).toBeUndefined();
 			expect(platform.sent.find((s) => s.event === 'end')).toBeDefined();
-			expect(await replay.replay(subscribedWs('ghost'), 'ghost', 5, platform)).toBeUndefined();
 		});
 
 		it('resumeHook omits a liar-offset topic but still reports the others', async () => {
@@ -1355,6 +1362,49 @@ describe('redis replay (stream backend)', () => {
 			const key = client.key('replay:streambuf:{chat}');
 			await client.redis.xadd(key, '1-0', 'v', '1', 'data', '{"n":1}'); // no event
 			expect(await r.since('chat', 0)).toEqual([]);
+		});
+	});
+
+	describe('Redis Cluster hash-tag validation', () => {
+		it('rejects leading "}" and empty topics before tripping the circuit breaker', async () => {
+			const clusterClient = mockRedisClient('test:');
+			clusterClient.redis.nodes = () => [clusterClient.redis];
+			const breaker = createCircuitBreaker({ failureThreshold: 1 });
+			const r = createReplay(clusterClient, { storage: 'stream', size: 5, breaker });
+			try {
+				for (const bad of ['}bad', '']) {
+					await expect(r.seq(bad)).rejects.toThrow(TypeError);
+					await expect(r.gap(bad, 1)).rejects.toThrow(TypeError);
+					await expect(r.since(bad, 0)).rejects.toThrow(TypeError);
+					await expect(r.since(bad, 0, 1)).rejects.toThrow(TypeError);
+					await expect(r.read(bad, 0)).rejects.toThrow(TypeError);
+					await expect(r.currentEpoch(bad)).rejects.toThrow(TypeError);
+					await expect(r.clearTopic(bad)).rejects.toThrow(TypeError);
+				}
+				await expect(r.replay(subscribedWs('}bad'), '}bad', 0, platform)).rejects.toThrow(TypeError);
+				const hook = r.resumeHook();
+				for (const bad of ['}bad', '']) {
+					await expect(hook(subscribedWs(bad), {
+						lastSeenSeqs: { [bad]: 1 },
+						lastSeenEpochs: { [bad]: 1 },
+						platform
+					})).rejects.toThrow(TypeError);
+				}
+				await expect(r.publish(platform, '}bad', 'ev', { n: 1 })).rejects.toThrow(TypeError);
+				expect(breaker.failures).toBe(0);
+				expect(breaker.state).toBe('healthy');
+			} finally {
+				breaker.destroy();
+			}
+		});
+
+		it('allows leading "}" topics on Cluster when the key prefix supplies an outer hash tag', async () => {
+			const taggedClient = mockRedisClient('{app}:');
+			taggedClient.redis.nodes = () => [taggedClient.redis];
+			const r = createReplay(taggedClient, { storage: 'stream', size: 5 });
+			await r.publish(platform, '}ok', 'ev', { n: 1 });
+			expect(await r.seq('}ok')).toBe(1);
+			expect((await r.since('}ok', 0)).length).toBe(1);
 		});
 	});
 });

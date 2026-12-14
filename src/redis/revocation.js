@@ -179,7 +179,7 @@ export function createRevocation(client, options) {
 			const count = row.registries.get(registry);
 			if (count > 1) row.registries.set(registry, count - 1);
 			else row.registries.delete(registry);
-			if (!destroyed && releaseHeld && holdsOnClose(ctx)) {
+			if (!stopped && !destroyed && releaseHeld && holdsOnClose(ctx)) {
 				if (row.timer) clearTimer(row.timer);
 				row.timer = setTimer(() => {
 					row.timer = null;
@@ -357,22 +357,34 @@ export function createRevocation(client, options) {
 			clearTimer(timer);
 			client.redis.removeListener?.('close', offline);
 			client.redis.removeListener?.('reconnecting', offline);
-			await flight?.catch(() => {});
-			revokeTracked();
-			// A synchronous close may have removed the last row before its
-			// hold was released. Preserve the cursor if shutdown cannot finish.
-			for (const [sequence, { id, reason, raw }] of retries) {
-				applyDelivery(id, reason, raw);
-				retries.delete(sequence);
+			function clearRowTimers() {
+				for (const row of rows.values()) {
+					if (row.timer) {
+						clearTimer(row.timer);
+						row.timer = null;
+					}
+				}
 			}
-			if (attemptedRegistration) {
-				try { await command('retire'); } catch (error) { if (error.code !== 'worker_replaced') throw error; }
+			try {
+				await flight?.catch(() => {});
+				revokeTracked();
+				// A synchronous close may have removed the last row before its
+				// hold was released. Preserve the cursor if shutdown cannot finish.
+				for (const [sequence, { id, reason, raw }] of retries) {
+					applyDelivery(id, reason, raw);
+					retries.delete(sequence);
+				}
+				if (attemptedRegistration) {
+					try { await command('retire'); } catch (error) { if (error.code !== 'worker_replaced') throw error; }
+				}
+				clearRowTimers();
+				rows.clear();
+				currentRegistry = undefined;
+				recent.clear();
+				destroyed = true;
+			} finally {
+				clearRowTimers();
 			}
-			for (const row of rows.values()) if (row.timer) clearTimer(row.timer);
-			rows.clear();
-			currentRegistry = undefined;
-			recent.clear();
-			destroyed = true;
 		}
 	};
 }

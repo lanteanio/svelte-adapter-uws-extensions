@@ -15,6 +15,7 @@
  */
 
 import { randomBytes } from '../../shared/runtime.js';
+import { resolveSnapshotRateLimit } from '../../shared/snapshot-rate-limit.js';
 import { isSensitiveFieldName, isStructurallyUnsafeFieldName } from '../../shared/sensitive-names.js';
 import { hashFieldTTLSupport } from '../../shared/redis-version.js';
 import { adapterModule } from '../../shared/adapter.js';
@@ -190,6 +191,8 @@ export function createPresenceState(client, options = {}) {
 		selfPreservation = { threshold, minPopulation, holdMaxMs, onChange: spOpt.onChange ?? null };
 	}
 
+	const snapshotRateLimit = resolveSnapshotRateLimit('redis presence', options.snapshotRateLimit);
+
 	const instanceId = randomBytes(8).toString('hex');
 	const redis = client.redis;
 
@@ -351,6 +354,7 @@ export function createPresenceState(client, options = {}) {
 		mSelfPreserveHeld,
 		mSelfPreserveActivations,
 		selfPreservation,
+		snapshotRateLimit,
 		wsTopics,
 		localCounts,
 		localData,

@@ -89,6 +89,7 @@ export function decodeStreamFields(fields, seq, topic) {
  */
 export function replayHasHole(entries, sinceSeq, currentSeq) {
 	if (currentSeq === 0) return false;
+	if (sinceSeq > currentSeq) return true;
 	let expected = sinceSeq + 1;
 	for (let i = 0; i < entries.length; i++) {
 		const seq = entries[i].seq;
@@ -105,6 +106,6 @@ export function replayGap(since, current, floor, next, corrupt = false) {
 	const target = since + 1;
 	const truncated = corrupt || (floor !== null
 		? since < floor || since > current
-		: next == null ? current > since || current === 0 : next !== target);
+		: since > current || (next == null ? current > since || current === 0 : next !== target));
 	return { truncated, missingFrom: truncated ? target : null };
 }
