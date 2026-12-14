@@ -31,7 +31,7 @@
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
-import { randomUuid } from '../shared/runtime.js';
+import { randomUuid, setTimer, clearTimer } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
@@ -126,6 +126,37 @@ export function createIdempotencyStore(client, options = {}) {
 	const mCommits = m?.counter('idempotency_commits_total', 'Results committed');
 	const mAborts = m?.counter('idempotency_aborts_total', 'Slots aborted');
 
+	// In-flight dedup strictly for ttlSec === 0 owners so concurrent callers
+	// receive the committed result without persisting any post-commit cache.
+	/** @type {Map<string, { key: string, userId: string | null, tenantId: string | null, promise: Promise<{ committed: true, value: unknown } | { committed: false }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false }) => void, timer: any, settled: boolean }>} */
+	const inFlightZeroTtl = new Map();
+
+	function settleZeroTtl(entry, outcome) {
+		if (!entry || entry.settled) return;
+		entry.settled = true;
+		if (entry.timer !== null) {
+			clearTimer(entry.timer);
+			entry.timer = null;
+		}
+		if (inFlightZeroTtl.get(entry.key) === entry) {
+			inFlightZeroTtl.delete(entry.key);
+		}
+		entry.resolve(outcome);
+	}
+
+	function registerZeroTtl(key, userId, tenantId) {
+		const previous = inFlightZeroTtl.get(key);
+		if (previous) settleZeroTtl(previous, { committed: false });
+		let resolve;
+		const promise = new Promise((r) => { resolve = r; });
+		const entry = { key, userId, tenantId, promise, resolve, timer: null, settled: false };
+		const delayMs = Math.min(0x7fffffff, acquireTtl * 1000);
+		entry.timer = setTimer(() => settleZeroTtl(entry, { committed: false }), delayMs);
+		entry.timer?.unref?.();
+		inFlightZeroTtl.set(key, entry);
+		return entry;
+	}
+
 	const schema = createStoreSchema(client, 'idempotency', table, autoMigrate);
 	const ensureTable = schema.ensure;
 
@@ -160,15 +191,27 @@ export function createIdempotencyStore(client, options = {}) {
 		}
 	});
 
-	function commitFor(idempotencyKey, ownerToken, resultTtl) {
+	function commitFor(idempotencyKey, ownerToken, resultTtl, inFlightEntry) {
 		return async function commit(result) {
 			if (resultTtl === 0) {
-				const res = await withBreaker(b, () => client.query({
-					name: 'idem_discard_' + table,
-					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
-					values: [idempotencyKey, ownerToken]
-				}));
-				if (!res || res.rowCount === 0) throw new IdempotencyLeaseLostError(idempotencyKey);
+				let res;
+				try {
+					res = await withBreaker(b, () => client.query({
+						name: 'idem_discard_' + table,
+						text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
+						values: [idempotencyKey, ownerToken]
+					}));
+				} catch (error) {
+					settleZeroTtl(inFlightEntry, { committed: false });
+					throw error;
+				}
+				if (!res || res.rowCount === 0) {
+					settleZeroTtl(inFlightEntry, { committed: false });
+					throw new IdempotencyLeaseLostError(idempotencyKey);
+				}
+				// Box in `{ committed, value }` so a committed thenable is
+				// never assimilated by JS Promise resolution.
+				settleZeroTtl(inFlightEntry, { committed: true, value: result === undefined ? null : result });
 				mCommits?.inc();
 				return;
 			}
@@ -202,22 +245,26 @@ export function createIdempotencyStore(client, options = {}) {
 		};
 	}
 
-	function abortFor(idempotencyKey, ownerToken) {
+	function abortFor(idempotencyKey, ownerToken, inFlightEntry) {
 		return async function abort() {
 			// Token- and status-guarded DELETE: release the row only if this
 			// owner still holds it in the pending state. A token mismatch (a
 			// successor re-acquired) or an already-committed row matches zero
 			// rows and is a silent no-op.
-			await withBreaker(b, () => client.query({
-				name: 'idem_abort_' + table,
-				text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
-				values: [idempotencyKey, ownerToken]
-			}));
-			mAborts?.inc();
+			try {
+				await withBreaker(b, () => client.query({
+					name: 'idem_abort_' + table,
+					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
+					values: [idempotencyKey, ownerToken]
+				}));
+				mAborts?.inc();
+			} finally {
+				settleZeroTtl(inFlightEntry, { committed: false });
+			}
 		};
 	}
 
-	async function attemptAcquire(idempotencyKey, userId, tenantId) {
+	async function attemptAcquire(idempotencyKey, userId, tenantId, resultTtl) {
 		// Insert a fresh pending row, OR take over an existing row whose
 		// expires_at has passed (crashed owner / expired cached result).
 		// `xmax = 0` distinguishes a fresh insert from a takeover but we
@@ -244,7 +291,8 @@ export function createIdempotencyStore(client, options = {}) {
 		});
 
 		if (ins.rowCount > 0) {
-			return { acquired: true, ownerToken: ins.rows[0].owner_token };
+			const inFlightEntry = resultTtl === 0 ? registerZeroTtl(idempotencyKey, userId, tenantId) : null;
+			return { acquired: true, ownerToken: ins.rows[0].owner_token, inFlightEntry };
 		}
 
 		const sel = await client.query({
@@ -272,14 +320,16 @@ export function createIdempotencyStore(client, options = {}) {
 				throw new Error(`postgres idempotency: ttlSec must be a non-negative integer at most ${MAX_TTL_SECONDS}`);
 			}
 			// The caller's user and tenant identify the row for erasure.
+			// Coerce non-null tenant values to string to match purgeUser() and
+			// the Redis backend so non-string tenants never miss erasure.
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
-			const tenantId = meta && typeof meta.tenant === 'string' ? meta.tenant : null;
+			const tenantId = meta && meta.tenant != null ? String(meta.tenant) : null;
 
 			const outcome = await withBreaker(b, async () => {
 				await ensureTable();
 				// Retry once if a row was deleted between the conflict and the read.
-				return await attemptAcquire(idempotencyKey, userId, tenantId)
-					?? await attemptAcquire(idempotencyKey, userId, tenantId)
+				return await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
+					?? await attemptAcquire(idempotencyKey, userId, tenantId, resultTtl)
 					?? { acquired: false, pending: true };
 			});
 
@@ -287,11 +337,19 @@ export function createIdempotencyStore(client, options = {}) {
 				mAcquired?.inc();
 				return {
 					acquired: true,
-					commit: commitFor(idempotencyKey, outcome.ownerToken, resultTtl),
-					abort: abortFor(idempotencyKey, outcome.ownerToken)
+					commit: commitFor(idempotencyKey, outcome.ownerToken, resultTtl, outcome.inFlightEntry),
+					abort: abortFor(idempotencyKey, outcome.ownerToken, outcome.inFlightEntry)
 				};
 			}
 			if (outcome.pending) {
+				const active = inFlightZeroTtl.get(idempotencyKey);
+				if (active) {
+					const settled = await active.promise;
+					if (settled.committed) {
+						mHits?.inc();
+						return { acquired: false, result: settled.value };
+					}
+				}
 				mPending?.inc();
 				return { acquired: false, pending: true };
 			}
@@ -301,6 +359,7 @@ export function createIdempotencyStore(client, options = {}) {
 
 		async purge(idempotencyKey) {
 			validateKey(idempotencyKey);
+			settleZeroTtl(inFlightZeroTtl.get(idempotencyKey), { committed: false });
 			await withBreaker(b, async () => {
 				await ensureTable();
 				return client.query({
@@ -322,18 +381,27 @@ export function createIdempotencyStore(client, options = {}) {
 		 */
 		async purgeUser(tenantId, userId) {
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
+			const normalizedTenant = tenantId != null ? String(tenantId) : null;
+			for (const entry of [...inFlightZeroTtl.values()]) {
+				if (entry.userId === userId && entry.tenantId === normalizedTenant) {
+					settleZeroTtl(entry, { committed: false });
+				}
+			}
 			return withBreaker(b, async () => {
 				await ensureTable();
 				const res = await client.query({
 					name: 'idem_purge_user_' + table,
 					text: `DELETE FROM ${table} WHERE user_id = $2 AND tenant_id IS NOT DISTINCT FROM $1`,
-					values: [tenantId ?? null, userId]
+					values: [normalizedTenant, userId]
 				});
 				return res.rowCount || 0;
 			});
 		},
 
 		async clear() {
+			for (const entry of [...inFlightZeroTtl.values()]) {
+				settleZeroTtl(entry, { committed: false });
+			}
 			await withBreaker(b, async () => {
 				await ensureTable();
 				return client.query(`DELETE FROM ${table}`);
@@ -346,6 +414,9 @@ export function createIdempotencyStore(client, options = {}) {
 		sweepFailures: () => sweepFailureSnapshot(failedSweeps),
 
 		destroy() {
+			for (const entry of [...inFlightZeroTtl.values()]) {
+				settleZeroTtl(entry, { committed: false });
+			}
 			cleanup.stop();
 		}
 	};

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { createTaskRunner, TaskInFlightError, UnknownTaskError } from '../../src/postgres/tasks.js';
@@ -55,6 +56,10 @@ describe('postgres tasks', () => {
 
 		it('throws on non-positive recoveryBatchSize', () => {
 			expect(() => createTaskRunner(client, { recoveryBatchSize: 0, recoveryInterval: 0, cleanupInterval: 0 })).toThrow('recoveryBatchSize');
+		});
+
+		it('rejects non-function mapTask', () => {
+			expect(() => createTaskRunner(client, { mapTask: 'fixed', recoveryInterval: 0, cleanupInterval: 0 })).toThrow(/mapTask/);
 		});
 	});
 
@@ -1101,6 +1106,225 @@ describe('postgres tasks recovery', () => {
 			expect(seen).toEqual({ traceparent: TRACE_A, tracestate: 'vendor=value' });
 		} finally {
 			runner.destroy();
+		}
+	});
+
+	it('clears ambient trace context during sweeps and propagates carried traceContext via defaultTracePlatform', async () => {
+		const ticks = new Map();
+		setRuntimeEnv({ timers: {
+			setInterval: (cb, ms) => { ticks.set(ms, cb); return { unref() {} }; },
+			clearInterval: () => {}
+		} });
+		const client = mockPgClient();
+		const als = new AsyncLocalStorage();
+		const runs = [];
+		const withContextCalls = [];
+		const platform = {
+			trace: {
+				enabled: true,
+				current: () => als.getStore() ?? null,
+				withContext: (ctx, fn) => {
+					withContextCalls.push(ctx);
+					return als.run(ctx, fn);
+				},
+				run: (name, meta, fn) => {
+					runs.push({ name, kind: meta.kind, parent: meta.parent, ambientBefore: als.getStore() ?? null });
+					const active = meta.parent ? { traceparent: meta.parent.traceparent, tracestate: meta.parent.tracestate } : null;
+					return als.run(active, fn);
+				}
+			}
+		};
+		const runner = createTaskRunner(client, {
+			platform,
+			dispatchInterval: 1000,
+			recoveryInterval: 2000,
+			cleanupInterval: 0
+		});
+		const seen = [];
+		runner.register('worker', async ({ input, traceContext }) => {
+			seen.push({ input, traceContext, store: als.getStore() ?? null });
+			return 'ok';
+		});
+		try {
+			const pendingTracedId = await runner.enqueue('worker', {
+				input: 'dispatched-traced',
+				traceContext: { traceparent: TRACE_A, tracestate: 'k=dispatch' }
+			});
+			const pendingUntracedId = await runner.enqueue('worker', {
+				input: 'dispatched-untraced',
+				traceContext: null
+			});
+			client._getTaskRows().set('stuck-traced-platform', {
+				id: 'stuck-traced-platform',
+				name: 'worker',
+				input: 'recovered',
+				idempotency_key: null,
+				status: 'running',
+				result: null,
+				error: null,
+				fence: 'old-fence',
+				fence_expires_at: Date.now() - 10000,
+				attempts: 1,
+				created_at: Date.now() - 60000,
+				updated_at: Date.now() - 60000,
+				traceparent: TRACE_A,
+				tracestate: 'k=recovery'
+			});
+
+			runs.length = 0;
+			withContextCalls.length = 0;
+			await als.run({ traceparent: TRACE_B }, () => ticks.get(1000)());
+			await vi.waitFor(() => {
+				expect(client._getTaskRows().get(pendingTracedId).status).toBe('committed');
+				expect(client._getTaskRows().get(pendingUntracedId).status).toBe('committed');
+			});
+
+			await als.run({ traceparent: TRACE_B }, () => ticks.get(2000)());
+			await vi.waitFor(() => expect(client._getTaskRows().get('stuck-traced-platform').status).toBe('committed'));
+
+			// Both sweeps cleared ambient TRACE_B before querying Postgres and running tasks.
+			expect(withContextCalls).toContain(null);
+			expect(runs).toEqual([
+				{
+					name: 'postgres.tasks.execute',
+					kind: 'consumer',
+					parent: { traceparent: TRACE_A, tracestate: 'k=dispatch' },
+					ambientBefore: null
+				},
+				{
+					name: 'postgres.tasks.execute',
+					kind: 'consumer',
+					parent: null,
+					ambientBefore: null
+				},
+				{
+					name: 'postgres.tasks.execute',
+					kind: 'consumer',
+					parent: { traceparent: TRACE_A, tracestate: 'k=recovery' },
+					ambientBefore: null
+				}
+			]);
+			expect(seen).toEqual([
+				{ input: 'dispatched-traced', traceContext: { traceparent: TRACE_A, tracestate: 'k=dispatch' }, store: { traceparent: TRACE_A, tracestate: 'k=dispatch' } },
+				{ input: 'dispatched-untraced', traceContext: null, store: null },
+				{ input: 'recovered', traceContext: { traceparent: TRACE_A, tracestate: 'k=recovery' }, store: { traceparent: TRACE_A, tracestate: 'k=recovery' } }
+			]);
+		} finally {
+			runner.destroy();
+		}
+	});
+});
+
+describe('postgres tasks mapTask metrics and error sanitization', () => {
+	it('maps task metric labels via opt-in mapTask and preserves identity by default', async () => {
+		const { createMetrics } = await import('../../src/prometheus/index.js');
+		const client = mockPgClient();
+		const defaultMetrics = createMetrics();
+		const defaultRunner = createTaskRunner(client, {
+			metrics: defaultMetrics,
+			recoveryInterval: 0,
+			dispatchInterval: 0,
+			cleanupInterval: 0
+		});
+		try {
+			await defaultRunner.enqueue('producer-only', { input: { a: 1 } });
+			expect(defaultMetrics.serialize()).toMatch(/tasks_enqueued_total\{name="producer-only"\} 1/);
+		} finally {
+			defaultRunner.destroy();
+		}
+
+		const mappedMetrics = createMetrics();
+		const mappedRunner = createTaskRunner(client, {
+			metrics: mappedMetrics,
+			recoveryInterval: 0,
+			dispatchInterval: 0,
+			cleanupInterval: 0,
+			mapTask: (name) => {
+				if (name === 'throw-mapper') throw new Error('bad mapper');
+				if (name === 'empty-mapper') return '';
+				return name.startsWith('dyn_') ? 'dyn' : name;
+			}
+		});
+		try {
+			mappedRunner.register('dyn_alpha', async () => 'ok');
+			mappedRunner.register('throw-mapper', async () => 'ok');
+			mappedRunner.register('empty-mapper', async () => 'ok');
+
+			await mappedRunner.run('dyn_alpha');
+			await mappedRunner.enqueue('dyn_unregistered');
+			await mappedRunner.run('throw-mapper');
+			await mappedRunner.run('empty-mapper');
+
+			const out = mappedMetrics.serialize();
+			expect(out).toMatch(/tasks_started_total\{name="dyn"\} 1/);
+			expect(out).toMatch(/tasks_committed_total\{name="dyn"\} 1/);
+			expect(out).toMatch(/tasks_enqueued_total\{name="dyn"\} 1/);
+			expect(out).toMatch(/tasks_started_total\{name="other"\} 2/);
+			expect(out).toMatch(/tasks_committed_total\{name="other"\} 2/);
+			expect(out).not.toContain('dyn_alpha');
+			expect(out).not.toContain('dyn_unregistered');
+		} finally {
+			mappedRunner.destroy();
+		}
+	});
+
+	it('sanitizes credentials and bounds persisted task error fields while preserving includeStack and serializeErrorCause', async () => {
+		const client = mockPgClient();
+		const r = createTaskRunner(client, {
+			recoveryInterval: 0,
+			dispatchInterval: 0,
+			cleanupInterval: 0,
+			includeStack: true,
+			serializeErrorCause: true
+		});
+		const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturetoken123456';
+		try {
+			r.register('leaky', async () => {
+				const cause = new Error('upstream postgres://svc:supersecret@db.internal:5432/app Authorization: Bearer tok_secret_999');
+				cause.stack = 'Error: Bearer tok_stack_secret\n    at inner (app.js:1:1)';
+				const err = new Error('failed redis://user:pw123@cache.internal:6379 token=' + jwt, { cause });
+				err.stack = 'Error: ' + err.message + '\n    at outer (app.js:2:2)';
+				throw err;
+			});
+			r.register('oversized', async () => {
+				const err = new Error('m'.repeat(5000));
+				err.name = 'N'.repeat(500);
+				err.code = 'C'.repeat(500);
+				err.stack = 'S'.repeat(20000);
+				// Cyclic cause chain must terminate cleanly without blowing stack.
+				err.cause = err;
+				throw err;
+			});
+
+			await r.run('leaky').catch(() => {});
+			await r.run('oversized').catch(() => {});
+
+			const [leakyRow] = await r.list({ name: 'leaky', includeStack: true });
+			const serialized = JSON.stringify(leakyRow.error);
+			expect(serialized).not.toContain('pw123');
+			expect(serialized).not.toContain('supersecret');
+			expect(serialized).not.toContain('tok_secret_999');
+			expect(serialized).not.toContain('tok_stack_secret');
+			expect(serialized).not.toContain('signaturetoken123456');
+			expect(leakyRow.error.message).toContain('redis://user:***@cache.internal:6379');
+			expect(leakyRow.error.message).toContain('token=***');
+			expect(leakyRow.error.cause.message).toContain('postgres://svc:***@db.internal:5432/app');
+			expect(leakyRow.error.cause.message).toContain('Authorization: Bearer ***');
+
+			// Default list() view still hides stack and cause.
+			const [leakySummary] = await r.list({ name: 'leaky' });
+			expect('stack' in leakySummary.error).toBe(false);
+			expect('cause' in leakySummary.error).toBe(false);
+			expect(leakySummary.error.message).not.toContain('pw123');
+
+			const [oversizedRow] = await r.list({ name: 'oversized', includeStack: true });
+			expect(oversizedRow.error.name.length).toBeLessThanOrEqual(256);
+			expect(oversizedRow.error.message.length).toBeLessThanOrEqual(2048);
+			expect(oversizedRow.error.code.length).toBeLessThanOrEqual(256);
+			expect(oversizedRow.error.stack.length).toBeLessThanOrEqual(8192);
+			expect(oversizedRow.error.cause).toBeDefined();
+		} finally {
+			r.destroy();
 		}
 	});
 });

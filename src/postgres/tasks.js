@@ -83,8 +83,10 @@ import {
 	carriedTraceContext,
 	explicitTraceContext,
 	liveTraceContext,
-	runTraceOperation
+	runTraceOperation,
+	withTraceContext
 } from '../shared/trace-context.js';
+import { singleLabel, safeLabelMapper } from '../shared/metric-labels.js';
 import { defineOptions, describeValue, option, timerCeiling } from '../shared/options.js';
 import { createBackgroundMetrics } from '../shared/background-metrics.js';
 import { samplePgBackgroundQueue } from '../shared/background-queue.js';
@@ -137,6 +139,7 @@ class AbandonedTaskAttempt {
  * @property {(input: unknown, name: string) => { tenantId: string | null, userId: string } | null | undefined} [forgetIdentity] - Tenant-qualified right-to-erasure extractor; configuring both `forgetUserId` and `forgetIdentity` throws.
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker] - Optional circuit breaker.
  * @property {any} [metrics] - Optional Prometheus metrics registry.
+ * @property {(name: string) => string} [mapTask] - Optional Prometheus label mapper for task names; defaults to identity.
  * @property {object} [platform] - Default structural Platform trace surface for background dispatch and recovery.
  */
 
@@ -295,6 +298,7 @@ const validateOptions = defineOptions({
 	forgetUserId: option.known,
 	forgetIdentity: option.known,
 	onStateChange: option.known,
+	mapTask: option.function,
 	platform: option.collaborator,
 	breaker: option.collaborator,
 	metrics: option.collaborator
@@ -487,8 +491,12 @@ export function createTaskRunner(client, options = {}) {
 
 	/** @type {Map<string, TaskRegistration>} */
 	const handlers = new Map();
+	const mapTask = safeLabelMapper(options.mapTask);
+	const taskLabelCache = m && singleLabel('name');
 	function taskLabels(name) {
-		return handlers.get(name)?.labels ?? { name };
+		const reg = handlers.get(name);
+		if (reg?.labels) return reg.labels;
+		return taskLabelCache ? taskLabelCache(mapTask(name)) : { name: mapTask(name) };
 	}
 	let recoveryTimer = null;
 	let dispatchTimer = null;
@@ -1084,7 +1092,7 @@ export function createTaskRunner(client, options = {}) {
 	}
 	function claimSweep(sweep, method, limit) {
 		let running = false;
-		return async () => {
+		return () => withTraceContext(defaultTracePlatform, null, async () => {
 			if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
 			running = true;
 			trackWork(sweep);
@@ -1100,7 +1108,7 @@ export function createTaskRunner(client, options = {}) {
 				running = false;
 				settleWork(sweep);
 			}
-		};
+		});
 	}
 
 	// Cleanup passes are single-flight. Keep their admission through checkout,
@@ -1252,7 +1260,7 @@ export function createTaskRunner(client, options = {}) {
 				executor = (ctx) => handler(ctx);
 			}
 
-			handlers.set(name, { executor, retry, pool, labels: m && Object.freeze({ name }) });
+			handlers.set(name, { executor, retry, pool, labels: taskLabelCache ? taskLabelCache(mapTask(name)) : null });
 		},
 
 		async run(name, runOptions = {}) {

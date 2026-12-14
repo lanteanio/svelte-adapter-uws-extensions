@@ -13,7 +13,8 @@ export interface JobQueueOptions {
 	autoMigrate?: boolean;
 	/**
 	 * Default ms a claim is held before another worker can re-claim
-	 * the job. Per-call override via `claim(queue, { visibilityTimeoutMs })`.
+	 * the job (positive number at most 315360000000). Per-call override via
+	 * `claim(queue, { visibilityTimeoutMs })`.
 	 * @default 30000
 	 */
 	visibilityTimeout?: number;
@@ -21,6 +22,12 @@ export interface JobQueueOptions {
 	maxPayloadBytes?: number;
 	/** Maximum claims per newly enqueued row. Exhausted rows stay in PostgreSQL. @default 10 */
 	maxAttempts?: number;
+	/**
+	 * Map queue names to bounded Prometheus label values for `jobs_*_total{queue}`.
+	 * Defaults to the raw queue name (identity) so static queues keep their exact labels.
+	 * Throwing or non-string/empty returns fall back to `'other'`.
+	 */
+	mapQueue?: (queue: string) => string;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
 	/** Circuit breaker instance. */
@@ -61,7 +68,7 @@ export interface ClaimOptions {
 	 * @default 1
 	 */
 	batchSize?: number;
-	/** Override the default visibility timeout (ms). */
+	/** Override the default visibility timeout (positive number in ms, at most 315360000000). */
 	visibilityTimeoutMs?: number;
 }
 
@@ -131,7 +138,7 @@ export interface JobQueue extends PostgresStoreReadiness {
 	 */
 	extend(claimOrClaims: JobClaim | JobClaim[], additionalMs: number): Promise<number>;
 
-	/** Count of pending (unclaimed) jobs in `queue`, or across all queues if omitted. */
+	/** Count of claimable (unclaimed or visibility-expired, non-exhausted) jobs in `queue`, or across all queues if omitted. */
 	pending(queue?: string): Promise<number>;
 
 	/** Delete all jobs in `queue`, or across all queues if omitted. */

@@ -412,6 +412,81 @@ describe('postgres idempotency', () => {
 		});
 	});
 
+	describe('ttlSec = 0 concurrent in-flight dedup', () => {
+		it('deduplicates concurrent in-flight callers without caching sequential calls', async () => {
+			let executions = 0;
+			let release;
+			const gate = new Promise((resolve) => { release = resolve; });
+
+			async function runOnce() {
+				const slot = await store.acquire('zero-ttl:concurrent', 0);
+				if (!slot.acquired) return slot;
+				executions++;
+				await gate;
+				const value = { run: executions, ok: true };
+				await slot.commit(value);
+				return { acquired: true, result: value };
+			}
+
+			const first = runOnce();
+			const second = runOnce();
+			const third = runOnce();
+
+			release();
+			const [r1, r2, r3] = await Promise.all([first, second, third]);
+			expect(executions).toBe(1);
+			expect(r1).toEqual({ acquired: true, result: { run: 1, ok: true } });
+			expect(r2).toEqual({ acquired: false, result: { run: 1, ok: true } });
+			expect(r3).toEqual({ acquired: false, result: { run: 1, ok: true } });
+
+			// Sequential call after commit must NOT see a cached result.
+			const seq = await store.acquire('zero-ttl:concurrent', 0);
+			expect(seq.acquired).toBe(true);
+			await seq.commit({ run: 2 });
+			expect(client._getIdemRows().has('zero-ttl:concurrent')).toBe(false);
+		});
+
+		it('boxes committed thenables so Promise resolution does not assimilate them', async () => {
+			let thenCalls = 0;
+			const thenable = {
+				marker: 'exact-object',
+				then(resolve) {
+					thenCalls++;
+					resolve('assimilated');
+				}
+			};
+
+			const first = await store.acquire('zero-ttl:thenable', 0);
+			expect(first.acquired).toBe(true);
+			const waiter = store.acquire('zero-ttl:thenable', 0);
+			await first.commit(thenable);
+
+			const second = await waiter;
+			expect(second.acquired).toBe(false);
+			expect(second.result).toBe(thenable);
+			expect(thenCalls).toBe(0);
+		});
+
+		it('resolves concurrent waiters as pending on abort, purgeUser, or destroy', async () => {
+			const first = await store.acquire('zero-ttl:abort', 0);
+			const waiter = store.acquire('zero-ttl:abort', 0);
+			await first.abort();
+			expect(await waiter).toEqual({ acquired: false, pending: true });
+
+			const owner = await store.acquire('zero-ttl:erased', 0, { user: 'u1', tenant: 42 });
+			const waiter2 = store.acquire('zero-ttl:erased', 0, { user: 'u1', tenant: 42 });
+			expect(await store.purgeUser(42, 'u1')).toBe(1);
+			expect(await waiter2).toEqual({ acquired: false, pending: true });
+			await expect(owner.commit({ secret: true })).rejects.toMatchObject({ code: 'IDEMPOTENCY_LEASE_LOST' });
+
+			const local = createIdempotencyStore(client, { cleanupInterval: 0 });
+			await local.acquire('zero-ttl:destroy', 0);
+			const waiter3 = local.acquire('zero-ttl:destroy', 0);
+			local.destroy();
+			expect(await waiter3).toEqual({ acquired: false, pending: true });
+		});
+	});
+
 	describe('ready()', () => {
 		it('resolves once the table migration completes', async () => {
 			await expect(store.ready()).resolves.toBeUndefined();

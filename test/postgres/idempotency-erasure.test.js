@@ -35,4 +35,28 @@ describe('Postgres idempotency erasure', () => {
 			expect(await store.purgeUser('team', 'next')).toBe(1);
 		} finally { store.destroy(); }
 	});
+
+	it('coerces non-string meta.tenant values identically to Redis so erasure never misses', async () => {
+		const client = mockPgClient();
+		const store = createIdempotencyStore(client, { cleanupInterval: 0 });
+		try {
+			const numericSlot = await store.acquire('num-tenant', undefined, { user: 'alice', tenant: 42 });
+			await numericSlot.commit('forty-two');
+			const boolSlot = await store.acquire('bool-tenant', undefined, { user: 'alice', tenant: true });
+			await boolSlot.commit('truthy');
+			const nullSlot = await store.acquire('null-tenant', undefined, { user: 'alice', tenant: null });
+			await nullSlot.commit('untenanted');
+
+			// Non-string tenant must not land in the NULL (untenanted) scope.
+			expect(await store.purgeUser(null, 'alice')).toBe(1);
+			expect(await store.acquire('num-tenant')).toEqual({ acquired: false, result: 'forty-two' });
+			expect(await store.acquire('bool-tenant')).toEqual({ acquired: false, result: 'truthy' });
+
+			// Erasing with either string or raw non-string tenant removes the row.
+			expect(await store.purgeUser('42', 'alice')).toBe(1);
+			expect((await store.acquire('num-tenant')).acquired).toBe(true);
+			expect(await store.purgeUser(true, 'alice')).toBe(1);
+			expect((await store.acquire('bool-tenant')).acquired).toBe(true);
+		} finally { store.destroy(); }
+	});
 });

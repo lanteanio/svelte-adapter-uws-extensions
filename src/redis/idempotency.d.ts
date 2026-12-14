@@ -85,8 +85,8 @@ export interface RedisIdempotencyStore {
 	 * erasure (the realtime idempotent wrapper supplies it). Registration errors
 	 * reject acquisition; a concurrent erasure can reject with IDEMPOTENCY_LEASE_LOST.
 	 * Keys beginning with byuser: are reserved for the erasure index and rejected.
-	 * ttlSec overrides the store default; zero releases the lease without retaining
-	 * a result. Must be a non-negative integer.
+	 * ttlSec overrides the store default; zero deduplicates concurrent in-flight
+	 * callers without retaining a post-commit cache. Must be a non-negative integer.
 	 */
 	acquire<T = unknown>(key: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. Keys beginning with byuser: are reserved and rejected. */

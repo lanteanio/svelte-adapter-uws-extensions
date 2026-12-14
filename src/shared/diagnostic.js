@@ -19,6 +19,24 @@ export const TELEMETRY_LEVELS = Object.freeze(['debug', 'info', 'warn', 'error',
 export const DATA_CLASSES = Object.freeze(['operational', 'pseudonymous', 'application', 'secret']);
 
 const MAX_TEXT = 512;
+const AUTH_HEADER_TOKEN_RE = /\b(Authorization\s*:\s*(?:Bearer|Basic)\s+|Bearer\s+)[^\s"',;}{)\]]+/gi;
+const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+/**
+ * Strip echoed Redis/ioredis command data and redact connection URL passwords,
+ * Bearer/Basic auth tokens, and JWTs from free-form error text.
+ * Runs in linear time so oversized messages cannot stall the event loop.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function sanitizeErrorText(text) {
+	let cleaned = cutEchoedData(text);
+	cleaned = redactConnectionUrl(cleaned);
+	cleaned = cleaned.replace(AUTH_HEADER_TOKEN_RE, '$1***');
+	if (cleaned.includes('eyJ')) cleaned = cleaned.replace(JWT_TOKEN_RE, '***');
+	return cleaned;
+}
 const LEVELS = new Set(TELEMETRY_LEVELS);
 const CLASSES = new Set(DATA_CLASSES);
 const DOT_NAME = /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+$/;
@@ -130,8 +148,8 @@ export function diagnosticError(error) {
 	let message = 'Uninspectable thrown value';
 	try { if (typeof (/** @type {any} */ (error))?.name === 'string') name = /** @type {any} */ (error).name; } catch { /* hostile getter */ }
 	try { if ((/** @type {any} */ (error))?.code != null) code = String((/** @type {any} */ (error)).code); } catch { /* hostile getter */ }
-	try { message = String((/** @type {any} */ (error))?.message ?? error); } catch { /* hostile toString */ }
-	return { name: name.slice(0, 80), code: code === null ? null : code.slice(0, 80), message: message.slice(0, 512) };
+	try { message = sanitizeErrorText(String((/** @type {any} */ (error))?.message ?? error)); } catch { /* hostile toString */ }
+	return { name: name.slice(0, 80), code: code === null ? null : code.slice(0, 80), message: message.slice(0, MAX_TEXT) };
 }
 
 function defaultOperationalEventSink(record) {
@@ -348,14 +366,26 @@ function redactValues(text, values) {
  * @param {Iterable<unknown> | string | true | undefined} redact
  */
 function redactedError(error, redact) {
-	const projected = diagnosticError(error);
-	if (redact === true) return { ...projected, message: '<redacted>' };
-	let message = projected.message;
-	try { message = String(/** @type {any} */ (error)?.message ?? error); } catch { /* hostile toString: keep the projection's text */ }
+	if (redact === true) {
+		let name = 'Error';
+		let code = null;
+		try { if (typeof (/** @type {any} */ (error))?.name === 'string') name = /** @type {any} */ (error).name; } catch { /* hostile getter */ }
+		try { if ((/** @type {any} */ (error))?.code != null) code = String((/** @type {any} */ (error)).code); } catch { /* hostile getter */ }
+		return { name: name.slice(0, 80), code: code === null ? null : code.slice(0, 80), message: '<redacted>' };
+	}
+	if (!redact) return diagnosticError(error);
+	let name = 'Error';
+	let code = null;
+	let message = 'Uninspectable thrown value';
+	try { if (typeof (/** @type {any} */ (error))?.name === 'string') name = /** @type {any} */ (error).name; } catch { /* hostile getter */ }
+	try { if ((/** @type {any} */ (error))?.code != null) code = String((/** @type {any} */ (error)).code); } catch { /* hostile getter */ }
+	try { message = String(/** @type {any} */ (error)?.message ?? error); } catch { /* hostile toString */ }
 	message = cutEchoedData(message);
-	if (redact) message = redactValues(message, redact);
+	message = redactValues(message, redact);
 	message = redactConnectionUrl(message);
-	return { ...projected, message: message.slice(0, MAX_TEXT) };
+	message = message.replace(AUTH_HEADER_TOKEN_RE, '$1***');
+	if (message.includes('eyJ')) message = message.replace(JWT_TOKEN_RE, '***');
+	return { name: name.slice(0, 80), code: code === null ? null : code.slice(0, 80), message: message.slice(0, MAX_TEXT) };
 }
 
 const FIRST_REPORTS = Symbol.for('svelte-adapter-uws-extensions.first-reports.v1');

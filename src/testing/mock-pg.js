@@ -1231,18 +1231,24 @@ export function mockPgClient(options = {}) {
 			sql.includes('claimed_at IS NULL')
 		) {
 			const queue = values[0];
+			const includeExpired = sql.includes('claimed_until <');
+			const ts = now();
 			let count = 0;
 			for (const row of jobRows.values()) {
-				if (row.queue === queue && row.claimed_at === null && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
+				const ready = row.claimed_at === null || (includeExpired && row.claimed_until !== null && row.claimed_until < ts);
+				if (row.queue === queue && ready && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
 			}
 			return { rows: [{ pending_count: count }], rowCount: 1 };
 		}
 
 		// Job pending count across all queues
 		if (sql.includes('pending_count') && sql.includes('claimed_at IS NULL')) {
+			const includeExpired = sql.includes('claimed_until <');
+			const ts = now();
 			let count = 0;
 			for (const row of jobRows.values()) {
-				if (row.claimed_at === null && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
+				const ready = row.claimed_at === null || (includeExpired && row.claimed_until !== null && row.claimed_until < ts);
+				if (ready && (!sql.includes('attempts < max_attempts') || row.attempts < row.max_attempts)) count++;
 			}
 			return { rows: [{ pending_count: count }], rowCount: 1 };
 		}

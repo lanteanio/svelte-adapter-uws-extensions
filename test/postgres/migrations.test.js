@@ -308,13 +308,20 @@ describe('PostgreSQL migration contracts', () => {
 
 	it('adds replay last use, seeded from the newest event of each topic, as version 3', () => {
 		const versions = postgresMigrations({ store: 'replay' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
 		expect(versions[2].statements).toEqual([
 			'ALTER TABLE svti_replay_seq ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()',
 			'DO $migration$ BEGIN LOCK TABLE svti_replay_seq IN SHARE ROW EXCLUSIVE MODE; UPDATE svti_replay_seq s SET last_used_at = COALESCE((SELECT r.created_at FROM svti_replay r WHERE r.topic = s.topic ORDER BY r.seq DESC LIMIT 1), to_timestamp(0)); END $migration$'
 		]);
+		expect(versions[5].statements).toEqual([
+			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_replay_last_used ON svti_replay_seq (last_used_at DESC, topic DESC) WHERE vacant_until IS NULL'
+		]);
 		// The epoch keeps its version 1 column: random values are written by the store.
 		expect(versions.flatMap(entry => entry.statements).join(' ')).not.toMatch(/SEQUENCE|nextval/);
+		// Generated identifier stays within the 63-byte PostgreSQL limit for a 42-char table name.
+		const longest = postgresMigrations({ store: 'replay', table: 'a'.repeat(42) });
+		const idxName = /\bidx_[a-z0-9_]+/.exec(longest[5].statements[0])[0];
+		expect(idxName.length).toBeLessThanOrEqual(63);
 	});
 
 	it('refuses a manually provisioned column no version defines before running any DDL', async () => {

@@ -7,6 +7,26 @@
  * @module svelte-adapter-uws-extensions/postgres/_tasks-errors
  */
 
+import { sanitizeErrorText } from '../shared/diagnostic.js';
+
+const MAX_TASK_ERROR_NAME_CHARS = 256;
+const MAX_TASK_ERROR_MESSAGE_CHARS = 2048;
+const MAX_TASK_ERROR_STACK_CHARS = 8192;
+const MAX_TASK_ERROR_CAUSE_DEPTH = 4;
+
+/**
+ * Sanitize error text before capping length so credentials spanning the cutoff
+ * are masked completely rather than leaving partial secret fragments behind.
+ *
+ * @param {string} value
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function boundSanitizedText(value, maxChars) {
+	const cleaned = sanitizeErrorText(value);
+	return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+}
+
 /**
  * Thrown when a task is acquired by another worker (idempotency store
  * reports the slot as pending). Caller may retry after a backoff.
@@ -127,29 +147,37 @@ export class TaskEnqueueUnsettledError extends Error {
  * @param {unknown} err
  * @returns {{ name: string, message: string, stack?: string, code?: unknown, cause?: unknown }}
  */
-export function serialiseError(err, opts) {
+export function serialiseError(err, opts, depth = 0) {
 	if (!err || typeof err !== 'object') {
-		return { message: String(err), name: 'Error' };
+		return { message: boundSanitizedText(String(err), MAX_TASK_ERROR_MESSAGE_CHARS), name: 'Error' };
 	}
+	const rawName = err.name || 'Error';
+	const rawMessage = err.message || String(err);
 	const out = {
-		name: err.name || 'Error',
-		message: err.message || String(err)
+		name: typeof rawName === 'string' ? boundSanitizedText(rawName, MAX_TASK_ERROR_NAME_CHARS) : rawName,
+		message: typeof rawMessage === 'string' ? boundSanitizedText(rawMessage, MAX_TASK_ERROR_MESSAGE_CHARS) : rawMessage
 	};
 	const stack = err.stack;
-	if (stack) out.stack = stack;
+	if (stack) {
+		out.stack = typeof stack === 'string' ? boundSanitizedText(stack, MAX_TASK_ERROR_STACK_CHARS) : stack;
+	}
 	// cause is opt-in: handlers routinely attach config-bearing
 	// causes (connection errors carry DSNs/credentials) and the persisted
 	// row is re-served to dashboards via await()/list().
-	if (opts && opts.includeCause === true) {
+	if (opts && opts.includeCause === true && depth < MAX_TASK_ERROR_CAUSE_DEPTH) {
 		const cause = err.cause;
 		if (cause !== undefined) {
 			try {
-				out.cause = cause instanceof Error ? serialiseError(cause, opts) : cause;
+				if (cause instanceof Error) out.cause = serialiseError(cause, opts, depth + 1);
+				else if (typeof cause === 'string') out.cause = boundSanitizedText(cause, MAX_TASK_ERROR_MESSAGE_CHARS);
+				else out.cause = cause;
 			} catch { /* skip un-serialisable cause */ }
 		}
 	}
 	const code = err.code;
-	if (code !== undefined) out.code = code;
+	if (code !== undefined) {
+		out.code = typeof code === 'string' ? boundSanitizedText(code, MAX_TASK_ERROR_NAME_CHARS) : code;
+	}
 	return out;
 }
 
@@ -170,7 +198,7 @@ function readString(obj, key, max) {
 	let raw;
 	try { raw = obj[key]; } catch { return undefined; }
 	if (typeof raw !== 'string') return undefined;
-	return raw.length > max ? raw.slice(0, max) : raw;
+	return boundSanitizedText(raw, max);
 }
 
 /**
@@ -192,7 +220,7 @@ export function unserialisableErrorShape(err) {
 		let code;
 		try { code = /** @type {any} */ (err).code; } catch { code = undefined; }
 		const t = typeof code;
-		if (t === 'string') out.code = code.length > 256 ? code.slice(0, 256) : code;
+		if (t === 'string') out.code = boundSanitizedText(code, MAX_TASK_ERROR_NAME_CHARS);
 		else if (t === 'number' || t === 'boolean') out.code = code;
 		else if (t === 'bigint') out.code = String(code);
 	}

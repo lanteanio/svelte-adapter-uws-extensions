@@ -25,7 +25,8 @@
 				"UNIQUE idx_svti_replay_identity(topic,seq); replaces idx_svti_replay_topic_seq",
 				"version 3: svti_replay_seq.last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(), seeded from each topic's newest event",
 				"version 4: svti_replay_seq.vacant_until TIMESTAMPTZ and partial expiry index",
-				"version 5: svti_replay_seq.caller_floor BIGINT and svti_replay_next_seq(bigint,bigint,bigint,bigint)"
+				"version 5: svti_replay_seq.caller_floor BIGINT and svti_replay_next_seq(bigint,bigint,bigint,bigint)",
+				"version 6: partial index idx_svti_replay_last_used(last_used_at DESC, topic DESC) WHERE vacant_until IS NULL on svti_replay_seq"
 			],
 			"rollbackLimit": "Column-only old readers remain possible; old reset/resume code does not honor the new epoch and numbers epochs 1, 2, ... instead of drawing them. Do not mix reset authorities; stop old writers before writers of this release start."
 		},
@@ -235,6 +236,7 @@
 			"postgres/alarm-store"
 		],
 		"version6Stores": [
+			"postgres/replay",
 			"postgres/tasks",
 			"postgres/dead-letter",
 			"postgres/alarm-store"

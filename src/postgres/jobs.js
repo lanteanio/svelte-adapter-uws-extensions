@@ -27,7 +27,7 @@
  * @module svelte-adapter-uws-extensions/postgres/jobs
  */
 
-import { singleLabel } from '../shared/metric-labels.js';
+import { singleLabel, safeLabelMapper } from '../shared/metric-labels.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker } from './_breaker.js';
@@ -45,13 +45,18 @@ import { samplePgBackgroundQueue } from '../shared/background-queue.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
 import { monotonicNow } from '../shared/runtime.js';
 
+// Safe upper bound (10 years in ms) for Postgres `($n || ' milliseconds')::interval`
+// casts and timestamptz arithmetic without overflowing interval parsing (22008).
+const MAX_VISIBILITY_MS = 315_360_000_000;
+
 /**
  * @typedef {Object} JobQueueOptions
  * @property {string} [table='svti_jobs']
  * @property {boolean} [autoMigrate=true] - Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready().
  * @property {number} [maxAttempts=10] - Claims allowed for each newly enqueued job. Exhausted rows remain available for inspection in PostgreSQL.
  * @property {number} [maxPayloadBytes=262144] - Maximum UTF-8 bytes of one JSON payload.
- * @property {number} [visibilityTimeout=30000] - Default ms a claim is held before another worker can re-claim
+ * @property {number} [visibilityTimeout=30000] - Default ms a claim is held before another worker can re-claim (at most 315360000000)
+ * @property {(queue: string) => string} [mapQueue] - Optional Prometheus label mapper for queue names; defaults to identity.
  * @property {import('../prometheus/index.js').MetricsRegistry} [metrics]
  * @property {import('../shared/breaker.js').CircuitBreaker} [breaker]
  */
@@ -76,6 +81,7 @@ const validateOptions = defineOptions({
 	visibilityTimeout: option.known,
 	maxPayloadBytes: option.known,
 	maxAttempts: option.known,
+	mapQueue: option.function,
 	breaker: option.collaborator,
 	metrics: option.collaborator
 });
@@ -93,8 +99,8 @@ export function createJobQueue(client, options = {}) {
 	const table = rawTable.toLowerCase();
 	const autoMigrate = options.autoMigrate !== false;
 	const defaultVisibilityTimeout = options.visibilityTimeout ?? 30000;
-	if (typeof defaultVisibilityTimeout !== 'number' || !Number.isFinite(defaultVisibilityTimeout) || defaultVisibilityTimeout <= 0) {
-		throw new Error('postgres jobs: visibilityTimeout must be a positive number (ms)');
+	if (typeof defaultVisibilityTimeout !== 'number' || !Number.isFinite(defaultVisibilityTimeout) || defaultVisibilityTimeout <= 0 || defaultVisibilityTimeout > MAX_VISIBILITY_MS) {
+		throw new Error(`postgres jobs: visibilityTimeout must be a positive number (ms) at most ${MAX_VISIBILITY_MS}`);
 	}
 
 	const maxAttempts = options.maxAttempts ?? 10;
@@ -107,7 +113,9 @@ export function createJobQueue(client, options = {}) {
 	}
 	const b = options.breaker;
 	const m = options.metrics;
-	const queueLabels = m && singleLabel('queue');
+	const mapQueue = safeLabelMapper(options.mapQueue);
+	const rawQueueLabels = m && singleLabel('queue');
+	const queueLabels = rawQueueLabels ? (queue) => rawQueueLabels(mapQueue(queue)) : null;
 	if (m) assertPgOpen(client);
 	const mEnqueued = m?.counter('jobs_enqueued_total', 'Jobs enqueued', ['queue']);
 	const mClaimed = m?.counter('jobs_claimed_total', 'Jobs claimed (rows returned by claim)', ['queue']);
@@ -365,8 +373,8 @@ export function createJobQueue(client, options = {}) {
 				);
 			}
 			const visibilityTimeoutMs = opts.visibilityTimeoutMs ?? defaultVisibilityTimeout;
-			if (typeof visibilityTimeoutMs !== 'number' || !Number.isFinite(visibilityTimeoutMs) || visibilityTimeoutMs <= 0) {
-				throw new Error('postgres jobs: visibilityTimeoutMs must be a positive number');
+			if (typeof visibilityTimeoutMs !== 'number' || !Number.isFinite(visibilityTimeoutMs) || visibilityTimeoutMs <= 0 || visibilityTimeoutMs > MAX_VISIBILITY_MS) {
+				throw new Error(`postgres jobs: visibilityTimeoutMs must be a positive number at most ${MAX_VISIBILITY_MS}`);
 			}
 
 			let metricsSubmitted;
@@ -375,20 +383,23 @@ export function createJobQueue(client, options = {}) {
 				if (measurements) metricsSubmitted = monotonicNow();
 				// The repeated `claimed_at IS NOT NULL` lets the expired branch
 				// read the partial visibility index instead of every live lease
-				// of the queue.
+				// of the queue. `statement_timestamp()` evaluates once per
+				// statement so `claimed_at` and `claimed_until` derive from the
+				// exact same instant (preserving `chk_svti_jobs_claim` across
+				// clock steps) while staying current inside transactions.
 				return client.query({
 					name: 'jobs_claim_limit_' + table,
 					text: `WITH claimed AS (
 						SELECT svti_jobs_id FROM ${table}
 						 WHERE queue = $1 AND attempts < max_attempts
-						   AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < now()))
+						   AND (claimed_at IS NULL OR (claimed_at IS NOT NULL AND claimed_until < statement_timestamp()))
 						 ORDER BY svti_jobs_id
 						   FOR UPDATE SKIP LOCKED
 						 LIMIT $2
 					)
 					UPDATE ${table} t
-					   SET claimed_at = now(),
-					       claimed_until = now() + ($3 || ' milliseconds')::interval,
+					   SET claimed_at = statement_timestamp(),
+					       claimed_until = statement_timestamp() + ($3 || ' milliseconds')::interval,
 					       claim_token = gen_random_uuid(),
 					       attempts = t.attempts + 1
 					  FROM claimed
@@ -440,8 +451,8 @@ export function createJobQueue(client, options = {}) {
 		},
 
 		async extend(handleOrHandles, additionalMs) {
-			if (typeof additionalMs !== 'number' || !Number.isFinite(additionalMs) || additionalMs <= 0) {
-				throw new Error('postgres jobs: additionalMs must be a positive number');
+			if (typeof additionalMs !== 'number' || !Number.isFinite(additionalMs) || additionalMs <= 0 || additionalMs > MAX_VISIBILITY_MS) {
+				throw new Error(`postgres jobs: additionalMs must be a positive number at most ${MAX_VISIBILITY_MS}`);
 			}
 			const claims = asClaims(handleOrHandles, 'extend');
 			if (claims.length === 0) return 0;
@@ -457,17 +468,26 @@ export function createJobQueue(client, options = {}) {
 					return client.query({
 						name: 'jobs_ready_q_' + table,
 						text: `SELECT COUNT(*)::int AS pending_count
-						          FROM ${table}
-						         WHERE queue = $1
-						           AND claimed_at IS NULL AND attempts < max_attempts`,
+						          FROM (
+						               SELECT 1 FROM ${table}
+						                WHERE queue = $1 AND attempts < max_attempts AND claimed_at IS NULL
+						               UNION ALL
+						               SELECT 1 FROM ${table}
+						                WHERE queue = $1 AND attempts < max_attempts AND claimed_at IS NOT NULL AND claimed_until < statement_timestamp()
+						          ) ready_jobs`,
 						values: [queue]
 					});
 				}
 				return client.query({
 					name: 'jobs_ready_all_' + table,
 					text: `SELECT COUNT(*)::int AS pending_count
-					          FROM ${table}
-					         WHERE claimed_at IS NULL AND attempts < max_attempts`
+					          FROM (
+					               SELECT 1 FROM ${table}
+					                WHERE attempts < max_attempts AND claimed_at IS NULL
+					               UNION ALL
+					               SELECT 1 FROM ${table}
+					                WHERE attempts < max_attempts AND claimed_at IS NOT NULL AND claimed_until < statement_timestamp()
+					          ) ready_jobs`
 				});
 			});
 			return res.rows[0].pending_count;

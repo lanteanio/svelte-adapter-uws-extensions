@@ -154,7 +154,13 @@ END` };
 				RETURNS bigint LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $replay$
 				${sequenceTable.replayGuard.body} $replay$`
 		]);
-		schema.checkpoints[5] = schema.tables;
+		schema.checkpoints[5] = schema.tables.map(relation => ({ ...relation, columns: [...relation.columns], indexes: [...relation.indexes], checks: [...relation.checks] }));
+		// Version 6: partial index over active topic rows ordered by last use,
+		// serving maxTopics eviction and idle-topic expiry without sorting the table.
+		const lastUsedIndex = index('last_used', ['last_used_at DESC', 'topic DESC'], 'vacant_until IS NULL');
+		sequenceTable.indexes = [...sequenceTable.indexes, lastUsedIndex];
+		versions.push([indexSql(sequenceTable.name, lastUsedIndex)]);
+		schema.checkpoints[6] = schema.tables;
 	}
 	if (store === 'jobs') {
 		// Version 3: per-claim ownership. Every claim writes a fresh token and

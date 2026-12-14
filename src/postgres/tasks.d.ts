@@ -208,6 +208,13 @@ export interface TaskRunnerOptions {
 	forgetIdentity?: (input: unknown, name: string) => ForgetIdentity | null | undefined;
 	/** Prometheus metrics registry. */
 	metrics?: MetricsRegistry;
+	/**
+	 * Map task names to bounded Prometheus label values for `tasks_*_total{name}`.
+	 * Defaults to the raw task name (identity) so registered tasks and producer-only
+	 * web tiers keep their exact labels. Throwing or non-string/empty returns fall
+	 * back to `'other'`.
+	 */
+	mapTask?: (name: string) => string;
 	/** Circuit breaker instance. */
 	breaker?: CircuitBreaker;
 	/**

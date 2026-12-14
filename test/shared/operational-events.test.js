@@ -373,4 +373,28 @@ describe('operational event emission', () => {
 			name: 'X'.repeat(80), code: '12', message: 'm'.repeat(512)
 		});
 	});
+
+	it('sanitizes connection URLs, auth tokens, and JWTs in diagnosticError before capping at 512 chars', () => {
+		const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.secretSigPart987654';
+		const head = 'a'.repeat(495) + ' postgres://svc:';
+		const capped = diagnosticError(new Error(head + 'secretpass@db.internal:5432/main'));
+		expect(capped.message).toHaveLength(512);
+		expect(capped.message).not.toContain('secretpass');
+		expect(capped.message).toContain('postgres://svc:***@');
+
+		const auth = diagnosticError(new Error('rejected Authorization: Bearer tok_live_12345 and Authorization: Basic dXNlcjpwYXNz'));
+		expect(auth.message).toBe('rejected Authorization: Bearer *** and Authorization: Basic ***');
+
+		const token = diagnosticError(new Error('invalid Bearer secret_tok_abc jwt=' + jwt));
+		expect(token.message).toBe('invalid Bearer *** jwt=***');
+		expect(token.message).not.toContain('secret_tok_abc');
+		expect(token.message).not.toContain('secretSigPart987654');
+
+		const records = [];
+		setOperationalEventSink((record) => records.push(record));
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, {
+			error: new Error('Authorization: Bearer live_key_777 jwt=' + jwt)
+		});
+		expect(records[0].attributes.error.message).toBe('Authorization: Bearer *** jwt=***');
+	});
 });

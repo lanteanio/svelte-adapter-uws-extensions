@@ -36,7 +36,7 @@ import { isCluster, keySlot } from '../shared/cluster.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
-import { randomUuid } from '../shared/runtime.js';
+import { randomUuid, setTimer, clearTimer } from '../shared/runtime.js';
 import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -142,6 +142,37 @@ export function createIdempotencyStore(client, options = {}) {
 	const mCommits = m?.counter('idempotency_commits_total', 'Results committed');
 	const mAborts = m?.counter('idempotency_aborts_total', 'Slots aborted');
 
+	// In-flight dedup strictly for ttlSec === 0 owners so concurrent callers
+	// receive the committed result without persisting any post-commit cache.
+	/** @type {Map<string, { userKey: string, forgetUser: string | null, forgetTenant: string | null, promise: Promise<{ committed: true, value: unknown } | { committed: false }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false }) => void, timer: any, settled: boolean }>} */
+	const inFlightZeroTtl = new Map();
+
+	function settleZeroTtl(entry, outcome) {
+		if (!entry || entry.settled) return;
+		entry.settled = true;
+		if (entry.timer !== null) {
+			clearTimer(entry.timer);
+			entry.timer = null;
+		}
+		if (inFlightZeroTtl.get(entry.userKey) === entry) {
+			inFlightZeroTtl.delete(entry.userKey);
+		}
+		entry.resolve(outcome);
+	}
+
+	function registerZeroTtl(userKey, forgetUser, forgetTenant) {
+		const previous = inFlightZeroTtl.get(userKey);
+		if (previous) settleZeroTtl(previous, { committed: false });
+		let resolve;
+		const promise = new Promise((r) => { resolve = r; });
+		const entry = { userKey, forgetUser, forgetTenant, promise, resolve, timer: null, settled: false };
+		const delayMs = Math.min(0x7fffffff, acquireTtl * 1000);
+		entry.timer = setTimer(() => settleZeroTtl(entry, { committed: false }), delayMs);
+		entry.timer?.unref?.();
+		inFlightZeroTtl.set(userKey, entry);
+		return entry;
+	}
+
 	function fullKey(userKey) {
 		return client.key(keyPrefix + userKey);
 	}
@@ -233,21 +264,31 @@ export function createIdempotencyStore(client, options = {}) {
 				}
 				if (existing !== null) raw = typeof existing === 'string' && existing.startsWith(PENDING_PREFIX) ? [0, '', 1] : [0, existing, 0];
 			}
+			let inFlightEntry = null;
 			if (raw === undefined) {
 				// A command error can have an ambiguous outcome. Keep its durable
 				// registration so a later purge can retry erasing the primary.
 				raw = await withBreaker(b, () =>
 					evalCached(redis, ACQUIRE_SCRIPT, 1, k, ownerToken, acquireTtl, PENDING_PREFIX));
+				if (raw[0] === 1 && resultTtl === 0) {
+					inFlightEntry = registerZeroTtl(userKey, forgetUser, forgetTenant);
+				}
 				if (idxKey !== null) {
 					if (raw[0] === 1) {
-						const hexOk = await hexpireProbe.ready();
-						// Start the retention bound AFTER primary SET acknowledgement.
-						// If purge revoked registration during a delayed SET, never
-						// return a handle that could run work or commit afterward.
-						const armed = await ownership('arm', (acquireTtl + resultTtl) * 1000, hexOk ? '1' : '0');
-						if (armed !== 1) {
-							await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
-							throw new IdempotencyLeaseLostError(userKey);
+						try {
+							const hexOk = await hexpireProbe.ready();
+							// Start the retention bound AFTER primary SET acknowledgement.
+							// If purge revoked registration during a delayed SET, never
+							// return a handle that could run work or commit afterward.
+							const armed = await ownership('arm', (acquireTtl + resultTtl) * 1000, hexOk ? '1' : '0');
+							if (armed !== 1) {
+								settleZeroTtl(inFlightEntry, { committed: false });
+								await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
+								throw new IdempotencyLeaseLostError(userKey);
+							}
+						} catch (error) {
+							settleZeroTtl(inFlightEntry, { committed: false });
+							throw error;
 						}
 					} else await ownership('drop');
 				}
@@ -263,8 +304,20 @@ export function createIdempotencyStore(client, options = {}) {
 					acquired: true,
 					async commit(result) {
 						if (resultTtl === 0) {
-							const won = await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
-							if (won !== 1) throw new IdempotencyLeaseLostError(userKey);
+							let won;
+							try {
+								won = await withBreaker(b, () => evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken));
+							} catch (error) {
+								settleZeroTtl(inFlightEntry, { committed: false });
+								throw error;
+							}
+							if (won !== 1) {
+								settleZeroTtl(inFlightEntry, { committed: false });
+								throw new IdempotencyLeaseLostError(userKey);
+							}
+							// Box in `{ committed, value }` so a committed thenable is
+							// never assimilated by JS Promise resolution.
+							settleZeroTtl(inFlightEntry, { committed: true, value: result === undefined ? null : result });
 							if (idxKey !== null) await ownership('drop');
 							mCommits?.inc();
 							return;
@@ -292,17 +345,29 @@ export function createIdempotencyStore(client, options = {}) {
 						// Compare-and-delete: release the slot only if this owner
 						// still holds it. A token mismatch (a successor re-acquired)
 						// is a silent no-op - never delete their slot.
-						const removed = await withBreaker(b, () =>
-							evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken)
-						);
-						// An abort after commit must not drop that result's index.
-						if (removed === 1 && idxKey !== null) await ownership('drop');
-						mAborts?.inc();
+						try {
+							const removed = await withBreaker(b, () =>
+								evalCached(redis, ABORT_SCRIPT, 1, k, ownerToken)
+							);
+							// An abort after commit must not drop that result's index.
+							if (removed === 1 && idxKey !== null) await ownership('drop');
+							mAborts?.inc();
+						} finally {
+							settleZeroTtl(inFlightEntry, { committed: false });
+						}
 					}
 				};
 			}
 
 			if (isPending === 1) {
+				const active = inFlightZeroTtl.get(userKey);
+				if (active) {
+					const settled = await active.promise;
+					if (settled.committed) {
+						mHits?.inc();
+						return { acquired: false, result: settled.value };
+					}
+				}
 				mPending?.inc();
 				return { acquired: false, pending: true };
 			}
@@ -325,6 +390,7 @@ export function createIdempotencyStore(client, options = {}) {
 
 		async purge(userKey) {
 			validateKey(userKey);
+			settleZeroTtl(inFlightZeroTtl.get(userKey), { committed: false });
 			await withBreaker(b, () => redis.del(fullKey(userKey)));
 		},
 
@@ -340,6 +406,12 @@ export function createIdempotencyStore(client, options = {}) {
 		async purgeUser(tenantId, userId) {
 			if (typeof userId !== 'string' || userId.length === 0) return 0;
 			validateForgetIdentity(tenantId, userId);
+			const targetTenant = tenantSegment(tenantId);
+			for (const entry of [...inFlightZeroTtl.values()]) {
+				if (entry.forgetUser === userId && tenantSegment(entry.forgetTenant) === targetTenant) {
+					settleZeroTtl(entry, { committed: false });
+				}
+			}
 			return withBreaker(b, async () => {
 				const idxKey = byUserKey(tenantId, userId);
 				const legacyKey = legacyByUserKey(tenantId, userId);
@@ -382,6 +454,9 @@ export function createIdempotencyStore(client, options = {}) {
 		},
 
 		async clear() {
+			for (const entry of [...inFlightZeroTtl.values()]) {
+				settleZeroTtl(entry, { committed: false });
+			}
 			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key(keyPrefix)) + '*'));
 		},
 

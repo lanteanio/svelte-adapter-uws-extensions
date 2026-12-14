@@ -29,6 +29,15 @@ describe('postgres job queue', () => {
 			expect(() => createJobQueue(client, { visibilityTimeout: 0 })).toThrow('positive number');
 		});
 
+		it('bounds visibilityTimeout against Postgres interval overflow', () => {
+			expect(() => createJobQueue(client, { visibilityTimeout: 315_360_000_001 })).toThrow(/at most 315360000000/);
+			expect(() => createJobQueue(client, { visibilityTimeout: 315_360_000_000 })).not.toThrow();
+		});
+
+		it('rejects non-function mapQueue', () => {
+			expect(() => createJobQueue(client, { mapQueue: 'static' })).toThrow(/mapQueue/);
+		});
+
 		it('returns the expected API shape', () => {
 			expect(typeof queue.enqueue).toBe('function');
 			expect(typeof queue.claim).toBe('function');
@@ -327,6 +336,22 @@ describe('postgres job queue', () => {
 			await expect(queue.extend(1, 0)).rejects.toThrow('positive number');
 		});
 
+		it('rejects additionalMs above the Postgres interval bound without querying', async () => {
+			await queue.enqueue('email', { id: 1 });
+			const [job] = await queue.claim('email');
+			let queried = false;
+			const orig = client.query.bind(client);
+			client.query = async (...args) => { queried = true; return orig(...args); };
+			try {
+				await expect(queue.extend(job, 315_360_000_001)).rejects.toThrow(/at most 315360000000/);
+				expect(queried).toBe(false);
+				await expect(queue.claim('email', { visibilityTimeoutMs: 315_360_000_001 })).rejects.toThrow(/at most 315360000000/);
+				expect(queried).toBe(false);
+			} finally {
+				client.query = orig;
+			}
+		});
+
 		it('does not affect unclaimed rows without a current ownership token', async () => {
 			const id = await queue.enqueue('email', { id: 1 });
 			await expect(queue.extend({ id, claimToken: '00000000-0000-4000-8000-000000000001' }, 5000)).resolves.toBe(0);  // no-op since not claimed
@@ -357,6 +382,60 @@ describe('postgres job queue', () => {
 			await queue.claim('email');
 
 			expect(await queue.pending('email')).toBe(1);
+		});
+
+		it('counts visibility-expired leases in per-queue and all-queue pending()', async () => {
+			await queue.enqueue('email', { id: 1 });
+			await queue.enqueue('email', { id: 2 });
+			await queue.enqueue('image', { id: 3 });
+
+			await queue.claim('email', { visibilityTimeoutMs: 1 });
+			await queue.claim('email', { visibilityTimeoutMs: 60000 });
+			await new Promise((r) => setTimeout(r, 10));
+
+			// One email lease expired (ready again), one is still active, image is unclaimed.
+			expect(await queue.pending('email')).toBe(1);
+			expect(await queue.pending()).toBe(2);
+
+			// Exhausted rows are never counted even after their visibility window expires.
+			const exhaustedQueue = createJobQueue(client, { maxAttempts: 1 });
+			await exhaustedQueue.enqueue('once', { id: 4 });
+			await exhaustedQueue.claim('once', { visibilityTimeoutMs: 1 });
+			await new Promise((r) => setTimeout(r, 10));
+			expect(await exhaustedQueue.pending('once')).toBe(0);
+			exhaustedQueue.destroy();
+		});
+
+		it('uses statement_timestamp() consistently in claim() and UNION ALL in pending()', async () => {
+			const queries = [];
+			const orig = client.query.bind(client);
+			client.query = async (arg, ...rest) => {
+				queries.push(typeof arg === 'string' ? arg : arg.text);
+				return orig(arg, ...rest);
+			};
+			try {
+				await queue.enqueue('email', { id: 1 });
+				await queue.claim('email');
+				await queue.pending('email');
+				await queue.pending();
+			} finally {
+				client.query = orig;
+			}
+
+			const claimSql = queries.find((sql) => sql.includes('WITH claimed'));
+			expect(claimSql).toBeDefined();
+			expect(claimSql).toContain('claimed_until < statement_timestamp()');
+			expect(claimSql).toContain('claimed_at = statement_timestamp()');
+			expect(claimSql).toContain('claimed_until = statement_timestamp() +');
+			expect(claimSql).not.toContain('now()');
+			expect(claimSql).not.toContain('clock_timestamp()');
+
+			const pendingSqls = queries.filter((sql) => sql.includes('AS pending_count'));
+			expect(pendingSqls).toHaveLength(2);
+			for (const sql of pendingSqls) {
+				expect(sql).toContain('UNION ALL');
+				expect(sql).toContain('claimed_until < statement_timestamp()');
+			}
 		});
 	});
 
@@ -422,6 +501,41 @@ describe('postgres job queue', () => {
 			expect(out).toMatch(/jobs_claimed_total\{queue="email"\} 2/);
 			expect(out).toMatch(/jobs_completed_total\{queue="email"\} 1/);
 			expect(out).toMatch(/jobs_failed_total\{queue="email"\} 1/);
+		});
+
+		it('maps queue labels via opt-in mapQueue and falls back cleanly on errors or invalid returns', async () => {
+			const { createMetrics } = await import('../../src/prometheus/index.js');
+			const metrics = createMetrics();
+			const q = createJobQueue(client, {
+				metrics,
+				mapQueue: (name) => {
+					if (name === 'boom') throw new Error('mapper exploded');
+					if (name === 'empty') return '';
+					if (name === 'bad') return 123;
+					return name.startsWith('tenant:') ? 'tenant' : name;
+				}
+			});
+
+			await q.enqueue('tenant:alpha', { id: 1 });
+			await q.enqueue('tenant:beta', { id: 2 });
+			const [a] = await q.claim('tenant:alpha');
+			const [b] = await q.claim('tenant:beta');
+			await q.complete(a);
+			await q.fail(b);
+
+			await q.enqueue('boom', { id: 3 });
+			await q.enqueue('empty', { id: 4 });
+			await q.enqueue('bad', { id: 5 });
+
+			const out = metrics.serialize();
+			expect(out).toMatch(/jobs_enqueued_total\{queue="tenant"\} 2/);
+			expect(out).toMatch(/jobs_claimed_total\{queue="tenant"\} 2/);
+			expect(out).toMatch(/jobs_completed_total\{queue="tenant"\} 1/);
+			expect(out).toMatch(/jobs_failed_total\{queue="tenant"\} 1/);
+			expect(out).toMatch(/jobs_enqueued_total\{queue="other"\} 3/);
+			expect(out).not.toContain('tenant:alpha');
+			expect(out).not.toContain('tenant:beta');
+			q.destroy();
 		});
 	});
 });
