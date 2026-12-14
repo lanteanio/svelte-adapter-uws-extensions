@@ -35,6 +35,7 @@
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { withTransaction } from '../shared/pg-tx.js';
 import { createStoreSchema } from './migrations.js';
+import { withTimeoutSignal } from './_timeout-signal.js';
 import { withBreaker } from './_breaker.js';
 import { alarmBucketSql, compactAlarmHistory, COMPACT_ALARM_BELOW } from './_alarm-capacity.js';
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
@@ -348,7 +349,7 @@ export function createAlarmStore(client, options = {}) {
 		async clear() {
 			await withBreaker(b, async () => {
 				await ensureTable();
-				const connection = await client.connect({ signal: AbortSignal.timeout(10000) });
+				const connection = await withTimeoutSignal(10000, signal => client.connect({ signal }));
 				let failed = true, disconnected = null;
 				const onError = error => { disconnected = error; };
 				connection.on?.('error', onError);

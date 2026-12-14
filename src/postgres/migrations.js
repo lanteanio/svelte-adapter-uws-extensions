@@ -2,6 +2,7 @@ import { incompatibleTrigger } from './_schema-triggers.js';
 import { schemaFor } from './_schema.js';
 import { schemaExpression } from './_schema-expression.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
+import { withTimeoutSignal } from './_timeout-signal.js';
 import { defineOptions, option } from '../shared/options.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -225,7 +226,7 @@ export async function migrate(client, options) {
 			attributes: { indicator: poolerIndicator, store: schema.store }
 		});
 	}
-	const connection = await client.connect({ signal: AbortSignal.timeout(10000) });
+	const connection = await withTimeoutSignal(10000, signal => client.connect({ signal }));
 	let disconnected = null;
 	const onError = error => { disconnected = error; };
 	connection.on?.('error', onError);
@@ -398,7 +399,7 @@ function columnProblem(actual, [, type, required, fallback]) {
 export async function validateSchema(client, options) {
 	options = validateCatalogOptions(options);
 	const schema = schemaFor(options);
-	const query = (text, values) => client.query({ text, values, query_timeout: 10000 }, undefined, { signal: AbortSignal.timeout(10000) });
+	const query = (text, values) => withTimeoutSignal(10000, signal => client.query({ text, values, query_timeout: 10000 }, undefined, { signal }));
 	const ledger = await query('SELECT to_regclass($1) IS NOT NULL AS present', [LEDGER]);
 	if (ledger.rows[0]?.present) {
 		const { rows } = await query(`SELECT store, version, checksum FROM ${LEDGER} WHERE table_name = $1 ORDER BY version`, [schema.table]);

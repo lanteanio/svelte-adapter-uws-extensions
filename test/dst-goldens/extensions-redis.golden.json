@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "backend": "redis",
+  "swarm": {
+    "faultMode": "random",
+    "faultProbability": 0.5,
+    "faultProfile": {
+      "reorder": 0.6,
+      "duplicate": 0.3,
+      "maxJitterMs": 30
+    },
+    "base": {
+      "instances": 3
+    }
+  },
+  "entries": [
+    {
+      "seed": "1",
+      "faulted": true,
+      "fingerprint": "39b2c004",
+      "violations": 0
+    },
+    {
+      "seed": "2",
+      "faulted": true,
+      "fingerprint": "d05e98e3",
+      "violations": 0
+    },
+    {
+      "seed": "3",
+      "faulted": false,
+      "fingerprint": "85c9ff75",
+      "violations": 0
+    },
+    {
+      "seed": "4",
+      "faulted": false,
+      "fingerprint": "76f5c377",
+      "violations": 0
+    },
+    {
+      "seed": "5",
+      "faulted": true,
+      "fingerprint": "2d60f1f7",
+      "violations": 0
+    },
+    {
+      "seed": "6",
+      "faulted": true,
+      "fingerprint": "20fec26f",
+      "violations": 0
+    },
+    {
+      "seed": "7",
+      "faulted": false,
+      "fingerprint": "86afbde5",
+      "violations": 0
+    },
+    {
+      "seed": "8",
+      "faulted": false,
+      "fingerprint": "25e4c538",
+      "violations": 0
+    },
+    {
+      "seed": "9",
+      "faulted": true,
+      "fingerprint": "65444ea2",
+      "violations": 0
+    },
+    {
+      "seed": "10",
+      "faulted": false,
+      "fingerprint": "a969e271",
+      "violations": 0
+    },
+    {
+      "seed": "11",
+      "faulted": true,
+      "fingerprint": "bb4fbac0",
+      "violations": 0
+    },
+    {
+      "seed": "12",
+      "faulted": false,
+      "fingerprint": "aee0ca0f",
+      "violations": 0
+    }
+  ],
+  "summary": {
+    "total": 12,
+    "passed": 12,
+    "failed": 0,
+    "faulted": 6
+  }
+}

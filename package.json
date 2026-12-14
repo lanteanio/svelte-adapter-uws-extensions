@@ -276,6 +276,7 @@
 		"test:leak": "node scripts/leak-lane.js",
 		"test:leak:cluster": "node scripts/leak-lane.js --backend cluster",
 		"smoke": "node scripts/smoke.js",
+		"sim:golden": "node scripts/sim-golden.js",
 		"siblings": "node scripts/siblings.js",
 		"check:format": "node scripts/check-formatting.js",
 		"verify:fast": "npm run check",

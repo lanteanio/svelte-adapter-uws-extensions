@@ -11,6 +11,7 @@ import { registerClusterHealth, finiteReading } from '../shared/cluster-dashboar
 import pg from 'pg';
 import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
 import { createPoolOperations, isPgTimeout, stripPreparedName } from './_pool-operations.js';
+import { withTimeoutSignal } from './_timeout-signal.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
@@ -225,11 +226,14 @@ export function createPgClient(opts) {
 
 		async check({ timeoutMs = 5000 } = {}) {
 			if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw new TypeError('postgres check: timeoutMs must be a positive timer-sized integer');
-			const signal = AbortSignal.timeout(timeoutMs);
-			const result = await operations.query({ text: 'SHOW server_version_num', query_timeout: timeoutMs }, undefined, { signal }).catch(error => {
+			const result = await withTimeoutSignal(timeoutMs, signal => operations.query(
+				{ text: 'SHOW server_version_num', query_timeout: timeoutMs },
+				undefined,
+				{ signal }
+			).catch(error => {
 				if (signal.aborted && error === signal.reason) throw new TimeoutError('postgres', 'check', timeoutMs, error);
 				throw error;
-			});
+			}));
 			if (poolFailedAt !== null) reportPoolRecovered();
 			const version = result.rows[0]?.server_version_num;
 			if (typeof version !== 'string' || !/^\d{5,6}$/.test(version) || Number(version) < 160000) throw new Error('postgres check: PostgreSQL 16 or newer is required');

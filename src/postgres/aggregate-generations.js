@@ -3,6 +3,7 @@ import { defineOptions, option } from '../shared/options.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { erasureTransaction } from './_erasure-transaction.js';
+import { withTimeoutSignal } from './_timeout-signal.js';
 
 const validateOptions = defineOptions({
 	factory: 'createAggregateGenerationStore',
@@ -45,11 +46,11 @@ export function createAggregateGenerationStore(client, options) {
 		async readGeneration(topic) {
 			checkTopic(topic);
 			await schema.ensure();
-			const { rows: [row] } = await client.query({
+			const { rows: [row] } = await withTimeoutSignal(10000, signal => client.query({
 				text: `SELECT pg_is_in_recovery() AS standby,
 					(SELECT mark::text FROM ${marks} WHERE namespace = $1 AND topic = $2) AS mark`,
 				values: [namespace, Buffer.from(topic, 'utf16le')], query_timeout: 5000
-			}, undefined, { signal: AbortSignal.timeout(10000) });
+			}, undefined, { signal }));
 			if (row.standby) throw new Error('postgres aggregate generations: readGeneration requires a primary connection');
 			return token(row.mark ?? '0');
 		},

@@ -38,6 +38,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve, join, relative, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './is-main.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const strict = process.argv.includes('--strict');
@@ -73,19 +74,23 @@ const SKIP_SEGMENTS = new Set([
 const SKIP_SUFFIX = ['.test.js', '.spec.js', '.config.js', '.config.mjs', '.d.ts'];
 
 // Ordered most-specific-first so a dotted form wins over the bare form on the
-// same line (we report one primitive per line).
+// same line (we report one primitive per line). Qualified forms match both
+// calls and value references (`const fn = opts.now || Date.now`).
 const PATTERNS = [
-	['Date.now', /\bDate\s*\.\s*now\s*\(/],
+	['Date.now', /\bDate\s*\.\s*now\b/],
 	['new Date', /\bnew\s+Date\s*\(/],
-	['performance.now', /\bperformance\s*\.\s*now\s*\(/],
-	['Math.random', /\bMath\s*\.\s*random\s*\(/],
-	['crypto.randomUUID', /\bcrypto\s*\.\s*randomUUID\s*\(/],
-	['crypto.randomBytes', /\bcrypto\s*\.\s*randomBytes\s*\(/],
-	['crypto.randomInt', /\bcrypto\s*\.\s*randomInt\s*\(/],
+	['performance.now', /\bperformance\s*\.\s*now\b/],
+	['Math.random', /\bMath\s*\.\s*random\b/],
+	['AbortSignal.timeout', /\bAbortSignal\s*\.\s*timeout\b/],
+	['crypto.randomUUID', /\bcrypto\s*\.\s*randomUUID\b/],
+	['crypto.randomBytes', /\bcrypto\s*\.\s*randomBytes\b/],
+	['crypto.randomInt', /\bcrypto\s*\.\s*randomInt\b/],
 	['getRandomValues', /\bgetRandomValues\s*\(/],
 	['randomUUID', /\brandomUUID\s*\(/],
 	['randomBytes', /\brandomBytes\s*\(/],
 	['randomInt', /\brandomInt\s*\(/],
+	['requestAnimationFrame', /\brequestAnimationFrame\s*\(/],
+	['cancelAnimationFrame', /\bcancelAnimationFrame\s*\(/],
 	['setTimeout', /\bsetTimeout\s*\(/],
 	['setInterval', /\bsetInterval\s*\(/],
 	['setImmediate', /\bsetImmediate\s*\(/],
@@ -147,9 +152,8 @@ function runtimeImportedNames(text) {
 	return names;
 }
 
-function scanFile(rel) {
+export function scanSourceText(rel, text) {
 	const findings = [];
-	const text = readFileSync(join(root, rel), 'utf8');
 	const seamNames = runtimeImportedNames(text);
 	const lines = text.split(/\r?\n/);
 	for (let i = 0; i < lines.length; i++) {
@@ -163,7 +167,7 @@ function scanFile(rel) {
 				// the seam helper, not the native primitive - skip it. The qualified
 				// native forms are never in SEAM_SUPPRESSIBLE, so `crypto.randomBytes`
 				// and the like still trip even in a seam-importing file.
-				if (SEAM_SUPPRESSIBLE.has(name) && seamNames.has(name)) break;
+				if (SEAM_SUPPRESSIBLE.has(name) && seamNames.has(name)) continue;
 				findings.push({ rel, line: i + 1, primitive: name, snippet: trimmed.slice(0, 80) });
 				break; // one primitive per line keeps the report readable
 			}
@@ -172,38 +176,44 @@ function scanFile(rel) {
 	return findings;
 }
 
-const files = [];
-walk(root, files);
-files.sort();
+function scanFile(rel) {
+	return scanSourceText(rel, readFileSync(join(root, rel), 'utf8'));
+}
 
-const all = [];
-for (const rel of files) all.push(...scanFile(rel));
+if (isMain(import.meta)) {
+	const files = [];
+	walk(root, files);
+	files.sort();
 
-const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-console.log(`check-determinism: ${pkg.name}@${pkg.version}`);
-console.log(`  ${files.length} framework source file(s) scanned, ${all.length} raw native-primitive call site(s) found.`);
+	const all = [];
+	for (const rel of files) all.push(...scanFile(rel));
 
-const errors = all.filter((f) => strict || isEnforced(f.rel));
-const warnings = all.filter((f) => !errors.includes(f));
+	const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+	console.log(`check-determinism: ${pkg.name}@${pkg.version}`);
+	console.log(`  ${files.length} framework source file(s) scanned, ${all.length} raw native-primitive call site(s) found.`);
 
-// Per-file summary so pretest output stays bounded; --verbose lists each site.
-const byFile = new Map();
-for (const f of warnings) byFile.set(f.rel, (byFile.get(f.rel) || 0) + 1);
-if (byFile.size) {
-	console.log(`  warn (route these through runtime.js as their area is migrated):`);
-	for (const [rel, n] of [...byFile.entries()].sort()) {
-		console.log(`    ~ ${rel}: ${n}`);
-		if (verbose) for (const f of warnings.filter((w) => w.rel === rel)) {
-			console.log(`        ${f.line}: ${f.primitive}  ${f.snippet}`);
+	const errors = all.filter((f) => strict || isEnforced(f.rel));
+	const warnings = all.filter((f) => !errors.includes(f));
+
+	// Per-file summary so pretest output stays bounded; --verbose lists each site.
+	const byFile = new Map();
+	for (const f of warnings) byFile.set(f.rel, (byFile.get(f.rel) || 0) + 1);
+	if (byFile.size) {
+		console.log(`  warn (route these through runtime.js as their area is migrated):`);
+		for (const [rel, n] of [...byFile.entries()].sort()) {
+			console.log(`    ~ ${rel}: ${n}`);
+			if (verbose) for (const f of warnings.filter((w) => w.rel === rel)) {
+				console.log(`        ${f.line}: ${f.primitive}  ${f.snippet}`);
+			}
 		}
 	}
-}
 
-if (errors.length) {
-	console.error(`\ncheck-determinism FAILED (${errors.length} enforced violation(s)):`);
-	for (const f of errors) console.error(`  x ${f.rel}:${f.line}  ${f.primitive}  ${f.snippet}`);
-	console.error(`  Route these through runtime.js, or annotate the line with "// determinism-allow: <reason>".`);
-	process.exit(1);
-}
+	if (errors.length) {
+		console.error(`\ncheck-determinism FAILED (${errors.length} enforced violation(s)):`);
+		for (const f of errors) console.error(`  x ${f.rel}:${f.line}  ${f.primitive}  ${f.snippet}`);
+		console.error(`  Route these through runtime.js, or annotate the line with "// determinism-allow: <reason>".`);
+		process.exit(1);
+	}
 
-console.log(`  OK - no enforced violations${strict ? '' : ' (warn mode)'}.`);
+	console.log(`  OK - no enforced violations${strict ? '' : ' (warn mode)'}.`);
+}
