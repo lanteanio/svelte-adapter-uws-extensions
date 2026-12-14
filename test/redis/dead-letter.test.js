@@ -723,22 +723,34 @@ describe('redis dead-letter purgeUser failure handling and chunking', () => {
 		} finally { queue.destroy(); }
 	});
 
-	it('throws ERASURE_INCOMPLETE when a stored record cannot be decoded', async () => {
+	it.each([
+		['is not JSON', '{not-valid-json'],
+		['is null', 'null'],
+		['is not an object', '[1]'],
+		['has no topic', '{}'],
+		['has a topic that is not a string', '{"topic":7,"data":{"author":"u1","email":"a@example.com"}}']
+	])('removes readable records and names by id one that %s', async (_, raw) => {
 		const client = mockRedisClient('dlq-corrupt:');
 		const store = createDeadLetter(client, {
 			forgetUserId: (record) => record.data?.author || null
 		});
 		try {
 			await store.add(rec({ data: { author: 'u1' }, failedAt: 10 }));
-			await client.redis.hset(client.key('dlq:recs:{dlq}'), '999', '{not-valid-json');
+			const records = client.key('dlq:recs:{dlq}');
+			await client.redis.hset(records, '999', raw);
 
-			await expect(store.purgeUser(null, 'u1')).rejects.toMatchObject({
-				code: 'ERASURE_INCOMPLETE',
-				erasureIncomplete: true,
-				corruptRecordId: '999',
-				removed: 1
-			});
+			const error = await store.purgeUser(null, 'u1').catch(e => e);
+			expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
+			expect(error.message).toContain('record 999 is unreadable');
+			expect(error.message).not.toContain('a@example.com');
+			expect(Object.keys(error).sort()).toEqual(['code', 'erasureIncomplete', 'removed']);
 			expect(await store.count()).toBe(0);
+
+			await client.redis.hdel(records, '999');
+			await client.redis.hset(records, 'user@example.com', raw);
+			const unnamed = await store.purgeUser(null, 'u1').catch(e => e);
+			expect(unnamed.message).toContain('a record is unreadable');
+			expect(unnamed.message).not.toContain('user@example.com');
 		} finally {
 			store.destroy();
 		}

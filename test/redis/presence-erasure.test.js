@@ -1,0 +1,536 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPresence } from '../../src/redis/presence.js';
+import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { mockPlatform } from '../helpers/mock-platform.js';
+import { mockWs } from '../helpers/mock-ws.js';
+import { announcesErasure, clientRoster, holdFrames, parkFrame } from '../helpers/park-frame.js';
+
+const ROOM = '__presence:room';
+let client;
+const trackers = [];
+beforeEach(() => {
+	vi.useFakeTimers();
+	client = mockRedisClient();
+});
+afterEach(() => {
+	for (const tracker of trackers.splice(0)) tracker.destroy();
+	vi.useRealTimers();
+});
+
+function worker(options = {}) {
+	const tracker = createPresence(client, { heartbeat: 1000, select: user => ({ id: user.id, name: user.name }), ...options });
+	trackers.push(tracker);
+	const platform = mockPlatform();
+	return {
+		tracker, platform,
+		join: async (id, name = id) => {
+			const ws = mockWs({ id, name });
+			await tracker.join(ws, 'room', platform);
+			return ws;
+		},
+		roster: () => { tracker.flushDiffs(); return clientRoster(platform.published); }
+	};
+}
+
+/** A worker whose subscriber receives the first matching frame late. */
+function delayed(matches, options) {
+	const duplicate = client.duplicate;
+	const parked = parkFrame(client, matches);
+	const peer = worker(options);
+	return { peer, parked, ready: () => { client.duplicate = duplicate; } };
+}
+
+describe.each([0, 5000])('a join that follows an erasure (grace %i)', grace => {
+	it('survives the announcement that arrives after it', async () => {
+		const { peer: host, parked, ready } = delayed(announcesErasure, { grace });
+		const first = await host.join('alice', 'Old');
+		ready();
+		const eraser = worker({ grace });
+		await eraser.join('bob');
+		expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+		const release = await parked;
+		await host.tracker.leave(first, host.platform);
+		const again = await host.join('alice', 'New');
+		release();
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(again.isSubscribed(ROOM)).toBe(true);
+		expect(host.tracker.metrics().totalOnline).toBe(1);
+		expect(host.roster().alice).toEqual({ id: 'alice', name: 'New' });
+		expect(eraser.roster().alice).toEqual({ id: 'alice', name: 'New' });
+		expect(await eraser.tracker.list('room')).toContainEqual({ id: 'alice', name: 'New' });
+		expect(host.tracker._consistencyAuditor.runOnce()).toEqual([]);
+	});
+
+	it.each(['Alice', 'Renamed'])('retires only the older tab of the same worker (second tab named %s)', async name => {
+		const { peer: host, parked, ready } = delayed(announcesErasure, { grace });
+		const first = await host.join('alice', 'Alice');
+		ready();
+		const eraser = worker({ grace });
+		await eraser.join('bob');
+		await host.tracker.update(first, 'room', { color: 'before' }, host.platform);
+		expect(host.roster().alice).toEqual({ id: 'alice', name: 'Alice', color: 'before' });
+		expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+		const release = await parked;
+		// The erased tab is still connected, so this join finds a local member.
+		const second = await host.join('alice', name);
+		expect(await eraser.tracker.list('room')).toContainEqual({ id: 'alice', name });
+		release();
+		host.platform.reset();
+		eraser.platform.reset();
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(first.isSubscribed(ROOM)).toBe(false);
+		expect(second.isSubscribed(ROOM)).toBe(true);
+		for (const { platform, roster } of [host, eraser]) {
+			expect(roster().alice).toEqual({ id: 'alice', name });
+			expect(JSON.stringify(platform.published)).not.toContain('before');
+		}
+		await host.tracker.leave(second, host.platform);
+		expect(eraser.roster()).not.toHaveProperty('alice');
+		expect(await eraser.tracker.list('room')).toEqual([{ id: 'bob', name: 'bob' }]);
+	});
+
+	it('removes its row when only the erased tab is left', async () => {
+		const { peer: host, parked, ready } = delayed(announcesErasure, { grace });
+		const first = await host.join('alice', 'Old');
+		ready();
+		const eraser = worker({ grace });
+		await eraser.join('bob');
+		await eraser.tracker.purgeUser(null, 'alice');
+		const release = await parked;
+		const second = await host.join('alice', 'New');
+		await host.tracker.leave(second, host.platform);
+		release();
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(first.isSubscribed(ROOM)).toBe(false);
+		expect(eraser.roster()).not.toHaveProperty('alice');
+		expect(await eraser.tracker.list('room')).toEqual([{ id: 'bob', name: 'bob' }]);
+		expect(host.tracker.metrics().totalOnline).toBe(0);
+	});
+});
+
+it.each(['PRESENCE_FINALIZE', 'HGETALL'])('completes a join that an erasure overtakes before its %s', async step => {
+	const a = worker(), b = worker();
+	await a.join('bob');
+	await b.join('dan');
+	const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+	const method = step === 'HGETALL' ? 'hgetall' : 'eval';
+	const run = client.redis[method].bind(client.redis);
+	const spy = vi.spyOn(client.redis, method).mockImplementation(async (...args) => {
+		if (step === 'HGETALL' || args[0].includes(step)) {
+			spy.mockRestore();
+			paused.resolve();
+			await resume.promise;
+		}
+		return run(...args);
+	});
+	const joining = b.join('alice');
+	await paused.promise;
+	await a.tracker.purgeUser(null, 'alice');
+	resume.resolve();
+	const ws = await joining;
+	expect(ws.isSubscribed(ROOM)).toBe(true);
+	expect(await a.tracker.list('room')).toContainEqual({ id: 'alice', name: 'alice' });
+	expect(a.roster()).toHaveProperty('alice');
+	expect(b.roster()).toHaveProperty('alice');
+	expect(b.tracker._consistencyAuditor.runOnce()).toEqual([]);
+});
+
+describe('a delayed heartbeat from before the erasure', () => {
+	// Replies about the roster row take longer than the peer frames around them.
+	async function scene() {
+		const { peer: viewer, parked, ready } = delayed(frame => frame.event === 'heartbeat' && frame.payload.alice);
+		await viewer.join('bob');
+		ready();
+		const host = worker();
+		await host.join('alice', 'Old');
+		await vi.advanceTimersByTimeAsync(1000);
+		const release = await parked;
+		await viewer.tracker.purgeUser(null, 'alice');
+		const read = client.redis.hget.bind(client.redis);
+		vi.spyOn(client.redis, 'hget').mockImplementation(async (key, field) => {
+			const value = await read(key, field);
+			if (key === client.key('presence:topic:{room}')) await new Promise(resolve => setTimeout(resolve, 80));
+			return value;
+		});
+		return { viewer, host, release };
+	}
+
+	it('does not hide a join that arrives right behind it', async () => {
+		const { viewer, host, release } = await scene();
+		release();
+		await vi.advanceTimersByTimeAsync(20);
+		expect(viewer.roster()).not.toHaveProperty('alice');
+		await host.join('alice', 'New');
+		await vi.advanceTimersByTimeAsync(100);
+		expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'New' });
+		release();
+		expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'New' });
+	});
+
+	it('does not bring a member back that joined again and left', async () => {
+		const { viewer, host, release } = await scene();
+		const again = await host.join('alice', 'New');
+		await host.tracker.leave(again, host.platform);
+		release();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(viewer.roster()).not.toHaveProperty('alice');
+	});
+});
+
+it('ignores an announcement overtaken by the join that followed the erasure', async () => {
+	const { peer: viewer, parked, ready } = delayed(announcesErasure);
+	await viewer.join('bob');
+	ready();
+	const host = worker(), eraser = worker();
+	await host.join('alice', 'Old');
+	await eraser.tracker.purgeUser(null, 'alice');
+	const release = await parked;
+	await host.join('alice', 'New');
+	release();
+	expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'New' });
+});
+
+it('keeps members that joined again in the heartbeats of a large room', async () => {
+	const limits = { maxEnvelopeBytes: 512 }, ids = Array.from({ length: 12 }, (_, i) => 'member' + i);
+	const viewer = worker(limits), host = worker(limits);
+	await viewer.join('bob');
+	for (const id of ids) await host.join(id);
+	for (const id of ids.slice(0, 8)) await viewer.tracker.purgeUser(null, id);
+	for (const id of ids.slice(0, 8)) await host.join(id);
+	viewer.platform.reset();
+	const publish = vi.spyOn(client.redis, 'publish');
+	await vi.advanceTimersByTimeAsync(1000);
+	const sizes = publish.mock.calls.filter(([, wire]) => wire.includes('"heartbeat"')).map(([, wire]) => Buffer.byteLength(wire));
+	expect(sizes.length).toBeGreaterThan(2);
+	expect(Math.max(...sizes)).toBeLessThanOrEqual(512);
+	expect(Object.keys(viewer.roster()).sort()).toEqual([...ids, 'bob'].sort());
+});
+
+it('erases its own members of topics that have no trace left in Redis', async () => {
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, announcesErasure);
+	const host = worker({ heartbeat: 60000, ttlSeconds: 2, grace: 60000 });
+	const live = await host.join('alice');
+	const dropped = mockWs({ id: 'alice', name: 'alice' });
+	await host.tracker.join(dropped, 'other', host.platform);
+	await host.tracker.hooks.close(dropped, { platform: host.platform, code: 1006 });
+	await host.join('bob');
+	client.duplicate = duplicate;
+	const eraser = worker({ ttlSeconds: 2 });
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(2);
+	expect(held.frames).toHaveLength(2);
+	// The receipts expire as well, and this worker's next heartbeat is far off.
+	await vi.advanceTimersByTimeAsync(3000);
+	for (const key of (await client.redis.scan('0'))[1]) expect(await client.redis.hgetall(key)).toEqual({});
+	// Even if this worker's wall clock stepped backwards below joined, local purge still retires alice.
+	vi.setSystemTime(Date.now() - 120_000);
+	expect(host.tracker.metrics().totalOnline).toBe(2);
+	expect(await host.tracker.purgeUser('tenant', 'alice')).toBe(0);
+	expect(host.tracker.metrics().totalOnline).toBe(2);
+	expect(await host.tracker.purgeUser(null, 'alice')).toBe(0);
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	expect(live.isSubscribed(ROOM)).toBe(false);
+	expect(host.roster()).not.toHaveProperty('alice');
+	expect(host.tracker._consistencyAuditor.runOnce()).toEqual([]);
+	host.platform.reset();
+	await vi.advanceTimersByTimeAsync(60000);
+	expect(JSON.stringify(host.platform.published)).not.toContain('alice');
+});
+
+it('ends a hold whose erasure announcement was missed', async () => {
+	const { peer: host, parked, ready } = delayed(announcesErasure, { grace: 60000 });
+	const alice = await host.join('alice');
+	await host.join('bob');
+	await host.tracker.hooks.close(alice, { platform: host.platform, code: 1006 });
+	ready();
+	await worker().tracker.purgeUser(null, 'alice');
+	await parked;
+	await vi.advanceTimersByTimeAsync(1100);
+	expect(host.roster()).not.toHaveProperty('alice');
+	host.platform.reset();
+	await vi.advanceTimersByTimeAsync(3000);
+	expect(Object.keys(host.roster())).toEqual(['bob']);
+});
+
+it('does not restore a member that was erased while its rows were missing', async () => {
+	const { peer: host, ready } = delayed(announcesErasure);
+	await host.join('alice');
+	await host.join('bob');
+	ready();
+	const eraser = worker();
+	await eraser.join('eve');
+	await eraser.tracker.purgeUser(null, 'alice');
+	await vi.advanceTimersByTimeAsync(1500);
+	expect((await eraser.tracker.list('room')).map(user => user.id).sort()).toEqual(['bob', 'eve']);
+	expect(host.roster()).not.toHaveProperty('alice');
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	expect(host.tracker._consistencyAuditor.runOnce()).toEqual([]);
+});
+
+it('orders an erasure by a worker whose clock runs behind', async () => {
+	const eraser = worker(), host = worker();
+	await eraser.join('bob');
+	vi.setSystemTime(Date.now() + 60_000);
+	await host.join('alice', 'Old');
+	vi.setSystemTime(Date.now() - 120_000);
+	await eraser.tracker.purgeUser(null, 'alice');
+	expect(host.tracker.metrics().totalOnline).toBe(0);
+	await host.join('alice', 'New');
+	await vi.advanceTimersByTimeAsync(1500);
+	expect(eraser.roster().alice).toEqual({ id: 'alice', name: 'New' });
+});
+
+it.each([
+	{ event: 'leave', payload: { key: 'bob', data: null, erased: 'soon' } },
+	{ event: 'join', payload: { key: 'bob', data: { id: 'bob' }, joined: {}, erased: 1 } },
+	{ event: 'heartbeat', payload: { bob: { id: 'bob' } }, joined: 'x' },
+	{ event: 'heartbeat', payload: { bob: { id: 'bob' } }, joined: null }
+])('ignores malformed stamps in $event frames', async frame => {
+	const a = worker();
+	const bob = await a.join('bob');
+	await client.redis.publish(client.key('presence:events:room'), JSON.stringify({ instanceId: 'other', topic: 'room', ...frame }));
+	await vi.advanceTimersByTimeAsync(1500);
+	expect(bob.isSubscribed(ROOM)).toBe(true);
+	expect(a.roster()).toHaveProperty('bob');
+});
+
+it('retires an older erased tab when a second tab rejoins before the erasure leave arrives', async () => {
+	const { peer: host, ready } = delayed(announcesErasure, { heartbeat: 60000 });
+	const tab1 = await host.join('alice', 'Old');
+	ready();
+	const eraser = worker();
+	await eraser.join('bob');
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	// Erasure leave is parked and never arrives; tab2 joins on the same worker.
+	const tab2 = await host.join('alice', 'New');
+	expect(tab1.isSubscribed(ROOM)).toBe(false);
+	expect(tab2.isSubscribed(ROOM)).toBe(true);
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	// When tab2 leaves, alice leaves completely.
+	await host.tracker.leave(tab2, host.platform);
+	expect(host.tracker.metrics().totalOnline).toBe(0);
+	expect((await eraser.tracker.list('room')).map(u => u.id)).toEqual(['bob']);
+});
+
+it('rejects forged string or non-integer joined stamps in heartbeat frames after erasure', async () => {
+	const a = worker(), b = worker();
+	await a.join('bob');
+	await b.join('alice');
+	await a.tracker.purgeUser(null, 'alice');
+	a.platform.reset();
+	await client.redis.publish(client.key('presence:events:room'), JSON.stringify({
+		instanceId: 'forged', topic: 'room', event: 'heartbeat',
+		payload: { alice: { id: 'alice', name: 'Ghost' } },
+		joined: { alice: '9999999999999999' }
+	}));
+	expect(a.roster()).not.toHaveProperty('alice');
+});
+
+it('restores missing rows on the first probing heartbeat after an outage with a shared breaker', async () => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 500, probeConcurrency: 1 });
+	const host = worker({ breaker, heartbeat: 1000, ttlSeconds: 2 });
+	const observer = worker({ heartbeat: 1000, ttlSeconds: 2 });
+	await host.join('alice');
+	await observer.join('bob');
+	// Simulate Redis data loss + breaker open -> half-open probe on next tick.
+	const [, allKeys] = await client.redis.scan('0');
+	if (allKeys.length) await client.redis.del(...allKeys);
+	breaker.failure(new Error('down'));
+	expect(breaker.state).toBe('broken');
+	await vi.advanceTimersByTimeAsync(600);
+	expect(breaker.state).toBe('probing');
+	await vi.advanceTimersByTimeAsync(500);
+	// Probing heartbeat completes, closes breaker, and immediately confirms/restores alice.
+	expect(breaker.state).toBe('healthy');
+	expect((await observer.tracker.list('room')).map(u => u.id)).toContain('alice');
+});
+
+it('expires an unwritten grace hold when the shared circuit breaker is open at close', async () => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+	const a = worker({ breaker, grace: 500, heartbeat: 200 });
+	const b = worker({ heartbeat: 200 });
+	const alice = await a.join('alice');
+	await b.join('bob');
+	breaker.failure(new Error('redis down'));
+	expect(breaker.state).toBe('broken');
+	await a.tracker.hooks.close(alice, { platform: a.platform, code: 1006 });
+	breaker.reset();
+	await vi.advanceTimersByTimeAsync(700);
+	expect(b.roster()).not.toHaveProperty('alice');
+	expect((await b.tracker.list('room')).map(u => u.id)).toEqual(['bob']);
+});
+
+it('does not trip the shared breaker when an erasure leave exceeds maxEnvelopeBytes', async () => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+	const a = worker({ breaker, maxEnvelopeBytes: 64 });
+	await a.join('alice');
+	const err = await a.tracker.purgeUser(null, 'alice').catch(e => e);
+	expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
+	expect(breaker.state).toBe('healthy');
+});
+
+it('carries joined on field updates after an erasure so peers accept updates on the rejoin', async () => {
+	const a = worker(), b = worker();
+	await a.join('bob');
+	await b.join('alice', 'Old');
+	await a.tracker.purgeUser(null, 'alice');
+	const alice = await b.join('alice', 'New');
+	await b.tracker.update(alice, 'room', { status: 'typing' }, b.platform);
+	expect(a.roster().alice).toMatchObject({ id: 'alice', name: 'New', status: 'typing' });
+});
+
+it('retires a stale local membership when a peer rejoin overtakes the erasure announcement', async () => {
+	const { peer: host, parked, ready } = delayed(announcesErasure);
+	const oldTab = await host.join('alice', 'Old');
+	await host.join('bob');
+	ready();
+	const eraser = worker();
+	const rejoiner = worker();
+	await eraser.join('eve');
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	const release = await parked;
+	// Peer rejoin arrives on host before the parked erasure LEAVE.
+	await rejoiner.join('alice', 'Rejoined');
+	expect(oldTab.isSubscribed(ROOM)).toBe(false);
+	expect(host.tracker.metrics().totalOnline).toBe(1);
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Rejoined' });
+	// Late erasure announcement must not drop the peer's rejoined entry.
+	release();
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Rejoined' });
+	expect(host.tracker._consistencyAuditor.runOnce()).toEqual([]);
+});
+
+it('does not evict a live peer rejoin when a heartbeat discovers an erased hold', async () => {
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, frame => frame.payload?.key === 'alice');
+	const host = worker({ grace: 60000 });
+	const alice = await host.join('alice', 'Old');
+	await host.join('bob');
+	await host.tracker.hooks.close(alice, { platform: host.platform, code: 1006 });
+	client.duplicate = duplicate;
+	const peer = worker();
+	await peer.join('eve');
+	expect(await peer.tracker.purgeUser(null, 'alice')).toBe(1);
+	await peer.join('alice', 'Rejoined');
+	// Host missed both the erasure leave and the peer rejoin; its heartbeat
+	// reads the receipt and sees alice is publicly visible again in Redis.
+	expect(held.frames.length).toBeGreaterThanOrEqual(2);
+	host.platform.reset();
+	await vi.advanceTimersByTimeAsync(1100);
+	const leaves = host.platform.published
+		.filter(f => f.topic === ROOM && f.event === 'diff' && f.data?.leaves?.alice !== undefined);
+	expect(leaves).toEqual([]);
+	expect(await peer.tracker.list('room')).toContainEqual({ id: 'alice', name: 'Rejoined' });
+});
+
+it('preserves metadata.after across CONFIRM_MEMBER_SCRIPT so a subsequent worker stamps its join', async () => {
+	const host = worker({ heartbeat: 1000, ttlSeconds: 5 });
+	const peer = worker({ heartbeat: 1000, ttlSeconds: 5 });
+	await host.join('alice', 'Old');
+	await peer.join('bob');
+	await peer.tracker.purgeUser(null, 'alice');
+	await host.join('alice', 'After1');
+	// Wipe Redis (e.g. restart without persistence); heartbeat restores alice via CONFIRM_MEMBER_SCRIPT.
+	const [, allKeys] = await client.redis.scan('0');
+	if (allKeys.length) await client.redis.del(...allKeys);
+	await vi.advanceTimersByTimeAsync(1100);
+	const pendingRaw = await client.redis.hget(client.key('presence:pending:{room}'), 'alice');
+	expect(pendingRaw).toBeTruthy();
+	const metadata = JSON.parse(pendingRaw);
+	expect(Number(metadata.after)).toBeGreaterThan(0);
+	// A new worker joining alice reads metadata.after and includes joined in its heartbeat.
+	await peer.join('alice', 'After2');
+	const publish = vi.spyOn(client.redis, 'publish');
+	await vi.advanceTimersByTimeAsync(1100);
+	const heartbeats = publish.mock.calls
+		.filter(([, wire]) => wire.includes('"heartbeat"'))
+		.map(([, wire]) => JSON.parse(wire))
+		.filter(f => f.payload?.alice);
+	expect(heartbeats.some(f => f.joined && Number.isSafeInteger(f.joined.alice))).toBe(true);
+});
+
+it('omits erased PII from an in-flight sync when a peer rejoin overtakes the erasure leave', async () => {
+	const { peer: host, parked, ready } = delayed(announcesErasure, { topicThrottle: 0 });
+	const oldTab = await host.join('alice', 'Old');
+	await host.join('bob');
+	await host.tracker.update(oldTab, 'room', { color: 'before' }, host.platform);
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Old', color: 'before' });
+	ready();
+	const eraser = worker();
+	const rejoiner = worker();
+	await eraser.join('eve');
+
+	// Pause an observer sync() right after its pre-erasure HGETALL resolves.
+	const hgetallGate = Promise.withResolvers();
+	const hgetallPaused = Promise.withResolvers();
+	const origHgetall = client.redis.hgetall.bind(client.redis);
+	const spy = vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async (key) => {
+		const res = await origHgetall(key);
+		hgetallPaused.resolve();
+		await hgetallGate.promise;
+		return res;
+	});
+	const viewerWs = mockWs({ id: 'viewer' });
+	const syncing = host.tracker.sync(viewerWs, 'room', host.platform);
+	await hgetallPaused.promise;
+	spy.mockRestore();
+
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	const release = await parked;
+	// Peer rejoin carrying payload.erased arrives on host before the delayed erasure leave.
+	await rejoiner.join('alice', 'New');
+	host.tracker.flushDiffs();
+
+	hgetallGate.resolve();
+	await syncing;
+	const stateFrame = host.platform.sent.find(f => f.ws === viewerWs && f.topic === ROOM && f.event === 'state');
+	expect(stateFrame).toBeDefined();
+	expect(stateFrame.data.alice).toBeUndefined();
+	expect(JSON.stringify(stateFrame.data)).not.toContain('before');
+
+	release();
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'New' });
+});
+
+it('omits erased PII from an in-flight sync when a local rejoin overtakes the erasure leave', async () => {
+	const { peer: host, parked, ready } = delayed(announcesErasure, { topicThrottle: 0 });
+	const oldTab = await host.join('alice', 'Old');
+	await host.join('bob');
+	await host.tracker.update(oldTab, 'room', { color: 'before' }, host.platform);
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Old', color: 'before' });
+	ready();
+	const eraser = worker();
+	await eraser.join('eve');
+
+	// Pause an observer sync() right after its pre-erasure HGETALL resolves.
+	const hgetallGate = Promise.withResolvers();
+	const hgetallPaused = Promise.withResolvers();
+	const origHgetall = client.redis.hgetall.bind(client.redis);
+	const spy = vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async (key) => {
+		const res = await origHgetall(key);
+		hgetallPaused.resolve();
+		await hgetallGate.promise;
+		return res;
+	});
+	const viewerWs = mockWs({ id: 'viewer' });
+	const syncing = host.tracker.sync(viewerWs, 'room', host.platform);
+	await hgetallPaused.promise;
+	spy.mockRestore();
+
+	expect(await eraser.tracker.purgeUser(null, 'alice')).toBe(1);
+	const release = await parked;
+	// Local rejoin on host receives reply[8] receipt and commits before the delayed erasure leave.
+	await host.join('alice', 'Old');
+	host.tracker.flushDiffs();
+
+	hgetallGate.resolve();
+	await syncing;
+	const stateFrame = host.platform.sent.find(f => f.ws === viewerWs && f.topic === ROOM && f.event === 'state');
+	expect(stateFrame).toBeDefined();
+	expect(stateFrame.data.alice).toBeUndefined();
+	expect(JSON.stringify(stateFrame.data)).not.toContain('before');
+
+	release();
+	expect(host.roster().alice).toEqual({ id: 'alice', name: 'Old' });
+});

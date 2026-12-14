@@ -31,11 +31,12 @@ Both backends implement Realtime's asynchronous `DeadLetterStore` interface.
   [dead-letter migration guide](../../MIGRATION.md#dead-letter-continuation).
 - **Erasure.** With `forgetUserId: (record) => userId` configured, `purgeUser` removes the user's
   records for `live.forget` and blocks in-flight deliveries during the
-  erasure window. If a Redis record cannot be decoded, its owner is unknown.
-  Every purge rejects with `ERASURE_INCOMPLETE` until the record is repaired
-  or removed. The error includes the first unreadable record's numeric
-  queue ID as `corruptRecordId` when available. Repair the record and retry
-  the purge even when `removed` is positive.
+  erasure window. If a Redis record cannot be decoded or has no string
+  `topic`, its owner or tenant is unknown. Every purge then removes the
+  readable records and rejects with `ERASURE_INCOMPLETE` until that record is
+  repaired or removed. The error message names the numeric queue ID of the
+  first such record. Repair it and retry the purge even when `removed` is
+  positive.
 
 ## Redis options
 

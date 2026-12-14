@@ -62,12 +62,13 @@ links to individual options and examples.
 - With `localFanoutOnStorageFailure: true`, replay no longer delivers an event live that it may also have stored, so clients do not receive it a second time on replay. The fallback runs when the write was never sent or the server refused it, on every Redis client including a Cluster, `autoResendUnfulfilledCommands: true` and a connection of the application. A lost reply, failed replication confirmation or full replication writer never triggers it. PostgreSQL `publishBatch()` follows the same rule and rejects with `ReplayStorageError` after a lost reply.
 - On a Redis connection the application opened itself, a replay write that timed out while offline is no longer sent after the reconnect. The publish has already reported it as not stored.
 - PostgreSQL worker shutdown returns unstarted claims, including rows claimed during shutdown. `pg.end()` waits up to five seconds for these returns, also for a wrapper around a supplied pool, and destroys the remaining task runners of a client that owns its pool. An interrupted attempt that already started can be recovered after its lease expires.
-- Redis presence erasure treats user IDs literally and retires local tabs and heartbeats on workers that receive the leave. An incomplete Redis dead-letter purge identifies an unreadable record by `corruptRecordId` when available.
+- Redis presence erasure treats user IDs literally. It deletes the rows and publishes the leave in one atomic step, and every worker retires the member's earlier tabs and heartbeats, including a worker that missed the leave. A join right after `purgeUser()` is kept, and a join it overlaps runs again instead of failing.
+- An incomplete Redis dead-letter purge names the first unreadable record's ID in its error message. A record without a string `topic` now counts as unreadable, where the purge used to skip it and report success.
 - Redis registry routing and group subscriptions respect the shared circuit breaker. Replies to accepted requests, disconnect cleanup, the last session write and renewal of owned lock and leader leases can still run without settling another caller's probe.
 - An invalid or throwing degradation policy reports the affected field once per failure streak. The health transition still reaches clients without the rejected details.
 - Redis simulations report a `plugin-hook-failed` invariant violation when a requested plugin hook throws or rejects. A run with every presence subscription denied by a missing Lua interpreter can no longer look clean.
 - A degradation policy callback that returns `bannerCopy` keeps its other valid fields, including retry hints and jitter. The warning names `messageKey` as its replacement.
-- Redis presence checks a missing lease on the primary so a worker that missed a leave can retire stale local membership after erasure, expiry or `clear()`.
+- Redis presence writes the rows of connected members back on the next heartbeat after Redis loses them, for example in a restart without persistence, an outage longer than `ttlSeconds` or another instance's `clear()`. Until now `list()` and new snapshots lacked those members until they rejoined.
 - Sharded subscriptions retry redirected slots without disconnecting unrelated channels. A timed-out subscription checks ownership before closing a stalled subscriber socket.
 - Redis topic broadcasts keep settled replies through an event loop delay. They reserve a fifth of the remaining budget, up to 50 ms, for timeout results and the return trip.
 - Topic broadcasts and notifications still send once if the reply subscription stalls. Expired probes cannot change the breaker.
@@ -121,7 +122,7 @@ links to individual options and examples.
 - Redis and PostgreSQL connection strings in diagnostic text now mask credentials across escaped JSON, driver-specific delimiters and formatted messages.
 - Redis forget job stores sharing a client now use a single shutdown listener, released when the last store is destroyed.
 - Redis presence and registry erasure report refused leave and forget announcements with ERASURE_INCOMPLETE and the confirmed removal count.
-- A Redis presence worker can retry a refused erasure leave for the roster lifetime, even after another worker deleted the last user row. Retrying the announcement alone counts no additional removals.
+- Any Redis presence worker can repeat an erasure for the roster lifetime, even after another worker deleted the last user row. Announcing the leave again counts no additional removals.
 - Redis presence erasure retries find a surviving public roster entry even when Redis already removed every private membership key.
 - Redis Cluster presence and cursor erasure check the primary even when application reads can use lagging replicas.
 - Presence observers arriving after a local erasure or peer leave read the updated roster even when an older read is still pending.

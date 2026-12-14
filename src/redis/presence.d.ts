@@ -304,11 +304,14 @@ export interface RedisPresenceTracker {
 
 	/**
 	 * Right-to-erasure: remove a user from every presence topic across the
-	 * cluster (DEL the per-user hash + HDEL the topic hash + broadcast a leave).
+	 * cluster. Each topic's rows are deleted and the leave is published in one
+	 * atomic step.
 	 * Matches the configured selected key against userId, including any
 	 * reserved-prefix escaping. Glob characters in userId are literal.
-	 * This tracker and peers receiving the leave stop tracking every local
-	 * tab of the user in those topics. Returns the number of topics removed.
+	 * Every worker stops tracking the user's local tabs from before the
+	 * erasure, on the leave or, if it missed that, on its next heartbeat. A
+	 * join that follows the erasure is a new membership and is kept.
+	 * Returns the number of topics removed.
 	 * Failed removals and leave announcements reject with `ERASURE_INCOMPLETE`
 	 * and the confirmed count in `removed`.
 	 * A tenant matches only `@t/<tenantId>/` topics; null matches only topics
@@ -344,8 +347,8 @@ export interface RedisPresenceTracker {
 
 	/**
 	 * Delete every instance's presence entries under this client's keyPrefix.
-	 * Peers retire local memberships once their heartbeat confirms the owner
-	 * is gone. Members must rejoin to return to the shared roster.
+	 * Members connected to this instance must rejoin. Other instances keep
+	 * theirs and write the rows again on their next heartbeat.
 	 * Use destroy() for per-instance shutdown.
 	 */
 	clear(): Promise<void>;

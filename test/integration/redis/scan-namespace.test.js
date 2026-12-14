@@ -56,14 +56,21 @@ it.runIf(hashFieldTtl)('discovers and erases presence rows through both prefixes
 	} finally { tracker.destroy(); }
 });
 
-it.runIf(hashFieldTtl)('keeps only an expiring receipt until another worker retries a failed leave', async () => {
+it.runIf(hashFieldTtl)('keeps only an expiring receipt through which another worker retries a failed leave', async () => {
 	const options = isClusterBackend() ? { keyPrefix: driver, scaleReads: 'slave' } : { keyPrefix: driver };
 	const worker = createBackendClient({ keyPrefix: app, options });
 	const original = createPresence(client), retry = createPresence(worker);
 	const pending = client.key('presence:pending:{withdraw}'), roster = client.key('presence:topic:{withdraw}');
-	const send = vi.spyOn(client.redis, 'publish').mockRejectedValueOnce(new Error('refused'));
-	const resend = vi.spyOn(worker.redis, 'publish');
+	// Refuse the announcement the way an ACL does, where only that command of
+	// the erasure script answers with an error.
+	const define = client.redis.defineCommand.bind(client.redis);
+	const refused = vi.spyOn(client.redis, 'defineCommand').mockImplementation((name, { lua }) =>
+		define(name, { lua: lua.replace("try('PUBLISH'", "try('REFUSED'") }));
+	const heard = [];
+	const listener = client.duplicate();
+	listener.on('message', (_, raw) => heard.push(JSON.parse(raw)));
 	try {
+		await listener.subscribe(client.key('presence:events:withdraw'));
 		await client.redis.hset(roster, 'survivor', JSON.stringify({ id: 'survivor' }));
 		await expect(original.purgeUser(null, 'survivor')).rejects.toMatchObject({ code: 'ERASURE_INCOMPLETE', removed: 1 });
 		expect(await client.redis.hget(roster, 'survivor')).toBeNull();
@@ -72,14 +79,16 @@ it.runIf(hashFieldTtl)('keeps only an expiring receipt until another worker retr
 		expect(JSON.stringify(fields)).not.toContain('survivor');
 		const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, Object.keys(fields)[0]);
 		expect(ttl).toBeGreaterThan(0);
+		expect(heard).toEqual([]);
 		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
-		expect(resend).toHaveBeenCalledTimes(1);
-		expect(await client.redis.exists(pending)).toBe(0);
-		expect(await retry.purgeUser(null, 'survivor')).toBe(0);
-		expect(resend).toHaveBeenCalledTimes(1);
+		await expect.poll(() => heard).toEqual([expect.objectContaining({
+			event: 'leave', payload: { key: 'survivor', data: null, erased: Number(Object.values(fields)[0]) }
+		})]);
+		// The receipt outlives the announcement, for workers that missed it.
+		expect(await client.redis.hgetall(pending)).toEqual(fields);
 	} finally {
-		send.mockRestore();
-		resend.mockRestore();
+		refused.mockRestore();
+		await listener.quit();
 		original.destroy();
 		retry.destroy();
 		await worker.quit();

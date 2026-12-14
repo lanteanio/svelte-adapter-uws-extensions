@@ -106,11 +106,13 @@ const PREPARE_BATCH = 100;
 // Maximum record ids dropped per DROP_SCRIPT call during purgeUser.
 const PURGE_DROP_BATCH = 512;
 
-function incompleteDeadLetterErasure(removed, cause, corruptRecordId) {
-	const error = operationError('ERASURE_INCOMPLETE', 'redis dead-letter: purgeUser could not confirm complete erasure');
+// `unreadable` is a generated queue id, or '' for a record without one.
+function incompleteDeadLetterErasure(removed, cause, unreadable) {
+	let message = 'redis dead-letter: purgeUser could not confirm complete erasure';
+	if (unreadable !== undefined) message += unreadable ? `: record ${unreadable} is unreadable` : ': a record is unreadable';
+	const error = operationError('ERASURE_INCOMPLETE', message);
 	const props = { erasureIncomplete: true, removed };
 	if (cause !== undefined) props.cause = withoutCommandData(cause);
-	if (corruptRecordId !== undefined) props.corruptRecordId = corruptRecordId;
 	return Object.assign(error, props);
 }
 
@@ -875,13 +877,13 @@ export function createDeadLetter(client, options = {}) {
 			const ids = [];
 			let incomplete = false;
 			let firstFailure;
-			let corruptRecordId;
+			let unreadable;
 			for (const id of Object.keys(all)) {
 				const rec = parseRecord(id, all[id]);
-				if (!rec) {
-					// The topic and owner are unreadable. Name only a generated
-					// queue id so the caller can repair it and retry safely.
-					if (/^[1-9]\d{0,18}$/.test(id)) corruptRecordId ??= id;
+				if (typeof rec?.topic !== 'string') {
+					// Its owner or tenant is unknown. Name only a generated queue
+					// id so the caller can repair the record and retry safely.
+					unreadable ||= /^[1-9]\d{0,18}$/.test(id) ? id : '';
 					incomplete = true;
 					continue;
 				}
@@ -908,7 +910,7 @@ export function createDeadLetter(client, options = {}) {
 					if (err?.code === 'CIRCUIT_BROKEN') break;
 				}
 			}
-			if (incomplete) throw incompleteDeadLetterErasure(removed, firstFailure, corruptRecordId);
+			if (incomplete) throw incompleteDeadLetterErasure(removed, firstFailure, unreadable);
 			return removed;
 		},
 

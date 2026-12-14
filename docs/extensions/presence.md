@@ -61,7 +61,7 @@ in one Cluster slot so join, leave, update and grace scripts stay atomic.
 | --- | --- |
 | `presence:topic:{topic}` | One field per `userKey` holding JSON `{data, ts}`. Backs `list()` and `count()`. |
 | `presence:user:{topic}:{userKey}` | Membership tokens keyed by `instanceId` or, with grace, `instanceId:seq` and `grace:<owner>`. One field per live or held generation. |
-| `presence:pending:{topic}` | Private identity generations and committed-identity fences by `userKey`. Roster reads exclude this hash. |
+| `presence:pending:{topic}` | Private identity generations and committed-identity fences by `userKey`, and erasure receipts named by a digest of the key. Roster reads exclude this hash. |
 | `presence:grace:{topic}:{userKey}` | With `grace > 0`, one lease witness per held generation lets a late timer announce final departure once after the public row expires. Reconnects or intentional leaves on any worker retire held leases atomically. |
 
 `HPEXPIRE` expires fields individually after a crash or a grace period.
@@ -143,16 +143,36 @@ export async function close(ws, context) {
 | `update(ws, topic, fields, platform)` | Set dynamic fields on the present user as a field-level delta. See [Field-level updates](#field-level-updates). |
 | `list(topic)` | Get current users |
 | `count(topic)` | Count unique users |
-| `purgeUser(tenantId, userId)` | Remove the selected user from every matching topic. A null tenant selects unscoped topics. The user ID is literal, including glob characters. The erasing tracker and peers receiving the leave discard all local tabs for the member and stop their heartbeats. A failed removal or announcement rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. Retry to finish the erasure. |
+| `purgeUser(tenantId, userId)` | Remove the selected user from every matching topic. A null tenant selects unscoped topics. The user ID is literal, including glob characters. Every worker discards the member's local tabs from before the erasure and stops their heartbeats. A join after it is a new membership. A failed removal or announcement rejects with `ERASURE_INCOMPLETE` and the confirmed count in `removed`. Retry to finish the erasure. |
 | `metrics()` | Synchronous snapshot: `{ totalOnline, heartbeatLatencyMs, staleCleanedTotal }`. See [Metrics snapshot](#metrics-snapshot). |
 | `flushDiffs()` | Drain the pending `diff` buffer synchronously. Use in graceful-shutdown paths or tests that need the diff to land before the await chain continues. |
-| `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Other instances retire local memberships when their next successful heartbeat confirms the missing owner. Members must rejoin to appear in the shared roster again. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |
+| `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Members connected to this instance leave its roster and must rejoin. Other instances keep theirs and write the rows again on their next heartbeat. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |
 | `destroy()` | Stop heartbeat and subscriber |
 | `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
 
-On active channels each worker keeps a fingerprint of a recently erased key for one roster TTL, up to one million fingerprints. During this window a delayed heartbeat or join can restore the member only from its current Redis row. Late field changes alone cannot restore the member.
+**Erasure.** `purgeUser` deletes a member's rows and publishes the leave in one
+atomic step per topic. It also leaves a receipt in Redis for the roster
+lifetime. The receipt holds a digest of the key and a stamp, never the user
+ID. Joins and erasures of a member carry stamps in the order Redis ran them,
+whatever the workers' clocks say:
 
-A worker that misses a leave while disconnected checks a missing owner on its next successful heartbeat. If Redis confirms the membership has gone, including after expiry or `clear()`, the worker stops presenting it. An active membership on another worker remains visible. Grace holds use a read-only check of their Redis lease.
+- A worker drops heartbeats, joins and field changes that come from before
+  the erasure, even when they arrive after it.
+- A join that follows the erasure stays, even when the leave reaches that
+  worker late. Calling `join()` as soon as `purgeUser()` resolves is safe.
+- A worker that missed the leave finds the receipt on its next successful
+  heartbeat and retires the member then. Running `purgeUser` there works at
+  once, also for topics Redis no longer knows.
+
+Each worker remembers recent erasures on its active channels for one roster
+TTL, as fingerprints and at most one million.
+
+**Lost rows.** Missing rows without a receipt are not a departure. After a
+Redis restart without persistence, an outage longer than `ttlSeconds` or
+another instance's `clear()`, connected members keep their place and their
+subscription. The next successful heartbeat writes their rows back, durable
+fields included. Until then `list()` and new snapshots can lack them. A grace
+hold Redis never recorded still ends with its timer and announces the leave.
 
 ### Field-level updates
 

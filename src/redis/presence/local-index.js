@@ -19,7 +19,7 @@
  * @returns {{
  *   indexAdd: (topic: string, userKey: string, ws: any) => void,
  *   indexRemove: (topic: string, userKey: string, ws: any) => void,
- *   takeSockets: (topic: string, userKey: string) => Set<any> | undefined,
+ *   socketsFor: (topic: string, userKey: string) => Set<any> | undefined,
  *   findOtherWsData: (topic: string, userKey: string, exceptWs: any) => (Record<string, any> | null),
  *   topicKeyCount: (topic: string) => number,
  *   clear: () => void
@@ -46,15 +46,8 @@ export function createLocalIndex(wsTopics) {
 		if (topicMembers.size === 0) members.delete(topic);
 	}
 
-	// Erasure retires every tab at once. Detach the set before touching the
-	// sockets so a later join for the same key gets an independent set.
-	function takeSockets(topic, userKey) {
-		const topicMembers = members.get(topic);
-		const sockets = topicMembers?.get(userKey);
-		if (!sockets) return;
-		topicMembers.delete(userKey);
-		if (topicMembers.size === 0) members.delete(topic);
-		return sockets;
+	function socketsFor(topic, userKey) {
+		return members.get(topic)?.get(userKey);
 	}
 
 	function findOtherWsData(topic, userKey, exceptWs) {
@@ -89,5 +82,5 @@ export function createLocalIndex(wsTopics) {
 		members.clear();
 	}
 
-	return { indexAdd, indexRemove, takeSockets, findOtherWsData, topicKeyCount, clear };
+	return { indexAdd, indexRemove, socketsFor, findOtherWsData, topicKeyCount, clear };
 }

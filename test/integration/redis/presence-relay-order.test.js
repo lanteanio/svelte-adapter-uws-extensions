@@ -6,28 +6,7 @@ import { createPresence } from '../../../src/redis/presence.js';
 import { JOIN_SCRIPT, UPDATE_SCRIPT } from '../../../src/redis/presence/lua.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
-
-// Park one actual broker delivery at the selected receiver. Other workers and
-// later frames continue over real connections while the earlier frame waits.
-function parkFrame(client, matches) {
-	const seen = Promise.withResolvers();
-	let held = false;
-	const duplicate = client.duplicate.bind(client);
-	client.duplicate = (...args) => {
-		const sub = duplicate(...args), listen = sub.on;
-		sub.on = function(event, listener) {
-			if (event !== 'message') return listen.call(this, event, listener);
-			return listen.call(this, event, (channel, raw) => {
-				if (!held && matches(JSON.parse(raw))) {
-					held = true;
-					seen.resolve(() => listener(channel, raw));
-				} else listener(channel, raw);
-			});
-		};
-		return sub;
-	};
-	return seen.promise;
-}
+import { parkFrame } from '../../helpers/park-frame.js';
 
 describe.skipIf(!hashFieldTtl)('presence relay commit order across workers', () => {
 	const clients = [], trackers = [];

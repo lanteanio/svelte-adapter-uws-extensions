@@ -10,31 +10,28 @@
 
 import { LEASE_HELPERS } from './lease.js';
 
-// Keep only a nonce in the private roster until a purge's LEAVE succeeds.
-// An older publisher must not acknowledge a newer purge of the same member.
-// Redis does not roll back HSET on script errors. Check field expiry before
-// writing so a server without HPEXPIRE cannot retain a permanent receipt.
-// NX leaves an existing expiring receipt alone. HSET clears its TTL.
-export const PREPARE_ERASURE_LEAVE = `
-redis.call('HPEXPIRE', KEYS[1], ARGV[3], 'NX', 'FIELDS', 1, ARGV[1])
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-return redis.call('HPEXPIRE', KEYS[1], ARGV[3], 'FIELDS', 1, ARGV[1])
-`;
-
-export const ACK_ERASURE_LEAVE = `
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
-return redis.call('HDEL', KEYS[1], ARGV[1])
-`;
-
-// Cold-path identity comparison ignores object insertion order. Durable fields
-// and timestamps deliberately do not participate in the legacy-writer fence.
-const IDENTITY_HELPERS = `
+const DECODE_HELPER = `
 local function decode(raw)
   if not raw then return nil end
   local ok, value = pcall(cjson.decode, raw)
   if ok and type(value) == 'table' then return value end
   return nil
 end
+`;
+
+// Order the joins and erasures of one member. A stamp exceeds every earlier one
+// Redis still holds for that member, so worker clocks need not agree and a
+// clock that steps back cannot put a join before the erasure it followed.
+const STAMP_HELPER = `
+local function nextStamp(now, joined, erased)
+  return math.max(tonumber(now) or 0, (tonumber(joined) or 0) + 1, (tonumber(erased) or 0) + 1)
+end
+`;
+
+// Cold-path identity comparison ignores object insertion order. Durable fields
+// and timestamps deliberately do not participate in the legacy-writer fence.
+const IDENTITY_HELPERS = `
+${DECODE_HELPER}
 local function sameIdentity(a, b)
   local stack = {{a, b}}
   while #stack > 0 do
@@ -60,12 +57,15 @@ end
  * committed identities only. Ordered field writes share the private revision.
  * KEYS: membership hash, topic hash, private pending hash, all on {topic}.
  * ARGV: instance, user, selected entry JSON, timestamp, field TTL, optional token,
- * optional preserveLease ('1' to preserve longer held roster/pending TTLs).
+ * optional preserveLease ('1' to preserve longer held roster/pending TTLs),
+ * the member's erasure receipt field in the pending hash.
  * Tokenless callers retain the legacy immediate-write behavior.
- * Returns {firstInstance, previousEntry, reserved, generation, incarnation, fallback, revision}.
+ * Returns {firstInstance, previousEntry, reserved, generation, incarnation, fallback, revision,
+ * joined stamp, stamp of a retained erasure or ''}.
  */
 export const JOIN_SCRIPT = `
 ${IDENTITY_HELPERS}
+${STAMP_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local instance, user, token = ARGV[1], ARGV[2], ARGV[6]
 local ts, ttl = tonumber(ARGV[4]), tonumber(ARGV[5])
@@ -87,6 +87,9 @@ if not token then
   return {first and 1 or 0, raw or false, wrote and 1 or 0, 0, '', 0}
 end
 local metadata = decode(redis.call('HGET', pendingKey, user))
+local erased = ARGV[8] and redis.call('HGET', pendingKey, ARGV[8])
+local after = (erased and erased ~= '') and erased or (not first and metadata and metadata.after) or nil
+local joined = nextStamp(ts, metadata and metadata.joined, after)
 if first or not metadata or (not value and metadata.data) then
   metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, data=value and value.data}
 elseif not sameIdentity(metadata.data, value and value.data) then
@@ -103,6 +106,8 @@ if reserved then
   version = (tonumber(metadata.version) or 0) + 1
   metadata.version, metadata.ts, metadata.token = version, ts, token
 end
+metadata.joined = joined
+metadata.after = after
 local pendingTTL = ARGV[7] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
 redis.call('HSET', pendingKey, user, cjson.encode(metadata))
 redis.call('HPEXPIRE', pendingKey, math.max(ttl, pendingTTL), 'FIELDS', 1, user)
@@ -114,7 +119,8 @@ if ARGV[7] == '1' then
 else
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
 end
-return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.epoch, not value and 1 or 0, tonumber(metadata.revision) or 0}
+return {first and 1 or 0, raw or false, reserved and 1 or 0, version, metadata.epoch, not value and 1 or 0, tonumber(metadata.revision) or 0,
+  string.format('%.0f', joined), after or ''}
 `;
 
 /**
@@ -349,6 +355,114 @@ redis.call('HSET', topicKey, userKey, cjson.encode(parsed))
 redis.call('HPEXPIRE', topicKey, math.max(ttlMs, topicTTL), 'FIELDS', 1, userKey)
 if ARGV[6] then return revision end
 return 1
+`;
+
+/**
+ * Erase one member from a topic, whoever presents it. The receipt stays in the
+ * private hash for the roster lifetime: a worker that missed the leave reads it
+ * to tell an erasure from lost rows, and a retry finds the topic through it.
+ * It is written first, so a refused delete can be retried, and field expiry is
+ * checked before that, because Redis does not roll back an HSET and a server
+ * without HPEXPIRE would keep the receipt forever. Repeating an erasure that
+ * finds nothing left announces the same stamp again.
+ * KEYS: membership, topic, pending, lease witness hashes. ARGV: user, receipt
+ * field, timestamp, TTL, event channel, and the leave envelope before and after
+ * its stamp ('' announces nothing).
+ * A refused delete does not hold back the others, but leaves the member
+ * unannounced. Returns {stamp, removed or -1 for a refused delete, error or ''}.
+ */
+export const ERASE_MEMBER_SCRIPT = `
+-- PRESENCE_ERASE
+${DECODE_HELPER}
+${STAMP_HELPER}
+local userKey, topicKey, pendingKey, leaseKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local user, receipt, ttl = ARGV[1], ARGV[2], ARGV[4]
+redis.call('HPEXPIRE', pendingKey, ttl, 'NX', 'FIELDS', 1, receipt)
+local erased = redis.call('HGET', pendingKey, receipt)
+local private = redis.call('HGET', pendingKey, user)
+local present = private or redis.call('HGET', topicKey, user)
+  or #redis.call('HKEYS', userKey) > 0 or #redis.call('HKEYS', leaseKey) > 0
+local stamp = erased
+if present or not erased then
+  local metadata = decode(private)
+  stamp = string.format('%.0f', nextStamp(ARGV[3], metadata and metadata.joined, erased))
+end
+redis.call('HSET', pendingKey, receipt, stamp)
+redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, receipt)
+local refused
+local function try(...)
+  local reply = redis.pcall(...)
+  if type(reply) == 'table' and reply.err then refused = refused or reply.err end
+end
+try('DEL', userKey)
+try('DEL', leaseKey)
+try('HDEL', topicKey, user)
+try('HDEL', pendingKey, user)
+if refused then return {stamp, -1, refused} end
+if ARGV[6] ~= '' then try('PUBLISH', ARGV[5], ARGV[6] .. stamp .. ARGV[7]) end
+return {stamp, present and 1 or 0, refused or ''}
+`;
+
+/**
+ * Settle a live member whose rows a heartbeat no longer found. An erasure
+ * recorded after the member joined wins; without one Redis merely lost the rows
+ * (a restart without persistence, an outage past the TTL, an eviction, another
+ * worker's clear()) and the missing ones are written again. Rows another worker
+ * wrote meanwhile are kept and returned, and a join still in flight can commit
+ * over a restored entry.
+ * KEYS: membership, topic, pending hashes. ARGV: owner, user, receipt field,
+ * joined stamp, membership token, entry JSON, incarnation, revision, authority,
+ * timestamp, TTL, optional erasure stamp this membership followed.
+ * Returns {-1, erasure stamp, publicly visible} for an erased member, otherwise
+ * {1, entry, incarnation, revision}.
+ */
+export const CONFIRM_MEMBER_SCRIPT = `
+-- PRESENCE_CONFIRM
+${DECODE_HELPER}
+${LEASE_HELPERS}
+local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
+local owner, user, joined = ARGV[1], ARGV[2], tonumber(ARGV[4]) or 0
+local erased = redis.call('HGET', pendingKey, ARGV[3])
+local raw = redis.call('HGET', topicKey, user)
+local erasedNum = tonumber(erased)
+if erasedNum and erasedNum >= joined then return {-1, erased, raw and 1 or 0} end
+if not redis.call('HGET', userKey, owner) then redis.call('HSET', userKey, owner, ARGV[5]) end
+redis.call('HPEXPIRE', userKey, ARGV[11], 'FIELDS', 1, owner)
+local metadata = decode(redis.call('HGET', pendingKey, user))
+local complete = raw and metadata
+if not metadata then metadata = {epoch=ARGV[7], version=0, committedVersion=0, ts=tonumber(ARGV[10])} end
+if not raw then
+  raw = ARGV[6]
+  redis.call('HSET', topicKey, user, raw)
+  if ARGV[9] ~= '' then metadata.committedToken = ARGV[9] end
+end
+if not complete then
+  metadata.data = (decode(raw) or {}).data
+  metadata.revision = math.max(tonumber(metadata.revision) or 0, tonumber(ARGV[8])) + 1
+end
+local after = math.max(tonumber(ARGV[12]) or 0, erasedNum or 0)
+local afterUpdated = after > 0 and after > (tonumber(metadata.after) or 0)
+if afterUpdated then metadata.after = string.format('%.0f', after) end
+if not complete or joined > (tonumber(metadata.joined) or 0) or afterUpdated then
+  metadata.joined = math.max(tonumber(metadata.joined) or 0, joined)
+  redis.call('HSET', pendingKey, user, cjson.encode(metadata))
+end
+refreshRosterLease(userKey, topicKey, pendingKey, user)
+return {1, raw, metadata.epoch, tonumber(metadata.revision) or 0}
+`;
+
+/**
+ * Check whether a held member has an erasure receipt and whether another worker
+ * already made the member publicly visible again. Running as a script also
+ * routes the read to the slot's primary when replica reads are enabled.
+ * KEYS: pending hash, topic hash. ARGV: receipt field, user.
+ * Returns false when no receipt exists, otherwise {erasure stamp, 1 or 0}.
+ */
+export const CHECK_ERASED_HOLD_SCRIPT = `
+-- PRESENCE_CHECK_HOLD
+local erased = redis.call('HGET', KEYS[1], ARGV[1])
+if not erased then return false end
+return {erased, redis.call('HEXISTS', KEYS[2], ARGV[2])}
 `;
 
 /**

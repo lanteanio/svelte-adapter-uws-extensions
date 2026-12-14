@@ -20,7 +20,7 @@
  */
 
 import { registerClusterHealth, redisConnectionState } from '../../shared/cluster-dashboard.js';
-import { setTimer, clearTimer, monotonicNow } from '../../shared/runtime.js';
+import { setTimer, clearTimer, monotonicNow, wallEpoch } from '../../shared/runtime.js';
 import { isCluster } from '../../shared/cluster.js';
 import { createBusValidator } from '../../shared/bus-validate.js';
 import { mergeFields, newFieldMap } from './field-policy.js';
@@ -97,9 +97,10 @@ function isRecord(value) {
  * object-property names at flush time, so an object-valued forged key would
  * otherwise become "[object Object]" in a live roster diff.
  *
- * LEAVE permits null data: purgeUser publishes that shape when no public
- * roster value is available. Every other identity event carries a record,
- * and FIELDS always carries the two record maps produced by publishEvent.
+ * LEAVE permits null data: purgeUser publishes that shape, with the stamp of
+ * the erasure. Every other identity event carries a record and the stamp its
+ * membership joined at, and FIELDS always carries the two record maps
+ * produced by publishEvent.
  *
  * @param {unknown} event
  * @param {unknown} payload
@@ -108,6 +109,8 @@ function isRecord(value) {
 function isValidPresencePayload(event, payload) {
 	if (event === INTERNAL_EVENTS.HEARTBEAT) return isRecord(payload) && Object.values(payload).every(isRecord);
 	if (!isRecord(payload) || typeof payload.key !== 'string') return false;
+	if (payload.joined !== undefined && !Number.isSafeInteger(payload.joined)) return false;
+	if (payload.erased !== undefined && !Number.isSafeInteger(payload.erased)) return false;
 	if (payload.incarnation !== undefined && (typeof payload.incarnation !== 'string' || !payload.incarnation)) return false;
 	if (payload.revision !== undefined && (!payload.incarnation || !Number.isSafeInteger(payload.revision) || payload.revision < 1)) return false;
 	if (event === INTERNAL_EVENTS.JOIN || event === INTERNAL_EVENTS.UPDATED) {
@@ -133,7 +136,9 @@ function isValidPresencePayload(event, payload) {
  *   bufferDiff: (topic: string, op: string, key: any, data: any, platform: any) => void,
  *   bufferUpdate: (topic: string, key: string, changed: Record<string, any>, platform: any) => void,
  *   hasRecipients: (topic: string) => boolean,
- *   recentlyErased?: (topic: string, key: string, event: string) => boolean,
+ *   applyErasure: (topic: string, key: string, stamp: number) => void,
+ *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
+ *   isStale: (topic: string, key: string, joined: number | undefined) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   eventChannel: (topic: string) => string,
@@ -143,7 +148,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, key: string) => void
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, recentlyErased, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, isStale, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const publicData = makePublicData(transientFields);
 	const fieldReads = new Map();
 	function reconcileFields(topic, key, entry) {
@@ -673,6 +678,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					const ev = parsed.event;
 					const payload = parsed.payload;
 					if (ev === INTERNAL_EVENTS.HEARTBEAT) {
+						if (parsed.joined !== undefined && (!isRecord(parsed.joined) || !Object.values(parsed.joined).every(Number.isSafeInteger))) return;
 						// A grace hold may keep a channel open after the last viewer leaves.
 						if (!subscribedChannels.has(ch) || !hasRecipients(topic)) return;
 						// Only the owner renews Redis leases. Refresh local clients
@@ -681,14 +687,23 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						const local = localData.get(topic);
 						const roster = Object.create(null);
 						for (const key of Object.keys(payload)) {
-							if (!local?.has(key) && !recentlyErased?.(topic, key, ev)) roster[key] = mergeFields(newFieldMap(), payload[key]);
+							const joined = parsed.joined && Object.hasOwn(parsed.joined, key) ? parsed.joined[key] : undefined;
+							if (!local?.has(key) && !isStale(topic, key, joined)) roster[key] = mergeFields(newFieldMap(), payload[key]);
 						}
 						if (Object.keys(roster).length) emit('__presence:' + topic, 'heartbeat', roster, activePlatform, { relay: false });
 						return;
 					}
+					if (ev === INTERNAL_EVENTS.LEAVE && payload.data === null) {
+						// Without a stamp, everything joined so far is meant.
+						applyErasure(topic, payload.key, payload.erased ?? wallEpoch());
+						return;
+					}
+					// A join names the erasure it followed, whose own leave can
+					// arrive later from another node.
+					if (payload.erased !== undefined) observeErasure(topic, payload.key, payload.erased);
+					if (isStale(topic, payload.key, payload.joined)) return;
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
-					if (!(ev === INTERNAL_EVENTS.LEAVE && payload.data === null) && recentlyErased?.(topic, payload.key, ev)) return;
 					onRemoteMember?.(topic, payload.key);
 					// Relayed entry data gets the reserved-name rule of the local
 					// join and the Redis read-back. A peer's join and leave data is
@@ -739,7 +754,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						bufferDiff(topic, 'join', payload.key, localEntry ? publicData(localEntry) : snapshot, activePlatform);
 						if (reconcile) reconcileFields(topic, payload.key, localEntry);
 					} else if (ev === INTERNAL_EVENTS.LEAVE) {
-						bufferDiff(topic, 'leave', payload.key, payload.data === null ? null : mergeFields(newFieldMap(), payload.data), activePlatform);
+						bufferDiff(topic, 'leave', payload.key, mergeFields(newFieldMap(), payload.data), activePlatform);
 					} else if (ev === INTERNAL_EVENTS.FIELDS) {
 						// Field-level update from another instance. Fan it out to this
 						// instance's local subscribers as an `updates` diff entry
