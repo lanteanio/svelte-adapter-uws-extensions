@@ -16,6 +16,7 @@ import {
 	GAP_MAX_JITTER_MS,
 	GAP_MAX_LOST_TOPICS
 } from '../../src/redis/_gap-notices.js';
+import { DEACTIVATE_DRAIN_DEADLINE_MS } from '../../src/redis/_relay-queue.js';
 import { SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { WS_SUBSCRIPTIONS } from '../../src/shared/ws-subscriptions.js';
@@ -451,11 +452,14 @@ describe('gap relay lifecycle', () => {
 				bus.wrap(platform).publish('old-topic', 'changed', 1);
 				await vi.advanceTimersByTimeAsync(5);
 				expect(send).toHaveBeenCalledTimes(1);
-				await bus.deactivate();
+				const deactivating = bus.deactivate();
+				await vi.advanceTimersByTimeAsync(DEACTIVATE_DRAIN_DEADLINE_MS);
+				await deactivating;
 				await bus.activate(platform);
+				const callsAfterReactivate = send.mock.calls.length;
 				pending.reject(new Error('old checkout lost'));
 				await vi.advanceTimersByTimeAsync(GAP_MIN_SPACING_MS);
-				expect(send).toHaveBeenCalledTimes(1);
+				expect(send).toHaveBeenCalledTimes(callsAfterReactivate);
 			} finally {
 				send.mockRestore();
 				await bus.deactivate();

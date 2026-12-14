@@ -329,13 +329,13 @@ describe('causes', () => {
 		quietConsole();
 		const client = mockRedisClient('sink-registry-purge:');
 		const registry = track(createConnectionRegistry(client, { identifyIdentity: (ws) => ws.getUserData().identity, heartbeat: 60000 }));
-		const refused = commandRefusal('del');
-		client.redis.del = async () => { throw refused; };
+		const refused = commandRefusal('eval');
+		client.redis.eval = async () => { throw refused; };
 		const error = await registry.purgeUser('tenant-a', 'user-1').catch((e) => e);
 		expect(error.code).toBe('ERASURE_INCOMPLETE');
 		expect(error.erasureIncomplete).toBe(true);
 		expect(error.cause).toBeInstanceOf(ReplyError);
-		expect(error.cause.command).toEqual({ name: 'del' });
+		expect(error.cause.command).toEqual({ name: 'eval' });
 		expectHandedOn(error, refused);
 	});
 });

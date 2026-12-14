@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
+import { DEACTIVATE_DRAIN_DEADLINE_MS, DEACTIVATE_GAP_DEADLINE_MS } from '../../src/redis/_relay-queue.js';
 import { createMetrics } from '../../src/prometheus/index.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
@@ -109,8 +110,15 @@ for (const [name, factory, prefix, method] of [
 	it('counts queued messages discarded at deactivation without inventing attempts', async () => {
 		const wrapped = setup();
 		await bus.activate(source);
+		client.redis[method] = () => new Promise(() => {});
 		wrapped.publish('a', 'event', 1);
-		await bus.deactivate(); await flush();
+		const deactivating = bus.deactivate();
+		clock += DEACTIVATE_DRAIN_DEADLINE_MS;
+		await vi.advanceTimersByTimeAsync(DEACTIVATE_DRAIN_DEADLINE_MS);
+		clock += DEACTIVATE_GAP_DEADLINE_MS;
+		await vi.advanceTimersByTimeAsync(DEACTIVATE_GAP_DEADLINE_MS);
+		await deactivating;
+		await flush();
 		expect(count('_messages_local_only_total', 'reason="deactivated"')).toBe(1);
 		expect(count('_relay_attempts_total', 'outcome="error"')).toBe(0);
 		expect(count('_relay_duration_seconds_count')).toBe(0);

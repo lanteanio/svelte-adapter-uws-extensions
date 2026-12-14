@@ -723,7 +723,7 @@ export function createPubSubBus(client, options = {}) {
 
 	const clusterPublisher = isCluster(client.redis) ? createClusterPublisher(client.redis, MAX_PENDING_RELAY_MS) : null;
 
-	async function drainPubSubChunk(target, chunk, remainingMs, lostTopics) {
+	async function drainPubSubChunk(redis, chunk, remainingMs, lostTopics) {
 		let totalMessages = 0;
 		for (let i = 0; i < chunk.length; i++) totalMessages += chunk[i].count;
 		let release;
@@ -737,7 +737,7 @@ export function createPubSubBus(client, options = {}) {
 		const started = relayMetrics?.start();
 		if (chunk.length === 1) {
 			let sending;
-			try { sending = target.publish(channel, chunk[0].msg); }
+			try { sending = redis.publish(channel, chunk[0].msg); }
 			catch (err) {
 				relayMetrics?.settled(started, 1, 1, totalMessages);
 				onFailure(err);
@@ -766,7 +766,7 @@ export function createPubSubBus(client, options = {}) {
 		}
 		let sending;
 		try {
-			const pipe = target.pipeline();
+			const pipe = redis.pipeline();
 			for (let i = 0; i < chunk.length; i++) pipe.publish(channel, chunk[i].msg);
 			sending = pipe.exec();
 		} catch (err) {
@@ -808,7 +808,7 @@ export function createPubSubBus(client, options = {}) {
 		}
 	}
 
-	async function flushFinalGapNotices(target, topics, data, jitterMs, deadlineMs) {
+	async function flushFinalGapNotices(redis, topics, data, jitterMs, deadlineMs) {
 		const msgs = [];
 		for (let i = 0; i < topics.length; i++) {
 			const msg = JSON.stringify({ instanceId, topic: topics[i], event: GAP_EVENT, data, s: false, j: jitterMs });
@@ -825,9 +825,9 @@ export function createPubSubBus(client, options = {}) {
 			let sending;
 			try {
 				if (slice.length === 1) {
-					sending = target.publish(channel, slice[0]);
+					sending = redis.publish(channel, slice[0]);
 				} else {
-					const pipe = target.pipeline();
+					const pipe = redis.pipeline();
 					for (let i = 0; i < slice.length; i++) pipe.publish(channel, slice[i]);
 					sending = pipe.exec();
 				}

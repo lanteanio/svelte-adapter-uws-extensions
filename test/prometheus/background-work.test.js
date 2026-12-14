@@ -164,10 +164,13 @@ describe('durable background metrics', () => {
 		const a = runner(mockPgClient(), m);
 		const b = runner(mockPgClient(), m);
 		let finishA, finishB;
-		a.register('work', () => new Promise(resolve => { finishA = resolve; }));
-		b.register('work', () => new Promise(resolve => { finishB = resolve; }));
+		const startedA = Promise.withResolvers();
+		const startedB = Promise.withResolvers();
+		a.register('work', () => { startedA.resolve(); return new Promise(resolve => { finishA = resolve; }); });
+		b.register('work', () => { startedB.resolve(); return new Promise(resolve => { finishB = resolve; }); });
 		const first = a.run('work');
 		const second = b.run('work');
+		await Promise.all([startedA.promise, startedB.promise]);
 		await flush();
 		expect(sample(m, 'inflight', 'task')).toBe(2);
 		a.destroy();

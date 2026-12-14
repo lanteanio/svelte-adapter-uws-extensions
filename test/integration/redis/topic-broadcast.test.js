@@ -90,6 +90,11 @@ describe('a peer that needs 150 ms to answer', () => {
 
 	it('collects a peer reply already buffered in the socket when the event loop stalls past the deadline', async () => {
 		peer.onRequest(async () => ['peer']);
+		// Warm up every Cluster master connection before the event-loop stall so
+		// keyless publish never hits a lazy TLS handshake during the busy wait.
+		if (typeof second.redis.nodes === 'function') {
+			await Promise.all(second.redis.nodes('master').map(node => node.ping()));
+		}
 		const publish = second.redis.publish.bind(second.redis);
 		let stalled = false;
 		second.redis.publish = (channel, payload) => {
@@ -122,17 +127,20 @@ it('sends the request once at the deadline when the first reply subscription sta
 	const duplicate = first.duplicate.bind(first);
 	first.duplicate = (...args) => {
 		const sub = duplicate(...args);
-		// Intercept subscribe even after guardCluster replaces sub.subscribe on Cluster clients.
-		let rawSubscribe = sub.subscribe.bind(sub);
+		// Intercept subscribe after openSubscriber installs its guarded wrapper on
+		// both standalone and Cluster clients without recursing into guardSubscriber.
+		const origSubscribe = sub.subscribe.bind(sub);
+		let guardedSubscribe = null;
 		Object.defineProperty(sub, 'subscribe', {
 			configurable: true,
 			get() {
+				if (!guardedSubscribe) return origSubscribe;
 				return async (...channels) => {
 					await releaseSubscribe.promise;
-					return rawSubscribe(...channels);
+					return guardedSubscribe(...channels);
 				};
 			},
-			set(fn) { rawSubscribe = fn.bind(sub); }
+			set(fn) { guardedSubscribe = fn.bind(sub); }
 		});
 		return sub;
 	};
