@@ -125,9 +125,11 @@ The adapter ships its own reference for its runtime at
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBE](#extensions-err-pubsub-subscribe) | `redis.pubsub.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED](#extensions-err-pubsub-subscriber-ended) | `redis.pubsub.subscriber.ended` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBER](#extensions-err-crdt-subscriber) | `redis.crdt.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscriber.failed severity=error] The CRDT relay subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-CRDT-HANDLER](#extensions-err-crdt-handler) | `redis.crdt.handler.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.handler.failed severity=error] A CRDT relay message handler threw; the relay listener stays active.` |
 | [EXTENSIONS-ERR-CRDT-VERSION](#extensions-err-crdt-version) | `redis.crdt.version.mismatch` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.version.mismatch severity=warn] The CRDT relay dropped a frame from an incompatible peer.` |
 | [EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION](#extensions-err-aggregate-generation-connection) | `redis.aggregate-generations.connection.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.aggregate-generations event=redis.aggregate-generations.connection.failed severity=error] The aggregate generation store connection reported an error.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBER](#extensions-err-smooth-subscriber) | `redis.smooth.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscriber.failed severity=error] The smooth relay subscriber connection reported an error.` |
+| [EXTENSIONS-ERR-SMOOTH-HANDLER](#extensions-err-smooth-handler) | `redis.smooth.handler.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.handler.failed severity=error] A smooth relay message handler threw; the relay listener stays active.` |
 | [EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER](#extensions-err-topic-broadcast-subscriber) | `redis.topic-broadcast.subscriber.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.topic-broadcast event=redis.topic-broadcast.subscriber.failed severity=error] The topic-broadcast subscriber connection reported an error.` |
 | [EXTENSIONS-ERR-CRDT-SUBSCRIBE](#extensions-err-crdt-subscribe) | `redis.crdt.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.subscribe.failed severity=error] The CRDT relay could not subscribe to its channel.` |
 | [EXTENSIONS-ERR-SMOOTH-SUBSCRIBE](#extensions-err-smooth-subscribe) | `redis.smooth.subscribe.failed` | `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.subscribe.failed severity=error] The smooth relay could not subscribe to its channel.` |
@@ -331,7 +333,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres event=postgres.pool.idle-client.failed severity=error] An idle Postgres pool client reported an error.`
 - **Cause:** A pooled connection failed while idle: the server closed it, the network dropped, authentication expired, or TLS renegotiation failed.
 - **Consequence:** That connection is discarded by the pool. In-flight queries on other connections are unaffected; the next checkout opens a fresh connection.
-- **Automatic recovery:** pg.Pool reconnects on demand; nothing is retried by this package.
+- **Automatic recovery:** pg.Pool reconnects on demand and logs one info diagnostic once a connection works again, stating how long it was away; nothing is retried by this package.
 - **Next action:** Read the error attribute (connection strings are redacted) and check Postgres logs, network stability, and idle timeouts between the instance and the database.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-pool-idle-client`
 - **Runtime sources:** [src/postgres/index.js](../src/postgres/index.js)
@@ -766,7 +768,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.subscriber.failed severity=error] A sharded pub/sub subscriber connection reported an error.`
 - **Cause:** A shard-channel subscriber emitted an error, commonly the server-initiated unsubscribe during a slot migration.
 - **Consequence:** Delivery on the affected shard channels is interrupted until ownership is refreshed and the subscriptions are restored.
-- **Automatic recovery:** The bus marks the slot map stale, refreshes ownership, and re-subscribes wanted channels.
+- **Automatic recovery:** The bus marks the slot map stale, refreshes ownership, re-subscribes wanted channels, and logs one info diagnostic once they are back with how long the subscriber was away and whether clients were asked to reload.
 - **Next action:** Inspect the Redis error and verify the topology refresh and shard delivery complete.
 - **Runtime help:** `docs/errors.md#extensions-err-sharded-subscriber`
 - **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
@@ -778,7 +780,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.sharded-pubsub event=redis.sharded-pubsub.subscriber.ended severity=error] A sharded pub/sub subscriber connection ended for good.`
 - **Cause:** A connection that holds shard channels ended and will not reconnect. On a standalone server it is the bus's subscriber, whose retryStrategy gave up after a disconnect (CLIENT KILL, a server restart, a network failure) or which was closed. On a Redis Cluster it is the connection to one master, which never reconnects: the master dropped it, restarted, failed over or was removed, or the connection stopped answering PINGs and was closed; the master attribute is that master's node id. On a cluster it is reported only for a connection that held channels.
 - **Consequence:** Messages on the channels it held do not reach this instance until they are subscribed again; local publishes are unaffected. Reported once per failure streak.
-- **Automatic recovery:** On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel's owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes re-arms this report.
+- **Automatic recovery:** On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel's owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes logs one info diagnostic stating how long the subscriber was away and that clients were asked to reload, and re-arms this report.
 - **Next action:** Check Redis connectivity and, on a cluster, the health of the master the master attribute names. On a standalone server, give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.
 - **Runtime help:** `docs/errors.md#extensions-err-sharded-subscriber-ended`
 - **Runtime sources:** [src/redis/sharded-pubsub.js](../src/redis/sharded-pubsub.js)
@@ -1288,7 +1290,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.client event=redis.client.failed severity=error] The Redis client created by createRedisClient reported an error.`
 - **Cause:** The main ioredis connection emitted an error: the server is unreachable, refused the connection, or dropped it.
 - **Consequence:** Commands on this client fail or queue until the connection is restored; modules report their own failures on top of this one.
-- **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
+- **Automatic recovery:** The Redis client owns reconnection; once ready again, one info diagnostic records how long it was away.
 - **Next action:** Check Redis reachability and credentials; the error attribute carries the redacted cause.
 - **Runtime help:** `docs/errors.md#extensions-err-redis-client`
 - **Runtime sources:** [src/shared/redis-connection.js](../src/shared/redis-connection.js)
@@ -1336,7 +1338,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.failed severity=error] The pub/sub bus subscriber connection reported an error.`
 - **Cause:** The dedicated connection that receives relayed publishes from other instances emitted an error.
 - **Consequence:** Publishes from other instances are not delivered locally while the subscriber is down; local publishes are unaffected.
-- **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
+- **Automatic recovery:** The Redis client owns reconnection; once the subscriber restores its channel, one info diagnostic records how long it was away and that clients were asked to reload.
 - **Next action:** Inspect Redis connectivity and verify cross-instance delivery resumes.
 - **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscriber`
 - **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
@@ -1360,7 +1362,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscribe.failed severity=error] The pub/sub bus could not subscribe to its channel.`
 - **Cause:** SUBSCRIBE on the bus's dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing. On a bus with a breaker, an open breaker refuses the activation before it reaches Redis.
 - **Consequence:** Publishes from other instances do not reach this instance until an activation succeeds; local publishes and the WebSocket connections are unaffected. Reported once per failure streak.
-- **Automatic recovery:** The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds re-arms this report.
+- **Automatic recovery:** The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds logs one info diagnostic with how long the subscriber was away and that clients were asked to reload, and re-arms this report.
 - **Next action:** Check Redis connectivity and that the Redis user may SUBSCRIBE to the bus channel.
 - **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscribe`
 - **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
@@ -1372,7 +1374,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.pubsub event=redis.pubsub.subscriber.ended severity=error] The pub/sub bus subscriber connection ended for good.`
 - **Cause:** The dedicated connection that receives relayed publishes from other instances ended and will not reconnect: the retryStrategy of the Redis client gave up after a disconnect (CLIENT KILL, a server restart, a network failure), or the connection was closed. On a Redis Cluster, the Cluster subscriber ended because clusterRetryStrategy gave up.
 - **Consequence:** Publishes from other instances do not reach this instance until a new subscriber holds the channel; local publishes are unaffected, and the bus reports itself inactive meanwhile. Reported once per failure streak; a failed activation in the same streak is not reported again as EXTENSIONS-ERR-PUBSUB-SUBSCRIBE.
-- **Automatic recovery:** The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds re-arms this report.
+- **Automatic recovery:** The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds logs one info diagnostic stating how long the subscriber was away and that clients were asked to reload, and re-arms this report.
 - **Next action:** Check Redis connectivity, and give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.
 - **Runtime help:** `docs/errors.md#extensions-err-pubsub-subscriber-ended`
 - **Runtime sources:** [src/redis/pubsub.js](../src/redis/pubsub.js)
@@ -1387,6 +1389,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure. Updates missed during the outage are not recovered automatically.
 - **Next action:** Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.
 - **Runtime help:** `docs/errors.md#extensions-err-crdt-subscriber`
+- **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
+
+<a id="extensions-err-crdt-handler"></a>
+## `EXTENSIONS-ERR-CRDT-HANDLER`
+
+- **Code/event:** `redis.crdt.handler.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.crdt event=redis.crdt.handler.failed severity=error] A CRDT relay message handler threw; the relay listener stays active.`
+- **Cause:** A handler registered through onMessage() threw synchronously or returned a rejected promise while processing a relayed CRDT envelope.
+- **Consequence:** That relayed frame was not applied, while subsequent frames continue to arrive. Each coordinator counts handler throws and reports the first one, and again after a minute without any; an onError option, when set, still sees every failure.
+- **Automatic recovery:** The subscriber stays subscribed and delivers later relayed frames normally.
+- **Next action:** Inspect the handler and redacted error attributes and fix the throwing handler or downstream publish failure.
+- **Runtime help:** `docs/errors.md#extensions-err-crdt-handler`
 - **Runtime sources:** [src/redis/crdt.js](../src/redis/crdt.js)
 
 <a id="extensions-err-crdt-version"></a>
@@ -1423,6 +1437,18 @@ The adapter ships its own reference for its runtime at
 - **Automatic recovery:** The Redis client owns reconnection; this handler records the failure.
 - **Next action:** Inspect Redis connectivity and verify relay traffic resumes.
 - **Runtime help:** `docs/errors.md#extensions-err-smooth-subscriber`
+- **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
+
+<a id="extensions-err-smooth-handler"></a>
+## `EXTENSIONS-ERR-SMOOTH-HANDLER`
+
+- **Code/event:** `redis.smooth.handler.failed`
+- **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.smooth event=redis.smooth.handler.failed severity=error] A smooth relay message handler threw; the relay listener stays active.`
+- **Cause:** A handler registered through onMessage() threw synchronously or returned a rejected promise while processing a relayed smooth frame.
+- **Consequence:** That relayed frame was dropped, while subsequent frames continue to arrive. Each coordinator counts handler throws and reports the first one, and again after a minute without any; an onError option, when set, still sees every failure.
+- **Automatic recovery:** The subscriber stays subscribed and delivers later relayed frames normally.
+- **Next action:** Inspect the handler and redacted error attributes and fix the throwing handler or downstream delivery failure.
+- **Runtime help:** `docs/errors.md#extensions-err-smooth-handler`
 - **Runtime sources:** [src/redis/smooth-cluster.js](../src/redis/smooth-cluster.js)
 
 <a id="extensions-err-topic-broadcast-subscriber"></a>
@@ -1504,7 +1530,7 @@ The adapter ships its own reference for its runtime at
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.postgres.notify event=postgres.notify.connection.failed severity=error] The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.`
 - **Cause:** The dedicated LISTEN connection emitted an error: the server went away, restarted, or dropped the connection.
 - **Consequence:** Notifications on the channel attribute are missed until the bridge listens again; Postgres does not queue them for a closed listener.
-- **Automatic recovery:** With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener.
+- **Automatic recovery:** With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener. Once listening again, one info diagnostic records how long the connection was away.
 - **Next action:** Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.
 - **Runtime help:** `docs/errors.md#extensions-err-postgres-notify-connection`
 - **Runtime sources:** [src/postgres/notify.js](../src/postgres/notify.js)

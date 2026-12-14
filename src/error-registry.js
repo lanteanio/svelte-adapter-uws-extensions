@@ -131,6 +131,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	PUBSUB_SUBSCRIBE: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBE',
 	PUBSUB_SUBSCRIBER_ENDED: 'EXTENSIONS-ERR-PUBSUB-SUBSCRIBER-ENDED',
 	CRDT_SUBSCRIBER: 'EXTENSIONS-ERR-CRDT-SUBSCRIBER',
+	CRDT_HANDLER: 'EXTENSIONS-ERR-CRDT-HANDLER',
 	CRDT_VERSION: 'EXTENSIONS-ERR-CRDT-VERSION',
 	AGGREGATE_GENERATION_CONNECTION: 'EXTENSIONS-ERR-AGGREGATE-GENERATION-CONNECTION',
 	CRDT_SUBSCRIBE: 'EXTENSIONS-ERR-CRDT-SUBSCRIBE',
@@ -138,6 +139,7 @@ export const EXTENSIONS_ERROR_IDS = Object.freeze({
 	TOPIC_BROADCAST_SUBSCRIBE: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBE',
 	CURSOR_SUBSCRIBE: 'EXTENSIONS-ERR-CURSOR-SUBSCRIBE',
 	SMOOTH_SUBSCRIBER: 'EXTENSIONS-ERR-SMOOTH-SUBSCRIBER',
+	SMOOTH_HANDLER: 'EXTENSIONS-ERR-SMOOTH-HANDLER',
 	TOPIC_BROADCAST_SUBSCRIBER: 'EXTENSIONS-ERR-TOPIC-BROADCAST-SUBSCRIBER',
 	POSTGRES_NOTIFY_CONNECTION: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-CONNECTION',
 	POSTGRES_NOTIFY_GAP_TOPICS: 'EXTENSIONS-ERR-POSTGRES-NOTIFY-GAP-TOPICS',
@@ -327,7 +329,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'An idle Postgres pool client reported an error.',
 		cause: 'A pooled connection failed while idle: the server closed it, the network dropped, authentication expired, or TLS renegotiation failed.',
 		consequence: 'That connection is discarded by the pool. In-flight queries on other connections are unaffected; the next checkout opens a fresh connection.',
-		automaticRecovery: 'pg.Pool reconnects on demand; nothing is retried by this package.',
+		automaticRecovery: 'pg.Pool reconnects on demand and logs one info diagnostic once a connection works again, stating how long it was away; nothing is retried by this package.',
 		nextAction: 'Read the error attribute (connection strings are redacted) and check Postgres logs, network stability, and idle timeouts between the instance and the database.',
 		sources: ['src/postgres/index.js'], anchor: 'extensions-err-postgres-pool-idle-client'
 	}),
@@ -690,7 +692,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'A sharded pub/sub subscriber connection reported an error.',
 		cause: 'A shard-channel subscriber emitted an error, commonly the server-initiated unsubscribe during a slot migration.',
 		consequence: 'Delivery on the affected shard channels is interrupted until ownership is refreshed and the subscriptions are restored.',
-		automaticRecovery: 'The bus marks the slot map stale, refreshes ownership, and re-subscribes wanted channels.',
+		automaticRecovery: 'The bus marks the slot map stale, refreshes ownership, re-subscribes wanted channels, and logs one info diagnostic once they are back with how long the subscriber was away and whether clients were asked to reload.',
 		nextAction: 'Inspect the Redis error and verify the topology refresh and shard delivery complete.',
 		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-subscriber'
 	}),
@@ -700,7 +702,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'A sharded pub/sub subscriber connection ended for good.',
 		cause: 'A connection that holds shard channels ended and will not reconnect. On a standalone server it is the bus\'s subscriber, whose retryStrategy gave up after a disconnect (CLIENT KILL, a server restart, a network failure) or which was closed. On a Redis Cluster it is the connection to one master, which never reconnects: the master dropped it, restarted, failed over or was removed, or the connection stopped answering PINGs and was closed; the master attribute is that master\'s node id. On a cluster it is reported only for a connection that held channels.',
 		consequence: 'Messages on the channels it held do not reach this instance until they are subscribed again; local publishes are unaffected. Reported once per failure streak.',
-		automaticRecovery: 'On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel\'s owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes re-arms this report.',
+		automaticRecovery: 'On a standalone server the bus opens a fresh subscriber after 1 s, then with the delay doubling up to 30 s while one ends or channels are refused, and subscribes every channel it holds there in batches of up to 512, splitting a batch Redis refuses so the channels it accepts are held. Accepted channels keep delivering while refused channels are retried on the same connection; channels released meanwhile are not retried. On a Redis Cluster the reconciliation reads the slot map, opens a connection to each channel\'s owner and subscribes it there, retrying as EXTENSIONS-ERR-SHARDED-RECONCILE and EXTENSIONS-ERR-SHARDED-CHANNEL-RECONCILE describe. On a bus with a breaker, the clients on __realtime get a `recovered` event with `recovery: { refetch: true }` once the channels are held again. A restore that completes logs one info diagnostic stating how long the subscriber was away and that clients were asked to reload, and re-arms this report.',
 		nextAction: 'Check Redis connectivity and, on a cluster, the health of the master the master attribute names. On a standalone server, give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.',
 		sources: ['src/redis/sharded-pubsub.js'], anchor: 'extensions-err-sharded-subscriber-ended'
 	}),
@@ -1120,7 +1122,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The Redis client created by createRedisClient reported an error.',
 		cause: 'The main ioredis connection emitted an error: the server is unreachable, refused the connection, or dropped it.',
 		consequence: 'Commands on this client fail or queue until the connection is restored; modules report their own failures on top of this one.',
-		automaticRecovery: REDIS_RECONNECTS,
+		automaticRecovery: 'The Redis client owns reconnection; once ready again, one info diagnostic records how long it was away.',
 		nextAction: 'Check Redis reachability and credentials; the error attribute carries the redacted cause.',
 		sources: ['src/shared/redis-connection.js'], anchor: 'extensions-err-redis-client'
 	}),
@@ -1160,7 +1162,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The pub/sub bus subscriber connection reported an error.',
 		cause: 'The dedicated connection that receives relayed publishes from other instances emitted an error.',
 		consequence: 'Publishes from other instances are not delivered locally while the subscriber is down; local publishes are unaffected.',
-		automaticRecovery: REDIS_RECONNECTS,
+		automaticRecovery: 'The Redis client owns reconnection; once the subscriber restores its channel, one info diagnostic records how long it was away and that clients were asked to reload.',
 		nextAction: 'Inspect Redis connectivity and verify cross-instance delivery resumes.',
 		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscriber'
 	}),
@@ -1180,7 +1182,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The pub/sub bus could not subscribe to its channel.',
 		cause: 'SUBSCRIBE on the bus\'s dedicated connection was rejected: the Redis user may not subscribe to the channel (NOPERM), or the connection failed while subscribing. On a bus with a breaker, an open breaker refuses the activation before it reaches Redis.',
 		consequence: 'Publishes from other instances do not reach this instance until an activation succeeds; local publishes and the WebSocket connections are unaffected. Reported once per failure streak.',
-		automaticRecovery: 'The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds re-arms this report.',
+		automaticRecovery: 'The connection is closed. The bus activates again on the next open hook, on a retry that backs off from one to thirty seconds until deactivate(), and as soon as its breaker admits a probe or recovers; an activation that succeeds logs one info diagnostic with how long the subscriber was away and that clients were asked to reload, and re-arms this report.',
 		nextAction: 'Check Redis connectivity and that the Redis user may SUBSCRIBE to the bus channel.',
 		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscribe'
 	}),
@@ -1190,7 +1192,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The pub/sub bus subscriber connection ended for good.',
 		cause: 'The dedicated connection that receives relayed publishes from other instances ended and will not reconnect: the retryStrategy of the Redis client gave up after a disconnect (CLIENT KILL, a server restart, a network failure), or the connection was closed. On a Redis Cluster, the Cluster subscriber ended because clusterRetryStrategy gave up.',
 		consequence: 'Publishes from other instances do not reach this instance until a new subscriber holds the channel; local publishes are unaffected, and the bus reports itself inactive meanwhile. Reported once per failure streak; a failed activation in the same streak is not reported again as EXTENSIONS-ERR-PUBSUB-SUBSCRIBE.',
-		automaticRecovery: 'The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds re-arms this report.',
+		automaticRecovery: 'The bus activates again with a fresh subscriber connection after 1 s, then with the delay doubling up to 30 s while activations fail, and at once when its breaker admits a probe or recovers. On a bus with a breaker, the clients on systemChannel get a `recovered` event with `recovery: { refetch: true }` once the channel is held again. An activation that succeeds logs one info diagnostic stating how long the subscriber was away and that clients were asked to reload, and re-arms this report.',
 		nextAction: 'Check Redis connectivity, and give the client a retryStrategy that keeps reconnecting if the subscriber should not need replacing.',
 		sources: ['src/redis/pubsub.js'], anchor: 'extensions-err-pubsub-subscriber-ended'
 	}),
@@ -1203,6 +1205,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: REDIS_RECONNECTS + ' Updates missed during the outage are not recovered automatically.',
 		nextAction: 'Restore Redis connectivity. Documents that received remote updates during the outage stay diverged on this instance until they are loaded again, which syncs them from live peers: after every local editor of the document has left, or after a restart.',
 		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-subscriber'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.CRDT_HANDLER,
+		event: 'redis.crdt.handler.failed', component: 'runtime.redis.crdt', severity: 'error',
+		problemPrefix: 'A CRDT relay message handler threw; the relay listener stays active.',
+		cause: 'A handler registered through onMessage() threw synchronously or returned a rejected promise while processing a relayed CRDT envelope.',
+		consequence: 'That relayed frame was not applied, while subsequent frames continue to arrive. Each coordinator counts handler throws and reports the first one, and again after a minute without any; an onError option, when set, still sees every failure.',
+		automaticRecovery: 'The subscriber stays subscribed and delivers later relayed frames normally.',
+		nextAction: 'Inspect the handler and redacted error attributes and fix the throwing handler or downstream publish failure.',
+		sources: ['src/redis/crdt.js'], anchor: 'extensions-err-crdt-handler'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.CRDT_VERSION,
@@ -1233,6 +1245,16 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		automaticRecovery: REDIS_RECONNECTS,
 		nextAction: 'Inspect Redis connectivity and verify relay traffic resumes.',
 		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-subscriber'
+	}),
+	direct({
+		id: EXTENSIONS_ERROR_IDS.SMOOTH_HANDLER,
+		event: 'redis.smooth.handler.failed', component: 'runtime.redis.smooth', severity: 'error',
+		problemPrefix: 'A smooth relay message handler threw; the relay listener stays active.',
+		cause: 'A handler registered through onMessage() threw synchronously or returned a rejected promise while processing a relayed smooth frame.',
+		consequence: 'That relayed frame was dropped, while subsequent frames continue to arrive. Each coordinator counts handler throws and reports the first one, and again after a minute without any; an onError option, when set, still sees every failure.',
+		automaticRecovery: 'The subscriber stays subscribed and delivers later relayed frames normally.',
+		nextAction: 'Inspect the handler and redacted error attributes and fix the throwing handler or downstream delivery failure.',
+		sources: ['src/redis/smooth-cluster.js'], anchor: 'extensions-err-smooth-handler'
 	}),
 	direct({
 		id: EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBER,
@@ -1300,7 +1322,7 @@ export const EXTENSIONS_ERROR_REGISTRY = Object.freeze([
 		problemPrefix: 'The Postgres LISTEN connection of a NOTIFY bridge reported an error and was closed.',
 		cause: 'The dedicated LISTEN connection emitted an error: the server went away, restarted, or dropped the connection.',
 		consequence: 'Notifications on the channel attribute are missed until the bridge listens again; Postgres does not queue them for a closed listener.',
-		automaticRecovery: 'With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener.',
+		automaticRecovery: 'With autoReconnect the bridge reconnects after reconnectInterval; in advisory mode the next poll re-establishes the listener. Once listening again, one info diagnostic records how long the connection was away.',
 		nextAction: 'Check Postgres availability. Notifications sent while the listener was down are lost, so a consumer that needs them must resynchronise from the table.',
 		sources: ['src/postgres/notify.js'], anchor: 'extensions-err-postgres-notify-connection'
 	}),

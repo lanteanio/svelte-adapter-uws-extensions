@@ -72,7 +72,7 @@ import { needsClusterTag, clusterTag, isCluster, keySlot } from '../shared/clust
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
-import { guardSubscriber, openSubscriber } from '../shared/redis-subscriber.js';
+import { guardSubscriber, openSubscriber, createSubscriberRecovery } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, option } from '../shared/options.js';
 
@@ -84,6 +84,20 @@ const KIND_BROADCAST = 'bc';
 const KIND_ACK = 'ack';
 const KIND_LEAVE = 'leave';
 const KIND_SHOOT = 'shoot';
+
+/** Quiet window ending a streak of throwing relay handlers. */
+const HANDLER_STREAK_MS = 60_000;
+
+/** Diagnostic handler names by wire message kind. */
+const HANDLER_BY_KIND = Object.freeze({
+	[KIND_COMMAND]: 'onCommand',
+	[KIND_SYNC_REQUEST]: 'onSync',
+	[KIND_SYNC_REPLY]: 'onSyncReply',
+	[KIND_BROADCAST]: 'onBroadcast',
+	[KIND_ACK]: 'onAck',
+	[KIND_LEAVE]: 'onLeave',
+	[KIND_SHOOT]: 'onShoot'
+});
 
 /** The adapter smooth plugin's wire topic prefixes (`SMOOTH_TOPIC_PREFIX`, `CELL_TOPIC_PREFIX`). */
 const SMOOTH_TOPIC_PREFIX = '__smooth:';
@@ -775,13 +789,34 @@ export function createSmoothCluster(client, options = {}) {
 		}, done);
 	}
 
+	let handlerFailedAt = -Infinity;
+	let handlerFailures = 0;
+	function reportHandlerFailure(kind, topic, err, id) {
+		if (typeof options.onError === 'function') {
+			try { options.onError(withoutCommandData(err)); } catch { /* host handler */ }
+		}
+		handlerFailures++;
+		const now = monotonicNow();
+		const reported = now - handlerFailedAt < HANDLER_STREAK_MS;
+		handlerFailedAt = now;
+		if (reported) return;
+		const redact = typeof id === 'string' && id ? [topic, id] : [topic];
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_HANDLER, {
+			error: err,
+			redact,
+			attributes: { handler: HANDLER_BY_KIND[kind] ?? kind, failures: handlerFailures }
+		});
+	}
+
+	const subscriberRecovery = createSubscriberRecovery();
+
 	/** Bring up the relay subscriber once; idempotent. */
 	function ensureSubscriber() {
 		subscriberRequired = true;
 		if (subscriber || destroyed) return;
 		const sub = shardMode && onCluster
-			? guardSubscriber(client.duplicate({ enableReadyCheck: false, shardedSubscribers: true }), 'smooth-cluster')
-			: openSubscriber(client, 'smooth-cluster');
+			? guardSubscriber(client.duplicate({ enableReadyCheck: false, shardedSubscribers: true }), 'smooth-cluster', subscriberRecovery)
+			: openSubscriber(client, 'smooth-cluster', subscriberRecovery);
 		subscriber = sub;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SMOOTH_SUBSCRIBER, { error: err }));
 		const receive = (ch, message) => {
@@ -804,44 +839,53 @@ export function createSmoothCluster(client, options = {}) {
 				if (roomTopics && !roomTopics.has(base)) return;
 				if (ch !== channel && ch !== roomChannel(base) && (!shardMode || ch !== shardRoom(base))) return;
 			} else if (ch !== inbox && ch !== channel && (!shardMode || ch !== shardInbox(leaseTopicOf(topic), instanceId))) return;
-			if (kind === KIND_COMMAND) {
-				if (handlers.onCommand && typeof parsed.id === 'string' && Array.isArray(parsed.b)) {
-					handlers.onCommand(topic, parsed.id, parsed.o, parsed.b);
+			let result;
+			try {
+				if (kind === KIND_COMMAND) {
+					if (handlers.onCommand && typeof parsed.id === 'string' && Array.isArray(parsed.b)) {
+						result = handlers.onCommand(topic, parsed.id, parsed.o, parsed.b);
+					}
+				} else if (kind === KIND_SYNC_REQUEST) {
+					if (handlers.onSync && typeof parsed.id === 'string') {
+						result = handlers.onSync(topic, parsed.id, parsed.o, parsed.c);
+					}
+				} else if (kind === KIND_SYNC_REPLY) {
+					// Targeted: only the requester applies a reply addressed to it.
+					if (parsed.to !== instanceId) return;
+					if (handlers.onSyncReply && typeof parsed.c === 'string' && isEpoch(parsed.ep)) {
+						result = handlers.onSyncReply(topic, parsed.c, parsed.p, parsed.ep);
+					}
+				} else if (kind === KIND_BROADCAST) {
+					// The receiver keeps one watermark per logical topic: it drops a
+					// lower epoch, and a repeated or regressing seq within an epoch.
+					if (handlers.onBroadcast && typeof parsed.e === 'string' && isEpoch(parsed.ep)) {
+						result = handlers.onBroadcast(topic, parsed.e, parsed.d, parsed.x, parsed.s, parsed.i, parsed.ep);
+					}
+				} else if (kind === KIND_ACK) {
+					// Targeted: only the instance the commanding client is on applies it.
+					if (parsed.to !== instanceId) return;
+					if (handlers.onAck && typeof parsed.id === 'string' && isEpoch(parsed.ep)) {
+						result = handlers.onAck(topic, parsed.id, parsed.p, parsed.ep);
+					}
+				} else if (kind === KIND_LEAVE) {
+					if (handlers.onLeave && typeof parsed.id === 'string') {
+						result = handlers.onLeave(topic, parsed.id, parsed.o);
+					}
+				} else if (kind === KIND_SHOOT) {
+					// A non-owner forwarded a client's shot; only the owner resolves it.
+					// The payload carries the edge-measured DURATIONS (reach width + a
+					// rewind age), never an absolute stamp, so the owner rebuilds the
+					// rewind on its own ring axis without subtracting a foreign clock.
+					if (handlers.onShoot && typeof parsed.id === 'string' && parsed.p && typeof parsed.p === 'object') {
+						result = handlers.onShoot(topic, parsed.id, parsed.o, parsed.p);
+					}
 				}
-			} else if (kind === KIND_SYNC_REQUEST) {
-				if (handlers.onSync && typeof parsed.id === 'string') {
-					handlers.onSync(topic, parsed.id, parsed.o, parsed.c);
-				}
-			} else if (kind === KIND_SYNC_REPLY) {
-				// Targeted: only the requester applies a reply addressed to it.
-				if (parsed.to !== instanceId) return;
-				if (handlers.onSyncReply && typeof parsed.c === 'string' && isEpoch(parsed.ep)) {
-					handlers.onSyncReply(topic, parsed.c, parsed.p, parsed.ep);
-				}
-			} else if (kind === KIND_BROADCAST) {
-				// The receiver keeps one watermark per logical topic: it drops a
-				// lower epoch, and a repeated or regressing seq within an epoch.
-				if (handlers.onBroadcast && typeof parsed.e === 'string' && isEpoch(parsed.ep)) {
-					handlers.onBroadcast(topic, parsed.e, parsed.d, parsed.x, parsed.s, parsed.i, parsed.ep);
-				}
-			} else if (kind === KIND_ACK) {
-				// Targeted: only the instance the commanding client is on applies it.
-				if (parsed.to !== instanceId) return;
-				if (handlers.onAck && typeof parsed.id === 'string' && isEpoch(parsed.ep)) {
-					handlers.onAck(topic, parsed.id, parsed.p, parsed.ep);
-				}
-			} else if (kind === KIND_LEAVE) {
-				if (handlers.onLeave && typeof parsed.id === 'string') {
-					handlers.onLeave(topic, parsed.id, parsed.o);
-				}
-			} else if (kind === KIND_SHOOT) {
-				// A non-owner forwarded a client's shot; only the owner resolves it.
-				// The payload carries the edge-measured DURATIONS (reach width + a
-				// rewind age), never an absolute stamp, so the owner rebuilds the
-				// rewind on its own ring axis without subtracting a foreign clock.
-				if (handlers.onShoot && typeof parsed.id === 'string' && parsed.p && typeof parsed.p === 'object') {
-					handlers.onShoot(topic, parsed.id, parsed.o, parsed.p);
-				}
+			} catch (err) {
+				reportHandlerFailure(kind, topic, err, parsed.id);
+				return;
+			}
+			if (result && typeof result.then === 'function') {
+				result.then(undefined, (err) => reportHandlerFailure(kind, topic, err, parsed.id));
 			}
 		};
 		sub.on('message', receive);
@@ -1269,6 +1313,7 @@ export function createSmoothCluster(client, options = {}) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			subscriberRecovery.reset();
 			invalidatePubTarget();
 			if (onCluster && typeof redis.off === 'function') {
 				redis.off('-node', invalidatePubTarget);

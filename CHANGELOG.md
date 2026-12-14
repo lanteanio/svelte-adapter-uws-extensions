@@ -58,6 +58,8 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis and PostgreSQL connections log one info diagnostic when they recover after reporting an error, stating which connection is back, how long it was away, and for pub/sub buses that clients were asked to reload.
+- CRDT and Smooth Redis relay listeners catch synchronous and asynchronous handler errors, report them once per streak with redacted diagnostics, and keep delivering subsequent relayed frames.
 - TypeScript accepts `createPgClient({ connectionString: process.env.DATABASE_URL })` while still requiring a connection string property or an existing pool. A missing value without a pool throws at construction.
 - With `localFanoutOnStorageFailure: true`, replay no longer delivers an event live that it may also have stored, so clients do not receive it a second time on replay. The fallback runs when the write was never sent or the server refused it, on every Redis client including a Cluster, `autoResendUnfulfilledCommands: true` and a connection of the application. A lost reply, failed replication confirmation or full replication writer never triggers it. PostgreSQL `publishBatch()` follows the same rule and rejects with `ReplayStorageError` after a lost reply.
 - On a Redis connection the application opened itself, a replay write that timed out while offline is no longer sent after the reconnect. The publish has already reported it as not stored.

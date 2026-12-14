@@ -37,8 +37,8 @@ import {
 	traceEnabled
 } from '../shared/trace-context.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { openSubscriber, closeConnection, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
+import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
 import { addWsSubscription, markSideEffectHooks, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { prepareReplayEpoch } from './_replay-subscribe.js';
@@ -292,10 +292,33 @@ export function createPubSubBus(client, options = {}) {
 	// recovers. One report per failure streak.
 	let wanted = false;
 	let activateFailing = false;
+	/** @type {number | null} */
+	let subscriberFailedAt = null;
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let retryTimer = null;
 	let retryDueAt = 0;
 	let retryMs = 0;
+
+	function noteSubscriberFailure() {
+		if (subscriberFailedAt === null) subscriberFailedAt = monotonicNow();
+	}
+
+	function reportSubscriberRecovered(clientsReloaded) {
+		if (subscriberFailedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - subscriberFailedAt));
+		subscriberFailedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.redis.pubsub',
+			event: 'redis.pubsub.subscriber.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: clientsReloaded
+				? `The pub/sub bus subscriber connection is back after ${formatAwayDuration(awayMs)}; clients were asked to reload.`
+				: `The pub/sub bus subscriber connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { awayMs, clientsReloaded }
+		});
+	}
 
 	// Bounded FIFO relay batching: coalesce Redis publishes within a single
 	// event-loop iteration into bounded pipelined round trips. Each envelope
@@ -871,11 +894,19 @@ export function createPubSubBus(client, options = {}) {
 			throw err;
 		}
 		subscriber = sub;
-		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER, { error: err }));
+		sub.on('error', (err) => {
+			if (subscriber !== sub) return;
+			noteSubscriberFailure();
+			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER, { error: err });
+		});
 		sub.on('message', (ch, message) => receive(sub, ch, message));
 		sub.on('end', () => subscriberEnded(sub));
 		// A reconnect drops the subscription without an 'end': whatever peers
 		// published until the channel is restored never arrives.
+		sub.on(SUBSCRIBER_FAILED, () => {
+			if (subscriber !== sub) return;
+			noteSubscriberFailure();
+		});
 		sub.on(SUBSCRIBER_RESTORING, () => {
 			if (subscriber !== sub) return;
 			hints?.restoreStarted();
@@ -885,6 +916,7 @@ export function createPubSubBus(client, options = {}) {
 			if (subscriber !== sub) return;
 			hints?.restoreEnded();
 			gapNotices.restoreEnded();
+			reportSubscriberRecovered(true);
 		});
 
 		let outcome;
@@ -916,7 +948,8 @@ export function createPubSubBus(client, options = {}) {
 		// Connections served while activation kept failing, or while no
 		// subscriber held the channel after one ended, missed what peers
 		// published meanwhile.
-		if (activateFailing) {
+		const wasFailing = activateFailing;
+		if (wasFailing) {
 			hints?.lostInbound();
 			hints?.restoreEnded();
 			gapNotices.lostInbound();
@@ -928,6 +961,7 @@ export function createPubSubBus(client, options = {}) {
 		b?.success();
 		// The breaker's `recovered` frame carries the hint if it recovered here.
 		hints?.announce();
+		reportSubscriberRecovered(wasFailing);
 	}
 
 	function deactivatedError() {
@@ -948,6 +982,7 @@ export function createPubSubBus(client, options = {}) {
 		gapNotices.restoreStarted();
 		if (!activateFailing) {
 			activateFailing = true;
+			noteSubscriberFailure();
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBER_ENDED);
 		}
 		retryMs = retryMs === 0 ? ACTIVATE_RETRY_MIN_MS : Math.min(retryMs * 2, ACTIVATE_RETRY_MAX_MS);
@@ -970,6 +1005,7 @@ export function createPubSubBus(client, options = {}) {
 	}
 
 	function activationFailed(err) {
+		noteSubscriberFailure();
 		if (!activateFailing) {
 			activateFailing = true;
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PUBSUB_SUBSCRIBE, { error: err });
@@ -1430,6 +1466,7 @@ export function createPubSubBus(client, options = {}) {
 			stopRetry();
 			retryMs = 0;
 			activateFailing = false;
+			subscriberFailedAt = null;
 			platformActivationFailing = false;
 			hints?.detach();
 			hints = null;

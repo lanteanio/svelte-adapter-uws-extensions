@@ -113,7 +113,7 @@ import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
-import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, createSubscriberRecovery, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { isCluster, keySlot } from '../shared/cluster.js';
 import { operationError } from '../shared/errors.js';
 import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js';
@@ -122,6 +122,8 @@ import { allOf, defineOptions, option, timerCeiling } from '../shared/options.js
 const ENVELOPE_VERSION = 2;
 // A streak of incompatible frames ends after this long without one.
 const VERSION_STREAK_MS = 60_000;
+// A streak of throwing relay handlers ends after this long without one.
+const HANDLER_STREAK_MS = 60_000;
 /** Shared empty byte view for empty diffs, replies, and state vectors. */
 const EMPTY_BYTES = new Uint8Array(0);
 const BASE64_INVALID_CHAR = /[^A-Za-z0-9+/]/;
@@ -463,7 +465,8 @@ export function createCrdtCluster(client, options = {}) {
 		const slot = { declKey, topic, bytes: null };
 		capture = slot;
 		try {
-			h(declKey, topic, EMPTY_BYTES, localReplyTo);
+			const res = h(declKey, topic, EMPTY_BYTES, localReplyTo);
+			if (res && typeof res.then === 'function') res.then(undefined, () => {});
 		} catch {
 			/* a handler that throws holds nothing readable */
 		} finally {
@@ -935,6 +938,24 @@ export function createCrdtCluster(client, options = {}) {
 		if (started.some((p) => pending.has(p))) throw relayPending();
 	}
 
+	// One report covers a streak of throwing relay handlers, ending after a
+	// quiet minute so a stream of failing frames cannot flood the log.
+	let handlerFailedAt = -Infinity;
+	let handlerFailures = 0;
+	function reportHandlerFailure(handler, topic, declKey, err) {
+		report(err);
+		handlerFailures++;
+		const now = monotonicNow();
+		const reported = now - handlerFailedAt < HANDLER_STREAK_MS;
+		handlerFailedAt = now;
+		if (reported) return;
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CRDT_HANDLER, {
+			error: err,
+			redact: [topic, declKey],
+			attributes: { handler, failures: handlerFailures }
+		});
+	}
+
 	// One report covers a streak of incompatible frames, which ends after a
 	// quiet minute. Frames of healthy peers in between do not end it: a fleet
 	// with one forgotten worker mixes both on every edit.
@@ -1003,7 +1024,14 @@ export function createCrdtCluster(client, options = {}) {
 		} else if (kind === KIND_UPDATE) {
 			if (handlers.onUpdate) {
 				const bytes = decodeField(parsed.b);
-				if (bytes !== null) handlers.onUpdate(declKey, topic, bytes);
+				if (bytes !== null) {
+					try {
+						const res = handlers.onUpdate(declKey, topic, bytes);
+						if (res && typeof res.then === 'function') res.then(undefined, (err) => reportHandlerFailure('onUpdate', topic, declKey, err));
+					} catch (err) {
+						reportHandlerFailure('onUpdate', topic, declKey, err);
+					}
+				}
 			}
 		} else if (kind === KIND_SYNC_REQUEST) {
 			answerSyncRequest(parsed, declKey, topic);
@@ -1018,42 +1046,59 @@ export function createCrdtCluster(client, options = {}) {
 				&& !oversize.has(topic) && pushedRounds.get(topic)?.confirmed >= replyRound;
 			const beforeMerge = alreadyPushed ? readState(declKey, topic) : null;
 			const beforeDigest = beforeMerge === null ? null : digestOf(beforeMerge);
-			if (bytes.length > 0 && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, bytes);
-			if (declKey === known.get(topic)) {
-				const round = rounds.get(topic);
-				const running = round !== undefined && !round.done;
-				const answersRound = running && parsed.c === round.id;
-				if (parsed.o === 1 && (answersRound || (parsed.c === undefined && joinPending(topic)))) {
-					// A peer whose state differs could not send it.
-					cannotSync(topic, operationError('RELAY_ENVELOPE_TOO_LARGE', 'crdt: a peer holding a different state of the document could not send it, as it is too large for the relay even in parts'));
-				} else if (bytes.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
-					// A peer holding a different state cannot be given this one.
-					cannotSync(topic, round.unpushable);
-				} else if (answersRound && typeof parsed.i === 'string' && !round.replied.has(parsed.i) && round.peerDigest !== null) {
-					// An empty reply describes a matching replica or an absent one.
-					// Keep just the common peer digest, or null once peers differ.
-					const digest = bytes.length > 0 ? digestOf(bytes) : round.digest;
-					round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
-				} else if (bytes.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
-					// Before a full-state push, a late reply can reveal a peer
-					// that missed local edits. After a push, retry only when the
-					// reply adds edits that other peers may still lack.
-					const merged = readState(declKey, topic);
-					const digest = merged === null ? null : digestOf(merged);
-					if (digest !== null && digest !== (beforeDigest ?? digestOf(bytes))) {
-						unrelayed.set(topic, ++marks);
-						scheduleRetry();
+			const finishSyncReply = () => {
+				if (destroyed) return;
+				if (declKey === known.get(topic)) {
+					const round = rounds.get(topic);
+					const running = round !== undefined && !round.done;
+					const answersRound = running && parsed.c === round.id;
+					if (parsed.o === 1 && (answersRound || (parsed.c === undefined && joinPending(topic)))) {
+						// A peer whose state differs could not send it.
+						cannotSync(topic, operationError('RELAY_ENVELOPE_TOO_LARGE', 'crdt: a peer holding a different state of the document could not send it, as it is too large for the relay even in parts'));
+					} else if (bytes.length > 0 && running && round.unpushable !== null && (answersRound || parsed.c === undefined)) {
+						// A peer holding a different state cannot be given this one.
+						cannotSync(topic, round.unpushable);
+					} else if (answersRound && typeof parsed.i === 'string' && !round.replied.has(parsed.i) && round.peerDigest !== null) {
+						// An empty reply describes a matching replica or an absent one.
+						// Keep just the common peer digest, or null once peers differ.
+						const digest = bytes.length > 0 ? digestOf(bytes) : round.digest;
+						round.peerDigest = round.peerDigest === undefined || round.peerDigest === digest ? digest : null;
+					} else if (bytes.length > 0 && !answersRound && typeof parsed.c === 'string' && !oversize.has(topic)) {
+						// Before a full-state push, a late reply can reveal a peer
+						// that missed local edits. After a push, retry only when the
+						// reply adds edits that other peers may still lack.
+						const merged = readState(declKey, topic);
+						const digest = merged === null ? null : digestOf(merged);
+						if (digest !== null && digest !== (beforeDigest ?? digestOf(bytes))) {
+							unrelayed.set(topic, ++marks);
+							scheduleRetry();
+						}
 					}
 				}
+				noteReply(topic, parsed.i, parsed.c);
+			};
+			if (bytes.length > 0 && handlers.onSyncReply) {
+				try {
+					const res = handlers.onSyncReply(declKey, topic, bytes);
+					if (res && typeof res.then === 'function') {
+						res.then(finishSyncReply, (err) => reportHandlerFailure('onSyncReply', topic, declKey, err));
+						return;
+					}
+				} catch (err) {
+					reportHandlerFailure('onSyncReply', topic, declKey, err);
+					return;
+				}
 			}
-			noteReply(topic, parsed.i, parsed.c);
+			finishSyncReply();
 		}
 	}
+
+	const subscriberRecovery = createSubscriberRecovery();
 
 	/** Bring up the relay subscriber once; idempotent. */
 	function ensureSubscriber() {
 		if (subscriber || destroyed) return;
-		const sub = openSubscriber(client, 'crdt');
+		const sub = openSubscriber(client, 'crdt', subscriberRecovery);
 		subscriber = sub;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.CRDT_SUBSCRIBER, { error: err }));
 		sub.on(SUBSCRIBER_RESTORED, () => {
@@ -1096,27 +1141,71 @@ export function createCrdtCluster(client, options = {}) {
 		const v = decodeField(parsed.sv);
 		if (v === null) return;
 		const ctx = { declKey, topic, to: from, c: typeof parsed.c === 'string' ? parsed.c : undefined, v, replied: false };
+		const maybeEmptyReply = () => {
+			if (destroyed) return;
+			// A resync round counts its answers, so a peer holding nothing says so.
+			if (parsed.a === 1 && !ctx.replied && typeof from === 'string') {
+				publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: EMPTY_BYTES, to: from, c: ctx.c });
+			}
+		};
 		if (typeof parsed.h === 'string' && typeof from === 'string') {
 			// A resync request carries the digest of the requester's full
 			// state: a replica holding exactly that state answers empty.
-			const full = (!handlers.hasTopic || isTopicHeld(declKey, topic)) ? readState(declKey, topic) : null;
-			if (full !== null && full.length > 0 && digestOf(full) !== parsed.h) {
-				ctx.replied = true;
-				sendReply(declKey, topic, full, from, ctx.c, v);
+			let held = true;
+			if (handlers.hasTopic) {
+				try {
+					held = Boolean(handlers.hasTopic(declKey, topic));
+				} catch (err) {
+					reportHandlerFailure('hasTopic', topic, declKey, err);
+					return;
+				}
+			}
+			if (held && handlers.onSyncRequest) {
+				const prev = capture;
+				const slot = { declKey, topic, bytes: null };
+				capture = slot;
+				let res;
+				try {
+					res = handlers.onSyncRequest(declKey, topic, EMPTY_BYTES, localReplyTo);
+				} catch (err) {
+					reportHandlerFailure('onSyncRequest', topic, declKey, err);
+					return;
+				} finally {
+					capture = prev;
+				}
+				const finishDigestReply = () => {
+					if (destroyed) return;
+					const full = isBytesLike(slot.bytes) ? slot.bytes : null;
+					if (full !== null && full.length > 0 && digestOf(full) !== parsed.h) {
+						ctx.replied = true;
+						sendReply(declKey, topic, full, from, ctx.c, v);
+					}
+					maybeEmptyReply();
+				};
+				if (res && typeof res.then === 'function') {
+					res.then(finishDigestReply, (err) => reportHandlerFailure('onSyncRequest', topic, declKey, err));
+					return;
+				}
+				finishDigestReply();
+				return;
 			}
 		} else if (handlers.onSyncRequest) {
 			const prev = answering;
 			answering = ctx;
 			try {
-				handlers.onSyncRequest(declKey, topic, v, from);
+				const res = handlers.onSyncRequest(declKey, topic, v, from);
+				if (res && typeof res.then === 'function') {
+					res.then(maybeEmptyReply, (err) => reportHandlerFailure('onSyncRequest', topic, declKey, err));
+					return;
+				}
+			} catch (err) {
+				reportHandlerFailure('onSyncRequest', topic, declKey, err);
+				return;
 			} finally {
 				answering = prev;
 			}
 		}
-		// A resync round counts its answers, so a peer holding nothing says so.
-		if (parsed.a === 1 && !ctx.replied && typeof from === 'string') {
-			publish({ v: ENVELOPE_VERSION, i: instanceId, k: KIND_SYNC_REPLY, d: declKey, t: topic, b: EMPTY_BYTES, to: from, c: ctx.c });
-		}
+		maybeEmptyReply();
 	}
 
 	/** Publish a sync reply targeted at one requester. */
@@ -1616,6 +1705,7 @@ export function createCrdtCluster(client, options = {}) {
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			subscriberRecovery.reset();
 			handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null, hasTopic: null };
 			if (unsubscribeBreaker) unsubscribeBreaker();
 			if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; }

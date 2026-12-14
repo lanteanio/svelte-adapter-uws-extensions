@@ -38,9 +38,9 @@ import { operationError } from './errors.js';
  */
 
 import Redis from 'ioredis';
-import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat } from './runtime.js';
+import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, randomFloat, monotonicNow } from './runtime.js';
 import { isCluster } from './cluster.js';
-import { emitRegisteredFailure } from './diagnostic.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors } from './command-errors.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 
@@ -96,9 +96,27 @@ const CLOSED = 'Connection is closed.';
 /** ioredis's message for a slot map no node it knows would give. */
 const CLUSTER_ALL_FAILED = 'Failed to refresh slots cache.';
 
-// Internal lifecycle events, emitted after a restore starts and succeeds.
+// Internal lifecycle events, emitted when a guarded subscriber reports a
+// liveness/reachability failure or when a restore starts and succeeds.
+export const SUBSCRIBER_FAILED = Symbol.for('uws.extensions.subscriber.failed');
 export const SUBSCRIBER_RESTORING = Symbol.for('uws.extensions.subscriber.restoring');
 export const SUBSCRIBER_RESTORED = Symbol.for('uws.extensions.subscriber.restored');
+
+/**
+ * Per-instance subscriber recovery tracker for components that tear down and
+ * recreate their subscriber connection when an initial subscribe fails.
+ * Owning one per component instance keeps unrelated instances isolated and lets
+ * destroy() clear any in-progress outage timestamp.
+ *
+ * @returns {{ failedAt: number | null, shared: true, reset(): void }}
+ */
+export function createSubscriberRecovery() {
+	return {
+		failedAt: null,
+		shared: true,
+		reset() { this.failedAt = null; }
+	};
+}
 
 /**
  * Open a subscriber connection on `source`, a client wrapper from
@@ -106,13 +124,14 @@ export const SUBSCRIBER_RESTORED = Symbol.for('uws.extensions.subscriber.restore
  *
  * @param {{ duplicate(overrides?: object): any }} source
  * @param {string} owner - module name reported when a channel is refused
+ * @param {{ failedAt: number | null, shared: boolean }} [recovery]
  * @returns {any}
  */
-export function openSubscriber(source, owner) {
+export function openSubscriber(source, owner, recovery) {
 	// A client the application built may open the duplicate itself.
 	const connection = source.duplicate({ enableReadyCheck: false });
 	keepCommandDataOutOfErrors(connection);
-	return guardSubscriber(connection, owner);
+	return guardSubscriber(connection, owner, recovery);
 }
 
 /** What a PING says of its connection (see answersPing). */
@@ -151,7 +170,8 @@ export function watchLiveness(owner, list, onSilent, { onRound, identify } = {})
 	 */
 	function silent(conn, waitedMs) {
 		const master = identify ? identify(conn) : undefined;
-		if (!reported.has(master ?? '')) {
+		const firstInStreak = !reported.has(master ?? '');
+		if (firstInStreak) {
 			reported.add(master ?? '');
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT, {
 				attributes: master === undefined
@@ -159,7 +179,7 @@ export function watchLiveness(owner, list, onSilent, { onRound, identify } = {})
 					: { owner, master, timeoutMs: waitedMs }
 			});
 		}
-		onSilent(conn);
+		onSilent(conn, firstInStreak);
 	}
 
 	function round() {
@@ -396,10 +416,30 @@ function channelArgs(args) {
  * @param {string} owner
  * @returns {any}
  */
-export function guardSubscriber(conn, owner) {
+export function guardSubscriber(conn, owner, recovery = { failedAt: null, shared: false }) {
 	if (!conn || !conn.options || typeof conn.on !== 'function') return conn;
-	if (isCluster(conn)) return guardCluster(conn, owner);
+	if (isCluster(conn)) return guardCluster(conn, owner, recovery);
 	conn.options.autoResubscribe = false;
+
+	let closed = false;
+	const noteFailure = () => {
+		if (closed) return;
+		if (recovery.failedAt === null) recovery.failedAt = monotonicNow();
+	};
+	const reportRecovered = () => {
+		if (closed || owner === 'pubsub' || owner === 'sharded-pubsub' || recovery.failedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - recovery.failedAt));
+		recovery.failedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.redis.subscriber',
+			event: 'redis.subscriber.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: `The Redis ${owner} subscriber connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { owner, awayMs }
+		});
+	};
 
 	/** @type {Map<string, Function>} */
 	const original = new Map();
@@ -413,19 +453,25 @@ export function guardSubscriber(conn, owner) {
 		restore: send,
 		isUp: () => conn.status === 'ready',
 		// Hold handshake calls behind ioredis's older offline/unanswered queues.
-		handshakeSocket: () => (conn.status === 'connect' && conn.stream ? conn.stream : null)
+		handshakeSocket: () => (conn.status === 'connect' && conn.stream ? conn.stream : null),
+		onSubscribed: () => {
+			if (!subs.hasRefused() && !subs.hasPending()) reportRecovered();
+		}
 	});
 
 	// The first ready sends what the owner queued while connecting; every later
 	// one follows a reconnect that dropped the subscriptions. Either may follow
 	// a socket that closed in its handshake.
 	let readyBefore = false;
+	conn.on(SUBSCRIBER_RESTORED, reportRecovered);
 	conn.on('ready', () => {
 		subs.flushHeld();
 		if (!readyBefore) {
 			readyBefore = true;
+			if (!subs.holdsAny() && !subs.hasPending() && !recovery.shared) reportRecovered();
 			return;
 		}
+		if (!subs.holdsAny() && !subs.hasPending()) reportRecovered();
 		subs.restoreAll();
 	});
 	// A failed socket can leave older commands queued for the next attempt.
@@ -446,13 +492,24 @@ export function guardSubscriber(conn, owner) {
 		}
 		return result;
 	};
-	conn.on('error', (err) => { if (conn.status === 'end') subs.failHeld(err); });
+	conn.on('error', (err) => {
+		noteFailure();
+		if (conn.status === 'end') subs.failHeld(err);
+	});
 	// A connection that went silent, or stuck in its handshake, is closed so
 	// ioredis reconnects it, and the 'ready' after restores its channels.
-	const liveness = watchLiveness(owner, () => [conn], dropSocket);
+	const liveness = watchLiveness(owner, () => [conn], (c, firstInStreak) => {
+		if (firstInStreak) {
+			noteFailure();
+			conn.emit(SUBSCRIBER_FAILED);
+		}
+		dropSocket(c);
+	});
 	/** @type {any} */
 	let quitTimer = null;
 	conn.on('end', () => {
+		closed = true;
+		if (!recovery.shared) recovery.failedAt = null;
 		subs.end();
 		liveness.stop();
 		if (quitTimer !== null) {
@@ -471,6 +528,7 @@ export function guardSubscriber(conn, owner) {
 	const quit = conn.quit;
 	if (typeof quit === 'function') {
 		conn.quit = function (...args) {
+			closed = true;
 			subs.failHeld(operationError('REDIS_CONNECTION_CLOSED', CLOSED));
 			if (conn.status === 'ready' || conn.status === 'connect') {
 				liveness.stop();
@@ -491,6 +549,7 @@ export function guardSubscriber(conn, owner) {
 		conn.disconnect = function (reconnect, ...rest) {
 			// Closed for good. Between two attempts ioredis then emits no 'end'.
 			if (!reconnect) {
+				closed = true;
 				liveness.stop();
 				subs.end();
 			}
@@ -522,7 +581,7 @@ export function guardSubscriber(conn, owner) {
  * }} io - `isUp` says whether that connection is ready; `handshakeSocket`
  *   names the socket whose handshake holds owner calls, null otherwise
  */
-function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket }) {
+function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handshakeSocket, onSubscribed }) {
 	/** @type {Map<string, Set<string>>} kind -> channels the owner holds */
 	const held = new Map();
 	for (const kind of kinds) held.set(kind.name, new Set());
@@ -569,6 +628,7 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 					inFlight.delete(prefix + channel);
 					if (subscribed) set.add(channel);
 				}
+				if (subscribed) onSubscribed?.();
 			};
 			// Records the outcome only; the caller gets the same promise and its
 			// rejection.
@@ -788,6 +848,14 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
 				if (set.size > 0) return true;
 			}
 			return false;
+		},
+		/** Whether any subscribe or handshake call is still in flight. */
+		hasPending() {
+			return inFlight.size > 0 || handshakeCalls.length > 0;
+		},
+		/** Whether any channel from a restore round is still waiting to retry. */
+		hasRefused() {
+			return refused.length > 0;
 		}
 	};
 }
@@ -822,7 +890,7 @@ function trackSubscriptions(target, owner, kinds, { send, restore, isUp, handsha
  * @param {string} owner
  * @returns {any}
  */
-function guardCluster(cluster, owner) {
+function guardCluster(cluster, owner, recovery = { failedAt: null, shared: false }) {
 	/** @type {any} the node connection carrying the subscriptions */
 	let current = null;
 	/** @typedef {{ name: string, args: unknown[], attempts: number, conn: any, resolve: (v: unknown) => void, reject: (e: unknown) => void }} Call */
@@ -851,6 +919,24 @@ function guardCluster(cluster, owner) {
 	/** @type {unknown} */
 	let lastError = null;
 	let unreachableReported = false;
+	const noteFailure = () => {
+		if (closed) return;
+		if (recovery.failedAt === null) recovery.failedAt = monotonicNow();
+	};
+	const reportRecovered = () => {
+		if (closed || owner === 'pubsub' || owner === 'sharded-pubsub' || recovery.failedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - recovery.failedAt));
+		recovery.failedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.redis.subscriber',
+			event: 'redis.subscriber.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: `The Redis ${owner} subscriber connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { owner, awayMs }
+		});
+	};
 	// Set while the slot map is read again after every known node failed.
 	let rediscovering = false;
 	let rounds = 0;
@@ -893,7 +979,10 @@ function guardCluster(cluster, owner) {
 		// Restores run right after a connection opens, or as retries while it is
 		// up, so there always is one.
 		restore: (name, args) => (current !== null ? run(current, name, args) : Promise.reject(operationError('REDIS_CONNECTION_CLOSED', CLOSED))),
-		isUp: () => current !== null && !faulted && current.status === 'ready'
+		isUp: () => current !== null && !faulted && current.status === 'ready',
+		onSubscribed: () => {
+			if (!subs.hasRefused() && !subs.hasPending()) reportRecovered();
+		}
 	});
 
 	/** Send a command on `conn`; its success proves the connection. */
@@ -907,6 +996,7 @@ function guardCluster(cluster, owner) {
 			unopened.clear();
 			lastError = null;
 			unreachableReported = false;
+			if (!subs.holdsAny() && !subs.hasPending()) reportRecovered();
 		}, () => {});
 		return reply;
 	}
@@ -1058,8 +1148,10 @@ function guardCluster(cluster, owner) {
 	 * @param {number} known - how many nodes the Cluster knows
 	 */
 	function reportUnreachable(known) {
+		noteFailure();
 		if (unreachableReported) return;
 		unreachableReported = true;
+		cluster.emit(SUBSCRIBER_FAILED);
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_UNREACHABLE, lastError === null
 			? { attributes: { owner, nodes: known } }
 			: { error: lastError, attributes: { owner, nodes: known } });
@@ -1144,14 +1236,24 @@ function guardCluster(cluster, owner) {
 		const address = addressOf(current);
 		if (!nodes.some((node) => addressOf(node) === address)) closeConnection(current);
 	};
-	const onReady = () => { forcing = false; };
+	const onReady = () => {
+		forcing = false;
+		if (!subs.holdsAny() && !subs.hasPending() && !recovery.shared) reportRecovered();
+	};
+	const onClusterError = () => { noteFailure(); };
+	cluster.on('error', onClusterError);
+	cluster.on(SUBSCRIBER_RESTORED, reportRecovered);
 	cluster.on('ready', onReady);
 	cluster.on('ready', onTopology);
 	cluster.on('+node', onTopology);
 	cluster.on('refresh', onRefresh);
 
-	const liveness = watchLiveness(owner, () => (current !== null ? [current] : []), (conn) => {
+	const liveness = watchLiveness(owner, () => (current !== null ? [current] : []), (conn, firstInStreak) => {
 		if (conn !== current) return;
+		if (firstInStreak) {
+			noteFailure();
+			cluster.emit(SUBSCRIBER_FAILED);
+		}
 		failed.add(addressOf(conn));
 		closeConnection(conn);
 	}, {
@@ -1164,6 +1266,7 @@ function guardCluster(cluster, owner) {
 	function close() {
 		if (closed) return;
 		closed = true;
+		if (!recovery.shared) recovery.failedAt = null;
 		forcing = false;
 		subs.end();
 		liveness.stop();
@@ -1171,6 +1274,8 @@ function guardCluster(cluster, owner) {
 			clearTimer(reopenTimer);
 			reopenTimer = null;
 		}
+		cluster.removeListener('error', onClusterError);
+		cluster.removeListener(SUBSCRIBER_RESTORED, reportRecovered);
 		cluster.removeListener('ready', onReady);
 		cluster.removeListener('ready', onTopology);
 		cluster.removeListener('+node', onTopology);

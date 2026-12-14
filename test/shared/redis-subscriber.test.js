@@ -449,14 +449,22 @@ describe('subscriber connections that stop answering', () => {
 		await clock.tick();
 		await clock.fire();
 		expect(conn.sockets).toHaveLength(3);
-		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT]);
+		expect(sink.ids()).toEqual([
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT,
+			'redis.subscriber.recovered'
+		]);
 
 		conn.silent = false;
 		await clock.tick();
 		conn.silent = true;
 		await clock.tick();
 		await clock.fire();
-		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT, EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT]);
+		expect(sink.ids()).toEqual([
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT,
+			'redis.subscriber.recovered',
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT,
+			'redis.subscriber.recovered'
+		]);
 	});
 
 	it('take any reply for an answer, a refusal of the PING included', async () => {
@@ -1585,7 +1593,10 @@ describe('Cluster subscribers on nodes that go silent, leave or cannot be reache
 		// while another has not failed.
 		expect(cluster.opened.map((c) => c.options.port)).toEqual([7000, 7001]);
 		expect(cluster.opened[1].server.subscribe).toEqual(new Set(['a']));
-		expect(sink.ids()).toEqual([EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT]);
+		expect(sink.ids()).toEqual([
+			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_SILENT,
+			'redis.subscriber.recovered'
+		]);
 		expect(sink.records[0].attributes).toEqual({ owner: 'cursor', timeoutMs: 10000 });
 	});
 
@@ -1818,6 +1829,7 @@ describe('Cluster subscribers on nodes that go silent, leave or cannot be reache
 		await step();
 		expect(sink.ids()).toEqual([
 			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_UNREACHABLE,
+			'redis.subscriber.recovered',
 			EXTENSIONS_ERROR_IDS.REDIS_SUBSCRIBER_UNREACHABLE
 		]);
 	});

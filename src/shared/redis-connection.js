@@ -3,7 +3,7 @@ import { ConnectionError, TimeoutError, isNetworkFailure } from './errors.js';
 import { MAX_REDIS_QUEUED_COMMANDS } from './caps.js';
 import { monotonicNow, setTimer, clearTimer } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { emitRegisteredFailure } from './diagnostic.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from './diagnostic.js';
 import { keepCommandDataOutOfErrors, withoutCommandData } from './command-errors.js';
 import { endOnDisconnectBetweenAttempts } from './redis-subscriber.js';
 
@@ -491,7 +491,27 @@ export function guardRedisConnection(redis, keepOfflineQueue) {
 }
 
 // Without a listener ioredis prints its own unindexed "Unhandled error
-// event" line, with the connection error unredacted.
+// event" line, with the connection error unredacted. Once a connection that
+// reported an error reaches ready again, log one info line with its downtime.
 export function reportRedisErrors(redis) {
-	redis.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error: err }));
+	let failedAt = null;
+	redis.on('error', (err) => {
+		if (failedAt === null) failedAt = monotonicNow();
+		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.REDIS_CLIENT, { error: err });
+	});
+	redis.on('ready', () => {
+		if (failedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - failedAt));
+		failedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.redis.client',
+			event: 'redis.client.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: `The Redis client connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { awayMs }
+		});
+	});
+	redis.on('end', () => { failedAt = null; });
 }

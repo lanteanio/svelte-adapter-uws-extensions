@@ -375,6 +375,22 @@ export function firstReportInProcess(key) {
 }
 
 /**
+ * Format an outage duration in plain units for an operator-facing recovery line.
+ *
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatAwayDuration(ms) {
+	const safe = Math.max(0, Math.round(ms));
+	if (safe < 1000) return `${safe} ms`;
+	if (safe < 59_950) return `${(safe / 1000).toFixed(1)} s`;
+	const totalSec = Math.round(safe / 1000);
+	const mins = Math.floor(totalSec / 60);
+	const secs = totalSec % 60;
+	return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+}
+
+/**
  * Emit a registry-indexed failure. The registry entry is the one place the
  * component, event, severity, and message are stated, so the emitted line and
  * the documented search key cannot drift apart. A caught error is projected to

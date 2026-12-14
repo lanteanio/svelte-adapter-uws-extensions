@@ -13,7 +13,8 @@ import { registerPgLifecycle, settlePgWork } from './_client-lifecycle.js';
 import { createPoolOperations, isPgTimeout, stripPreparedName } from './_pool-operations.js';
 import { ConnectionError, TimeoutError, isNetworkFailure, nameAndCodeOnly } from '../shared/errors.js';
 import { redactConnectionUrl } from '../shared/sensitive.js';
-import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
+import { monotonicNow } from '../shared/runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { credential, defineOptions, option } from '../shared/options.js';
 import { POOLER_INDICATOR, detectTransactionPooler } from './migrations.js';
@@ -112,6 +113,23 @@ export function createPgClient(opts) {
 	const autoShutdown = opts.autoShutdown !== undefined ? opts.autoShutdown !== false : ownedPool;
 	const preparedStatements = opts.preparedStatements !== false;
 
+	/** @type {number | null} */
+	let poolFailedAt = null;
+	function reportPoolRecovered() {
+		if (poolFailedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - poolFailedAt));
+		poolFailedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.postgres',
+			event: 'postgres.pool.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: `The Postgres pool connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { awayMs }
+		});
+	}
+
 	let pool;
 	if (ownedPool) {
 		try {
@@ -123,11 +141,15 @@ export function createPgClient(opts) {
 			throw new TypeError('postgres: failed to create pool', { cause: nameAndCodeOnly(err) });
 		}
 		pool.on('error', (err) => {
+			if (poolFailedAt === null) poolFailedAt = monotonicNow();
 			// Idle client errors should not crash the process; pg.Pool handles
 			// reconnection. The registered emission redacts the connection DSN
 			// pg embeds in some failure-mode messages (auth failed, host
 			// unreachable, SSL mismatch) so the password never reaches a sink.
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_POOL_IDLE_CLIENT, { error: err });
+		});
+		pool.on('connect', () => {
+			if (poolFailedAt !== null) reportPoolRecovered();
 		});
 	} else {
 		pool = externalPool;
@@ -154,6 +176,7 @@ export function createPgClient(opts) {
 		if (!ownedPool) return settlePgWork(api);
 		if (ending) return ending;
 		ended = true;
+		poolFailedAt = null;
 		lifecycle.closing = true;
 		ending = (async () => {
 			const stops = await Promise.allSettled([...lifecycle.stoppers].map((stop) => Promise.resolve().then(stop)));
@@ -191,7 +214,14 @@ export function createPgClient(opts) {
 		pool,
 		preparedStatements,
 
-		query: operations.query,
+		query(text, values, options) {
+			const pending = operations.query(text, values, options);
+			if (poolFailedAt === null) return pending;
+			return pending.then((result) => {
+				reportPoolRecovered();
+				return result;
+			});
+		},
 
 		async check({ timeoutMs = 5000 } = {}) {
 			if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw new TypeError('postgres check: timeoutMs must be a positive timer-sized integer');
@@ -200,6 +230,7 @@ export function createPgClient(opts) {
 				if (signal.aborted && error === signal.reason) throw new TimeoutError('postgres', 'check', timeoutMs, error);
 				throw error;
 			});
+			if (poolFailedAt !== null) reportPoolRecovered();
 			const version = result.rows[0]?.server_version_num;
 			if (typeof version !== 'string' || !/^\d{5,6}$/.test(version) || Number(version) < 160000) throw new Error('postgres check: PostgreSQL 16 or newer is required');
 			return { serverVersionNum: Number(version) };
@@ -215,6 +246,7 @@ export function createPgClient(opts) {
 		 */
 		async connect(options) {
 			const client = await operations.connect(options);
+			if (poolFailedAt !== null) reportPoolRecovered();
 			try {
 				return wrapClientQuery(client, preparedStatements, true);
 			} catch (err) {

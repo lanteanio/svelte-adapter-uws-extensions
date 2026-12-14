@@ -43,7 +43,7 @@ import { resolvePlatformContract } from '../shared/platform-contract.js';
 import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
-import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import {
 	REDIS_TRACE_ATTRIBUTES,
 	carriedTraceContext,
@@ -52,7 +52,7 @@ import {
 	bindTraceContext,
 	traceEnabled
 } from '../shared/trace-context.js';
-import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
+import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
 import { defineOptions, option } from '../shared/options.js';
@@ -291,6 +291,28 @@ export function createShardedBus(client, options = {}) {
 	let reopenAttempt = null;
 	// A subscriber connection ended since the last restore that completed.
 	let subscriberEndReported = false;
+	/** @type {number | null} */
+	let subscriberFailedAt = null;
+	let reconcileRestored = false;
+	function noteSubscriberFailure() {
+		if (subscriberFailedAt === null) subscriberFailedAt = monotonicNow();
+	}
+	function reportSubscriberRecovered(clientsReloaded) {
+		if (subscriberFailedAt === null) return;
+		const awayMs = Math.max(0, Math.round(monotonicNow() - subscriberFailedAt));
+		subscriberFailedAt = null;
+		emitOperationalEvent({
+			source: PACKAGE_SOURCE,
+			component: 'runtime.redis.sharded-pubsub',
+			event: 'redis.sharded-pubsub.subscriber.recovered',
+			severity: 'info',
+			dataClass: 'operational',
+			message: clientsReloaded
+				? `The sharded pub/sub bus subscriber connection is back after ${formatAwayDuration(awayMs)}; clients were asked to reload.`
+				: `The sharded pub/sub bus subscriber connection is back after ${formatAwayDuration(awayMs)}.`,
+			attributes: { awayMs, clientsReloaded }
+		});
+	}
 	let active = false;
 	let stopDashboard = null;
 	function startDashboard() {
@@ -845,6 +867,7 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	function subOnError(err) {
+		noteSubscriberFailure();
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER, { error: err });
 		// A slot migration makes the source master drop that slot's shard
 		// subscriptions; ioredis surfaces the server-initiated unsubscribe here
@@ -903,7 +926,9 @@ export function createShardedBus(client, options = {}) {
 			if (!subByNodeId.has(id)) {
 				const s = node.duplicate({ enableReadyCheck: false });
 				keepCommandDataOutOfErrors(s);
-				s.on('error', subOnError);
+				s.on('error', (err) => {
+					if (subByNodeId.get(id) === s) subOnError(err);
+				});
 				s.on('smessage', (ch, message) => {
 					if (subByNodeId.get(id) === s) handleSMessage(ch, message);
 				});
@@ -1304,12 +1329,16 @@ export function createShardedBus(client, options = {}) {
 		// Only trigger a gap-notice sweep when at least one channel actually
 		// resubscribed, so a permanently refused channel cannot drive empty
 		// sweeps on every retry pass or block notices for restored channels.
-		if (restored > 0) gapNotices.lostInbound();
+		if (restored > 0) {
+			reconcileRestored = true;
+			gapNotices.lostInbound();
+		}
 		if (first === null) {
 			refreshFailing = false;
 			channelsFailing = false;
 			return uncheckedRequests.size === 0;
 		}
+		noteSubscriberFailure();
 		if (channelsFailing) return false;
 		channelsFailing = true;
 		// The channel is built from a topic; cut it should the error repeat it.
@@ -1343,7 +1372,10 @@ export function createShardedBus(client, options = {}) {
 			try {
 				complete = await subReconcile();
 			} catch (err) {
-				if (generation === subGeneration) emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RECONCILE, { error: err });
+				if (generation === subGeneration) {
+					noteSubscriberFailure();
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_RECONCILE, { error: err });
+				}
 			}
 			// A pass that outlived a close must not unlock a new generation.
 			if (generation !== subGeneration) return;
@@ -1357,6 +1389,9 @@ export function createShardedBus(client, options = {}) {
 				reconcileRetryMs = 0;
 				subscriberEndReported = false;
 				hints?.restoreEnded();
+				const reloaded = reconcileRestored;
+				reconcileRestored = false;
+				reportSubscriberRecovered(reloaded);
 				return;
 			}
 			if (!subReady) return;
@@ -1488,11 +1523,17 @@ export function createShardedBus(client, options = {}) {
 	function openStandalone() {
 		const sub = openSubscriber(client, 'sharded-pubsub');
 		subStandalone = sub;
-		sub.on('error', subOnError);
+		sub.on('error', (err) => {
+			if (subStandalone === sub) subOnError(err);
+		});
 		sub.on('smessage', (ch, message) => {
 			if (subStandalone === sub) handleSMessage(ch, message);
 		});
 		sub.on('end', () => standaloneEnded(sub));
+		sub.on(SUBSCRIBER_FAILED, () => {
+			if (subStandalone !== sub) return;
+			noteSubscriberFailure();
+		});
 		sub.on(SUBSCRIBER_RESTORING, () => {
 			if (subStandalone !== sub) return;
 			hints?.restoreStarted();
@@ -1505,6 +1546,12 @@ export function createShardedBus(client, options = {}) {
 			if (subStandalone !== sub || subscriberEndReported) return;
 			hints?.restoreEnded();
 			gapNotices.restoreEnded();
+			reportSubscriberRecovered(true);
+		});
+		sub.on('ready', () => {
+			if (subStandalone !== sub || subscribedChannels.size > 0) return;
+			if (subscriberEndReported) restoredStandalone(false);
+			else reportSubscriberRecovered(false);
 		});
 		return sub;
 	}
@@ -1512,6 +1559,7 @@ export function createShardedBus(client, options = {}) {
 	// A subscriber connection ended with channels on it: reported once per
 	// streak, which a restore that completes ends.
 	function reportSubscriberEnded(attributes) {
+		noteSubscriberFailure();
 		if (subscriberEndReported) return;
 		subscriberEndReported = true;
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.SHARDED_SUBSCRIBER_ENDED, attributes ? { attributes } : undefined);
@@ -1574,7 +1622,9 @@ export function createShardedBus(client, options = {}) {
 		const channels = [...subscribedChannels];
 		if (channels.length === 0) {
 			cancelReopen();
-			restoredStandalone();
+			if (typeof sub.status !== 'string' || sub.status === 'ready') {
+				restoredStandalone(false);
+			}
 			return;
 		}
 		// A refused channel must not keep the others silent. Keep this connection
@@ -1606,7 +1656,7 @@ export function createShardedBus(client, options = {}) {
 				return;
 			}
 			mResubscribes?.inc(accepted);
-			restoredStandalone();
+			restoredStandalone(accepted > 0);
 		});
 	}
 
@@ -1650,16 +1700,19 @@ export function createShardedBus(client, options = {}) {
 		return outcome;
 	}
 
-	function restoredStandalone() {
+	function restoredStandalone(reloaded) {
 		reopenRetryMs = 0;
 		subscriberEndReported = false;
-		hints?.lostInbound();
+		if (reloaded) {
+			hints?.lostInbound();
+			// Every followed topic missed what peers published while no connection
+			// held its channel.
+			gapEverywhere = true;
+			gapNotices.lostInbound();
+		}
 		hints?.restoreEnded();
-		// Every followed topic missed what peers published while no connection
-		// held its channel.
-		gapEverywhere = true;
-		gapNotices.lostInbound();
 		gapNotices.restoreEnded();
+		reportSubscriberRecovered(reloaded);
 	}
 
 	async function subSubscribe(channels) {
@@ -1957,6 +2010,8 @@ export function createShardedBus(client, options = {}) {
 		}
 		healthRetryMs = 0;
 		healthFailing = false;
+		subscriberFailedAt = null;
+		reconcileRestored = false;
 		if (!active && !pending) return;
 		active = false;
 		activePlatform = null;

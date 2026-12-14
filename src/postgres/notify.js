@@ -19,9 +19,9 @@ import { pgFailure } from './_breaker.js';
 import { createNotifyGaps } from './_notify-gaps.js';
 import { GAP_EVENT } from '../shared/source-gap.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid } from '../shared/runtime.js';
+import { setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, randomFloat, randomUuid, monotonicNow } from '../shared/runtime.js';
 import { ConnectionError } from '../shared/errors.js';
-import { emitRegisteredFailure } from '../shared/diagnostic.js';
+import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { EXTERNAL_DELIVERY, LOCAL_DEFAULT } from '../shared/sequence-authority.js';
 import {
@@ -229,6 +229,8 @@ export function createNotifyBridge(client, options) {
 	let pollTimer = null;
 	let isLeader = false;
 	let listened = false;
+	/** @type {number | null} */
+	let connectionFailedAt = null;
 	const gaps = createNotifyGaps(options.gapTopics, advisory, () => conn?.listening && active ? activePlatform : null, channel);
 	let stopDashboard = null;
 	function startDashboard() {
@@ -372,6 +374,7 @@ export function createNotifyBridge(client, options) {
 		// count as new failures while the breaker is healthy.
 		if (entry.cancelAdmission) admittedBreaker(b, entry.cancelAdmission)?.failure(error);
 		else if (b && b.isHealthy !== false) b.failure(error);
+		if (connectionFailedAt === null) connectionFailedAt = monotonicNow();
 		emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_NOTIFY_CONNECTION, { error, attributes: { channel } });
 		conn = null;
 		isLeader = false;
@@ -497,7 +500,24 @@ export function createNotifyBridge(client, options) {
 				if (listened) gaps.recovered('reconnect');
 				listened = true;
 			}
-			if (current(entry)) admittedBreaker(b, cancelAdmission)?.success();
+			if (current(entry)) {
+				admittedBreaker(b, cancelAdmission)?.success();
+				if (connectionFailedAt !== null) {
+					const awayMs = Math.max(0, Math.round(monotonicNow() - connectionFailedAt));
+					connectionFailedAt = null;
+					emitOperationalEvent({
+						source: PACKAGE_SOURCE,
+						component: 'runtime.postgres.notify',
+						event: 'postgres.notify.connection.recovered',
+						severity: 'info',
+						dataClass: 'operational',
+						message: entry.listening
+							? `The Postgres LISTEN connection of the NOTIFY bridge is back after ${formatAwayDuration(awayMs)}.`
+							: `The Postgres connection of the NOTIFY bridge is back after ${formatAwayDuration(awayMs)}.`,
+						attributes: { channel, awayMs }
+					});
+				}
+			}
 		} catch (error) {
 			// Local admission refusals and an unconfirmable session (a routing
 			// configuration error that repeats on every reconnect) are not a
@@ -517,6 +537,7 @@ export function createNotifyBridge(client, options) {
 	function stopAfterFailure() {
 		gaps.cancel();
 		active = false;
+		connectionFailedAt = null;
 		activePlatform = null;
 		activeTracing = false;
 		stopTimers();
@@ -574,6 +595,7 @@ export function createNotifyBridge(client, options) {
 		if (deactivating) return deactivating;
 		if (!active && !conn && !flight && closing.size === 0) return Promise.resolve();
 		active = false;
+		connectionFailedAt = null;
 		generation++;
 		activePlatform = null;
 		activeTracing = false;

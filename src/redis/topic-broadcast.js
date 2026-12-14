@@ -57,7 +57,7 @@ import { MAX_REGISTRY_PENDING_REQUESTS } from '../shared/caps.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
-import { openSubscriber } from '../shared/redis-subscriber.js';
+import { openSubscriber, createSubscriberRecovery } from '../shared/redis-subscriber.js';
 import { admittedBreaker, guardBreaker } from '../shared/breaker-admission.js';
 import { defineOptions, interval, MAX_TIMER_INTERVAL_MS, option } from '../shared/options.js';
 
@@ -289,9 +289,11 @@ export function createTopicBroadcast(client, options = {}) {
 		}
 	}
 
+	const subscriberRecovery = createSubscriberRecovery();
+
 	function ensureSubscriber() {
 		if (subscriber || destroyed) return;
-		const sub = openSubscriber(client, 'topic-broadcast');
+		const sub = openSubscriber(client, 'topic-broadcast', subscriberRecovery);
 		subscriber = sub;
 		sub.on('error', (err) => emitRegisteredFailure(EXTENSIONS_ERROR_IDS.TOPIC_BROADCAST_SUBSCRIBER, { error: err }));
 		sub.on('message', (ch, message) => {
@@ -504,6 +506,7 @@ export function createTopicBroadcast(client, options = {}) {
 		destroy() {
 			if (destroyPromise) return destroyPromise;
 			destroyed = true;
+			subscriberRecovery.reset();
 			let finishDestroy;
 			destroyPromise = new Promise((resolve) => { finishDestroy = resolve; });
 			for (const send of waitingPublishes) send(); // Releases admission without sending.
