@@ -240,17 +240,6 @@ export function createIdempotencyStore(client, options = {}) {
 			const forgetTenant = meta && meta.tenant != null ? String(meta.tenant) : null;
 			if (forgetUser !== null) validateForgetIdentity(forgetTenant, forgetUser);
 
-			const existingFlight = inFlightZeroTtl.get(userKey);
-			if (existingFlight) {
-				const settled = await existingFlight.promise;
-				if (settled.committed) {
-					mHits?.inc();
-					return { acquired: false, result: settled.value };
-				}
-				mPending?.inc();
-				return { acquired: false, pending: true };
-			}
-
 			// A distinct token per acquire. The pending slot stores this token so
 			// commit/abort can compare-and-set/delete against it: an owner whose
 			// acquireTtl expired and whose slot a successor re-acquired holds a
@@ -281,8 +270,12 @@ export function createIdempotencyStore(client, options = {}) {
 				// registration so a later purge can retry erasing the primary.
 				raw = await withBreaker(b, () =>
 					evalCached(redis, ACQUIRE_SCRIPT, 1, k, ownerToken, acquireTtl, PENDING_PREFIX));
-				if (raw[0] === 1 && resultTtl === 0) {
-					inFlightEntry = registerZeroTtl(userKey, forgetUser, forgetTenant);
+				if (raw[0] === 1) {
+					if (resultTtl === 0) {
+						inFlightEntry = registerZeroTtl(userKey, forgetUser, forgetTenant);
+					} else {
+						settleZeroTtl(inFlightZeroTtl.get(userKey), { committed: false });
+					}
 				}
 				if (idxKey !== null) {
 					if (raw[0] === 1) {
@@ -371,12 +364,14 @@ export function createIdempotencyStore(client, options = {}) {
 			}
 
 			if (isPending === 1) {
-				const active = inFlightZeroTtl.get(userKey);
-				if (active) {
-					const settled = await active.promise;
-					if (settled.committed) {
-						mHits?.inc();
-						return { acquired: false, result: settled.value };
+				if (resultTtl === 0) {
+					const active = inFlightZeroTtl.get(userKey);
+					if (active) {
+						const settled = await active.promise;
+						if (settled.committed) {
+							mHits?.inc();
+							return { acquired: false, result: settled.value };
+						}
 					}
 				}
 				mPending?.inc();

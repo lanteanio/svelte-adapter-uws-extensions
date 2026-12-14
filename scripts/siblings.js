@@ -102,10 +102,13 @@ function run(program, args, options = {}) {
 
 /** Quote one argument for Windows cmd.exe /d /s /c. @param {string} text */
 export function quoteCmdArg(text) {
-	const value = String(text).replace(/%/g, '%%');
-	return value === '' || /[\s"^&|<>()%]/.test(value)
-		? '"' + value.replace(/"/g, '""') + '"'
-		: value;
+	const value = String(text);
+	if (value !== '' && !/[\s"^&|<>()%]/.test(value)) return value;
+	const escaped = value
+		.replace(/(\\*)"/g, '$1$1""')
+		.replace(/(\\*)(?=%|$)/g, '$1$1')
+		.replace(/%/g, '"^%"');
+	return '"' + escaped + '"';
 }
 
 /** Build the outer-quoted /c command line for running npm.cmd on Windows. @param {string[]} args */

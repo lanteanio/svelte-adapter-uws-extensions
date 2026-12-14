@@ -1349,7 +1349,7 @@ export function createCrdtCluster(client, options = {}) {
 		if (!round.asked && !destroyed && known.has(round.topic)) stale.add(round.topic);
 		let ok = round.asked;
 		const expected = peersExpected(round);
-		if (round.asked && expected !== null && round.replied.size < expected) {
+		if (!destroyed && round.asked && expected !== null && round.replied.size < expected) {
 			mSyncIncomplete?.inc();
 		}
 		if (round.unpushable !== null) {

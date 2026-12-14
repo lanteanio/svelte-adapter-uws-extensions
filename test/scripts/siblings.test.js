@@ -63,8 +63,9 @@ describe('scripts/siblings.js', () => {
 		expect(quoteCmdArg('--loglevel=error')).toBe('--loglevel=error');
 		expect(quoteCmdArg('')).toBe('""');
 		expect(quoteCmdArg('C:\\Users\\Alice Smith\\Temp\\out')).toBe('"C:\\Users\\Alice Smith\\Temp\\out"');
-		expect(quoteCmdArg('C:\\Users\\100%real\\out')).toBe('"C:\\Users\\100%%real\\out"');
-		expect(quoteCmdArg('%TEMP%\\dir')).toBe('"%%TEMP%%\\dir"');
+		expect(quoteCmdArg('C:\\Users\\Alice Smith\\')).toBe('"C:\\Users\\Alice Smith\\\\"');
+		expect(quoteCmdArg('C:\\Users\\100%real\\out')).toBe('"C:\\Users\\100"^%"real\\out"');
+		expect(quoteCmdArg('%TEMP%\\dir')).toBe('""^%"TEMP"^%"\\dir"');
 		expect(quoteCmdArg('a"b&c')).toBe('"a""b&c"');
 
 		expect(windowsNpmCommand([
@@ -78,7 +79,7 @@ describe('scripts/siblings.js', () => {
 			'install',
 			'C:\\My Repos\\__cuts\\a.tgz',
 			'C:\\My Repos\\__cuts\\100%b.tgz'
-		])).toBe('"npm.cmd install "C:\\My Repos\\__cuts\\a.tgz" "C:\\My Repos\\__cuts\\100%%b.tgz""');
+		])).toBe('"npm.cmd install "C:\\My Repos\\__cuts\\a.tgz" "C:\\My Repos\\__cuts\\100"^%"b.tgz""');
 	});
 
 	it('merges newly installed cuts over still-matching entries on --only installs', () => {
