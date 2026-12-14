@@ -492,6 +492,37 @@ describe('createForgetStore cluster owner eviction (owner-succession envelope)',
 		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
 	});
 
+	it('isolates primary eviction tracking per user and clears stale entries on clean retry', async () => {
+		// Reproduction A: interleaved purge for u2 must not clear u1's vacated primary suppression.
+		await seedNamespace(redis, 'app:', 'board');
+		await redis.hset(families[0] + 'board', 'o', 'u1', 'j:u1', '1');
+		const scan = redis.scan.bind(redis);
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		const store = createForgetStore({}, { redis: client });
+		const err = await store.purgeUser(null, 'u1').catch((e) => e);
+		expect(err.ownerSuccessions).toEqual([{ topic: 'board', owner: null, reason: 'vacated' }]);
+		redis.scan = scan;
+		// Unrelated user purge succeeds cleanly across both namespaces.
+		await store.purgeUser(null, 'u2');
+		// Retry for u1 still suppresses the leftover app: owner.
+		const retried = await store.purgeUser(null, 'u1');
+		expect(retried.ownerSuccessions).toEqual([]);
+		expect(await remains(redis, 'app:', 'board')).toEqual(ERASED);
+
+		// Reproduction B: primary room absent from secondary must not leave stale suppression after retry.
+		await redis.hset(families[0] + 'only-primary', 'o', 'u1', 'j:u1', '1');
+		redis.scan = (cursor, match, pattern, ...rest) => pattern.startsWith('app:')
+			? Promise.reject(new Error('LOADING')) : scan(cursor, match, pattern, ...rest);
+		await store.purgeUser(null, 'u1').catch(() => {});
+		redis.scan = scan;
+		await store.purgeUser(null, 'u1');
+		// Later legitimate secondary-only room for u1 (or u3) on the same topic still announces.
+		await redis.hset('app:' + families[0] + 'only-primary', 'o', 'u1', 'j:u1', '1', 'j:u3', '2');
+		const later = await store.purgeUser(null, 'u1');
+		expect(later.ownerSuccessions).toEqual([{ topic: 'only-primary', owner: 'u3', reason: 'succeeded' }]);
+	});
+
 	it.each([
 		['throws', () => { throw new Error('no prefix yet'); }],
 		['does not prepend', (name) => '{' + name + '}'],

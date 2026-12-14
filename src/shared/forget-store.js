@@ -367,12 +367,12 @@ function writerNamespaces(roomStore) {
  * Run one room leg over every namespace and merge the results. When Realtime
  * names no writer, the unprefixed namespace runs first so a failed primary scan
  * never lets a secondary leftover namespace announce a ghost owner, and topics
- * seen in the primary namespace stay suppressed across retries even if the
- * primary room was vacated and removed by Redis before a secondary retry.
+ * seen in the primary namespace stay suppressed across retries for that user
+ * even if the primary room was vacated and removed by Redis before a retry.
  *
  * @param {string[]} prefixes
  * @param {(prefix: string) => Promise<any>} sweep
- * @param {{ seen?: (topic: string) => boolean, remember?: (topic: string) => void, forget?: (topic: string) => void }} [tracker]
+ * @param {{ seen?: (topic: string) => boolean, remember?: (topic: string) => void, clear?: () => void }} [tracker]
  */
 async function sweepNamespaces(prefixes, sweep, tracker) {
 	if (prefixes.length === 1) return sweep(prefixes[0]);
@@ -396,9 +396,7 @@ async function sweepNamespaces(prefixes, sweep, tracker) {
 		if (secondaryFailed && merged.topics) {
 			for (const topic of merged.topics) tracker.remember?.(topic);
 		} else if (!secondaryFailed && merged.legFailures.length === 0) {
-			for (const result of rest) {
-				if (result.topics) for (const topic of result.topics) tracker.forget?.(topic);
-			}
+			tracker.clear?.();
 		}
 	}
 	return merged;
@@ -455,12 +453,16 @@ export function createForgetStore(stores, options) {
 	const namespaces = (/** @type {string} */ family) => keyed && client.key(family) !== family ? [family, client.key(family)] : [family];
 	/** @type {RoomNamespaces} */
 	const configured = { redis, owners: namespaces(OWNER_KEY_PREFIX), rosters: namespaces(PRESENCE_KEY_PREFIX) };
-	// Topics evicted from the primary (unprefixed) namespace while a secondary
-	// sweep failed, kept bounded so a retry never announces a ghost owner after
-	// Redis removes a vacated primary hash.
+	// Topics seen in the primary (unprefixed) namespace for a given (scope, userId)
+	// while a secondary sweep failed, kept bounded so retries never announce a
+	// ghost owner after Redis removes a vacated primary hash, without interfering
+	// with unrelated users or leaking stale suppressions after a clean retry.
+	/** @type {Map<string, Set<string>>} */
+	const primaryByUser = new Map();
 	/** @type {Set<string>} */
-	const primaryEvicted = new Set();
-	const primaryKey = (/** @type {string | null} */ scope, /** @type {string} */ topic) => (scope ?? '') + '\0' + topic;
+	const primaryOrder = new Set();
+	const primaryUserKey = (/** @type {string | null} */ scope, /** @type {string} */ id) => (scope ?? '') + '\0' + id;
+	const primaryEntryKey = (/** @type {string} */ userKey, /** @type {string} */ topic) => userKey + '\0' + topic;
 	const MAX_PRIMARY_TRACKED = 4096;
 
 	return {
@@ -494,17 +496,38 @@ export function createForgetStore(stores, options) {
 					keepCommandDataOutOfErrors(rooms.redis);
 					return rooms;
 				});
+				const uKey = primaryUserKey(scope, userId);
 				const ownerTracker = {
-					seen: (topic) => primaryEvicted.has(primaryKey(scope, topic)),
+					seen: (topic) => primaryByUser.get(uKey)?.has(topic) === true,
 					remember: (topic) => {
-						const k = primaryKey(scope, topic);
-						primaryEvicted.delete(k);
-						if (primaryEvicted.size >= MAX_PRIMARY_TRACKED) {
-							primaryEvicted.delete(primaryEvicted.values().next().value);
+						const entryKey = primaryEntryKey(uKey, topic);
+						primaryOrder.delete(entryKey);
+						if (primaryOrder.size >= MAX_PRIMARY_TRACKED) {
+							const oldest = primaryOrder.values().next().value;
+							primaryOrder.delete(oldest);
+							const sep = oldest.lastIndexOf('\0');
+							const oldUser = oldest.slice(0, sep);
+							const oldTopic = oldest.slice(sep + 1);
+							const set = primaryByUser.get(oldUser);
+							if (set) {
+								set.delete(oldTopic);
+								if (set.size === 0) primaryByUser.delete(oldUser);
+							}
 						}
-						primaryEvicted.add(k);
+						let topics = primaryByUser.get(uKey);
+						if (!topics) {
+							topics = new Set();
+							primaryByUser.set(uKey, topics);
+						}
+						topics.add(topic);
+						primaryOrder.add(entryKey);
 					},
-					forget: (topic) => primaryEvicted.delete(primaryKey(scope, topic))
+					clear: () => {
+						const topics = primaryByUser.get(uKey);
+						if (!topics) return;
+						for (const topic of topics) primaryOrder.delete(primaryEntryKey(uKey, topic));
+						primaryByUser.delete(uKey);
+					}
 				};
 				jobs.push(writer.then((rooms) => sweepNamespaces(rooms.owners, (prefix) => evictOwnerUser(rooms.redis, prefix, scope, userId)
 					.then((r) => ({ name: 'roomOwners', n: r.touched, topics: r.topics, successions: r.successions, legFailures: r.failures, scanFailed: r.scanFailed })), ownerTracker)));
