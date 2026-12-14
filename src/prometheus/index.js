@@ -57,10 +57,6 @@ function assertFinite(value, method) {
  */
 const DEFAULT_MAX_SERIES = 10_000;
 
-/**
- * Serialize a label set into a stable string key for Map lookups.
- * Labels are sorted to ensure {a="1",b="2"} and {b="2",a="1"} hit the same entry.
- */
 function escapeLabelValue(raw) {
 	const str = String(raw);
 	for (let i = 0; i < str.length; i++) {
@@ -72,6 +68,10 @@ function escapeLabelValue(raw) {
 	return str;
 }
 
+/**
+ * Serialize a label set into a stable string key for Map lookups.
+ * Labels are sorted to ensure {a="1",b="2"} and {b="2",a="1"} hit the same entry.
+ */
 function labelKey(labels, keys) {
 	let out = '';
 	for (let i = 0; i < keys.length; i++) {

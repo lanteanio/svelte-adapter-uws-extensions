@@ -163,7 +163,8 @@ describe('bounded PostgreSQL maintenance', () => {
 		} finally { cleanup.stop(); }
 	});
 	it('the public idempotency store retains live entries while draining expired rows over multiple bounded ticks', async () => {
-		let tick; setRuntimeEnv({ rng: { float: () => 1 }, timers: { set: cb => { tick = cb; return {}; }, clear: () => {} } });
+		let tick; const active = new Map();
+		setRuntimeEnv({ rng: { float: () => 1 }, timers: { set: cb => { const h = {}; active.set(h, cb); tick = cb; return h; }, clear: h => { active.delete(h); tick = [...active.values()].at(-1); } } });
 		const client = mockPgClient(); const store = createIdempotencyStore(client, { cleanupInterval: 1000 }); await store.ready();
 		for (let i = 0; i < 1500; i++) client._getIdemRows().set('expired-' + i, { expires_at: 0 });
 		client._getIdemRows().set('live', { expires_at: Infinity });

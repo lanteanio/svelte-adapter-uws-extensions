@@ -66,11 +66,13 @@ stored is lost.
    See [Replay epochs are opaque random integers](#replay-epochs-are-opaque-random-integers).
 5. **Multiple adapters and ESM imports.** When more than one adapter is
    installed, set `SVELTE_REALTIME_ADAPTER` in the environment before static
-   imports and builds. Entries that load the adapter (`redis/pubsub`,
-   `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`, `redis/replay`,
-   `redis/ratelimit`, `redis/registry`, `postgres/replay`, `postgres/notify`,
-   `admission`, `safe-url`) use top-level `await` and require ESM `import`
-   (Node `require()` fails with `ERR_REQUIRE_ASYNC_MODULE`).
+   imports and builds. Entries that load the adapter directly or transitively
+   (`redis/pubsub`, `redis/sharded-pubsub`, `redis/presence`, `redis/cursor`,
+   `redis/replay`, `redis/ratelimit`, `redis/registry`, `redis/groups`,
+   `redis/publish-rate`, `redis/revocation`, `redis/aggregate-generations`,
+   `postgres/replay`, `postgres/notify`, `admission`, `safe-url`, `testing`,
+   `sim`) use top-level `await` and require ESM `import` (Node `require()`
+   fails with `ERR_REQUIRE_ASYNC_MODULE`).
 6. **Replace degradation `bannerCopy` with `messageKey`.** Static `bannerCopy`
    throws at construction. A dynamic callback that returns `bannerCopy` drops
    only that field, keeps `streams`, `rpcs`, `retryAfterMs`, `clearCache`, and
@@ -82,8 +84,8 @@ stored is lost.
    [Capability cookie name and browser requirements](#capability-cookie-name-and-browser-requirements).
 8. **CRDT v2 envelopes and `Uint8Array` views.** Workers send and accept only
    version 2 base64 envelopes (other versions are dropped, counted, and
-   reported once per streak per peer) and pass `Uint8Array` views to
-   `onUpdate`, `onSyncRequest`, and `onSyncReply`. See
+   reported once per streak) and pass `Uint8Array` views to `onUpdate`,
+   `onSyncRequest`, and `onSyncReply`. See
    [Redis CRDT bus envelopes](#redis-crdt-bus-envelopes).
 9. **Database error wrapping.** Redis and PostgreSQL outages and timeouts now
    reject with `ConnectionError` (`CONNECTION_FAILED`) or `TimeoutError`
@@ -91,21 +93,24 @@ stored is lost.
    Missing connection settings throw `TypeError`. See
    [Database error codes](#database-error-codes).
 10. **Shared circuit breaker admission.** While a shared breaker is open,
-    awaited operations on Redis locks, sessions, clocks, publish-rate, and
-    registry lookups fail fast with `CircuitBrokenError` (and leader election
-    returns `false`). Owned lease renewals, session revocations (`delete`,
-    `purgeUser`, `clear`), disconnect cleanup, and custom observers without
-    `guard()` continue working without settling another caller's probe.
-11. **Room erasure and cursor ACLs.** `createForgetStore` accepts
-    `options.roomStore = { redis, key }` from Realtime (and forwards it
-    through composed stores); without it, a prefixed wrapper sweeps both its
-    prefixed and unprefixed room keys and deduplicates owner successions. For
-    Redis cursors, ensure ACLs allow renaming and retiring generation keys.
-    See [Room keys when `platform.redis` becomes the wrapper](#room-keys-when-platformredis-becomes-the-wrapper)
+    awaited operations on Redis locks, sessions, and registry lookups fail fast
+    with `CircuitBrokenError`; clock `sample()` and `leader.currentLeader()`
+    catch it and resolve `null` (`leader.isLeader()` stays `false`), and
+    publish-rate broadcasts skip silently. Owned lease renewals, session
+    revocations (`delete`, `purgeUser`, `clear`), disconnect cleanup, and
+    custom observers without `guard()` continue working without settling
+    another caller's probe.
+11. **Room erasure and cursor ACLs.** `createForgetStore`'s
+    `purgeUser(..., context)` accepts `context.roomStore = { redis, key }` from
+    Realtime (and forwards `context` to composed stores); without it, a
+    prefixed wrapper sweeps both its prefixed and unprefixed room keys and
+    deduplicates owner successions. For Redis cursors, ensure ACLs allow
+    renaming and retiring generation keys. See
+    [Room keys when `platform.redis` becomes the wrapper](#room-keys-when-platformredis-becomes-the-wrapper)
     and [Redis cursor erasure receipts](#redis-cursor-erasure-receipts).
 12. **Publish middleware, validation, metrics, and TypeScript.**
     - Middleware below `bus.wrap()` keeps receiving the original application
-      `data`; use `resolvePublishData(data)` when inspecting publishes that
+      `data`; use `bus.resolvePublishData(data)` when inspecting publishes that
       carry an `onCommit` callback.
     - `createPgClient({ connectionString: process.env.DATABASE_URL })`
       compiles under strict TypeScript; `createPgClient({})` stays a compile

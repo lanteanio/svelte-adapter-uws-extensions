@@ -436,7 +436,7 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		}
 		expect(a.refused).toEqual([]);
 		expect(b.refused).toEqual([]);
-		expect(b.published.map(frame => [frame.event, frame.options])).toEqual([['relayed', { seq: false, relay: false }]]);
+		expect(b.published.map(frame => [frame.event, frame.options])).toEqual([['relayed', { seq: false, relay: false, compress: false }]]);
 		const byEvent = Object.fromEntries(a.published.map((f) => [f.event, f.options]));
 		expect(byEvent.kept).toBe(kept);
 		expect(byEvent['kept-too']).toBe(kept);
@@ -474,7 +474,10 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 			await bus.deactivate();
 		}
 		expect(b.refused).toEqual([]);
-		for (const f of b.published) expect(f.options).toEqual({ relay: false, seq: false });
+		expect(b.published.map(frame => [frame.event, frame.options])).toEqual([
+			['msg', { relay: false, seq: false }],
+			['b', { relay: false, seq: false, compress: false }]
+		]);
 	});
 });
 

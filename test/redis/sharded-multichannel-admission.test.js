@@ -55,7 +55,10 @@ it.each([false, true])('restores a confirmed channel whose connection ends befor
 		old._listeners.get('end')();
 		subscriptions.get(channel('b'))();
 		await settle();
-		for (const release of [...subscriptions.values()]) release();
+		while (subscriptions.size) {
+			for (const release of [...subscriptions.values()]) release();
+			await settle();
+		}
 		await pending;
 		await client.redis.spublish(channel('a'), JSON.stringify({ instanceId: 'peer', topic: 'a', event: 'msg', data: 'a' }));
 		await client.redis.spublish(channel('b'), JSON.stringify({ instanceId: 'peer', topic: 'b', event: 'msg', data: 'b' }));

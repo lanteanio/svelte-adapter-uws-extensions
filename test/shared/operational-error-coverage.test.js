@@ -18,7 +18,8 @@ const invalidInputs = {
 		'forget-store: tenant id must be null (untenanted scope) or a string - got ',
 		'forget-store: tenant id must be a non-empty string of [a-zA-Z0-9_.:-], at most ',
 		'createForgetStore: pass a map or array of stores',
-		'createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)'
+		'createForgetStore: options.redis must be an ioredis instance (or a client wrapping one on .redis)',
+		'forget-store: roomStore.key must prepend a prefix to the key name'
 	],
 	'redis/crdt.js': [],
 	'redis/cursor.js': [
