@@ -115,7 +115,7 @@ async function runCli() {
 		for (const { cfg, corpus } of built) {
 			const abs = resolve(ROOT, cfg.file);
 			mkdirSync(dirname(abs), { recursive: true });
-			writeFileSync(abs, JSON.stringify(corpus, null, 2) + '\n', 'utf8');
+			writeFileSync(abs, JSON.stringify(corpus, null, '\t') + '\n', 'utf8');
 			console.log(`sim-golden --update ${cfg.name}: wrote ${corpus.entries.length} golden(s) to ${cfg.file}`);
 		}
 		return;
