@@ -96,7 +96,7 @@ describe('a peer that needs 150 ms to answer', () => {
 			const sent = publish(channel, payload);
 			if (!stalled && JSON.parse(payload).k === 'trep') {
 				stalled = true;
-				process.nextTick(() => {
+				setImmediate(() => {
 					const until = performance.now() + 220;
 					while (performance.now() < until) {}
 				});

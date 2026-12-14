@@ -64,7 +64,7 @@ import {
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { escapeScanLiteral, scanAndUnlink, scanKeys } from '../shared/redis-scan.js';
 import { topicInTenant } from '../shared/tenant-topic.js';
-import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner, usesReplicaReads } from '../shared/cluster.js';
+import { execMultiSlot, execMultiSlotNow, firstCommandError, coalescedByOwner, isCluster, usesReplicaReads } from '../shared/cluster.js';
 import { coalescedWork } from '../shared/coalesced-work.js';
 import { MAX_PROJECTION_DEPTH, exceedsDepth } from '../shared/sensitive-names.js';
 import { withBreaker } from '../shared/breaker.js';
@@ -1104,11 +1104,16 @@ export function createPresence(client, options = {}) {
 		}
 	}
 
-	// Submit each part before a later leave. A standalone connection also
-	// preserves that order on Redis. Cluster may route them to different nodes.
+	// Submit each part before a later leave. On Cluster, route through the
+	// topic slot master so heartbeats stay FIFO-ordered with LEAVE_SCRIPT and
+	// ERASE_MEMBER_SCRIPT instead of overtaking them across nodes.
+	const PUBLISH_ON_SLOT_SCRIPT = "return redis.call('PUBLISH', ARGV[1], ARGV[2])";
 	function* heartbeatPublishes(topic, data, joined) {
 		const event = INTERNAL_EVENTS.HEARTBEAT;
 		const channel = eventChannel(topic);
+		const send = (msg) => isCluster(redis)
+			? evalCached(redis, PUBLISH_ON_SLOT_SCRIPT, 1, topicHashKey(topic), channel, msg)
+			: redis.publish(channel, msg);
 		const head = JSON.stringify({ instanceId, topic, event }).slice(0, -1) + ',"payload":{';
 		const overhead = Buffer.byteLength(head) + (joined ? 14 : 2);
 		let fields = [];
@@ -1127,7 +1132,7 @@ export function createPresence(client, options = {}) {
 				continue;
 			}
 			if (fields.length && bytes + size + 1 > maxEnvelopeBytes) {
-				yield redis.publish(channel, envelope());
+				yield send(envelope());
 				fields = [];
 				stamps = [];
 				bytes = overhead;
@@ -1136,7 +1141,7 @@ export function createPresence(client, options = {}) {
 			fields.push(field);
 			if (stamp !== null) stamps.push(stamp);
 		}
-		if (fields.length) yield redis.publish(channel, envelope());
+		if (fields.length) yield send(envelope());
 	}
 
 	/**
