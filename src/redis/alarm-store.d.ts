@@ -25,6 +25,29 @@ export interface AlarmExecutionRef {
 	generation: string;
 }
 
+/** Exclusive keyset cursor for paging `due(nowMs, options)`. */
+export interface AlarmDueCursor {
+	fireAt: number;
+	topic: string;
+}
+
+/** Optional pagination parameters for `due(nowMs, options)`. */
+export interface RedisAlarmDueOptions {
+	/**
+	 * Zero-based offset into the sorted due set (`ZRANGEBYSCORE ... LIMIT offset limit`).
+	 * Bounded to `0..100000`. Cannot be combined with `after`.
+	 * @default 0
+	 */
+	offset?: number;
+	/**
+	 * Exclusive cursor `(fireAt, topic)` to resume after on the next page, matching
+	 * the Postgres alarm store interface. Cannot be combined with `offset`.
+	 */
+	after?: AlarmDueCursor | null;
+	/** Max alarms returned by this page. Defaults to the store's `dueBatch`. */
+	limit?: number;
+}
+
 /** A claimed alarm, retained until completion or explicit disposition. */
 export interface AlarmExecution extends AlarmRow {
 	/** Starts at 1; each explicit requeue's next claim increments it. */
@@ -102,8 +125,12 @@ export interface RedisAlarmStore {
 	 * realtime recovery poll dispatches it.
 	 */
 	requeue(topic: string, generation: string, attempt: number, options: { at: number; allowAbandoned?: boolean }): Promise<boolean>;
-	/** Return the alarms whose `at <= nowMs` (capped at `dueBatch`) for the poll. */
-	due(nowMs: number): Promise<AlarmRow[]>;
+	/**
+	 * Return the alarms whose `at <= nowMs`, ordered by `(at ASC, topic ASC)`.
+	 * Without `options`, returns the first `dueBatch` rows; pass `{ offset, limit }`
+	 * or `{ after: { fireAt, topic }, limit }` to paginate past unresolved head rows.
+	 */
+	due(nowMs: number, options?: RedisAlarmDueOptions): Promise<AlarmRow[]>;
 	/** Compact pre-upgrade settled per-topic watermarks in bounded pages without clearing schedules. */
 	compactHistory(): Promise<void>;
 	/** Atomically remove schedules and invalidate reservations after bounded preparation. Retained executions are kept. */

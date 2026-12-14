@@ -12,6 +12,9 @@ export const MAX_ALARM_EXECUTIONS = 100000;
 export const ALARM_EXECUTIONS_PAGE = 100;
 export const MAX_ALARM_EXECUTIONS_PAGE = 1000;
 
+/** Maximum zero-based offset for offset-based `due()` pagination. */
+export const MAX_ALARM_DUE_OFFSET = 100000;
+
 export function assertAlarmGeneration(value, moduleLabel = 'alarm-store') {
 	if (typeof value !== 'string' || value.length > MAX_ALARM_GENERATION.length || !/^[1-9][0-9]*$/.test(value) || (value.length === MAX_ALARM_GENERATION.length && value > MAX_ALARM_GENERATION)) {
 		throw new TypeError(`${moduleLabel}: generation must be a positive decimal string no greater than ${MAX_ALARM_GENERATION}`);
@@ -67,4 +70,53 @@ export function alarmCapacityError(moduleLabel = 'alarm-store') {
 	const error = new Error(`${moduleLabel}: retained alarm executions reached capacity; the schedule was kept`);
 	error.code = 'ALARM_CAPACITY';
 	return error;
+}
+
+/**
+ * Normalize `due(nowMs, options)` pagination options.
+ * Postgres accepts `{ after, limit }`; Redis accepts `{ offset, after, limit }`
+ * (`offset` and `after` are mutually exclusive).
+ */
+export function alarmDueOptions(options, defaultLimit, moduleLabel = 'alarm-store', { allowOffset = false, allowFractionalAfter = false } = {}) {
+	if (options === undefined || options === null) {
+		return { limit: defaultLimit, after: null, offset: 0 };
+	}
+	if (typeof options !== 'object' || Array.isArray(options)) {
+		throw new TypeError(`${moduleLabel}: due options must be an object`);
+	}
+	const limit = options.limit ?? defaultLimit;
+	if (!Number.isSafeInteger(limit) || limit < 1) {
+		throw new TypeError(`${moduleLabel}: limit must be a positive integer`);
+	}
+	const hasOffset = options.offset !== undefined && options.offset !== null;
+	if (hasOffset && !allowOffset) {
+		throw new TypeError(`${moduleLabel}: due does not support offset pagination; use after: { fireAt, topic }`);
+	}
+	let offset = 0;
+	if (hasOffset) {
+		if (!Number.isSafeInteger(options.offset) || options.offset < 0 || options.offset > MAX_ALARM_DUE_OFFSET) {
+			throw new TypeError(`${moduleLabel}: offset must be an integer between 0 and ${MAX_ALARM_DUE_OFFSET}`);
+		}
+		offset = options.offset;
+	}
+	const rawAfter = options.after ?? null;
+	if (rawAfter !== null && hasOffset) {
+		throw new TypeError(`${moduleLabel}: due options cannot specify both offset and after`);
+	}
+	let after = null;
+	if (rawAfter !== null) {
+		if (typeof rawAfter !== 'object' || Array.isArray(rawAfter)
+			|| typeof rawAfter.fireAt !== 'number' || !Number.isFinite(rawAfter.fireAt)
+			|| typeof rawAfter.topic !== 'string' || rawAfter.topic.length === 0) {
+			throw new TypeError(`${moduleLabel}: after must be { fireAt: finite epoch-ms, topic: non-empty string } or null`);
+		}
+		const fireAt = allowFractionalAfter
+			? (Object.is(rawAfter.fireAt, -0) ? 0 : rawAfter.fireAt)
+			: Math.trunc(rawAfter.fireAt);
+		if (!allowFractionalAfter && !Number.isSafeInteger(fireAt)) {
+			throw new TypeError(`${moduleLabel}: after.fireAt must be within safe integer range`);
+		}
+		after = { fireAt, topic: rawAfter.topic };
+	}
+	return { limit, after, offset };
 }

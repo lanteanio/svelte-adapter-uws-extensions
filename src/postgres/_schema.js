@@ -428,6 +428,16 @@ END` };
 		]);
 		schema.checkpoints[6] = schema.tables;
 	}
+	if (store === 'alarm-store') {
+		// Version 7: composite (fire_at, topic) index supporting deterministic
+		// keyset pagination in due() past unresolved head rows.
+		const dueOrder = index('fire_at_topic', ['fire_at', 'topic']);
+		schema.tables = schema.tables.map(relation => relation === main
+			? { ...main, indexes: [...main.indexes, dueOrder] }
+			: relation);
+		versions.push([indexSql(table, dueOrder)]);
+		schema.checkpoints[7] = schema.tables;
+	}
 	if (['jobs', 'tasks', 'dead-letter'].includes(store)) {
 		const lease = { name: table + '_sampler', columns: [integer('slot', null), ['owner', 'uuid', true], timestamp('expires_at', true)],
 			primary: ['slot'], indexes: [], checks: [], privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] };

@@ -54,12 +54,15 @@ describe('PostgreSQL migration contracts', () => {
 	});
 	it('adds retained alarm executions as version 4 without changing the generation migration', () => {
 		const versions = postgresMigrations({ store: 'alarm-store' });
-		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 		expect(versions[2].checksum).toBe('861868ed365e9b05d3bb5afd851994312b576d7a130bd4a53de7e30dbc496570');
 		expect(versions[3].statements[0]).toBe('ALTER TABLE svti_alarms ADD COLUMN IF NOT EXISTS attempt BIGINT NOT NULL DEFAULT 1');
 		expect(versions[3].statements[1]).toMatch(/^CREATE TABLE IF NOT EXISTS svti_alarms_executions \(.*PRIMARY KEY \(topic, generation\)\)$/);
 		// Version 4 creates the executions table and no other relation.
 		expect(versions[3].statements.filter(statement => /^CREATE TABLE/.test(statement))).toHaveLength(1);
+		expect(versions[6].statements).toEqual([
+			'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_svti_alarms_fire_at_topic ON svti_alarms (fire_at, topic)'
+		]);
 	});
 	it('adds bounded dead-letter erasure fences as version 3', () => {
 		const versions = postgresMigrations({ store: 'dead-letter' });

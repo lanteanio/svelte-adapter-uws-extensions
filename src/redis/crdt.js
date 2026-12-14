@@ -105,11 +105,11 @@
 
 import { createHash } from 'node:crypto';
 import Redis from 'ioredis';
-import { randomBytes, setTimer, clearTimer, setImmediateTimer, monotonicNow } from '../shared/runtime.js';
+import { randomBytes, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer, setImmediateTimer, monotonicNow } from '../shared/runtime.js';
 import { guardBreaker, noCancellation } from '../shared/breaker-admission.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { createBusValidator } from '../shared/bus-validate.js';
-import { LEASE_RENEW_SCRIPT } from '../shared/lease-scripts.js';
+import { LEASE_RENEW_SCRIPT, LEASE_RELEASE_SCRIPT } from '../shared/lease-scripts.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -134,6 +134,48 @@ const KIND_SYNC_REQUEST = 'sreq';
 const KIND_SYNC_REPLY = 'srep';
 /** One slice of an envelope larger than `maxEnvelopeBytes`. */
 const KIND_PART = 'part';
+
+/**
+ * Atomically acquire (or upgrade an un-scoped lease owned by this instance) and
+ * mint a strictly monotonic fencing token in the same Redis Cluster hash slot.
+ *
+ * KEYS[1] = persist lease key
+ * KEYS[2] = monotonic fence counter key (co-located hash slot)
+ * ARGV[1] = instanceId
+ * ARGV[2] = unique per-lease owner token
+ * ARGV[3] = persistLeaseMs
+ *
+ * Returns {acquired (0|1), fresh (0|1), fence (integer|0)}.
+ */
+const PERSIST_ACQUIRE_FENCED_SCRIPT = `
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return {1, 1, redis.call('INCR', KEYS[2])}
+end
+if cur == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return {1, 0, redis.call('INCR', KEYS[2])}
+end
+return {0, 0, 0}
+`;
+
+/**
+ * Single-key fallback for Cluster topics whose syntax prevents co-locating the
+ * fence counter in the same hash slot (unmatched '}' in the topic name).
+ */
+const PERSIST_ACQUIRE_SINGLE_SCRIPT = `
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return {1, 1}
+end
+if cur == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return {1, 0}
+end
+return {0, 0}
+`;
 
 // Route a resync request and its state push through the same Cluster master.
 // The command remains an ordinary global-channel PUBLISH.
@@ -283,6 +325,8 @@ function positive(v, fallback) {
  *   relay envelope too large to send even in parts (code
  *   `RELAY_ENVELOPE_TOO_LARGE`, once per held document; see the module
  *   comment for when such a document is persisted).
+ * @property {any} [metrics] - Optional Prometheus metrics registry for
+ *   sync-window and persist-lease counters.
  */
 
 const validateOptions = defineOptions({
@@ -294,7 +338,8 @@ const validateOptions = defineOptions({
 	persistLeaseMs: allOf(option.positiveInteger, timerCeiling({ scale: 1 / 3 })),
 	maxEnvelopeBytes: option.known,
 	breaker: option.collaborator,
-	onError: option.function
+	onError: option.function,
+	metrics: option.collaborator
 });
 
 /**
@@ -328,6 +373,13 @@ export function createCrdtCluster(client, options = {}) {
 		allowedSystemTopics: []
 	});
 	const b = options.breaker;
+	const m = options.metrics;
+	const mSyncIncomplete = m?.counter('crdt_sync_window_incomplete_total', 'CRDT resync windows that closed before every counted relay subscriber replied');
+	const mLeaseRenewals = m?.counter('crdt_persist_lease_renewals_total', 'CRDT persist lease periodic renewals that succeeded');
+	const mLeaseLost = m?.counter('crdt_persist_lease_lost_total', 'CRDT persist leases lost before persistence completed');
+
+	/** @type {Set<() => void>} active withPersistLease renewal abort hooks */
+	const activePersistLeases = new Set();
 
 	/** @type {{ onUpdate: Function | null, onSyncRequest: Function | null, onSyncReply: Function | null, hasTopic: Function | null }} */
 	let handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null, hasTopic: null };
@@ -1296,8 +1348,11 @@ export function createCrdtCluster(client, options = {}) {
 		// unsynced: the next write runs another round.
 		if (!round.asked && !destroyed && known.has(round.topic)) stale.add(round.topic);
 		let ok = round.asked;
+		const expected = peersExpected(round);
+		if (round.asked && expected !== null && round.replied.size < expected) {
+			mSyncIncomplete?.inc();
+		}
 		if (round.unpushable !== null) {
-			const expected = peersExpected(round);
 			ok = ok && expected !== null && round.replied.size >= expected && !oversize.has(round.topic);
 			if (ok && unrelayed.get(round.topic) === round.mark) unrelayed.delete(round.topic);
 		}
@@ -1618,6 +1673,292 @@ export function createCrdtCluster(client, options = {}) {
 		return { acquired: true, fresh: consume ? freshLeases.delete(topic) : freshLeases.has(topic) };
 	}
 
+	/**
+	 * Build the monotonic fence counter key for `topic`, co-located in the same
+	 * Redis Cluster hash slot as `leaseKey` whenever the key syntax allows a
+	 * hash tag.
+	 * @param {string} leaseKey
+	 * @param {string} topic
+	 * @returns {{ fenceKey: string, sameSlot: boolean }}
+	 */
+	function fenceKeyFor(leaseKey, topic) {
+		const outer = redis.options?.keyPrefix ?? '';
+		const fullLease = outer + leaseKey;
+		const slot = keySlot(fullLease);
+		const open = fullLease.indexOf('{');
+		const close = open === -1 ? -1 : fullLease.indexOf('}', open + 1);
+		let fenceKey;
+		if (open !== -1 && close > open + 1) {
+			const outerOpen = outer.indexOf('{');
+			const outerClose = outerOpen === -1 ? -1 : outer.indexOf('}', outerOpen + 1);
+			if (outerOpen !== -1 && outerClose > outerOpen + 1) {
+				fenceKey = client.key('crdt:persist:fence:' + topic);
+			} else {
+				const tag = fullLease.slice(open + 1, close);
+				fenceKey = client.key('crdt:persist:fence:{' + tag + '}:' + topic);
+			}
+		} else if (!fullLease.includes('}')) {
+			fenceKey = client.key('crdt:persist:fence:{' + fullLease + '}');
+		} else {
+			fenceKey = client.key('crdt:persist:fence:' + topic);
+		}
+		return { fenceKey, sameSlot: keySlot(outer + fenceKey) === slot };
+	}
+
+	/** Owner-checked compare-and-delete: never removes another holder's live lease. */
+	async function releaseOwner(key, owner) {
+		try {
+			await evalCached(redis, LEASE_RELEASE_SCRIPT, 1, key, owner);
+		} catch {
+			/* TTL expires the lease if Redis is unreachable */
+		}
+	}
+
+	/** Parse a Redis INCR reply (integer or canonical decimal string) into a positive safe integer. */
+	function parseFenceToken(raw) {
+		const value = typeof raw === 'string' && /^[1-9]\d*$/.test(raw) ? Number(raw) : raw;
+		if (!Number.isSafeInteger(value) || value < 1) {
+			throw new RangeError('crdt: persist fence counter must be a positive safe integer');
+		}
+		return value;
+	}
+
+	/**
+	 * Acquire a per-topic persist lease with a unique owner token and a strictly
+	 * monotonic fencing token, running the same convergence barrier as
+	 * `acquireLease`.
+	 * @param {string} topic
+	 * @returns {Promise<{ acquired: boolean, fresh: boolean, fence: number | null, key?: string, owner?: string, sentAt?: number }>}
+	 */
+	async function acquireFencedLease(topic) {
+		if (destroyed) return { acquired: false, fresh: false, fence: null };
+		assertRelayable(topic);
+		let synced = false;
+		let reached = true;
+		if (known.has(topic) && (unrelayed.has(topic) || stale.has(topic) || queue.has(topic) || rounds.has(topic))) {
+			reached = await syncRound(topic);
+			synced = true;
+			if (destroyed) return { acquired: false, fresh: false, fence: null };
+		}
+		await awaitRelayed(topic);
+		if (destroyed) return { acquired: false, fresh: false, fence: null };
+		assertSynced(topic, reached);
+
+		const key = client.key('crdt:persist:' + topic);
+		const owner = instanceId + ':' + randomBytes(8).toString('hex');
+		const { fenceKey, sameSlot } = fenceKeyFor(key, topic);
+		let sentAt = monotonicNow();
+		let acquiredNow = false;
+		let newlyAcquired = false;
+		let rawFence = 0;
+
+		if (sameSlot || countsReceivers) {
+			const reply = await evalCached(redis, PERSIST_ACQUIRE_FENCED_SCRIPT, 2, key, fenceKey, instanceId, owner, persistLeaseMs);
+			acquiredNow = Number(reply[0]) === 1;
+			newlyAcquired = Number(reply[1]) === 1;
+			rawFence = reply[2];
+		} else {
+			const reply = await evalCached(redis, PERSIST_ACQUIRE_SINGLE_SCRIPT, 1, key, instanceId, owner, persistLeaseMs);
+			acquiredNow = Number(reply[0]) === 1;
+			newlyAcquired = Number(reply[1]) === 1;
+			if (acquiredNow) {
+				try {
+					rawFence = await redis.incr(fenceKey);
+					if (await redis.get(key) !== owner) {
+						return { acquired: false, fresh: false, fence: null };
+					}
+				} catch (err) {
+					await releaseOwner(key, owner);
+					throw err;
+				}
+			}
+		}
+
+		if (!acquiredNow) return { acquired: false, fresh: false, fence: null };
+
+		let fence;
+		try {
+			fence = parseFenceToken(rawFence);
+		} catch (err) {
+			await releaseOwner(key, owner);
+			throw err;
+		}
+
+		if (newlyAcquired) {
+			freshLeases.add(topic);
+			if (!synced && known.has(topic)) {
+				try {
+					reached = await syncRound(topic);
+					if (destroyed) {
+						await releaseOwner(key, owner);
+						return { acquired: false, fresh: false, fence: null };
+					}
+					await awaitRelayed(topic);
+					assertSynced(topic, reached);
+				} catch (err) {
+					await releaseOwner(key, owner);
+					throw err;
+				}
+				sentAt = monotonicNow();
+				const owned = await evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, owner, persistLeaseMs);
+				if (Number(owned) !== 1) {
+					freshLeases.delete(topic);
+					return { acquired: false, fresh: false, fence: null };
+				}
+			}
+		}
+		if (destroyed || monotonicNow() - sentAt >= persistLeaseMs) {
+			await releaseOwner(key, owner);
+			return { acquired: false, fresh: false, fence: null };
+		}
+		if (inflight.has(topic)) {
+			await releaseOwner(key, owner);
+			throw relayPending();
+		}
+		try {
+			assertSynced(topic, reached);
+		} catch (err) {
+			await releaseOwner(key, owner);
+			throw err;
+		}
+		const fresh = freshLeases.delete(topic);
+		return { acquired: true, fresh, fence, key, owner, sentAt };
+	}
+
+	/**
+	 * Run `fn({ fresh, fence, signal })` while holding and periodically renewing
+	 * the per-topic persist lease. Releases the lease with an owner-checked Lua
+	 * script in `finally` so a slow holder whose lease expired never deletes a
+	 * successor's live lease.
+	 * @template T
+	 * @param {string} topic
+	 * @param {(ctx: { fresh: boolean, fence: number, signal: AbortSignal }) => Promise<T> | T} fn
+	 * @returns {Promise<{ acquired: boolean, fresh: boolean, fence: number | null, aborted: boolean, value: T | undefined }>}
+	 */
+	async function withPersistLease(topic, fn) {
+		if (typeof topic !== 'string' || topic.length === 0) {
+			throw new TypeError('crdt: topic must be a non-empty string');
+		}
+		if (typeof fn !== 'function') {
+			throw new TypeError('crdt: withPersistLease callback must be a function');
+		}
+		const lease = await acquireFencedLease(topic);
+		if (!lease.acquired) {
+			return { acquired: false, fresh: false, fence: null, aborted: false, value: undefined };
+		}
+		const key = /** @type {string} */ (lease.key);
+		const owner = /** @type {string} */ (lease.owner);
+		const fence = /** @type {number} */ (lease.fence);
+		const fresh = lease.fresh;
+		const controller = new AbortController();
+		let leaseDeadline = /** @type {number} */ (lease.sentAt) + persistLeaseMs;
+		let lost = false;
+		let stopped = false;
+		let renewing = false;
+		/** @type {any} */
+		let renewTimer = null;
+
+		function stopTimer() {
+			if (renewTimer !== null) {
+				clearIntervalTimer(renewTimer);
+				renewTimer = null;
+			}
+		}
+
+		function markLost() {
+			if (lost) return;
+			lost = true;
+			stopTimer();
+			mLeaseLost?.inc();
+			controller.abort(operationError('CRDT_PERSIST_LEASE_LOST', 'crdt: persist lease lost before persistence completed'));
+		}
+
+		const renewIntervalMs = Math.max(1, Math.floor(persistLeaseMs / 3));
+		renewTimer = setIntervalTimer(() => {
+			if (stopped || lost) { stopTimer(); return; }
+			if (destroyed || monotonicNow() >= leaseDeadline) { markLost(); return; }
+			if (renewing) return;
+			renewing = true;
+			const tickSentAt = monotonicNow();
+			evalCached(redis, LEASE_RENEW_SCRIPT, 1, key, owner, persistLeaseMs).then((res) => {
+				renewing = false;
+				if (stopped || lost) return;
+				if (destroyed || Number(res) !== 1 || monotonicNow() >= leaseDeadline) {
+					markLost();
+				} else {
+					leaseDeadline = tickSentAt + persistLeaseMs;
+					mLeaseRenewals?.inc();
+				}
+			}, () => {
+				renewing = false;
+				if (stopped || lost) return;
+				if (destroyed || monotonicNow() >= leaseDeadline) markLost();
+			});
+		}, renewIntervalMs);
+		if (renewTimer && renewTimer.unref) renewTimer.unref();
+
+		activePersistLeases.add(markLost);
+		try {
+			const value = await fn({ fresh, fence, signal: controller.signal });
+			return { acquired: true, fresh, fence, aborted: controller.signal.aborted, value };
+		} finally {
+			stopped = true;
+			stopTimer();
+			activePersistLeases.delete(markLost);
+			await releaseOwner(key, owner);
+		}
+	}
+
+	/**
+	 * Execute a full CRDT snapshot persistence cycle (`load` -> optional `merge`
+	 * -> `getState` -> `store(topic, state, { fence, signal })`) under a
+	 * periodically renewed, monotonically fenced persist lease. If lease renewal
+	 * observes lease loss during `load` or before `store`, `store` is skipped and
+	 * `signal.aborted` is true. Backwards-compatible with 2-arg `store(topic, state)`.
+	 * @param {string} topic
+	 * @param {{ load?: (topic: string, opts?: { signal: AbortSignal }) => any, store: (topic: string, state: any, opts?: { fence: number, signal: AbortSignal }) => any }} persist
+	 * @param {(() => any) | { getState: () => any, merge?: (loaded: any) => any, alwaysLoad?: boolean }} hooks
+	 */
+	async function persistWithLease(topic, persist, hooks) {
+		if (typeof topic !== 'string' || topic.length === 0) {
+			throw new TypeError('crdt: topic must be a non-empty string');
+		}
+		if (!persist || typeof persist !== 'object' || typeof persist.store !== 'function') {
+			throw new TypeError('crdt: persistWithLease requires a persist object with a store function');
+		}
+		const opts = typeof hooks === 'function' ? { getState: hooks } : hooks;
+		if (!opts || typeof opts !== 'object' || typeof opts.getState !== 'function') {
+			throw new TypeError('crdt: persistWithLease requires a getState function');
+		}
+		if (opts.merge !== undefined && typeof opts.merge !== 'function') {
+			throw new TypeError('crdt: persistWithLease merge must be a function');
+		}
+		if (opts.alwaysLoad !== undefined && typeof opts.alwaysLoad !== 'boolean') {
+			throw new TypeError('crdt: persistWithLease alwaysLoad must be a boolean');
+		}
+		const outcome = await withPersistLease(topic, async ({ fresh, fence, signal }) => {
+			if (typeof persist.load === 'function' && (fresh || opts.alwaysLoad === true)) {
+				const loaded = await persist.load(topic, { signal });
+				if (signal.aborted) return false;
+				if (loaded != null && opts.merge) {
+					await opts.merge(loaded);
+					if (signal.aborted) return false;
+				}
+			}
+			const state = await opts.getState();
+			if (signal.aborted || state == null) return false;
+			await persist.store(topic, state, { fence, signal });
+			return true;
+		});
+		return {
+			acquired: outcome.acquired,
+			stored: outcome.acquired && outcome.value === true,
+			fresh: outcome.fresh,
+			fence: outcome.fence,
+			aborted: outcome.aborted
+		};
+	}
+
 	return {
 		/** This instance's relay identity (stable for the coordinator's life). */
 		instanceId,
@@ -1701,10 +2042,16 @@ export function createCrdtCluster(client, options = {}) {
 			return acquireLease(topic, true);
 		},
 
+		withPersistLease,
+
+		persistWithLease,
+
 		/** Tear down the subscriber. Idempotent. */
 		destroy() {
 			if (destroyed) return;
 			destroyed = true;
+			for (const abortLease of [...activePersistLeases]) abortLease();
+			activePersistLeases.clear();
 			subscriberRecovery.reset();
 			handlers = { onUpdate: null, onSyncRequest: null, onSyncReply: null, hasTopic: null };
 			if (unsubscribeBreaker) unsubscribeBreaker();

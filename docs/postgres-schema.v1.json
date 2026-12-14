@@ -138,7 +138,8 @@
 				"version 3: generation BIGINT NOT NULL; retained topic/reserved/committed authority; legacy rows start at generation 1",
 				"version 4: attempt BIGINT NOT NULL DEFAULT 1 on schedules; svti_alarms_executions retains claimed and failed attempts keyed by (topic, generation), with a byte-order (COLLATE \"C\") topic index for paging",
 				"version 5 maintains 32 indexed execution-count shards per tenant",
-				"version 6 compacts retired authority into 256 persistent bucket watermarks"
+				"version 6 compacts retired authority into 256 persistent bucket watermarks",
+				"version 7: composite (fire_at, topic) index for deterministic due() keyset pagination"
 			],
 			"rollbackLimit": "Stop topic-only writers before generation migration. Retain alarm rows, generation authority, retained executions and ledger together; reconcile pending alarms, retained executions and effects before changing schedulers."
 		},
@@ -243,7 +244,8 @@
 		],
 		"version7Stores": [
 			"postgres/tasks",
-			"postgres/dead-letter"
+			"postgres/dead-letter",
+			"postgres/alarm-store"
 		],
 		"checksum": "sha256",
 		"restoreWithStores": true,

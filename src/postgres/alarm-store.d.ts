@@ -26,6 +26,20 @@ export interface AlarmExecutionRef {
 	generation: string;
 }
 
+/** Exclusive keyset cursor for paging `due(nowMs, options)`. */
+export interface AlarmDueCursor {
+	fireAt: number;
+	topic: string;
+}
+
+/** Optional pagination parameters for `due(nowMs, options)`. */
+export interface PgAlarmDueOptions {
+	/** Exclusive cursor `(fireAt, topic)` to resume after on the next page. */
+	after?: AlarmDueCursor | null;
+	/** Max alarms returned by this page. Defaults to the store's `dueBatch`. */
+	limit?: number;
+}
+
 /** A claimed alarm, retained until completion or explicit disposition. */
 export interface AlarmExecution extends AlarmRow {
 	/** Starts at 1; each explicit requeue's next claim increments it. */
@@ -98,8 +112,13 @@ export interface PgAlarmStore extends PostgresStoreReadiness {
 	 * realtime recovery poll dispatches it.
 	 */
 	requeue(topic: string, generation: string, attempt: number, options: { at: number; allowAbandoned?: boolean }): Promise<boolean>;
-	/** Return the alarms whose `at <= nowMs` (capped at `dueBatch`) for the poll. */
-	due(nowMs: number): Promise<AlarmRow[]>;
+	/**
+	 * Return the alarms whose `at <= nowMs`, ordered deterministically by
+	 * `(fire_at ASC, topic ASC)`. Without `options`, returns the first `dueBatch`
+	 * rows; pass `{ after: { fireAt, topic }, limit }` to paginate past unresolved
+	 * head rows.
+	 */
+	due(nowMs: number, options?: PgAlarmDueOptions): Promise<AlarmRow[]>;
 	/** Remove every pending alarm and invalidate reservations, retaining generation authority and retained executions. */
 	clear(): Promise<void>;
 	/** No-op (no background loop); present for parity with the other factories. */

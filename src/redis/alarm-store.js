@@ -37,7 +37,7 @@ import { withBreaker } from '../shared/breaker.js';
 import { needsClusterTag, keySlot } from '../shared/cluster.js';
 import { randomUuid, setTimer, wallEpoch } from '../shared/runtime.js';
 import {
-	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
+	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmDueOptions, alarmExecutionsPage, assertAlarmAttempt,
 	assertAlarmFailure, assertAlarmGeneration, assertAlarmRequeue
 } from '../shared/alarm-generation.js';
 import { ALARM_GENERATION_SCRIPT } from './_alarm-scripts.js';
@@ -81,7 +81,7 @@ const DEFAULT_DUE_BATCH = 100;
  * @property {(topic: string, generation: string) => Promise<AlarmExecution | null>} getExecution
  * @property {(options?: { limit?: number, after?: { topic: string, generation: string } | null }) => Promise<{ items: AlarmExecution[], next: { topic: string, generation: string } | null }>} executions
  * @property {(topic: string, generation: string, attempt: number, options: { at: number, allowAbandoned?: boolean }) => Promise<boolean>} requeue
- * @property {(nowMs: number) => Promise<AlarmRow[]>} due
+ * @property {(nowMs: number, options?: { offset?: number, after?: { fireAt: number, topic: string } | null, limit?: number }) => Promise<AlarmRow[]>} due
  * @property {() => Promise<void>} clear
  * @property {() => Promise<void>} destroy
  */
@@ -263,9 +263,13 @@ export function createAlarmStore(client, options = {}) {
 			const payload = JSON.stringify({ at, meta: record.meta });
 			return (await execute('requeue', topic, generation, String(attempt), String(at), String(next), allowAbandoned ? '1' : '0', payload)) === 1;
 		},
-		async due(nowMs) {
+		async due(nowMs, options) {
 			assertTime(nowMs);
-			const rows = (await execute('due', nowMs, dueBatch)).map(decode);
+			const { limit, after, offset } = alarmDueOptions(options, dueBatch, LABEL, { allowOffset: true, allowFractionalAfter: true });
+			const reply = after
+				? await execute('due', nowMs, limit, 'after', String(after.fireAt), after.topic)
+				: await execute('due', nowMs, limit, offset);
+			const rows = reply.map(decode);
 			if (rows.length) mDue?.inc(rows.length);
 			return rows;
 		},

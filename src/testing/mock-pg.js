@@ -147,6 +147,11 @@ export function mockPgClient(options = {}) {
 	const samplerLeases = new Map();
 	let jobNextId = 1;
 
+	/** @type {Map<string, {topic: string, fire_at: string, meta: any, tenant: string|null, generation: string}>} */
+	const alarmRows = new Map();
+	/** @type {Map<string, {reserved: bigint, committed: bigint}>} */
+	const alarmGenerations = new Map();
+
 	// ----- Advisory locks (session-scoped, like Postgres pg_advisory_lock).
 	//
 	// Keyed by lock id; the value is the holder's connection identity so a
@@ -1273,6 +1278,75 @@ export function mockPgClient(options = {}) {
 			return { rows: [], rowCount: before };
 		}
 
+		// ----- Durable alarm store dispatch (markers: `fire_at`, `_generations`)
+
+		if (sql.startsWith('SET LOCAL ') || sql.startsWith('LOCK TABLE ')) {
+			return { rows: [], rowCount: 0 };
+		}
+		if (sql.includes('_generations (topic, reserved, committed)') && sql.includes('RETURNING reserved::text AS generation')) {
+			const topic = values[0];
+			const state = alarmGenerations.get(topic) ?? { reserved: 0n, committed: 0n };
+			state.reserved++;
+			alarmGenerations.set(topic, state);
+			return { rows: [{ generation: String(state.reserved) }], rowCount: 1 };
+		}
+		if (sql.startsWith('WITH accepted AS (UPDATE') && sql.includes('SET committed = $5::bigint') && sql.includes('(topic, fire_at, meta, tenant, generation)')) {
+			const [topic, fireAt, metaJson, tenant, generation] = values;
+			const state = alarmGenerations.get(topic);
+			const value = BigInt(generation);
+			if (!state || state.reserved !== value || state.committed >= value) return { rows: [], rowCount: 0 };
+			state.committed = value;
+			alarmRows.set(topic, {
+				topic,
+				fire_at: String(fireAt),
+				meta: metaJson == null ? null : JSON.parse(metaJson),
+				tenant: tenant ?? null,
+				generation: String(generation)
+			});
+			return { rows: [{ topic }], rowCount: 1 };
+		}
+		if (sql.includes('USING authority g') && sql.includes('a.generation = $2::bigint') && sql.includes('SELECT topic FROM removed')) {
+			const had = alarmRows.get(values[0])?.generation === String(values[1]) && alarmRows.delete(values[0]);
+			return { rows: had ? [{ topic: values[0] }] : [], rowCount: had ? 1 : 0 };
+		}
+		if (sql.startsWith('SELECT topic, fire_at, meta, generation::text AS generation FROM') && sql.includes('WHERE topic = $1')) {
+			const hit = alarmRows.get(values[0]);
+			return { rows: hit ? [hit] : [], rowCount: hit ? 1 : 0 };
+		}
+		if (sql.startsWith('SELECT topic, fire_at, meta, generation::text AS generation FROM') && sql.includes('WHERE fire_at <= $1')) {
+			const cutoff = Number(values[0]);
+			const hasAfter = sql.includes('(fire_at, topic) > ($2::bigint, $3::text)')
+				|| sql.includes('(fire_at > $2 OR (fire_at = $2 AND topic > $3))');
+			const afterFireAt = hasAfter ? Number(values[1]) : null;
+			const afterTopic = hasAfter ? String(values[2]) : null;
+			const limit = Number(values[hasAfter ? 3 : 1]);
+			const due = [...alarmRows.values()]
+				.filter((r) => {
+					const at = Number(r.fire_at);
+					if (at > cutoff) return false;
+					if (!hasAfter) return true;
+					return at > afterFireAt || (at === afterFireAt && r.topic > afterTopic);
+				})
+				.sort((a, b) => Number(a.fire_at) - Number(b.fire_at) || (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+				.slice(0, limit);
+			return { rows: due, rowCount: due.length };
+		}
+		if (sql.startsWith('SELECT a.topic FROM') && sql.includes('a.generation <> g.committed LIMIT 1')) {
+			return { rows: [], rowCount: 0 };
+		}
+		if (sql.includes('_generations SET committed = reserved WHERE committed <> reserved')) {
+			for (const state of alarmGenerations.values()) state.committed = state.reserved;
+			return { rows: [], rowCount: 0 };
+		}
+		if (sql.startsWith('DELETE FROM svti_alarms') && !sql.includes('WHERE')) {
+			const before = alarmRows.size;
+			alarmRows.clear();
+			return { rows: [], rowCount: before };
+		}
+		if (sql.includes('_floors') && sql.includes('retired AS (')) {
+			return { rows: [], rowCount: 0 };
+		}
+
 		if (sql.startsWith('WITH expired_vacancies AS')) {
 			const removed = [...vacantUntil].filter(([, until]) => until <= now()).slice(0, Number(values[0])).map(([topic]) => topic);
 			dropReplayTopics(removed);
@@ -1917,6 +1991,7 @@ export function mockPgClient(options = {}) {
 		_getTaskRows() { return taskRows; },
 		_getReceiptRows() { return receiptRows; },
 		_getJobRows() { return jobRows; },
+		_getAlarmRows() { return alarmRows; },
 		_getAdvisoryLocks() { return advisoryLocks; },
 		_getRowLocks() { return rowLocks; },
 		_getChannelListeners() { return channelListeners; },
@@ -1939,6 +2014,8 @@ export function mockPgClient(options = {}) {
 			taskInsSeq = 1;
 			jobRows.clear();
 			jobNextId = 1;
+			alarmRows.clear();
+			alarmGenerations.clear();
 			advisoryLocks.clear();
 			rowLocks.clear();
 			channelListeners.clear();

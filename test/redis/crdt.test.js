@@ -11,6 +11,8 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vites
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createCrdtCluster } from '../../src/redis/crdt.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { createMetrics } from '../../src/prometheus/index.js';
+import { keySlot } from '../../src/shared/cluster.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { createDocInstance, createBackend, itemsOf } from '../helpers/crdt-replica-harness.js';
@@ -2279,6 +2281,334 @@ describe('createCrdtCluster wire encoding, zero-copy assembly, pipelining, and l
 			} finally {
 				client.redis.publish = publish;
 			}
+		} finally {
+			a.destroy();
+		}
+	});
+});
+
+describe('createCrdtCluster renewed and fenced persist lease', () => {
+	it('periodically renews the lease across a slow load() and store() exceeding 6s', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtrenew:');
+		const metrics = createMetrics();
+		const a = createCrdtCluster(client, { persistLeaseMs: 6000, metrics });
+		const b = createCrdtCluster(client, { persistLeaseMs: 6000 });
+		const loadGate = Promise.withResolvers();
+		const storeGate = Promise.withResolvers();
+		let storeCalled = false;
+		let observedSignal = null;
+		let observedFence = null;
+		try {
+			const pending = a.persistWithLease('board:slow', {
+				async load(_topic, { signal }) {
+					observedSignal = signal;
+					await loadGate.promise;
+					return new Uint8Array([1]);
+				},
+				async store(_topic, _state, opts) {
+					storeCalled = true;
+					observedFence = opts.fence;
+					await storeGate.promise;
+				}
+			}, {
+				merge: () => {},
+				getState: () => new Uint8Array([1, 2])
+			});
+
+			// Advance past the initial 6s lease TTL while load() is still running (7s).
+			await vi.advanceTimersByTimeAsync(7000);
+			expect(observedSignal.aborted).toBe(false);
+			expect(storeCalled).toBe(false);
+			// Lease was periodically renewed, so peer B cannot take it over.
+			expect(await b.acquirePersist('board:slow')).toBe(false);
+			expect((await b.withPersistLease('board:slow', () => 'nope')).acquired).toBe(false);
+
+			// Finish load() and hold store() for another 7s (14s total > 2x lease TTL).
+			loadGate.resolve();
+			await vi.advanceTimersByTimeAsync(7000);
+			expect(storeCalled).toBe(true);
+			expect(observedFence).toBe(1);
+			expect(observedSignal.aborted).toBe(false);
+			expect(await b.acquirePersist('board:slow')).toBe(false);
+
+			storeGate.resolve();
+			const result = await pending;
+			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: 1, aborted: false });
+			expect(observedSignal.aborted).toBe(false);
+			expect(metrics.serialize()).toMatch(/crdt_persist_lease_renewals_total\s+[6-9]/);
+			// Lease was cleanly released in finally so peer B can now acquire.
+			expect(await client.redis.get(client.key('crdt:persist:board:slow'))).toBeNull();
+			expect(await b.acquirePersist('board:slow')).toBe(true);
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	}));
+
+	it('mints strictly increasing monotonic fences across sequential persists and stays backwards-compatible with 2-arg store()', async () => {
+		const client = mockRedisClient('crdtfence:');
+		const a = createCrdtCluster(client);
+		const b = createCrdtCluster(client);
+		const seenFences = [];
+		let committedFence = 0;
+		let committedValue = null;
+		const fencedPersist = {
+			load: () => committedValue,
+			store: (_topic, state, opts) => {
+				seenFences.push(opts.fence);
+				expect(opts.signal).toBeInstanceOf(AbortSignal);
+				expect(opts.signal.aborted).toBe(false);
+				if (opts.fence > committedFence) {
+					committedFence = opts.fence;
+					committedValue = state;
+				}
+			}
+		};
+		try {
+			const r1 = await a.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([1]));
+			const r2 = await b.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([2]));
+			const r3 = await a.persistWithLease('board:seq', fencedPersist, () => new Uint8Array([3]));
+			expect([r1.fence, r2.fence, r3.fence]).toEqual([1, 2, 3]);
+			expect(seenFences).toEqual([1, 2, 3]);
+			expect(committedValue).toEqual(new Uint8Array([3]));
+
+			// A 2-arg store(topic, state) implementation works unchanged.
+			const twoArgWrites = [];
+			const r4 = await a.persistWithLease('board:seq', {
+				store(topic, state) { twoArgWrites.push({ topic, state }); }
+			}, () => new Uint8Array([4]));
+			expect(r4).toEqual({ acquired: true, stored: true, fresh: true, fence: 4, aborted: false });
+			expect(twoArgWrites).toEqual([{ topic: 'board:seq', state: new Uint8Array([4]) }]);
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	});
+
+	it('co-locates the persist lease key and fence counter in the same Redis Cluster hash slot and handles unmatched brace topics', async () => {
+		for (const topic of ['board:1', 'tenant:{acme}:doc:1']) {
+			const client = mockRedisClient('app:', { cluster: true });
+			const a = createCrdtCluster(client);
+			const evalKeys = [];
+			const origEval = client.redis.eval.bind(client.redis);
+			client.redis.eval = async (script, numKeys, ...args) => {
+				if (numKeys === 2) evalKeys.push(args.slice(0, 2));
+				return origEval(script, numKeys, ...args);
+			};
+			try {
+				const res = await a.withPersistLease(topic, ({ fence }) => fence);
+				expect(res).toMatchObject({ acquired: true, fence: 1, value: 1 });
+				expect(evalKeys).toHaveLength(1);
+				expect(keySlot(evalKeys[0][0])).toBe(keySlot(evalKeys[0][1]));
+			} finally {
+				a.destroy();
+			}
+		}
+
+		// Cluster client with unmatched '}' in topic falls back cleanly without CROSSSLOT.
+		const clusterClient = mockRedisClient('app:', { cluster: true });
+		clusterClient.redis.nodes = () => [];
+		const c = createCrdtCluster(clusterClient);
+		try {
+			const r1 = await c.withPersistLease('weird}topic', ({ fence }) => fence);
+			const r2 = await c.withPersistLease('weird}topic', ({ fence }) => fence);
+			expect(r1).toMatchObject({ acquired: true, fence: 1, value: 1 });
+			expect(r2).toMatchObject({ acquired: true, fence: 2, value: 2 });
+		} finally {
+			c.destroy();
+		}
+	});
+
+	it('aborts before store() and fires signal.aborted when renewal observes lease loss during load()', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtlost:');
+		const metrics = createMetrics();
+		const a = createCrdtCluster(client, { persistLeaseMs: 6000, metrics });
+		const loadGate = Promise.withResolvers();
+		let loadSignal = null;
+		let merged = false;
+		let stored = false;
+		let renewAttempts = 0;
+		const origEval = client.redis.eval.bind(client.redis);
+		client.redis.eval = async (script, ...args) => {
+			if (script.includes("'PEXPIRE'")) renewAttempts++;
+			return origEval(script, ...args);
+		};
+		try {
+			const pending = a.persistWithLease('board:lost', {
+				async load(_topic, { signal }) {
+					loadSignal = signal;
+					await loadGate.promise;
+					return new Uint8Array([9]);
+				},
+				async store() {
+					stored = true;
+				}
+			}, {
+				merge() { merged = true; },
+				getState: () => new Uint8Array([9])
+			});
+
+			await vi.advanceTimersByTimeAsync(0);
+			expect(loadSignal).toBeInstanceOf(AbortSignal);
+			expect(loadSignal.aborted).toBe(false);
+
+			// Another node takes over the lease while load() is in flight.
+			const leaseKey = client.key('crdt:persist:board:lost');
+			await client.redis.set(leaseKey, 'peer-b:takeover', 'PX', 6000);
+
+			// First renewal tick at 2000ms observes loss, stops renewing, and aborts signal.
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(loadSignal.aborted).toBe(true);
+			expect(loadSignal.reason).toMatchObject({ code: 'CRDT_PERSIST_LEASE_LOST' });
+			expect(renewAttempts).toBe(1);
+
+			// Subsequent time advances do not send any further renewal evals.
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(renewAttempts).toBe(1);
+
+			loadGate.resolve();
+			const result = await pending;
+			expect(result).toEqual({ acquired: true, stored: false, fresh: true, fence: 1, aborted: true });
+			expect(merged).toBe(false);
+			expect(stored).toBe(false);
+			expect(metrics.serialize()).toMatch(/crdt_persist_lease_lost_total\s+1/);
+		} finally {
+			a.destroy();
+		}
+	}));
+
+	it('never deletes a successor live persist lease when a stale owner finishes finally', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtstale:');
+		const a = createCrdtCluster(client, { persistLeaseMs: 6000 });
+		const b = createCrdtCluster(client, { persistLeaseMs: 6000 });
+		const leaseKey = client.key('crdt:persist:board:stolen');
+		const aStoreGate = Promise.withResolvers();
+		const bStoreGate = Promise.withResolvers();
+		let aEnteredStore = false;
+		let bOwner = null;
+
+		// Simulate Node A stalling without its renewal reaching Redis before expiry.
+		const origEval = client.redis.eval.bind(client.redis);
+		let blockARenewals = true;
+		client.redis.eval = async (script, numKeys, ...args) => {
+			if (blockARenewals && script.includes("'PEXPIRE'") && String(args[1]).startsWith(a.instanceId + ':')) {
+				return new Promise(() => {});
+			}
+			return origEval(script, numKeys, ...args);
+		};
+
+		try {
+			const runA = a.persistWithLease('board:stolen', {
+				async store(_topic, _state, opts) {
+					aEnteredStore = true;
+					expect(opts.fence).toBe(1);
+					await aStoreGate.promise;
+				}
+			}, () => new Uint8Array([1]));
+
+			await vi.advanceTimersByTimeAsync(0);
+			expect(aEnteredStore).toBe(true);
+
+			// Advance past A's 6s lease TTL while A's renewal is stalled.
+			await vi.advanceTimersByTimeAsync(6500);
+			blockARenewals = false;
+
+			// Node B acquires the expired lease with a higher fence and its own owner token.
+			const runB = b.persistWithLease('board:stolen', {
+				async store(_topic, _state, opts) {
+					expect(opts.fence).toBe(2);
+					bOwner = await client.redis.get(leaseKey);
+					await bStoreGate.promise;
+				}
+			}, () => new Uint8Array([2]));
+
+			await vi.advanceTimersByTimeAsync(0);
+			expect(bOwner).toBeTypeOf('string');
+			expect(bOwner.startsWith(b.instanceId + ':')).toBe(true);
+
+			// Stale Node A wakes up and finishes its finally compare-and-delete.
+			aStoreGate.resolve();
+			const resA = await runA;
+			expect(resA).toMatchObject({ acquired: true, fence: 1, aborted: true });
+
+			// Node B's live persist lease MUST still be intact in Redis.
+			expect(await client.redis.get(leaseKey)).toBe(bOwner);
+
+			// When Node B finishes, its own compare-and-delete releases the key cleanly.
+			bStoreGate.resolve();
+			const resB = await runB;
+			expect(resB).toEqual({ acquired: true, stored: true, fresh: true, fence: 2, aborted: false });
+			expect(await client.redis.get(leaseKey)).toBeNull();
+		} finally {
+			a.destroy();
+			b.destroy();
+		}
+	}));
+
+	it('keeps normal finishRound succeeding on syncWindowMs timeout when a silent subscriber never replies', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtsyncok:');
+		const metrics = createMetrics();
+		const a = createCrdtCluster(client, { persistLeaseMs: 900, metrics });
+		a.onMessage({
+			onSyncRequest: (declKey, topic, _sv, from) => {
+				if (from.startsWith('local:')) a.sendSyncReply(declKey, topic, new Uint8Array([1, 2, 3]), from);
+			}
+		});
+		// A silent monitoring subscriber or hung pod that never replies to sreq.
+		const silent = client.duplicate();
+		try {
+			await silent.subscribe(client.key('crdt:events'));
+			await vi.advanceTimersByTimeAsync(0);
+			a.relayUpdate('dk1', 'board:normal', new Uint8Array([1, 2, 3]));
+			await vi.advanceTimersByTimeAsync(0);
+
+			let storedFence = null;
+			const pending = a.persistWithLease('board:normal', {
+				store(_topic, _state, opts) { storedFence = opts.fence; }
+			}, () => new Uint8Array([1, 2, 3]));
+
+			// Advance past syncWindowMs (300ms); normal doc must NOT freeze persistence.
+			await vi.advanceTimersByTimeAsync(350);
+			const result = await pending;
+			expect(result).toEqual({ acquired: true, stored: true, fresh: true, fence: 1, aborted: false });
+			expect(storedFence).toBe(1);
+			expect(metrics.serialize()).toMatch(/crdt_sync_window_incomplete_total\s+1/);
+		} finally {
+			a.destroy();
+			silent.disconnect?.();
+		}
+	}));
+
+	it('aborts active persist lease signals and stops timers on destroy()', () => withLeaseClock(async () => {
+		const client = mockRedisClient('crdtdestroy:');
+		const a = createCrdtCluster(client, { persistLeaseMs: 6000 });
+		const gate = Promise.withResolvers();
+		let seenSignal = null;
+		const pending = a.withPersistLease('board:d', async ({ signal }) => {
+			seenSignal = signal;
+			await gate.promise;
+			return 'done';
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(seenSignal.aborted).toBe(false);
+		a.destroy();
+		expect(seenSignal.aborted).toBe(true);
+		gate.resolve();
+		const result = await pending;
+		expect(result).toEqual({ acquired: true, fresh: true, fence: 1, aborted: true, value: 'done' });
+	}));
+
+	it('validates arguments to withPersistLease and persistWithLease', async () => {
+		const client = mockRedisClient('crdtval:');
+		const a = createCrdtCluster(client);
+		try {
+			await expect(a.withPersistLease('', () => {})).rejects.toThrow(TypeError);
+			await expect(a.withPersistLease('board:1', null)).rejects.toThrow(TypeError);
+			await expect(a.persistWithLease('', { store: () => {} }, () => new Uint8Array())).rejects.toThrow(TypeError);
+			await expect(a.persistWithLease('board:1', {}, () => new Uint8Array())).rejects.toThrow(TypeError);
+			await expect(a.persistWithLease('board:1', { store: () => {} }, {})).rejects.toThrow(TypeError);
+			await expect(a.persistWithLease('board:1', { store: () => {} }, { getState: () => new Uint8Array(), merge: 'bad' })).rejects.toThrow(TypeError);
+			await expect(a.persistWithLease('board:1', { store: () => {} }, { getState: () => new Uint8Array(), alwaysLoad: 'yes' })).rejects.toThrow(TypeError);
 		} finally {
 			a.destroy();
 		}

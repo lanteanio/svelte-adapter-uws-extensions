@@ -211,7 +211,38 @@ if operation == 'compact' then
   return 1
 end
 if operation == 'due' then
-  local entries = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[2], 'WITHSCORES', 'LIMIT', 0, ARGV[3])
+  local count = tonumber(ARGV[3])
+  local entries
+  if ARGV[4] == 'after' then
+    local afterScore = ARGV[5]
+    local afterTopic = ARGV[6]
+    entries = {}
+    if tonumber(afterScore) <= tonumber(ARGV[2]) then
+      local skip = 0
+      while #entries < count * 2 do
+        local chunk = redis.call('ZRANGEBYSCORE', KEYS[1], afterScore, afterScore, 'WITHSCORES', 'LIMIT', skip, 256)
+        for index = 1, #chunk, 2 do
+          if chunk[index] > afterTopic then
+            entries[#entries + 1] = chunk[index]
+            entries[#entries + 1] = chunk[index + 1]
+            if #entries >= count * 2 then break end
+          end
+        end
+        if #chunk < 512 then break end
+        skip = skip + 256
+      end
+      if #entries < count * 2 then
+        local remaining = count - (#entries / 2)
+        local more = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. afterScore, ARGV[2], 'WITHSCORES', 'LIMIT', 0, remaining)
+        for index = 1, #more do
+          entries[#entries + 1] = more[index]
+        end
+      end
+    end
+  else
+    local offset = tonumber(ARGV[4]) or 0
+    entries = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[2], 'WITHSCORES', 'LIMIT', offset, count)
+  end
   local rows, out = {}, {}
   -- Bound unpack's argument count even when dueBatch exceeds Lua's stack limit.
   -- Read and validate every chunk before legacy adoption: scripts do not roll

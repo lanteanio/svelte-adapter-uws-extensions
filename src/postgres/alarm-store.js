@@ -41,7 +41,7 @@ import { alarmBucketSql, compactAlarmHistory, COMPACT_ALARM_BELOW } from './_ala
 import { topicTenantScopeSql } from '../shared/tenant-topic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import {
-	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmExecutionsPage, assertAlarmAttempt,
+	MAX_ALARM_EXECUTIONS, alarmCapacityError, alarmDueOptions, alarmExecutionsPage, assertAlarmAttempt,
 	assertAlarmFailure, assertAlarmGeneration, assertAlarmRequeue
 } from '../shared/alarm-generation.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
@@ -331,13 +331,21 @@ export function createAlarmStore(client, options = {}) {
 			return result.rowCount === 1;
 		},
 
-		async due(nowMs) {
+		async due(nowMs, options) {
+			if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+				throw new TypeError('postgres alarm store: nowMs must be a finite epoch-ms number');
+			}
+			const { limit, after } = alarmDueOptions(options, dueBatch, LABEL, { allowOffset: false, allowFractionalAfter: false });
 			return withBreaker(b, async () => {
 				await ensureTable();
-				const res = await client.query({
+				const res = await client.query(after ? {
+					name: 'alarm_due_after_' + table,
+					text: `SELECT topic, fire_at, meta, generation::text AS generation FROM ${table} WHERE fire_at <= $1 AND (fire_at, topic) > ($2::bigint, $3::text) ORDER BY fire_at ASC, topic ASC LIMIT $4`,
+					values: [Math.trunc(nowMs), after.fireAt, after.topic, limit]
+				} : {
 					name: 'alarm_due_g_' + table,
-					text: `SELECT topic, fire_at, meta, generation::text AS generation FROM ${table} WHERE fire_at <= $1 ORDER BY fire_at LIMIT $2`,
-					values: [Math.trunc(nowMs), dueBatch]
+					text: `SELECT topic, fire_at, meta, generation::text AS generation FROM ${table} WHERE fire_at <= $1 ORDER BY fire_at ASC, topic ASC LIMIT $2`,
+					values: [Math.trunc(nowMs), limit]
 				});
 				/** @type {AlarmRow[]} */
 				const out = res.rows.map(row);

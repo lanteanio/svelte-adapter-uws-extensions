@@ -31,14 +31,24 @@ function fakePg() {
 			if (q.name?.startsWith('alarm_get_')) return { rows: rows.has(values[0]) ? [rows.get(values[0])] : [], rowCount: rows.has(values[0]) ? 1 : 0 };
 			if (text.startsWith('UPDATE svti_alarms_generations SET committed = reserved')) { for (const state of generations.values()) state.committed = state.reserved; return { rows: [], rowCount: 0 }; }
 			if (text === 'DELETE FROM svti_alarms') { rows.clear(); return { rows: [], rowCount: 0 }; }
+			if (q.name?.startsWith('alarm_due_after_')) {
+				const [now, afterFireAt, afterTopic, limit] = [Number(values[0]), Number(values[1]), String(values[2]), Number(values[3])];
+				const due = [...rows.values()]
+					.filter((r) => {
+						const at = Number(r.fire_at);
+						return at <= now && (at > afterFireAt || (at === afterFireAt && r.topic > afterTopic));
+					})
+					.sort((a, b) => Number(a.fire_at) - Number(b.fire_at) || (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+					.slice(0, limit);
+				return { rows: due, rowCount: due.length };
+			}
 			if (q.name?.startsWith('alarm_due_g_')) {
 				const now = Number(values[0]);
 				const limit = Number(values[1]);
-				const due = [...rows.entries()]
-					.filter(([, r]) => r.fire_at <= now)
-					.sort((a, b) => a[1].fire_at - b[1].fire_at)
-					.slice(0, limit)
-					.map(([, r]) => r);
+				const due = [...rows.values()]
+					.filter((r) => Number(r.fire_at) <= now)
+					.sort((a, b) => Number(a.fire_at) - Number(b.fire_at) || (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+					.slice(0, limit);
 				return { rows: due, rowCount: due.length };
 			}
 			return base.query(q);
@@ -131,5 +141,76 @@ describe('postgres durable alarm store', () => {
 		await expect(store.set('t', Infinity)).rejects.toThrow(/finite/);
 		expect(() => createAlarmStore(client, { dueBatch: 0 })).toThrow(/positive integer/);
 		expect(() => createAlarmStore(client, { table: 'bad-name!' })).toThrow(/invalid table name/);
+	});
+
+	it('paginates due() past > limit poison-pill alarms including equal fire_at timestamps', async () => {
+		const pg = mockPgClient();
+		const s = createAlarmStore(pg, { dueBatch: 3 });
+		// Five unresolved poison-pill rows at the exact same timestamp (5 > dueBatch 3)
+		// plus two later valid due alarms and one future alarm.
+		for (const topic of ['pill:04', 'pill:01', 'pill:05', 'pill:02', 'pill:03']) {
+			await schedule(s, topic, 1000, { alarmId: 'poison' });
+		}
+		await schedule(s, 'valid:b', 1001, { alarmId: 'valid' });
+		await schedule(s, 'valid:a', 1001, { alarmId: 'valid' });
+		await schedule(s, 'future:1', 5000, { alarmId: 'future' });
+
+		// 1-arg due(nowMs) stays backwards compatible and orders by (fire_at ASC, topic ASC).
+		const page1 = await s.due(2000);
+		expect(page1.map((r) => [r.topic, r.at])).toEqual([
+			['pill:01', 1000],
+			['pill:02', 1000],
+			['pill:03', 1000]
+		]);
+
+		// Page 2 resumes strictly after (1000, 'pill:03'), returning remaining same-timestamp
+		// rows and the first valid row without skipping equal timestamps.
+		const last1 = page1.at(-1);
+		const page2 = await s.due(2000, { after: { fireAt: last1.at, topic: last1.topic } });
+		expect(page2.map((r) => [r.topic, r.at])).toEqual([
+			['pill:04', 1000],
+			['pill:05', 1000],
+			['valid:a', 1001]
+		]);
+
+		// Page 3 returns the remaining valid row and stops before the future alarm.
+		const last2 = page2.at(-1);
+		const page3 = await s.due(2000, { after: { fireAt: last2.at, topic: last2.topic } });
+		expect(page3.map((r) => [r.topic, r.at])).toEqual([
+			['valid:b', 1001]
+		]);
+
+		// Page 4 is empty once all due rows are drained.
+		const last3 = page3.at(-1);
+		expect(await s.due(2000, { after: { fireAt: last3.at, topic: last3.topic } })).toEqual([]);
+
+		// Per-call limit override is honored without mutating dueBatch.
+		const limited = await s.due(2000, { limit: 2 });
+		expect(limited.map((r) => r.topic)).toEqual(['pill:01', 'pill:02']);
+	});
+
+	it('validates due() pagination options', async () => {
+		await expect(store.due(NaN)).rejects.toThrow(/finite/);
+		await expect(store.due(Infinity)).rejects.toThrow(/finite/);
+		for (const bad of [
+			'bad',
+			[],
+			{ limit: 0 },
+			{ limit: -1 },
+			{ limit: 1.5 },
+			{ limit: '2' },
+			{ offset: 0 },
+			{ after: 'bad' },
+			{ after: [] },
+			{ after: { fireAt: NaN, topic: 'a' } },
+			{ after: { fireAt: Infinity, topic: 'a' } },
+			{ after: { fireAt: 100, topic: '' } },
+			{ after: { fireAt: 100 } },
+			{ after: { topic: 'a' } }
+		]) {
+			await expect(store.due(1000, bad)).rejects.toThrow(TypeError);
+		}
+		expect(await store.due(1000, null)).toEqual([]);
+		expect(await store.due(1000, { after: null })).toEqual([]);
 	});
 });

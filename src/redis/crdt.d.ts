@@ -1,5 +1,6 @@
 import type { RedisClient } from './index.js';
 import type { CircuitBreaker } from '../shared/breaker.js';
+import type { MetricsRegistry } from '../prometheus/index.js';
 
 export interface CrdtClusterOptions {
 	/**
@@ -31,6 +32,12 @@ export interface CrdtClusterOptions {
 	 * hold edits it would erase, see there).
 	 */
 	onError?: (err: unknown) => void;
+	/**
+	 * Optional Prometheus metrics registry for sync-window and persist-lease counters
+	 * (`crdt_sync_window_incomplete_total`, `crdt_persist_lease_renewals_total`,
+	 * `crdt_persist_lease_lost_total`).
+	 */
+	metrics?: MetricsRegistry;
 }
 
 /** Inbound relay handlers the realtime layer registers via `onMessage`. */
@@ -66,6 +73,76 @@ export interface CrdtPersistLease {
 	 * the caller's write succeeds.
 	 */
 	fresh: boolean;
+}
+
+/** Context supplied to a `withPersistLease` callback while the persist lease is held. */
+export interface CrdtPersistLeaseContext {
+	/** True when this acquisition started a fresh lease for this instance. */
+	readonly fresh: boolean;
+	/**
+	 * Strictly monotonic positive safe integer fencing token minted when this
+	 * persist lease was acquired. Forward to storage so stale writers after a
+	 * pause can be atomically rejected.
+	 */
+	readonly fence: number;
+	/**
+	 * Aborted with code `CRDT_PERSIST_LEASE_LOST` if periodic lease renewal
+	 * observes lease loss, the local lease deadline expires, or the coordinator
+	 * is destroyed.
+	 */
+	readonly signal: AbortSignal;
+}
+
+/** Outcome of `withPersistLease(topic, fn)`. */
+export interface CrdtPersistLeaseResult<T> {
+	/** True when this instance acquired the lease and invoked `fn`. */
+	acquired: boolean;
+	/** True when the acquired lease was fresh. */
+	fresh: boolean;
+	/** Monotonic fencing token minted for this lease, or null when not acquired. */
+	fence: number | null;
+	/** True if the lease was lost or coordinator destroyed before `fn` settled. */
+	aborted: boolean;
+	/** Return value of `fn`, or undefined when not acquired. */
+	value: T | undefined;
+}
+
+/** Optional third argument forwarded to `persist.store(topic, state, options)`. */
+export interface CrdtPersistStoreOptions {
+	/** Strictly monotonic positive safe integer fencing token. */
+	readonly fence: number;
+	/** Abort signal fired if lease renewal detects lease loss. */
+	readonly signal: AbortSignal;
+}
+
+/** Persistence adapter accepted by `persistWithLease`. Backwards-compatible with 2-arg `store(topic, state)`. */
+export interface CrdtPersistAdapter<TState = Uint8Array> {
+	load?: (topic: string, options?: { signal: AbortSignal }) => Promise<TState | null | undefined> | TState | null | undefined;
+	store: (topic: string, state: TState, options?: CrdtPersistStoreOptions) => Promise<unknown> | unknown;
+}
+
+/** State-building hooks accepted by `persistWithLease`. */
+export interface CrdtPersistHooks<TState = Uint8Array> {
+	/** Return the current encoded state to persist (or null/undefined to skip storing). */
+	getState: () => Promise<TState | null | undefined> | TState | null | undefined;
+	/** Merge a non-null snapshot returned by `persist.load` before calling `getState`. */
+	merge?: (loaded: TState) => Promise<void> | void;
+	/** Call `persist.load` even if an existing un-scoped lease was upgraded (`fresh === false`). */
+	alwaysLoad?: boolean;
+}
+
+/** Outcome of `persistWithLease`. */
+export interface CrdtPersistRunResult {
+	/** True when this instance acquired the persist lease. */
+	acquired: boolean;
+	/** True when `persist.store` was invoked and completed. */
+	stored: boolean;
+	/** True when the acquired lease was fresh. */
+	fresh: boolean;
+	/** Monotonic fencing token minted for this lease, or null when not acquired. */
+	fence: number | null;
+	/** True if lease loss or coordinator destruction aborted the lease. */
+	aborted: boolean;
 }
 
 /**
@@ -124,6 +201,27 @@ export interface CrdtCluster {
 	 * flag.
 	 */
 	acquirePersistDetailed(topic: string): Promise<CrdtPersistLease>;
+	/**
+	 * Acquire a per-topic persist lease with a unique owner token and a strictly
+	 * monotonic fencing token, periodically renew it every `persistLeaseMs / 3`
+	 * via owner-checked `PEXPIRE` while `fn` runs, abort `signal` if renewal
+	 * observes lease loss, and release via owner-checked `DEL` in `finally`.
+	 */
+	withPersistLease<T>(
+		topic: string,
+		fn: (ctx: CrdtPersistLeaseContext) => Promise<T> | T
+	): Promise<CrdtPersistLeaseResult<T>>;
+	/**
+	 * Run a full snapshot persistence cycle (`load` -> optional `merge` ->
+	 * `getState` -> `store(topic, state, { fence, signal })`) under a renewed
+	 * and monotonically fenced persist lease. Skips `store` if lease renewal
+	 * observes lease loss during `load` or before `store`.
+	 */
+	persistWithLease<TState = Uint8Array>(
+		topic: string,
+		persist: CrdtPersistAdapter<TState>,
+		hooks: (() => Promise<TState | null | undefined> | TState | null | undefined) | CrdtPersistHooks<TState>
+	): Promise<CrdtPersistRunResult>;
 	/** Tear down the relay subscriber. Idempotent. */
 	destroy(): void;
 }

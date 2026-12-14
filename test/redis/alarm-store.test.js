@@ -102,6 +102,100 @@ describe.each([false, true])('redis ordered alarms (cluster=%s)', cluster => {
 		expect(await bounded.due(0)).toEqual([]);
 		expect((await bounded.due(10)).map(row => row.topic)).toEqual(['a', 'b']);
 	});
+	it('paginates due() past > limit poison-pill alarms with equal timestamps via offset and after', async () => {
+		const bounded = createAlarmStore(client, { dueBatch: 3 });
+		// Five unresolved poison-pill rows sharing the exact same fire_at ms score
+		// (5 > dueBatch 3) plus two later valid due alarms and one future alarm.
+		for (const topic of ['pill:04', 'pill:01', 'pill:05', 'pill:02', 'pill:03']) {
+			await bounded.set(topic, 1000, { alarmId: 'poison' }, await bounded.nextGeneration(topic));
+		}
+		await bounded.set('valid:b', 1001, { alarmId: 'valid' }, await bounded.nextGeneration('valid:b'));
+		await bounded.set('valid:a', 1001, { alarmId: 'valid' }, await bounded.nextGeneration('valid:a'));
+		await bounded.set('future:1', 5000, { alarmId: 'future' }, await bounded.nextGeneration('future:1'));
+
+		// 1-arg due(nowMs) stays backwards compatible (offset 0, limit dueBatch).
+		const page1 = await bounded.due(2000);
+		expect(page1.map(r => [r.topic, r.at])).toEqual([
+			['pill:01', 1000],
+			['pill:02', 1000],
+			['pill:03', 1000]
+		]);
+
+		// Offset pagination walks every remaining equal-timestamp row and reaches valid alarms.
+		const off2 = await bounded.due(2000, { offset: 3 });
+		expect(off2.map(r => [r.topic, r.at])).toEqual([
+			['pill:04', 1000],
+			['pill:05', 1000],
+			['valid:a', 1001]
+		]);
+		const off3 = await bounded.due(2000, { offset: 6 });
+		expect(off3.map(r => [r.topic, r.at])).toEqual([['valid:b', 1001]]);
+		expect(await bounded.due(2000, { offset: 7 })).toEqual([]);
+
+		// Keyset `after` pagination produces the exact same pages without skipping equal scores.
+		const after2 = await bounded.due(2000, { after: { fireAt: page1[2].at, topic: page1[2].topic } });
+		expect(after2.map(r => [r.topic, r.at])).toEqual(off2.map(r => [r.topic, r.at]));
+		const after3 = await bounded.due(2000, { after: { fireAt: after2[2].at, topic: after2[2].topic } });
+		expect(after3.map(r => [r.topic, r.at])).toEqual([['valid:b', 1001]]);
+		expect(await bounded.due(2000, { after: { fireAt: after3[0].at, topic: after3[0].topic } })).toEqual([]);
+
+		// Per-call limit override works with both offset and after.
+		expect((await bounded.due(2000, { offset: 1, limit: 2 })).map(r => r.topic)).toEqual(['pill:02', 'pill:03']);
+		expect((await bounded.due(2000, { after: { fireAt: 1000, topic: 'pill:01' }, limit: 2 })).map(r => r.topic)).toEqual(['pill:02', 'pill:03']);
+	});
+	it('paginates due() across > 256 equal-timestamp rows with after cursor', async () => {
+		const bounded = createAlarmStore(client, { dueBatch: 100 });
+		const dueKey = client.key('alarm:{alarms}:due');
+		const entries = [];
+		for (let i = 0; i < 270; i++) {
+			entries.push(1000, 'same:' + String(i).padStart(3, '0'));
+		}
+		entries.push(1001, 'after:valid');
+		await client.redis.zadd(dueKey, ...entries);
+
+		const seen = [];
+		let cursor = null;
+		while (true) {
+			const page = cursor
+				? await bounded.due(2000, { after: cursor })
+				: await bounded.due(2000);
+			if (page.length === 0) break;
+			seen.push(...page.map(r => r.topic));
+			const last = page.at(-1);
+			cursor = { fireAt: last.at, topic: last.topic };
+		}
+		expect(seen).toHaveLength(271);
+		expect(seen[0]).toBe('same:000');
+		expect(seen[269]).toBe('same:269');
+		expect(seen[270]).toBe('after:valid');
+	});
+	it('validates due() pagination options', async () => {
+		for (const bad of [
+			'bad',
+			[],
+			{ limit: 0 },
+			{ limit: -1 },
+			{ limit: 1.5 },
+			{ limit: '2' },
+			{ offset: -1 },
+			{ offset: 1.5 },
+			{ offset: '0' },
+			{ offset: 100001 },
+			{ offset: 0, after: { fireAt: 1, topic: 'a' } },
+			{ after: 'bad' },
+			{ after: [] },
+			{ after: { fireAt: NaN, topic: 'a' } },
+			{ after: { fireAt: Infinity, topic: 'a' } },
+			{ after: { fireAt: 1, topic: '' } },
+			{ after: { fireAt: 1 } },
+			{ after: { topic: 'a' } }
+		]) {
+			await expect(store.due(1000, bad)).rejects.toThrow(TypeError);
+		}
+		expect(await store.due(1000, null)).toEqual([]);
+		expect(await store.due(1000, { offset: 0 })).toEqual([]);
+		expect(await store.due(1000, { after: null })).toEqual([]);
+	});
 	it('retains a legacy bare row with its indexed timestamp and generation', async () => {
 		await client.redis.zadd(client.key('alarm:{alarms}:due'), 500, 'bare');
 		expect(await store.due(1000)).toEqual([{ topic: 'bare', at: 500, meta: null, generation: '1' }]);
