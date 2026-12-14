@@ -37,6 +37,58 @@ export const WS_REQUEST_ID_KEY: '__adapter_uws_request_id__';
 
 // - Mock Redis ---------------------------------------------------------------
 
+export type RedisCommandFaultKind = 'READONLY' | 'OOM' | 'NOSCRIPT' | 'DISCONNECT';
+
+export interface RedisCommandFaultRule {
+	/** Built-in Redis fault kind or a custom Error instance to reject with. */
+	kind: RedisCommandFaultKind | Error;
+	/** Number of matching commands to fail (default 1; pass Infinity to keep failing until cleared). */
+	count?: number;
+	/** Number of matching commands to allow before this rule fires (default 0). */
+	after?: number;
+	/** Restrict which commands match (lowercase names or predicate). Defaults by fault kind. */
+	commands?: string[] | ((command: string, args: unknown[]) => boolean);
+}
+
+export interface RedisCommandFaultConfig {
+	/** Probability in [0,1] that a write command fails with READONLY. */
+	readonly?: number;
+	/** Probability in [0,1] that a write command fails with OOM. */
+	oom?: number;
+	/** Probability in [0,1] that an evalsha or defined script command fails with NOSCRIPT. */
+	noscript?: number;
+	/** Probability in [0,1] that an operational command fails with a disconnect error (ECONNRESET). */
+	disconnect?: number;
+	/** Restrict which commands are eligible for probabilistic or hook faults. */
+	match?: string[] | ((command: string, args: unknown[]) => boolean);
+	/** Custom fault hook returning an Error to inject, or null/undefined to allow the command. */
+	inject?: (command: string, args: unknown[]) => Error | null | undefined;
+}
+
+export type RedisCommandFaults =
+	| RedisCommandFaultConfig
+	| ((command: string, args: unknown[]) => Error | null | undefined);
+
+export interface StoreFaultStats {
+	/** Total number of injected faults. */
+	injected: number;
+	/** Injected fault counts grouped by kind. */
+	byKind: Record<string, number>;
+}
+
+export interface MockRedisOptions {
+	/** Model multi-master Redis Cluster slot topology and cross-slot pipeline no-ops. */
+	cluster?: boolean;
+	/** Number of cluster masters when `cluster` is true (default 3). */
+	nodeCount?: number;
+	/** Optional seeded fault engine for cross-instance pub/sub delivery. */
+	faultEngine?: { plan(payload: unknown): Array<{ delayMs: number; payload: unknown }> };
+	/** Optional command-level fault injection config or hook (READONLY, OOM, NOSCRIPT, DISCONNECT). */
+	commandFaults?: RedisCommandFaults | null;
+	/** Optional seeded RNG (`float()` or `u32()`) for probabilistic command faults. */
+	faultRng?: { float(): number } | { u32(): number };
+}
+
 export interface MockRedisClient extends RedisClient {
 	/** Direct access to the string store (key -> value). */
 	readonly _store: Map<string, string>;
@@ -50,6 +102,14 @@ export interface MockRedisClient extends RedisClient {
 	_slotOf(key: string): number;
 	/** Resolve a key's owning node index under the modeled cluster topology. */
 	_nodeOf(key: string): number;
+	/** Queue a deterministic command fault rule (one-shot by default). */
+	_injectFault(spec: RedisCommandFaultKind | Error | RedisCommandFaultRule): void;
+	/** Set, replace, or clear active probabilistic or hook command faults. */
+	_setCommandFaults(faults: RedisCommandFaults | null): void;
+	/** Clear all queued and active command faults. */
+	_clearFaults(): void;
+	/** Snapshot of how many command faults have been injected. */
+	_faultStats(): StoreFaultStats;
 }
 
 /**
@@ -61,11 +121,13 @@ export interface MockRedisClient extends RedisClient {
  * follows the injectable runtime seam, so a deterministic harness can replay
  * TTLs and time-derived script output. Pass `{ cluster: true }` to model the
  * ioredis multi-slot pipeline hazard (a batch spanning more than one node
- * silently no-ops the off-node commands).
+ * silently no-ops the off-node commands). Pass `{ commandFaults }` or call
+ * `_injectFault()` to inject deterministic `READONLY`, `OOM`, `NOSCRIPT`, or
+ * `DISCONNECT` command failures.
  */
 export function mockRedisClient(
 	keyPrefix?: string,
-	options?: { cluster?: boolean; nodeCount?: number }
+	options?: MockRedisOptions
 ): MockRedisClient;
 
 // - Mock Platform ------------------------------------------------------------
@@ -206,8 +268,70 @@ export function mockWs<T extends Record<string, any> = Record<string, any>>(user
 
 // - Mock Postgres ------------------------------------------------------------
 
+export type PgQueryFaultKind = '40001' | 'SERIALIZATION' | '40P01' | 'DEADLOCK' | 'DISCONNECT' | '57P01' | '57P03';
+
+export interface PgQueryFaultContext {
+	connId: number;
+	inTx: boolean;
+}
+
+export interface PgQueryFaultRule {
+	/** Built-in Postgres fault SQLSTATE/kind or a custom Error instance to reject with. */
+	kind: PgQueryFaultKind | Error;
+	/** Number of matching queries to fail (default 1; pass Infinity to keep failing until cleared). */
+	count?: number;
+	/** Number of matching queries to allow before this rule fires (default 0). */
+	after?: number;
+	/** Restrict which queries match (substring, RegExp, or predicate). Defaults by fault kind. */
+	match?: string | RegExp | ((sql: string, values: unknown[], ctx: PgQueryFaultContext) => boolean);
+}
+
+export interface PgQueryFaultConfig {
+	/** Probability in [0,1] that a data query fails with SQLSTATE 40001 (serialization failure). */
+	serialization?: number;
+	/** Probability in [0,1] that a mutating or locking query fails with SQLSTATE 40P01 (deadlock detected). */
+	deadlock?: number;
+	/** Probability in [0,1] that a query fails with a connection disconnect error (ECONNRESET). */
+	disconnect?: number;
+	/** Restrict which queries are eligible for probabilistic or hook faults. */
+	match?: string | RegExp | ((sql: string, values: unknown[], ctx: PgQueryFaultContext) => boolean);
+	/** Custom fault hook returning an Error to inject, or null/undefined to allow the query. */
+	inject?: (sql: string, values: unknown[], ctx: PgQueryFaultContext) => Error | null | undefined;
+}
+
+export type PgQueryFaults =
+	| PgQueryFaultConfig
+	| ((sql: string, values: unknown[], ctx: PgQueryFaultContext) => Error | null | undefined);
+
+export interface MockPgOptions {
+	/** Optional seeded fault engine for cross-instance LISTEN/NOTIFY delivery. */
+	faultEngine?: { plan(payload: unknown): Array<{ delayMs: number; payload: unknown }> };
+	/** Optional query-level fault injection config or hook (40001, 40P01, DISCONNECT, 57P01, 57P03, or custom errors). */
+	queryFaults?: PgQueryFaults | null;
+	/** Optional seeded RNG (`float()` or `u32()`) for probabilistic query faults. */
+	faultRng?: { float(): number } | { u32(): number };
+}
+
+export interface MockPgPoolConnection {
+	query(textOrObj: string | { text: string; values?: any[] }, values?: any[]): Promise<{ rows: any[]; rowCount: number }>;
+	release(error?: unknown): void;
+}
+
+export interface MockPgDedicatedClient {
+	readonly _connId: number;
+	on(event: string, fn: (...args: any[]) => void): this;
+	removeListener(event: string, fn: (...args: any[]) => void): this;
+	connect(): Promise<void>;
+	query(textOrObj: string | { text: string; values?: any[] }, values?: any[]): Promise<{ rows: any[]; rowCount: number }>;
+	end(): Promise<void>;
+	_isOpen(): boolean;
+}
+
 export interface MockPgClient {
-	readonly pool: {};
+	readonly pool: { connect(): Promise<MockPgPoolConnection> };
+	check(): Promise<{ serverVersionNum: number }>;
+	connect(): Promise<MockPgPoolConnection>;
+	createClient(): MockPgDedicatedClient;
 	query(textOrObj: string | { text: string; values?: any[] }, values?: any[]): Promise<{ rows: any[]; rowCount: number }>;
 	end(): Promise<void>;
 	/** Get all stored rows (Postgres replay mock). */
@@ -215,19 +339,29 @@ export interface MockPgClient {
 	/** Get sequence counters by topic (Postgres replay mock). */
 	_getSeqCounters(): Map<string, number>;
 	/** Held advisory locks (lock id -> holder connection id). */
-	_getAdvisoryLocks(): Map<string, number>;
+	_getAdvisoryLocks(): Map<number | string, number>;
 	/** Held row locks (kind + row key -> holder connection id). */
 	_getRowLocks(): Map<string, number>;
 	/** Registered LISTEN channels (channel -> set of listening clients). */
 	_getChannelListeners(): Map<string, Set<any>>;
 	/** Test helper: emit a NOTIFY on a channel to its registered listeners. */
 	_notify(channel: string, payload?: string): void;
+	/** Queue a deterministic query fault rule (one-shot by default). */
+	_injectFault(spec: PgQueryFaultKind | Error | PgQueryFaultRule): void;
+	/** Set, replace, or clear active probabilistic or hook query faults. */
+	_setQueryFaults(faults: PgQueryFaults | null): void;
+	/** Clear all queued and active query faults. */
+	_clearFaults(): void;
+	/** Snapshot of how many query faults have been injected. */
+	_faultStats(): StoreFaultStats;
 	/** Reset all state. */
 	_reset(): void;
 }
 
 /**
  * Create an in-memory Postgres client mock.
- * Parses SQL to simulate the replay buffer table operations.
+ * Parses SQL to simulate the replay buffer table operations, advisory locks,
+ * SKIP LOCKED row claims, LISTEN/NOTIFY, and optional deterministic query fault
+ * injection (`40001`, `40P01`, `DISCONNECT`, `57P01`, `57P03`).
  */
-export function mockPgClient(): MockPgClient;
+export function mockPgClient(options?: MockPgOptions): MockPgClient;

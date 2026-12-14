@@ -3,6 +3,7 @@ import { createMockLua } from './_mock-lua.js';
 import { wallEpoch, randomU32, setTimer } from '../shared/runtime.js';
 import { keySlot } from '../shared/cluster.js';
 import { FOLLOWS_WRITES, ScriptWrite } from '../shared/script-write.js';
+import { createRedisFaultController, isRedisDisconnectError } from './_store-faults.js';
 
 /**
  * The matcher SCAN MATCH, KEYS and PSUBSCRIBE all run through in Redis,
@@ -152,12 +153,14 @@ function incrementRedisInteger(previous, delta) {
  * (`randomU32`), so a seed reproduces it.
  *
  * @param {string} [keyPrefix]
- * @param {{ cluster?: boolean, nodeCount?: number }} [options] - When
+ * @param {{ cluster?: boolean, nodeCount?: number, faultEngine?: any, commandFaults?: any, faultRng?: any }} [options] - When
  *   `cluster` is true the double models a multi-master cluster topology: a
  *   pipeline or transaction that spans more than one node's slots silently
  *   no-ops the off-node commands (the ioredis multi-slot hazard), so a
  *   cross-slot batch that would break in production is catchable in a unit test.
  *   `nodeCount` (default 3) sets how many masters the slot space is split across.
+ *   `commandFaults` and `faultRng` enable deterministic command fault injection
+ *   (READONLY, OOM, NOSCRIPT, DISCONNECT).
  */
 export function mockRedisClient(keyPrefix = '', options = {}) {
 	const clusterMode = options.cluster === true;
@@ -217,6 +220,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 	}
 	const registeredFunctions = new Map(); // funcName -> (keys, args) => unknown
 	const evalShapedCommands = new Set(); // defineCommand names: (numKeys, ...keys, ...argv)
+	const faultController = createRedisFaultController(
+		options.commandFaults,
+		options.faultRng,
+		(cmd) => evalShapedCommands.has(cmd)
+	);
 	const scriptDigests = new Map(); // script -> SHA1, the server script cache EVAL fills
 	const scriptsByDigest = new Map(); // SHA1 -> script, what EVALSHA runs
 
@@ -1118,15 +1126,41 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			});
 		}
 
+		let pendingDisconnectBox = null;
+		let suppressEvalFault = 0;
+		function checkCommandFault(name, args) {
+			const box = pendingDisconnectBox;
+			pendingDisconnectBox = null;
+			const fault = faultController.check(name, args);
+			if (fault) {
+				if (fault.isDisconnect && box) box.error = fault.error;
+				throw fault.error;
+			}
+		}
+
+		function callEvalNoDoubleFault(script, numKeys, ...args) {
+			suppressEvalFault++;
+			try {
+				return r.eval(script, numKeys, ...args);
+			} finally {
+				suppressEvalFault--;
+			}
+		}
+
 		const r = {
-			...Object.fromEntries(Object.entries(commands).map(([name, command]) => [name, async (...args) => command(...args)])),
+			...Object.fromEntries(Object.entries(commands).map(([name, command]) => [name, async (...args) => {
+				checkCommandFault(name, args);
+				return command(...args);
+			}])),
 			async subscribe(...channels) {
+				checkCommandFault('subscribe', channels);
 				// Real ioredis SUBSCRIBE accepts variadic channels and reports
 				// the new total count. Single-arg callers continue to work.
 				for (const ch of channels) subscribedChannels.add(ch);
 				return subscribedChannels.size;
 			},
 			async unsubscribe(...channels) {
+				checkCommandFault('unsubscribe', channels);
 				if (channels.length === 0) {
 					// Zero-arg unsubscribe = "drop everything" per ioredis semantics.
 					subscribedChannels.clear();
@@ -1139,10 +1173,12 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// (publish() never fires pmessage); tests that exercise pmessage
 			// fish the listener out of `_listeners` and dispatch directly.
 			async psubscribe(pattern) {
+				checkCommandFault('psubscribe', [pattern]);
 				subscribedPatterns.add(pattern);
 				return 1;
 			},
 			async punsubscribe(pattern) {
+				checkCommandFault('punsubscribe', [pattern]);
 				subscribedPatterns.delete(pattern);
 				return 1;
 			},
@@ -1152,6 +1188,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// channel set so consumers using one model don't see traffic
 			// from the other.
 			async spublish(channel, message) {
+				checkCommandFault('spublish', [channel, message]);
 				for (const handler of pubsubHandlers) {
 					if (handler.shardedChannels && handler.shardedChannels.has(channel)) {
 						const listener = handler.listeners.get('smessage');
@@ -1161,10 +1198,12 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				return 1;
 			},
 			async ssubscribe(...channels) {
+				checkCommandFault('ssubscribe', channels);
 				for (const ch of channels) shardedChannels.add(ch);
 				return channels.length;
 			},
 			async sunsubscribe(...channels) {
+				checkCommandFault('sunsubscribe', channels);
 				if (channels.length === 0) {
 					shardedChannels.clear();
 					return 0;
@@ -1177,7 +1216,8 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// the mock now supports per-field HEXPIRE; callers that probe the
 			// server version to gate on Redis 7.4+ (e.g. presence) see a
 			// compatible server out of the box.
-			async info(/* section */) {
+			async info(...args) {
+				checkCommandFault('info', args);
 				return r._info ?? '# Server\nredis_version:7.4.0\n';
 			},
 
@@ -1188,11 +1228,13 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// a seeded simulation harness it returns the virtual clock, so skew is
 			// reproducible or deliberately injectable with no real Redis.
 			async time() {
+				checkCommandFault('time', []);
 				return timeReply();
 			},
 
 			// Explicit test handlers override the corresponding loaded Lua function.
 			async function(subcommand, ...args) {
+				checkCommandFault('function', [subcommand, ...args]);
 				const sub = String(subcommand).toUpperCase();
 				if (sub === 'LOAD') {
 					const replace = String(args[0]).toUpperCase() === 'REPLACE';
@@ -1238,6 +1280,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 				throw new Error('ERR mock-redis: unsupported FUNCTION subcommand ' + sub);
 			},
 			async fcall(funcName, numKeys, ...rest) {
+				checkCommandFault('fcall', [funcName, numKeys, ...rest]);
 				let handler = registeredFunctions.get(funcName);
 				if (!handler) for (const library of luaLibraries.values()) {
 					handler = library.functions.get(funcName);
@@ -1255,6 +1298,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			// A Redis script runs synchronously across its reads and writes. The
 			// Promise boundary belongs to the public command, never redis.call.
 			async script(subcommand, ...args) {
+				checkCommandFault('script', [subcommand, ...args]);
 				switch (String(subcommand).toUpperCase()) {
 					case 'LOAD':
 						luaServer().compile(args[0]);
@@ -1266,12 +1310,14 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			async evalsha(sha, numKeys, ...args) {
+				checkCommandFault('evalsha', [sha, numKeys, ...args]);
 				const script = scriptsByDigest.get(String(sha).toLowerCase());
 				if (script === undefined) throw new Error('NOSCRIPT No matching script. Please use EVAL.');
-				return r.eval(script, numKeys, ...args);
+				return callEvalNoDoubleFault(script, numKeys, ...args);
 			},
 
 			async eval(script, numKeys, ...args) {
+				if (suppressEvalFault === 0) checkCommandFault('eval', [script, numKeys, ...args]);
 				evalStarted++;
 				if (!scriptDigests.has(script)) luaServer().compile(script);
 				cacheScript(script);
@@ -1280,6 +1326,7 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 
 			// Scan
 			async scan(cursor, ...args) {
+				checkCommandFault('scan', [cursor, ...args]);
 				// Simple mock: return all matching keys in one go
 				const matchIdx = args.indexOf('MATCH');
 				const pattern = matchIdx !== -1 ? args[matchIdx + 1] : '*';
@@ -1330,18 +1377,20 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 			},
 
 			defineCommand(name, { lua }) {
+				const cmdName = String(name).toLowerCase();
 				r[name] = async (numKeys, ...args) => {
 					const write = args[args.length - 1] instanceof ScriptWrite ? args.pop() : null;
+					checkCommandFault(cmdName, [numKeys, ...args]);
 					// A connection double can refuse the send before delegating
 					// to eval. Once any script ran, assume a lost reply is possible.
 					const before = evalStarted;
-					try { return await r.eval(lua, numKeys, ...args); }
+					try { return await callEvalNoDoubleFault(lua, numKeys, ...args); }
 					finally { if (evalStarted !== before) write?.sent(); }
 				};
 				r[name][FOLLOWS_WRITES] = true;
 				// Record the eval shape so commandKeys slots a pipelined call of
 				// this command correctly (numKeys leads, then the keys).
-				evalShapedCommands.add(String(name).toLowerCase());
+				evalShapedCommands.add(cmdName);
 			},
 
 			_subscribedChannels: subscribedChannels,
@@ -1393,11 +1442,34 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 						continue;
 					}
 				}
+				const box = { error: null };
+				let pending;
+				let syncErr = null;
+				pendingDisconnectBox = box;
 				try {
-					started.push(Promise.resolve(r[m](...args)).then((result) => [null, result], (err) => [err, null]));
+					pending = Promise.resolve(r[m](...args));
 				} catch (err) {
-					started.push([err, null]);
+					syncErr = err;
+				} finally {
+					pendingDisconnectBox = null;
 				}
+				if (box.error) {
+					if (pending) pending.catch(() => {});
+					for (const prev of started) Promise.resolve(prev).catch(() => {});
+					throw box.error;
+				}
+				if (syncErr !== null) {
+					if (isRedisDisconnectError(syncErr)) {
+						for (const prev of started) Promise.resolve(prev).catch(() => {});
+						throw syncErr;
+					}
+					started.push([syncErr, null]);
+					continue;
+				}
+				started.push(pending.then((result) => [null, result], (err) => {
+					if (isRedisDisconnectError(err)) throw err;
+					return [err, null];
+				}));
 			}
 			return Promise.all(started);
 		}
@@ -1455,6 +1527,11 @@ export function mockRedisClient(keyPrefix = '', options = {}) {
 		// whose off-node commands must no-op).
 		_cluster: clusterMode,
 		_slotOf(key) { return keySlot(String(key)); },
-		_nodeOf(key) { return Math.floor(keySlot(String(key)) / Math.ceil(16384 / nodeCount)); }
+		_nodeOf(key) { return Math.floor(keySlot(String(key)) / Math.ceil(16384 / nodeCount)); },
+		// Deterministic command fault injection controls (READONLY, OOM, NOSCRIPT, DISCONNECT).
+		_injectFault(spec) { faultController.injectFault(spec); },
+		_setCommandFaults(faults) { faultController.setConfig(faults); },
+		_clearFaults() { faultController.clear(); },
+		_faultStats() { return faultController.stats(); }
 	};
 }

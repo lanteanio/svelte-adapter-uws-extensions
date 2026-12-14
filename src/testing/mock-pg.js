@@ -1,5 +1,6 @@
 import { wallEpoch, randomUuid, microtask, setTimer } from '../shared/runtime.js';
 import { mockPgSchema } from './_mock-pg-schema.js';
+import { createPgFaultController, isPgBeginSql, isPgCommitSql, isPgRollbackSql, isPgRollbackToSavepointSql } from './_store-faults.js';
 
 /**
  * In-memory mock that implements the PgClient interface.
@@ -38,6 +39,7 @@ export function mockPgClient(options = {}) {
 	const notifyFaultEngine = (options.faultEngine && typeof options.faultEngine.plan === 'function')
 		? options.faultEngine
 		: null;
+	const faultController = createPgFaultController(options.queryFaults, options.faultRng);
 	/** @type {Array<{svti_replay_id: number, topic: string, seq: number, event: string, data: any, created_at: Date}>} */
 	let rows = [];
 	let nextId = 1;
@@ -278,6 +280,37 @@ export function mockPgClient(options = {}) {
 		}
 		if (!values) values = [];
 		let sql = textOrObj.trim().replace(/\s+/g, ' ');
+		const isBegin = isPgBeginSql(sql);
+		const isCommit = isPgCommitSql(sql);
+		const isRollback = isPgRollbackSql(sql);
+		const isRollbackSavepoint = isPgRollbackToSavepointSql(sql);
+		if (txState?.aborted && !isRollback && !isRollbackSavepoint && !isCommit) {
+			const abortedErr = new Error('current transaction is aborted, commands ignored until end of transaction block');
+			abortedErr.code = '25P02';
+			abortedErr.severity = 'ERROR';
+			throw abortedErr;
+		}
+		const fault = txState?.aborted ? null : faultController.check(sql, values, { connId, inTx: Boolean(txState?.inTx) });
+		if (fault) {
+			if (fault.isDisconnect) {
+				releaseConn(connId);
+				if (txState) { txState.inTx = false; txState.aborted = false; }
+				if (conn) {
+					conn._markClosed?.();
+					for (const set of channelListeners.values()) set.delete(conn);
+				}
+			} else if ((fault.kind === '40001' || fault.kind === '40P01') && txState?.inTx) {
+				if (isCommit) {
+					txState.inTx = false;
+					txState.aborted = false;
+					releaseRowLocks(connId);
+					for (const [key, owner] of transactionLocks) if (owner === connId) transactionLocks.delete(key);
+				} else {
+					txState.aborted = true;
+				}
+			}
+			throw fault.error;
+		}
 		const leaseWrite = /^INSERT INTO (\w+_sampler) AS lease /.exec(sql);
 		if (leaseWrite) {
 			const [owner, ttl] = values;
@@ -308,13 +341,18 @@ export function mockPgClient(options = {}) {
 		// asserts that). On a pinned pool connection they open / close the
 		// row-lock window: locks a claim CTE takes inside BEGIN..COMMIT stay
 		// held until COMMIT or ROLLBACK, so a concurrent claimer skips them.
-		if (sql === 'BEGIN' || sql === 'BEGIN ISOLATION LEVEL READ COMMITTED') {
-			if (txState) txState.inTx = true;
+		if (isBegin) {
+			if (txState) { txState.inTx = true; txState.aborted = false; }
 			return { rows: [], rowCount: 0 };
 		}
-		if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+		if (isRollbackSavepoint) {
+			if (txState) txState.aborted = false;
+			return { rows: [], rowCount: 0 };
+		}
+		if (isCommit || isRollback) {
 			if (txState) {
 				txState.inTx = false;
+				txState.aborted = false;
 				releaseRowLocks(connId);
 				for (const [key, owner] of transactionLocks) if (owner === connId) transactionLocks.delete(key);
 			}
@@ -1896,9 +1934,11 @@ export function mockPgClient(options = {}) {
 	function makeDedicatedClient() {
 		const connId = nextConnId++;
 		const listeners = new Map();
+		const txState = { inTx: false, aborted: false };
 		let open = false;
 		const dedicated = {
 			_connId: connId,
+			_markClosed() { open = false; },
 			_emit(event, arg) {
 				const fns = listeners.get(event);
 				if (!fns) return;
@@ -1915,12 +1955,16 @@ export function mockPgClient(options = {}) {
 			},
 			async connect() {
 				open = true;
+				txState.inTx = false;
+				txState.aborted = false;
 			},
-			query(textOrObj, vals) {
-				return Promise.resolve(runQuery(textOrObj, vals, connId, dedicated, null));
+			async query(textOrObj, vals) {
+				return runQuery(textOrObj, vals, connId, dedicated, txState);
 			},
 			async end() {
 				open = false;
+				txState.inTx = false;
+				txState.aborted = false;
 				// Session end releases this connection's advisory + row locks
 				// and drops it from every channel it was listening on, matching
 				// Postgres session-scoped semantics.
@@ -1953,12 +1997,13 @@ export function mockPgClient(options = {}) {
 		pool: {
 			async connect() {
 				const connId = nextConnId++;
-				const txState = { inTx: false };
+				const txState = { inTx: false, aborted: false };
 				return {
-					query: (textOrObj, vals) =>
-						Promise.resolve(runQuery(textOrObj, vals, connId, null, txState)),
+					query: async (textOrObj, vals) =>
+						runQuery(textOrObj, vals, connId, null, txState),
 					release: (error) => {
 						txState.inTx = false;
+						txState.aborted = false;
 						if (error) releaseConn(connId);
 						else {
 							releaseRowLocks(connId);
@@ -1999,6 +2044,11 @@ export function mockPgClient(options = {}) {
 		// pg_notify side notify.js does not own). Delivers to every dedicated
 		// client currently LISTENing on the channel.
 		_notify(channel, payload) { deliverNotification(channel, payload); },
+		// Deterministic query fault injection controls (40001, 40P01, DISCONNECT, 57P01, 57P03).
+		_injectFault(spec) { faultController.injectFault(spec); },
+		_setQueryFaults(faults) { faultController.setConfig(faults); },
+		_clearFaults() { faultController.clear(); },
+		_faultStats() { return faultController.stats(); },
 		_reset() {
 			rows = [];
 			nextId = 1;
@@ -2012,14 +2062,19 @@ export function mockPgClient(options = {}) {
 			idemRows.clear();
 			taskRows.clear();
 			taskInsSeq = 1;
+			receiptRows.clear();
 			jobRows.clear();
+			samplerLeases.clear();
 			jobNextId = 1;
 			alarmRows.clear();
 			alarmGenerations.clear();
 			advisoryLocks.clear();
+			transactionLocks.clear();
 			rowLocks.clear();
 			channelListeners.clear();
 			nextConnId = 1;
+			faultController.clear();
+			faultController.resetStats();
 		}
 	};
 	return client;

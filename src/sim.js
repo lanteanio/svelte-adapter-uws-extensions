@@ -378,7 +378,7 @@ async function defaultRedisScenario(api, opts) {
  * @param {{
  *   seed?: string, instances?: number, clients?: number, topics?: string[],
  *   steps?: number, startEpoch?: number, tz?: string, channel?: string,
- *   faults?: object, relayFaults?: object, handler?: object,
+ *   faults?: object, relayFaults?: object, commandFaults?: any, handler?: object,
  *   scenario?: (api: any, opts: { instances: number, clients: number, topics: string[] }) => void | Promise<void>,
  *   gitCommit?: string
  * }} [config]
@@ -396,6 +396,7 @@ export async function runRedisSim(config = {}) {
 	const storeRng = createSeededRng(seed + ':redis');
 	const scheduler = createScheduler({ startEpoch, tz: config.tz });
 	const relayFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':relay'), faults: config.relayFaults || {} });
+	const commandFaultRng = createSeededRng(seed + ':cmdfaults');
 
 	/** @type {Array<{ id: number, app: any, server: any, bus: any, wrapped: any, plugins: any, clients: any[] }>} */
 	const instancesArr = [];
@@ -418,7 +419,7 @@ export async function runRedisSim(config = {}) {
 		// is still torn down by the finally - the adapter seam is a worker-global,
 		// and a half-install would freeze the clock/RNG for every later test.
 		installBothSeams(scheduler, dispatchRng, storeRng);
-		const sharedClient = mockRedisClient('', { faultEngine: relayFaultEngine });
+		const sharedClient = mockRedisClient('', { faultEngine: relayFaultEngine, faultRng: commandFaultRng });
 		/** @type {Array<{ instanceId: number, facade: any, subTopics: Set<string> }>} */
 		const allClients = [];
 		let totalSteps = 0;
@@ -504,6 +505,7 @@ export async function runRedisSim(config = {}) {
 		const api = {
 			now: () => scheduler.now(),
 			instances,
+			client: sharedClient,
 			instance(i) {
 				const inst = instancesArr[i];
 				return {
@@ -537,12 +539,20 @@ export async function runRedisSim(config = {}) {
 		};
 
 		const scenario = config.scenario || defaultRedisScenario;
-		await scenario(api, { instances, clients, topics });
-		// Final drain to quiescence so any deferred relay frames / timers settle.
-		// Capture the drained/pending signals here (before teardown): a healthy
-		// run reaches a fixpoint within the budget and leaves zero refed work.
-		const quiesceSteps = await scheduler.run({ maxSteps, onStep: checkInvariants });
-		totalSteps += quiesceSteps;
+		if (config.commandFaults) sharedClient._setCommandFaults(config.commandFaults);
+		let quiesceSteps;
+		try {
+			await scenario(api, { instances, clients, topics });
+			// Final drain to quiescence so any deferred relay frames / timers settle.
+			// Capture the drained/pending signals here (before teardown): a healthy
+			// run reaches a fixpoint within the budget and leaves zero refed work.
+			quiesceSteps = await scheduler.run({ maxSteps, onStep: checkInvariants });
+			totalSteps += quiesceSteps;
+		} finally {
+			// Disarm store command faults before oracle reads and teardown so cleanup
+			// and convergence checks never fail on synthetic store outages.
+			sharedClient._clearFaults();
+		}
 		checkInvariants();
 		const drained = quiesceSteps < maxSteps;
 		const pendingAtQuiesce = scheduler.pending();
@@ -659,7 +669,7 @@ async function defaultPgScenario(api, opts) {
  * @param {{
  *   seed?: string, instances?: number, clients?: number, topics?: string[],
  *   steps?: number, startEpoch?: number, tz?: string, channel?: string,
- *   faults?: object, relayFaults?: object, handler?: object,
+ *   faults?: object, relayFaults?: object, queryFaults?: any, handler?: object,
  *   scenario?: (api: any, opts: { instances: number, clients: number, topics: string[] }) => void | Promise<void>,
  *   gitCommit?: string
  * }} [config]
@@ -677,6 +687,7 @@ export async function runPgSim(config = {}) {
 	const storeRng = createSeededRng(seed + ':pg');
 	const scheduler = createScheduler({ startEpoch, tz: config.tz });
 	const relayFaultEngine = createFaultEngine({ rng: createSeededRng(seed + ':relay'), faults: config.relayFaults || {} });
+	const queryFaultRng = createSeededRng(seed + ':queryfaults');
 
 	/** @type {Array<{ id: number, app: any, server: any, bridge: any, platform: any, plugins: any, clients: any[] }>} */
 	const instancesArr = [];
@@ -698,7 +709,7 @@ export async function runPgSim(config = {}) {
 		// is still torn down by the finally - the adapter seam is a worker-global,
 		// and a half-install would freeze the clock/RNG for every later test.
 		installBothSeams(scheduler, dispatchRng, storeRng);
-		const sharedClient = mockPgClient({ faultEngine: relayFaultEngine });
+		const sharedClient = mockPgClient({ faultEngine: relayFaultEngine, faultRng: queryFaultRng });
 		/** @type {Array<{ instanceId: number, facade: any, subTopics: Set<string> }>} */
 		const allClients = [];
 		let totalSteps = 0;
@@ -821,12 +832,20 @@ export async function runPgSim(config = {}) {
 		};
 
 		const scenario = config.scenario || defaultPgScenario;
-		await scenario(api, { instances, clients, topics });
-		// Final drain to quiescence so any deferred relay frames / timers settle.
-		// Capture the drained/pending signals here (before teardown): a healthy
-		// run reaches a fixpoint within the budget and leaves zero refed work.
-		const quiesceSteps = await scheduler.run({ maxSteps, onStep: checkInvariants });
-		totalSteps += quiesceSteps;
+		if (config.queryFaults) sharedClient._setQueryFaults(config.queryFaults);
+		let quiesceSteps;
+		try {
+			await scenario(api, { instances, clients, topics });
+			// Final drain to quiescence so any deferred relay frames / timers settle.
+			// Capture the drained/pending signals here (before teardown): a healthy
+			// run reaches a fixpoint within the budget and leaves zero refed work.
+			quiesceSteps = await scheduler.run({ maxSteps, onStep: checkInvariants });
+			totalSteps += quiesceSteps;
+		} finally {
+			// Disarm store query faults before oracle reads and teardown so cleanup
+			// and convergence checks never fail on synthetic store outages.
+			sharedClient._clearFaults();
+		}
 		checkInvariants();
 		const drained = quiesceSteps < maxSteps;
 		const pendingAtQuiesce = scheduler.pending();

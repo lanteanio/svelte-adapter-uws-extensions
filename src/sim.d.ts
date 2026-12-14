@@ -1,6 +1,8 @@
 // Type declarations for the redis/postgres deterministic simulation backends
 // (svelte-adapter-uws-extensions/sim).
 
+import type { MockRedisClient, MockPgClient, RedisCommandFaults, PgQueryFaults } from './testing/index.js';
+
 /** Seeded fault spec applied to a store's cross-instance delivery channel. */
 export interface SimFaults {
 	/** Probability in [0,1] that a relayed message is dropped. */
@@ -48,6 +50,8 @@ export interface SimRedisInstanceApi {
 export interface SimRedisApi {
 	now(): number;
 	instances: number;
+	/** The ONE shared mock-redis client (inject faults or inspect store state directly). */
+	client: MockRedisClient;
 	instance(i: number): SimRedisInstanceApi;
 	advance(rounds?: number): Promise<void>;
 }
@@ -67,6 +71,8 @@ export interface SimRedisConfig {
 	faults?: SimFaults;
 	/** Faults applied to the cross-instance redis pub/sub relay. */
 	relayFaults?: SimFaults;
+	/** Seeded command faults applied to the shared Redis double during the scenario. */
+	commandFaults?: RedisCommandFaults | null;
 	/** Stateful plugins to wire per instance against the shared client. */
 	plugins?: Array<'replay' | 'presence'>;
 	/** Per-plugin options keyed by plugin name. */
@@ -90,7 +96,7 @@ export interface SimPgApi {
 	now(): number;
 	instances: number;
 	/** The ONE shared mock-pg client (drive advisory locks / SKIP LOCKED claims through it). */
-	client: any;
+	client: MockPgClient;
 	instance(i: number): SimPgInstanceApi;
 	/** Emit a change across the cluster via pg_notify (every instance's bridge relays it). */
 	notify(topic: string, event: string, data?: unknown): Promise<void>;
@@ -111,6 +117,8 @@ export interface SimPgConfig {
 	faults?: SimFaults;
 	/** Faults applied to the cross-instance LISTEN/NOTIFY relay. */
 	relayFaults?: SimFaults;
+	/** Seeded query faults applied to the shared Postgres double during the scenario. */
+	queryFaults?: PgQueryFaults | null;
 	/** Stateful plugins to wire per instance against the shared client. */
 	plugins?: Array<'replay'>;
 	/** Per-plugin options keyed by plugin name. */
@@ -237,6 +245,12 @@ export function runPgSimSwarm(config?: SimPgSwarmConfig): Promise<SimSwarmResult
 export const DEFAULT_REDIS_SEED: string;
 export const DEFAULT_PG_SEED: string;
 
-// Convenience re-exports (the doubles the runners build on).
-export { mockRedisClient } from './testing/index.js';
-export { mockPgClient } from './testing/index.js';
+// Convenience re-exports (the doubles and fault types the runners build on).
+export { mockRedisClient, mockPgClient } from './testing/index.js';
+export type {
+	MockRedisClient, MockRedisOptions, MockPgClient, MockPgOptions,
+	MockPgPoolConnection, MockPgDedicatedClient,
+	RedisCommandFaults, RedisCommandFaultConfig, RedisCommandFaultRule, RedisCommandFaultKind,
+	PgQueryFaults, PgQueryFaultConfig, PgQueryFaultRule, PgQueryFaultKind, PgQueryFaultContext,
+	StoreFaultStats
+} from './testing/index.js';
