@@ -103,7 +103,7 @@ Single `follow` / `unfollow` keep their existing semantics; `followBatch` is pur
 
 ### Wire-batched publish (`publishBatched`)
 
-`distributed.publishBatched(messages)` ships **one** SPUBLISH envelope per shard channel per call. Receivers fan out via `platform.publishBatched` so each follower sees **one** WebSocket frame per call.
+`distributed.publishBatched(messages)` ships **one** SPUBLISH envelope per shard channel per call. Receivers deliver a shard envelope of one message outside the receiver's egress limits, and fan out a shard batch of two or more via `platform.publishBatched` so each follower sees **one** WebSocket frame per call (which counts against the receiver's egress limits).
 
 <!-- doc-code: ambient names="a,b,c,distributed" -->
 ```js

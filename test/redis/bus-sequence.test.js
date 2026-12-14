@@ -149,12 +149,18 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 	it.each([undefined, { compress: false }, { compress: true }])('carries batch compression %j to local and peer platforms', async (options) => {
 		const { a, b, wrapped, close } = await pair('batch-compression:');
 		try {
-			wrapped.publishBatched([{ topic: 'chat', event: 'msg', data: 1 }], options);
+			wrapped.publishBatched([
+				{ topic: 'chat', event: 'msg', data: 1 },
+				{ topic: 'chat', event: 'msg', data: 2 }
+			], options);
 			await until(() => b.publishedBatches.length === 1);
 			expect(a.publishedBatches[0].options).toBe(options);
 			expect(b.publishedBatches[0].options).toEqual(options?.compress ? { compress: true } : undefined);
-			wrapped.publishBatched([{ topic: 'chat', event: 'local', data: 2, options: { relay: false } }], options);
-			expect(a.publishedBatches[1].options).toBe(options);
+			wrapped.publishBatched([{ topic: 'chat', event: 'solo', data: 3 }], options);
+			await until(() => b.published.length === 3);
+			expect(b.published[2].options).toEqual({ relay: false, compress: options?.compress === true });
+			wrapped.publishBatched([{ topic: 'chat', event: 'local', data: 4, options: { relay: false } }], options);
+			expect(a.publishedBatches[2].options).toBe(options);
 		} finally {
 			await close();
 		}
@@ -509,12 +515,19 @@ describe.each(BUSES.flatMap(([name, ...rest]) => [[name, ...rest, false], [name 
 		await follow(bus, 'chat');
 		try {
 			await inject(client, { instanceId: 'peer', topic: 'chat', event: 'msg', data: 1, s });
-			await inject(client, { instanceId: 'peer', batch: [{ topic: 'chat', event: 'b', data: 2, s }] });
-			await until(() => b.published.length === 2);
+			await inject(client, { instanceId: 'peer', batch: [{ topic: 'chat', event: 'solo', data: 2, s }] });
+			await inject(client, { instanceId: 'peer', batch: [
+				{ topic: 'chat', event: 'b1', data: 3, s },
+				{ topic: 'chat', event: 'b2', data: 4, s }
+			] });
+			await until(() => b.published.length === 4);
 		} finally {
 			await bus.deactivate();
 		}
-		for (const f of b.published) expect(f.options).toEqual({ relay: false });
+		expect(b.published[0].options).toEqual({ relay: false });
+		expect(b.published[1].options).toEqual({ relay: false, compress: false });
+		expect(b.published[2].options).toEqual({ relay: false });
+		expect(b.published[3].options).toEqual({ relay: false });
 	});
 
 	it('keeps a peer envelope\'s s: false', async () => {

@@ -1441,13 +1441,21 @@ describe('sharded channel binding', () => {
 		const bus = createShardedBus(client, { shardKey: (topic) => topic.split('/')[0] });
 		await bus.activate(platform);
 		await bus.follow('tenantA/room');
+		await bus.follow('tenantA/other');
 		try {
 			await client.redis.spublish('uws:sharded:tenantA', JSON.stringify({ instanceId: 'peer', batch: [
 				{ topic: 'tenantB/payroll', event: 'msg', data: 'forged' },
 				{ topic: 'tenantA/room', event: 'msg', data: 'valid' }
 			] }));
+			expect(platform.publishedBatches).toHaveLength(0);
+			expect(platform.published.map((message) => message.topic)).toEqual(['tenantA/room']);
+			await client.redis.spublish('uws:sharded:tenantA', JSON.stringify({ instanceId: 'peer', batch: [
+				{ topic: 'tenantB/payroll', event: 'msg', data: 'forged' },
+				{ topic: 'tenantA/room', event: 'msg', data: 'valid-1' },
+				{ topic: 'tenantA/other', event: 'msg', data: 'valid-2' }
+			] }));
 			expect(platform.publishedBatches).toHaveLength(1);
-			expect(platform.publishedBatches[0].messages.map((message) => message.topic)).toEqual(['tenantA/room']);
+			expect(platform.publishedBatches[0].messages.map((message) => message.topic)).toEqual(['tenantA/room', 'tenantA/other']);
 		} finally { await bus.deactivate(); }
 	});
 });
