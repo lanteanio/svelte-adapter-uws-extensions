@@ -195,7 +195,7 @@ describe('PostgreSQL retained alarm executions', () => {
 		await admin.query(`DROP SCHEMA ${schema} CASCADE`);
 		await admin.query(`CREATE SCHEMA ${schema}`);
 		const versions = postgresMigrations({ store: 'alarm-store' });
-		expect(versions.map(version => version.version)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(versions.map(version => version.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 		const owner = connect();
 		try {
 			await owner.query('CREATE TABLE svti_schema_migrations (table_name TEXT NOT NULL, store TEXT NOT NULL, version INTEGER NOT NULL, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (table_name, version))');
@@ -212,7 +212,7 @@ describe('PostgreSQL retained alarm executions', () => {
 			expect(await store.get('kept')).toEqual({ topic: 'kept', at: 77, meta: { alarmId: 'k' }, generation: '3' });
 			expect(await store.claim('kept', '3')).toEqual({ attempt: 1 });
 			expect((await owner.query('SELECT count(*)::int AS count FROM svti_alarms_executions')).rows[0].count).toBe(1);
-			expect((await owner.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6]);
+			expect((await owner.query("SELECT version FROM svti_schema_migrations WHERE table_name = 'svti_alarms' ORDER BY version")).rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 		} finally {
 			await owner.end();
 		}

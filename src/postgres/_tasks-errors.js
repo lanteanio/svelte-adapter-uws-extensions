@@ -148,36 +148,53 @@ export class TaskEnqueueUnsettledError extends Error {
  * @returns {{ name: string, message: string, stack?: string, code?: unknown, cause?: unknown }}
  */
 export function serialiseError(err, opts, depth = 0) {
+	let truncated = false;
+	const bound = (value, maxChars) => {
+		const cleaned = sanitizeErrorText(value);
+		if (cleaned.length > maxChars) {
+			truncated = true;
+			return cleaned.slice(0, maxChars);
+		}
+		return cleaned;
+	};
 	if (!err || typeof err !== 'object') {
-		return { message: boundSanitizedText(String(err), MAX_TASK_ERROR_MESSAGE_CHARS), name: 'Error' };
+		const out = { message: bound(String(err), MAX_TASK_ERROR_MESSAGE_CHARS), name: 'Error' };
+		if (truncated) out.truncated = true;
+		return out;
 	}
 	const rawName = err.name || 'Error';
 	const rawMessage = err.message || String(err);
+	/** @type {Record<string, any>} */
 	const out = {
-		name: typeof rawName === 'string' ? boundSanitizedText(rawName, MAX_TASK_ERROR_NAME_CHARS) : rawName,
-		message: typeof rawMessage === 'string' ? boundSanitizedText(rawMessage, MAX_TASK_ERROR_MESSAGE_CHARS) : rawMessage
+		name: typeof rawName === 'string' ? bound(rawName, MAX_TASK_ERROR_NAME_CHARS) : rawName,
+		message: typeof rawMessage === 'string' ? bound(rawMessage, MAX_TASK_ERROR_MESSAGE_CHARS) : rawMessage
 	};
 	const stack = err.stack;
 	if (stack) {
-		out.stack = typeof stack === 'string' ? boundSanitizedText(stack, MAX_TASK_ERROR_STACK_CHARS) : stack;
+		out.stack = typeof stack === 'string' ? bound(stack, MAX_TASK_ERROR_STACK_CHARS) : stack;
 	}
 	// cause is opt-in: handlers routinely attach config-bearing
 	// causes (connection errors carry DSNs/credentials) and the persisted
 	// row is re-served to dashboards via await()/list().
-	if (opts && opts.includeCause === true && depth < MAX_TASK_ERROR_CAUSE_DEPTH) {
+	if (opts && opts.includeCause === true) {
 		const cause = err.cause;
 		if (cause !== undefined) {
-			try {
-				if (cause instanceof Error) out.cause = serialiseError(cause, opts, depth + 1);
-				else if (typeof cause === 'string') out.cause = boundSanitizedText(cause, MAX_TASK_ERROR_MESSAGE_CHARS);
-				else out.cause = cause;
-			} catch { /* skip un-serialisable cause */ }
+			if (depth < MAX_TASK_ERROR_CAUSE_DEPTH) {
+				try {
+					if (cause instanceof Error) out.cause = serialiseError(cause, opts, depth + 1);
+					else if (typeof cause === 'string') out.cause = bound(cause, MAX_TASK_ERROR_MESSAGE_CHARS);
+					else out.cause = cause;
+				} catch { /* skip un-serialisable cause */ }
+			} else {
+				truncated = true;
+			}
 		}
 	}
 	const code = err.code;
 	if (code !== undefined) {
-		out.code = typeof code === 'string' ? boundSanitizedText(code, MAX_TASK_ERROR_NAME_CHARS) : code;
+		out.code = typeof code === 'string' ? bound(code, MAX_TASK_ERROR_NAME_CHARS) : code;
 	}
+	if (truncated) out.truncated = true;
 	return out;
 }
 

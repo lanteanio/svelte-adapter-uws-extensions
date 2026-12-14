@@ -1718,7 +1718,7 @@ export function createCrdtCluster(client, options = {}) {
 	function parseFenceToken(raw) {
 		const value = typeof raw === 'string' && /^[1-9]\d*$/.test(raw) ? Number(raw) : raw;
 		if (!Number.isSafeInteger(value) || value < 1) {
-			throw new RangeError('crdt: persist fence counter must be a positive safe integer');
+			throw operationError('CRDT_PERSIST_FENCE_INVALID', 'crdt: persist fence counter must be a positive safe integer', RangeError);
 		}
 		return value;
 	}
@@ -1837,10 +1837,10 @@ export function createCrdtCluster(client, options = {}) {
 	 */
 	async function withPersistLease(topic, fn) {
 		if (typeof topic !== 'string' || topic.length === 0) {
-			throw new TypeError('crdt: topic must be a non-empty string');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: topic must be a non-empty string', TypeError);
 		}
 		if (typeof fn !== 'function') {
-			throw new TypeError('crdt: withPersistLease callback must be a function');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: withPersistLease callback must be a function', TypeError);
 		}
 		const lease = await acquireFencedLease(topic);
 		if (!lease.acquired) {
@@ -1921,20 +1921,20 @@ export function createCrdtCluster(client, options = {}) {
 	 */
 	async function persistWithLease(topic, persist, hooks) {
 		if (typeof topic !== 'string' || topic.length === 0) {
-			throw new TypeError('crdt: topic must be a non-empty string');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: topic must be a non-empty string', TypeError);
 		}
 		if (!persist || typeof persist !== 'object' || typeof persist.store !== 'function') {
-			throw new TypeError('crdt: persistWithLease requires a persist object with a store function');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: persistWithLease requires a persist object with a store function', TypeError);
 		}
 		const opts = typeof hooks === 'function' ? { getState: hooks } : hooks;
 		if (!opts || typeof opts !== 'object' || typeof opts.getState !== 'function') {
-			throw new TypeError('crdt: persistWithLease requires a getState function');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: persistWithLease requires a getState function', TypeError);
 		}
 		if (opts.merge !== undefined && typeof opts.merge !== 'function') {
-			throw new TypeError('crdt: persistWithLease merge must be a function');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: persistWithLease merge must be a function', TypeError);
 		}
 		if (opts.alwaysLoad !== undefined && typeof opts.alwaysLoad !== 'boolean') {
-			throw new TypeError('crdt: persistWithLease alwaysLoad must be a boolean');
+			throw operationError('CRDT_INVALID_ARGUMENT', 'crdt: persistWithLease alwaysLoad must be a boolean', TypeError);
 		}
 		const outcome = await withPersistLease(topic, async ({ fresh, fence, signal }) => {
 			if (typeof persist.load === 'function' && (fresh || opts.alwaysLoad === true)) {

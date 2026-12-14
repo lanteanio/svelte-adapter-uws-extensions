@@ -40,7 +40,9 @@ describe('canonical Platform inventory', () => {
 		it(`${create.name} exposes live metrics and assertion references`, () => {
 			const platform = mockPlatform();
 			const wrapped = create(mockRedisClient()).wrap(platform);
-			expect(wrapped.metrics).toBe(null);
+			expect(wrapped.metrics).toBe(platform.metrics);
+			expect(typeof wrapped.metrics).toBe('object');
+			expect(wrapped.metrics).not.toBeNull();
 			expect(wrapped.assertions).toBe(platform.assertions);
 			platform.metrics = { opaque: true };
 			platform.assertions = new Map([['count', 2]]);
