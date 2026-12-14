@@ -33,6 +33,7 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { openSubscriber } from '../shared/redis-subscriber.js';
 import { operationError } from '../shared/errors.js';
+import { assertEnvelopeName, isFramableTopic } from '../shared/frame-topic.js';
 import { defineOptions, describeKind, option, timerCeiling, wholeExpiry } from '../shared/options.js';
 
 const VALID_ROLES = new Set(['member', 'admin', 'viewer']);
@@ -433,6 +434,23 @@ export function createGroup(client, name, options = {}) {
 	// join), so a removal that never answers cannot hold a rejoin.
 	/** @type {Map<any, Promise<void>>} */
 	const leavesInFlight = new Map();
+	// join() calls still running, by ws. Concurrent joins for the same socket
+	// wait on the active attempt, and leave() bumps leaveEpochs to cancel an
+	// in-flight join and wait for its rollback before returning.
+	/** @type {Map<any, Promise<void>>} */
+	const joinsInFlight = new Map();
+	const isWeakKey = (ws) => ws !== null && (typeof ws === 'object' || typeof ws === 'function');
+	/** @type {WeakMap<object, number>} */
+	const leaveEpochs = new WeakMap();
+	function getLeaveEpoch(ws) {
+		return isWeakKey(ws) ? (leaveEpochs.get(ws) ?? 0) : 0;
+	}
+	function bumpLeaveEpoch(ws) {
+		if (!isWeakKey(ws)) return 0;
+		const next = (leaveEpochs.get(ws) ?? 0) + 1;
+		leaveEpochs.set(ws, next);
+		return next;
+	}
 	// Roster fields whose leave-time HDEL could not be sent or failed, with the
 	// time each was queued. The heartbeat retries them. One older than
 	// memberTtl is dropped: nothing refreshes it, so the cleanup pass has
@@ -568,6 +586,10 @@ export function createGroup(client, name, options = {}) {
 	// Subscriber for cross-instance events
 	/** @type {import('ioredis').Redis | null} */
 	let subscriber = null;
+	/** @type {import('ioredis').Redis | null} */
+	let connectingSubscriber = null;
+	/** @type {Promise<void> | null} */
+	let subscriberPromise = null;
 	/** @type {import('#adapter').Platform | null} */
 	let subscribedPlatform = null;
 
@@ -695,8 +717,21 @@ export function createGroup(client, name, options = {}) {
 		if (destroyed) return;
 		if (parsed.event === EVENTS.ROLE_FILTERED) {
 			const { event, data, role } = parsed.data ?? {};
+			if (typeof event !== 'string' || !isFramableTopic(event) || typeof role !== 'string') return;
+			const targets = [];
 			for (const [ws, entry] of localMembers) {
-				if (entry.role === role) platform.send(ws, internalTopic, event, data);
+				if (entry.role === role) targets.push(ws);
+			}
+			for (let i = 0; i < targets.length; i++) {
+				if (destroyed || isClosed) break;
+				const ws = targets[i];
+				const current = localMembers.get(ws);
+				if (!current || current.role !== role) continue;
+				try {
+					platform.send(ws, internalTopic, event, data);
+				} catch {
+					// One failing or closed socket must not abort delivery to remaining local members.
+				}
 			}
 			return;
 		}
@@ -708,9 +743,19 @@ export function createGroup(client, name, options = {}) {
 	}
 
 	async function ensureSubscriber(platform) {
+		if (destroyed) return;
 		subscribedPlatform = platform;
 		if (subscriber) return;
-		const sub = openSubscriber(client, 'groups');
+		if (subscriberPromise) return subscriberPromise;
+		const release = guardBreaker(b);
+		let sub;
+		try {
+			sub = openSubscriber(client, 'groups');
+		} catch (err) {
+			admittedBreaker(b, release)?.failure(err);
+			throw err;
+		}
+		connectingSubscriber = sub;
 		sub.on('error', (err) => {
 			emitRegisteredFailure(EXTENSIONS_ERROR_IDS.GROUPS_SUBSCRIBER, { error: err, attributes: { group: name } });
 		});
@@ -726,8 +771,8 @@ export function createGroup(client, name, options = {}) {
 			if (!parsed || typeof parsed !== 'object' || typeof parsed.event !== 'string') return;
 			if (parsed.instanceId === instanceId) return;
 			if (destroyed) return;
-			const platform = subscribedPlatform;
-			if (!platform) return;
+			const activePlatform = subscribedPlatform;
+			if (!activePlatform) return;
 			if (parsed.event === EVENTS.CLOSE) {
 				// Fold into the verification already queued or running rather
 				// than adding another round trip to the chain. If it has not
@@ -744,16 +789,37 @@ export function createGroup(client, name, options = {}) {
 				closeArrivedDuringVerify = false;
 			}
 			eventChain = eventChain
-				.then(() => applyEvent(platform, parsed))
+				.then(() => applyEvent(activePlatform, parsed))
 				.catch(() => { /* one bad event must not break the chain */ });
 		});
-		try {
-			await sub.subscribe(eventChannel);
-		} catch (err) {
-			sub.quit().catch(() => sub.disconnect());
-			throw err;
-		}
-		subscriber = sub;
+		let settled = false;
+		let pending;
+		pending = (async () => {
+			try {
+				await sub.subscribe(eventChannel);
+				if (destroyed) {
+					sub.quit().catch(() => sub.disconnect());
+					release();
+					return;
+				}
+				subscriber = sub;
+				admittedBreaker(b, release)?.success();
+			} catch (err) {
+				sub.quit().catch(() => sub.disconnect());
+				if (destroyed) {
+					release();
+					return;
+				}
+				admittedBreaker(b, release)?.failure(err);
+				throw err;
+			} finally {
+				settled = true;
+				if (connectingSubscriber === sub) connectingSubscriber = null;
+				if (subscriberPromise === pending) subscriberPromise = null;
+			}
+		})();
+		if (!settled) subscriberPromise = pending;
+		return pending;
 	}
 
 	/**
@@ -853,6 +919,204 @@ export function createGroup(client, name, options = {}) {
 		if (onLeave) onLeave(ws, entry.role);
 	}
 
+	async function rollbackMemberBestEffort(memberId, waitBeats = false) {
+		let beatTimedOut = false;
+		if (waitBeats && beatsInFlight.size > 0) {
+			const remaining = beatIntervalMs - (monotonicNow() - Math.min(...beatsInFlight.values()));
+			if (remaining <= 0 || !(await settlesWithin(Promise.allSettled([...beatsInFlight.keys()]), remaining))) {
+				beatTimedOut = true;
+			}
+		}
+		let failed = false;
+		try { await redis.hdel(membersKey, memberId); } catch { failed = true; }
+		try { await redis.zrem(expKey, memberId); } catch { failed = true; }
+		if ((failed || beatTimedOut) && !destroyed) queueRemoval(memberId);
+	}
+
+	async function runJoin(ws, platform, role, enterLeaveEpoch) {
+		const cancelled = () => destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch;
+		if (cancelled()) return false;
+		if (localMembers.has(ws)) return true;
+
+		// As in the in-memory groups plugin, a full group refuses before
+		// onJoin runs, and onFull receives the role the caller asked for.
+		// Without onJoin the JOIN script's refusal has the same outcome, so
+		// only a capped group with onJoin pays for this: one HLEN per join.
+		// The hash also
+		// holds stale entries, so HLEN never undercounts the live members:
+		// below the cap it proves there is room. Only when the stored
+		// entries reach the cap does GROUP_COUNT_SCRIPT (a ZCOUNT on the
+		// expiry index that reads only the entries scored past the cutoff,
+		// falling back to a hash scan when the index cannot be trusted)
+		// decide. Joins only, never messages.
+		const requestedRole = role;
+		if (onJoin && Number.isFinite(maxMembers)) {
+			const stored = await withBreaker(b, () => redis.hlen(membersKey));
+			if (cancelled()) return false;
+			const live = Number(stored) < maxMembers
+				? Number(stored)
+				: await withBreaker(b, () => evalCached(redis, GROUP_COUNT_SCRIPT, 2, membersKey, expKey, memberTtlMs));
+			if (cancelled()) return false;
+			if (localMembers.has(ws)) return true;
+			if (Number(live) >= maxMembers) {
+				mRejected?.inc({ group: metricGroup });
+				if (onFull) onFull(ws, requestedRole);
+				return false;
+			}
+		}
+
+		if (onJoin) {
+			const decision = onJoin(ws, role);
+			if (decision === false) return false;
+			if (VALID_ROLES.has(decision)) {
+				role = decision;
+			} else if (typeof decision === 'string') {
+				throw new Error(`group: onJoin returned invalid role (${describeKind(decision)})`);
+			} else if (decision && typeof decision.then === 'function') {
+				void Promise.resolve(decision).catch((err) => {
+					emitRegisteredFailure(EXTENSIONS_ERROR_IDS.GROUPS_JOIN_HOOK, { error: err, attributes: { group: name } });
+				});
+				throw new Error('group: onJoin must be synchronous');
+			}
+			if (cancelled()) return false;
+			if (localMembers.has(ws)) return true;
+		}
+
+		await ensureSubscriber(platform);
+		if (cancelled()) return false;
+
+		const memberId = instanceId + ':' + (++memberCounter);
+		const memberData = JSON.stringify({ role, instanceId });
+
+		const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
+		const result = await withBreaker(b, () => evalCached(redis,
+			JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
+			effectiveMax, memberId, memberData, memberTtlMs
+		));
+		if (result[0] === -1) {
+			isClosed = true;
+			return false;
+		}
+		if (result[0] === 0) {
+			if (cancelled()) return false;
+			// The JOIN script's atomic check is the final word: a concurrent
+			// join can fill the group between the count above and this
+			// script. That race and the per-instance member cap below are
+			// the only cases where onJoin ran for a join that ends full.
+			mRejected?.inc({ group: metricGroup });
+			if (onFull) onFull(ws, requestedRole);
+			return false;
+		}
+		if (cancelled()) {
+			await rollbackMemberBestEffort(memberId);
+			return false;
+		}
+
+		// Stamp the key-level TTL at join time so a member that joins and
+		// then crashes before the first heartbeat still expires. Best-effort:
+		// the heartbeat re-applies it while the group stays open.
+		try {
+			const ttlPipe = redis.pipeline();
+			ttlPipe.pexpire(membersKey, keyExpiryMs);
+			ttlPipe.pexpire(expKey, keyExpiryMs);
+			if (hasInitialMeta) ttlPipe.pexpire(metaKey, keyExpiryMs);
+			await ttlPipe.exec();
+		} catch { /* best-effort; the heartbeat re-applies the TTL */ }
+		if (cancelled()) {
+			await rollbackMemberBestEffort(memberId);
+			return false;
+		}
+
+		// Per-instance cap on local member count. Roll back the Redis entry
+		// BEFORE invoking onFull so a throwing callback cannot orphan Redis.
+		if (!localMembers.has(ws) && localMembers.size >= MAX_GROUPS_LOCAL_MEMBERS) {
+			await rollbackMemberBestEffort(memberId);
+			mRejected?.inc({ group: metricGroup });
+			if (onFull) onFull(ws, requestedRole);
+			return false;
+		}
+
+		localMembers.set(ws, { role, memberId });
+
+		try {
+			if (!addWsSubscription(ws, internalTopic)) throw operationError('SUBSCRIBE_DENIED', 'group subscription refused');
+		} catch {
+			localMembers.delete(ws);
+			try {
+				await redis.hdel(membersKey, memberId);
+			} catch (rollbackErr) {
+				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
+			}
+			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
+			return false;
+		}
+
+		let freshAll, freshNow;
+		try {
+			[freshAll, freshNow] = await Promise.all([redis.hgetall(membersKey), evalCached(redis, READ_REDIS_NOW, 1, membersKey)]);
+		} catch (err) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+			try {
+				await redis.hdel(membersKey, memberId);
+			} catch (rollbackErr) {
+				throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
+			}
+			try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
+			throw err;
+		}
+		if (cancelled()) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+			await rollbackMemberBestEffort(memberId, true);
+			return false;
+		}
+
+		// Publish join event only after the snapshot succeeded.
+		// Roll back local and Redis membership if platform.publish throws or
+		// if a re-entrant close/destroy/leave landed during publish.
+		const joinPayload = { role, count: result[1] };
+		try {
+			platform.publish(internalTopic, EVENTS.JOIN, joinPayload, FRAME_OPTIONS);
+		} catch (err) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+			await rollbackMemberBestEffort(memberId, true);
+			throw err;
+		}
+		if (cancelled()) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+			await rollbackMemberBestEffort(memberId, true);
+			return false;
+		}
+		await publishEvent(EVENTS.JOIN, joinPayload).catch(() => {});
+		if (cancelled()) {
+			localMembers.delete(ws);
+			removeWsSubscription(ws, internalTopic);
+			await rollbackMemberBestEffort(memberId, true);
+			return false;
+		}
+
+		const membersList = [];
+		for (const [, v] of Object.entries(freshAll)) {
+			try {
+				const parsed = JSON.parse(v);
+				if (parsed.ts && (freshNow - parsed.ts) <= memberTtlMs) {
+					membersList.push({ role: parsed.role });
+				}
+			} catch { /* skip corrupted */ }
+		}
+		try {
+			platform.send(ws, internalTopic, EVENTS.MEMBERS, membersList);
+		} catch {
+			// ws closed after subscribe
+		}
+
+		mJoins?.inc({ group: metricGroup });
+		return true;
+	}
+
 	/** @type {RedisGroup} */
 	const group = {
 		get name() { return name; },
@@ -890,14 +1154,26 @@ export function createGroup(client, name, options = {}) {
 		},
 
 		async join(ws, platform, role = 'member') {
-			// A leave still running for this ws has already ended the local
-			// membership (that part is synchronous), so joining now creates a
-			// new one. Waiting for the rest keeps its leave event ahead of this
-			// join; the wait is bounded so a removal Redis never answers cannot
-			// hold the join.
-			const leaving = leavesInFlight.get(ws);
-			if (leaving) await settlesWithin(leaving, beatIntervalMs);
-			if (isClosed) return false;
+			// Capture the leave epoch on entry so a leave() arriving while this
+			// join waits behind an earlier join/leave cancels this join too.
+			const enterLeaveEpoch = getLeaveEpoch(ws);
+			let waitedLeave = null;
+			while (true) {
+				if (destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch) return false;
+				const inFlightJoin = joinsInFlight.get(ws);
+				if (inFlightJoin) {
+					await inFlightJoin;
+					continue;
+				}
+				const leaving = leavesInFlight.get(ws);
+				if (leaving && leaving !== waitedLeave) {
+					waitedLeave = leaving;
+					await settlesWithin(leaving, beatIntervalMs);
+					continue;
+				}
+				break;
+			}
+			if (destroyed || isClosed || getLeaveEpoch(ws) !== enterLeaveEpoch) return false;
 
 			// Idempotent
 			if (localMembers.has(ws)) return true;
@@ -906,153 +1182,27 @@ export function createGroup(client, name, options = {}) {
 				throw new Error(`redis group "${name}": invalid role "${role}"`);
 			}
 
-			// As in the in-memory groups plugin, a full group refuses before
-			// onJoin runs, and onFull receives the role the caller asked for.
-			// Without onJoin the JOIN script's refusal has the same outcome, so
-			// only a capped group with onJoin pays for this: one HLEN per join.
-			// The hash also
-			// holds stale entries, so HLEN never undercounts the live members:
-			// below the cap it proves there is room. Only when the stored
-			// entries reach the cap does GROUP_COUNT_SCRIPT (a ZCOUNT on the
-			// expiry index that reads only the entries scored past the cutoff,
-			// falling back to a hash scan when the index cannot be trusted)
-			// decide. Joins only, never messages.
-			const requestedRole = role;
-			if (onJoin && Number.isFinite(maxMembers)) {
-				const stored = await withBreaker(b, () => redis.hlen(membersKey));
-				const live = Number(stored) < maxMembers
-					? Number(stored)
-					: await withBreaker(b, () => evalCached(redis, GROUP_COUNT_SCRIPT, 2, membersKey, expKey, memberTtlMs));
-				if (isClosed) return false;
-				if (localMembers.has(ws)) return true;
-				if (Number(live) >= maxMembers) {
-					mRejected?.inc({ group: metricGroup });
-					if (onFull) onFull(ws, requestedRole);
-					return false;
-				}
-			}
-
-			if (onJoin) {
-				const decision = onJoin(ws, role);
-				if (decision === false) return false;
-				if (VALID_ROLES.has(decision)) {
-					role = decision;
-				} else if (typeof decision === 'string') {
-					throw new Error(`group: onJoin returned invalid role (${describeKind(decision)})`);
-				} else if (decision && typeof decision.then === 'function') {
-					void Promise.resolve(decision).catch((err) => {
-						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.GROUPS_JOIN_HOOK, { error: err, attributes: { group: name } });
-					});
-					throw new Error('group: onJoin must be synchronous');
-				}
-			}
-
-			const memberId = instanceId + ':' + (++memberCounter);
-			const memberData = JSON.stringify({ role, instanceId });
-
-			const effectiveMax = Number.isFinite(maxMembers) ? maxMembers : 999999999;
-			const result = await withBreaker(b, async () => {
-				await ensureSubscriber(platform);
-				return evalCached(redis,
-					JOIN_SCRIPT, 3, membersKey, closedKey, expKey,
-					effectiveMax, memberId, memberData, memberTtlMs
-				);
-			});
-			if (result[0] === -1) {
-				isClosed = true;
-				return false;
-			}
-			if (result[0] === 0) {
-				// The JOIN script's atomic check is the final word: a concurrent
-				// join can fill the group between the count above and this
-				// script. That race and the per-instance member cap below are
-				// the only cases where onJoin ran for a join that ends full.
-				mRejected?.inc({ group: metricGroup });
-				if (onFull) onFull(ws, requestedRole);
-				return false;
-			}
-
-			// Stamp the key-level TTL at join time so a member that joins and
-			// then crashes before the first heartbeat still expires. Best-effort:
-			// the heartbeat re-applies it while the group stays open.
+			// Register the barrier BEFORE invoking runJoin so a synchronous
+			// re-entrant join() or leave() inside onJoin sees this op in flight.
+			/** @type {() => void} */
+			let settleOp;
+			const op = new Promise((resolve) => { settleOp = resolve; });
+			joinsInFlight.set(ws, op);
 			try {
-				const ttlPipe = redis.pipeline();
-				ttlPipe.pexpire(membersKey, keyExpiryMs);
-				ttlPipe.pexpire(expKey, keyExpiryMs);
-				if (hasInitialMeta) ttlPipe.pexpire(metaKey, keyExpiryMs);
-				await ttlPipe.exec();
-			} catch { /* best-effort; the heartbeat re-applies the TTL */ }
-
-			// Per-instance cap on local member count. Treat saturation
-			// the same as a "group full" rejection - the caller already
-			// has graceful handling for that path. onJoin has already run
-			// here, which is the second case of onJoin for a join that ends
-			// full.
-			if (!localMembers.has(ws) && localMembers.size >= MAX_GROUPS_LOCAL_MEMBERS) {
-				mRejected?.inc({ group: metricGroup });
-				if (onFull) onFull(ws, requestedRole);
-				try { await redis.hdel(membersKey, memberId); } catch { /* ignore */ }
-				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
-				return false;
+				return await runJoin(ws, platform, role, enterLeaveEpoch);
+			} finally {
+				if (joinsInFlight.get(ws) === op) joinsInFlight.delete(ws);
+				settleOp();
 			}
-
-			localMembers.set(ws, { role, memberId });
-
-			try {
-				if (!addWsSubscription(ws, internalTopic)) throw operationError('SUBSCRIBE_DENIED', 'group subscription refused');
-			} catch {
-				localMembers.delete(ws);
-				try {
-					await redis.hdel(membersKey, memberId);
-				} catch (rollbackErr) {
-					throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
-				}
-				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
-				return false;
-			}
-
-			let freshAll, freshNow;
-			try {
-				[freshAll, freshNow] = await Promise.all([redis.hgetall(membersKey), evalCached(redis, READ_REDIS_NOW, 1, membersKey)]);
-			} catch (err) {
-				localMembers.delete(ws);
-				removeWsSubscription(ws, internalTopic);
-				try {
-					await redis.hdel(membersKey, memberId);
-				} catch (rollbackErr) {
-					throw new Error('redis group "' + name + '": join rollback failed, orphaned member in Redis: ' + rollbackErr.message);
-				}
-				try { await redis.zrem(expKey, memberId); } catch { /* ignore */ }
-				throw err;
-			}
-
-			// Publish join event only after the snapshot succeeded.
-			// This prevents orphaned join events when the snapshot step
-			// fails, eliminating the need for compensating leave events.
-			const joinPayload = { role, count: result[1] };
-			platform.publish(internalTopic, EVENTS.JOIN, joinPayload, FRAME_OPTIONS);
-			await publishEvent(EVENTS.JOIN, joinPayload).catch(() => {});
-
-			const membersList = [];
-			for (const [, v] of Object.entries(freshAll)) {
-				try {
-					const parsed = JSON.parse(v);
-					if (parsed.ts && (freshNow - parsed.ts) <= memberTtlMs) {
-						membersList.push({ role: parsed.role });
-					}
-				} catch { /* skip corrupted */ }
-			}
-			try {
-				platform.send(ws, internalTopic, EVENTS.MEMBERS, membersList);
-			} catch {
-				// ws closed after subscribe
-			}
-
-			mJoins?.inc({ group: metricGroup });
-			return true;
 		},
 
 		async leave(ws, platform) {
+			// Invalidate any in-flight or waiting join for this socket and wait
+			// for it to settle or roll back before reading localMembers.
+			bumpLeaveEpoch(ws);
+			while (joinsInFlight.has(ws)) {
+				await joinsInFlight.get(ws);
+			}
 			const inFlight = leavesInFlight.get(ws);
 			if (inFlight) return inFlight;
 			const entry = localMembers.get(ws);
@@ -1067,32 +1217,64 @@ export function createGroup(client, name, options = {}) {
 		},
 
 		async publish(platform, event, data, role) {
-			if (isClosed) return;
-			// Encode the envelope that will ACTUALLY be published, before the
-			// local fan-out below. Checking a differently-shaped envelope
-			// would let the role-filtered wrapper (which is ~50 bytes larger)
-			// pass the check and then be dropped by every peer, delivering
-			// locally and nowhere else with the caller told nothing.
-			const raw = role == null
-				? encodeEvent(event, data)
-				: encodeEvent(EVENTS.ROLE_FILTERED, { event, data, role });
-			mPublishes?.inc({ group: metricGroup });
+			if (isClosed || destroyed) return;
+			if (role != null) {
+				if (!platform || typeof platform.send !== 'function') {
+					throw new TypeError('group: platform.send must be a function');
+				}
+				assertEnvelopeName(internalTopic);
+				assertEnvelopeName(event);
+				let payload = data;
+				if (data !== undefined) {
+					const serializedData = JSON.stringify(data);
+					if (serializedData === undefined) {
+						throw new TypeError('group: data is not JSON-serializable');
+					}
+					if (Buffer.byteLength(serializedData) > maxEnvelopeBytes) {
+						throw new Error(
+							`groups: "${EVENTS.ROLE_FILTERED}" envelope exceeds maxEnvelopeBytes (${maxEnvelopeBytes} bytes); ` +
+							'every peer instance would drop it on receipt'
+						);
+					}
+					if (data !== null && typeof data === 'object') {
+						payload = JSON.parse(serializedData);
+					}
+				}
+				const raw = encodeEvent(EVENTS.ROLE_FILTERED, { event, data: payload, role });
+				mPublishes?.inc({ group: metricGroup });
 
-			if (role == null) {
-				// Broadcast to all via topic
-				platform.publish(internalTopic, event, data, FRAME_OPTIONS);
-				await publishRaw(raw).catch(() => {});
+				// Role-filtered: snapshot matching targets, then isolate per-socket
+				// send failures so one broken socket never aborts delivery to other
+				// local members or skips the remote bus publish.
+				const targets = [];
+				for (const [ws, entry] of localMembers) {
+					if (entry.role === role) targets.push(ws);
+				}
+				for (let i = 0; i < targets.length; i++) {
+					if (isClosed || destroyed) break;
+					const ws = targets[i];
+					const current = localMembers.get(ws);
+					if (!current || current.role !== role) continue;
+					try {
+						platform.send(ws, internalTopic, event, payload);
+					} catch {
+						// One failing or closed socket must not abort delivery to remaining members.
+					}
+				}
+				// For remote instances, publish with role filter info unless closed/destroyed mid-send.
+				if (!isClosed && !destroyed) {
+					await publishRaw(raw).catch(() => {});
+				}
 				return;
 			}
 
-			// Role-filtered: send individually to local members with that role
-			for (const [ws, entry] of localMembers) {
-				if (entry.role === role) {
-					platform.send(ws, internalTopic, event, data);
-				}
-			}
-			// For remote instances, publish with role filter info
-			// Remote subscriber handler will filter by role locally
+			// Encode the envelope that will ACTUALLY be published, before the
+			// local fan-out below.
+			const raw = encodeEvent(event, data);
+			mPublishes?.inc({ group: metricGroup });
+
+			// Broadcast to all via topic
+			platform.publish(internalTopic, event, data, FRAME_OPTIONS);
 			await publishRaw(raw).catch(() => {});
 		},
 
@@ -1154,9 +1336,15 @@ export function createGroup(client, name, options = {}) {
 			// chain - or one behind the authoritative flag read - sees it and
 			// declines to publish or fire onClose against a dead group.
 			destroyed = true;
+			subscriberPromise = null;
 			closeVerifyPending = false;
 			pendingCloseData = null;
 			clearIntervalTimer(heartbeatTimer);
+			if (connectingSubscriber) {
+				const sub = connectingSubscriber;
+				connectingSubscriber = null;
+				sub.quit().catch(() => sub.disconnect());
+			}
 			if (subscriber) {
 				const sub = subscriber;
 				subscriber = null;
