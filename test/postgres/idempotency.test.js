@@ -35,6 +35,26 @@ describe('postgres idempotency', () => {
 			expect(() => createIdempotencyStore(client, { acquireTtl: -1, cleanupInterval: 0 })).toThrow('positive integer');
 		});
 
+		it('rejects ttlSeconds, acquireTtl, and per-call ttlSec above the Postgres-safe MAX_TTL_SECONDS cap before hitting Postgres', async () => {
+			const MAX_TTL_SECONDS = 315_360_000;
+			const maxTtlStore = createIdempotencyStore(client, { ttlSeconds: MAX_TTL_SECONDS, autoMigrate: false, cleanupInterval: 0 });
+			const maxAcquireStore = createIdempotencyStore(client, { acquireTtl: MAX_TTL_SECONDS, autoMigrate: false, cleanupInterval: 0 });
+			maxTtlStore.destroy();
+			maxAcquireStore.destroy();
+
+			for (const bad of [MAX_TTL_SECONDS + 1, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
+				expect(() => createIdempotencyStore(client, { ttlSeconds: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
+				expect(() => createIdempotencyStore(client, { acquireTtl: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
+			}
+
+			await store.ready();
+			const querySpy = vi.spyOn(client, 'query');
+			await expect(store.acquire('too-long', MAX_TTL_SECONDS + 1)).rejects.toThrow(`at most ${MAX_TTL_SECONDS}`);
+			await expect(store.acquire('way-too-long', Number.MAX_SAFE_INTEGER)).rejects.toThrow(`at most ${MAX_TTL_SECONDS}`);
+			expect(querySpy).not.toHaveBeenCalled();
+			expect(client._getIdemRows().size).toBe(0);
+		});
+
 		it('throws on invalid table name', () => {
 			expect(() => createIdempotencyStore(client, { table: 'drop table;--', cleanupInterval: 0 })).toThrow('invalid table name');
 			expect(() => createIdempotencyStore(client, { table: '123bad', cleanupInterval: 0 })).toThrow('invalid table name');
@@ -339,6 +359,56 @@ describe('postgres idempotency', () => {
 			const c = await store.acquire('order:102');
 			await expect(c.abort()).resolves.toBeUndefined();
 			expect((await store.acquire('order:102')).acquired).toBe(true);
+		});
+
+		it('abort() after commit() is a no-op and leaves the committed result intact', async () => {
+			const slot = await store.acquire('order:post-commit-abort');
+			await slot.commit({ charged: true });
+
+			await expect(slot.abort()).resolves.toBeUndefined();
+
+			// Committed row must remain cached rather than re-arming retries.
+			const retry = await store.acquire('order:post-commit-abort');
+			expect(retry.acquired).toBe(false);
+			expect(retry.pending).toBeUndefined();
+			expect(retry.result).toEqual({ charged: true });
+		});
+
+		it('double commit() throws IdempotencyLeaseLostError and does not overwrite the committed result', async () => {
+			const slot = await store.acquire('order:double-commit');
+			await slot.commit({ version: 1 });
+
+			await expect(slot.commit({ version: 2 })).rejects.toMatchObject({
+				name: 'IdempotencyLeaseLostError',
+				code: 'IDEMPOTENCY_LEASE_LOST'
+			});
+
+			const cached = await store.acquire('order:double-commit');
+			expect(cached.acquired).toBe(false);
+			expect(cached.result).toEqual({ version: 1 });
+		});
+
+		it('discard (ttlSec = 0) only deletes pending rows and never deletes a committed row', async () => {
+			const slot = await store.acquire('order:discard-once', 0);
+			await expect(slot.commit({ ignored: true })).resolves.toBeUndefined();
+			// Repeat discard after row is gone throws lease-lost.
+			await expect(slot.commit({ ignored: true })).rejects.toMatchObject({
+				name: 'IdempotencyLeaseLostError',
+				code: 'IDEMPOTENCY_LEASE_LOST'
+			});
+
+			// Even if the row with matching owner_token is already committed,
+			// discard must not delete it and must reject with IdempotencyLeaseLostError.
+			const committedSlot = await store.acquire('order:discard-committed', 0);
+			const row = client._getIdemRows().get('order:discard-committed');
+			row.status = 'committed';
+			row.result = { durable: true };
+
+			await expect(committedSlot.commit({ ignored: true })).rejects.toMatchObject({
+				name: 'IdempotencyLeaseLostError',
+				code: 'IDEMPOTENCY_LEASE_LOST'
+			});
+			expect((await store.acquire('order:discard-committed')).result).toEqual({ durable: true });
 		});
 	});
 

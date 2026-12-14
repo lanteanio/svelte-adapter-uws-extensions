@@ -346,7 +346,7 @@ export function mockPgClient(options = {}) {
 				id: values[1], name: values[7], input: JSON.parse(values[2]), pending_input_bytes: Buffer.byteLength(values[2]), idempotency_key: values[8],
 				request_id: values[9] ?? null, traceparent: values[10] ?? null, tracestate: values[11] ?? null,
 				user_id: values[5] ?? null, identity_version: values[3] ?? null, tenant_id: values[4] ?? null,
-				status: 'pending', result: null, error: null, fence: randomUuid(), fence_expires_at: ts, attempts: 0,
+				status: 'pending', result: null, error: null, fence: randomUuid(), fence_expires_at: ts, attempts: 0, fence_seq: 0,
 				created_at: ts, updated_at: ts, _ins: taskInsSeq++
 			});
 			return { rows: [{ id: receipt.id, expires: String(receipt.dedup_expires_at) }], rowCount: 1 };
@@ -542,7 +542,7 @@ export function mockPgClient(options = {}) {
 			const ttlSec = Number(values[2]);
 			const ownerToken = values[3];
 			const row = idemRows.get(key);
-			if (row && row.owner_token === ownerToken) {
+			if (row && row.owner_token === ownerToken && (!sql.includes("AND status = 'pending'") || row.status === 'pending')) {
 				row.status = 'committed';
 				row.result = result;
 				row.expires_at = idemNow() + ttlSec * 1000;
@@ -575,7 +575,7 @@ export function mockPgClient(options = {}) {
 			const key = values[0];
 			const ownerToken = values[1];
 			const row = idemRows.get(key);
-			if (row && row.owner_token === ownerToken) {
+			if (row && row.owner_token === ownerToken && (!sql.includes("AND status = 'pending'") || row.status === 'pending')) {
 				idemRows.delete(key);
 				return { rows: [], rowCount: 1 };
 			}
@@ -664,6 +664,7 @@ export function mockPgClient(options = {}) {
 				fence: values[5],
 				fence_expires_at: ts + fenceTtlSec * 1000,
 				attempts: 1,
+				fence_seq: 1,
 				created_at: ts,
 				updated_at: ts,
 				_ins: taskInsSeq++
@@ -702,6 +703,7 @@ export function mockPgClient(options = {}) {
 				fence: randomUuid(),
 				fence_expires_at: ts,
 				attempts: 0,
+				fence_seq: 0,
 				created_at: ts,
 				updated_at: ts,
 				_ins: taskInsSeq++
@@ -794,6 +796,7 @@ export function mockPgClient(options = {}) {
 				row.fence = nextFence;
 				row.fence_expires_at = now() + ttlSec * 1000;
 				row.attempts = attempts;
+				row.fence_seq = (row.fence_seq ?? 0) + 1;
 				row.updated_at = now();
 				return { rows: [], rowCount: 1 };
 			}
@@ -892,6 +895,7 @@ export function mockPgClient(options = {}) {
 				row.fence = randomUuid();
 				row.fence_expires_at = ts + ttlSec * 1000;
 				row.attempts += 1;
+				row.fence_seq = (row.fence_seq ?? 0) + 1;
 				row.updated_at = ts;
 				out.push({
 					id: row.id,
@@ -902,7 +906,8 @@ export function mockPgClient(options = {}) {
 					traceparent: row.traceparent ?? null,
 					tracestate: row.tracestate ?? null,
 					fence: row.fence,
-					attempts: row.attempts
+					attempts: row.attempts,
+					fence_seq: row.fence_seq
 				});
 			}
 			// Autocommit: the shared client releases the row locks at the end of
@@ -981,6 +986,7 @@ export function mockPgClient(options = {}) {
 				row.fence = randomUuid();
 				row.fence_expires_at = ts + ttlSec * 1000;
 				row.attempts += 1;
+				row.fence_seq = (row.fence_seq ?? 0) + 1;
 				row.updated_at = ts;
 				out.push({
 					id: row.id,
@@ -991,7 +997,8 @@ export function mockPgClient(options = {}) {
 					traceparent: row.traceparent ?? null,
 					tracestate: row.tracestate ?? null,
 					fence: row.fence,
-					attempts: row.attempts
+					attempts: row.attempts,
+					fence_seq: row.fence_seq
 				});
 			}
 			if (!txState || !txState.inTx) releaseRowLocks(connId);

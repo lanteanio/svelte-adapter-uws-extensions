@@ -720,13 +720,14 @@ export function createTaskRunner(client, options = {}) {
 		}
 	}
 
-	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, retryScope) {
+	async function runRegisteredTask(name, input, idempotencyKey, taskId, startingAttempt, startingFence, requestId, traceContext, tracePlatform, awaitCanonical = false, initialEncodedInput, workerPermit, claim, stamp = UNSTAMPED, retryScope, startingFenceSeq) {
 		try {
 			const reg = handlers.get(name);
 			if (!reg) throw new UnknownTaskError(name);
 
 			let attempt = startingAttempt;
 			let fence = startingFence;
+			let fenceSeq = startingFenceSeq;
 			let lastError;
 
 			while (true) {
@@ -736,57 +737,53 @@ export function createTaskRunner(client, options = {}) {
 				let rearmLost = false;
 				let priorRun;
 				const leaseStarted = attempt === startingAttempt && claim ? claim.started : monotonicNow();
-				const acquireAttempt = async () => {
-					if (fence === null || fence === undefined) {
-						// Entry path from run(): row does not exist yet.
-						fence = randomUuid();
-						priorRun = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
-							traceContext = currentTraceContext;
-							return sql.insertAttempt(
-								taskId,
-								name,
-								initialEncodedInput,
-								idempotencyKey,
-								fence,
-								requestId,
-								stamp,
-								traceContext,
-								retryScope
-							);
-						});
-						if (priorRun) return;
-						firedTransitionThisIter = 'insert';
-					} else if (attempt > startingAttempt) {
-						// Retry within the loop: rotate the fence and rearm the existing
-						// row, but ONLY if we still hold it. A worker whose fence was
-						// taken over mid-handler must not re-steal the row back from its
-						// successor - the fence-guarded rearm matches zero rows and we
-						// stop rather than re-acquire.
-						const priorFence = fence;
-						const nextFence = randomUuid();
-						const rearmed = await sql.rearmAttempt(taskId, priorFence, nextFence, attempt);
-						if (!rearmed) {
-							rearmLost = true;
-							return;
-						}
-						fence = nextFence;
-						firedTransitionThisIter = 'rearm';
-					}
-					// else: dispatch/recovery first iteration uses the fence assigned by the
-					// claim CTE; no row mutation needed (the dispatch/recovery sweep
-					// already fired the state-change event).
-					if (fenceProvider) {
-						await fenceProvider.acquire(taskId, fence, fenceTtl);
-					}
-				};
 				const returnStatus = attempt === startingAttempt ? claim?.status : 'running';
-				try {
-					await withBreaker(b, acquireAttempt);
-				} catch (error) {
-					// The initial claim already committed. A retry owns a new
-					// attempt only once its fenced rearm has succeeded.
-					if (!claim || !destroyed || (attempt > startingAttempt && !firedTransitionThisIter)) throw error;
+
+				if (fence === null || fence === undefined || attempt > startingAttempt) {
+					const acquirePostgres = async () => {
+						if (fence === null || fence === undefined) {
+							// Entry path from run(): row does not exist yet.
+							fence = randomUuid();
+							priorRun = await runTraceOperation(tracePlatform, 'postgres.tasks.enqueue', 'producer', traceContext, POSTGRES_TRACE_ATTRIBUTES, (currentTraceContext) => {
+								traceContext = currentTraceContext;
+								return sql.insertAttempt(
+									taskId,
+									name,
+									initialEncodedInput,
+									idempotencyKey,
+									fence,
+									requestId,
+									stamp,
+									traceContext,
+									retryScope
+								);
+							});
+							if (priorRun) return;
+							fenceSeq = 1;
+							firedTransitionThisIter = 'insert';
+						} else {
+							// Retry within the loop: rotate the fence and rearm the existing
+							// row, but ONLY if we still hold it. A worker whose fence was
+							// taken over mid-handler must not re-steal the row back from its
+							// successor - the fence-guarded rearm matches zero rows and we
+							// stop rather than re-acquire.
+							const priorFence = fence;
+							const nextFence = randomUuid();
+							const rearmed = await sql.rearmAttempt(taskId, priorFence, nextFence, attempt);
+							if (!rearmed) {
+								rearmLost = true;
+								return;
+							}
+							fence = nextFence;
+							if (fenceSeq !== undefined) fenceSeq += 1;
+							firedTransitionThisIter = 'rearm';
+						}
+					};
+					await withBreaker(b, acquirePostgres);
 				}
+				// else: dispatch/recovery first iteration uses the fence assigned by the
+				// claim CTE; no Postgres row mutation needed (the dispatch/recovery sweep
+				// already fired the state-change event).
 
 				if (priorRun) return priorRun.result;
 				if (rearmLost) {
@@ -803,6 +800,47 @@ export function createTaskRunner(client, options = {}) {
 					fireStateChange({ taskId, name, oldStatus: null, newStatus: 'running', attempt, requestId: requestId ?? null, traceContext });
 				} else if (firedTransitionThisIter === 'rearm') {
 					fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'running', attempt, requestId: requestId ?? null, traceContext });
+				}
+
+				if (claim && destroyed) return await retireAttempt(taskId, fence, returnStatus);
+
+				// External fence acquisition runs outside the Postgres circuit breaker
+				// so an external fence outage never trips the Postgres breaker or
+				// strands an already-inserted or claimed task row.
+				if (fenceProvider) {
+					let acquired;
+					try {
+						acquired = fenceSeq !== undefined
+							? await fenceProvider.acquire(taskId, fence, fenceTtl, fenceSeq)
+							: await fenceProvider.acquire(taskId, fence, fenceTtl);
+					} catch (error) {
+						if (claim && destroyed) return await retireAttempt(taskId, fence, returnStatus);
+						if (claim) {
+							await retireAttempt(taskId, fence, returnStatus);
+							throw error;
+						}
+						const encodedError = encodeTaskError(error, serializeErrorCause, maxPayloadBytes);
+						let failed = false;
+						try {
+							failed = await sql.failRow(taskId, fence, error, encodedError);
+						} catch {
+							// Best-effort cleanup: never mask the external fence error.
+						}
+						if (failed) {
+							if (onStateChange) fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'failed', attempt, requestId: requestId ?? null, traceContext, error: eventError(encodedError) });
+							mRunFail?.inc(taskLabels(name));
+						}
+						throw error;
+					}
+					if (acquired === false) {
+						// Stale generation rejected by the external fence store: a newer
+						// worker already owns this task. Skip handler execution and read
+						// the canonical outcome from Postgres.
+						if (clientClosing || (claim && destroyed)) return;
+						const canonical = await readCanonicalTerminal(taskId, name, awaitCanonical);
+						if (canonical) return canonical.result;
+						return result;
+					}
 				}
 
 				// A stalled acquire can outlive the local lease. The conditional
@@ -1003,7 +1041,8 @@ export function createTaskRunner(client, options = {}) {
 				runRegisteredTask(
 					row.name, row.input, row.idempotency_key, row.id, row.attempts, row.fence,
 					row.request_id, carriedTraceContext(row), defaultTracePlatform, false, undefined,
-					reserved.get(row.name)?.pop(), claim
+					reserved.get(row.name)?.pop(), claim, UNSTAMPED, undefined,
+					row.fence_seq != null ? Number(row.fence_seq) : undefined
 				).catch(() => {
 					// Handler errors are recorded on the row.
 				});
@@ -1589,7 +1628,7 @@ export function createTaskRunner(client, options = {}) {
 			// Worker queues retain the bounded JSON snapshot that was persisted,
 			// not a caller-owned object that may grow or change while waiting.
 			const workerInput = pool ? JSON.parse(encodedInput) : input;
-			return runRegisteredTask(name, workerInput, idempotencyKey, taskId, 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp, retryScope);
+			return runRegisteredTask(name, workerInput, idempotencyKey, taskId, 1, null, requestId, traceContext, tracePlatform, true, encodedInput, permit, undefined, stamp, retryScope, 1);
 		} catch (error) { permit?.release(); throw error; }
 	}
 }

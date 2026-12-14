@@ -202,8 +202,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	 * storage breaker, misclassifying caller input as a transient DB failure.
 	 */
 	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, retryScope) {
-		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'user_id'];
-		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '$8'];
+		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'fence_seq', 'user_id'];
+		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '1', '$8'];
 		const values = [taskId, name, encodedInput, idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
 		if (traceContext != null) {
 			columns.push('traceparent', 'tracestate');
@@ -276,6 +276,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			          SET fence = $3,
 			              fence_expires_at = now() + ($4 || ' seconds')::interval,
 			              attempts = $5,
+			              fence_seq = fence_seq + 1,
 			              updated_at = now()
 			        WHERE svti_tasks_id = $1 AND fence = $2 AND status = 'running'`,
 			values: [taskId, priorFence, nextFence, fenceTtl, attempt]
@@ -751,11 +752,12 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			              fence = gen_random_uuid(),
 			              fence_expires_at = now() + ($2 || ' seconds')::interval,
 			              attempts = t.attempts + 1,
+			              fence_seq = t.fence_seq + 1,
 			              updated_at = now()
 			         FROM claimed
 			        WHERE t.svti_tasks_id = claimed.svti_tasks_id AND t.status = 'pending'
 			    RETURNING t.svti_tasks_id AS id, t.name, t.input, t.svti_idempotency_key AS idempotency_key,
-			              t.request_id, t.traceparent, t.tracestate, t.fence, t.attempts`,
+			              t.request_id, t.traceparent, t.tracestate, t.fence, t.attempts, t.fence_seq`,
 			values: [limit, fenceTtl, names, tenants, limit - chosen.length + 1, ords, legacyOrd, untenantedOrd]
 		});
 		return res.rows;
@@ -776,11 +778,12 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			          SET fence = gen_random_uuid(),
 			              fence_expires_at = now() + ($2 || ' seconds')::interval,
 			              attempts = t.attempts + 1,
+			              fence_seq = t.fence_seq + 1,
 			              updated_at = now()
 			         FROM claimed
 			        WHERE t.svti_tasks_id = claimed.svti_tasks_id
 			    RETURNING t.svti_tasks_id AS id, t.name, t.input, t.svti_idempotency_key AS idempotency_key,
-			              t.request_id, t.traceparent, t.tracestate, t.fence, t.attempts`,
+			              t.request_id, t.traceparent, t.tracestate, t.fence, t.attempts, t.fence_seq`,
 			values: [limit, fenceTtl, registeredNames]
 		});
 		return res.rows;

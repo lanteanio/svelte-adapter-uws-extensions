@@ -90,7 +90,8 @@
 				"version 5: svti_tasks_receipts(scope TEXT PRIMARY KEY, svti_tasks_id UUID, input TEXT, identity_version INTEGER, tenant_id TEXT, user_id TEXT, created_at BIGINT, dedup_expires_at BIGINT), CHECK (identity_version IS NULL AND tenant_id IS NULL) OR (identity_version IS NOT NULL AND identity_version = 1), CHECK dedup_expires_at > created_at, idx_svti_tasks_rcpt_expiry(dedup_expires_at), idx_svti_tasks_rcpt_owner(identity_version, tenant_id, user_id)",
 				"version 6: nullable pending_input_bytes BIGINT, a partial created_at index for pending rows, and svti_tasks_pending(scope TEXT PRIMARY KEY, records BIGINT, input_bytes BIGINT) maintained by statement triggers",
 				"version 7: pending claim debits use transaction-specific rows and the deferred svti_tasks_pending_release trigger on svti_tasks_pending",
-				"version 8 adds the pooled sampler lease"
+				"version 8 adds the pooled sampler lease",
+				"version 9: fence_seq BIGINT NOT NULL DEFAULT 0 with CHECK fence_seq >= 0 for monotonic fence generation ordering"
 			],
 			"rollbackLimit": "Retain nullable columns; old terminal rows and column-only readers are rehearsed. Drain handlers and preserve fence/receipt data. An earlier release fails automatic migration against the version 4 ledger; one with autoMigrate false keeps running, but writes rows without an identity stamp, claims without tenant fairness and erases by raw user id across tenants, so stop earlier runners before enabling forgetIdentity. An earlier release fails automatic migration against the version 5 ledger and neither reads nor erases enqueue receipts, so its purgeUser leaves them in place; keep the receipts table through a rollback so receipts already returned stay recoverable until they expire. Stop earlier enqueue producers before activating finite admission. Restore the task table, receipts, capacity counters, triggers and ledger together."
 		},
@@ -114,7 +115,8 @@
 				"version 5: nullable capture_key, capture_identity and capture_hash TEXT, all three present or absent together, a unique capture_hash index over keyed rows; nullable data_bytes BIGINT, the UTF-8 length of the data JSON text written with each new row",
 				"version 6: stable cursor identity in svti_dead_letter_pages and ordered indexes on (failed_at, id) and (topic, failed_at, id)",
 				"version 7: nullable traceparent and tracestate TEXT columns for replay trace parenting",
-				"version 8 adds the pooled sampler lease"
+				"version 8 adds the pooled sampler lease",
+				"version 9: fence_seq BIGINT NOT NULL DEFAULT 0 with CHECK fence_seq >= 0 for monotonic fence generation ordering"
 			],
 			"rollbackLimit": "Old writers do not fence racing captures and store their rows in the '' scope. Grant the runtime role its privileges on svti_dead_letter_scopes in the same step as version 4, or every write fails. Stop old writers and drain deliveries before downgrade; preserve captures, tombstones and scope counts together."
 		},
@@ -209,7 +211,8 @@
 			5,
 			6,
 			7,
-			8
+			8,
+			9
 		],
 		"version3Stores": [
 			"postgres/replay",
@@ -246,6 +249,9 @@
 		"version8Stores": [
 			"postgres/tasks",
 			"postgres/dead-letter"
+		],
+		"version9Stores": [
+			"postgres/tasks"
 		]
 	}
 }

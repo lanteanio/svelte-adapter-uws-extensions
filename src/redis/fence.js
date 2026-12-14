@@ -22,7 +22,54 @@ import { evalCached } from '../shared/eval-cached.js';
 import { defineOptions, option } from '../shared/options.js';
 
 /**
+ * Lua: set the fence key with TTL only if the caller's generation is strictly
+ * newer than any stored generation (or idempotently matches the same
+ * generation and fence value). Legacy plain-string values without a generation
+ * tag are treated as untagged and overwritten cleanly during rolling upgrades.
+ *
+ * KEYS[1] = fence key
+ * ARGV[1] = fence value
+ * ARGV[2] = TTL in seconds
+ * ARGV[3] = generation (positive integer string)
+ *
+ * Returns 1 if acquired, 0 if rejected by a newer or conflicting generation.
+ */
+const ACQUIRE_SCRIPT = `
+local prefix = '__fence_v1__:'
+local v = redis.call('GET', KEYS[1])
+local encoded = prefix .. ARGV[3] .. ':' .. ARGV[1]
+if not v then
+  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
+  return 1
+end
+local curGen = nil
+local curFence = v
+if string.sub(v, 1, #prefix) == prefix then
+  local rest = string.sub(v, #prefix + 1)
+  local sep = string.find(rest, ':', 1, true)
+  if sep then
+    local g = tonumber(string.sub(rest, 1, sep - 1))
+    if g and g >= 1 and g == math.floor(g) then
+      curGen = g
+      curFence = string.sub(rest, sep + 1)
+    end
+  end
+end
+if curGen == nil then
+  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
+  return 1
+end
+local newGen = tonumber(ARGV[3])
+if newGen > curGen or (newGen == curGen and curFence == ARGV[1]) then
+  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
+  return 1
+end
+return 0
+`;
+
+/**
  * Lua: refresh the fence's TTL only if our value still owns the key.
+ * Dual-reads both generation-tagged and legacy plain-string values.
  *
  * KEYS[1] = fence key
  * ARGV[1] = expected fence value
@@ -32,8 +79,21 @@ import { defineOptions, option } from '../shared/options.js';
  * holds a different fence).
  */
 const HEARTBEAT_SCRIPT = `
+local prefix = '__fence_v1__:'
 local v = redis.call('GET', KEYS[1])
-if v == ARGV[1] then
+if not v then return 0 end
+local curFence = v
+if string.sub(v, 1, #prefix) == prefix then
+  local rest = string.sub(v, #prefix + 1)
+  local sep = string.find(rest, ':', 1, true)
+  if sep then
+    local g = tonumber(string.sub(rest, 1, sep - 1))
+    if g and g >= 1 and g == math.floor(g) then
+      curFence = string.sub(rest, sep + 1)
+    end
+  end
+end
+if curFence == ARGV[1] then
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
   return 1
 end
@@ -42,6 +102,7 @@ return 0
 
 /**
  * Lua: delete the fence key only if our value still owns it.
+ * Dual-reads both generation-tagged and legacy plain-string values.
  *
  * KEYS[1] = fence key
  * ARGV[1] = expected fence value
@@ -50,8 +111,21 @@ return 0
  * fence).
  */
 const RELEASE_SCRIPT = `
+local prefix = '__fence_v1__:'
 local v = redis.call('GET', KEYS[1])
-if v == ARGV[1] then
+if not v then return 0 end
+local curFence = v
+if string.sub(v, 1, #prefix) == prefix then
+  local rest = string.sub(v, #prefix + 1)
+  local sep = string.find(rest, ':', 1, true)
+  if sep then
+    local g = tonumber(string.sub(rest, 1, sep - 1))
+    if g and g >= 1 and g == math.floor(g) then
+      curFence = string.sub(rest, sep + 1)
+    end
+  end
+end
+if curFence == ARGV[1] then
   redis.call('DEL', KEYS[1])
   return 1
 end
@@ -65,7 +139,7 @@ return 0
 
 /**
  * @typedef {Object} RedisFenceProvider
- * @property {(taskId: string, fence: string, ttlSec: number) => Promise<void>} acquire
+ * @property {(taskId: string, fence: string, ttlSec: number, generation?: number) => Promise<boolean>} acquire
  * @property {(taskId: string, fence: string, ttlSec: number) => Promise<boolean>} heartbeat
  * @property {(taskId: string, fence: string) => Promise<void>} release
  */
@@ -115,28 +189,25 @@ export function createRedisFence(client, options = {}) {
 	}
 
 	return {
-		// acquire() intentionally uses plain SET (no NX). This is force-takeover
-		// semantics by design, not a missing guard. The Postgres state machine
-		// is the canonical lock: the `claimPending` / `reclaimStuck` CTEs use
-		// `FOR UPDATE SKIP LOCKED` + `UPDATE ... SET fence = gen_random_uuid()`
-		// so only ONE worker ever owns a given (taskId, fence) pair. By the
-		// time acquire() runs in Redis, the Postgres row already says this
-		// worker owns this task. Adding NX would actively BREAK reclaim: the
-		// whole point of reclaim is that a previous owner's fence has expired
-		// and a new fence value should overwrite the stale Redis mirror. NX
-		// would silently leave the stale fence in place, the new worker's
-		// heartbeat would immediately see a value mismatch, and the task
-		// would never run.
-		//
-		// The atomic-equality guarantees this provider DOES enforce are in the
-		// HEARTBEAT_SCRIPT and RELEASE_SCRIPT Lua blocks above - those check
-		// `GET == expected` before mutating, so a previous owner can't refresh
-		// or release a fence they no longer hold.
-		async acquire(taskId, fence, ttlSec) {
+		// When `generation` is provided (from Postgres `fence_seq`), acquire()
+		// runs ACQUIRE_SCRIPT to reject writes whose generation is lower than
+		// (or equal with a different fence to) the stored generation, stopping a
+		// stalled worker from clobbering a live successor's mirror key. Without
+		// `generation`, acquire() retains 3-arg plain-string SET semantics so
+		// direct callers and rolling deployments remain compatible.
+		async acquire(taskId, fence, ttlSec, generation) {
 			const key = fullKey(taskId);
 			validateFence(fence);
 			validateTtl(ttlSec);
-			await redis.set(key, fence, 'EX', ttlSec);
+			if (generation === undefined) {
+				await redis.set(key, fence, 'EX', ttlSec);
+				return true;
+			}
+			if (!Number.isSafeInteger(generation) || generation < 1) {
+				throw new Error('redis fence: generation must be a positive safe integer');
+			}
+			const r = await evalCached(redis, ACQUIRE_SCRIPT, 1, key, fence, ttlSec, generation);
+			return Number(r) === 1;
 		},
 
 		async heartbeat(taskId, fence, ttlSec) {

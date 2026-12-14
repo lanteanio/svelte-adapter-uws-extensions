@@ -11,15 +11,30 @@ export interface RedisFenceOptions {
  * machine; the runner pairs them with its own Postgres operations.
  */
 export interface FenceProvider {
-	/** Set the fence in the external store with the given TTL. Called once per attempt right after the Postgres row is inserted or rearmed. */
-	acquire(taskId: string, fence: string, ttlSec: number): Promise<void>;
+	/**
+	 * Set the fence in the external store with the given TTL. Called once per
+	 * attempt right after the Postgres row is inserted, claimed, or rearmed.
+	 *
+	 * When `generation` is provided (a strictly monotonic positive integer),
+	 * the provider rejects stale or conflicting writes by returning `false`.
+	 * Custom providers that do not enforce generations may return `void`.
+	 */
+	acquire(taskId: string, fence: string, ttlSec: number, generation?: number): Promise<boolean | void>;
 	/** Refresh the fence's TTL conditionally on value match. Returns true if still owned, false if lost. */
 	heartbeat(taskId: string, fence: string, ttlSec: number): Promise<boolean>;
 	/** Delete the fence (conditional on value match) when the attempt commits, fails terminally, or is aborted. */
 	release(taskId: string, fence: string): Promise<void>;
 }
 
-export interface RedisFenceProvider extends FenceProvider {}
+export interface RedisFenceProvider extends FenceProvider {
+	/**
+	 * Set the fence in Redis with the given TTL. When `generation` is provided,
+	 * atomically fences the write against lower or conflicting generations and
+	 * returns `false` if rejected. Without `generation`, performs an unfenced
+	 * plain-string overwrite and returns `true`.
+	 */
+	acquire(taskId: string, fence: string, ttlSec: number, generation?: number): Promise<boolean>;
+}
 
 /**
  * Create a Redis fence provider for the Postgres task runner. The

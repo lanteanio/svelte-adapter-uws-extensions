@@ -22,6 +22,15 @@ describe('PostgreSQL migration contracts', () => {
 		};
 		for (const [store, checksums] of Object.entries(expected)) expect(postgresMigrations({ store }).slice(0, 2).map(entry => entry.checksum)).toEqual(checksums);
 	});
+	it('adds monotonic fence_seq to tasks as version 9 without changing earlier versions', () => {
+		const versions = postgresMigrations({ store: 'tasks' });
+		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		expect(versions[8].statements).toEqual([
+			'ALTER TABLE svti_tasks ADD COLUMN IF NOT EXISTS fence_seq BIGINT NOT NULL DEFAULT 0',
+			'DO $migration$ BEGIN ALTER TABLE svti_tasks ADD CONSTRAINT chk_svti_tasks_fence_seq CHECK (fence_seq >= 0) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$',
+			'ALTER TABLE svti_tasks VALIDATE CONSTRAINT chk_svti_tasks_fence_seq'
+		]);
+	});
 	it('adds claim ownership to jobs as version 3 without changing earlier versions', () => {
 		const versions = postgresMigrations({ store: 'jobs' });
 		expect(versions.map(entry => entry.version)).toEqual([1, 2, 3, 4, 5]);

@@ -437,6 +437,21 @@ END` };
 		versions.push(statements);
 		schema.checkpoints[versions.length] = schema.tables;
 	}
+	if (store === 'tasks') {
+		// Version 9: strictly monotonic fence generation for external fence stores.
+		// Unlike attempts, releaseClaims() never decrements fence_seq.
+		const fenceSeq = ['fence_seq', 'bigint', true, '0'];
+		const fenceSeqCheck = check('fence_seq', 'fence_seq >= 0');
+		schema.tables = schema.tables.map(relation => relation === main
+			? { ...main, columns: [...main.columns, fenceSeq], checks: [...main.checks, fenceSeqCheck] }
+			: relation);
+		versions.push([
+			`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${columnSql(fenceSeq)}`,
+			`DO $migration$ BEGIN ALTER TABLE ${table} ADD CONSTRAINT ${fenceSeqCheck.name} CHECK (${fenceSeqCheck.expression}) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $migration$`,
+			`ALTER TABLE ${table} VALIDATE CONSTRAINT ${fenceSeqCheck.name}`
+		]);
+		schema.checkpoints[versions.length] = schema.tables;
+	}
 	for (const [offset, statements] of versions.entries()) {
 		const version = offset + 1;
 		const checksum = createHash('sha256').update(JSON.stringify({ store, version, statements })).digest('hex');

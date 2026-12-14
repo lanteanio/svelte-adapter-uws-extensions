@@ -40,6 +40,9 @@ import { defineOptions, describeValue, option } from '../shared/options.js';
 export { IdempotencyResultTooLargeError, IdempotencyLeaseLostError };
 
 const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
+// Safe upper bound (10 years) for Postgres `($n || ' seconds')::interval` casts
+// and timestamptz arithmetic without overflowing interval parsing (22008).
+const MAX_TTL_SECONDS = 315_360_000;
 
 /**
  * @typedef {Object} PgIdempotencyOptions
@@ -93,13 +96,13 @@ const validateOptions = defineOptions({
 export function createIdempotencyStore(client, options = {}) {
 	options = validateOptions(options);
 	if (options.ttlSeconds !== undefined) {
-		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 1 || !Number.isInteger(options.ttlSeconds)) {
-			throw new Error(`postgres idempotency: ttlSeconds must be a positive integer, got ${describeValue(options.ttlSeconds)}`);
+		if (typeof options.ttlSeconds !== 'number' || options.ttlSeconds < 1 || !Number.isInteger(options.ttlSeconds) || options.ttlSeconds > MAX_TTL_SECONDS) {
+			throw new Error(`postgres idempotency: ttlSeconds must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.ttlSeconds)}`);
 		}
 	}
 	if (options.acquireTtl !== undefined) {
-		if (typeof options.acquireTtl !== 'number' || options.acquireTtl < 1 || !Number.isInteger(options.acquireTtl)) {
-			throw new Error(`postgres idempotency: acquireTtl must be a positive integer, got ${describeValue(options.acquireTtl)}`);
+		if (typeof options.acquireTtl !== 'number' || options.acquireTtl < 1 || !Number.isInteger(options.acquireTtl) || options.acquireTtl > MAX_TTL_SECONDS) {
+			throw new Error(`postgres idempotency: acquireTtl must be a positive integer at most ${MAX_TTL_SECONDS}, got ${describeValue(options.acquireTtl)}`);
 		}
 	}
 	const maxResultBytes = options.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
@@ -162,7 +165,7 @@ export function createIdempotencyStore(client, options = {}) {
 			if (resultTtl === 0) {
 				const res = await withBreaker(b, () => client.query({
 					name: 'idem_discard_' + table,
-					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2`,
+					text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
 					values: [idempotencyKey, ownerToken]
 				}));
 				if (!res || res.rowCount === 0) throw new IdempotencyLeaseLostError(idempotencyKey);
@@ -178,16 +181,18 @@ export function createIdempotencyStore(client, options = {}) {
 				// acquireTtl expiration sweeps it.
 				throw new IdempotencyResultTooLargeError(bytes, maxResultBytes);
 			}
-			// Token-guarded UPDATE: only commit if this owner still holds the row.
-			// A stale owner whose acquireTtl expired and whose row a successor took
-			// over matches zero rows here - refuse rather than clobber the successor.
+			// Token- and status-guarded UPDATE: only commit if this owner still
+			// holds the row in the pending state. A stale owner whose acquireTtl
+			// expired and whose row a successor took over, or a repeat commit
+			// after the row already committed, matches zero rows here - refuse
+			// rather than clobber.
 			const res = await withBreaker(b, () => client.query({
 				name: 'idem_commit_' + table,
 				text: `UPDATE ${table}
 				          SET status = 'committed',
 				              result = $2::jsonb,
 				              expires_at = now() + ($3 || ' seconds')::interval
-				        WHERE svti_idempotency_key = $1 AND owner_token = $4`,
+				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
 				values: [idempotencyKey, payload, resultTtl, ownerToken]
 			}));
 			if (!res || res.rowCount === 0) {
@@ -199,12 +204,13 @@ export function createIdempotencyStore(client, options = {}) {
 
 	function abortFor(idempotencyKey, ownerToken) {
 		return async function abort() {
-			// Token-guarded DELETE: release the row only if this owner still holds
-			// it. A token mismatch (a successor re-acquired) matches zero rows and
-			// is a silent no-op - never delete the successor's row.
+			// Token- and status-guarded DELETE: release the row only if this
+			// owner still holds it in the pending state. A token mismatch (a
+			// successor re-acquired) or an already-committed row matches zero
+			// rows and is a silent no-op.
 			await withBreaker(b, () => client.query({
 				name: 'idem_abort_' + table,
-				text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2`,
+				text: `DELETE FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = 'pending'`,
 				values: [idempotencyKey, ownerToken]
 			}));
 			mAborts?.inc();
@@ -262,8 +268,8 @@ export function createIdempotencyStore(client, options = {}) {
 		async acquire(idempotencyKey, ttlSec, meta) {
 			validateKey(idempotencyKey);
 			const resultTtl = ttlSec === undefined ? ttl : ttlSec;
-			if (!Number.isInteger(resultTtl) || resultTtl < 0) {
-				throw new Error('postgres idempotency: ttlSec must be a non-negative integer');
+			if (!Number.isInteger(resultTtl) || resultTtl < 0 || resultTtl > MAX_TTL_SECONDS) {
+				throw new Error(`postgres idempotency: ttlSec must be a non-negative integer at most ${MAX_TTL_SECONDS}`);
 			}
 			// The caller's user and tenant identify the row for erasure.
 			const userId = meta && typeof meta.user === 'string' ? meta.user : null;
