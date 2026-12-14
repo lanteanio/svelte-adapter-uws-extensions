@@ -61,11 +61,22 @@ const DEFAULT_MAX_SERIES = 10_000;
  * Serialize a label set into a stable string key for Map lookups.
  * Labels are sorted to ensure {a="1",b="2"} and {b="2",a="1"} hit the same entry.
  */
+function escapeLabelValue(raw) {
+	const str = String(raw);
+	for (let i = 0; i < str.length; i++) {
+		const c = str.charCodeAt(i);
+		if (c === 92 || c === 34 || c === 10) {
+			return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+		}
+	}
+	return str;
+}
+
 function labelKey(labels, keys) {
 	let out = '';
 	for (let i = 0; i < keys.length; i++) {
 		if (i > 0) out += ',';
-		out += keys[i] + '="' + String(labels[keys[i]]).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"';
+		out += keys[i] + '="' + escapeLabelValue(labels[keys[i]]) + '"';
 	}
 	return out;
 }
@@ -165,6 +176,7 @@ class Counter {
 		this.labelNames = labelNames ? [...labelNames].sort() : [];
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
+		this.frozenKeys = null;
 		/**
 		 * Callback invoked when a new label-key would exceed `maxSeries`.
 		 * Set by `createMetrics()` so the registry-level dropped-series
@@ -229,6 +241,7 @@ class Gauge {
 		this.labelNames = labelNames ? [...labelNames].sort() : [];
 		this.maxSeries = maxSeries;
 		this.samples = new Map();
+		this.frozenKeys = null;
 		this.collectFn = null;
 		this._collectorFailed = false;
 		this._onDrop = null;
@@ -394,6 +407,7 @@ class Histogram {
 		this.allowNegative = allowNegative === true;
 		// per label-key: { counts: number[], sum: number, count: number }
 		this.samples = new Map();
+		this.frozenKeys = null;
 		this._onDrop = null;
 		this._warned = false;
 	}

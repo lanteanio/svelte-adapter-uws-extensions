@@ -118,9 +118,38 @@ describe('prometheus metrics', () => {
 			const m = createMetrics();
 			const c = m.counter('test_total', 'Test', ['path']);
 			c.inc({ path: 'hello "world"' });
+			c.inc({ path: 'a\\b\nc' });
+			c.inc({ path: 'plain-ascii-123' });
+			c.inc({ path: 'utf8-\u00e4-\u2603' });
+			c.inc({ path: 42 });
 
 			const output = m.serialize();
 			expect(output).toContain('path="hello \\"world\\""');
+			expect(output).toContain('path="a\\\\b\\nc"');
+			expect(output).toContain('path="plain-ascii-123"');
+			expect(output).toContain('path="utf8-\u00e4-\u2603"');
+			expect(output).toContain('path="42"');
+		});
+
+		it('caches frozen labels consistently across Counter, Gauge, and Histogram without shape changes', () => {
+			const m = createMetrics();
+			const c = m.counter('frozen_c_total', 'Counter', ['route']);
+			const g = m.gauge('frozen_g', 'Gauge', ['route']);
+			const h = m.histogram('frozen_h', 'Histogram', ['route'], [1, 5]);
+			expect(Object.hasOwn(c, 'frozenKeys')).toBe(true);
+			expect(Object.hasOwn(g, 'frozenKeys')).toBe(true);
+			expect(Object.hasOwn(h, 'frozenKeys')).toBe(true);
+			const lbl = Object.freeze({ route: '/api/v1' });
+			c.inc(lbl, 2);
+			c.inc(lbl, 3);
+			g.set(lbl, 7);
+			g.inc(lbl, 1);
+			h.observe(lbl, 0.5);
+			h.observe(lbl, 2.5);
+			const out = m.serialize();
+			expect(out).toContain('frozen_c_total{route="/api/v1"} 5');
+			expect(out).toContain('frozen_g{route="/api/v1"} 8');
+			expect(out).toContain('frozen_h_count{route="/api/v1"} 2');
 		});
 	});
 
