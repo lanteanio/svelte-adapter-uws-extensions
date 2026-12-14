@@ -1,11 +1,11 @@
-import { adapter, adapterModule } from './adapter.js';
+import { adapter, adapterInstalled, adapterModule } from './adapter.js';
 
 // Realtime re-exports the active adapter's admission helper. Its server
 // entry uses Vite aliases for ws and Bunserve. An external Node module
 // cannot see those aliases, so use the selected provider directly there.
 // Standalone stores also work without installing Realtime.
 async function replayAdmission() {
-	if (adapter === 'svelte-adapter-uws') {
+	if (adapter === 'svelte-adapter-uws' && adapterInstalled) {
 		let server;
 		try {
 			server = import.meta.resolve('svelte-realtime/server');

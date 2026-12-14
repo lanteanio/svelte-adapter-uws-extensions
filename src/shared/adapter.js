@@ -26,6 +26,7 @@ function selectAdapter() {
 }
 
 export const adapter = selectAdapter();
+export const adapterInstalled = installed(adapter);
 
 /**
  * Load one entry of the selected adapter. `inlined` is the same entry of the
@@ -38,11 +39,14 @@ export const adapter = selectAdapter();
  * @returns {Promise<T>}
  */
 export async function adapterModule(subpath, inlined) {
-	if (installed(adapter)) return import(/* @vite-ignore */ adapter + '/' + subpath);
+	if (adapterInstalled) return import(/* @vite-ignore */ adapter + '/' + subpath);
 	try {
 		return await inlined();
 	} catch (error) {
 		if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+		if (process.env.SVELTE_REALTIME_ADAPTER !== undefined) {
+			throw new Error('SVELTE_REALTIME_ADAPTER must name an installed adapter (' + providers.join(', ') + ').', { cause: error });
+		}
 		throw new Error('Install a supported adapter (' + providers.join(', ') + ').', { cause: error });
 	}
 }

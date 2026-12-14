@@ -49,6 +49,7 @@ describe('adapter selection in an isolated application', () => {
 		expect(consumer(peers).stderr).toContain('Multiple adapters installed');
 		expect(consumer(peers, 'other').stderr).toContain('must name an installed adapter');
 		expect(consumer([peers[0]], peers[1]).stderr).toContain('must name an installed adapter');
+		expect(consumer([peers[1]], peers[0]).stderr).toContain('must name an installed adapter');
 	});
 });
 
