@@ -20,11 +20,11 @@ The aggregate-vs-broadcast guidance from the [Redis replay section](redis-replay
 
 Each topic carries an epoch in an `epoch` column on the `svti_replay_seq` row: an opaque random 32-bit integer drawn whenever the seq space starts or resets (`clearTopic`, a publish creating the topic's row, or a server-side `read`/`currentEpoch` establishing a vacant generation adopted by the first publish), as on Redis.
 
-On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch emits a `rehydrate` event on `__replay:{topic}` so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. The compare is strictly additive - a topic the client presents no epoch for is always a match.
+On resume the hook compares the client's presented epoch to the stored one: a match gap-fills, a mismatch (or an absent topic) emits a `rehydrate` event on `__replay:{topic}` with `{ epoch }` (or `{ epoch: null }` when no generation exists) so the client re-reads from scratch rather than being served the restarted numbering as if it continued the old one. A nonzero offset with an explicit matching epoch above the stored sequence counter (including a vacant generation at sequence 0) reports truncation. The compare is strictly additive - a topic the client presents no epoch for is always a match.
+
+Subscribe acknowledgements never read Postgres; attach `platform.replay = replay` when using a Redis bus, or set `platform.topicEpoch = () => undefined` without a bus so cold subscribers adopt the generation from the first live frame (see [Session resumption](redis-replay.md#session-resumption-resumehook)).
 
 Read the stored epoch with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync).
-
-Before acknowledging a subscription, [read the generation in the subscribe hook](redis-replay.md#session-resumption-resumehook) so the first live frame and the client offset agree.
 
 Upgrading an existing table to schema version 5 requires stopping older writers first and granting `EXECUTE` on `<table>_next_seq` when using `autoMigrate: false` ([migration guide](../../MIGRATION.md#replay-publish-validation-and-caller-numbering)). `maxTopics` bounds the topic rows as on Redis, and with `ttlSeconds > 0` cleanup deletes the row of a topic idle for longer; see [topic limits, epochs and caller numbering](../replay-topics.md).
 

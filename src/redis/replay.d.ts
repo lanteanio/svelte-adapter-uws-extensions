@@ -299,6 +299,10 @@ export interface RedisReplayBuffer {
 	 * A stale epoch produces a single terminal `rehydrate` with optional
 	 * `reqId` and the stored epoch. The epoch is `null` when no generation
 	 * exists, for example after `clear()`. Wire replay never creates one.
+	 * When an explicit `epoch` matches the stored generation (including a
+	 * vacant generation at sequence 0) and `sinceSeq` exceeds the stored
+	 * sequence counter, the replay reports truncation (`truncated` and an
+	 * `end` frame with `truncated: true`) and resolves `undefined`.
 	 * Every message and the end marker echo a supplied `reqId`, so concurrent
 	 * requests can filter both history and truncation by their correlation ID.
 	 *
@@ -340,17 +344,24 @@ export interface RedisReplayBuffer {
 
 	/**
 	 * Synchronous best-effort read of a topic's epoch from the in-process
-	 * cache (populated by `currentEpoch` / a bump). Returns the baseline `0`
-	 * for a topic this process has not yet observed. Wire it to the platform's
-	 * `topicEpoch(topic)` so the synchronous subscribe-ack carries the
-	 * per-topic generation a resuming client presents back.
+	 * cache (populated by publishes, reads and `clearTopic`). Returns the
+	 * baseline `0` for a topic this process has not yet observed. Do not bind
+	 * this directly to `platform.topicEpoch` on cold subscribers: returning `0`
+	 * before the first publish causes the client to ignore live frames carrying
+	 * the topic's real generation. Instead, attach the store to `platform.replay`
+	 * when using a bus or set `platform.topicEpoch = () => undefined` without one.
 	 */
 	cachedEpoch(topic: string): number;
 
 	/**
 	 * Returns a hook function for `hooks.ws.resume`. Iterates over the
 	 * client's per-topic `lastSeenSeqs` and gap-fills via `replay()`,
-	 * which already detects + emits truncation per topic.
+	 * which already detects + emits truncation per topic. When the client
+	 * presents `lastSeenEpochs`, a topic with no stored generation emits
+	 * `rehydrate` with `{ epoch: null }` and a mismatched generation emits
+	 * `rehydrate` with `{ epoch }`; the confirmed generation (or omitted
+	 * epoch when absent) is echoed on the immediately following `subscribed`
+	 * acknowledgement.
 	 * Each topic is authorized once with the plain
 	 * `platform.checkSubscribe(ws, topic)`: the adapter has already gated the
 	 * topics it hands the hook, so the observer-lane check of a direct

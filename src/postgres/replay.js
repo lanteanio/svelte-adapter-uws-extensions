@@ -57,7 +57,8 @@ import { features, publishSeq, assertPublishNames, publishedSeq, numberedReplayO
 import { replayPublisher, reportedFanout, storageOutcome } from '../shared/replay-outcome.js';
 export { features };
 import { ReplayStorageError, ReplaySerializationError, createResumeHook } from '../shared/replay-helpers.js';
-import { serveReplay } from '../shared/replay-gate.js';
+import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
+import { markReplayPlatform } from '../shared/topic-generation.js';
 import { tenantTopicSql } from '../shared/tenant-topic.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure, firstReportInProcess } from '../shared/diagnostic.js';
@@ -685,7 +686,7 @@ export function createReplay(client, options = {}) {
 		}
 	}
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
 		// Same input gate as since() and the Redis backends: a malformed
 		// sinceSeq would return the entire buffer via `seq > $2` with a
 		// negative bound. Emit a bare `end` marker so the wire protocol
@@ -698,6 +699,7 @@ export function createReplay(client, options = {}) {
 			await ensureTable();
 			return readGeneration(topic, sinceSeq, epoch, false);
 		});
+		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
 			mTruncations?.inc(topicLabels(mt(topic)));
 			send('rehydrate', reqId == null ? { epoch: read.epoch } : { reqId, epoch: read.epoch });
@@ -708,7 +710,9 @@ export function createReplay(client, options = {}) {
 		// Every seq from sinceSeq + 1 through the counter must be in the read:
 		// a trimmed head, a row removed in the middle (purgeUser, a manual
 		// delete) or a missing tail truncates. Position 0 is owed seq 1.
-		const truncated = read.floor !== null ? sinceSeq < read.floor || sinceSeq > currentSeq : replayHasHole(missed, sinceSeq, currentSeq);
+		const truncated = read.floor !== null
+			? sinceSeq < read.floor || sinceSeq > currentSeq
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) mTruncations?.inc(topicLabels(mt(topic)));
 		if (truncated && !send('truncated', null)) return undefined;
 
@@ -760,6 +764,7 @@ export function createReplay(client, options = {}) {
 			// failures must not enter the breaker or trigger local fan-out.
 			const payload = encodeReplayPayload(data, 'publish', maxDataBytes);
 			const publish = replayPublisher(platform);
+			markReplayPlatform(platform);
 			let userId = null;
 			if (forgetUserId) {
 				try { const u = forgetUserId({ topic, event, data }); if (typeof u === 'string' && u.length > 0) userId = u; } catch { /* extractor best-effort */ }
@@ -843,6 +848,7 @@ export function createReplay(client, options = {}) {
 				throw new Error('postgres replay: publishBatch expects an array of { topic, event, data } messages');
 			}
 			if (messages.length === 0) return true;
+			markReplayPlatform(platform);
 
 			// Fail-closed: validate and serialize EVERY message before the
 			// storage try-block. One bad payload rejects the whole batch with
@@ -1078,7 +1084,7 @@ export function createReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
 		},
 
 		/**
@@ -1208,11 +1214,8 @@ export function createReplay(client, options = {}) {
 
 		/**
 		 * Synchronous best-effort read of a topic's epoch from the in-process
-		 * cache (populated by currentEpoch / the publish and clearTopic bumps).
-		 * For the subscribe-ack carrier, which cannot await Postgres; wire it to
-		 * `platform.topicEpoch` so the ack carries the per-topic generation a
-		 * resuming client then presents back. Returns the baseline 0 for a topic
-		 * not yet observed.
+		 * cache (populated by publishes, reads and clearTopic). Returns the
+		 * baseline 0 for a topic not yet observed by this process.
 		 * @param {string} topic
 		 * @returns {number}
 		 */

@@ -36,6 +36,7 @@ import { createReplay as createRedisReplay } from './redis/replay.js';
 import { createPresence as createRedisPresence } from './redis/presence.js';
 import { createNotifyBridge } from './postgres/notify.js';
 import { createReplay as createPgReplay } from './postgres/replay.js';
+import { markReplayPlatform } from './shared/topic-generation.js';
 
 export { mockRedisClient, mockPgClient };
 
@@ -448,7 +449,7 @@ export async function runRedisSim(config = {}) {
 			// than unconditionally cold-rehydrating), mirroring a real deployment.
 			if (plugins.replay) {
 				server.platform.replay = plugins.replay;
-				server.platform.topicEpoch = (t) => plugins.replay.cachedEpoch(t);
+				markReplayPlatform(server.platform);
 			}
 			const platform = server.platform;
 			const bus = createPubSubBus(sharedClient, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT });
@@ -733,7 +734,7 @@ export async function runPgSim(config = {}) {
 			inst.server = server;
 			if (plugins.replay) {
 				server.platform.replay = plugins.replay;
-				server.platform.topicEpoch = (t) => plugins.replay.cachedEpoch(t);
+				markReplayPlatform(server.platform);
 			}
 			const platform = server.platform;
 			inst.platform = platform;

@@ -89,30 +89,6 @@ export async function message(ws, { data, platform }) {
 
 ### Session resumption (`resumeHook`)
 
-**Before the first acknowledgement**, give the connection platform its
-replay store and await the bus's subscribe hook after authorizing the topic.
-Both Redis buses read the stored generation, including on reconnect. A
-failed read rejects the subscription. The sharded bus also does this in
-`subscribeBatch`. Keep the original wire topic in the hook context.
-
-```js
-import { bus } from '#lib/server/bus.js';
-import { replay } from '#lib/server/replay.js';
-
-export async function subscribe(ws, topic, ctx) {
-  if (topic !== 'public-chat') return false;
-  ctx.platform.replay = replay;
-  await bus.hooks.subscribe(ws, topic, ctx);
-}
-```
-
-Without a bus, await `replay.currentEpoch(ctx.wireTopic ?? topic)` after
-authorization and before returning from the subscribe hook, and wire
-`platform.topicEpoch` to `replay.cachedEpoch`. A cold cache returns 0,
-which can prevent the client from saving its first offset. If an active
-topic resets or expires while the socket stays open, resubscribe and
-reload its state. Set the retention window to cover idle subscriptions.
-
 The adapter's WebSocket `resume` hook fires on reconnect when the client presents per-topic `lastSeenSeqs` from `sessionStorage`. `resumeHook()` returns a hook function that drives gap-fill across every topic the client cared about, in one line:
 
 <!-- doc-code: ambient names="createReplay,redis" -->
@@ -135,7 +111,9 @@ The hook also detects a topic whose seq space was **reset** since the client las
 
 Each topic carries an epoch in a shared `replay:epoch:{topic}` key, co-located with `replay:seq:`/`replay:buf:` under the same hash tag so it travels with the slot on a reshard. As in the adapter, the epoch is an opaque random 32-bit integer compared only for equality, drawn when the seq space is created or recreated and never equal to the epoch it replaces; it carries no time and no count. The optional fifth argument `{ seq }` uses the application's sequence. See [topic limits, epochs and caller numbering](../replay-topics.md).
 
-The client tracks the epoch it last saw per topic and presents it back on resume; the hook compares it to the stored one. On a match it gap-fills as above. On a mismatch it skips gap-fill for that topic and emits a `rehydrate` event on `__replay:{topic}`, telling the client to drop its stale offset and re-read from scratch rather than be served the new, lower seq numbering as if it continued the old one.
+The client tracks the epoch it last saw per topic and presents it back on resume; the hook compares it to the stored one. On a match it gap-fills as above. On a mismatch it skips gap-fill for that topic and emits a `rehydrate` event on `__replay:{topic}` carrying `{ epoch }` (or `{ epoch: null }` when no generation exists in the store, such as a non-replay topic or immediately after `clear()`), telling the client to drop its stale offset and re-read from scratch rather than be served the new, lower seq numbering as if it continued the old one. If the client presents a nonzero offset with a matching epoch above the stored sequence counter (including a vacant generation at sequence 0), `replay()` reports truncation (`truncated` and `end` with `truncated: true`) instead of claiming the client is caught up.
+
+**Subscribe acknowledgements without store reads.** Neither Redis bus reads the replay store on subscribe, so a replay-store outage, slow store or open circuit breaker never rejects or blocks subscriptions. When a bus is activated and `platform.replay = replay` is attached (or after the platform participates in replay publishes or resumes), initial `subscribed` acknowledgements omit `epoch` so the client adopts the stored generation from the first numbered live frame rather than locking onto a cold `0` or a stale cached value. On reconnect, `resumeHook()` passes the store-confirmed generation (or omits `epoch` when absent) to the immediately following `subscribed` acknowledgement. Without a bus, set `platform.topicEpoch = () => undefined` before accepting cold subscribers; `resumeHook()` still supplies the confirmed generation on reconnect. Do not bind `replay.cachedEpoch` directly to `platform.topicEpoch`.
 
 Read the stored epoch directly with `replay.currentEpoch(topic)` (async) or its in-process cache via `replay.cachedEpoch(topic)` (sync). The compare is strictly additive: a topic the client presents no epoch for is always treated as a match, so a client or deployment that never adopted the epoch resumes exactly as before.
 

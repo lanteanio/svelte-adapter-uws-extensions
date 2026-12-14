@@ -13,10 +13,6 @@ throws on older servers. Use `createPubSubBus` on Redis 6.2.
 
 ### Setup
 
-When `ctx.platform.replay` provides a replay store, the subscribe hooks
-[read its generation before acknowledgement](redis-replay.md#session-resumption-resumehook).
-If the store fails, the hook releases any newly acquired follows.
-
 <!-- doc-code: ambient names="redis" -->
 ```js
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
@@ -54,7 +50,10 @@ while activation fails. The sharded bus does not retry startup on its own.
 
 **Subscriptions.** Use `bus.hooks` to track subscriptions per `ws` and
 maintain reference counts. The first follower triggers `SSUBSCRIBE` and
-the last departure triggers `SUNSUBSCRIBE`.
+the last departure triggers `SUNSUBSCRIBE`. The subscribe hooks never read a
+replay store, so replay-store outages do not reject subscriptions; `activate()`
+coordinates subscribe-ack generations when `platform.replay` is attached (see
+[Session resumption](redis-replay.md#session-resumption-resumehook)).
 
 **Slot moves.** If the first follow of a channel reaches its old master,
 the bus refreshes the slot map and retries on the new owner. Other slots

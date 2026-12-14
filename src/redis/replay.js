@@ -42,7 +42,8 @@ import { replayPublisher, reportedFanout, storageOutcome } from '../shared/repla
 export { features };
 import { createReplayReads } from './_replay-read.js';
 import { withBreaker } from '../shared/breaker.js';
-import { serveReplay } from '../shared/replay-gate.js';
+import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
+import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeSortedSetMember, replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -347,7 +348,7 @@ export function createReplay(client, options = {}) {
 	// metric carries the sanitized topic label).
 	let warnedStorageFallback = false;
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
 		// Same input gate as `since()`: malformed sinceSeq would
 		// return the entire buffer via `sinceSeq + 1 <= 0`. Emit a
 		// bare `end` marker so the wire protocol shape is preserved.
@@ -356,6 +357,7 @@ export function createReplay(client, options = {}) {
 			return;
 		}
 		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
+		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a
@@ -369,7 +371,7 @@ export function createReplay(client, options = {}) {
 		const currentSeq = read.seq;
 		const truncated = read.floor !== null
 			? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
-			: replayHasHole(missed, sinceSeq, currentSeq);
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) {
 			mTruncations?.inc(topicLabels(mt(topic)));
 			if (!send('truncated', null)) return undefined;
@@ -448,6 +450,7 @@ export function createReplay(client, options = {}) {
 			}
 
 			const publish = replayPublisher(platform);
+			markReplayPlatform(platform);
 			let seq;
 			let reserving = false;
 			let write = new ScriptWrite();
@@ -574,7 +577,7 @@ export function createReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
 		},
 
 		async clear() {
@@ -630,10 +633,8 @@ export function createReplay(client, options = {}) {
 
 		/**
 		 * Synchronous best-effort read of a topic's epoch from the in-process
-		 * cache (populated by currentEpoch / clearTopic). For the subscribe-ack
-		 * carrier, which cannot await Redis; wire it to `platform.topicEpoch`
-		 * so the ack carries the per-topic epoch a resuming client then
-		 * presents back. Returns the baseline 0 for a topic not yet observed.
+		 * cache (populated by publishes, reads and clearTopic). Returns the
+		 * baseline 0 for a topic not yet observed by this process.
 		 * @param {string} topic
 		 * @returns {number}
 		 */

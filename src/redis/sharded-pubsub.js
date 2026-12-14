@@ -55,9 +55,9 @@ import {
 import { openSubscriber, watchLiveness, closeConnection, heardSince, isReplyError, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
+import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { markSideEffectHooks } from '../shared/ws-subscriptions.js';
-import { prepareReplayEpoch } from './_replay-subscribe.js';
 
 // Bound every shard (un)subscribe, including on an unresponsive master.
 // ioredis signals a redirected SSUBSCRIBE separately via 'moved'.
@@ -581,10 +581,13 @@ export function createShardedBus(client, options = {}) {
 			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
 				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined, parsed.epoch);
+				if (opts.epoch !== undefined) markReplayPlatform(platform);
 				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
 				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
-				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch));
+				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch);
+				if (opts.epoch !== undefined) markReplayPlatform(platform);
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 			}
 			return;
 		}
@@ -606,6 +609,9 @@ export function createShardedBus(client, options = {}) {
 				});
 			}
 			if (local.length === 0) return;
+			for (let i = 0; i < local.length; i++) {
+				if (local[i].options?.epoch !== undefined) { markReplayPlatform(platform); break; }
+			}
 			// A peer's platform batched these; this one may not have the batched
 			// lane, and then each message goes out on its own. So does a batch of
 			// one: `publishBatched` counts against this instance's own egress
@@ -633,7 +639,9 @@ export function createShardedBus(client, options = {}) {
 			}
 			// Re-apply the de-herd window (`j`) and the origin's seq choice (`s`);
 			// `relay: false` stops the re-relay.
-			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch));
+			const opts = receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch);
+			if (opts.epoch !== undefined) markReplayPlatform(platform);
+			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 		}
 	}
 
@@ -1880,6 +1888,7 @@ export function createShardedBus(client, options = {}) {
 		if (platform !== activePlatform || !platform) receiving.assertWorker(platform);
 		startDashboard();
 		activePlatform = platform;
+		answerAcks(platform);
 		activeTracing = traceEnabled(platform);
 		clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
 		if (active) {
@@ -2184,27 +2193,49 @@ export function createShardedBus(client, options = {}) {
 		return waits.size ? Promise.all(waits) : null;
 	}
 
-	async function follow(topic) {
+	/**
+	 * Synchronously reserve one follow count for `topic` (and its shard channel
+	 * if this is the topic's first follower), without yielding. Returns the
+	 * shard channel to admit when an SSUBSCRIBE is still pending, or `null`
+	 * when the channel is already live.
+	 * @param {string} topic
+	 * @returns {string | null}
+	 */
+	function reserveTopic(topic) {
 		if (!subReady) throw operationError('BUS_NOT_ACTIVE', 'sharded bus: activate() must be called before follow()');
 		const count = followCounts.get(topic) || 0;
 		if (count === 0 && followCounts.size >= MAX_SHARDED_BUS_TOPICS) {
 			throw operationError('SHARDED_TOPIC_CAPACITY_EXCEEDED', 'sharded bus: distinct topic count exceeded ' + MAX_SHARDED_BUS_TOPICS + ' on this instance');
 		}
-		followCounts.set(topic, count + 1);
-		if (count > 0 && (pendingTopics.size === 0 || !pendingTopics.has(topic))) return;
+		if (count > 0 && (pendingTopics.size === 0 || !pendingTopics.has(topic))) {
+			followCounts.set(topic, count + 1);
+			return null;
+		}
+		// Compute shard channel before mutating followCounts so a throwing
+		// shardKey leaves zero leaked refcounts.
 		const channel = channelFor(topic);
+		followCounts.set(topic, count + 1);
 		if (count === 0) channelRefcounts.set(channel, (channelRefcounts.get(channel) || 0) + 1);
-		if (subscribedChannels.has(channel) && !pendingChannels.has(channel)) return;
+		if (subscribedChannels.has(channel) && !pendingChannels.has(channel)) return null;
+		return channel;
+	}
+
+	async function admitTopic(topic, channel, generation, releaseOnFailure = true) {
 		pendingTopics.set(topic, (pendingTopics.get(topic) || 0) + 1);
-		const generation = subGeneration;
 		try {
 			await admitChannels([channel]);
 		} catch (err) {
-			if (generation === subGeneration) await unfollow(topic);
+			if (releaseOnFailure && generation === subGeneration) await unfollow(topic);
 			throw err;
 		} finally {
 			if (generation === subGeneration) releasePendingTopic(topic);
 		}
+	}
+
+	async function follow(topic) {
+		const channel = reserveTopic(topic);
+		if (channel === null) return;
+		await admitTopic(topic, channel, subGeneration, true);
 	}
 
 	function releasePendingTopic(topic) {
@@ -2266,13 +2297,22 @@ export function createShardedBus(client, options = {}) {
 		}
 		const waitingTopics = [];
 		const channels = new Set();
+		// Resolve every shard channel before mutating refcounts so a throwing
+		// shardKey leaves followCounts, pendingTopics and channelRefcounts clean.
+		/** @type {Map<string, string>} */
+		const resolvedChannels = new Map();
+		for (const topic of touchedTopics) {
+			const count = followCounts.get(topic) || 0;
+			if (count > 0 && (pendingTopics.size === 0 || !pendingTopics.has(topic))) continue;
+			resolvedChannels.set(topic, channelFor(topic));
+		}
 		for (const topic of touchedTopics) {
 			const count = followCounts.get(topic) || 0;
 			followCounts.set(topic, count + 1);
-			if (count > 0 && (pendingTopics.size === 0 || !pendingTopics.has(topic))) continue;
+			const channel = resolvedChannels.get(topic);
+			if (channel === undefined) continue;
 			waitingTopics.push(topic);
 			pendingTopics.set(topic, (pendingTopics.get(topic) || 0) + 1);
-			const channel = channelFor(topic);
 			channels.add(channel);
 			if (count === 0) channelRefcounts.set(channel, (channelRefcounts.get(channel) || 0) + 1);
 		}
@@ -2310,13 +2350,11 @@ export function createShardedBus(client, options = {}) {
 	 * @param {{ pending: Promise<void> | null }} owner
 	 * @param {ReturnType<typeof reserveBatch>} reservation
 	 * @param {Set<Promise<void>> | null} waits
-	 * @param {() => Promise<void>} prime
 	 */
-	async function admitSocketBatch(ws, wsTopics, owner, reservation, waits, prime) {
+	async function admitSocketBatch(ws, wsTopics, owner, reservation, waits) {
 		try {
 			await admitFollowBatch(reservation, false);
 			if (waits) await Promise.all(waits);
-			await prime();
 		} catch (err) {
 			const releases = [];
 			if (wsFollows.get(ws) === wsTopics) {
@@ -2433,6 +2471,7 @@ export function createShardedBus(client, options = {}) {
 				return !wire && queued && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 			}
 			const publishTraced = (topic, event, data, opts) => {
+				if (opts?.epoch != null) markReplayPlatform(platform);
 				if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 				return traced((traceContext) => {
 					if (receiving.commitReceipts && typeof opts?.onCommit === 'function') {
@@ -2455,23 +2494,33 @@ export function createShardedBus(client, options = {}) {
 				}
 				return false;
 			};
-			const batchTraced = (messages, options) => (!relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
-				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
-					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
-						m => relayTraced(channelFor(m.topic), singleEnvelope(m.topic, m.event, m.data, m.options), [m.topic], traceContext));
-				}
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
+			const markBatchEpochs = (messages) => {
+				if (!Array.isArray(messages)) return;
 				for (let i = 0; i < messages.length; i++) {
-					const mes = messages[i];
-					if (!mes.options || mes.options.relay !== false) {
-						relayTraced(channelFor(mes.topic), singleEnvelope(mes.topic, mes.event, mes.data, mes.options), [mes.topic], traceContext);
-					}
+					if (messages[i]?.options?.epoch != null) { markReplayPlatform(platform); return; }
 				}
-				return results;
-			}));
+			};
+			const batchTraced = (messages, options) => {
+				markBatchEpochs(messages);
+				return !relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+						return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+							m => relayTraced(channelFor(m.topic), singleEnvelope(m.topic, m.event, m.data, m.options), [m.topic], traceContext));
+					}
+					const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
+					for (let i = 0; i < messages.length; i++) {
+						const mes = messages[i];
+						if (!mes.options || mes.options.relay !== false) {
+							relayTraced(channelFor(mes.topic), singleEnvelope(mes.topic, mes.event, mes.data, mes.options), [mes.topic], traceContext);
+						}
+					}
+					return results;
+				});
+			};
 			const publishBatchedTraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
+				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				if (!relaysAny(messages)) { platform.publishBatched(messages, options); return; }
 				traced((traceContext) => {
@@ -2504,6 +2553,7 @@ export function createShardedBus(client, options = {}) {
 				return traced((traceContext) => relayTraced(channelFor(topic), prepared.env, [topic], traceContext, prepared.json));
 			};
 			const publishWireTraced = (topic, event, data, wire, opts) => {
+				if (opts?.epoch != null) markReplayPlatform(platform);
 				if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
 					return platform.publishWire(topic, event, data, wire, opts);
 				}
@@ -2523,6 +2573,7 @@ export function createShardedBus(client, options = {}) {
 			// `publishBatched` instead when you want one wire frame per
 			// subscriber per call.
 			const batchUntraced = (messages, options) => {
+				markBatchEpochs(messages);
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
 						m => scheduleRelay(channelFor(m.topic), stringifyRelayEnvelope(singleEnvelope(m.topic, m.event, m.data, m.options)), [m.topic]));
@@ -2543,6 +2594,7 @@ export function createShardedBus(client, options = {}) {
 			const publishBatchedUntraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
+				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				for (let i = 0; i < messages.length; i++) {
 					if (!messages[i]) return platform.publishBatched(messages, options);
@@ -2569,22 +2621,6 @@ export function createShardedBus(client, options = {}) {
 			const tracing = traceEnabled(platform);
 			const batch = tracing ? batchTraced : batchUntraced;
 			const publishBatched = tracing ? publishBatchedTraced : publishBatchedUntraced;
-			// The subscribe-ack epoch must carry the SAME generation domain
-			// the resume hook later compares against. When a replay tracker
-			// is wired on the source platform it owns the per-topic seq space,
-			// so its cached per-topic generation is the authority - route the
-			// ack to it. Without this bridge the ack would carry the source
-			// platform's single-worker process generation while the resume
-			// hook reads the tracker's small-integer generation, mismatching
-			// on every resume and forcing a cold re-read where gap-fill should
-			// apply. A deployment may still override the source platform's
-			// topicEpoch directly; that path is honoured when no cachedEpoch
-			// tracker is present. Read live so post-wrap wiring propagates.
-			const topicEpoch = (t) => {
-				const r = platform.replay;
-				if (r && typeof r.cachedEpoch === 'function') return r.cachedEpoch(t);
-				return platform.topicEpoch(t);
-			};
 			// A method the platform does not have is undefined on the wrap too, so a
 			// caller's feature check (`if (!platform.batch)`) gives the same answer
 			// through it. Which methods are there is decided here, when wrap() runs;
@@ -2595,6 +2631,7 @@ export function createShardedBus(client, options = {}) {
 				deliverReceived: receiving.receive === 'deliverReceived' && typeof platform.deliverReceived === 'function'
 					? (...args) => platform.deliverReceived(...args) : undefined,
 				publish(topic, event, data, opts) {
+					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (opts && opts.relay === false) return platform.publish(topic, event, data, opts);
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
@@ -2637,6 +2674,7 @@ export function createShardedBus(client, options = {}) {
 				// when the underlying platform lacks per-frame binary wire, so the
 				// plugins' typeof guard degrades gracefully.
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, opts) => {
+					if (opts?.epoch != null) markReplayPlatform(platform);
 					if (!(wire && wire.shared === true && (!opts || opts.relay !== false))) {
 						return platform.publishWire(topic, event, data, wire, opts);
 					}
@@ -2730,7 +2768,8 @@ export function createShardedBus(client, options = {}) {
 				bufferedAmount: typeof platform.bufferedAmount === 'function' ? platform.bufferedAmount.bind(platform) : undefined,
 				get closedWsAborts() { return platform.closedWsAborts ?? 0; },
 				// There when a replay tracker or the platform can answer it.
-				topicEpoch: (platform.replay && typeof platform.replay.cachedEpoch === 'function') || typeof platform.topicEpoch === 'function' ? topicEpoch : undefined,
+				topicEpoch: wrapTopicEpoch(platform),
+				get [WRAPPED_PLATFORM]() { return platform[WRAPPED_PLATFORM] ?? platform; },
 				// Framework conventions stashed on the source platform by
 				// app init code (e.g. `platform.replay = createReplay(...)`,
 				// `platform.redis = ioredisClient`) must survive the wrap so
@@ -2813,46 +2852,46 @@ export function createShardedBus(client, options = {}) {
 				if (ctx?.authorizationOnly) return;
 				const topic = ctx?.wireTopic ?? logicalTopic;
 				if (topic.startsWith('__') || closedSockets.has(ws)) return;
+				const held = wsFollows.get(ws)?.get(topic);
+				if (held) {
+					// The socket counts a topic once; until that count is admitted,
+					// this call succeeds or fails with it.
+					if (held.pending) await held.pending;
+					return;
+				}
+				// Reserve synchronously before recording the socket entry, so a
+				// synchronous refusal (inactive bus, capacity cap, bad shardKey)
+				// leaves neither a follow count nor an empty wsFollows entry.
+				const generation = subGeneration;
+				const channel = reserveTopic(topic);
 				let topics = wsFollows.get(ws);
 				if (!topics) {
 					topics = new Map();
 					wsFollows.set(ws, topics);
 				}
-				const held = topics.get(topic);
-				if (held) {
-					// The socket counts a topic once; until that count is admitted,
-					// this call succeeds or fails with it.
-					if (held.pending) await held.pending;
-					else if (ctx?.platform?.replay) await prepareReplayEpoch(ctx.platform, topic);
-					return;
-				}
 				/** @type {{ pending: Promise<void> | null }} */
 				const owner = { pending: null };
 				topics.set(topic, owner);
-				let followed = false;
-				owner.pending = follow(topic);
-				if (ctx?.platform?.replay) owner.pending = owner.pending.then(() => {
-					followed = true;
-					return prepareReplayEpoch(ctx.platform, topic);
-				});
+				if (channel === null) return;
+				owner.pending = admitTopic(topic, channel, generation, false);
 				try {
 					await owner.pending;
 					owner.pending = null;
 				} catch (err) {
-					if (topics.get(topic) === owner) {
+					// Only release our count if close() or unsubscribe() has not
+					// already detached this socket's ownership while SSUBSCRIBE was
+					// in flight; otherwise a second unfollow would drop another
+					// live socket's shard subscription.
+					if (wsFollows.get(ws) === topics && topics.get(topic) === owner) {
 						topics.delete(topic);
-						if (followed) await unfollow(topic);
+						if (topics.size === 0) wsFollows.delete(ws);
+						if (generation === subGeneration) await unfollow(topic);
 					}
-					if (topics.size === 0 && wsFollows.get(ws) === topics) wsFollows.delete(ws);
 					throw err;
 				}
 			},
 			async subscribeBatch(ws, topics, ctx) {
 				if (ctx?.authorizationOnly || !Array.isArray(topics) || topics.length === 0 || closedSockets.has(ws)) return;
-				const prime = async () => {
-					if (!ctx?.platform?.replay) return;
-					await Promise.all(topics.map((topic, i) => prepareReplayEpoch(ctx.platform, ctx?.wireTopics?.[i] ?? topic)));
-				};
 				const held = wsFollows.get(ws);
 				const fresh = new Set();
 				/** @type {Set<Promise<void>> | null} */
@@ -2870,7 +2909,6 @@ export function createShardedBus(client, options = {}) {
 				const reservation = fresh.size ? reserveBatch(fresh) : null;
 				if (!reservation || reservation.touchedTopics.size === 0) {
 					if (waits) await Promise.all(waits);
-					await prime();
 					return;
 				}
 				let wsTopics = held;
@@ -2881,7 +2919,7 @@ export function createShardedBus(client, options = {}) {
 				/** @type {{ pending: Promise<void> | null }} */
 				const owner = { pending: null };
 				for (const topic of reservation.touchedTopics) wsTopics.set(topic, owner);
-				owner.pending = admitSocketBatch(ws, wsTopics, owner, reservation, waits, prime);
+				owner.pending = admitSocketBatch(ws, wsTopics, owner, reservation, waits);
 				await owner.pending;
 				owner.pending = null;
 			},

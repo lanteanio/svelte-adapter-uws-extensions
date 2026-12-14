@@ -14,11 +14,12 @@ import { operationError } from './errors.js';
 import { redactConnectionUrl } from './sensitive.js';
 import { MAX_RESUME_TOPICS, MAX_STORE_PAYLOAD_BYTES } from './caps.js';
 import { describeValue } from './options.js';
-import { checkResumeAccess, RESUME_PREAUTHORIZED } from './replay-gate.js';
+import { checkResumeAccess, createResumeGrant } from './replay-gate.js';
 import { monotonicNow } from './runtime.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { emitRegisteredFailure } from './diagnostic.js';
 import { cutEchoedData, withoutCommandData } from './command-errors.js';
+import { markReplayPlatform, noteResumeGeneration } from './topic-generation.js';
 
 /** An erasure that could not inspect or remove every in-scope entry.
  * @param {number} removed Confirmed deletions, including work before a later failure.
@@ -298,6 +299,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 	let replayFailuresUnreported = 0;
 	return async (ws, ctx) => {
 		if (!ctx || !ctx.lastSeenSeqs || !ctx.platform) return;
+		markReplayPlatform(ctx.platform);
 		const presented = (ctx.lastSeenEpochs && typeof ctx.lastSeenEpochs === 'object')
 			? ctx.lastSeenEpochs
 			: null;
@@ -378,6 +380,9 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			}
 		}
 		const have = epochTopics.length > 0 ? await currentEpochs(epochTopics) : null;
+		/** @type {Map<string, number | null>} */
+		const resumedEpochs = new Map();
+		const grant = createResumeGrant(resumedEpochs);
 		const pendingFills = [];
 		for (const [topic, sinceSeq] of authorized) {
 			// Normalize wire-supplied sinceSeq. Reject non-integers (fractional,
@@ -387,9 +392,11 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			const seq = Number.isInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
 			const want = presented && Number.isInteger(presented[topic]) ? presented[topic] : null;
 			if (want !== null) {
-				const haveEpoch = /** @type {Map<string, number>} */ (have).get(topic) ?? 0;
-				if (want !== haveEpoch) {
-					ctx.platform.send(ws, '__replay:' + topic, 'rehydrate', { epoch: haveEpoch });
+				const haveEpoch = /** @type {Map<string, number>} */ (have).get(topic) ?? -1;
+				const wireEpoch = haveEpoch >= 0 ? haveEpoch : null;
+				resumedEpochs.set(topic, wireEpoch);
+				if (haveEpoch < 0 || want !== haveEpoch) {
+					ctx.platform.send(ws, '__replay:' + topic, 'rehydrate', { epoch: wireEpoch });
 					continue;
 				}
 			}
@@ -410,7 +417,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 			while (nextFill < pendingFills.length) {
 				const item = pendingFills[nextFill++];
 				try {
-					const wm = await replay(ws, item.topic, item.seq, ctx.platform, ctx.reqId, item.want, RESUME_PREAUTHORIZED);
+					const wm = await replay(ws, item.topic, item.seq, ctx.platform, ctx.reqId, item.want, grant);
 					if (typeof wm === 'number') covered[item.topic] = wm;
 				} catch (err) {
 					// Per-topic settlement: one failing topic must not discard
@@ -418,6 +425,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 					// stays out of `covered`, and its client is told the gap
 					// cannot be filled, so it re-reads instead of waiting.
 					if (failed++ === 0) firstFailure = err;
+					resumedEpochs.set(item.topic, null);
 					try {
 						ctx.platform.send(ws, '__replay:' + item.topic, 'end', { reqId: ctx.reqId ?? undefined, truncated: true });
 					} catch { /* a send that throws on this socket must not stop the other topics */ }
@@ -427,6 +435,7 @@ export function createResumeHook({ currentEpochs, replay, authorize = checkResum
 		const replayWorkers = [];
 		for (let i = 0; i < Math.min(RESUME_REPLAY_CONCURRENCY, pendingFills.length); i++) replayWorkers.push(replayWorker());
 		await Promise.all(replayWorkers);
+		for (const [topic, epoch] of resumedEpochs) noteResumeGeneration(ctx.platform, topic, epoch);
 		if (failed > 0) {
 			replayFailuresUnreported += failed;
 			const nowMs = monotonicNow();

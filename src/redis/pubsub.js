@@ -40,9 +40,9 @@ import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
 import { openSubscriber, closeConnection, SUBSCRIBER_FAILED, SUBSCRIBER_RESTORING, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { guardBreaker } from '../shared/breaker-admission.js';
-import { addWsSubscription, markSideEffectHooks, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
-import { prepareReplayEpoch } from './_replay-subscribe.js';
+import { addWsSubscription, WS_SUBSCRIPTIONS } from '../shared/ws-subscriptions.js';
 import { MULTI_WORKER_RUNTIME, UNSEQUENCED_DELIVERY, carriedSeq, receivedOptions, relayedLocally, relayedBatchLocally, relayEntry } from '../shared/sequence-authority.js';
+import { WRAPPED_PLATFORM, answerAcks, markReplayPlatform, wrapTopicEpoch } from '../shared/topic-generation.js';
 import { defineOptions, option } from '../shared/options.js';
 import { attachHealth, announcersOf, isRefetchRequest, HEALTH_ANNOUNCERS, HINT_MAX_HOLD_MS } from '../shared/delivery-hints.js';
 
@@ -71,7 +71,6 @@ const MAX_PENDING_RELAY_MS = 5000;
 
 /**
  * @typedef {Object} PubSubBusHooks
- * @property {(ws: import('#adapter').WS, topic: string, ctx: import('#adapter').SubscribeContext) => Promise<void>} subscribe - Read the replay generation before the subscribe acknowledgement.
  * @property {(ws: import('#adapter').WS, ctx: { platform: import('#adapter').Platform }) => Promise<void>} open -
  *   Drop-in `hooks.ws.open` that subscribes `ws` to the bus's `systemChannel`
  *   (so `degraded` / `recovered` events reach this connection) and activates
@@ -558,10 +557,13 @@ export function createPubSubBus(client, options = {}) {
 			if (codec && (receiving.publishWire || receiving.receive === 'deliverReceived')) {
 				wireCodecs.receiving(platform, parsed.topic);
 				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true ? true : undefined, parsed.epoch);
+				if (opts.epoch !== undefined) markReplayPlatform(platform);
 				if (receiving.receive === 'deliverReceived') platform.deliverReceived(parsed.topic, parsed.event, parsed.data, { ...opts, wire: codec });
 				else platform.publishWire(parsed.topic, parsed.event, parsed.data, codec, opts);
 			} else {
-				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch));
+				const opts = receivedOptions(parsed.s, undefined, parsed.compress === true, parsed.epoch);
+				if (opts.epoch !== undefined) markReplayPlatform(platform);
+				platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 			}
 			return;
 		}
@@ -582,6 +584,9 @@ export function createPubSubBus(client, options = {}) {
 				});
 			}
 			if (local.length === 0) return;
+			for (let i = 0; i < local.length; i++) {
+				if (local[i].options?.epoch !== undefined) { markReplayPlatform(platform); break; }
+			}
 			mReceived?.inc(local.length);
 			// A peer's platform batched these; this one may not have the batched
 			// lane, and then each message goes out on its own. So does a batch of
@@ -611,7 +616,9 @@ export function createPubSubBus(client, options = {}) {
 			// Re-apply the de-herd window (carried as `j`) and the origin's seq
 			// choice (carried as `s`) so this node's subscribers stagger AND dedup
 			// against the origin's seq space; `relay: false` stops the re-relay.
-			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch));
+			const opts = receivedOptions(parsed.s, parsed.j, parsed.compress, parsed.epoch);
+			if (opts.epoch !== undefined) markReplayPlatform(platform);
+			platform[receiving.receive](parsed.topic, parsed.event, parsed.data, opts);
 		}
 	}
 
@@ -1081,6 +1088,7 @@ export function createPubSubBus(client, options = {}) {
 				return !wire && queued && (MULTI_WORKER_RUNTIME || event === GAP_EVENT) ? true : result;
 			}
 			const publishTraced = (topic, event, data, options) => {
+				if (options?.epoch != null) markReplayPlatform(platform);
 				if (options && options.relay === false) return platform.publish(topic, event, data, options);
 				return traced((traceContext) => {
 					if (receiving.commitReceipts && typeof options?.onCommit === 'function') {
@@ -1103,23 +1111,33 @@ export function createPubSubBus(client, options = {}) {
 				}
 				return false;
 			};
-			const batchTraced = (messages, options) => (!relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
-				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
-					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
-						m => relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext));
-				}
-				const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
+			const markBatchEpochs = (messages) => {
+				if (!Array.isArray(messages)) return;
 				for (let i = 0; i < messages.length; i++) {
-					const m = messages[i];
-					if (!m.options || m.options.relay !== false) {
-						relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext);
-					}
+					if (messages[i]?.options?.epoch != null) { markReplayPlatform(platform); return; }
 				}
-				return results;
-			}));
+			};
+			const batchTraced = (messages, options) => {
+				markBatchEpochs(messages);
+				return !relaysAny(messages) ? platform.batch(messages, options) : traced((traceContext) => {
+					if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
+						return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
+							m => relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext));
+					}
+					const results = platform.batch(relayedBatchLocally(messages, entryReachesSiblings), options);
+					for (let i = 0; i < messages.length; i++) {
+						const m = messages[i];
+						if (!m.options || m.options.relay !== false) {
+							relayTraced(singleEnvelope(m.topic, m.event, m.data, m.options), 1, traceContext);
+						}
+					}
+					return results;
+				});
+			};
 			const publishBatchedTraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
+				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				if (!relaysAny(messages)) { platform.publishBatched(messages, options); return; }
 				traced((traceContext) => {
@@ -1141,6 +1159,7 @@ export function createPubSubBus(client, options = {}) {
 				return traced((traceContext) => relayTraced(prepared.env, 1, traceContext, prepared.json));
 			};
 			const publishWireTraced = (topic, event, data, wire, options) => {
+				if (options?.epoch != null) markReplayPlatform(platform);
 				if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
 					return platform.publishWire(topic, event, data, wire, options);
 				}
@@ -1160,6 +1179,7 @@ export function createPubSubBus(client, options = {}) {
 			// `publishBatched` instead when you want one wire frame per
 			// subscriber per call.
 			const batchUntraced = (messages, options) => {
+				markBatchEpochs(messages);
 				if (receiving.commitReceipts && hasBatchReceipts(messages, options)) {
 					return relayBatchWithReceipts(platform, messages, options, entryReachesSiblings,
 						m => scheduleRelay(stringifyRelayEnvelope(singleEnvelope(m.topic, m.event, m.data, m.options)), 1, m.topic));
@@ -1179,6 +1199,7 @@ export function createPubSubBus(client, options = {}) {
 			const publishBatchedUntraced = (messages, options) => {
 				if (!Array.isArray(messages)) return;
 				if (messages.length === 0) return;
+				markBatchEpochs(messages);
 				messages = collapseByCoalesceKey(messages);
 				const relayable = new Array(messages.length);
 				let count = 0;
@@ -1203,22 +1224,6 @@ export function createPubSubBus(client, options = {}) {
 			const tracing = traceEnabled(platform);
 			const batch = tracing ? batchTraced : batchUntraced;
 			const publishBatched = tracing ? publishBatchedTraced : publishBatchedUntraced;
-			// The subscribe-ack epoch must carry the SAME generation domain
-			// the resume hook later compares against. When a replay tracker
-			// is wired on the source platform it owns the per-topic seq space,
-			// so its cached per-topic generation is the authority - route the
-			// ack to it. Without this bridge the ack would carry the source
-			// platform's single-worker process generation while the resume
-			// hook reads the tracker's small-integer generation, mismatching
-			// on every resume and forcing a cold re-read where gap-fill should
-			// apply. A deployment may still override the source platform's
-			// topicEpoch directly; that path is honoured when no cachedEpoch
-			// tracker is present. Read live so post-wrap wiring propagates.
-			const topicEpoch = (t) => {
-				const r = platform.replay;
-				if (r && typeof r.cachedEpoch === 'function') return r.cachedEpoch(t);
-				return platform.topicEpoch(t);
-			};
 			// A method the platform does not have is undefined on the wrap too, so a
 			// caller's feature check (`if (!platform.batch)`) gives the same answer
 			// through it. Which methods are there is decided here, when wrap() runs;
@@ -1229,6 +1234,7 @@ export function createPubSubBus(client, options = {}) {
 				deliverReceived: receiving.receive === 'deliverReceived' && typeof platform.deliverReceived === 'function'
 					? (...args) => platform.deliverReceived(...args) : undefined,
 				publish(topic, event, data, options) {
+					if (options?.epoch != null) markReplayPlatform(platform);
 					if (options && options.relay === false) return platform.publish(topic, event, data, options);
 					// The bus is this publish's fan-out to every other worker and
 					// instance, so a multi-worker adapter's in-process relay stays off.
@@ -1293,6 +1299,7 @@ export function createPubSubBus(client, options = {}) {
 				// underlying platform lacks per-frame binary wire, so the plugins'
 				// typeof guard degrades gracefully.
 				publishWire: typeof platform.publishWire === 'function' ? (topic, event, data, wire, options) => {
+					if (options?.epoch != null) markReplayPlatform(platform);
 					if (!(wire && wire.shared === true && (!options || options.relay !== false))) {
 						return platform.publishWire(topic, event, data, wire, options);
 					}
@@ -1387,7 +1394,8 @@ export function createPubSubBus(client, options = {}) {
 				bufferedAmount: typeof platform.bufferedAmount === 'function' ? platform.bufferedAmount.bind(platform) : undefined,
 				get closedWsAborts() { return platform.closedWsAborts ?? 0; },
 				// There when a replay tracker or the platform can answer it.
-				topicEpoch: (platform.replay && typeof platform.replay.cachedEpoch === 'function') || typeof platform.topicEpoch === 'function' ? topicEpoch : undefined,
+				topicEpoch: wrapTopicEpoch(platform),
+				get [WRAPPED_PLATFORM]() { return platform[WRAPPED_PLATFORM] ?? platform; },
 				// Framework conventions stashed on the source platform by
 				// app init code (e.g. `platform.replay = createReplay(...)`,
 				// `platform.redis = ioredisClient`) must survive the wrap so
@@ -1448,6 +1456,7 @@ export function createPubSubBus(client, options = {}) {
 			// are forwarded through the latest platform, even if a
 			// previous activate() already started the subscriber.
 			activePlatform = platform;
+			answerAcks(platform);
 			attachTo(platform);
 			activeTracing = traceEnabled(platform);
 			clearIncomingContext = activeTracing ? bindTraceContext(platform, null) : null;
@@ -1501,11 +1510,7 @@ export function createPubSubBus(client, options = {}) {
 			if (sub) closeConnection(sub);
 		},
 
-		hooks: markSideEffectHooks({
-			async subscribe(ws, topic, ctx) {
-				if (ctx?.authorizationOnly) return;
-				await prepareReplayEpoch(ctx?.platform, ctx?.wireTopic ?? topic);
-			},
+		hooks: {
 			async open(ws, ctx) {
 				const platform = ctx && ctx.platform;
 				if (!platform) return;
@@ -1532,7 +1537,7 @@ export function createPubSubBus(client, options = {}) {
 					}
 				}
 			}
-		}, ['subscribe'])
+		}
 	};
 	return bus;
 }

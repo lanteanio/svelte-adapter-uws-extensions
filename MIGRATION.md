@@ -917,10 +917,18 @@ versions before startup and grant the runtime role `EXECUTE` on that function.
 A client carrying the old empty-topic epoch of 0 rehydrates once.
 
 A vacant counter-numbered topic (never published, cleared, expired or evicted)
-now sends a plain `end` for wire replay without an epoch. `gap()` still reports
-truncation for a nonzero position when the store has no current sequence.
-Carry the epoch with a cursor and use `read(topic, sinceSeq, epoch)` to verify
-that retained history can resume it.
+now sends a plain `end` for wire replay without an epoch, and reports truncation
+when an explicit epoch matches a generation whose sequence counter is below the
+requested offset. `gap()` still reports truncation for a nonzero position when
+the store has no current sequence. Carry the epoch with a cursor and use
+`read(topic, sinceSeq, epoch)` to verify that retained history can resume it.
+
+Do not bind `replay.cachedEpoch` directly to `platform.topicEpoch`: a cold cache
+returns `0`, which causes clients to reject live frames carrying the topic's real
+generation and miss their first reconnect gap. Attach `platform.replay = replay`
+when activating a Redis bus (initial `subscribed` acknowledgements omit `epoch`
+without reading the store, and `resumeHook()` confirms the generation on
+reconnect), or set `platform.topicEpoch = () => undefined` without a bus.
 
 ### Ordered alarm generations
 

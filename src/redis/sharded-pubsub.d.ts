@@ -181,7 +181,10 @@ export interface ShardedBus {
 	 * topics like `subscribe` does), `unsubscribe` calls `unfollow`,
 	 * `close` unfollows every topic the connection had subscribed to.
 	 * When a prefix gate rewrites a topic, the bus follows the original
-	 * wire topic carried in the subscribe context.
+	 * wire topic carried in the subscribe context. Subscribe hooks never read
+	 * a replay store, so replay-store outages do not reject subscriptions;
+	 * `activate()` coordinates subscribe-ack generations with `platform.replay`
+	 * and `resumeHook()`.
 	 *
 	 * `subscribe` and `subscribeBatch` are marked as plugin side effects,
 	 * so exporting them as-is does not count as the app taking over the

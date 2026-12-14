@@ -19,7 +19,7 @@ import { clusterClient } from '../helpers/cluster-client.js';
 import { createReplay } from '../../../src/redis/replay.js';
 import { keySlot } from '../../../src/shared/cluster.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
-import { mockWs } from '../../helpers/mock-ws.js';
+import { mockWs, subscribedWs } from '../../helpers/mock-ws.js';
 
 // RedisClient-shaped wrapper around a raw cluster client, prefixed so this
 // suite's keys are isolated. The replay tracker only needs `redis` + `key`;
@@ -175,4 +175,30 @@ describe('replay epoch across a topic slot migration (cluster)', () => {
 		expect(keySlot(epochKey)).toBe(keySlot(seqKey));
 		expect(keySlot(epochKey)).toBe(keySlot(bufKey));
 	});
+
+	it('truncates a nonzero offset against a vacant generation and rehydrates absent topics with null epoch on Cluster', async () => {
+		const vacantTopic = 'vacant-cluster';
+		const vacantEpoch = await replay.currentEpoch(vacantTopic);
+		expect(vacantEpoch).toBeGreaterThan(0);
+
+		platform.reset();
+		const wm = await replay.replay(subscribedWs(vacantTopic), vacantTopic, 5, platform, 'cl-vac', vacantEpoch);
+		expect(wm).toBeUndefined();
+		expect(platform.sent.map(({ event, data }) => ({ event, data }))).toEqual([
+			{ event: 'truncated', data: null },
+			{ event: 'end', data: { reqId: 'cl-vac', truncated: true } }
+		]);
+
+		platform.reset();
+		const hook = replay.resumeHook();
+		const covered = await hook(subscribedWs('absent-cluster'), {
+			lastSeenSeqs: { 'absent-cluster': 2 },
+			lastSeenEpochs: { 'absent-cluster': 12345 },
+			platform
+		});
+		expect(covered).toEqual({});
+		expect(platform.sent.map(({ topic, event, data }) => ({ topic, event, data }))).toEqual([
+			{ topic: '__replay:absent-cluster', event: 'rehydrate', data: { epoch: null } }
+		]);
+	}, 30000);
 });

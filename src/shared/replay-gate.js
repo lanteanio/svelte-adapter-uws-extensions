@@ -1,4 +1,5 @@
 import { adapter, adapterInstalled, adapterModule } from './adapter.js';
+import { noteResumeGeneration } from './topic-generation.js';
 
 // Realtime re-exports the active adapter's admission helper. Its server
 // entry uses Vite aliases for ws and Bunserve. An external Node module
@@ -39,6 +40,37 @@ const authorizeReplay = await replayAdmission();
 export const RESUME_PREAUTHORIZED = Symbol('svti.replay.resume-preauthorized');
 
 /**
+ * Create a per-resume authorization grant that collects confirmed generations
+ * until `createResumeHook` finishes all concurrent topic reads.
+ * @param {Map<string, number | null>} epochs
+ */
+export function createResumeGrant(epochs) {
+	return { [RESUME_PREAUTHORIZED]: true, epochs };
+}
+
+/** @param {unknown} value */
+export function isResumePreauthorized(value) {
+	return value === RESUME_PREAUTHORIZED || Boolean(value && typeof value === 'object' && /** @type {any} */ (value)[RESUME_PREAUTHORIZED] === true);
+}
+
+/**
+ * Record the confirmed generation read by a pre-authorized resume replay.
+ * Deferred grants stage it into the hook's local map; legacy symbol grants
+ * note it directly on the connection's platform.
+ * @param {unknown} preAuthorized
+ * @param {any} platform
+ * @param {string} topic
+ * @param {number | null} epoch
+ */
+export function recordResumeEpoch(preAuthorized, platform, topic, epoch) {
+	if (preAuthorized && typeof preAuthorized === 'object' && /** @type {any} */ (preAuthorized)[RESUME_PREAUTHORIZED] === true && /** @type {any} */ (preAuthorized).epochs instanceof Map) {
+		/** @type {any} */ (preAuthorized).epochs.set(topic, epoch);
+		return;
+	}
+	if (preAuthorized === RESUME_PREAUTHORIZED) noteResumeGeneration(platform, topic, epoch);
+}
+
+/**
  * Hold the adapter's admission slot until storage reads and terminal delivery
  * have finished. The adapter supplies the bounded request id and the `send`
  * every frame of the read goes through: it returns false, and the read stops,
@@ -55,7 +87,7 @@ export const RESUME_PREAUTHORIZED = Symbol('svti.replay.resume-preauthorized');
  * @returns {Promise<T | undefined>}
  */
 export async function serveReplay(ws, topic, platform, reqId, preAuthorized, read) {
-	if (preAuthorized === RESUME_PREAUTHORIZED) {
+	if (isResumePreauthorized(preAuthorized)) {
 		const replayTopic = '__replay:' + topic;
 		return read(reqId, (event, data) => {
 			platform.send(ws, replayTopic, event, data);

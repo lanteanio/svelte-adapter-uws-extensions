@@ -1,4 +1,4 @@
-import type { Platform, SubscribeContext, WebSocket } from '#adapter';
+import type { Platform, WebSocket } from '#adapter';
 import type { PlatformContract } from '#adapter/platform-contract';
 import type { RedisClient } from './index.js';
 import type { MetricsRegistry } from '../prometheus/index.js';
@@ -125,6 +125,12 @@ export interface PubSubBus {
 	 * activation fails, which the bus then retries until deactivate(): on a
 	 * timer that backs off from 1 to 30 seconds, on the next call, and as soon
 	 * as its breaker admits a probe or recovers.
+	 *
+	 * Also installs subscribe-ack generation coordination on `platform`: when a
+	 * replay store is attached (`platform.replay`) or participates in publishes
+	 * or resumes, initial `subscribed` acknowledgements omit `epoch` without
+	 * reading the replay store, and reconnect acknowledgements carry the
+	 * generation confirmed by `resumeHook()`.
 	 */
 	activate(platform: Platform): Promise<void>;
 
@@ -157,8 +163,6 @@ export interface PubSubBus {
 	 */
 	hooks: {
 		open(ws: WebSocket<any>, ctx: { platform: Platform }): Promise<void>;
-		/** After authorization, read the generation of a replay store on the platform before the adapter acknowledges the topic. */
-		subscribe(ws: WebSocket<any>, topic: string, ctx: SubscribeContext): Promise<void>;
 	};
 }
 

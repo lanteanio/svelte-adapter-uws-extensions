@@ -36,7 +36,8 @@ import { withBreaker } from '../shared/breaker.js';
 import { createLruMap } from '../shared/lru-map.js';
 import { eraseReplayUser } from './_replay-maintenance.js';
 import { MAX_REPLAY_EPOCH_CACHE_TOPICS } from '../shared/caps.js';
-import { serveReplay } from '../shared/replay-gate.js';
+import { serveReplay, recordResumeEpoch } from '../shared/replay-gate.js';
+import { markReplayPlatform } from '../shared/topic-generation.js';
 import { decodeStreamFields, replayHasHole, replayGap } from '../shared/replay-envelope.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
@@ -465,7 +466,7 @@ export function createStreamReplay(client, options = {}) {
 	// omitted (it can embed user ids - the metric carries the sanitized label).
 	let warnedStorageFallback = false;
 
-	async function replayGranted(topic, sinceSeq, send, reqId, epoch) {
+	async function replayGranted(topic, sinceSeq, send, reqId, epoch, platform, preAuthorized) {
 		// Same input gate as since(): malformed sinceSeq would fall
 		// through to `'-'` (entire stream) via the prior ternary.
 		// Emit a bare `end` marker so the wire protocol shape is
@@ -475,6 +476,7 @@ export function createStreamReplay(client, options = {}) {
 			return;
 		}
 		const read = await withBreaker(b, () => readGeneration(topic, sinceSeq, epoch, false));
+		recordResumeEpoch(preAuthorized, platform, topic, read.epoch);
 		if (read.stale) {
 			// The cursor belongs to a sequence that restarted since it was
 			// read: replaying the new one from its offset would splice a
@@ -488,7 +490,7 @@ export function createStreamReplay(client, options = {}) {
 		const currentSeq = read.seq;
 		const truncated = read.floor !== null
 			? sinceSeq < read.floor || sinceSeq > currentSeq || missed.length !== read.raw.length
-			: replayHasHole(missed, sinceSeq, currentSeq);
+			: (epoch != null && sinceSeq > currentSeq) || replayHasHole(missed, sinceSeq, currentSeq);
 		if (truncated) {
 			mTruncations?.inc({ topic: mt(topic) });
 			if (!send('truncated', null)) return undefined;
@@ -570,6 +572,7 @@ export function createStreamReplay(client, options = {}) {
 			// the first publish awaits one INFO round trip, subsequent ones read
 			// the resolved value). Passed into the Lua so the dedup field gets an
 			// HPEXPIRE where supported and a whole-hash EXPIRE fallback otherwise.
+			markReplayPlatform(platform);
 			const hexOk = await hexpireProbe.ready();
 
 			let result;
@@ -660,6 +663,7 @@ export function createStreamReplay(client, options = {}) {
 			}
 
 			const publish = replayPublisher(platform);
+			markReplayPlatform(platform);
 			let seq;
 			let reserving = false;
 			let write = new ScriptWrite();
@@ -786,7 +790,7 @@ export function createStreamReplay(client, options = {}) {
 
 		replay(ws, topic, sinceSeq, platform, reqId, epoch, preAuthorized) {
 			return serveReplay(ws, topic, platform, reqId, preAuthorized,
-				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch));
+				(safeReqId, send) => replayGranted(topic, sinceSeq, send, safeReqId, epoch, platform, preAuthorized));
 		},
 
 		async clear() {
@@ -839,8 +843,8 @@ export function createStreamReplay(client, options = {}) {
 
 		/**
 		 * Synchronous best-effort read of a topic's epoch from the in-process
-		 * cache, for the subscribe-ack carrier that cannot await Redis. Wire it
-		 * to `platform.topicEpoch`. Baseline 0 for a topic not yet observed.
+		 * cache (populated by publishes, reads and clearTopic). Returns the
+		 * baseline 0 for a topic not yet observed by this process.
 		 * @param {string} topic
 		 * @returns {number}
 		 */
