@@ -788,6 +788,32 @@ export function createPresence(client, options = {}) {
 		if (heartbeatTimer.unref) heartbeatTimer.unref();
 	}
 
+	const hasRecipients = (topic) => localCounts.has(topic) || syncCounts.has(topic);
+
+	/**
+	 * Re-read one topic's authoritative roster from Redis and broadcast a fresh
+	 * `state` snapshot to local clients after the presence subscriber recovers
+	 * from a reconnect, clearing any remote users who left or were erased while
+	 * pub/sub was interrupted.
+	 * @param {string} topic
+	 * @param {any} platform
+	 */
+	async function reconcileTopic(topic, platform) {
+		if (destroyed || !platform || !hasRecipients(topic)) return;
+		const reader = {};
+		let entries;
+		let shared;
+		let omitted;
+		try {
+			({ entries, shared } = await withBreaker(b, () => beginRoster(topic, reader)));
+		} finally {
+			omitted = endRoster(topic, reader);
+		}
+		if (destroyed || !subscriberCtx.activePlatform || !hasRecipients(topic)) return;
+		const state = rosterState(entries, shared, omitted);
+		emit('__presence:' + topic, 'state', state, subscriberCtx.activePlatform, { relay: false });
+	}
+
 	// Cross-instance subscriber: receives peers' join/leave/update events on the
 	// per-topic channels, routes them into the diff buffer, and forwards topic-key
 	// expiry as an empty state. Owns the duplicate connection, the channel set, the
@@ -803,9 +829,11 @@ export function createPresence(client, options = {}) {
 		observeErasure,
 		isStale,
 		localData,
-		hasRecipients: topic => localCounts.has(topic) || syncCounts.has(topic),
+		hasRecipients,
 		emit,
+		topicHashKey,
 		eventChannel,
+		reconcileTopic,
 		mKeyspaceCleanups,
 		acceptsField: fieldNames.fromServer,
 		transientFields,

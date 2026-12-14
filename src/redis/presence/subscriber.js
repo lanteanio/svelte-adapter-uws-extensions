@@ -29,7 +29,12 @@ import { makePublicData, parseEntries, deepEqual, acceptsDurable } from './data.
 import { EXTENSIONS_ERROR_IDS } from '../../error-registry.js';
 import { emitRegisteredFailure } from '../../shared/diagnostic.js';
 import { keepCommandDataOutOfErrors } from '../../shared/command-errors.js';
-import { openSubscriber, watchLiveness, closeConnection, isReplyError } from '../../shared/redis-subscriber.js';
+import { openSubscriber, watchLiveness, closeConnection, isReplyError, SUBSCRIBER_RESTORED } from '../../shared/redis-subscriber.js';
+import { makeKeys } from './keys.js';
+
+// Maximum concurrent roster reads when reconciling subscribed topics after
+// subscriber reconnect, bounding Redis pressure on large deployments.
+const RESTORE_RECONCILE_CONCURRENCY = 8;
 
 // A sweep that left a master without its keyspace subscription runs again
 // after a delay that doubles from the first value up to the cap.
@@ -141,14 +146,18 @@ function isValidPresencePayload(event, payload) {
  *   isStale: (topic: string, key: string, joined: number | undefined) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
+ *   topicHashKey?: (topic: string) => string,
  *   eventChannel: (topic: string) => string,
+ *   reconcileTopic?: (topic: string, platform: any) => Promise<void>,
  *   mKeyspaceCleanups: { inc: () => void } | null | undefined,
  *   transientFields?: Set<string>,
  *   acceptsField: (k: string) => boolean,
  *   onRemoteMember?: (topic: string, key: string) => void
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, isStale, emit, eventChannel, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, isStale, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
+	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
 	const fieldReads = new Map();
 	function reconcileFields(topic, key, entry) {
@@ -163,7 +172,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		const clock = entry.relayClock;
 		void (async () => {
 			try {
-				const raw = await client.redis.hget(client.key('presence:topic:{' + topic + '}'), key);
+				const raw = await client.redis.hget(topicHashKey(topic), key);
 				if (disposed || !activePlatform || localData.get(topic)?.get(key) !== entry || entry.relayClock !== clock || !raw) return;
 				const stored = parseEntries({ [key]: raw }, acceptsField).get(key);
 				if (!stored?.fields) return;
@@ -266,9 +275,14 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	let keyspaceNodeListener = null;
 	let keyspaceRefreshListener = null;
 
-	// The per-topic hash key prefix; a `del` of a key under it means the topic
-	// emptied (its last per-field TTL lapsed), which we forward as an empty state.
-	const topicPrefix = client.key('presence:topic:{');
+	// The per-topic hash key prefix as Redis delivers it on keyspace events
+	// (driver keyPrefix + application keyPrefix + `presence:topic:{`). When
+	// re-checking key existence on `client.redis`, the driver keyPrefix must be
+	// stripped so ioredis does not prepend it a second time.
+	const driverPrefix = typeof client.redis.options?.keyPrefix === 'string'
+		? client.redis.options.keyPrefix
+		: (typeof client.redis.options?.redisOptions?.keyPrefix === 'string' ? client.redis.options.redisOptions.keyPrefix : '');
+	const fullTopicPrefix = driverPrefix + client.key('presence:topic:{');
 
 	// Forward a whole-topic-hash deletion as an empty state to local subscribers.
 	// The per-topic hash has no whole-key TTL; it is REMOVED (a `del` keyevent) the
@@ -292,14 +306,65 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	// key's owning node on a cluster.
 	function onKeyspaceDel(_pattern, _channel, deletedKey) {
 		if (typeof deletedKey !== 'string') return;
-		if (!deletedKey.startsWith(topicPrefix)) return;
-		if (!activePlatform) return;
-		const topic = deletedKey.slice(topicPrefix.length, -1); // drop the '}' closing the {topic} hash tag
-		client.redis.exists(deletedKey).then((stillThere) => {
-			if (stillThere || !activePlatform) return;
+		if (!deletedKey.startsWith(fullTopicPrefix) || !deletedKey.endsWith('}')) return;
+		if (deletedKey.length <= fullTopicPrefix.length + 1) return;
+		if (disposed || !activePlatform) return;
+		const topic = deletedKey.slice(fullTopicPrefix.length, -1); // drop the '}' closing the {topic} hash tag
+		let unprefixedKey;
+		try {
+			unprefixedKey = topicHashKey(topic);
+		} catch {
+			return;
+		}
+		if (driverPrefix + unprefixedKey !== deletedKey) return;
+		client.redis.exists(unprefixedKey).then((stillThere) => {
+			if (stillThere || disposed || !activePlatform) return;
 			emit('__presence:' + topic, 'state', {}, activePlatform, { relay: false });
 			mKeyspaceCleanups?.inc();
 		}).catch(() => {});
+	}
+
+	let restoreReconciling = false;
+	let restoreReconcileAgain = false;
+
+	function reconcileOnRestore() {
+		if (disposed || !activePlatform || typeof reconcileTopic !== 'function') return;
+		if (restoreReconciling) {
+			restoreReconcileAgain = true;
+			return;
+		}
+		restoreReconciling = true;
+		void (async () => {
+			try {
+				do {
+					restoreReconcileAgain = false;
+					const topics = [];
+					for (const ch of subscribedChannels) {
+						if (!ch.startsWith(eventPrefix)) continue;
+						const topic = ch.slice(eventPrefix.length);
+						if (hasRecipients(topic)) topics.push(topic);
+					}
+					if (topics.length === 0) break;
+					let cursor = 0;
+					const workerCount = Math.min(RESTORE_RECONCILE_CONCURRENCY, topics.length);
+					await Promise.all(Array.from({ length: workerCount }, async () => {
+						while (!disposed && activePlatform) {
+							const index = cursor++;
+							if (index >= topics.length) return;
+							const topic = topics[index];
+							if (!hasRecipients(topic) || !subscribedChannels.has(eventChannel(topic))) continue;
+							try {
+								await reconcileTopic(topic, activePlatform);
+							} catch {
+								// Best-effort: leave failed topics to the next heartbeat or reconnect.
+							}
+						}
+					}));
+				} while (restoreReconcileAgain && !disposed && activePlatform);
+			} finally {
+				restoreReconciling = false;
+			}
+		})();
 	}
 
 	// Redis accepts the psubscribe whether or not keyspace notifications are
@@ -654,12 +719,17 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 			// shared transport, so cap raw bytes before JSON.parse like every
 			// sibling bus module.
 			const busValidator = createBusValidator({ label: 'redis presence', maxBytes: maxEnvelopeBytes });
-			const prefix = client.key('presence:events:');
-			subscriber = openSubscriber(client, 'presence');
-			subscriber.on('error', (err) => {
+			const prefix = eventPrefix;
+			const sub = openSubscriber(client, 'presence');
+			subscriber = sub;
+			sub.on('error', (err) => {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_SUBSCRIBER, { error: err });
 			});
-			subscriber.on('message', (ch, message) => {
+			sub.on(SUBSCRIBER_RESTORED, () => {
+				if (subscriber !== sub || disposed) return;
+				reconcileOnRestore();
+			});
+			sub.on('message', (ch, message) => {
 				if (!ch.startsWith(prefix)) return;
 				if (!busValidator.acceptRaw(message)) return;
 				try {
@@ -890,6 +960,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		// Set first: a sweep awaiting MYID/psubscribe, or a `+node`/error-driven
 		// reconcile, must not repopulate keyspaceSubs with connections nothing quits.
 		disposed = true;
+		restoreReconcileAgain = false;
 		fieldReads.clear();
 		if (idleTimer) {
 			clearTimer(idleTimer);

@@ -34,6 +34,25 @@ const isApplicationTopic = (topic) => typeof topic === 'string' && topic.length 
 	&& !(topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95);
 
 /**
+ * Add every application topic carried by `topics` (a single topic string or
+ * an array of strings / `{ topic }` entries) into `out`, bounded by
+ * `GAP_MAX_LOST_TOPICS`.
+ * @param {string | ReadonlyArray<string | { topic?: unknown }> | null | undefined} topics
+ * @param {Set<string>} out
+ */
+export function collectApplicationTopics(topics, out) {
+	if (typeof topics === 'string') {
+		if (isApplicationTopic(topics) && out.size < GAP_MAX_LOST_TOPICS) out.add(topics);
+	} else if (Array.isArray(topics)) {
+		for (let i = 0; i < topics.length; i++) {
+			const entry = topics[i];
+			const topic = typeof entry === 'string' ? entry : entry?.topic;
+			if (isApplicationTopic(topic) && out.size < GAP_MAX_LOST_TOPICS) out.add(topic);
+		}
+	}
+}
+
+/**
  * Gap notices of one bus.
  *
  * A bus is an external change source for the instance it delivers to: what

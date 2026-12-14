@@ -37,10 +37,17 @@ import { MAX_SHARDED_BUS_TOPICS } from '../shared/caps.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
-import { createRelayQueue } from './_relay-queue.js';
+import {
+	createRelayQueue,
+	chunkRelayEntries,
+	DEACTIVATE_DRAIN_DEADLINE_MS,
+	DEACTIVATE_GAP_DEADLINE_MS,
+	DEADLINE_EXCEEDED,
+	raceDeadline
+} from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
 import { resolvePlatformContract } from '../shared/platform-contract.js';
-import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
+import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_SLICE } from './_gap-notices.js';
 import { execMultiSlot, firstCommandError, isCluster, keySlot } from '../shared/cluster.js';
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { PACKAGE_SOURCE, emitOperationalEvent, emitRegisteredFailure, formatAwayDuration } from '../shared/diagnostic.js';
@@ -751,7 +758,62 @@ export function createShardedBus(client, options = {}) {
 		return topics;
 	}
 
-	function flushLostOnDeactivate(topics, data, jitterMs) {
+	async function drainShardedChunk(chunk, remainingMs, lostTopics) {
+		let totalMessages = 0;
+		for (let i = 0; i < chunk.length; i++) totalMessages += chunk[i].count;
+		let release;
+		try { release = guardBreaker(b); } catch {
+			relayMetrics?.dropped('breaker_open', chunk.length, totalMessages);
+			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
+			return false;
+		}
+		const commands = new Array(chunk.length);
+		const commandTopics = new Array(chunk.length);
+		for (let i = 0; i < chunk.length; i++) {
+			commands[i] = ['spublish', chunk[i].channel, chunk[i].msg];
+			commandTopics[i] = chunk[i].topics;
+		}
+		const started = relayMetrics?.start();
+		let sending;
+		try { sending = execMultiSlot(client.redis, commands); }
+		catch (err) {
+			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
+			b?.failure(err);
+			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
+			return false;
+		}
+		try {
+			const results = await raceDeadline(sending, remainingMs);
+			if (results === DEADLINE_EXCEEDED) {
+				release();
+				relayMetrics?.dropped('deactivated', commands.length, totalMessages);
+				for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
+				return DEADLINE_EXCEEDED;
+			}
+			let failedEnvelopes = 0, failedMessages = 0;
+			for (let c = 0; c < commandTopics.length; c++) {
+				const topics = commandTopics[c];
+				if (results[c] && results[c][0]) {
+					failedEnvelopes++; failedMessages += chunk[c].count;
+					collectApplicationTopics(topics, lostTopics);
+					continue;
+				}
+				for (let i = 0; i < topics.length; i++) mRelayed?.inc({ topic: mt(topics[i]) });
+			}
+			relayMetrics?.settled(started, commands.length, failedEnvelopes, failedMessages);
+			const err = firstCommandError(results);
+			if (err) { b?.failure(err); return false; }
+			b?.success();
+			return true;
+		} catch (err) {
+			relayMetrics?.settled(started, commands.length, commands.length, totalMessages);
+			b?.failure(err);
+			for (let i = 0; i < commandTopics.length; i++) collectApplicationTopics(commandTopics[i], lostTopics);
+			return false;
+		}
+	}
+
+	async function flushLostOnDeactivate(topics, data, jitterMs, deadlineMs) {
 		const commands = [];
 		for (let i = 0; i < topics.length; i++) {
 			const topic = topics[i];
@@ -760,15 +822,19 @@ export function createShardedBus(client, options = {}) {
 			try { commands.push(['spublish', channelFor(topic), msg]); } catch { /* invalid or unroutable topic */ }
 		}
 		if (commands.length === 0) return;
-		try { guardBreaker(b); } catch { return; }
+		let release;
+		try { release = guardBreaker(b); } catch { return; }
 		const onSuccess = () => { try { b?.success(); } catch { /* best-effort on deactivation */ } };
 		const onFailure = (err) => { try { b?.failure(err); } catch { /* best-effort on deactivation */ } };
+		let sending;
+		try { sending = execMultiSlot(client.redis, commands); }
+		catch (err) { onFailure(err); return; }
 		try {
-			execMultiSlot(client.redis, commands).then((results) => {
-				const err = firstCommandError(results);
-				if (err) onFailure(err);
-				else onSuccess();
-			}, onFailure);
+			const results = await raceDeadline(sending, deadlineMs);
+			if (results === DEADLINE_EXCEEDED) { release(); return; }
+			const err = firstCommandError(results);
+			if (err) onFailure(err);
+			else onSuccess();
 		} catch (err) {
 			onFailure(err);
 		}
@@ -1840,7 +1906,7 @@ export function createShardedBus(client, options = {}) {
 		await withSubTimeout(conn.sunsubscribe(channel), 'sunsubscribe on slot ' + keySlot(channel)).catch(() => {});
 	}
 
-	function subClose() {
+	function detachSubscribers() {
 		subOpen = false;
 		subGeneration++;
 		cancelReopen();
@@ -1877,8 +1943,12 @@ export function createShardedBus(client, options = {}) {
 		subStandalone = null;
 		slotRanges = null;
 		subReady = false;
+		return all;
+	}
+
+	function subClose() {
 		// Closed at once: a QUIT waits forever on a master that stopped answering.
-		for (const s of all) {
+		for (const s of detachSubscribers()) {
 			cancelQueuedSubscriptions(s);
 			closeConnection(s);
 		}
@@ -2071,10 +2141,21 @@ export function createShardedBus(client, options = {}) {
 	}
 
 	async function deactivate() {
+		// Synchronously snapshot pending relay work and reset all bus state
+		// before any await, so an activate() meanwhile starts from a clean
+		// slate and new publishes never enter the draining snapshot.
 		stopDashboard?.();
 		stopDashboard = null;
-		gapNotices.flushOutbound(flushLostOnDeactivate);
-		relayQueue.clear();
+		const stolen = relayQueue.steal();
+		const inFlight = relayQueue.inFlight();
+		let pendingLostTopics = [];
+		let gapData = { source: GAP_SOURCE, reason: 'relay-dropped' };
+		let gapJitterMs = GAP_MAX_JITTER_MS;
+		gapNotices.flushOutbound((topics, data, jitterMs) => {
+			pendingLostTopics = topics;
+			gapData = data;
+			gapJitterMs = jitterMs;
+		});
 		wireCodecs.reset();
 		gapNotices.stop();
 		lastInboundRefetchAt = -Infinity;
@@ -2097,22 +2178,81 @@ export function createShardedBus(client, options = {}) {
 		healthFailing = false;
 		subscriberFailedAt = null;
 		reconcileRestored = false;
-		if (!active && !pending) return;
-		active = false;
-		activePlatform = null;
-		activeTracing = false;
-		clearIncomingContext = null;
-		subscribedChannels.clear();
-		// All of it before anything is awaited: an activate() meanwhile starts
-		// from a clean slate.
-		subClose();
-		followCounts.clear();
-		channelRefcounts.clear();
-		pendingChannels.clear();
-		pendingTopics.clear();
-		// A connection from before this deactivate() must not unfollow a topic
-		// that a connection after the next activate() follows.
-		wsFollows = new WeakMap();
+		let subsToClose = [];
+		if (active || pending) {
+			active = false;
+			activePlatform = null;
+			activeTracing = false;
+			clearIncomingContext = null;
+			subscribedChannels.clear();
+			// All of it before anything is awaited: an activate() meanwhile starts
+			// from a clean slate.
+			subsToClose = detachSubscribers();
+			followCounts.clear();
+			channelRefcounts.clear();
+			pendingChannels.clear();
+			pendingTopics.clear();
+			// A connection from before this deactivate() must not unfollow a topic
+			// that a connection after the next activate() follows.
+			wsFollows = new WeakMap();
+		}
+
+		try {
+			if (stolen.length === 0 && pendingLostTopics.length === 0) return;
+			const lostTopics = new Set();
+			collectApplicationTopics(pendingLostTopics, lostTopics);
+			const recordUnsent = (entries, fromIndex) => {
+				let messages = 0;
+				for (let i = fromIndex; i < entries.length; i++) {
+					messages += entries[i].count;
+					collectApplicationTopics(entries[i].topics, lostTopics);
+				}
+				const envelopes = entries.length - fromIndex;
+				if (envelopes > 0) relayMetrics?.dropped('deactivated', envelopes, messages);
+			};
+
+			const drainDeadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
+			let canDrain = true;
+			if (stolen.length > 0) {
+				if (inFlight) {
+					const waited = await raceDeadline(inFlight, drainDeadline - monotonicNow());
+					if (waited === DEADLINE_EXCEEDED) {
+						canDrain = false;
+						recordUnsent(stolen, 0);
+					}
+				}
+				if (canDrain) {
+					const chunks = chunkRelayEntries(stolen);
+					let sentEntries = 0;
+					for (let c = 0; c < chunks.length; c++) {
+						const chunk = chunks[c];
+						const remaining = drainDeadline - monotonicNow();
+						if (remaining <= 0) {
+							recordUnsent(stolen, sentEntries);
+							break;
+						}
+						const outcome = await drainShardedChunk(chunk, remaining, lostTopics);
+						sentEntries += chunk.length;
+						if (outcome === DEADLINE_EXCEEDED || outcome === false) {
+							recordUnsent(stolen, sentEntries);
+							break;
+						}
+					}
+				}
+			} else if (inFlight && pendingLostTopics.length > 0) {
+				await raceDeadline(inFlight, drainDeadline - monotonicNow());
+			}
+
+			if (lostTopics.size > 0) {
+				await flushLostOnDeactivate([...lostTopics], gapData, gapJitterMs, DEACTIVATE_GAP_DEADLINE_MS);
+			}
+		} finally {
+			// Closed at once: a QUIT waits forever on a master that stopped answering.
+			for (const s of subsToClose) {
+				cancelQueuedSubscriptions(s);
+				closeConnection(s);
+			}
+		}
 	}
 
 	// Reserve the shared promise before starting I/O, so every caller waits for

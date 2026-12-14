@@ -20,10 +20,17 @@ import { prepareCoalescedEnvelope, stringifyRelayEnvelope, appendRelayTrace } fr
 import { assert } from '../shared/assert.js';
 import { randomBytes, now, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { fallbackRandom, fallbackHlc } from '../shared/platform-fallback.js';
-import { createRelayQueue } from './_relay-queue.js';
+import {
+	createRelayQueue,
+	chunkRelayEntries,
+	DEACTIVATE_DRAIN_DEADLINE_MS,
+	DEACTIVATE_GAP_DEADLINE_MS,
+	DEADLINE_EXCEEDED,
+	raceDeadline
+} from './_relay-queue.js';
 import { createRelayCodecs } from './_relay-codec.js';
 import { resolvePlatformContract, PLATFORM_ACTIVATION_FAILED } from '../shared/platform-contract.js';
-import { createGapNotices, GAP_EVENT, GAP_SLICE } from './_gap-notices.js';
+import { createGapNotices, collectApplicationTopics, GAP_EVENT, GAP_MAX_JITTER_MS, GAP_SLICE } from './_gap-notices.js';
 import { createBusValidator } from '../shared/bus-validate.js';
 import { isHealthEvent } from '../shared/health-envelope.js';
 import { createRelayMetrics } from './_relay-metrics.js';
@@ -716,13 +723,135 @@ export function createPubSubBus(client, options = {}) {
 
 	const clusterPublisher = isCluster(client.redis) ? createClusterPublisher(client.redis, MAX_PENDING_RELAY_MS) : null;
 
-	function queueFinalGapNotices(topics, data, jitterMs) {
+	async function drainPubSubChunk(target, chunk, remainingMs, lostTopics) {
+		let totalMessages = 0;
+		for (let i = 0; i < chunk.length; i++) totalMessages += chunk[i].count;
+		let release;
+		try { release = guardBreaker(b); } catch {
+			relayMetrics?.dropped('breaker_open', chunk.length, totalMessages);
+			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
+			return false;
+		}
+		const started = relayMetrics?.start();
+		if (chunk.length === 1) {
+			let sending;
+			try { sending = target.publish(channel, chunk[0].msg); }
+			catch (err) {
+				relayMetrics?.settled(started, 1, 1, totalMessages);
+				b?.failure(err);
+				collectApplicationTopics(chunk[0].topics, lostTopics);
+				return false;
+			}
+			try {
+				const res = await raceDeadline(sending, remainingMs);
+				if (res === DEADLINE_EXCEEDED) {
+					release();
+					relayMetrics?.dropped('deactivated', 1, totalMessages);
+					collectApplicationTopics(chunk[0].topics, lostTopics);
+					return DEADLINE_EXCEEDED;
+				}
+				mBatchSize?.observe(1);
+				mRelayed?.inc(totalMessages);
+				relayMetrics?.settled(started, 1, 0, 0);
+				b?.success();
+				return true;
+			} catch (err) {
+				relayMetrics?.settled(started, 1, 1, totalMessages);
+				b?.failure(err);
+				collectApplicationTopics(chunk[0].topics, lostTopics);
+				return false;
+			}
+		}
+		let sending;
+		try {
+			const pipe = target.pipeline();
+			for (let i = 0; i < chunk.length; i++) pipe.publish(channel, chunk[i].msg);
+			sending = pipe.exec();
+		} catch (err) {
+			relayMetrics?.settled(started, chunk.length, chunk.length, totalMessages);
+			b?.failure(err);
+			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
+			return false;
+		}
+		try {
+			const results = await raceDeadline(sending, remainingMs);
+			if (results === DEADLINE_EXCEEDED) {
+				release();
+				relayMetrics?.dropped('deactivated', chunk.length, totalMessages);
+				for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
+				return DEADLINE_EXCEEDED;
+			}
+			mBatchSize?.observe(chunk.length);
+			let relayed = 0, failedEnvelopes = 0;
+			let err = null;
+			for (let i = 0; i < chunk.length; i++) {
+				const reply = results?.[i];
+				if (Array.isArray(reply) && reply.length === 2 && reply[0] === null) relayed += chunk[i].count;
+				else {
+					err ??= reply?.[0];
+					failedEnvelopes++;
+					collectApplicationTopics(chunk[i].topics, lostTopics);
+				}
+			}
+			if (relayed > 0) mRelayed?.inc(relayed);
+			relayMetrics?.settled(started, chunk.length, failedEnvelopes, totalMessages - relayed);
+			if (failedEnvelopes > 0) { b?.failure(err); return false; }
+			b?.success();
+			return true;
+		} catch (err) {
+			relayMetrics?.settled(started, chunk.length, chunk.length, totalMessages);
+			b?.failure(err);
+			for (let i = 0; i < chunk.length; i++) collectApplicationTopics(chunk[i].topics, lostTopics);
+			return false;
+		}
+	}
+
+	async function flushFinalGapNotices(target, topics, data, jitterMs, deadlineMs) {
+		const msgs = [];
 		for (let i = 0; i < topics.length; i++) {
 			const msg = JSON.stringify({ instanceId, topic: topics[i], event: GAP_EVENT, data, s: false, j: jitterMs });
-			// These notices are best-effort and do not owe another notice on loss.
-			// A final notice is a control envelope. No application message
-			// was delivered locally for it, even if discovery gets cancelled.
-			if (validator.acceptRaw(msg)) relayQueue.push(msg, 0);
+			if (validator.acceptRaw(msg)) msgs.push(msg);
+		}
+		if (msgs.length === 0) return;
+		const deadline = monotonicNow() + deadlineMs;
+		for (let offset = 0; offset < msgs.length; offset += 256) {
+			const remaining = deadline - monotonicNow();
+			if (remaining <= 0) return;
+			const slice = msgs.slice(offset, offset + 256);
+			let release;
+			try { release = guardBreaker(b); } catch { return; }
+			let sending;
+			try {
+				if (slice.length === 1) {
+					sending = target.publish(channel, slice[0]);
+				} else {
+					const pipe = target.pipeline();
+					for (let i = 0; i < slice.length; i++) pipe.publish(channel, slice[i]);
+					sending = pipe.exec();
+				}
+			} catch (err) {
+				try { b?.failure(err); } catch { /* best-effort on deactivation */ }
+				return;
+			}
+			try {
+				const res = await raceDeadline(sending, remaining);
+				if (res === DEADLINE_EXCEEDED) { release(); return; }
+				if (slice.length > 1) {
+					let err = null;
+					for (let i = 0; i < slice.length; i++) {
+						const reply = res?.[i];
+						if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== null) {
+							err = reply?.[0] ?? new Error('incomplete pipeline reply');
+							break;
+						}
+					}
+					if (err) { try { b?.failure(err); } catch { /* best-effort */ } return; }
+				}
+				try { b?.success(); } catch { /* best-effort */ }
+			} catch (err) {
+				try { b?.failure(err); } catch { /* best-effort */ }
+				return;
+			}
 		}
 	}
 
@@ -1469,6 +1598,9 @@ export function createPubSubBus(client, options = {}) {
 		},
 
 		async deactivate() {
+			// Synchronously snapshot pending relay work and reset all bus state
+			// before any await, so a back-to-back activate() starts from a clean
+			// slate and new publishes never enter the draining snapshot.
 			stopDashboard?.();
 			stopDashboard = null;
 			wanted = false;
@@ -1485,10 +1617,17 @@ export function createPubSubBus(client, options = {}) {
 				unsubscribeBreaker();
 				unsubscribeBreaker = null;
 			}
-			relayQueue.clear();
-			gapNotices.flushOutbound(queueFinalGapNotices);
-			relayQueue.drainNow();
-			if (clusterPublisher?.cancel()) relayQueue.clear();
+			const stolen = relayQueue.steal();
+			const inFlight = relayQueue.inFlight();
+			let pendingLostTopics = [];
+			let gapData = { source: GAP_SOURCE, reason: 'relay-dropped' };
+			let gapJitterMs = GAP_MAX_JITTER_MS;
+			gapNotices.flushOutbound((topics, data, jitterMs) => {
+				pendingLostTopics = topics;
+				gapData = data;
+				gapJitterMs = jitterMs;
+			});
+			const discoveryCancelled = !!clusterPublisher?.cancel();
 			wireCodecs.reset();
 			gapNotices.stop();
 			lastInboundRefetchAt = -Infinity;
@@ -1504,10 +1643,79 @@ export function createPubSubBus(client, options = {}) {
 			clearIncomingContext = null;
 			const sub = subscriber;
 			subscriber = null;
-			// Closed at once rather than with UNSUBSCRIBE and QUIT: those wait in
-			// the offline queue while Redis is unreachable, and closing the
-			// connection ends its subscriptions anyway.
-			if (sub) closeConnection(sub);
+
+			try {
+				if (stolen.length === 0 && pendingLostTopics.length === 0) return;
+				const lostTopics = new Set();
+				collectApplicationTopics(pendingLostTopics, lostTopics);
+				const recordUnsent = (entries, fromIndex) => {
+					let messages = 0;
+					for (let i = fromIndex; i < entries.length; i++) {
+						messages += entries[i].count;
+						collectApplicationTopics(entries[i].topics, lostTopics);
+					}
+					const envelopes = entries.length - fromIndex;
+					if (envelopes > 0) relayMetrics?.dropped('deactivated', envelopes, messages);
+				};
+
+				const drainDeadline = monotonicNow() + DEACTIVATE_DRAIN_DEADLINE_MS;
+				let canDrain = !discoveryCancelled;
+				if (discoveryCancelled) {
+					recordUnsent(stolen, 0);
+				} else if (stolen.length > 0) {
+					if (inFlight) {
+						const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+						if (!target) {
+							canDrain = false;
+							recordUnsent(stolen, 0);
+						} else {
+							const waited = await raceDeadline(inFlight, drainDeadline - monotonicNow());
+							if (waited === DEADLINE_EXCEEDED) {
+								canDrain = false;
+								recordUnsent(stolen, 0);
+							}
+						}
+					}
+					if (canDrain) {
+						const chunks = chunkRelayEntries(stolen);
+						let sentEntries = 0;
+						for (let c = 0; c < chunks.length; c++) {
+							const chunk = chunks[c];
+							const remaining = drainDeadline - monotonicNow();
+							if (remaining <= 0) {
+								recordUnsent(stolen, sentEntries);
+								break;
+							}
+							const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+							if (!target) {
+								recordUnsent(stolen, sentEntries);
+								break;
+							}
+							const outcome = await drainPubSubChunk(target, chunk, remaining, lostTopics);
+							sentEntries += chunk.length;
+							if (outcome === DEADLINE_EXCEEDED || outcome === false) {
+								recordUnsent(stolen, sentEntries);
+								break;
+							}
+						}
+					}
+				} else if (inFlight && pendingLostTopics.length > 0) {
+					const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+					if (target) await raceDeadline(inFlight, drainDeadline - monotonicNow());
+				}
+
+				if (lostTopics.size > 0 && !discoveryCancelled) {
+					const target = clusterPublisher ? clusterPublisher.readyMaster() : client.redis;
+					if (target) {
+						await flushFinalGapNotices(target, [...lostTopics], gapData, gapJitterMs, DEACTIVATE_GAP_DEADLINE_MS);
+					}
+				}
+			} finally {
+				// Closed at once rather than with UNSUBSCRIBE and QUIT: those wait in
+				// the offline queue while Redis is unreachable, and closing the
+				// connection ends its subscriptions anyway.
+				if (sub) closeConnection(sub);
+			}
 		},
 
 		hooks: {

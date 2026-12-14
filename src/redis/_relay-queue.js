@@ -6,6 +6,56 @@ const MAX_ENTRIES = 8192;
 const MAX_BYTES = 8 * 1024 * 1024;
 const CHUNK_ENTRIES = 256;
 const CHUNK_BYTES = 1024 * 1024;
+export const DEACTIVATE_DRAIN_DEADLINE_MS = 2000;
+export const DEACTIVATE_GAP_DEADLINE_MS = 500;
+export const DEADLINE_EXCEEDED = Symbol('relay-deactivate-deadline');
+
+/**
+ * Race `promise` against a bounded deactivation deadline. Always clears the
+ * timer when settled and absorbs late rejections if the deadline wins.
+ * @template T
+ * @param {Promise<T> | T} promise
+ * @param {number} ms
+ * @returns {Promise<T | typeof DEADLINE_EXCEEDED>}
+ */
+export function raceDeadline(promise, ms) {
+	if (ms <= 0) return Promise.resolve(DEADLINE_EXCEEDED);
+	let timer = null;
+	const timeout = new Promise((resolve) => {
+		timer = setTimer(() => resolve(DEADLINE_EXCEEDED), ms);
+		timer?.unref?.();
+	});
+	const guarded = Promise.resolve(promise);
+	guarded.catch(() => {});
+	return Promise.race([guarded, timeout]).finally(() => {
+		if (timer !== null) clearTimer(timer);
+	});
+}
+
+/**
+ * Split stolen relay entries into chunks respecting the same entry and byte
+ * bounds as live drains.
+ * @template {{ bytes: number }} T
+ * @param {T[]} list
+ * @returns {T[][]}
+ */
+export function chunkRelayEntries(list) {
+	const chunks = [];
+	let i = 0;
+	while (i < list.length) {
+		const chunk = [];
+		let bytes = 0;
+		while (i < list.length && chunk.length < CHUNK_ENTRIES) {
+			const entry = list[i];
+			if (chunk.length && bytes + entry.bytes > CHUNK_BYTES) break;
+			chunk.push(entry);
+			bytes += entry.bytes;
+			i++;
+		}
+		chunks.push(chunk);
+	}
+	return chunks;
+}
 // Minimum time between two overload reports from one queue. An episode ends
 // when the queue empties, and a bursty publisher can start a new one every few
 // milliseconds, so re-arming on the empty queue alone still logs a warning per
@@ -145,9 +195,10 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 			}
 			compactPending();
 		}
-		flight = { oldest, batch, bytes, normalized: false };
+		const active = { oldest, batch, bytes, normalized: false, done: null };
+		flight = active;
 		scheduleExpiry();
-		try { Promise.resolve(submit(batch)).then(settled, settled); }
+		try { active.done = Promise.resolve(submit(batch)).then(settled, settled); }
 		catch { settled(); }
 	}
 	// The first refusal of an episode reports it, unless the previous report
@@ -248,6 +299,26 @@ export function createRelayQueue({ submit, dropped, overflow, metrics, prefix, m
 				stopExpiry();
 			}
 			if (retained === 0) warned = false;
+		},
+		/**
+		 * Synchronously extract all queued (not yet in-flight) entries and reset
+		 * the pending queue state without recording deactivation drops yet, so
+		 * `deactivate()` can flip bus state cleanly before draining the snapshot.
+		 */
+		steal() {
+			if (timer !== null) { clearImmediateTimer(timer); timer = null; }
+			stopExpiry();
+			if (head === entries.length) return [];
+			const stolen = head === 0 ? entries : entries.slice(head);
+			retained -= stolen.length;
+			retainedBytes = flight?.bytes ?? 0;
+			entries = []; head = 0; normalizationHead = 0;
+			if (retained === 0) warned = false;
+			return stolen;
+		},
+		/** Promise that settles when the currently in-flight chunk completes, or null. */
+		inFlight() {
+			return flight?.done ?? null;
 		},
 		clear() {
 			if (timer !== null) { clearImmediateTimer(timer); timer = null; }

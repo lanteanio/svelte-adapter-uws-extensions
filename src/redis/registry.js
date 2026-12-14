@@ -37,6 +37,7 @@ import {
 	randomBytes,
 	now as cachedNow,
 	monotonicNow,
+	wallEpoch,
 	setTimer,
 	clearTimer,
 	setIntervalTimer,
@@ -56,7 +57,7 @@ import {
 	MAX_REGISTRY_USER_INDEX,
 	MAX_REGISTRY_INDEX_VALUES_PER_KEY
 } from '../shared/caps.js';
-import { openSubscriber } from '../shared/redis-subscriber.js';
+import { openSubscriber, SUBSCRIBER_RESTORED } from '../shared/redis-subscriber.js';
 import { escapeScanLiteral } from '../shared/redis-scan.js';
 import { defineOptions, option, interval, timerCeiling, wholeExpiry } from '../shared/options.js';
 import { readIdentity, purgeIdentity, identityKey, identityFromKey, legacyResidueError } from '../shared/forget-identity.js';
@@ -78,10 +79,42 @@ end
 return 0
 `;
 
+// Reserved hash field stored inside the same `conns:<userId>` key when a user
+// is purged. Keeping it in the user's own hash avoids cross-slot scripts on
+// Redis Cluster while letting heartbeats detect a missed `forget` event and
+// retire the stale local registration instead of recreating the row with PII.
+// Contains only a numeric erasure timestamp (no PII) and expires with the row TTL.
+const ERASED_FIELD = '__erased__';
+
+// Atomic erasure on the user's single hash key: deletes all registration fields
+// (including PII attributes) and writes a bounded-TTL tombstone stamp at least
+// as large as the existing row's `ts` and any prior tombstone so clock skew
+// between eraser and owner cannot let a missed-forget heartbeat resurrect the row.
+// Returns 1 if a live registration (`instanceId`) existed, 0 otherwise.
+const PURGE_USER = `
+-- REGISTRY_PURGE
+local key = KEYS[1]
+local erasedField = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local stamp = tonumber(ARGV[3]) or 0
+local existed = redis.call('hexists', key, 'instanceId')
+local existingTs = tonumber(redis.call('hget', key, 'ts') or '0') or 0
+local prev = tonumber(redis.call('hget', key, erasedField) or '0') or 0
+if existingTs > stamp then stamp = existingTs end
+if prev > stamp then stamp = prev end
+if stamp < 1 then stamp = 1 end
+redis.call('del', key)
+redis.call('hset', key, erasedField, string.format('%.0f', stamp))
+redis.call('expire', key, ttl)
+return existed
+`;
+
 // Restore only an absent registration. A surviving older socket must never
 // replace a newer owner or keep that owner's abandoned row alive forever.
 // Replies 2 when it restored the row, 1 when it renewed this instance's row,
-// 0 when another owner or transport holds it. A restore announces the open
+// 0 when another owner or transport holds it, and -1 when an erasure tombstone
+// at or after this registration's timestamp blocks restoration so the caller
+// retires its stale local registration. A restore announces the open
 // on ARGV[6] (empty when the registry keeps no attribute index) from inside
 // the script, so the announcement takes the row's place in Redis order: a
 // newer owner's open, written after the restore, is also announced after it.
@@ -91,6 +124,7 @@ return 0
 // instance's own row still has to re-index the user on peers that applied
 // the close which triggered it. The heartbeat leaves it unset.
 const REGISTRATION_RESTORED = 2;
+const REGISTRATION_ERASED = -1;
 const REFRESH_REGISTRATION = `
 -- REGISTRY_REFRESH
 local function announce()
@@ -101,6 +135,12 @@ local function announce()
 end
 local current = redis.call('hget', KEYS[1], 'instanceId')
 if not current then
+  local erased = tonumber(redis.call('hget', KEYS[1], '__erased__') or '0') or 0
+  local regTs = tonumber(ARGV[3]) or 0
+  if erased > 0 and erased >= regTs then
+    return -1
+  end
+  redis.call('hdel', KEYS[1], '__erased__')
   redis.call('hset', KEYS[1], 'instanceId', ARGV[1], 'sessionId', ARGV[2], 'ts', ARGV[3])
   if ARGV[4] ~= '' then redis.call('hset', KEYS[1], 'attrs', ARGV[4])
   else redis.call('hdel', KEYS[1], 'attrs') end
@@ -497,6 +537,10 @@ export function createConnectionRegistry(client, options) {
 	let nextIndexCheck = Infinity;
 	let indexRefresh = null;
 	let bootstrapPromise = null;
+	/** @type {Set<string> | null} live user mutations observed during a reconcile scan */
+	let reconcileTouched = null;
+	let needsReconcile = false;
+	let reconcileQueued = false;
 
 	function removeIndex(userId) {
 		const prevAttrs = userIdAttrs.get(userId);
@@ -542,8 +586,9 @@ export function createConnectionRegistry(client, options) {
 		}
 	}
 
-	function applyOpenEvent(userId, ownerInstanceId, attrs) {
+	function applyOpenEvent(userId, ownerInstanceId, attrs, fromScan = false) {
 		if (destroyed) return;
+		if (!fromScan) reconcileTouched?.add(userId);
 		indexChecks.delete(userId);
 		if (ownerInstanceId !== instanceId || !localUsers.has(userId)) {
 			const expiresAt = monotonicNow() + ttl * 1000;
@@ -564,6 +609,7 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	function applyCloseEvent(userId, ownerInstanceId) {
+		reconcileTouched?.add(userId);
 		// Also invalidate a read whose expired entry was already removed.
 		const pendingOwner = indexChecks.get(userId)?.owner;
 		if (pendingOwner === null || pendingOwner === ownerInstanceId) indexChecks.delete(userId);
@@ -613,7 +659,10 @@ export function createConnectionRegistry(client, options) {
 		pending.then(
 			(result) => {
 				admittedBreaker(breaker, release)?.success();
-				if (result === 0) withdraw();
+				if (result === REGISTRATION_ERASED) {
+					if (localRefresh.get(userId) === command) applyForgetEvent(userId);
+					else withdraw();
+				} else if (result === 0) withdraw();
 				else if (!localUsers.has(userId)) dropOwnRow(userId);
 			},
 			(err) => { admittedBreaker(breaker, release)?.failure(err); withdraw(); }
@@ -642,6 +691,7 @@ export function createConnectionRegistry(client, options) {
 	//
 	// Returns whether this instance held a registration for the user.
 	function applyForgetEvent(userId) {
+		reconcileTouched?.add(userId);
 		indexChecks.delete(userId);
 		removeIndex(userId);
 		const sessionId = localUsers.get(userId);
@@ -731,7 +781,7 @@ export function createConnectionRegistry(client, options) {
 
 	async function setEntry(userId, sessionId, attrs) {
 		const key = userKey(userId);
-		const now = cachedNow();
+		const now = wallEpoch();
 		const rawAttrs = attrs && Object.keys(attrs).length > 0 ? JSON.stringify(attrs) : '';
 		// The open is announced inside the row's MULTI, and a restore announces
 		// it from the script. An envelope every peer would drop as oversized is
@@ -752,10 +802,11 @@ export function createConnectionRegistry(client, options) {
 			instanceId, sessionId, now, rawAttrs, ttl, announceChannel, announcedUser
 		]);
 		// Apply the fields and expiry in one MULTI/EXEC so readers cannot
-		// observe a new registration before its TTL is set. Only this write
-		// moves the route to the newest socket: the heartbeat never takes a
-		// row from another owner. So it is sent even with an open breaker,
-		// without a verdict.
+		// observe a new registration before its TTL is set. Clearing any prior
+		// erasure tombstone ensures a legitimate re-login after erasure survives
+		// subsequent heartbeats. Only this write moves the route to the newest
+		// socket: the heartbeat never takes a row from another owner. So it is
+		// sent even with an open breaker, without a verdict.
 		const tx = redis.multi();
 		if (rawAttrs) {
 			tx.hset(
@@ -765,11 +816,12 @@ export function createConnectionRegistry(client, options) {
 				'ts', now,
 				'attrs', rawAttrs
 			);
+			tx.hdel(key, ERASED_FIELD);
 		} else {
 			tx.hset(key, 'instanceId', instanceId, 'sessionId', sessionId, 'ts', now);
-			// Best-effort clear: a previous registration may have left an
-			// attrs field; HDEL on a missing field is a no-op.
-			tx.hdel(key, 'attrs');
+			// Best-effort clear: a previous registration or erasure may have left
+			// an attrs or tombstone field; HDEL on missing fields is a no-op.
+			tx.hdel(key, 'attrs', ERASED_FIELD);
 		}
 		tx.expire(key, ttl);
 		// On the wire before the open hook's first await and atomic with
@@ -971,6 +1023,7 @@ export function createConnectionRegistry(client, options) {
 			const result = await withBreaker(breaker, () => redis.hgetall(userKey(userId)));
 			if (!result || !result.instanceId) {
 				if (!localUsers.has(userId) && userIdAttrs.get(userId) === observed) {
+					reconcileTouched?.add(userId);
 					indexChecks.delete(userId);
 					removeIndex(userId);
 				}
@@ -1033,6 +1086,19 @@ export function createConnectionRegistry(client, options) {
 				let envelope;
 				try { envelope = JSON.parse(raw); } catch { return; }
 				handleRegistryEvent(envelope);
+			}
+		});
+		sub.on(SUBSCRIBER_RESTORED, () => {
+			if (subscriber !== sub || destroyed) return;
+			// Re-verify locally-owned rows immediately so any user erased while
+			// the subscriber missed pub/sub is retired without waiting for the
+			// next heartbeat tick, and reconcile the remote attribute index
+			// without clearing live entries while the scan runs.
+			if (localUsers.size > 0) refreshTtls();
+			if (attributes) {
+				needsReconcile = true;
+				if (bootstrapPromise) reconcileQueued = true;
+				else startBootstrap();
 			}
 		});
 		const ready = sub.subscribe(ownPushChannel, eventsChannel).then(() => {
@@ -1102,11 +1168,21 @@ export function createConnectionRegistry(client, options) {
 	}
 
 	function startBootstrap() {
-		if (destroyed || !subscribed || !attributes || bootstrapped || bootstrapPromise) return;
+		if (destroyed || !subscribed || !attributes || bootstrapPromise) return;
+		if (bootstrapped && !needsReconcile) return;
+		const reconcile = needsReconcile;
+		needsReconcile = false;
 		bootstrapped = true;
-		bootstrapPromise = bootstrapIndex().catch(() => {
+		bootstrapPromise = bootstrapIndex(reconcile).catch(() => {
 			bootstrapped = false;
-		}).finally(() => { bootstrapPromise = null; });
+			if (reconcile) needsReconcile = true;
+		}).finally(() => {
+			bootstrapPromise = null;
+			if (reconcileQueued && !destroyed && subscribed) {
+				reconcileQueued = false;
+				startBootstrap();
+			}
+		});
 	}
 
 	function reconcileIndex() {
@@ -1186,7 +1262,7 @@ export function createConnectionRegistry(client, options) {
 		}
 	}
 
-	async function bootstrapIndex() {
+	async function bootstrapIndex(reconcile = false) {
 		const pattern = userKeyPattern();
 		// Cluster-aware iteration mirrors shared/redis-scan.js. On a Cluster
 		// client, SCAN routes to a randomly-sampled node and the remaining
@@ -1195,14 +1271,53 @@ export function createConnectionRegistry(client, options) {
 		const targets = typeof /** @type {any} */ (redis).nodes === 'function'
 			? /** @type {any} */ (redis).nodes('master')
 			: [redis];
-		if (targets.length === 0) { bootstrapped = false; return; }
+		if (targets.length === 0) {
+			bootstrapped = false;
+			if (reconcile) needsReconcile = true;
+			return;
+		}
 		const seen = new Set();
-		for (const node of targets) {
-			await bootstrapFromNode(node, pattern, seen);
+		if (!reconcile) {
+			for (const node of targets) {
+				await bootstrapFromNode(node, pattern, seen, null);
+			}
+			return;
+		}
+		// Reconcile into a fresh map without clearing the live index while SCAN
+		// runs, so `sendTo` never sees an empty window during reconnect. Any live
+		// open/close/forget event that arrives during the scan takes precedence.
+		const priorRemote = new Set();
+		for (const userId of userToInstance.keys()) {
+			if (!localUsers.has(userId)) priorRemote.add(userId);
+		}
+		const touched = new Set();
+		const scanned = new Map();
+		const state = { scanned, hadError: false };
+		reconcileTouched = touched;
+		try {
+			for (const node of targets) {
+				await bootstrapFromNode(node, pattern, seen, state);
+			}
+			if (destroyed) return;
+			for (const [userId, entry] of scanned) {
+				if (touched.has(userId)) continue;
+				applyOpenEvent(userId, entry.instanceId, entry.attrs, true);
+			}
+			if (!state.hadError) {
+				for (const userId of priorRemote) {
+					if (scanned.has(userId) || touched.has(userId) || localUsers.has(userId)) continue;
+					removeIndex(userId);
+				}
+			} else {
+				bootstrapped = false;
+				needsReconcile = true;
+			}
+		} finally {
+			if (reconcileTouched === touched) reconcileTouched = null;
 		}
 	}
 
-	async function bootstrapFromNode(node, pattern, seen) {
+	async function bootstrapFromNode(node, pattern, seen, reconcileState) {
 		let cursor = '0';
 		do {
 			const scanRes = await withBreaker(breaker, () => node.scan(cursor, 'MATCH', pattern, 'COUNT', 100));
@@ -1216,7 +1331,7 @@ export function createConnectionRegistry(client, options) {
 			// returned by SCAN all belong to this master's slot range, so
 			// the pipeline executes locally on `node`.
 			let results;
-			const checks = keys.map((key) => {
+			const checks = reconcileState ? null : keys.map((key) => {
 				const userId = userIdFromKey(key);
 				if (!userId || indexChecks.has(userId)) return null;
 				const record = { owner: userToInstance.get(userId) || null };
@@ -1229,20 +1344,33 @@ export function createConnectionRegistry(client, options) {
 				for (const k of keys) pipe.hgetall(k.slice(prefixLength));
 				results = await readRows(() => pipe.exec());
 			} catch (err) {
-				for (const check of checks) {
-					if (check && indexChecks.get(check.userId) === check.record) indexChecks.delete(check.userId);
+				if (checks) {
+					for (const check of checks) {
+						if (check && indexChecks.get(check.userId) === check.record) indexChecks.delete(check.userId);
+					}
 				}
 				throw err;
 			}
 
 			if (destroyed) return;
 			for (let i = 0; i < keys.length; i++) {
-				const check = checks[i];
-				if (!check || indexChecks.get(check.userId) !== check.record) continue;
-				indexChecks.delete(check.userId);
 				const tuple = (results && results[i]) || [];
 				const err = tuple[0];
 				const entry = tuple[1];
+				if (reconcileState) {
+					if (err) {
+						reconcileState.hadError = true;
+						continue;
+					}
+					if (!entry || !entry.instanceId) continue;
+					const userId = userIdFromKey(keys[i]);
+					if (!userId) continue;
+					reconcileState.scanned.set(userId, { instanceId: entry.instanceId, attrs: parseAttrsField(entry.attrs) });
+					continue;
+				}
+				const check = checks[i];
+				if (!check || indexChecks.get(check.userId) !== check.record) continue;
+				indexChecks.delete(check.userId);
 				if (err || !entry || !entry.instanceId) continue;
 				// Strip the prefix back off to recover the userId. Both
 				// keyPrefix (registry-level) and the client's own keyPrefix
@@ -1250,7 +1378,7 @@ export function createConnectionRegistry(client, options) {
 				const userId = userIdFromKey(keys[i]);
 				if (!userId) continue;
 				const attrs = parseAttrsField(entry.attrs);
-				applyOpenEvent(userId, entry.instanceId, attrs);
+				applyOpenEvent(userId, entry.instanceId, attrs, true);
 			}
 		} while (cursor !== '0');
 	}
@@ -1329,6 +1457,18 @@ export function createConnectionRegistry(client, options) {
 		// A refresh that waited for a busy owner runs only while the breaker is
 		// healthy; a tick probes through its own admission.
 		admit: breaker ? () => breaker.isHealthy : null,
+		onSettled(commands, results) {
+			if (!results || destroyed) return;
+			for (let i = 0; i < results.length; i++) {
+				const tuple = results[i];
+				if (!tuple || tuple[0] !== null || tuple[1] !== REGISTRATION_ERASED) continue;
+				const command = commands[i];
+				const key = refreshKey(command);
+				if (!key.startsWith(userKeyPrefix)) continue;
+				const userId = key.slice(userKeyPrefix.length);
+				if (localRefresh.get(userId) === command) applyForgetEvent(userId);
+			}
+		},
 		onComplete(cycle) {
 			if (!cycle.context) return;
 			const admitted = admittedBreaker(breaker, cycle.context);
@@ -2046,8 +2186,8 @@ export function createConnectionRegistry(client, options) {
 		}
 		try {
 			const [row, legacy] = await Promise.allSettled([
-				redis.del(userKey(userId)),
-				redis.exists(client.key(keyPrefix + 'conns:' + identity.userId))
+				evalCached(redis, PURGE_USER, 1, userKey(userId), ERASED_FIELD, ttl, wallEpoch()),
+				redis.hexists(client.key(keyPrefix + 'conns:' + identity.userId), 'instanceId')
 			]);
 			if (row.status === 'rejected') failure = incompleteErasure(removed, row.reason);
 			else removed = Number(row.value) > 0 ? 1 : 0;
@@ -2108,7 +2248,9 @@ export function createConnectionRegistry(client, options) {
 			applyForgetEvent(userId);
 			let removed = 0;
 			try {
-				const deleted = await withBreaker(breaker, () => redis.del(userKey(userId)));
+				const deleted = await withBreaker(breaker, () =>
+					evalCached(redis, PURGE_USER, 1, userKey(userId), ERASED_FIELD, ttl, wallEpoch())
+				);
 				removed = Number(deleted) > 0 ? 1 : 0;
 				await announceForget(userId);
 				return removed;
@@ -2248,6 +2390,9 @@ export function createConnectionRegistry(client, options) {
 			remoteIndex.clear();
 			indexChecks.clear();
 			bootstrapped = false;
+			needsReconcile = false;
+			reconcileQueued = false;
+			reconcileTouched = null;
 			subscriberReady = null;
 			subscribed = false;
 			if (subscriber) {

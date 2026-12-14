@@ -127,6 +127,13 @@ export function createClusterPublisher(cluster, maxPendingMs) {
 			}
 			return initialMaster(write, enqueued ?? monotonicNow());
 		},
+		/** Return an already-ready master without waiting for startup discovery. */
+		readyMaster() {
+			if (cluster.status === 'ready' || cluster.status === undefined) {
+				return readyMaster(cluster.nodes('master')) ?? null;
+			}
+			return null;
+		},
 		cancel() {
 			const cancelled = waiting.size > 0;
 			warmup?.abort();

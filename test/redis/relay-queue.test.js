@@ -257,7 +257,8 @@ for (const [name, factory, prefix] of [['standard', createPubSubBus, 'pubsub'], 
 		expect(breaker.failure).not.toHaveBeenCalled();
 		await bus.deactivate();
 		await vi.runAllTimersAsync();
-		expect(send).toHaveBeenCalledTimes(1);
+		// Healthy Redis drains the 8192 queued publishes and still emits the gap notice for the 2 queue_full drops.
+		expect(send).toHaveBeenCalledTimes(8193);
 		expect(JSON.parse(send.mock.lastCall[1])).toMatchObject({ topic: 'private-room', event: '__realtime.gap' });
 		expect(breaker.failure).not.toHaveBeenCalled();
 		expect(metrics.serialize()).toContain(prefix + '_relay_queue_envelopes{state="queued"} 0');
@@ -389,12 +390,12 @@ it('keeps final gap notices behind a submitted Redis publish during deactivation
 		wrapped.publish('room', 'event', 'submitted');
 		await vi.advanceTimersByTimeAsync(0);
 		for (let i = 0; i < 8192; i++) wrapped.publish('room', 'event', i);
-		await bus.deactivate();
+		const deactivating = bus.deactivate();
 		await vi.advanceTimersByTimeAsync(10);
 		expect(publish).toHaveBeenCalledTimes(1);
 		pending.resolve(1);
-		await vi.advanceTimersByTimeAsync(2);
-		expect(publish).toHaveBeenCalledTimes(2);
+		await deactivating;
+		expect(publish).toHaveBeenCalledTimes(8193);
 		expect(JSON.parse(publish.mock.lastCall[1])).toMatchObject({ topic: 'room', event: '__realtime.gap' });
 	} finally {
 		pending.resolve(1);

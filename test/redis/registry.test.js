@@ -2194,7 +2194,10 @@ describe('redis connection registry', () => {
 					await expect.poll(() => purge !== null).toBe(true);
 					await purge;
 
-					await expect.poll(() => client.redis.exists(rowKey)).toBe(0);
+					await expect.poll(async () => Object.keys(await client.redis.hgetall(rowKey))).toEqual(['__erased__']);
+					expect(await client.redis.hexists(rowKey, 'instanceId')).toBe(0);
+					expect(await client.redis.pttl(rowKey)).toBeGreaterThan(0);
+					expect(await peer.lookup('u')).toBeNull();
 					evalSpy.mockRestore();
 					publishSpy.mockRestore();
 					await expect.poll(() => peer.sendTo({ tenantId: 't' }, 'room', 'ping', 1)).toBe(0);
@@ -2574,7 +2577,15 @@ describe('redis connection registry', () => {
 			try {
 				await r.hooks.open(wsWithSession({}, 's-1'), { platform });
 				const refusal = Object.assign(new Error('NOPERM'), { command: { name: 'eval', args: ['secret'] } });
-				vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(refusal);
+				const origEval = client.redis.eval.bind(client.redis);
+				let refused = false;
+				vi.spyOn(client.redis, 'eval').mockImplementation(async (script, ...args) => {
+					if (!refused && String(script).includes('REGISTRY_ANNOUNCE')) {
+						refused = true;
+						throw refusal;
+					}
+					return origEval(script, ...args);
+				});
 				const error = await r.purgeUser(null, 'u-1').catch(e => e);
 				expect(error).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 1 });
 				expect(error.cause.command).toEqual({ name: 'eval' });
@@ -2586,7 +2597,7 @@ describe('redis connection registry', () => {
 			}
 		});
 
-		it('throws ERASURE_INCOMPLETE with redacted cause when redis.del fails', async () => {
+		it('throws ERASURE_INCOMPLETE with redacted cause when durable purge fails', async () => {
 			const breaker = createCircuitBreaker({ failureThreshold: 2 });
 			const r = createConnectionRegistry(client, {
 				identify: (ws) => ws.getUserData()?.userId,
@@ -2599,21 +2610,25 @@ describe('redis connection registry', () => {
 				const ws = wsWithSession({ userId: 'u-1', role: 'admin' }, 's-1');
 				await r.hooks.open(ws, { platform });
 
-				const delErr = Object.assign(new Error('READONLY'), {
-					command: { name: 'del', args: [client.key('conns:u-1')] }
+				const purgeErr = Object.assign(new Error('READONLY'), {
+					command: { name: 'eval', args: [client.key('conns:u-1')] }
 				});
-				const delSpy = vi.spyOn(client.redis, 'del').mockRejectedValueOnce(delErr);
+				const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(purgeErr);
 
 				const err = await r.purgeUser(null, 'u-1').catch((e) => e);
 				expect(err).toMatchObject({ code: 'ERASURE_INCOMPLETE', erasureIncomplete: true, removed: 0 });
-				expect(err.cause.command).toEqual({ name: 'del' });
+				expect(err.cause.command).toEqual({ name: 'eval' });
 				expect(err.cause.command).not.toHaveProperty('args');
 				expect(breaker.failures).toBe(1);
-				expect(await client.redis.exists(client.key('conns:u-1'))).toBe(1);
+				expect(await client.redis.hget(client.key('conns:u-1'), 'instanceId')).toBe(r.instanceId);
 
-				delSpy.mockRestore();
+				evalSpy.mockRestore();
 				expect(await r.purgeUser(null, 'u-1')).toBe(1);
-				expect(await client.redis.exists(client.key('conns:u-1'))).toBe(0);
+				expect(await r.lookup('u-1')).toBeNull();
+				const remaining = await client.redis.hgetall(client.key('conns:u-1'));
+				expect(remaining.instanceId).toBeUndefined();
+				expect(remaining.sessionId).toBeUndefined();
+				expect(remaining.attrs).toBeUndefined();
 			} finally {
 				await r.destroy();
 				breaker.destroy();
@@ -2668,14 +2683,14 @@ describe('redis connection registry', () => {
 				await vi.advanceTimersByTimeAsync(10);
 				expect(breaker.state).toBe('probing');
 
-				const delSpy = vi.spyOn(client.redis, 'del').mockRejectedValueOnce(new Error('still down'));
+				const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValueOnce(new Error('still down'));
 				await expect(r.purgeUser(null, 'u-1')).rejects.toMatchObject({
 					code: 'ERASURE_INCOMPLETE',
 					erasureIncomplete: true,
 					removed: 0
 				});
 				expect(breaker.state).toBe('broken');
-				delSpy.mockRestore();
+				evalSpy.mockRestore();
 
 				await vi.advanceTimersByTimeAsync(10);
 				expect(breaker.state).toBe('probing');
