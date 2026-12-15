@@ -164,28 +164,22 @@ describe('redis fence', () => {
 		});
 	});
 
-	describe('reserved prefix and canonical generation parsing', () => {
-		it('rejects fence values starting with the internal generation prefix', async () => {
-			await expect(fence.acquire('task-1', '__fence_v1__:5:abc', 30)).rejects.toThrow('reserved prefix');
-			await expect(fence.acquire('task-1', '__fence_v1__:5:abc', 30, 1)).rejects.toThrow('reserved prefix');
-			await expect(fence.heartbeat('task-1', '__fence_v1__:5:abc', 30)).rejects.toThrow('reserved prefix');
-			await expect(fence.release('task-1', '__fence_v1__:5:abc')).rejects.toThrow('reserved prefix');
-		});
-
-		it('allows fence values containing colons', async () => {
-			expect(await fence.acquire('task-1', 'worker:1:abc', 30, 2)).toBe(true);
-			expect(await fence.heartbeat('task-1', 'worker:1:abc', 30)).toBe(true);
-			await fence.release('task-1', 'worker:1:abc');
-			expect(client._store.has('test:fence:task-1')).toBe(false);
-		});
-
-		it('treats non-canonical generation tags (such as inf or hex) as untagged plain strings', async () => {
-			for (const bad of ['__fence_v1__:inf:abc', '__fence_v1__:1e309:abc', '__fence_v1__:0x1:abc', '__fence_v1__:+5:abc', '__fence_v1__:01:abc']) {
-				client._store.set('test:fence:task-1', bad);
-				expect(await fence.heartbeat('task-1', 'abc', 30)).toBe(false);
-				expect(await fence.acquire('task-1', 'real-fence', 30, 1)).toBe(true);
-				expect(client._store.get('test:fence:task-1')).toBe('__fence_v1__:1:real-fence');
-			}
+	describe('plain string compatibility', () => {
+		it.each([
+			'__fence_v1__:untagged', '__fence_v1__:5:abc', '__fence_v1__:0:abc', '__fence_v1__:1:',
+			'__fence_v1__:inf:abc', '__fence_v1__:1e309:abc', '__fence_v1__:0x1:abc', '__fence_v1__:+5:abc', '__fence_v1__:01:abc',
+			'worker:1:abc', '\ud8002:abc', 'a\0b'
+		])('keeps %j distinct from a tagged owner', async token => {
+			await fence.acquire('job', token, 30);
+			expect(await fence.heartbeat('job', 'abc', 30)).toBe(false);
+			expect(await fence.heartbeat('job', token, 30)).toBe(true);
+			expect(await fence.acquire('job', 'abc', 30, 2)).toBe(true);
+			await fence.release('job', token);
+			expect(await fence.heartbeat('job', 'abc', 30)).toBe(true);
+			expect(await fence.acquire('job', token, 30, 3)).toBe(true);
+			expect(await fence.heartbeat('job', token, 30)).toBe(true);
+			await fence.release('job', token);
+			expect(await fence.heartbeat('job', token, 30)).toBe(false);
 		});
 	});
 });

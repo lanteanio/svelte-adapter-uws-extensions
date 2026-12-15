@@ -467,4 +467,4 @@ The provider exposes `acquire`/`heartbeat`/`release`. The runner pairs each with
 |---|---|---|
 | `keyPrefix` | `'fence:'` | Prefix prepended (after the client keyPrefix) to every fence key |
 
-The Redis side uses two atomic Lua scripts: heartbeat is `if get == fence then pexpire end`, release is `if get == fence then del end`. No fence held by another owner can be released or refreshed by accident.
+The runner passes the row's increasing generation as the fourth argument to `acquire`. Redis atomically rejects an older generation, or the same generation with a different owner. A direct call with three arguments overwrites the key unconditionally. Heartbeat and release compare the full owner string and never touch a key that belongs to another owner.

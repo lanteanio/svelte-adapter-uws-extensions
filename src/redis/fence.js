@@ -21,124 +21,40 @@ import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { defineOptions, option } from '../shared/options.js';
 
-/**
- * Lua: set the fence key with TTL only if the caller's generation is strictly
- * newer than any stored generation (or idempotently matches the same
- * generation and fence value). Legacy plain-string values without a generation
- * tag are treated as untagged and overwritten cleanly during rolling upgrades.
- *
- * KEYS[1] = fence key
- * ARGV[1] = fence value
- * ARGV[2] = TTL in seconds
- * ARGV[3] = generation (positive integer string)
- *
- * Returns 1 if acquired, 0 if rejected by a newer or conflicting generation.
- */
-const ACQUIRE_SCRIPT = `
-local prefix = '__fence_v1__:'
-local v = redis.call('GET', KEYS[1])
-local encoded = prefix .. ARGV[3] .. ':' .. ARGV[1]
-if not v then
-  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
-  return 1
-end
-local curGen = nil
-local curFence = v
-if string.sub(v, 1, #prefix) == prefix then
-  local rest = string.sub(v, #prefix + 1)
-  local sep = string.find(rest, ':', 1, true)
-  if sep then
-    local genStr = string.sub(rest, 1, sep - 1)
-    if string.match(genStr, '^[1-9]%d*$') then
-      local g = tonumber(genStr)
-      if g and g <= 9007199254740991 then
-        curGen = g
-        curFence = string.sub(rest, sep + 1)
-      end
-    end
+// A plain fence can be any nonempty string, including a complete textual
+// generation tag. ED A0 80 encodes a surrogate, which cannot occur in the
+// UTF-8 bytes sent by a string client. Only the script writes that marker.
+const READ_FENCE = `
+local marker = string.char(237, 160, 128)
+local curFence = redis.call('GET', KEYS[1])
+local curGen
+if curFence then
+  local gen, owner = string.match(curFence, '^' .. marker .. '([1-9]%d*):(.+)$')
+  if gen then
+    curGen = tonumber(gen)
+    curFence = owner
   end
 end
-if curGen == nil then
-  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
-  return 1
-end
-local newGen = tonumber(ARGV[3])
-if newGen > curGen or (newGen == curGen and curFence == ARGV[1]) then
-  redis.call('SET', KEYS[1], encoded, 'EX', ARGV[2])
-  return 1
-end
-return 0
 `;
 
-/**
- * Lua: refresh the fence's TTL only if our value still owns the key.
- * Dual-reads both generation-tagged and legacy plain-string values.
- *
- * KEYS[1] = fence key
- * ARGV[1] = expected fence value
- * ARGV[2] = new TTL in milliseconds
- *
- * Returns 1 if still owned (TTL refreshed), 0 if not (key absent or
- * holds a different fence).
- */
-const HEARTBEAT_SCRIPT = `
-local prefix = '__fence_v1__:'
-local v = redis.call('GET', KEYS[1])
-if not v then return 0 end
-local curFence = v
-if string.sub(v, 1, #prefix) == prefix then
-  local rest = string.sub(v, #prefix + 1)
-  local sep = string.find(rest, ':', 1, true)
-  if sep then
-    local genStr = string.sub(rest, 1, sep - 1)
-    if string.match(genStr, '^[1-9]%d*$') then
-      local g = tonumber(genStr)
-      if g and g <= 9007199254740991 then
-        curFence = string.sub(rest, sep + 1)
-      end
-    end
-  end
+// Accept a newer generation or an idempotent retry by its current owner.
+const ACQUIRE_SCRIPT = `${READ_FENCE}
+local generation = tonumber(ARGV[3])
+if curGen and (generation < curGen or (generation == curGen and curFence ~= ARGV[1])) then
+  return 0
 end
-if curFence == ARGV[1] then
-  redis.call('PEXPIRE', KEYS[1], ARGV[2])
-  return 1
-end
-return 0
+redis.call('SET', KEYS[1], marker .. ARGV[3] .. ':' .. ARGV[1], 'EX', ARGV[2])
+return 1
 `;
 
-/**
- * Lua: delete the fence key only if our value still owns it.
- * Dual-reads both generation-tagged and legacy plain-string values.
- *
- * KEYS[1] = fence key
- * ARGV[1] = expected fence value
- *
- * Returns 1 if released, 0 if not (key absent or holds a different
- * fence).
- */
-const RELEASE_SCRIPT = `
-local prefix = '__fence_v1__:'
-local v = redis.call('GET', KEYS[1])
-if not v then return 0 end
-local curFence = v
-if string.sub(v, 1, #prefix) == prefix then
-  local rest = string.sub(v, #prefix + 1)
-  local sep = string.find(rest, ':', 1, true)
-  if sep then
-    local genStr = string.sub(rest, 1, sep - 1)
-    if string.match(genStr, '^[1-9]%d*$') then
-      local g = tonumber(genStr)
-      if g and g <= 9007199254740991 then
-        curFence = string.sub(rest, sep + 1)
-      end
-    end
-  end
-end
-if curFence == ARGV[1] then
-  redis.call('DEL', KEYS[1])
-  return 1
-end
-return 0
+const HEARTBEAT_SCRIPT = `${READ_FENCE}
+if curFence ~= ARGV[1] then return 0 end
+return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+`;
+
+const RELEASE_SCRIPT = `${READ_FENCE}
+if curFence ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
 `;
 
 /**
@@ -189,9 +105,7 @@ export function createRedisFence(client, options = {}) {
 		if (typeof fence !== 'string' || fence.length === 0) {
 			throw new Error('redis fence: fence must be a non-empty string');
 		}
-		if (fence.startsWith('__fence_v1__:')) {
-			throw new Error('redis fence: fence must not start with reserved prefix "__fence_v1__:"');
-		}
+		return fence.toWellFormed();
 	}
 
 	function validateTtl(ttlSec) {
@@ -209,7 +123,7 @@ export function createRedisFence(client, options = {}) {
 		// direct callers and rolling deployments remain compatible.
 		async acquire(taskId, fence, ttlSec, generation) {
 			const key = fullKey(taskId);
-			validateFence(fence);
+			fence = validateFence(fence);
 			validateTtl(ttlSec);
 			if (generation === undefined) {
 				await redis.set(key, fence, 'EX', ttlSec);
@@ -224,7 +138,7 @@ export function createRedisFence(client, options = {}) {
 
 		async heartbeat(taskId, fence, ttlSec) {
 			const key = fullKey(taskId);
-			validateFence(fence);
+			fence = validateFence(fence);
 			validateTtl(ttlSec);
 			const r = await evalCached(redis, HEARTBEAT_SCRIPT, 1, key, fence, ttlSec * 1000);
 			return Number(r) === 1;
@@ -232,7 +146,7 @@ export function createRedisFence(client, options = {}) {
 
 		async release(taskId, fence) {
 			const key = fullKey(taskId);
-			validateFence(fence);
+			fence = validateFence(fence);
 			await evalCached(redis, RELEASE_SCRIPT, 1, key, fence);
 		}
 	};

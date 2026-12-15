@@ -125,6 +125,39 @@ describe('redis fence (integration)', () => {
 	});
 
 	describe('end-to-end fence cycle', () => {
+		it('keeps the successor at the safe integer limit across independent clients', async () => {
+			const peer = createBackendClient({ keyPrefix: 'inttest-fence:' });
+			const other = createRedisFence(peer);
+			const top = Number.MAX_SAFE_INTEGER;
+			try {
+				expect(await fence.acquire('cycle', 'old', 30, top - 1)).toBe(true);
+				expect(await other.acquire('cycle', 'new', 30, top)).toBe(true);
+				expect(await fence.acquire('cycle', 'old', 30, top - 1)).toBe(false);
+				expect(await fence.acquire('cycle', 'old', 30, top)).toBe(false);
+				await expect(fence.acquire('cycle', 'old', 30, top + 1)).rejects.toThrow('safe integer');
+				await fence.release('cycle', 'old');
+				expect(await other.heartbeat('cycle', 'new', 30)).toBe(true);
+			} finally { await peer.quit(); }
+		});
+
+		it('keeps legacy text unambiguous during generation handover', async () => {
+			const key = client.key('fence:cycle');
+			const legacy = '__fence_v1__:5:abc';
+			await client.redis.set(key, legacy, 'EX', 30);
+			expect(await fence.heartbeat('cycle', legacy, 30)).toBe(true);
+			expect(await fence.heartbeat('cycle', 'abc', 30)).toBe(false);
+			expect(await fence.acquire('cycle', 'abc', 30, 2)).toBe(true);
+			expect(await fence.acquire('cycle', 'late', 30, 1)).toBe(false);
+			for (const text of [legacy, '\ud8002:abc', await client.redis.get(key)]) {
+				expect(await fence.heartbeat('cycle', text, 30)).toBe(false);
+				await fence.release('cycle', text);
+			}
+			expect(await fence.heartbeat('cycle', 'abc', 30)).toBe(true);
+			expect(await fence.acquire('cycle', legacy, 30, 3)).toBe(true);
+			await fence.release('cycle', legacy);
+			expect(await client.redis.exists(key)).toBe(0);
+		});
+
 		it('acquire, heartbeat several times, release leaves no Redis key behind', async () => {
 			await fence.acquire('cycle', 'fence-a', 5);
 			expect(await fence.heartbeat('cycle', 'fence-a', 5)).toBe(true);
