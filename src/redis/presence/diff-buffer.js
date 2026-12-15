@@ -126,6 +126,26 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		armDiffFlush(platform);
 	}
 
+	// A restored roster supersedes even a throttled pre-disconnect diff.
+	// Keep only live transient changes made while that roster was read.
+	function replaceWithState(topic, changes, state, platform) {
+		const entries = pendingDiffs.get(topic);
+		if (entries) pendingDiffs.delete(topic);
+		try {
+			emit('__presence:' + topic, 'state', state, platform, { relay: false });
+		} catch (error) {
+			if (entries && !pendingDiffs.has(topic)) pendingDiffs.set(topic, entries);
+			throw error;
+		}
+		if (!entries || !transientFields.size) return;
+		for (const key of entries.keys()) {
+			const fields = changes.get(key)?.fields;
+			if (!fields || !state[key] || pendingDiffs.get(topic)?.has(key)) continue;
+			const changed = mergeFields(newFieldMap(), fields, name => transientFields.has(name));
+			if (Object.keys(changed).length) bufferUpdate(topic, key, changed, platform);
+		}
+	}
+
 	function flushPendingDiffs() {
 		if (diffFlushTimer !== null) {
 			clearTimer(diffFlushTimer);
@@ -189,5 +209,5 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		diffFlushPlatform = null;
 	}
 
-	return { bufferDiff, bufferUpdate, flushPendingDiffs, dispose };
+	return { bufferDiff, bufferUpdate, replaceWithState, flushPendingDiffs, dispose };
 }

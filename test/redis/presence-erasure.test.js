@@ -256,6 +256,89 @@ it('still sends the leave when only the optional token exceeds maxEnvelopeBytes'
 	expect(viewer.roster()).not.toHaveProperty('alice');
 });
 
+async function holdRecovery(subscriber) {
+	const read = client.redis.hgetall.bind(client.redis);
+	const captured = Promise.withResolvers(), resume = Promise.withResolvers();
+	const calls = vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
+		const snapshot = await read(key);
+		captured.resolve();
+		await resume.promise;
+		return snapshot;
+	});
+	subscriber.listeners.get(SUBSCRIBER_RESTORED)();
+	await captured.promise;
+	return { resume, calls };
+}
+
+it('retains pending changes if the recovered state cannot be sent', async () => {
+	const viewer = worker({ binary: false, topicThrottle: 60000 });
+	await viewer.join('local');
+	const subscriber = client._pubsubHandlers.find(h => h.channels.has(client.key('presence:events:room')));
+	const peer = worker();
+	await peer.join('fresh');
+	const publish = vi.spyOn(viewer.platform, 'publish').mockImplementationOnce(() => { throw new Error('unavailable'); });
+	subscriber.listeners.get(SUBSCRIBER_RESTORED)();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(publish.mock.calls[0][1]).toBe('state');
+	expect(viewer.roster().fresh.name).toBe('fresh');
+});
+
+it('replaces buffered changes on recovery without losing other rooms or fresh transient updates', async () => {
+	const options = { transient: ['typing'], topicThrottle: 60000 };
+	const viewer = worker(options);
+	const local = await viewer.join('local');
+	const subscriber = client._pubsubHandlers.find(h => h.channels.has(client.key('presence:events:room')));
+	viewer.tracker.flushDiffs();
+	viewer.platform.reset();
+	const host = worker(options);
+	const out = await host.join('out');
+	const back = await host.join('back', 'Old');
+	const keep = await host.join('keep');
+	await host.tracker.leave(back, host.platform);
+	const channel = client.key('presence:events:room');
+	subscriber.channels.delete(channel);
+	await host.tracker.leave(out, host.platform);
+	await host.join('back', 'Live');
+	await host.tracker.update(keep, 'room', { color: 'fresh' }, host.platform);
+	subscriber.channels.add(channel);
+	const { resume } = await holdRecovery(subscriber);
+	await viewer.tracker.join(local, 'other', viewer.platform);
+	await host.tracker.update(keep, 'room', { typing: true }, host.platform);
+	resume.resolve();
+	await vi.advanceTimersByTimeAsync(0);
+	const state = viewer.platform.published.find(f => f.event === 'state').data;
+	expect(state).toEqual({
+		local: { id: 'local', name: 'local' },
+		back: { id: 'back', name: 'Live' },
+		keep: { id: 'keep', name: 'keep', color: 'fresh' }
+	});
+	viewer.tracker.flushDiffs();
+	const diffs = viewer.platform.published.filter(f => f.event === 'diff');
+	expect(diffs.find(f => f.topic === ROOM)?.data).toEqual({ joins: {}, leaves: {}, updates: { keep: { typing: true } } });
+	expect(diffs.find(f => f.topic === '__presence:other')?.data.joins.local.id).toBe('local');
+});
+
+it('reads a fresh roster once if too many distinct changes arrive during recovery', async () => {
+	const viewer = worker();
+	await viewer.join('local');
+	const channel = client.key('presence:events:room');
+	const subscriber = client._pubsubHandlers.find(h => h.channels.has(channel));
+	const host = worker();
+	const out = await host.join('out');
+	const { resume, calls: reads } = await holdRecovery(subscriber);
+	await host.tracker.leave(out, host.platform);
+	for (let i = 0; i < 4200; i++) {
+		await client.redis.publish(channel, JSON.stringify({
+			instanceId: 'other', topic: 'room', event: 'leave', payload: { key: 'old' + i, data: {} }
+		}));
+	}
+	resume.resolve();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(reads).toHaveBeenCalledTimes(2);
+	const states = viewer.platform.published.filter(f => f.event === 'state');
+	expect(states.map(f => f.data)).toEqual([{ local: { id: 'local', name: 'local' } }]);
+});
+
 it('keeps changes delivered while the reconnect roster is in flight', async () => {
 	const viewer = worker({ transient: ['typing'] });
 	const local = await viewer.join('local');
@@ -268,16 +351,7 @@ it('keeps changes delivered while the reconnect roster is in flight', async () =
 	viewer.tracker.flushDiffs();
 	viewer.platform.reset();
 
-	const read = client.redis.hgetall.bind(client.redis);
-	const captured = Promise.withResolvers(), resume = Promise.withResolvers();
-	const calls = vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
-		const snapshot = await read(key);
-		captured.resolve();
-		await resume.promise;
-		return snapshot;
-	});
-	subscriber.listeners.get(SUBSCRIBER_RESTORED)();
-	await captured.promise;
+	const { resume, calls } = await holdRecovery(subscriber);
 	await peer.tracker.leave(old, peer.platform);
 	expect(await peer.tracker.purgeUser(null, 'erased')).toBe(1);
 	expect(await peer.tracker.purgeUser(null, 'back')).toBe(1);
