@@ -109,7 +109,7 @@ function positive(v, fallback) {
 /**
  * @typedef {Object} TopicBroadcastOptions
  * @property {string} [keyPrefix=''] - Prefix prepended to the coordinator's channel and presence key (stacks with the client's own `keyPrefix`). Lets two logical coordinators on one ioredis client stay separate.
- * @property {number} [requestTimeoutMs=5000] - Default whole-fan-out budget for `broadcast(...)` when the call omits `timeoutMs`. The hard ceiling: the call resolves no later than this even if a recorded instance never answers.
+ * @property {number} [requestTimeoutMs=5000] - Default reply budget for `broadcast(...)`. Local socket timers can settle later by the synchronous fan-out time, capped at one extra budget.
  * @property {number} [heartbeat=10000] - Presence refresh interval in ms. Each tick re-stamps this instance's score and evicts instances stale beyond the TTL.
  * @property {number} [presenceTtlMs] - How long (ms) an instance counts as live after its last heartbeat. Default `heartbeat * 3` so a GC pause inside one missed beat does not drop a live instance from the early-completion set.
  * @property {number} [maxEnvelopeBytes=1048576] - Bound inbound envelopes before JSON.parse and outbound encoded bytes. Oversized requests reject with RangeError before serving local subscribers; oversized replies are withheld and reported, so the requester may wait until its timeout.
@@ -418,10 +418,9 @@ export function createTopicBroadcast(client, options = {}) {
 		 * Broadcast a request to every subscriber of `topic` across the cluster
 		 * and resolve with the FLAT list of per-subscriber outcomes
 		 * (`Array<{ ok, reply } | { ok: false, error }>`) - this instance's own
-		 * subscribers first, then every other live instance's. Resolves as soon
-		 * as every live instance has answered, or at `timeoutMs`, whichever comes
-		 * first; a subscriber/instance that does not answer in time simply does
-		 * not contribute (partial-success).
+		 * subscribers first, then every other live instance's. The deadline ends
+		 * peer collection. Allow local socket timers a bounded interval to settle
+		 * if the handler started them at different times.
 		 *
 		 * @param {string} topic @param {string} event @param {any} [data]
 		 * @param {{ timeoutMs?: number }} [opts]
@@ -452,7 +451,7 @@ export function createTopicBroadcast(client, options = {}) {
 			}
 			ensureSubscriber();
 
-			// One deadline covers discovery, local service and peer replies.
+			// Discovery, local dispatch and peer replies share one deadline.
 			// Discovery is a completion hint, so a stalled read cannot delay
 			// publication or prevent collecting the replies already available.
 			const deadline = monotonicNow() + timeoutMs;
@@ -460,7 +459,7 @@ export function createTopicBroadcast(client, options = {}) {
 			const received = new Set();
 			const collected = [];
 			let remaining = null;
-			let localReplies = null;
+			let localReplies = null, localTimer = null;
 			let peerResult = overflow ? 'overflow' : null;
 			let finished = false;
 			let expiring = false;
@@ -478,13 +477,21 @@ export function createTopicBroadcast(client, options = {}) {
 			function expire() {
 				if (finished || expiring) return;
 				expiring = true;
-				setImmediateTimer(() => finish('timeout'));
+				setImmediateTimer(() => {
+					if (finished) return;
+					if (localReplies || localTimer === null) return finish('timeout');
+					// Stop collecting peers now. Only the local fan-out may still
+					// have socket timeouts already scheduled for a later turn.
+					peerResult = 'timeout';
+					send?.();
+				});
 			}
 
 			function finish(result) {
 				if (finished) return;
 				finished = true;
 				clearTimer(timer);
+				if (localTimer !== null) clearTimer(localTimer);
 				if (grace) clearTimer(grace);
 				if (!overflow) pending.delete(ref);
 				// The deadline bounds reply collection. A slow SUBSCRIBE must
@@ -517,7 +524,23 @@ export function createTopicBroadcast(client, options = {}) {
 			Promise.resolve().then(() => {
 				const left = deadline - monotonicNow();
 				if (finished || left <= 0) return [];
-				return serve?.(topic, event, data, { timeoutMs: subscriberBudget(left) });
+				const budget = Math.max(1, Math.floor(left));
+				const replies = serve?.(topic, event, data, { timeoutMs: budget });
+				// requestTopic starts socket timers in sequence, then returns one
+				// promise for the entire array. Queue the same delay after the
+				// last timer so timer rounding cannot put our cutoff ahead of it.
+				const sent = monotonicNow();
+				if (!finished && replies && sent + budget > deadline) {
+					const wait = Math.min(budget, Math.ceil(deadline + timeoutMs - sent));
+					if (wait > 0) {
+						localTimer = setTimer(() => {
+							localTimer = null;
+							if (expiring) setImmediateTimer(() => finish('timeout'));
+						}, wait);
+						localTimer.unref?.();
+					}
+				}
+				return replies;
 			}).catch(() => []).then(replies => {
 				if (finished) return;
 				// An event-loop stall may have delayed the timeout callback.

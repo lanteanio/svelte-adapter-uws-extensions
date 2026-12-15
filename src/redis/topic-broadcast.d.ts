@@ -17,7 +17,7 @@ export interface TopicBroadcastOptions {
 	keyPrefix?: string;
 
 	/**
-	 * Default whole-fan-out budget for `broadcast(...)` when the call omits
+	 * Default reply budget for `broadcast(...)` when the call omits
 	 * `timeoutMs`. Covers presence lookup, local subscribers and remote
 	 * replies together. Values above 2147483647 ms are rejected.
 	 * @default 5000
@@ -76,10 +76,11 @@ export interface TopicBroadcast {
 	 * Broadcast a request to every subscriber of `topic` across the cluster
 	 * and resolve with the flat list of per-subscriber outcomes - this
 	 * instance's own subscribers first, then every other live instance's.
-	 * Resolves as soon as every live instance has answered, or after one final
-	 * event-loop turn past `timeoutMs` so replies already buffered in the socket
-	 * are collected; a non-answering subscriber/instance simply does not
-	 * contribute (partial-success). When presence reads fail, the coordinator
+	 * Resolves once every live instance answers. At `timeoutMs`, peer collection
+	 * ends after one turn to read buffered replies. Local socket timers may
+	 * settle later by the time spent starting them synchronously. The total
+	 * timer budget is at most twice `timeoutMs`, plus a final event-loop turn.
+	 * When presence reads fail, the coordinator
 	 * falls back to peers known within `presenceTtlMs`, or waits out one full
 	 * `timeoutMs` to discover who answers. The budget includes discovery and
 	 * local replies. If the reply subscription is still starting at the

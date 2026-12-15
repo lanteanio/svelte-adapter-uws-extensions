@@ -135,6 +135,50 @@ describe('redis topic-broadcast coordinator', () => {
 		});
 		afterEach(() => { resetRuntimeEnv(); vi.useRealTimers(); });
 
+		it('keeps the entire local reply budget and reserves transport time only for peers', async () => {
+			const origin = make(), peer = make();
+			const reply = (_topic, _event, _data, { timeoutMs }) => new Promise(resolve => {
+				setTimeout(() => resolve(['reply']), 220);
+				setTimeout(() => resolve(['timeout']), timeoutMs);
+			});
+			origin.onRequest(reply);
+			peer.onRequest(reply);
+			await vi.advanceTimersByTimeAsync(0);
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 250 });
+			await vi.advanceTimersByTimeAsync(251);
+			expect(await result).toEqual(['reply', 'timeout']);
+		});
+
+		it.each([12, 70])('keeps early local replies when socket setup takes %i ms', async setup => {
+			const origin = make(), peer = make();
+			origin.onRequest((_topic, _event, _data, { timeoutMs }) => {
+				const first = Promise.resolve('reply');
+				vi.advanceTimersByTime(setup); // Synchronous work sending to other subscribers.
+				const last = new Promise(resolve => setTimeout(() => resolve('timeout'), timeoutMs));
+				return Promise.all([first, last]);
+			});
+			const late = Promise.withResolvers();
+			peer.onRequest(() => late.promise);
+			await vi.advanceTimersByTimeAsync(0);
+			setTimeout(() => late.resolve(['late']), 205);
+			const result = origin.broadcast('room', 'ping', null, { timeoutMs: 200 });
+			await vi.advanceTimersByTimeAsync(275);
+			expect(await result).toEqual(['reply', 'timeout']);
+		});
+
+		it.each([[75, 151], [100, 176], [1000, 1076]])('bounds local timer settlement for a %i ms timeout', async (timeoutMs, limit) => {
+			const origin = make();
+			origin.onRequest(() => {
+				vi.advanceTimersByTime(75);
+				return new Promise(() => {});
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const start = performance.now();
+			const elapsed = origin.broadcast('room', 'ping', null, { timeoutMs }).then(() => performance.now() - start);
+			await vi.advanceTimersByTimeAsync(limit + 1);
+			expect(await elapsed).toBe(limit);
+		});
+
 		it('keeps peer replies when the local handler misses the deadline', async () => {
 			const origin = make({ requestTimeoutMs: 10 }), peer = make();
 			const local = Promise.withResolvers();
