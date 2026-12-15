@@ -82,7 +82,7 @@ import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCR
 import { makeKeys } from './presence/keys.js';
 import { deepEqual, parseEntries, setLocalData, makePublicData, snapshotClock, acceptsDurable } from './presence/data.js';
 import { createLocalIndex } from './presence/local-index.js';
-import { newFieldMap, withoutReservedNames } from './presence/field-policy.js';
+import { mergeFields, newFieldMap, withoutReservedNames } from './presence/field-policy.js';
 import { createDiffBuffer } from './presence/diff-buffer.js';
 import { createSubscriber } from './presence/subscriber.js';
 import { createPresenceState } from './presence/state.js';
@@ -299,7 +299,7 @@ export function createPresence(client, options = {}) {
 	const { indexAdd, indexRemove, socketsFor, findOtherWsData, topicKeyCount, clear: clearIndex } = createLocalIndex(wsTopics);
 
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
-	const { bufferDiff: queueDiff, bufferUpdate, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
+	const { bufferDiff: queueDiff, bufferUpdate: queueUpdate, flushPendingDiffs, dispose: disposeDiffBuffer } = createDiffBuffer({
 		emit,
 		localData,
 		publicData,
@@ -452,12 +452,28 @@ export function createPresence(client, options = {}) {
 		return newest;
 	}
 
+	// Only the bounded set of topics currently being restored needs a record
+	// of changes. Coalesce by member so a busy room never has to retry a read.
+	const restoring = new Map();
 	function bufferDiff(topic, op, key, data, platform) {
 		// A later observer must not join a read started before this local
 		// or remote departure, even while the diff is still buffered.
-		if (op === 'leave') hgetallInflight.delete(topicHashKey(topic));
+		const changes = restoring.get(topic);
+		if (op === 'leave' || changes) hgetallInflight.delete(topicHashKey(topic));
+		if (changes) changes.set(key, { op, data: op === 'join' ? data : null });
 		if (!platform) return;
 		queueDiff(topic, op, key, data, platform);
+	}
+
+	function bufferUpdate(topic, key, changed, platform) {
+		const changes = restoring.get(topic);
+		if (changes) {
+			hgetallInflight.delete(topicHashKey(topic));
+			let delta = changes.get(key);
+			if (!delta) changes.set(key, delta = { op: 'update' });
+			if (delta.op !== 'leave') mergeFields(delta.fields ??= newFieldMap(), changed, name => !transientFields.has(name));
+		}
+		queueUpdate(topic, key, changed, platform);
 	}
 
 	// Heartbeat: refresh timestamps on local entries, TTL on hash keys,
@@ -865,16 +881,35 @@ export function createPresence(client, options = {}) {
 	async function reconcileTopic(topic, platform) {
 		if (destroyed || !platform || !hasRecipients(topic)) return;
 		const reader = {};
+		const changes = new Map();
+		// A coalesced read from before the interruption can miss the very
+		// changes that recovery is meant to restore.
+		hgetallInflight.delete(topicHashKey(topic));
+		restoring.set(topic, changes);
 		let entries;
 		let shared;
 		let omitted;
 		try {
 			({ entries, shared } = await withBreaker(b, () => beginRoster(topic, reader)));
+			if (restoring.get(topic) !== changes) return;
 		} finally {
+			restoring.delete(topic);
 			omitted = endRoster(topic, reader);
 		}
 		if (destroyed || !subscriberCtx.activePlatform || !hasRecipients(topic)) return;
 		const state = rosterState(entries, shared, omitted);
+		for (const [key, delta] of changes) {
+			if (delta.op === 'leave') {
+				delete state[key];
+				continue;
+			}
+			const local = localData.get(topic)?.get(key);
+			if (local) state[key] = publicData(local);
+			else {
+				if (delta.op === 'join') state[key] = copyRosterData(delta.data);
+				if (state[key] && delta.fields) mergeFields(state[key], delta.fields);
+			}
+		}
 		emit('__presence:' + topic, 'state', state, subscriberCtx.activePlatform, { relay: false });
 	}
 
@@ -2707,6 +2742,7 @@ export function createPresence(client, options = {}) {
 		async clear() {
 			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
 			hgetallInflight.clear();
+			restoring.clear();
 			erasures.clear();
 			erasureCounts.clear();
 			recentMemberships.clear();
@@ -2744,6 +2780,7 @@ export function createPresence(client, options = {}) {
 			refreshTopics.stop();
 			destroyed = true;
 			hgetallInflight.clear();
+			restoring.clear();
 			erasures.clear();
 			erasureCounts.clear();
 			recentMemberships.clear();

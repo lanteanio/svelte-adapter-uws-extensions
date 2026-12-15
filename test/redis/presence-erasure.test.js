@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPresence } from '../../src/redis/presence.js';
 import { createCircuitBreaker } from '../../src/shared/breaker.js';
+import { SUBSCRIBER_RESTORED } from '../../src/shared/redis-subscriber.js';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockPlatform } from '../helpers/mock-platform.js';
 import { mockWs } from '../helpers/mock-ws.js';
@@ -253,6 +254,53 @@ it('still sends the leave when only the optional token exceeds maxEnvelopeBytes'
 	expect(viewer.roster().alice?.name).toBe('alice');
 	await host.tracker.leave(ws, host.platform);
 	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('keeps changes delivered while the reconnect roster is in flight', async () => {
+	const viewer = worker({ transient: ['typing'] });
+	const local = await viewer.join('local');
+	const subscriber = client._pubsubHandlers.find(h => h.channels.has(client.key('presence:events:room')));
+	const peer = worker({ transient: ['typing'] });
+	const old = await peer.join('gone');
+	const keep = await peer.join('keep');
+	await peer.join('erased');
+	await peer.join('back', 'Old');
+	viewer.tracker.flushDiffs();
+	viewer.platform.reset();
+
+	const read = client.redis.hgetall.bind(client.redis);
+	const captured = Promise.withResolvers(), resume = Promise.withResolvers();
+	const calls = vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async key => {
+		const snapshot = await read(key);
+		captured.resolve();
+		await resume.promise;
+		return snapshot;
+	});
+	subscriber.listeners.get(SUBSCRIBER_RESTORED)();
+	await captured.promise;
+	await peer.tracker.leave(old, peer.platform);
+	expect(await peer.tracker.purgeUser(null, 'erased')).toBe(1);
+	expect(await peer.tracker.purgeUser(null, 'back')).toBe(1);
+	await peer.join('back', 'New');
+	const added = await peer.join('new');
+	await peer.tracker.update(added, 'room', { color: 'blue', typing: true }, peer.platform);
+	await viewer.tracker.update(local, 'room', { color: 'green' }, viewer.platform);
+	for (let i = 0; i < 10; i++) {
+		await peer.tracker.update(keep, 'room', { value: i, typing: true }, peer.platform);
+		viewer.tracker.flushDiffs();
+	}
+	const reads = calls.mock.calls.length;
+	resume.resolve();
+	await vi.advanceTimersByTimeAsync(0);
+	const states = viewer.platform.published.filter(f => f.event === 'state');
+	expect(states).toHaveLength(1);
+	expect(states[0].data).toEqual({
+		local: { id: 'local', name: 'local', color: 'green' },
+		keep: { id: 'keep', name: 'keep', value: 9 },
+		back: { id: 'back', name: 'New' },
+		new: { id: 'new', name: 'new', color: 'blue' }
+	});
+	expect(calls.mock.calls.length).toBe(reads);
 });
 
 describe.each([0, 5000])('a join that follows an erasure (grace %i)', grace => {
