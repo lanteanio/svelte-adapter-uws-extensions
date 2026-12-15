@@ -1,5 +1,4 @@
 import { exerciseReplayWrapper } from '../helpers/replay-wrapper.js';
-import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createBackendClient } from '../helpers/backend.js';
@@ -55,9 +54,7 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 	});
 
 	it.each(['OOM', 'READONLY', 'NOPERM'])('delivers locally on a Redis %s refusal before append', async refusal => {
-		let clientRedis;
 		const store = setup({ localFanoutOnStorageFailure: true }, redis => {
-			clientRedis = redis;
 			const define = redis.defineCommand.bind(redis);
 			redis.defineCommand = (name, options) => {
 				// Return a real server error before the append without changing
@@ -73,12 +70,16 @@ describe.each(['sortedset', 'stream'])('Redis %s replay outcomes', storage => {
 			outcome: 'degraded', persisted: false, broadcasted: true, error: { message: refusal + ' rejected' }
 		});
 		expect(platform.publish).toHaveBeenCalledExactlyOnceWith('a', 'e', 1, { seq: false });
-		// READONLY triggers createRedisClient's default reconnectOnError; wait
-		// for the automatic reconnect to finish before verifying storage state.
-		if (refusal === 'READONLY' && clientRedis.status !== 'ready') {
-			await once(clientRedis, 'ready');
+		// READONLY triggers createRedisClient's default reconnectOnError; ioredis
+		// ends the socket before its status leaves 'ready', so wait for the
+		// automatic reconnect to finish before verifying storage state.
+		if (refusal === 'READONLY') {
+			await vi.waitFor(async () => {
+				expect((await store.read('a', 0)).events).toEqual([]);
+			}, { timeout: 5000 });
+		} else {
+			expect((await store.read('a', 0)).events).toEqual([]);
 		}
-		expect((await store.read('a', 0)).events).toEqual([]);
 	});
 
 	it('does not deliver or retry when the real append succeeds and the reply is lost', async () => {
