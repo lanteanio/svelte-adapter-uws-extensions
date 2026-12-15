@@ -13,20 +13,18 @@ import { createClockSkewSampler } from '../../src/redis/clock-skew.js';
 import { createPublishRateAggregator } from '../../src/redis/publish-rate.js';
 import { createDistributedSession } from '../../src/redis/session.js';
 
-describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) => {
-	let client, breaker, calls, release;
+describe.each(['healthy', 'broken', 'probing'])('shared Redis breaker while %s', (state) => {
+	let client, breaker, release;
 
 	beforeEach(() => {
 		vi.useFakeTimers();
 		client = mockRedisClient('gated:');
 		breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
-		breaker.failure(new Error('offline'));
+		if (state !== 'healthy') breaker.failure(new Error('offline'));
 		if (state === 'probing') {
 			vi.advanceTimersByTime(100);
 			release = breaker.guard();
 		}
-		calls = ['get', 'set', 'time', 'publish', 'exists', 'pexpire', 'pttl', 'hkeys', 'info', 'multi', 'unlink']
-			.map(name => vi.spyOn(client.redis, name));
 		vi.spyOn(breaker, 'success');
 		vi.spyOn(breaker, 'failure');
 	});
@@ -34,9 +32,12 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 	afterEach(() => {
 		try {
 			expect(breaker.state).toBe(state);
-			expect(breaker.success).not.toHaveBeenCalled();
 			expect(breaker.failure).not.toHaveBeenCalled();
-			for (const command of calls) expect(command).not.toHaveBeenCalled();
+			if (state === 'healthy') expect(breaker.success).toHaveBeenCalled();
+			else {
+				expect(breaker.success).not.toHaveBeenCalled();
+				expect(() => breaker.guard()).toThrow(expect.objectContaining({ code: 'CIRCUIT_BROKEN' }));
+			}
 		} finally {
 			release?.();
 			breaker.destroy();
@@ -45,42 +46,56 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 		}
 	});
 
-	it('declines leadership and skips the leader lookup', async () => {
+	it('elects a leader and returns its identity', async () => {
 		const leader = createLeader(client, { breaker, onError() {} });
 		try {
-			expect(await leader.currentLeader()).toBeNull();
-			expect(leader.isLeader()).toBe(false);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(leader.isLeader()).toBe(true);
+			expect(await leader.currentLeader()).toBe(leader.instanceId);
 		} finally { await leader.stop(); }
 	});
 
-	it('refuses lock acquisition', async () => {
+	it('acquires and releases a fenced lock', async () => {
 		const lock = createDistributedLock(client, { breaker, fence: true });
-		await expect(lock.withLock('item', vi.fn())).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' });
+		await expect(lock.withLock('item', (_, fence) => fence)).resolves.toBe(1);
+		await expect(lock.withLock('item', (_, fence) => fence)).resolves.toBe(2);
 	});
 
-	it('refuses a group join before opening its subscriber', async () => {
+	if (state !== 'healthy') it('refuses a group join before opening its subscriber', async () => {
+		const calls = ['get', 'set', 'time', 'publish', 'exists', 'pexpire', 'pttl', 'hkeys', 'info', 'multi', 'unlink']
+			.map(name => vi.spyOn(client.redis, name));
 		const group = createGroup(client, 'room', { breaker });
 		const duplicate = vi.spyOn(client, 'duplicate');
 		try {
 			await expect(group.join(mockWs({}), mockPlatform())).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' });
 			expect(duplicate).not.toHaveBeenCalled();
+			for (const command of calls) expect(command).not.toHaveBeenCalled();
 		} finally { await group.destroy(); }
 	});
 
-	it.each([['cluster clock', createClusterClock], ['clock skew', createClockSkewSampler]])('skips TIME for %s', async (_, factory) => {
+	it.each([['cluster clock', createClusterClock], ['clock skew', createClockSkewSampler]])('samples TIME for %s', async (_, factory) => {
 		const clock = factory(client, { breaker, immediate: false, onError() {} });
-		try { expect(await clock.sample()).toBeNull(); }
+		const time = vi.spyOn(client.redis, 'time');
+		try {
+			expect(Number.isFinite(await clock.sample())).toBe(true);
+			expect(time).toHaveBeenCalled();
+		}
 		finally { await clock.stop(); }
 	});
 
-	it('skips rate broadcasts', async () => {
+	it('broadcasts the current rate slice', async () => {
 		const rates = createPublishRateAggregator(client, { breaker });
 		await rates.activate(mockPlatform());
-		try { await rates._broadcastNow(); }
+		const publish = vi.spyOn(client.redis, 'publish');
+		try {
+			await rates._broadcastNow();
+			expect(publish).toHaveBeenCalledOnce();
+			expect(JSON.parse(publish.mock.calls[0][1])).toHaveProperty('slice');
+		}
 		finally { await rates.deactivate(); }
 	});
 
-	it('gates sessions including coverage, indexes and lifecycle writes', async () => {
+	it('loads and updates plain and indexed sessions', async () => {
 		const options = [
 			{},
 			{ forgetUserId: data => data.id },
@@ -88,10 +103,10 @@ describe.each(['broken', 'probing'])('shared Redis breaker while %s', (state) =>
 		];
 		for (const opts of options) {
 			const store = createDistributedSession(client, { breaker, ...opts });
-			for (const call of [
-				() => store.get('token'), () => store.touch('token'),
-				() => store.set('token', { id: 'alice' }), () => store.create({ id: 'alice' })
-			]) await expect(call()).rejects.toThrow();
+			const token = await store.create({ id: 'alice' });
+			await store.set(token, { id: 'alice', count: 1 });
+			expect(await store.touch(token)).toBe(true);
+			expect(await store.get(token)).toEqual({ id: 'alice', count: 1 });
 		}
 	});
 });
@@ -277,7 +292,7 @@ it('reports a failed logout to the breaker that admitted it', async () => {
 	}
 });
 
-it('does not share a refused coverage renewal with a concurrent disconnect', async () => {
+it('shares a coverage renewal with a concurrent disconnect while the circuit is open', async () => {
 	vi.useFakeTimers();
 	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
 	const client = mockRedisClient('gated:');
@@ -292,9 +307,10 @@ it('does not share a refused coverage renewal with a concurrent disconnect', asy
 		await vi.advanceTimersByTimeAsync(1500);
 		breaker.failure();
 		await Promise.all([
-			expect(store.set('other', {})).rejects.toMatchObject({ code: 'CIRCUIT_BROKEN' }),
+			store.set('other', { count: 2 }),
 			hooks.close(ws, {})
 		]);
+		expect(await store.get('other')).toEqual({ count: 2 });
 		expect(JSON.parse(await client.redis.get(client.key('sess:' + token))).d.count).toBe(1);
 		expect(breaker.state).toBe('broken');
 	} finally {
@@ -347,21 +363,28 @@ it('releases an owned lock without closing a probe that started during its callb
 	}
 });
 
-it('rolls back a qualified write when its confirmation is refused without stealing the probe', async () => {
+it('rolls back a failed confirmation without settling a foreign probe', async () => {
+	vi.useFakeTimers();
 	const client = mockRedisClient('gated:');
 	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
 	const store = createDistributedSession(client, { breaker, forgetIdentity: data => ({ tenantId: 't', userId: data.id }) });
 	// Index transaction, record transaction, then confirmation.
-	const guard = breaker.guard.bind(breaker);
-	const denied = new Error('probe held');
-	vi.spyOn(breaker, 'guard').mockImplementationOnce(guard).mockImplementationOnce(guard).mockImplementationOnce(() => { throw denied; });
+	breaker.failure();
+	vi.advanceTimersByTime(10);
+	breaker.guard();
+	const multi = client.redis.multi.bind(client.redis);
+	const denied = new Error('transaction failed');
+	vi.spyOn(client.redis, 'multi').mockImplementationOnce(multi).mockImplementationOnce(multi).mockImplementationOnce(() => { throw denied; });
 	const failure = vi.spyOn(breaker, 'failure');
 	try {
 		await expect(store.set('token', { id: 'alice' })).rejects.toMatchObject({ erasureIndexIncomplete: true, cause: denied });
 		expect(await client.redis.get(client.key('sess:token'))).toBeNull();
 		expect(failure).not.toHaveBeenCalled();
+		expect(breaker.state).toBe('probing');
+		expect(() => breaker.guard()).toThrow();
 	} finally {
 		breaker.destroy();
 		vi.restoreAllMocks();
+		vi.useRealTimers();
 	}
 });

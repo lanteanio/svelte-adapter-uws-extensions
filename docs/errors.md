@@ -608,7 +608,7 @@ The adapter ships its own reference for its runtime at
 
 - **Code/event:** `redis.leader.tick.failed`
 - **Message prefix:** `[lantean/diagnostic source=svelte-adapter-uws-extensions component=runtime.redis.leader event=redis.leader.tick.failed severity=error] A Redis leader election tick failed; leadership is fail-closed.`
-- **Cause:** Redis failed to acquire or renew the leader lease. An open circuit breaker can also refuse acquisition. Renewal bypasses the breaker.
+- **Cause:** Redis failed to acquire or renew the leader lease. Election continues even with an open circuit breaker.
 - **Consequence:** A current leader steps down on the failed renewal being reported rather than assuming it still holds the lease; a candidate does not acquire. If the failure is local to this instance, another instance acquires the lease once it expires; if every instance fails, leader-gated work pauses until a tick succeeds.
 - **Automatic recovery:** The next tick retries; the Redis client owns reconnection.
 - **Next action:** Check Redis connectivity. The operation attribute says whether the failing step was acquire or renew.

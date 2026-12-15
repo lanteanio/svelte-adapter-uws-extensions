@@ -13,7 +13,7 @@ This guide describes how `createDistributedLock` holds its lease, what it guaran
 
 The `AbortSignal` is how a holder learns about loss: when a heartbeat detects it or the local lease deadline expires, your code can stop instead of continuing to change state another holder now owns. Listen for the `abort` event or check `signal.aborted` at long-running checkpoints.
 
-The optional circuit breaker gates acquisition, including fencing. If another store opens the circuit, the current holder still sends heartbeats and releases the lock. Neither operation changes the breaker. The usual ownership and deadline checks still apply.
+Acquisition and fencing report results to the optional circuit breaker only when admitted. An open circuit still allows lock commands, including heartbeats and release. The usual ownership and deadline checks apply.
 
 ## Stalled holders
 

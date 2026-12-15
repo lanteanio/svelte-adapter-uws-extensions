@@ -38,7 +38,7 @@ export interface LeaderOptions {
 	 */
 	mapKey?: (key: string) => string;
 	/**
-	 * Gates initial acquisition and `currentLeader` lookups.
+	 * New claims and `currentLeader` run while open, reporting results only when admitted.
 	 * Lease renewal, bounded reclaim after a failed or late renewal, and release bypass the breaker without a verdict.
 	 */
 	breaker?: CircuitBreaker;

@@ -54,7 +54,7 @@ Receivers merge into a per-`instanceId` map keyed on the broadcasting instance; 
 | `topN` | `20` | Cap on per-instance slice and merged result. Bounds storage cost. Also caps the `subs` slice (sorted descending by `count`). |
 | `topicPublishRatePerSec` | `5000` | Cluster-wide per-topic messages/sec threshold for `onPublishRate` crossings (the cluster-wide SUM across instances, mirroring the adapter's `pressure.topicPublishRatePerSec`). Set `false` to disable crossing callbacks. Does not affect `topPublishers` / `rateOf`. |
 | `subjects` | - | Optional `() => Array<{topic, count}>` contributor for cluster-wide subscriber counts. Called fresh on every broadcast tick. When wired, the envelope grows a `subs` field and `subscribersOf(topic)` returns the merged sum. Pair with the sharded bus via `subjects: () => bus.localSubjects(platform)`. |
-| `breaker` | - | Optional circuit breaker for the publish call. |
+| `breaker` | - | Broadcasts continue while the circuit is open so peers can still count this worker's traffic. Only admitted publishes report outcomes. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### Pairing with admission control

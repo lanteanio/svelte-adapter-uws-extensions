@@ -54,7 +54,7 @@ It reads the exact wall clock through the package's runtime seam - not the coars
 | `onError` | - | Called when a sample fails (Redis error). The last good gauge value is retained. |
 | `fence` | `false` | Opt-in self-fencing: `true` or `{ tripSamples?: 2, releaseSamples?: 3 }`. Turns the trip threshold from an alert into a state (see below). |
 | `onFence` | - | Called on every fence-state transition with the new boolean state. |
-| `breaker` | - | Optional circuit breaker. Sample failures count via `breaker.failure(err)`; successes via `breaker.success()`. |
+| `breaker` | - | Skew checks continue while the circuit is open so the clock fence can still trip and recover. Only admitted checks report outcomes. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### API

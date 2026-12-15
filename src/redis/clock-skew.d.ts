@@ -54,6 +54,7 @@ export interface ClockSkewSamplerOptions {
 	fence?: boolean | { tripSamples?: number; releaseSamples?: number };
 	/** Called on every fence-state transition. */
 	onFence?: (fenced: boolean) => void;
+	/** Skew samples continue while open, reporting results only when admitted. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

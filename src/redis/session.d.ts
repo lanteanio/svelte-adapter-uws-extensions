@@ -79,8 +79,8 @@ export interface DistributedSessionOptions<T = unknown> {
 	maxAgeMs?: number;
 
 	/**
-	 * What `withHooks` does when the session store is unreachable (Redis down,
-	 * breaker open) at connect, or `identify` throws or returns a reserved `byuser:` token. `'reject'` (default) fails
+	 * What `withHooks` does when the session store is unreachable at connect,
+	 * or `identify` throws or returns a reserved `byuser:` token. `'reject'` (default) fails
 	 * closed - the upgrade is refused; `'anonymous'` fails open - the connection
 	 * proceeds with no session. An unknown or expired token is NOT an error: it
 	 * is always a clean anonymous connection (load-only never creates a session).
@@ -146,8 +146,7 @@ export interface DistributedSessionOptions<T = unknown> {
 	forgetIdentity?: (data: T) => ForgetIdentity | null | undefined;
 
 	/**
-	 * Gates upgrade loads, `get`, `set`, `touch` and `create`.
-	 * Revocations (`delete`, `purgeUser` and `clear`) still run while open and report outcomes only when admitted.
+	 * Session operations reach Redis even while open and report outcomes only when admitted.
 	 * The final update on disconnect bypasses the breaker without a verdict and cannot recreate a deleted session.
 	 */
 	breaker?: CircuitBreaker;

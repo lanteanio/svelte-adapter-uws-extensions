@@ -78,6 +78,7 @@ export interface ClusterClockOptions {
 	onDrift?: (drift: { driftMs: number; sources: { redis: number; ntp: number | null } }) => void;
 	/** Redis/NTP/leader read-write failures. The last good state is retained. */
 	onError?: (err: Error) => void;
+	/** Redis samples and leader offsets continue while open, reporting results only when admitted. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

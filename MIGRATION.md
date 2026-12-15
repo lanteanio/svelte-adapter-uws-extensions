@@ -92,14 +92,11 @@ stored is lost.
    (`OPERATION_TIMEOUT`) with the redacted driver error in `error.cause`.
    Missing connection settings throw `TypeError`. See
    [Database error codes](#database-error-codes).
-10. **Shared circuit breaker admission.** While a shared breaker is open,
-    awaited operations on Redis locks, sessions, and registry lookups fail fast
-    with `CircuitBrokenError`; clock `sample()` and `leader.currentLeader()`
-    catch it and resolve `null` (`leader.isLeader()` stays `false`), and
-    publish-rate broadcasts skip silently. Owned lease renewals, session
-    revocations (`delete`, `purgeUser`, `clear`), disconnect cleanup, and
-    custom observers without `guard()` continue working without settling
-    another caller's probe.
+10. **Shared circuit breaker admission.** Redis registry lookups fail fast
+    with `CircuitBrokenError` on an open circuit. Redis sessions, locks, leader
+    election, clock and skew samples, and publish-rate broadcasts still
+    reach Redis. They report outcomes only when admitted, leaving another
+    caller's recovery probe alone. See [breaker behavior](docs/extensions/breaker.md).
 11. **Room erasure and cursor ACLs.** `createForgetStore`'s
     `purgeUser(..., context)` accepts `context.roomStore = { redis, key }` from
     Realtime (and forwards `context` to composed stores); without it, a
@@ -176,9 +173,8 @@ Save the resulting lockfile. Before testing the build, check these breaking chan
 - **Clock fencing.** Create the sampler with `fence: true` or a fence
   configuration before calling `attachClockFence`. It now rejects an unfenced sampler.
 - **Redis sessions.** A custom observer without `guard()` still receives
-  outcomes. Implement `guard()` to control admission. Revocations (`delete`,
-  `purgeUser` and `clear`) and disconnect writes still run when the circuit is
-  open, though a Redis outage can still prevent them.
+  outcomes. A throwing `guard()` suppresses the outcome for that call.
+  Session operations still run, including upgrade loads and revocations.
 
 The local [packed schema rehearsal](#executable-rehearsal) covers this package's
 additive PostgreSQL transition. It does not certify application authorization,

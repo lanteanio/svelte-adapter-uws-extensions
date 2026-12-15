@@ -35,8 +35,14 @@ function connect() {
 async function open(state) {
 	breaker.failure(new Error('another store failed'));
 	if (state === 'probing') {
-		await expect.poll(() => breaker.state, { interval: 5 }).toBe('probing');
-		breaker.guard();
+		// Reserve the probe in the transition itself. A registry heartbeat
+		// can otherwise take the only slot before the next poll.
+		let held;
+		const unsubscribe = breaker.subscribe((_, next) => {
+			if (next === 'probing') held = breaker.guard();
+		});
+		try { await expect.poll(() => held, { interval: 5 }).toBeTypeOf('function'); }
+		finally { unsubscribe(); }
 	}
 	expect(breaker.state).toBe(state);
 }

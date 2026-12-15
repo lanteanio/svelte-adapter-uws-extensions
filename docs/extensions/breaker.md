@@ -2,10 +2,10 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Prevents thundering herd when a backend goes down. When Redis or Postgres becomes unreachable, every extension that uses the breaker fails fast instead of queueing up timeouts, and fire-and-forget operations (heartbeats, relay flushes, cursor broadcasts) are skipped entirely. See [breaker metrics wiring](../breaker-metrics.md) for aggregate state and transitions. It has three states:
+The circuit breaker limits retries during Redis or Postgres outages and tracks recovery across extensions. See [breaker metrics wiring](../breaker-metrics.md) for aggregate state and transitions.
 
 - **healthy** - everything works, requests go through
-- **broken** - too many failures, requests fail fast via `CircuitBrokenError`
+- **broken** - too many failures, gated requests fail fast via `CircuitBrokenError`
 - **probing** - up to `probeConcurrency` requests at a time test recovery (default 1). A success restores healthy operation. A failure during probing breaks the circuit again.
 
 ### Setup
@@ -32,7 +32,7 @@ export const replay = createReplay(redis, { breaker });
 export const limiter = createRateLimit(redis, { points: 10, interval: 1000, breaker });
 ```
 
-Failures from any extension contribute to the same breaker. When one trips it, all others fail fast.
+These extensions share a failure count. A failed operation can open the circuit for all of them.
 
 ### Options
 
@@ -65,7 +65,9 @@ the replacement probe. A timeout does not cancel the underlying work.
 
 ### How extensions use it
 
-Awaited operations (join, consume, publish) call `guard()` before the Redis/Postgres call, `success()` after, and `failure()` in the catch block. When the circuit is broken, `guard()` throws `CircuitBrokenError` and the operation never reaches the backend.
+Gated operations such as group joins call `guard()` before contacting the backend. When the circuit is broken, `guard()` throws `CircuitBrokenError` and the operation stops there.
+
+Redis sessions, distributed locks, leader election, clock samples, skew checks and publish-rate broadcasts keep running even when a different store trips the breaker. These operations only report `success()` or `failure()` for an admission they still hold. A refused call still reaches Redis and can encounter a driver timeout, but its result cannot settle another caller's probe. Owned lease renewals and releases and session disconnect writes always run without a verdict.
 
 Fire-and-forget operations (heartbeat refresh, relay flush, cursor broadcast) are skipped entirely while the circuit is broken. This prevents piling up commands on a dead connection. While it is probing, the presence and registry heartbeats, cursor snapshot flushes, relay flushes and cursor broadcasts take a probe through `guard()` like awaited operations, so that work can close the circuit by itself; a heartbeat or snapshot flush that reaches no Redis owner returns its probe. The groups heartbeat waits until the circuit is healthy.
 

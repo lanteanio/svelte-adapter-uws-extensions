@@ -388,7 +388,7 @@ describe('redis leader', () => {
 			expect(breaker.state).toBe('broken');
 		});
 
-		it('never takes the lease from a worker that holds it now, and stops trying without admission', async () => {
+		it('continues contending without taking a lease held by another worker', async () => {
 			const l = await loseOneRenewal();
 			await client.redis.del('app:leader');
 			await client.redis.set('app:leader', 'other', 'PX', 60_000);
@@ -397,23 +397,24 @@ describe('redis leader', () => {
 			expect(await client.redis.get('app:leader')).toBe('other');
 			acquired.mockClear();
 			await vi.advanceTimersByTimeAsync(400);
-			expect(acquired).not.toHaveBeenCalled();
+			expect(acquired).toHaveBeenCalled();
+			expect(await client.redis.get('app:leader')).toBe('other');
+			expect(breaker.state).toBe('broken');
 		});
 
-		it('stops bypassing the open breaker after leaseMs of sustained Redis failures', async () => {
+		it('recovers from sustained Redis failures while another store holds the circuit open', async () => {
 			const l = await loseOneRenewal(100);
 			const evalsha = vi.spyOn(client.redis, 'evalsha').mockRejectedValue(new Error('still down'));
 			const evalSpy = vi.spyOn(client.redis, 'eval').mockRejectedValue(new Error('still down'));
 			acquired.mockRejectedValue(new Error('still down'));
 			await vi.advanceTimersByTimeAsync(400);
 			expect(l.isLeader()).toBe(false);
-			evalsha.mockClear();
-			evalSpy.mockClear();
-			acquired.mockClear();
-			await vi.advanceTimersByTimeAsync(400);
-			expect(evalsha).not.toHaveBeenCalled();
-			expect(evalSpy).not.toHaveBeenCalled();
-			expect(acquired).not.toHaveBeenCalled();
+			evalsha.mockRestore();
+			evalSpy.mockRestore();
+			acquired.mockRestore();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(l.isLeader()).toBe(true);
+			expect(await client.redis.get('app:leader')).toBe(l.instanceId);
 			expect(breaker.state).toBe('broken');
 		});
 

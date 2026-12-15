@@ -29,7 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/lock
  */
 
-import { withBreaker } from '../shared/breaker.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { assert } from '../shared/assert.js';
 import { evalCached } from '../shared/eval-cached.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -212,7 +212,7 @@ export function createDistributedLock(client, options = {}) {
 		while (true) {
 			let result;
 			try {
-				result = await withBreaker(breaker, () => redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs));
+				result = await sendRegardless(breaker, () => redis.set(fullK, leaseToken, 'NX', 'PX', ttlMs));
 			} catch (err) {
 				// The refused SET carries the lock key and the lease token.
 				throw withoutCommandData(err);
@@ -224,7 +224,7 @@ export function createDistributedLock(client, options = {}) {
 				if (useFence) {
 					try {
 						const counterKey = counterPrefix + Buffer.from(fullK).toString('base64url');
-						const reply = await withBreaker(breaker, () => redis.incr(counterKey));
+						const reply = await sendRegardless(breaker, () => redis.incr(counterKey));
 						// A client created with `stringNumbers: true` replies with a
 						// decimal string; Number() of one past 2^53 is not a safe integer.
 						orderedFence = typeof reply === 'string' && /^[1-9]\d*$/.test(reply) ? Number(reply) : reply;
@@ -233,7 +233,7 @@ export function createDistributedLock(client, options = {}) {
 						// Validate ownership AFTER it, then enforce the conservative
 						// lease deadline below before exposing the fence to user code.
 						// Separate single-key commands also work across Cluster slots.
-						if (await withBreaker(breaker, () => redis.get(fullK)) !== leaseToken) throw new LockLostError(key);
+						if (await sendRegardless(breaker, () => redis.get(fullK)) !== leaseToken) throw new LockLostError(key);
 					} catch (error) {
 						// Our own verdicts are not backend failures.
 						if (error instanceof LockLostError) mLost?.inc({ key_class: keyClass });

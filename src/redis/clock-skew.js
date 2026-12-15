@@ -29,7 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock-skew
  */
 
-import { withBreaker } from '../shared/breaker.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
@@ -232,7 +232,7 @@ export function createClockSkewSampler(client, options = {}) {
 				// clock at the read instant is best estimated by their midpoint
 				// (assumes symmetric RTT, the standard NTP first-order estimate).
 				const t0 = wallEpoch();
-				const redisMs = await withBreaker(breaker, () => readRedisEpochMs(redis));
+				const redisMs = await sendRegardless(breaker, () => readRedisEpochMs(redis));
 				const t1 = wallEpoch();
 				const localMid = t0 + (t1 - t0) / 2;
 				estimates.push(localMid - redisMs);

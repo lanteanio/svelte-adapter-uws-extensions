@@ -103,7 +103,7 @@ Rejections count under `admission_rejected_total{reason="CLOCK_TRIPPED"}`. Any o
 | `legacyLeaderKeyFallback` | `false` | Read the **unprefixed** `leaderKey` when the prefixed one is empty, for one key lifetime during a rolling upgrade off a build that wrote it raw. Off by default, because the unprefixed key is exactly the shared name the prefixing escapes: a follower that reads it adopts whatever other app on the same Redis is publishing there. Enable it only while you know the Redis hosts this app alone. Left off, a follower ahead of its leader degrades to `consistent()` until the leader publishes. |
 | `leaderTtlMs` | `intervalMs * 3` | Freshness bound for the published offset and a follower's cache. |
 | `onSample` / `onWarn` / `onTrip` / `onDrift` / `onError` | - | Round callbacks; failures retain the last good state. |
-| `breaker` / `metrics` | - | Circuit breaker for the Redis reads; Prometheus registry. |
+| `breaker` / `metrics` | - | Redis samples and leader offsets keep updating while the circuit is open to avoid stale clock estimates. Only admitted calls report outcomes. Optional Prometheus registry. |
 
 ### API
 

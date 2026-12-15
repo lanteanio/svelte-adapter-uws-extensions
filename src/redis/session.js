@@ -30,8 +30,7 @@
  * @module svelte-adapter-uws-extensions/redis/session
  */
 
-import { withBreaker } from '../shared/breaker.js';
-import { admittedBreaker, guardBreaker, sendRegardless } from '../shared/breaker-admission.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { evalCached, evalCachedName } from '../shared/eval-cached.js';
 import { execMultiSlot, firstCommandError, isCluster, clusterTopology } from '../shared/cluster.js';
@@ -368,8 +367,7 @@ export function createDistributedSession(client, options = {}) {
 	const indexTtlMs = ttlMs + INDEX_GRACE_MS;
 	// Soft capability gate for per-field index TTLs. Valkey-aware: routes off
 	// valkey_version (9.0+ has HPEXPIRE), not the pinned redis_version:7.2.4.
-	// Install the reconnect listener only after the breaker admits an
-	// indexed operation. Plain and unused stores need no capability probe.
+	// Only install the reconnect listener on the first indexed operation.
 	let hexpireProbe;
 	function fieldExpiryReady() {
 		hexpireProbe ??= createHashFieldTTLProbe(redis);
@@ -442,9 +440,25 @@ export function createDistributedSession(client, options = {}) {
 	// the same transaction.
 	async function indexOwner(owner, token, gate = breaker) {
 		const idxKey = qualified ? byIdentityKey(owner) : byUserKey(owner);
-		let result;
-		const admission = guardBreaker(gate);
 		try {
+			const result = await writeIndex(gate, idxKey, token, qualified);
+			return qualified ? result[result.length - 1][1] ?? null : undefined;
+		} catch (err) {
+			throw incompleteIndex(err);
+		}
+	}
+
+	// EXEC can resolve with an error for an individual command. Check it
+	// before an admitted transaction contributes a success to the breaker.
+	function checkedTransaction(result, operation = 'index') {
+		if (!Array.isArray(result)) throw new Error('session: ' + operation + ' transaction discarded');
+		const err = firstCommandError(result);
+		if (err) throw err;
+		return result;
+	}
+
+	function writeIndex(gate, idxKey, token, readEpoch) {
+		return sendRegardless(gate, async () => {
 			const perField = await fieldExpiryReady();
 			const tx = redis.multi();
 			tx.hset(idxKey, token, '1');
@@ -454,19 +468,9 @@ export function createDistributedSession(client, options = {}) {
 			} else {
 				tx.pexpire(idxKey, indexTtlMs);
 			}
-			if (qualified) tx.hget(idxKey, ERASURE_FIELD);
-			result = await tx.exec();
-		} catch (err) {
-			admittedBreaker(gate, admission)?.failure(err);
-			throw incompleteIndex(err);
-		}
-		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
-		if (err) {
-			admittedBreaker(gate, admission)?.failure(err);
-			throw incompleteIndex(err);
-		}
-		admittedBreaker(gate, admission)?.success();
-		return qualified ? result[result.length - 1][1] ?? null : undefined;
+			if (readEpoch) tx.hget(idxKey, ERASURE_FIELD);
+			return checkedTransaction(await tx.exec());
+		});
 	}
 
 	// Index the owner of a value about to be written. A no-op without an
@@ -505,37 +509,30 @@ export function createDistributedSession(client, options = {}) {
 	// absent identity has no field.
 	async function slideQualified(key, token, identity) {
 		if (identity !== null && !(await extendIndexField(identity, token))) return false;
-		return Number(await withBreaker(breaker, () => redis.pexpire(key, ttlMs))) === 1;
+		return Number(await sendRegardless(breaker, () => redis.pexpire(key, ttlMs))) === 1;
 	}
 
 	// Whether the index field of `token` exists, with its TTL extended.
 	async function extendIndexField(identity, token) {
 		const idxKey = byIdentityKey(identity);
-		let result;
-		const admission = guardBreaker(breaker);
 		try {
-			const perField = await fieldExpiryReady();
-			const tx = redis.multi();
-			if (perField) {
-				tx.hpexpire(idxKey, indexTtlMs, 'FIELDS', 1, token);
-				tx.pexpire(idxKey, indexTtlMs, 'GT');
-			} else {
-				tx.hexists(idxKey, token);
-				tx.pexpire(idxKey, indexTtlMs);
-			}
-			result = await tx.exec();
+			const result = await sendRegardless(breaker, async () => {
+				const perField = await fieldExpiryReady();
+				const tx = redis.multi();
+				if (perField) {
+					tx.hpexpire(idxKey, indexTtlMs, 'FIELDS', 1, token);
+					tx.pexpire(idxKey, indexTtlMs, 'GT');
+				} else {
+					tx.hexists(idxKey, token);
+					tx.pexpire(idxKey, indexTtlMs);
+				}
+				return checkedTransaction(await tx.exec());
+			});
+			const first = result[0][1];
+			return Number(Array.isArray(first) ? first[0] : first) === 1;
 		} catch (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
 			throw incompleteIndex(err);
 		}
-		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
-		if (err) {
-			admittedBreaker(breaker, admission)?.failure(err);
-			throw incompleteIndex(err);
-		}
-		admittedBreaker(breaker, admission)?.success();
-		const first = result[0][1];
-		return Number(Array.isArray(first) ? first[0] : first) === 1;
 	}
 
 	// After a qualified record is stored: delete it again when an erasure of
@@ -548,13 +545,11 @@ export function createDistributedSession(client, options = {}) {
 		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
 			let result;
 			try {
-				await withBreaker(gate, async () => {
+				result = await sendRegardless(gate, async () => {
 					const tx = redis.multi();
 					tx.hget(idxKey, ERASURE_FIELD);
 					tx.hexists(idxKey, token);
-					result = await tx.exec();
-					const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: index transaction discarded');
-					if (err) throw err;
+					return checkedTransaction(await tx.exec());
 				});
 			} catch (err) {
 				cause = err;
@@ -568,20 +563,7 @@ export function createDistributedSession(client, options = {}) {
 			// Restore the field and check again; the counter stays the one read
 			// before the record was stored.
 			try {
-				await withBreaker(gate, async () => {
-					const perField = await fieldExpiryReady();
-					const tx = redis.multi();
-					tx.hset(idxKey, token, '1');
-					if (perField) {
-						tx.hpexpire(idxKey, indexTtlMs, 'FIELDS', 1, token);
-						tx.pexpire(idxKey, indexTtlMs, 'GT');
-					} else {
-						tx.pexpire(idxKey, indexTtlMs);
-					}
-					const restored = await tx.exec();
-					const err = Array.isArray(restored) ? firstCommandError(restored) : new Error('session: index transaction discarded');
-					if (err) throw err;
-				});
+				await writeIndex(gate, idxKey, token, false);
 			} catch (err) {
 				cause = err;
 				break;
@@ -744,14 +726,10 @@ export function createDistributedSession(client, options = {}) {
 	}
 	function renewCoverage(gate = breaker) {
 		if (coverage) return coverage;
-		// Share a Redis renewal, never a refused admission. A disconnect in
-		// this same turn may need to renew independently of the breaker.
-		let admission;
-		try { admission = guardBreaker(gate); } catch (error) { return Promise.reject(error); }
 		// Assigned before it can settle, and cleared only while it is still the
 		// renewal in flight, so a SET that throws synchronously cannot leave a
 		// settled promise behind.
-		const renewal = sendRenewal(gate, admission).finally(() => { if (coverage === renewal) coverage = null; });
+		const renewal = sendRegardless(gate, sendRenewal).finally(() => { if (coverage === renewal) coverage = null; });
 		coverage = renewal;
 		return renewal;
 	}
@@ -767,7 +745,7 @@ export function createDistributedSession(client, options = {}) {
 		}
 		await renewCoverageWithoutGT(client, key, COVERAGE_VALUE, COVERAGE_TTL);
 	}
-	async function sendRenewal(gate, admission) {
+	async function sendRenewal() {
 		const started = monotonicNow();
 		const wall = wallEpoch();
 		const key = coverageKey();
@@ -787,12 +765,10 @@ export function createDistributedSession(client, options = {}) {
 				}
 			}
 			if (gtUnsupported && inserted !== 'OK') await extendLegacy(key);
-			admittedBreaker(gate, admission)?.success();
 			coveredUntil = started + COVERAGE_TTL;
 			renewedMono = started;
 			renewedWall = wall;
 		} catch (err) {
-			admittedBreaker(gate, admission)?.failure(err);
 			failedAt = monotonicNow();
 			throw err;
 		}
@@ -831,7 +807,7 @@ export function createDistributedSession(client, options = {}) {
 	async function legacyCommand([method, ...args], gate = breaker) {
 		const pending = coverLegacyWrites(gate);
 		if (pending) await pending;
-		return withBreaker(gate, () => {
+		return sendRegardless(gate, () => {
 			checkCoverage(gate);
 			return redis[method](...args);
 		});
@@ -847,7 +823,7 @@ export function createDistributedSession(client, options = {}) {
 		try { identity = readIdentity(forgetIdentity(unwrapData(value)), 'session: forgetIdentity'); } catch { return false; }
 		const epoch = identity !== null ? await indexOwner(identity, token) : null;
 		const wrapped = wrapQualified(identity, raw);
-		const swapped = Number(await withBreaker(breaker, () => evalCached(redis, ADOPT_RECORD, 1, key, raw, wrapped, ttlMs))) === 1;
+		const swapped = Number(await sendRegardless(breaker, () => evalCached(redis, ADOPT_RECORD, 1, key, raw, wrapped, ttlMs))) === 1;
 		if (!swapped) return false;
 		if (identity !== null) await confirmIndexed(key, token, identity, wrapped, epoch);
 		return true;
@@ -861,24 +837,13 @@ export function createDistributedSession(client, options = {}) {
 		const identity = record === '' ? null : extractIdentity(unwrapData(JSON.parse(record)));
 		const epoch = identity !== null ? await indexOwner(identity, token, gate) : null;
 		const raw = record === '' ? '' : wrapQualified(identity, record);
-		let result;
-		const admission = guardBreaker(gate);
-		try {
+		const result = await sendRegardless(gate, async () => {
 			const tx = redis.multi();
 			tx.get(key);
 			if (onlyExisting) tx.set(key, raw, 'PX', ttlMs, 'XX');
 			else tx.set(key, raw, 'PX', ttlMs);
-			result = await tx.exec();
-		} catch (err) {
-			admittedBreaker(gate, admission)?.failure(err);
-			throw err;
-		}
-		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: write transaction discarded');
-		if (err) {
-			admittedBreaker(gate, admission)?.failure(err);
-			throw err;
-		}
-		admittedBreaker(gate, admission)?.success();
+			return checkedTransaction(await tx.exec(), 'write');
+		});
 		if (result[1][1] == null) {
 			// The record vanished before the conditional write: the field just
 			// written must not outlive it.
@@ -891,7 +856,7 @@ export function createDistributedSession(client, options = {}) {
 	}
 
 	async function dropIndexField(identity, token, gate = breaker) {
-		await withBreaker(gate, () => redis.hdel(byIdentityKey(identity), token));
+		await sendRegardless(gate, () => redis.hdel(byIdentityKey(identity), token));
 	}
 
 	// A replacement for another identity, or for none, removes the token from
@@ -908,7 +873,7 @@ export function createDistributedSession(client, options = {}) {
 		if (identity !== null && sameIdentity(stored.identity, identity)) return;
 		try {
 			await dropIndexField(stored.identity, token, gate);
-			const raw = await withBreaker(gate, () => redis.get(key));
+			const raw = await sendRegardless(gate, () => redis.get(key));
 			let current = null;
 			try { current = raw ? unwrapQualified(JSON.parse(raw)) : null; } catch { /* not a qualified record */ }
 			if (current?.identity && sameIdentity(current.identity, stored.identity)) await indexOwner(stored.identity, token, gate);
@@ -926,15 +891,15 @@ export function createDistributedSession(client, options = {}) {
 
 	async function reconcileOwner(key, token, owner, gate = breaker) {
 		const index = qualified ? byIdentityKey(owner) : byUserKey(owner);
-		let raw = await withBreaker(gate, () => redis.get(key));
+		let raw = await sendRegardless(gate, () => redis.get(key));
 		for (let attempt = 0; attempt < MAX_ERASE_ATTEMPTS; attempt++) {
 			const current = storedOwner(raw);
 			if (current !== null && (qualified ? sameIdentity(current, owner) : current === owner)) {
 				await indexOwner(owner, token, gate);
 			} else {
-				await withBreaker(gate, () => redis.hdel(index, token));
+				await sendRegardless(gate, () => redis.hdel(index, token));
 			}
-			const latest = await withBreaker(gate, () => redis.get(key));
+			const latest = await sendRegardless(gate, () => redis.get(key));
 			if (latest === raw) return;
 			raw = latest;
 		}
@@ -948,7 +913,7 @@ export function createDistributedSession(client, options = {}) {
 		if (owner === null) return;
 		try {
 			// A logout may have removed the prewritten field before SET completed.
-			if (result === null || !Number(await withBreaker(gate, () => redis.hexists(byUserKey(owner), token)))) {
+			if (result === null || !Number(await sendRegardless(gate, () => redis.hexists(byUserKey(owner), token)))) {
 				await reconcileOwner(key, token, owner, gate);
 			}
 		} catch (cause) {
@@ -978,7 +943,7 @@ export function createDistributedSession(client, options = {}) {
 	async function get(token) {
 		validateToken(token);
 		const key = fullKey(token);
-		const raw = await withBreaker(breaker, () => redis.get(key));
+		const raw = await sendRegardless(breaker, () => redis.get(key));
 		if (raw == null) {
 			mGet?.inc({ result: 'miss' });
 			return null;
@@ -1042,7 +1007,7 @@ export function createDistributedSession(client, options = {}) {
 		} else {
 			// The owner's index field is refreshed before the record slides, and
 			// touch carries no data, so the owner is read from the record first.
-			const raw = await withBreaker(breaker, () => redis.get(key));
+			const raw = await sendRegardless(breaker, () => redis.get(key));
 			let value;
 			let readable = raw != null;
 			if (readable) {
@@ -1068,10 +1033,7 @@ export function createDistributedSession(client, options = {}) {
 		let r;
 		if (qualified || forgetUserId) {
 			const result = await sendRegardless(breaker, async () => {
-				const replies = await redis.multi().get(key).unlink(key).exec();
-				const error = Array.isArray(replies) ? firstCommandError(replies) : new Error('session: delete transaction discarded');
-				if (error) throw error;
-				return replies;
+				return checkedTransaction(await redis.multi().get(key).unlink(key).exec(), 'delete');
 			});
 			r = result[1][1];
 			const owner = storedOwner(result[0][1]);
@@ -1118,7 +1080,7 @@ export function createDistributedSession(client, options = {}) {
 	async function readRecord(token) {
 		validateToken(token);
 		const key = fullKey(token);
-		const raw = await withBreaker(breaker, () => redis.get(key));
+		const raw = await sendRegardless(breaker, () => redis.get(key));
 		if (raw == null) return null;
 		let rec;
 		try { rec = JSON.parse(raw); } catch { return null; }
@@ -1134,7 +1096,7 @@ export function createDistributedSession(client, options = {}) {
 		// as expired (fail-safe; a corrupt stamp can never yield an ageless
 		// session) and the stale key is best-effort reaped.
 		if (maxAgeMs != null && (createdAt <= 0 || (wallEpoch() - createdAt) > maxAgeMs)) {
-			try { await withBreaker(breaker, () => redis.unlink(key)); } catch { /* already expired */ }
+			try { await sendRegardless(breaker, () => redis.unlink(key)); } catch { /* already expired */ }
 			return null;
 		}
 		if (refreshOnGet) {
@@ -1415,9 +1377,7 @@ export function createDistributedSession(client, options = {}) {
 		tx.hincrby(idxKey, ERASURE_FIELD, 1);
 		tx.hpexpire(idxKey, ERASURE_FENCE_MS, 'FIELDS', 1, ERASURE_FIELD);
 		tx.hkeys(idxKey);
-		const result = await tx.exec();
-		const err = Array.isArray(result) ? firstCommandError(result) : new Error('session: erasure transaction discarded');
-		if (err) throw err;
+		const result = checkedTransaction(await tx.exec(), 'erasure');
 		return result[result.length - 1][1].filter((field) => field !== ERASURE_FIELD);
 	}
 

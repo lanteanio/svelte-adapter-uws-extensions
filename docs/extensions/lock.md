@@ -82,7 +82,7 @@ The resource must store that integer atomically with the write and reject any va
 | `heartbeatMs` | `defaultTtlMs / 3` | Heartbeat refresh interval. Default keeps margin for one missed beat. |
 | `mapKey` | `() => 'all'` | Map lock key names to bounded label values for metric cardinality. |
 | `fence` | `false` | Pass a durable monotonic fence as the callback's second argument. Requires atomic stale-write rejection by the protected sink. |
-| `breaker` | - | Gates acquisition, including fencing. An existing holder keeps renewing and releasing its lease without changing the breaker. |
+| `breaker` | - | Acquisition and fencing still contact Redis when another store opens the circuit, so callers can coordinate on a healthy lease key. Only admitted calls report results. Renewal and release bypass the breaker. |
 | `metrics` | - | Optional Prometheus metrics registry. |
 
 ### Per-call options
@@ -97,7 +97,6 @@ The resource must store that integer atomically with the write and reject any va
 ### Errors
 
 - **`LockAcquireTimeoutError`** - a direct `withLock` call rejects with `code: 'LOCK_ACQUIRE_TIMEOUT'` when acquisition times out. The error carries `key` and the actual delay in `waitedMs`. Keep the key and message server-side.
-- **`CircuitBrokenError`** - with a `breaker` configured, acquisition rejects with `code: 'CIRCUIT_BROKEN'` while the circuit is open. `live.lock` reports it to the client as `INTERNAL_ERROR`.
 - **`LockLostError`** - surfaced via `signal.reason` (and `controller.abort(...)` on the user fn's signal) when a heartbeat or release detects loss, or the local renewal deadline expires. The user fn keeps running through this; it must react to prevent further effects. An otherwise successful `withLock()` rejects with this error after confirmed loss or an expired renewal deadline, including uncertainty at release. Property: `key`.
 
 When you supply this lock to Realtime's `live.lock`, an acquisition timeout

@@ -33,7 +33,7 @@
  * @module svelte-adapter-uws-extensions/redis/leader
  */
 
-import { withBreaker } from '../shared/breaker.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import { randomBytes, monotonicNow, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { evalCached } from '../shared/eval-cached.js';
@@ -163,8 +163,8 @@ export function createLeader(client, options = {}) {
 	// false on a transient error or late reply.
 	let mayHoldLease = false;
 	let leaseDeadline = 0;
-	// A worker that just led may claim the lease again without breaker
-	// admission until then. Only a first leadership is new work.
+	// Until this deadline an unanswered renewal may have left our key
+	// live. Check ownership before attempting a fresh claim.
 	let reclaimUntil = 0;
 	let stopped = false;
 	let stopPromise = null;
@@ -204,7 +204,7 @@ export function createLeader(client, options = {}) {
 				? evalCached(redis, LEASE_ACQUIRE_SCRIPT, 1, fullKey, instanceId, leaseMs)
 				: redis.set(fullKey, instanceId, 'NX', 'PX', leaseMs);
 		};
-		const reply = reclaiming ? await acquire() : await withBreaker(breaker, acquire);
+		const reply = reclaiming ? await acquire() : await sendRegardless(breaker, acquire);
 		return ownerAware ? Number(reply) === 1 : reply === 'OK';
 	}
 
@@ -293,7 +293,7 @@ export function createLeader(client, options = {}) {
 
 	async function currentLeader() {
 		try {
-			const v = await withBreaker(breaker, () => redis.get(fullKey));
+			const v = await sendRegardless(breaker, () => redis.get(fullKey));
 			return v;
 		} catch (err) {
 			if (onError) {

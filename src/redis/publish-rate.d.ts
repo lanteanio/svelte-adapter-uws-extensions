@@ -62,6 +62,7 @@ export interface PublishRateAggregatorOptions {
 	 */
 	subjects?: () => ClusterSubject[];
 
+	/** Rate broadcasts continue while open, reporting results only when admitted. */
 	breaker?: CircuitBreaker;
 	metrics?: MetricsRegistry;
 }

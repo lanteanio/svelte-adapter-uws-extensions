@@ -46,7 +46,7 @@
  * @module svelte-adapter-uws-extensions/redis/clock
  */
 
-import { withBreaker } from '../shared/breaker.js';
+import { sendRegardless } from '../shared/breaker-admission.js';
 import { monotonicNow, wallEpoch, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
@@ -306,7 +306,7 @@ export function createClusterClock(client, options = {}) {
 				// clock at the read instant is best estimated by their midpoint
 				// (assumes symmetric RTT, the standard NTP first-order estimate).
 				const t0 = wallEpoch();
-				const redisMs = await withBreaker(breaker, () => readRedisEpochMs(redis));
+				const redisMs = await sendRegardless(breaker, () => readRedisEpochMs(redis));
 				const t1 = wallEpoch();
 				estimates.push(t0 + (t1 - t0) / 2 - redisMs);
 			}
@@ -365,14 +365,14 @@ export function createClusterClock(client, options = {}) {
 			try {
 				if (leader.isLeader()) {
 					const o = fusedRaw() - (wallEpoch() - redisSkew);
-					await withBreaker(breaker, () => redis.set(leaderKey, JSON.stringify({ o }), 'PX', Math.ceil(leaderTtlMs)));
+					await sendRegardless(breaker, () => redis.set(leaderKey, JSON.stringify({ o }), 'PX', Math.ceil(leaderTtlMs)));
 					leaderOffset = null; // a (re)elected leader stamps from its own clock
 				} else {
 					// Prefixed key first; the unprefixed legacy key only as a
 					// rolling-upgrade fallback, for as long as a pre-cutover
 					// leader is still the one publishing.
-					let raw = await withBreaker(breaker, () => redis.get(leaderKey));
-					if (raw == null && legacyLeaderKey !== null) raw = await withBreaker(breaker, () => redis.get(legacyLeaderKey));
+					let raw = await sendRegardless(breaker, () => redis.get(leaderKey));
+					if (raw == null && legacyLeaderKey !== null) raw = await sendRegardless(breaker, () => redis.get(legacyLeaderKey));
 					if (raw != null) {
 						const parsed = JSON.parse(raw);
 						if (parsed && typeof parsed.o === 'number' && Number.isFinite(parsed.o)) {
