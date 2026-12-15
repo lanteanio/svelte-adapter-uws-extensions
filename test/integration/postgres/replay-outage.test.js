@@ -58,7 +58,7 @@ async function buffer(url, options = {}, replayOptions = {}) {
 }
 
 async function proxied() {
-	const proxy = await outageProxy({ host: real.hostname, port: Number(real.port || 5432) });
+	const proxy = await outageProxy({ host: real.hostname, port: Number(real.port || 5432), postgres: true });
 	closers.push(proxy.down);
 	const url = new URL(real);
 	url.hostname = proxy.host;
