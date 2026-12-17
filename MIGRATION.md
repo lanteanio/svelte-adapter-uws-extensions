@@ -548,10 +548,14 @@ An erasure covers the prefixed rooms and misses rows that were written before
 the change. Realtime lets such rows expire an hour after their last update.
 
 **Action.** Nothing changes while you keep the raw client on `platform.redis`.
-To switch, finish outstanding erasures, stop every worker, change
-`platform.redis` and start all workers again. Repeat any erasure you run within
-the first hour with a store built on the raw client:
-`createForgetStore({}, { redis: client.redis }).purgeUser(tenantId, userId)`.
+The wrapper there needs a svelte-realtime release after `0.6.0-next.93`; that
+version and earlier keep rooms in each worker's memory when they get the
+wrapper. To switch, finish outstanding erasures, stop every worker, change
+`platform.redis` and start all workers again. An erasure that removes a member
+from an old `__live-room-owner:*` row restarts that row's hour, so repeat every
+erasure with a store built on the raw client,
+`createForgetStore({}, { redis: client.redis }).purgeUser(tenantId, userId)`,
+until no unprefixed `__live-room-owner:*` or `__live-presence:*` keys remain.
 
 ### Redis dead-letter maintenance
 

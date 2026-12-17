@@ -149,13 +149,16 @@ Protect storage and backups as sensitive data. Pending requests include the raw 
 Pass the `createRedisClient` wrapper as `redis`. Realtime tells the store with
 each erasure which client and key builder it writes rooms with, and the store
 erases exactly those rooms, even when it was given a different client than
-`platform.redis`. If several applications share one Redis, put a wrapper with
+`platform.redis`. If that client has no `scan`, the store sweeps with its own
+client, as it does for a version that names no writer. If several applications share one Redis, put a wrapper with
 its own `keyPrefix` on `platform.redis` in each of them. Their rooms are then
 separate, and an erasure in one leaves the others alone. Applications that put
 the raw client there share the unprefixed rooms.
 
-svelte-realtime `0.6.0-next.93` and earlier do not name their writer and store
-rooms without the wrapper's `keyPrefix`. When no writer is named, the store erases
+svelte-realtime `0.6.0-next.93` and earlier need the raw client on
+`platform.redis`; with the wrapper there they keep rooms in each worker's memory
+only. These versions do not name their writer and store rooms without the
+wrapper's `keyPrefix`. When no writer is named, the store erases
 the user from the prefixed and the unprefixed rooms. Applications that share one
 Redis and use such a version also share the unprefixed rooms, so an erasure in one of them removes a member
 with the same user ID there. Give each application its own Redis database or

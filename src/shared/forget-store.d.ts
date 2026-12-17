@@ -68,7 +68,8 @@ export interface ForgetStoreOptions {
 	 * the purged tenant. Switches the resolved shape to {@link ForgetEnvelope}.
 	 *
 	 * When the caller passes `roomStore`, the sweep uses that client and key
-	 * builder and nothing else. Otherwise a wrapper with a `keyPrefix` sweeps
+	 * builder and nothing else, unless that client cannot SCAN; then it sweeps
+	 * as if no writer was named. Otherwise a wrapper with a `keyPrefix` sweeps
 	 * its own rooms and the unprefixed ones, because older Realtime versions
 	 * write rooms without the prefix.
 	 */
