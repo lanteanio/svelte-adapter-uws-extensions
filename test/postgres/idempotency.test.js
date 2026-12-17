@@ -493,6 +493,25 @@ describe('postgres idempotency', () => {
 			await first.commit({ charged: 1 });
 			expect(await waiter).toEqual({ acquired: false, result: { charged: 1 } });
 		});
+
+		it('lets a waiter acquire for itself when the owner never reached the database', async () => {
+			const query = client.query.bind(client);
+			let failures = 1;
+			client.query = async (config, ...rest) => {
+				if (typeof config === 'object' && String(config.name).startsWith('idem_acquire_') && failures > 0) {
+					failures--;
+					throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+				}
+				return query(config, ...rest);
+			};
+			const owner = store.acquire('zero-ttl:owner-fails', 0);
+			const waiter = store.acquire('zero-ttl:owner-fails', 0);
+			await expect(owner).rejects.toThrow('connection reset');
+			const slot = await waiter;
+			expect(slot.acquired).toBe(true);
+			await slot.commit({ charged: 1 });
+			expect(client._getIdemRows().has('zero-ttl:owner-fails')).toBe(false);
+		});
 	});
 
 	describe('ready()', () => {

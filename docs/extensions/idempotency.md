@@ -2,7 +2,7 @@
 
 [All capabilities](../../README.md#what-is-in-the-box) | [Public imports](../public-entries.md)
 
-Both durable stores honor `acquire(key, ttlSec)`: omit `ttlSec` to use the store's default retention, or pass a non-negative integer number of seconds. Zero retains the pending lease while work runs, then `commit()` releases it without caching the result. A stale owner cannot release or overwrite its successor's lease.
+Both durable stores honor `acquire(key, ttlSec)`: omit `ttlSec` to use the store's default retention, or pass a non-negative integer number of seconds. Zero retains the pending lease while work runs, then `commit()` releases it without caching the result. Concurrent `acquire(key, 0)` calls on the same store instance wait for that owner, at most `acquireTtl`, and receive the value it commits (the same object, not a copy), or `pending` if it aborts, fails to commit or is still running after `acquireTtl`; when the owner's own `acquire` fails, the next waiter acquires the slot itself. Callers on other instances or worker threads see `pending` and can acquire again once the owner releases the slot; use a `ttlSec` of at least 1 when duplicates can reach another instance. A stale owner cannot release or overwrite its successor's lease.
 
 Caches the result of an effectful operation under a stable key so retries within `ttlSeconds` return the original outcome rather than re-executing. Use it for HTTP/RPC retries, webhook redeliveries, and any handler where the caller may legitimately repeat a request that must execute at most once - charge-customer, send-email, create-order.
 
@@ -12,7 +12,7 @@ The store exposes three states via `acquire(key)`:
 - **pending** - another caller acquired the slot and has not committed yet. Decide locally whether to return a 409, retry later, or wait.
 - **result** - a previous run committed. The cached value is returned.
 
-A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds.
+A short `acquireTtl` (default 60 seconds) bounds how long a pending slot can hold the key, so a crashed owner cannot deadlock retries forever. Each `acquire` stamps the pending slot with a distinct owner token, and `commit`/`abort` act only on the slot they still own (see [Lease loss](#lease-loss-commit-after-expiry)). On `commit` the longer `ttlSeconds` (default 48 hours) governs the cache lifetime. The maximum for either TTL, including a per-acquire override, is 2,251,799,813,685 seconds on Redis and 315,360,000 seconds (ten years) on PostgreSQL.
 
 The Redis and Postgres idempotency stores share the same contract: pick whichever your stack already runs. The adapter's in-memory `Dedup` plugin is a separate process-local message-ID deduplicator with a different contract; see [Pairing with the Dedup plugin](#pairing-with-the-dedup-plugin).
 

@@ -58,6 +58,8 @@ links to individual options and examples.
 
 ### Fixed
 
+- Redis and PostgreSQL idempotency stores hand the committed result to concurrent `acquire(key, 0)` calls on the same store instance instead of reporting them pending, so `live.idempotent` with `ttlSeconds: 0` no longer runs the handler twice for duplicates that reach the same worker. Such a call now waits for the running owner, at most `acquireTtl`, where it used to return `pending` at once. Nothing is cached for later calls, and callers on other instances or workers still see `pending` and can run again after the owner releases the slot.
+- PostgreSQL idempotency records a non-string `meta.tenant` as its string form, as Redis does, so `purgeUser(tenant, user)` erases those rows and `purgeUser(null, user)` no longer does. Rows written before this change with a non-string tenant are stored without a tenant: until they expire, `purgeUser(null, user)` erases them and an erasure for the tenant does not.
 - Prometheus `Counter`, `Gauge` and `Histogram` pre-initialize their frozen-label cache slot to avoid hidden-class transitions, and `labelKey()` fast-scans values without escaping characters.
 - PostgreSQL query and connect timeouts route through the injectable runtime timer seam and clear their timers immediately on settlement.
 - Redis and PostgreSQL connections log one info diagnostic when they recover after reporting an error, stating which connection is back, how long it was away, and for pub/sub buses that clients were asked to reload.

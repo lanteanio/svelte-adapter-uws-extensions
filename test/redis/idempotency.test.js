@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { mockRedisClient } from '../helpers/mock-redis.js';
 import { createIdempotencyStore } from '../../src/redis/idempotency.js';
+import { ACQUIRE_SCRIPT } from '../../src/redis/_idempotency-ownership.js';
 
 describe('redis idempotency', () => {
 	let client;
@@ -459,6 +460,31 @@ describe('redis idempotency', () => {
 			const waiter = store.acquire('zero-ttl:immediate-commit', 0);
 			await first.commit({ charged: 1 });
 			expect(await waiter).toEqual({ acquired: false, result: { charged: 1 } });
+		});
+
+		it('lets a waiter acquire for itself when the owner never reached Redis', async () => {
+			const failing = mockRedisClient('test:');
+			let failures = 1;
+			const define = failing.redis.defineCommand.bind(failing.redis);
+			failing.redis.defineCommand = (name, definition) => {
+				define(name, definition);
+				const run = failing.redis[name].bind(failing.redis);
+				failing.redis[name] = async (...args) => {
+					if (definition.lua === ACQUIRE_SCRIPT && failures > 0) {
+						failures--;
+						throw new Error('ECONNRESET');
+					}
+					return run(...args);
+				};
+			};
+			const zero = createIdempotencyStore(failing);
+			const owner = zero.acquire('zero-ttl:owner-fails', 0);
+			const waiter = zero.acquire('zero-ttl:owner-fails', 0);
+			await expect(owner).rejects.toThrow('ECONNRESET');
+			const slot = await waiter;
+			expect(slot.acquired).toBe(true);
+			await slot.commit({ charged: 1 });
+			expect(await failing.redis.get(failing.key('idem:zero-ttl:owner-fails'))).toBeNull();
 		});
 	});
 
