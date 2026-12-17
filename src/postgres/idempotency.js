@@ -128,7 +128,7 @@ export function createIdempotencyStore(client, options = {}) {
 
 	// In-flight dedup strictly for ttlSec === 0 owners so concurrent callers
 	// receive the committed result without persisting any post-commit cache.
-	/** @type {Map<string, { key: string, userId: string | null, tenantId: string | null, expiresAt: number, promise: Promise<{ committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean }) => void, timer: any, settled: boolean }>} */
+	/** @type {Map<string, { key: string, userId: string | null, tenantId: string | null, expiresAt: number, promise: Promise<{ committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean, error?: unknown }>, resolve: (outcome: { committed: true, value: unknown } | { committed: false, fallbackToDb?: boolean, error?: unknown }) => void, timer: any, settled: boolean }>} */
 	const inFlightZeroTtl = new Map();
 
 	function settleZeroTtl(entry, outcome) {
@@ -333,6 +333,7 @@ export function createIdempotencyStore(client, options = {}) {
 			// or an expired local lease.
 			let inFlightEntry = null;
 			if (resultTtl === 0) {
+				let retry = false;
 				while (!b || b.state !== 'broken') {
 					const existing = inFlightZeroTtl.get(idempotencyKey);
 					if (!existing) break;
@@ -349,6 +350,11 @@ export function createIdempotencyStore(client, options = {}) {
 						mPending?.inc();
 						return { acquired: false, pending: true };
 					}
+					// A failed acquire lets one waiter try for the others. A caller
+					// rejects with the second failure it waited through, so a down
+					// backend costs two attempts per burst, not one per waiter.
+					if (retry) throw settled.error;
+					retry = true;
 				}
 				if (!b || b.state !== 'broken') {
 					inFlightEntry = registerZeroTtl(idempotencyKey, userId, tenantId);
@@ -365,7 +371,7 @@ export function createIdempotencyStore(client, options = {}) {
 						?? { acquired: false, pending: true };
 				});
 			} catch (err) {
-				settleZeroTtl(inFlightEntry, { committed: false, fallbackToDb: true });
+				settleZeroTtl(inFlightEntry, { committed: false, fallbackToDb: true, error: err });
 				throw err;
 			}
 
@@ -444,9 +450,9 @@ export function createIdempotencyStore(client, options = {}) {
 		sweepFailures: () => sweepFailureSnapshot(failedSweeps),
 
 		destroy() {
-			for (const entry of [...inFlightZeroTtl.values()]) {
-				settleZeroTtl(entry, { committed: false });
-			}
+			// Calls still running settle their own waiters, or their unref'd
+			// acquireTtl timer does; releasing them here would let a waiter run
+			// the work a second time.
 			cleanup.stop();
 		}
 	};

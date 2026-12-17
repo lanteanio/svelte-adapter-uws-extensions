@@ -467,7 +467,7 @@ describe('postgres idempotency', () => {
 			expect(thenCalls).toBe(0);
 		});
 
-		it('resolves concurrent waiters as pending on abort, purgeUser, or destroy', async () => {
+		it('resolves concurrent waiters as pending on abort or purgeUser', async () => {
 			const first = await store.acquire('zero-ttl:abort', 0);
 			const waiter = store.acquire('zero-ttl:abort', 0);
 			await first.abort();
@@ -478,12 +478,6 @@ describe('postgres idempotency', () => {
 			expect(await store.purgeUser(42, 'u1')).toBe(1);
 			expect(await waiter2).toEqual({ acquired: false, pending: true });
 			await expect(owner.commit({ secret: true })).rejects.toMatchObject({ code: 'IDEMPOTENCY_LEASE_LOST' });
-
-			const local = createIdempotencyStore(client, { cleanupInterval: 0 });
-			await local.acquire('zero-ttl:destroy', 0);
-			const waiter3 = local.acquire('zero-ttl:destroy', 0);
-			local.destroy();
-			expect(await waiter3).toEqual({ acquired: false, pending: true });
 		});
 
 		it('does not double-execute when owner commits immediately after waiter starts', async () => {
@@ -506,11 +500,89 @@ describe('postgres idempotency', () => {
 			};
 			const owner = store.acquire('zero-ttl:owner-fails', 0);
 			const waiter = store.acquire('zero-ttl:owner-fails', 0);
+			const others = [store.acquire('zero-ttl:owner-fails', 0), store.acquire('zero-ttl:owner-fails', 0)];
 			await expect(owner).rejects.toThrow('connection reset');
 			const slot = await waiter;
 			expect(slot.acquired).toBe(true);
 			await slot.commit({ charged: 1 });
+			expect(await Promise.all(others)).toEqual([
+				{ acquired: false, result: { charged: 1 } },
+				{ acquired: false, result: { charged: 1 } }
+			]);
 			expect(client._getIdemRows().has('zero-ttl:owner-fails')).toBe(false);
+		});
+
+		it('tries once more for the waiters when the owner fails, then hands them that error', async () => {
+			const query = client.query.bind(client);
+			let attempts = 0;
+			client.query = async (config, ...rest) => {
+				if (typeof config === 'object' && String(config.name).startsWith('idem_acquire_')) {
+					attempts++;
+					throw Object.assign(new Error('connection reset ' + attempts), { code: 'ECONNRESET' });
+				}
+				return query(config, ...rest);
+			};
+			const calls = Array.from({ length: 5 }, () => store.acquire('zero-ttl:down', 0));
+			const outcomes = await Promise.allSettled(calls);
+			expect(outcomes.map((o) => o.status === 'rejected' && o.reason.message)).toEqual([
+				'connection reset 1', 'connection reset 2', 'connection reset 2', 'connection reset 2', 'connection reset 2'
+			]);
+			expect(attempts).toBe(2);
+		});
+
+		it('gives callers that arrive during the retry a retry of their own', async () => {
+			const query = client.query.bind(client);
+			let attempts = 0;
+			const gates = [];
+			client.query = async (config, ...rest) => {
+				if (typeof config === 'object' && String(config.name).startsWith('idem_acquire_') && ++attempts <= 2) {
+					const attempt = attempts;
+					await new Promise((release) => gates.push(release));
+					throw Object.assign(new Error('connection reset ' + attempt), { code: 'ECONNRESET' });
+				}
+				return query(config, ...rest);
+			};
+			const settle = (p) => p.then((v) => v, (e) => e.message);
+			const until = async (check) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setImmediate(r)); };
+			const first = Array.from({ length: 3 }, () => settle(store.acquire('zero-ttl:blip', 0)));
+			await until(() => gates.length === 1);
+			gates[0]();
+			await until(() => gates.length === 2);
+			const later = Array.from({ length: 3 }, () => settle(store.acquire('zero-ttl:blip', 0)));
+			gates[1]();
+			expect(await Promise.all(first)).toEqual(['connection reset 1', 'connection reset 2', 'connection reset 2']);
+			const slot = await later[0];
+			expect(slot.acquired).toBe(true);
+			await slot.commit({ charged: 1 });
+			expect(await Promise.all(later.slice(1))).toEqual([
+				{ acquired: false, result: { charged: 1 } },
+				{ acquired: false, result: { charged: 1 } }
+			]);
+			expect(attempts).toBe(3);
+		});
+
+		it('rejects waiters with the error of a failed retry even when it is undefined', async () => {
+			const query = client.query.bind(client);
+			let attempts = 0;
+			client.query = async (config, ...rest) => {
+				if (typeof config === 'object' && String(config.name).startsWith('idem_acquire_')) {
+					attempts++;
+					throw undefined;
+				}
+				return query(config, ...rest);
+			};
+			const outcomes = await Promise.allSettled(Array.from({ length: 4 }, () => store.acquire('zero-ttl:undefined', 0)));
+			expect(outcomes).toEqual(Array.from({ length: 4 }, () => ({ status: 'rejected', reason: undefined })));
+			expect(attempts).toBe(2);
+		});
+
+		it('keeps waiters across destroy so the running owner still answers them', async () => {
+			const local = createIdempotencyStore(client, { cleanupInterval: 0 });
+			const owner = await local.acquire('zero-ttl:destroy', 0);
+			const waiter = local.acquire('zero-ttl:destroy', 0);
+			local.destroy();
+			await owner.commit({ kept: true });
+			expect(await waiter).toEqual({ acquired: false, result: { kept: true } });
 		});
 	});
 

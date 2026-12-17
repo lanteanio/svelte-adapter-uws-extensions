@@ -480,11 +480,98 @@ describe('redis idempotency', () => {
 			const zero = createIdempotencyStore(failing);
 			const owner = zero.acquire('zero-ttl:owner-fails', 0);
 			const waiter = zero.acquire('zero-ttl:owner-fails', 0);
+			const others = [zero.acquire('zero-ttl:owner-fails', 0), zero.acquire('zero-ttl:owner-fails', 0)];
 			await expect(owner).rejects.toThrow('ECONNRESET');
 			const slot = await waiter;
 			expect(slot.acquired).toBe(true);
 			await slot.commit({ charged: 1 });
+			expect(await Promise.all(others)).toEqual([
+				{ acquired: false, result: { charged: 1 } },
+				{ acquired: false, result: { charged: 1 } }
+			]);
 			expect(await failing.redis.get(failing.key('idem:zero-ttl:owner-fails'))).toBeNull();
+		});
+
+		it('tries once more for the waiters when the owner fails, then hands them that error', async () => {
+			const failing = mockRedisClient('test:');
+			let attempts = 0;
+			const define = failing.redis.defineCommand.bind(failing.redis);
+			failing.redis.defineCommand = (name, definition) => {
+				define(name, definition);
+				const run = failing.redis[name].bind(failing.redis);
+				failing.redis[name] = async (...args) => {
+					if (definition.lua === ACQUIRE_SCRIPT) {
+						attempts++;
+						throw new Error('ECONNRESET ' + attempts);
+					}
+					return run(...args);
+				};
+			};
+			const zero = createIdempotencyStore(failing);
+			const calls = Array.from({ length: 5 }, () => zero.acquire('zero-ttl:down', 0));
+			const outcomes = await Promise.allSettled(calls);
+			expect(outcomes.map((o) => o.status === 'rejected' && o.reason.message)).toEqual([
+				'ECONNRESET 1', 'ECONNRESET 2', 'ECONNRESET 2', 'ECONNRESET 2', 'ECONNRESET 2'
+			]);
+			expect(attempts).toBe(2);
+		});
+
+		it('gives callers that arrive during the retry a retry of their own', async () => {
+			const flaky = mockRedisClient('test:');
+			let attempts = 0;
+			const gates = [];
+			const define = flaky.redis.defineCommand.bind(flaky.redis);
+			flaky.redis.defineCommand = (name, definition) => {
+				define(name, definition);
+				const run = flaky.redis[name].bind(flaky.redis);
+				flaky.redis[name] = async (...args) => {
+					if (definition.lua === ACQUIRE_SCRIPT && ++attempts <= 2) {
+						const attempt = attempts;
+						await new Promise((release) => gates.push(release));
+						throw new Error('ECONNRESET ' + attempt);
+					}
+					return run(...args);
+				};
+			};
+			const settle = (p) => p.then((v) => v, (e) => e.message);
+			const until = async (check) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setImmediate(r)); };
+			const zero = createIdempotencyStore(flaky);
+			const first = Array.from({ length: 3 }, () => settle(zero.acquire('zero-ttl:blip', 0)));
+			await until(() => gates.length === 1);
+			gates[0]();
+			await until(() => gates.length === 2);
+			const later = Array.from({ length: 3 }, () => settle(zero.acquire('zero-ttl:blip', 0)));
+			gates[1]();
+			expect(await Promise.all(first)).toEqual(['ECONNRESET 1', 'ECONNRESET 2', 'ECONNRESET 2']);
+			const slot = await later[0];
+			expect(slot.acquired).toBe(true);
+			await slot.commit({ charged: 1 });
+			expect(await Promise.all(later.slice(1))).toEqual([
+				{ acquired: false, result: { charged: 1 } },
+				{ acquired: false, result: { charged: 1 } }
+			]);
+			expect(attempts).toBe(3);
+		});
+
+		it('rejects waiters with the error of a failed retry even when it is undefined', async () => {
+			const failing = mockRedisClient('test:');
+			let attempts = 0;
+			const define = failing.redis.defineCommand.bind(failing.redis);
+			failing.redis.defineCommand = (name, definition) => {
+				define(name, definition);
+				const run = failing.redis[name].bind(failing.redis);
+				failing.redis[name] = async (...args) => {
+					if (definition.lua === ACQUIRE_SCRIPT) {
+						attempts++;
+						throw undefined;
+					}
+					return run(...args);
+				};
+			};
+			const zero = createIdempotencyStore(failing);
+			const outcomes = await Promise.allSettled(Array.from({ length: 4 }, () => zero.acquire('zero-ttl:undefined', 0)));
+			expect(outcomes).toEqual(Array.from({ length: 4 }, () => ({ status: 'rejected', reason: undefined })));
+			expect(attempts).toBe(2);
 		});
 	});
 
