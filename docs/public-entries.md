@@ -13,22 +13,22 @@ when constructing a shared store. Await its backend operations.
 
 | Adapter plugin and factory | Shared implementation | Changes at the call site |
 | --- | --- | --- |
-| `presence` · `createPresence` | [redis/presence](extensions/presence.md) · `createPresence` | Await joins, leaves and roster reads. |
-| `cursor` · `createCursor` | [redis/cursor](extensions/cursor.md) · `createCursor` | Await membership and snapshot operations. Keep the adapter client and wire codec. |
-| `groups` · `createGroup` | [redis/groups](extensions/groups.md) · `createGroup` | Pass the group name after the client. Await membership changes. |
-| `ratelimit` · `createRateLimit` | [redis/ratelimit](extensions/ratelimit.md) · `createRateLimit` | Await the shared bucket decision. |
-| `replay` · `createReplay` | [redis/replay](extensions/redis-replay.md) or [postgres/replay](extensions/postgres-replay.md) · `createReplay` | Await the publish outcome. Choose storage and retention. |
-| `session` · `createSession` | [redis/session](extensions/session.md) · `createDistributedSession` | Change the factory name. Await reads and writes. Keep `ttl` in milliseconds. |
-| `lock` · `createLock` | [redis/lock](extensions/lock.md) · `createDistributedLock` | Handle lease loss and the different timeout code. |
-| `revocation` · `createRevocation` | [redis/revocation](redis-revocation.md) · `createRevocation` | Wire identity revocation on every worker. |
-| `webhooks` · `createWebhookBreaker`, `createWebhookAdmission`, `createRetryBudget` | [redis/webhook-controls](extensions/webhook-controls.md) · same factories | Keep `deliverWebhook` on the adapter. Supply the shared controls. |
-| `crdt/replica` · `createCrdtAuthority`, `crdt/channel` · `createCrdtChannel` | [redis/crdt](extensions/crdt.md) · `createCrdtCluster` | Attach a coordinator for Realtime documents. Keep the adapter's codecs. |
-| `smooth` · `createSmoothAuthority` | [redis/smooth](extensions/smooth.md) · `createSmoothCluster` | Coordinate room ownership across instances. Keep the adapter's random and wire helpers. |
-| `channels` · `createChannel` | [redis/pubsub](extensions/pubsub.md) · `createPubSubBus` | Keep the channel. Wrap the platform to relay publishes. |
-| `dedup` · `createDedup` | [redis/idempotency or postgres/idempotency](extensions/idempotency.md) · `createIdempotencyStore` | For durable results use explicit idempotency keys and the store lifecycle. No `redis/dedup` export. |
-| `queue` · `createQueue` | [postgres/jobs](extensions/jobs.md) · `createJobQueue` or [postgres/tasks](extensions/tasks.md) · `createTaskRunner` | Choose a persistent job or task API if work must survive restart. |
-| `throttle` · `throttle`, `debounce` | No direct counterpart | Keep local timing helpers. Use a shared rate limiter for quotas. |
-| `middleware` · `createMiddleware` | No direct counterpart | Compose local hooks and await any shared operations they call. |
+| `presence` (`createPresence`) | [redis/presence](extensions/presence.md) (`createPresence`) | Await joins, leaves and roster reads. |
+| `cursor` (`createCursor`) | [redis/cursor](extensions/cursor.md) (`createCursor`) | Await membership and snapshot operations. Keep the adapter client and wire codec. |
+| `groups` (`createGroup`) | [redis/groups](extensions/groups.md) (`createGroup`) | Pass the group name after the client. Await membership changes. |
+| `ratelimit` (`createRateLimit`) | [redis/ratelimit](extensions/ratelimit.md) (`createRateLimit`) | Await the shared bucket decision. |
+| `replay` (`createReplay`) | [redis/replay](extensions/redis-replay.md) or [postgres/replay](extensions/postgres-replay.md) (`createReplay`) | Await the publish outcome. Choose storage and retention. |
+| `session` (`createSession`) | [redis/session](extensions/session.md) (`createDistributedSession`) | Change the factory name. Await reads and writes. Keep `ttl` in milliseconds. |
+| `lock` (`createLock`) | [redis/lock](extensions/lock.md) (`createDistributedLock`) | Handle lease loss and the different timeout code. |
+| `revocation` (`createRevocation`) | [redis/revocation](redis-revocation.md) (`createRevocation`) | Wire identity revocation on every worker. |
+| `webhooks` (`createWebhookBreaker`, `createWebhookAdmission`, `createRetryBudget`) | [redis/webhook-controls](extensions/webhook-controls.md) (same factories) | Keep `deliverWebhook` on the adapter. Supply the shared controls. |
+| `crdt/replica` (`createCrdtAuthority`), `crdt/channel` (`createCrdtChannel`) | [redis/crdt](extensions/crdt.md) (`createCrdtCluster`) | Attach a coordinator for Realtime documents. Keep the adapter's codecs. |
+| `smooth` (`createSmoothAuthority`) | [redis/smooth](extensions/smooth.md) (`createSmoothCluster`) | Coordinate room ownership across instances. Keep the adapter's random and wire helpers. |
+| `channels` (`createChannel`) | [redis/pubsub](extensions/pubsub.md) (`createPubSubBus`) | Keep the channel. Wrap the platform to relay publishes. |
+| `dedup` (`createDedup`) | [redis/idempotency or postgres/idempotency](extensions/idempotency.md) (`createIdempotencyStore`) | For durable results use explicit idempotency keys and the store lifecycle. No `redis/dedup` export. |
+| `queue` (`createQueue`) | [postgres/jobs](extensions/jobs.md) (`createJobQueue`) or [postgres/tasks](extensions/tasks.md) (`createTaskRunner`) | Choose a persistent job or task API if work must survive restart. |
+| `throttle` (`throttle`, `debounce`) | No direct counterpart | Keep local timing helpers. Use a shared rate limiter for quotas. |
+| `middleware` (`createMiddleware`) | No direct counterpart | Compose local hooks and await any shared operations they call. |
 
 ## Package imports
 

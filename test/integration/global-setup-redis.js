@@ -10,7 +10,7 @@ const composePath = path.join(__dirname, 'docker-compose.yml');
 // suites (test/integration/redis/**) never open a Postgres connection, so the
 // postgres service is not started - this tier is one backend, one suite. Override
 // the host port / project to run side-by-side with another stack:
-//   INTEGRATION_REDIS_HOST_PORT=26390 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:redis
+//   INTEGRATION_REDIS_HOST_PORT=26390 INTEGRATION_COMPOSE_PROJECT=my-run npm run test:integration:redis
 const REDIS_HOST_PORT = Number(process.env.INTEGRATION_REDIS_HOST_PORT) || 26379;
 const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	|| (REDIS_HOST_PORT === 26379

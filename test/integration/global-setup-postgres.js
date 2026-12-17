@@ -14,7 +14,7 @@ const composePath = path.join(__dirname, 'docker-compose.yml');
 // is no "Valkey of Postgres", so unlike the Redis suite this tier has no backend
 // variants; it is the single Postgres integration command. Override host port /
 // project to run side-by-side with another stack:
-//   INTEGRATION_POSTGRES_HOST_PORT=25440 INTEGRATION_COMPOSE_PROJECT=my-slice npm run test:integration:postgres
+//   INTEGRATION_POSTGRES_HOST_PORT=25440 INTEGRATION_COMPOSE_PROJECT=my-run npm run test:integration:postgres
 const POSTGRES_HOST_PORT = Number(process.env.INTEGRATION_POSTGRES_HOST_PORT) || 25432;
 export const PROJECT_NAME = process.env.INTEGRATION_COMPOSE_PROJECT
 	|| (POSTGRES_HOST_PORT === 25432

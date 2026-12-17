@@ -137,7 +137,7 @@ The host ports and compose project name are env-var overridable for running mult
 
 ```bash
 INTEGRATION_REDIS_HOST_PORT=26380 \
-INTEGRATION_COMPOSE_PROJECT=my-slice \
+INTEGRATION_COMPOSE_PROJECT=my-run \
 npm run test:integration:redis
 ```
 
