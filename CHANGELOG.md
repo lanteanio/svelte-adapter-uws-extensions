@@ -160,7 +160,8 @@ links to individual options and examples.
 - Factory option errors describe invalid input without echoing its contents, including refused names and nested values. PostgreSQL timeout errors name the full option path. Redis presence explains the heartbeat requirement for zero only.
 - The registry TTL sizing rule converts the heartbeat from milliseconds to seconds and explains the timing margin at the default.
 - The rate limiting guide identifies the default fixed window, the sliding-window and GCRA options and the per-IP upgrade window.
-- A relayed batch that holds one message no longer counts against the egress limits of the instance that receives it.
+- A relayed batch that holds one message no longer counts against the egress limits of the instance that receives it. It arrives as a single frame without a sequence number from the receiver's own counter, like a relayed `publish`.
+- Redis buses deliver a relayed batch of two or more through `platform.deliverReceivedBatch` when the adapter has it, so it no longer counts against the receiving instance's egress limits or publish rate, and its events carry no sequence number from the receiver's own counter, like a relayed `publish`. `mockPlatform()` adds `deliverReceivedBatch`.
 - Both Redis bus wrappers call the current `platform.deliverReceived` method, including observers installed after wrapping.
 - Lock keys and multi-tenant channel overrides render with their backticks intact in the README.
 - The breaker reference explains the per-key `probeConcurrency` limit and its default of one.

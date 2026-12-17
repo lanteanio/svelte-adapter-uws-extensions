@@ -81,7 +81,7 @@ distributed.topic('todos').created(todo, { seq: false });
 
 ### Wire-batched publish (`publishBatched`)
 
-When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch, and receivers fan out via `platform.publishBatched` so each subscriber sees **one** WebSocket frame per call.
+When a single request publishes many events at once - bulk imports, room state resets, audit fanouts - use `publishBatched` instead of a `publish` loop. It ships **one** Redis envelope for the whole batch, and receivers fan out via `platform.deliverReceivedBatch`, or `platform.publishBatched` on an adapter without it, so each subscriber sees **one** WebSocket frame per call.
 
 <!-- doc-code: ambient names="a,b,c,distributed" -->
 ```js
@@ -97,7 +97,7 @@ Trade-offs vs `wrapped.publish` in a tight loop:
 - **Redis publish count drops linearly with batch size.** A 50-message batch is one PUBLISH on the wire instead of 50 - around 50x reduction on the bulk-import profile, ~3x on small disjoint batches (measured in `bench/01-publish-batched-bus.mjs`).
 - **Per-subscriber wire frames drop too.** A subscriber receives one frame containing N events instead of N frames containing one event each.
 - **Per-message `relay: false` is honored.** Flagged messages still publish locally but are excluded from the Redis envelope.
-- **Egress limits apply on the receiver.** A receiver's own topic or tenant egress limit can refuse a relayed batch of two or more messages. Relayed `publish` calls and batches of one are exempt. Raise the limit, or use `publish` when every instance must deliver.
+- **Egress limits apply on the receiver unless its adapter has `deliverReceivedBatch`.** Without it, a receiver's own topic or tenant egress limit can refuse a relayed batch of two or more messages. Relayed `publish` calls, batches of one, and every relayed batch on an adapter with `platform.deliverReceivedBatch` are exempt. Raise the limit, or use `publish` when every instance must deliver.
 
 `publishBatched(messages, { compress: true })` opts the whole batch into compression locally and on peers; omitted or false stays uncompressed, including individual-publish fallbacks. The last occurrence of each `coalesceKey` survives at its original position before relay filtering or shard splitting. Before any local delivery or Redis publish, the call serializes and size-checks every relay envelope: oversized envelopes throw `RangeError`, and serialization errors propagate. Either rejection leaves the batch undelivered; messages all marked `relay: false` bypass this relay cap. The call then reserves room for its envelope in the relay queue before delivering locally; when queued relays leave too little room it throws `RangeError` and delivers nothing, so a call is either delivered locally and relayed or refused whole, and can be retried once the queue drains. Rejections increment `pubsub_batch_rejected_total{reason="oversized"|"serialize"|"queue_full"}`.
 

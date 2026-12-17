@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { definePlatformContract, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { createShardedBus } from '../../src/redis/sharded-pubsub.js';
 import { mockRedisClient } from '../../src/testing/mock-redis.js';
@@ -47,5 +47,35 @@ for (const [name, create] of [['pub/sub', createPubSubBus], ['sharded', createSh
 		}
 		await expect.poll(() => received.length, { timeout: 5_000 }).toBe(8);
 		expect(received).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+	});
+}
+
+// Older adapters do not declare deliverReceivedBatch. Declare it here so the batch
+// route runs whatever adapter version is installed.
+const withBatchReceiver = definePlatformContract({
+	schemaVersion: 1,
+	adapter: 'extensions-test-alternate',
+	members: { ...TEST_PLATFORM_CONTRACT.members, deliverReceivedBatch: { kind: 'function', context: 'worker' } }
+});
+
+for (const [name, create] of [['pub/sub', createPubSubBus], ['sharded', createShardedBus]]) {
+	it(`${name}: a relayed batch of two goes to deliverReceivedBatch, a batch of one to deliverReceived`, async () => {
+		const client = mockRedisClient();
+		const bus = create(client, { platformContract: withBatchReceiver });
+		const platform = mockPlatform();
+		const calls = [];
+		const batch = platform.deliverReceivedBatch;
+		const single = platform.deliverReceived;
+		platform.deliverReceivedBatch = function (messages, options) { calls.push(['batch', messages.map((m) => m.data), options]); return batch.call(this, messages, options); };
+		platform.deliverReceived = function (topic, event, data, options) { calls.push(['single', data]); return single.call(this, topic, event, data, options); };
+		platform.publishBatched = () => calls.push(['publishBatched']);
+		await bus.activate(platform);
+		cleanups.push(() => bus.deactivate());
+		if (create === createShardedBus) await bus.follow('room');
+		const sender = create(client).wrap(mockPlatform());
+		sender.publishBatched([{ topic: 'room', event: 'e', data: 1 }, { topic: 'room', event: 'e', data: 2 }], { compress: true });
+		sender.publishBatched([{ topic: 'room', event: 'e', data: 3 }]);
+		await expect.poll(() => calls.length).toBe(2);
+		expect(calls).toEqual([['batch', [1, 2], { compress: true }], ['single', 3]]);
 	});
 }
