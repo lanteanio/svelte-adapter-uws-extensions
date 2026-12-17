@@ -1317,6 +1317,27 @@ describe('prometheus metrics', () => {
 		});
 	});
 
+	describe('label value escaping', () => {
+		it.each([
+			['a newline', 'a\nb', 'a\\nb'],
+			['a backslash', 'a\\b', 'a\\\\b'],
+			['a quote', 'a"b', 'a\\"b'],
+			['a leading quote', '"x', '\\"x'],
+			['a trailing newline', 'x\n', 'x\\n'],
+			['a leading backslash', '\\x', '\\\\x'],
+			['a long value with one quote at the end', 'x'.repeat(200) + '"', 'x'.repeat(200) + '\\"'],
+			['repeated characters', 'a""b\\\\c\n\n', 'a\\"\\"b\\\\\\\\c\\n\\n'],
+			['carriage return and tab, which stay raw', 'a\r\tb', 'a\r\tb']
+		])('escapes %s in plain and frozen labels', (_name, value, escaped) => {
+			for (const frozen of [false, true]) {
+				const m = createMetrics();
+				const c = m.counter('esc_total', 'h', ['v']);
+				c.inc(frozen ? Object.freeze({ v: value }) : { v: value });
+				expect(m.serialize()).toContain('esc_total{v="' + escaped + '"} 1\n');
+			}
+		});
+	});
+
 	describe('invalid schema output prevention', () => {
 		it('rejects counter with spaces in name', () => {
 			const m = createMetrics();

@@ -57,15 +57,14 @@ function assertFinite(value, method) {
  */
 const DEFAULT_MAX_SERIES = 10_000;
 
+// A native test keeps long values fast; most values need no escaping at all.
+const LABEL_VALUE_ESCAPES = /[\\"\n]/;
+
 function escapeLabelValue(raw) {
 	const str = String(raw);
-	for (let i = 0; i < str.length; i++) {
-		const c = str.charCodeAt(i);
-		if (c === 92 || c === 34 || c === 10) {
-			return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
-		}
-	}
-	return str;
+	return LABEL_VALUE_ESCAPES.test(str)
+		? str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
+		: str;
 }
 
 /**
