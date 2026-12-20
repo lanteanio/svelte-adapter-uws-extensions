@@ -418,6 +418,52 @@ describe.skipIf(!hashFieldTtl)('presence subscriber recovery', () => {
 		expect(viewer.frames('diff')).toHaveLength(0);
 	});
 
+	it('keeps a local durable diff when its recovery write fails', async () => {
+		const viewer = worker();
+		const local = await viewer.join('member');
+		viewer.tracker.flushDiffs();
+		const priorDiffs = viewer.frames('diff').length;
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		const name = evalCachedName(viewer.redis, UPDATE_SCRIPT);
+		viewer.redis[name] = async () => { throw new Error('write unavailable'); };
+		await viewer.update(local, { color: 'red' });
+		const stored = await viewer.redis.hget(roomKey, 'member');
+		expect(JSON.parse(stored).fields?.color).toBeUndefined();
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data).toEqual({ member: { id: 'member', name: 'member' } });
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').slice(priorDiffs).map(frame => frame.data)).toEqual([
+			{ joins: {}, leaves: {}, updates: { member: { color: 'red' } } }
+		]);
+	});
+
+	it('does not replay a failed value superseded by a committed update', async () => {
+		const viewer = worker();
+		const local = await viewer.join('member');
+		viewer.tracker.flushDiffs();
+		const priorDiffs = viewer.frames('diff').length;
+		const read = holdRoster(viewer);
+		await viewer.reconnect();
+		await read.wait();
+		const name = evalCachedName(viewer.redis, UPDATE_SCRIPT);
+		const write = viewer.redis[name].bind(viewer.redis);
+		let calls = 0;
+		viewer.redis[name] = async (...args) => {
+			if (calls++ === 0) throw new Error('write unavailable');
+			return write(...args);
+		};
+		await viewer.update(local, { color: 'red' });
+		await viewer.update(local, { color: 'blue' });
+		read.release();
+		await expect.poll(() => viewer.frames('state').length).toBe(1);
+		expect(viewer.frames('state')[0].data.member.color).toBe('blue');
+		viewer.tracker.flushDiffs();
+		expect(viewer.frames('diff').slice(priorDiffs)).toEqual([]);
+	});
+
 	it('honors both key prefixes, rechecks recreated keys and supersedes a slow read on deletion', async () => {
 		const prefix = 'driver:';
 		const topic = 'part{a}b';

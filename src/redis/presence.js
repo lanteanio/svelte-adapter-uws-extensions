@@ -302,7 +302,7 @@ export function createPresence(client, options = {}) {
 
 	// Per-topic diff coalescer; disposeDiffBuffer() is the clear()/destroy() teardown.
 	const {
-		bufferDiff: queueDiff, bufferUpdate: queueUpdate, rememberTransient,
+		bufferDiff: queueDiff, bufferUpdate: queueUpdate, rememberTransient, rememberUnconfirmed,
 		replaceWithState, flushPendingDiffs, dispose: disposeDiffBuffer
 	} = createDiffBuffer({
 		emit,
@@ -2539,7 +2539,7 @@ export function createPresence(client, options = {}) {
 			// the field still relays + buffers locally if the write is skipped, and
 			// a later durable update reconciles the cross-instance read.
 			const clock = entry.relayClock;
-			let revision;
+			let revision, durableConfirmed = false;
 			if (changedDurable) {
 				let release = null;
 				try { release = guardBreaker(b); } catch { /* breaker open */ }
@@ -2561,6 +2561,7 @@ export function createPresence(client, options = {}) {
 								if (waitForWrite) await checkMissedErasure(topic, key, entry);
 								return;
 							}
+							durableConfirmed = result > 0;
 							if (clock && result > 0) {
 								revision = result;
 								const current = localData.get(topic)?.get(key);
@@ -2592,6 +2593,10 @@ export function createPresence(client, options = {}) {
 			if (waitForWrite) {
 				if (!Object.keys(changed).length) return;
 				bufferUpdate(topic, key, changed, platform);
+				const reader = restoring.get(topic);
+				if (changedDurable && !durableConfirmed && reader) {
+					rememberUnconfirmed(topic, key, changedDurable, reader);
+				}
 			}
 			const payload = { key, durable: changedDurable || EMPTY_FIELDS, transient: changedTransient || EMPTY_FIELDS };
 			if (clock) payload.incarnation = clock.incarnation;

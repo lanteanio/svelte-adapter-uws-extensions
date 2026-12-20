@@ -52,7 +52,8 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 	 *
 	 * @type {Map<string, Map<string, {
 	 *   op: 'join' | 'leave' | 'update', data?: Record<string, any> | null,
-	 *   changed?: Record<string, any>, recovery?: object, live?: Record<string, any>
+	 *   changed?: Record<string, any>, recovery?: object, live?: Record<string, any>,
+	 *   unconfirmed?: Record<string, any>
 	 * }>>}
 	 */
 	const pendingDiffs = new Map();
@@ -85,6 +86,11 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		armDiffFlush(platform);
 	}
 
+	function clearUnconfirmed(entry, changed) {
+		if (!entry.unconfirmed) return;
+		for (const name of Object.keys(changed)) delete entry.unconfirmed[name];
+	}
+
 	/**
 	 * Buffer a field-level update for the next flush, collapsing against any op
 	 * already pending for the key, exactly like the in-memory plugin:
@@ -107,6 +113,7 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		if (prev) {
 			// A pending leave wins: the user is gone this flush, so the update is moot.
 			if (prev.op === 'leave') return;
+			clearUnconfirmed(prev, changed);
 			if (prev.op === 'join') {
 				// A LOCAL join re-reads publicData(localData) at flush, so its durable
 				// fields are already current and the update is redundant (transient is
@@ -139,9 +146,24 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 			if (entry.recovery !== recovery) {
 				entry.recovery = recovery;
 				entry.live = newFieldMap();
+				entry.unconfirmed = undefined;
 			}
 			entry.live[name] = changed[name];
 		}
+	}
+
+	// A failed durable write is not covered by the recovered Redis roster.
+	function rememberUnconfirmed(topic, key, changed, recovery) {
+		const entry = pendingDiffs.get(topic)?.get(key);
+		if (!entry) return;
+		if (entry.recovery !== recovery) {
+			entry.recovery = recovery;
+			entry.live = undefined;
+			entry.unconfirmed = newFieldMap();
+		} else {
+			entry.unconfirmed ??= newFieldMap();
+		}
+		mergeFields(entry.unconfirmed, changed);
 	}
 
 	// A restored roster supersedes even a throttled pre-disconnect diff.
@@ -159,10 +181,12 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 				armDiffFlush(platform);
 			}
 		}
-		if (!sent || !entries || !recovery || !transientFields.size) return;
+		if (!sent || !entries || !recovery) return;
 		for (const [key, entry] of entries) {
 			if (entry.recovery !== recovery || !state[key] || pendingDiffs.get(topic)?.has(key)) continue;
-			bufferUpdate(topic, key, entry.live, platform);
+			const changed = mergeFields(newFieldMap(), entry.unconfirmed);
+			mergeFields(changed, entry.live);
+			if (Object.keys(changed).length) bufferUpdate(topic, key, changed, platform);
 		}
 	}
 
@@ -229,5 +253,5 @@ export function createDiffBuffer({ emit, localData, publicData, transientFields 
 		diffFlushPlatform = null;
 	}
 
-	return { bufferDiff, bufferUpdate, rememberTransient, replaceWithState, flushPendingDiffs, dispose };
+	return { bufferDiff, bufferUpdate, rememberTransient, rememberUnconfirmed, replaceWithState, flushPendingDiffs, dispose };
 }
