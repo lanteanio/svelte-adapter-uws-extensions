@@ -170,11 +170,16 @@ TTL, as fingerprints and at most one million.
 **Rejoining and leaving.** On Redis and Valkey Cluster, the primary that owns
 the roster publishes joins, identity and field changes, heartbeats, leaves
 and erasures. This keeps a leave from overtaking a join on another node.
-Workers use private membership tokens to distinguish a quick rejoin from
-the previous membership, even within the same millisecond. Once a worker
-sees a leave with a token, it ignores late joins and updates for that token.
-It keeps up to one million recent token and member fingerprint pairs for
-one roster TTL. These tokens stay off the client connection.
+Redis assigns a stamp to the membership that all tabs and workers share.
+On the final leave, Redis keeps the highest departed stamp in a single
+private field per topic for one roster TTL. It contains no user ID. A new
+membership gets a higher stamp even if its worker's clock runs behind.
+
+Workers check the stamp on joins, updates, heartbeats and leaves, including
+the replies to their own leave requests. Late frames from a previous
+membership cannot replace the new one or bring back a departed member.
+Each worker remembers up to one million member fingerprints and their
+latest stamps for one roster TTL. These stamps stay off the client connection.
 
 **Lost rows.** Missing rows without a receipt are not a departure. After a
 Redis restart without persistence, an outage longer than `ttlSeconds` or

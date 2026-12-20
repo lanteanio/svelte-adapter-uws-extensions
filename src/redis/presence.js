@@ -23,7 +23,7 @@
  *   - `{prefix}presence:topic:{topic}` - hash, field=userKey, value=JSON{data,ts,fields?}
  *       One entry per unique user on the topic. Backs `list()` / `count()`.
  *   - `{prefix}presence:pending:{topic}` - hash, field=userKey, private identity generations
- *       and committed-identity fence. Expiring erasure receipts use reserved fields.
+ *       and committed-identity fence. Reserved fields hold expiring erasure receipts and the last departure stamp.
  *       Neither is included in public roster reads.
  *   - `{prefix}presence:user:{topic}:{userKey}` - hash, field=instanceId (or `instanceId:seq` / `grace:<owner>` when `grace > 0`), value=membership token
  *       One entry per instance presenting, reserving or holding this user. Its live
@@ -49,7 +49,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, hash } from 'node:crypto';
 import { keepClientCommandDataOutOfErrors, withoutCommandData } from '../shared/command-errors.js';
 import { registerClusterHealth } from '../shared/cluster-dashboard.js';
 import {
@@ -338,10 +338,10 @@ export function createPresence(client, options = {}) {
 	// and erasure carries a stamp that Redis orders per member, so a frame is
 	// stale exactly when its membership joined before the newest erasure known
 	// here. Keep only a digest of the key, on active channels, for one roster
-	// TTL. Hash lookups stay off the heartbeat path of unaffected topics.
+	// TTL.
 	const erasures = new Map(), erasureCounts = new Map();
 	function fingerprint(topic, key) {
-		return createHash('sha256').update(JSON.stringify([topic, key])).digest('base64url');
+		return hash('sha256', JSON.stringify([topic, key]), 'base64url');
 	}
 	function dropErasure(id) {
 		const erasure = erasures.get(id);
@@ -362,21 +362,35 @@ export function createPresence(client, options = {}) {
 		erasureCounts.set(topic, (erasureCounts.get(topic) || 0) + 1);
 		return true;
 	}
-	// A leave can cross the next join, even at the same timestamp. For one
-	// roster TTL remember active digest -> token and ended token -> digest.
-	// Tokens contain a colon, which cannot occur in a base64url digest.
+	// All owners of one Redis membership share a stamp. A departure closes
+	// that stamp even when neither the join nor its issuer was seen here.
+	// Keep only the newest stamp per member, including for observer-only rooms.
 	const recentMemberships = new Map();
-	function rememberMembership(id, value, joined) {
+	function acceptMembership(topic, key, joined, leaving = false) {
+		const stamped = Number.isSafeInteger(joined);
+		if (!stamped && !erasureCounts.has(topic)) return true;
+		const id = fingerprint(topic, key);
+		const now = monotonicNow();
+		const erasure = erasures.get(id);
+		if (erasure && erasure.until > now && (!stamped || joined <= erasure.stamp)) return false;
+		if (!stamped) return true;
+		const prior = recentMemberships.get(id);
+		if (prior && prior.until > now) {
+			if (joined < prior.joined || (joined === prior.joined && prior.ended)) return false;
+			if (joined === prior.joined && !leaving) return true;
+		}
 		recentMemberships.delete(id);
 		if (recentMemberships.size >= MAX_PRESENCE_RECENT_ERASURES) recentMemberships.delete(recentMemberships.keys().next().value);
-		recentMemberships.set(id, { value, joined, until: monotonicNow() + presenceTtlMs });
+		recentMemberships.set(id, { joined, ended: leaving, until: now + presenceTtlMs });
+		return true;
 	}
-	function isStale(topic, key, joined, incarnation) {
-		const ended = incarnation && recentMemberships.get(incarnation);
-		if (ended && ended.until > monotonicNow() && ended.value === fingerprint(topic, key)) return true;
-		if (!erasureCounts.has(topic)) return false;
-		const erasure = erasures.get(fingerprint(topic, key));
-		return erasure !== undefined && erasure.until > monotonicNow() && !(Number.isSafeInteger(joined) && joined > erasure.stamp);
+
+	// The subscriber ignores our own frames. Apply the same ordering to
+	// replies, which can arrive after a local or remote replacement joined.
+	function localDeparture(topic, key, data, joined, platform) {
+		mLeaves?.inc({ topic: mt(topic) });
+		if (localData.get(topic)?.has(key) || heldMembers.get(topic)?.get(key)?.entry) return;
+		if (acceptMembership(topic, key, joined, true)) bufferDiff(topic, 'leave', key, data, platform);
 	}
 
 	/**
@@ -510,7 +524,8 @@ export function createPresence(client, options = {}) {
 			void evalCached(redis, ...leaveCommand(topic, key, entry.data, owner, entry.joined, entry.relayClock?.incarnation)).catch(() => {});
 			return;
 		}
-		const [, raw, incarnation, revision] = reply;
+		const [, raw, incarnation, revision, joined] = reply;
+		if (joined) entry.joined = Number(joined);
 		let current = entry;
 		if (entry.relayClock?.incarnation !== incarnation) {
 			// Another worker wrote this member again first. Its row is the
@@ -752,16 +767,14 @@ export function createPresence(client, options = {}) {
 			// or state still reconciles them.
 			/** @type {Record<string, any>} */
 			const dataMap = Object.create(null);
-			// Peers drop frames from before an erasure. Members that joined after
-			// one prove it with their stamp; nobody else has anything to prove.
-			/** @type {Record<string, number> | null} */
-			let joined = null;
+			// A heartbeat can outlive an ordinary leave as well as an erasure.
+			const joined = Object.create(null);
 			let any = false;
 			if (live) {
 				for (const [userKey, entry] of data) {
 					if (!counts.has(userKey)) continue;
 					dataMap[userKey] = publicData(entry);
-					if (entry.after !== undefined) (joined ??= Object.create(null))[userKey] = entry.joined;
+					joined[userKey] = entry.joined;
 					any = true;
 				}
 			}
@@ -769,7 +782,7 @@ export function createPresence(client, options = {}) {
 				for (const [userKey, record] of held) {
 					if (record.entry === null || userKey in dataMap) continue;
 					dataMap[userKey] = publicData(record.entry);
-					if (record.entry.after !== undefined) (joined ??= Object.create(null))[userKey] = record.joined;
+					joined[userKey] = record.joined;
 					any = true;
 				}
 			}
@@ -849,7 +862,7 @@ export function createPresence(client, options = {}) {
 		bufferUpdate,
 		applyErasure,
 		observeErasure,
-		isStale,
+		acceptMembership,
 		localData,
 		hasRecipients,
 		emit,
@@ -1025,22 +1038,6 @@ export function createPresence(client, options = {}) {
 	 */
 	function onRemoteMember(topic, event, { key, incarnation, joined }) {
 		const leaving = event === INTERNAL_EVENTS.LEAVE;
-		if ((leaving || event === INTERNAL_EVENTS.JOIN) && incarnation && /^[0-9a-f]{16}:[0-9]{1,16}$/.test(incarnation)) {
-			const id = fingerprint(topic, key);
-			const previous = recentMemberships.get(id);
-			// Only a real departure retires a token. A delayed join from
-			// the same worker must not retire a newer one received first.
-			if (leaving) rememberMembership(incarnation, id, joined);
-			if (previous && previous.value !== incarnation && previous.until > monotonicNow()) {
-				const sameWorker = previous.value.slice(0, 16) === incarnation.slice(0, 16);
-				const stale = sameWorker
-					? Number(previous.value.slice(17)) > Number(incarnation.slice(17))
-					: previous.joined > joined || (leaving && previous.joined === joined);
-				if (stale) return false;
-			}
-			if (leaving) recentMemberships.delete(id);
-			else rememberMembership(id, incarnation, joined);
-		}
 		const record = heldMembers.get(topic)?.get(key);
 		if (leaving) {
 			// A local join can finish while the subscriber still has the
@@ -1049,6 +1046,7 @@ export function createPresence(client, options = {}) {
 			const token = current?.relayClock?.incarnation;
 			if (token && incarnation ? token !== incarnation : current?.joined > joined) return false;
 		}
+		if (!acceptMembership(topic, key, joined, leaving)) return false;
 		if (record !== undefined) record.entry = null;
 		return true;
 	}
@@ -1080,7 +1078,7 @@ export function createPresence(client, options = {}) {
 			if (envelope !== undefined) {
 				try {
 					leaving = evalCached(redis, EXPIRE_MEMBERSHIP_SCRIPT, 4,
-						...leaseKeys(topic, key), owner, key, eventChannel(topic), envelope
+						...leaseKeys(topic, key), owner, key, eventChannel(topic), envelope, record.joined, presenceTtlMs
 					);
 				} catch (err) {
 					admittedBreaker(b, admitted || release)?.failure(err);
@@ -1096,8 +1094,7 @@ export function createPresence(client, options = {}) {
 			admittedBreaker(b, admitted || release)?.failure(err);
 		}
 		if (userGone === 1) {
-			mLeaves?.inc({ topic: mt(topic) });
-			bufferDiff(topic, 'leave', key, data, platform);
+			localDeparture(topic, key, data, record.joined, platform);
 			if (immediate) flushPendingDiffs();
 		}
 	}
@@ -1199,31 +1196,33 @@ export function createPresence(client, options = {}) {
 		const event = INTERNAL_EVENTS.HEARTBEAT;
 		const send = (msg) => publishOnTopicSlot(topic, msg);
 		const head = JSON.stringify({ instanceId, topic, event }).slice(0, -1) + ',"payload":{';
-		const overhead = Buffer.byteLength(head) + (joined ? 14 : 2);
+		const separator = '},"joined":{';
+		const overhead = Buffer.byteLength(head) + separator.length + 2;
 		let fields = [];
 		let stamps = [];
 		let bytes = overhead;
-		const envelope = () => head + fields.join(',') + (stamps.length ? '},"joined":{' + stamps.join(',') + '}}' : '}}');
+		const envelope = () => head + fields.join(',') + separator + stamps.join(',') + '}}';
 		// Split at member boundaries, counting UTF-8 bytes after JSON escaping.
 		for (const key of Object.keys(data)) {
-			const field = JSON.stringify(key) + ':' + JSON.stringify(data[key]);
-			const stamp = joined !== null && joined[key] !== undefined ? JSON.stringify(key) + ':' + joined[key] : null;
-			const size = Buffer.byteLength(field) + (stamp === null ? 0 : Buffer.byteLength(stamp) + 1);
+			const prefix = JSON.stringify(key) + ':';
+			const field = prefix + JSON.stringify(data[key]);
+			const stamp = prefix + joined[key];
+			const size = Buffer.byteLength(field) + Buffer.byteLength(stamp);
 			if (overhead + size > maxEnvelopeBytes) {
 				emitRegisteredFailure(EXTENSIONS_ERROR_IDS.PRESENCE_ENVELOPE_OVERSIZED, {
 					attributes: { event, bytes: overhead + size, maxEnvelopeBytes }
 				});
 				continue;
 			}
-			if (fields.length && bytes + size + 1 > maxEnvelopeBytes) {
+			if (fields.length && bytes + size + 2 > maxEnvelopeBytes) {
 				yield send(envelope());
 				fields = [];
 				stamps = [];
 				bytes = overhead;
 			}
-			bytes += size + (fields.length ? 1 : 0);
+			bytes += size + (fields.length ? 2 : 0);
 			fields.push(field);
-			if (stamp !== null) stamps.push(stamp);
+			stamps.push(stamp);
 		}
 		if (fields.length) yield send(envelope());
 	}
@@ -1238,9 +1237,8 @@ export function createPresence(client, options = {}) {
 			? leaseKeys(topic, key)
 			: [userHashKey(topic, key), topicHashKey(topic), pendingHashKey(topic)];
 		const envelope = encodeEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined, incarnation });
-		const command = [LEAVE_SCRIPT, keys.length, ...keys, owner, key, eventChannel(topic), envelope];
-		if (leaseEnabled) command.push(retire ? '1' : '0', heldOwner);
-		return command;
+		return [LEAVE_SCRIPT, keys.length, ...keys, owner, key, eventChannel(topic), envelope,
+			retire ? '1' : '0', heldOwner, joined ?? '', presenceTtlMs];
 	}
 
 	// Advancing a full snapshot's revision floor also covers its durable fields.
@@ -1328,14 +1326,16 @@ export function createPresence(client, options = {}) {
 					snapshotClock(entry, result[3], result[4]);
 					if (mergeSnapshotFields(entry, restored.fields, result[4], observed)) subscriberCtx.reconcileFields(topic, key, entry);
 				}
+				// A read-only duplicate inherits the last tab's membership. Only
+				// Redis knows which incarnation the rollback actually removed.
+				const joined = result[5] ? Number(result[5]) : reservation.joined;
 				if (restored && result[2] === 1) {
-					mLeaves?.inc({ topic: mt(topic) });
 					const data = publicData(restored);
-					bufferDiff(topic, 'leave', key, data, platform);
-					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined: reservation.joined, incarnation: write.epoch });
+					localDeparture(topic, key, data, joined, platform);
+					await publishEvent(topic, INTERNAL_EVENTS.LEAVE, { key, data, joined, incarnation: result[3] || write.epoch });
 				} else if (restored && result[1] === 1) {
 					snapshotClock(restored, result[3], result[4]);
-					restored.joined = reservation.joined;
+					restored.joined = joined;
 					await publishEvent(topic, INTERNAL_EVENTS.UPDATED, identityPayload(key, restored));
 				}
 			}
@@ -1452,10 +1452,7 @@ export function createPresence(client, options = {}) {
 					}
 					if (released) await released;
 
-					if (userGone === 1) {
-						mLeaves?.inc({ topic: mt(topic) });
-						bufferDiff(topic, 'leave', key, data, platform);
-					}
+					if (userGone === 1) localDeparture(topic, key, data, joined, platform);
 				} else {
 					counts.set(key, current - 1);
 					const topicData = localData.get(topic);
@@ -1681,9 +1678,8 @@ export function createPresence(client, options = {}) {
 		for (let i = 0; i < pendingLeaves.length; i++) {
 			const userGone = results ? (!results[i][0] && results[i][1] === 1) : false;
 			if (!userGone) continue;
-			const { topic, key, data } = pendingLeaves[i];
-			mLeaves?.inc({ topic: mt(topic) });
-			bufferDiff(topic, 'leave', key, data, platform);
+			const { topic, key, data, joined } = pendingLeaves[i];
+			localDeparture(topic, key, data, joined, platform);
 		}
 		if (pendingUpdatedRelays.length > 0) await Promise.all(pendingUpdatedRelays);
 
@@ -2258,7 +2254,8 @@ export function createPresence(client, options = {}) {
 				committed.remoteIdentity = true;
 			}
 			mergeSnapshotFields(committed, stored?.fields, joinWrite?.revision);
-			committed.joined = Math.max(committed.joined ?? 0, reservation.joined);
+			committed.joined = reservation.joined;
+			acceptMembership(topic, key, committed.joined);
 			reservation.committed = true;
 			activeTopics.add(topic);
 			if (reservation.after !== undefined) {

@@ -8,7 +8,7 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lua
  */
 
-import { LEASE_HELPERS } from './lease.js';
+import { DEPARTURE_HELPER, LEASE_HELPERS } from './lease.js';
 
 const DECODE_HELPER = `
 local function decode(raw)
@@ -19,7 +19,7 @@ local function decode(raw)
 end
 `;
 
-// Order the joins and erasures of one member. A stamp exceeds every earlier one
+// Order membership lifetimes and erasures. A stamp exceeds every earlier one
 // Redis still holds for that member, so worker clocks need not agree and a
 // clock that steps back cannot put a join before the erasure it followed.
 const STAMP_HELPER = `
@@ -89,8 +89,12 @@ end
 local metadata = decode(redis.call('HGET', pendingKey, user))
 local erased = ARGV[8] and redis.call('HGET', pendingKey, ARGV[8])
 local after = (erased and erased ~= '') and erased or (not first and metadata and metadata.after) or nil
-local joined = nextStamp(ts, metadata and metadata.joined, after)
+-- Every owner and tab of one incarnation uses the same stamp, including
+-- the last one to leave. A different owner may have reserved it first.
+local joined = metadata and tonumber(metadata.joined)
 if first or not metadata or (not value and metadata.data) then
+  local left = redis.call('HGET', pendingKey, '__conn:left')
+  joined = nextStamp(ts, math.max(tonumber(left) or 0, joined or 0), after)
   metadata = {epoch=token, version=0, committedVersion=0, ts=value and value.ts or 0, data=value and value.data}
 elseif not sameIdentity(metadata.data, value and value.data) then
   -- A legacy writer replaced the public identity while members were still live.
@@ -106,6 +110,7 @@ if reserved then
   version = (tonumber(metadata.version) or 0) + 1
   metadata.version, metadata.ts, metadata.token = version, ts, token
 end
+if not joined or joined <= (tonumber(after) or 0) then joined = nextStamp(ts, joined, after) end
 metadata.joined = joined
 metadata.after = after
 local pendingTTL = ARGV[7] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
@@ -167,36 +172,32 @@ return raw and {raw, metadata.createdToken == token and 1 or 0, metadata.committ
  * Remove only the failed operation's membership. Identity is already committed
  * or has never been visible, so compensation never rewrites it. Private state
  * expires per user even when unrelated users keep the topic active.
- * Returns {currentOrRemovedEntry, ownCommittedToken, removedVisibleEntry}.
+ * Returns {currentOrRemovedEntry, ownCommittedToken, removedVisibleEntry, incarnation, revision, joined}.
  * KEYS: membership, topic, pending hashes, optional lease witness hash (KEYS[4]).
  * ARGV: instance, user, token, remove, TTL.
  */
 export const ROLLBACK_JOIN_SCRIPT = `
 -- PRESENCE_ROLLBACK
 ${LEASE_HELPERS}
+${DEPARTURE_HELPER}
+${DECODE_HELPER}
 local userKey, topicKey, pendingKey = KEYS[1], KEYS[2], KEYS[3]
 local instance, user, token = ARGV[1], ARGV[2], ARGV[3]
 if ARGV[4] == '1' and redis.call('HGET', userKey, instance) == token then redis.call('HDEL', userKey, instance) end
 local remaining = KEYS[4] and refreshRosterLease(userKey, topicKey, pendingKey, user) or #redis.call('HKEYS', userKey)
+local metadata = decode(redis.call('HGET', pendingKey, user)) or {}
+local epoch, revision = metadata.epoch or '', tonumber(metadata.revision) or 0
+local joined = metadata.joined and string.format('%.0f', metadata.joined) or ''
+local raw = redis.call('HGET', topicKey, user)
 if remaining == 0 then
-  local removed = redis.call('HGET', topicKey, user)
+  if raw then recordDeparture(pendingKey, joined, ARGV[5]) end
   redis.call('HDEL', topicKey, user)
   redis.call('HDEL', pendingKey, user)
-  if removed and KEYS[4] then redis.call('DEL', KEYS[4]) end
-  return {removed or false, 0, removed and 1 or 0}
+  if raw and KEYS[4] then redis.call('DEL', KEYS[4]) end
+  return {raw or false, 0, raw and 1 or 0, epoch, revision, joined}
 end
-local raw = redis.call('HGET', topicKey, user)
-local private = redis.call('HGET', pendingKey, user)
-local committed = false
-local epoch, revision = '', 0
-if private then
-  local ok, value = pcall(cjson.decode, private)
-  if ok and type(value) == 'table' then
-    committed = value.committedToken == token
-    epoch, revision = value.epoch or '', tonumber(value.revision) or 0
-  end
-end
-return {raw or false, committed and 1 or 0, 0, epoch, revision}
+local committed = metadata.committedToken == token
+return {raw or false, committed and 1 or 0, 0, epoch, revision, joined}
 `;
 
 /**
@@ -249,6 +250,7 @@ return {raw, ARGV[8], metadata.epoch, metadata.revision}
  *           committed public row is removed (or a retired hold announces departure)
  * ARGV[5] = optional retire flag ('1' retires all held leases on intentional leave)
  * ARGV[6] = optional prior local held owner retired alongside this leave
+ * ARGV[7], ARGV[8] = membership stamp and its retention in ms
  *
  * Returns 1 if this instance was the last one presenting this user on the
  * topic -> the per-topic hash entry is removed and the leave event, when
@@ -269,6 +271,7 @@ return {raw, ARGV[8], metadata.epoch, metadata.revision}
 export const LEAVE_SCRIPT = `
 -- PRESENCE_LEAVE
 ${LEASE_HELPERS}
+${DEPARTURE_HELPER}
 local userKey = KEYS[1]
 local topicKey = KEYS[2]
 local instanceId = ARGV[1]
@@ -290,6 +293,7 @@ if remaining == 0 then
   local removed = redis.call('HDEL', topicKey, userKeyStr)
   if KEYS[3] then redis.call('HDEL', KEYS[3], userKeyStr) end
   local announce = removed == 1 or hadHold
+  if announce then recordDeparture(KEYS[3], ARGV[7], ARGV[8]) end
   if announce and KEYS[4] then redis.call('DEL', KEYS[4]) end
   if announce and ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
   return announce and 1 or 0
@@ -414,7 +418,7 @@ return {stamp, present and 1 or 0, refused or ''}
  * joined stamp, membership token, entry JSON, incarnation, revision, authority,
  * timestamp, TTL, optional erasure stamp this membership followed.
  * Returns {-1, erasure stamp, publicly visible} for an erased member, otherwise
- * {1, entry, incarnation, revision}.
+ * {1, entry, incarnation, revision, joined}.
  */
 export const CONFIRM_MEMBER_SCRIPT = `
 -- PRESENCE_CONFIRM
@@ -443,12 +447,12 @@ end
 local after = math.max(tonumber(ARGV[12]) or 0, erasedNum or 0)
 local afterUpdated = after > 0 and after > (tonumber(metadata.after) or 0)
 if afterUpdated then metadata.after = string.format('%.0f', after) end
-if not complete or joined > (tonumber(metadata.joined) or 0) or afterUpdated then
-  metadata.joined = math.max(tonumber(metadata.joined) or 0, joined)
+if not complete or not metadata.joined or afterUpdated then
+  metadata.joined = metadata.joined or joined
   redis.call('HSET', pendingKey, user, cjson.encode(metadata))
 end
 refreshRosterLease(userKey, topicKey, pendingKey, user)
-return {1, raw, metadata.epoch, tonumber(metadata.revision) or 0}
+return {1, raw, metadata.epoch, tonumber(metadata.revision) or 0, string.format('%.0f', metadata.joined)}
 `;
 
 /**

@@ -112,6 +112,119 @@ it.each(['unseen', 'delayed'])('keeps the actual departure after a prior %s join
 	expect(viewer.roster()).not.toHaveProperty('alice');
 });
 
+it('orders two tabs and a replacement on a different worker after erasure', async () => {
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, f => f.event === 'leave' && f.payload.key === 'alice' && !announcesErasure(f));
+	const viewer = worker();
+	await viewer.join('observer');
+	client.duplicate = duplicate;
+	const host = worker(), next = worker();
+	await host.join('alice');
+	expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+	const first = await host.join('alice', 'First');
+	const second = await host.join('alice', 'Second');
+	expect(viewer.roster().alice.name).toBe('Second');
+	await host.tracker.leave(first, host.platform);
+	await host.tracker.leave(second, host.platform);
+	expect(held.frames).toHaveLength(1);
+	const fresh = await next.join('alice', 'Fresh');
+	held.releaseAll();
+	expect(viewer.roster().alice?.name).toBe('Fresh');
+	await next.tracker.leave(fresh, next.platform);
+	held.releaseAll();
+	expect(viewer.roster()).not.toHaveProperty('alice');
+});
+
+it('delivers the next worker departure when its clock trails a local final leave', async () => {
+	const viewer = worker(), first = worker(), next = worker();
+	await viewer.join('bob');
+	const remote = await first.join('alice', 'Old');
+	const local = await viewer.join('alice', 'Old');
+	await first.tracker.leave(remote, first.platform);
+	expect(viewer.roster().alice.name).toBe('Old');
+	await viewer.tracker.leave(local, viewer.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	vi.setSystemTime(Date.now() - 25);
+	const fresh = await next.join('alice', 'Fresh');
+	const joined = viewer.roster().alice;
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(viewer.roster().alice.name).toBe('Fresh');
+	await next.tracker.leave(fresh, next.platform);
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	expect(joined?.name).toBe('Fresh');
+});
+
+it.each([
+	['topic', 'local'], ['topic', 'remote'], ['all', 'local'], ['all', 'remote']
+])('ignores a delayed %s leave reply after a %s rejoin', async (mode, where) => {
+	const host = worker();
+	await host.join('bob');
+	const first = await host.join('alice', 'Old');
+	expect(host.roster().alice.name).toBe('Old');
+	const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+	const delay = async result => {
+		const reply = await result;
+		paused.resolve();
+		await resume.promise;
+		return reply;
+	};
+	const redis = client.redis;
+	if (mode === 'topic') {
+		const evaluate = redis.eval.bind(redis);
+		vi.spyOn(redis, 'eval').mockImplementationOnce((...args) => delay(evaluate(...args)));
+	} else {
+		const pipeline = redis.pipeline.bind(redis);
+		vi.spyOn(redis, 'pipeline').mockImplementationOnce((...args) => {
+			return new Proxy(pipeline(...args), {
+				get: (pipe, name) => name === 'exec' ? () => delay(pipe.exec()) : pipe[name]
+			});
+		});
+	}
+	const leaving = host.tracker.leave(first, host.platform, mode === 'topic' ? 'room' : undefined);
+	await paused.promise;
+	const owner = where === 'local' ? host : worker();
+	const fresh = await owner.join('alice', 'New');
+	expect(host.roster().alice.name).toBe('New');
+	resume.resolve();
+	await leaving;
+	expect(host.roster().alice?.name).toBe('New');
+	expect(await host.tracker.list('room')).toContainEqual({ id: 'alice', name: 'New' });
+	await owner.tracker.leave(fresh, owner.platform);
+	expect(host.roster()).not.toHaveProperty('alice');
+});
+
+it('retires the inherited membership when a read-only duplicate loses the last tab and fails', async () => {
+	const duplicate = client.duplicate;
+	const held = holdFrames(client, f => f.payload?.key === 'alice');
+	const viewer = worker();
+	await viewer.join('bob');
+	client.duplicate = duplicate;
+	const host = worker();
+	const first = await host.join('alice', 'Old');
+	const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+	vi.spyOn(client.redis, 'hgetall').mockImplementationOnce(async () => {
+		paused.resolve();
+		await resume.promise;
+		throw new Error('snapshot unavailable');
+	});
+	const joining = host.join('alice', 'Old');
+	await paused.promise;
+	await host.tracker.leave(first, host.platform, 'room');
+	resume.resolve();
+	await expect(joining).rejects.toThrow('snapshot unavailable');
+	expect(await viewer.tracker.list('room')).toEqual([{ id: 'bob', name: 'bob' }]);
+	expect(held.frames.map(item => item.frame.event)).toEqual(['join', 'leave']);
+	const [join, leave] = held.frames.splice(0);
+	leave.deliver();
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	join.deliver();
+	expect(viewer.roster()).not.toHaveProperty('alice');
+	expect(leave.frame.payload.incarnation).toBe(join.frame.payload.incarnation);
+	await worker().join('alice', 'New');
+	held.releaseAll();
+	expect(viewer.roster().alice.name).toBe('New');
+});
+
 it('orders cluster announcements with the leave script on the roster slot', async () => {
 	const redis = client.redis;
 	redis.nodes = () => [redis];

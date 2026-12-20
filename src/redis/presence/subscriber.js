@@ -143,7 +143,7 @@ function isValidPresencePayload(event, payload) {
  *   hasRecipients: (topic: string) => boolean,
  *   applyErasure: (topic: string, key: string, stamp: number) => void,
  *   observeErasure: (topic: string, key: string, stamp: number) => boolean,
- *   isStale: (topic: string, key: string, joined: number | undefined, incarnation?: string) => boolean,
+ *   acceptMembership: (topic: string, key: string, joined: number | undefined) => boolean,
  *   localData: Map<string, Map<string, { data: Record<string, any>, fields: Record<string, any> | null }>>,
  *   emit: (fullTopic: string, event: string, data: any, platform: any, opts?: any) => void,
  *   topicHashKey?: (topic: string) => string,
@@ -155,7 +155,7 @@ function isValidPresencePayload(event, payload) {
  *   onRemoteMember?: (topic: string, event: string, payload: any) => boolean
  * }} deps
  */
-export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, isStale, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
+export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspaceNotifications, bufferDiff, bufferUpdate, localData, hasRecipients, applyErasure, observeErasure, acceptMembership, emit, topicHashKey: providedTopicHashKey, eventChannel, reconcileTopic, mKeyspaceCleanups, acceptsField, transientFields = new Set(), onRemoteMember }) {
 	const topicHashKey = providedTopicHashKey || makeKeys(client).topicHashKey;
 	const eventPrefix = client.key('presence:events:');
 	const publicData = makePublicData(transientFields);
@@ -758,7 +758,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 						const roster = Object.create(null);
 						for (const key of Object.keys(payload)) {
 							const joined = parsed.joined && Object.hasOwn(parsed.joined, key) ? parsed.joined[key] : undefined;
-							if (!local?.has(key) && !isStale(topic, key, joined)) roster[key] = mergeFields(newFieldMap(), payload[key]);
+							if (!local?.has(key) && acceptMembership(topic, key, joined)) roster[key] = mergeFields(newFieldMap(), payload[key]);
 						}
 						if (Object.keys(roster).length) emit('__presence:' + topic, 'heartbeat', roster, activePlatform, { relay: false });
 						return;
@@ -771,7 +771,6 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 					// A join names the erasure it followed, whose own leave can
 					// arrive later from another node.
 					if (payload.erased !== undefined) observeErasure(topic, payload.key, payload.erased);
-					if (isStale(topic, payload.key, payload.joined, payload.incarnation)) return;
 					// Every event names one member another instance presents
 					// or retired, which ends a local hold's roster carry.
 					if (onRemoteMember?.(topic, ev, payload) === false) return;

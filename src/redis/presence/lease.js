@@ -17,6 +17,22 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lease
  */
 
+// The last owner's departure deletes the member metadata. Retain the highest
+// departed stamp in one reserved field on the same slot so a new membership
+// starts above it even when the new worker's clock runs behind. No user data
+// survives here. Expiry bounds this to the lifetime of delayed relay frames.
+export const DEPARTURE_HELPER = `
+local function recordDeparture(pendingKey, joined, ttl)
+  if not joined or joined == '' or not ttl then return end
+  local field = '__conn:left'
+  local previous = redis.call('HGET', pendingKey, field)
+  if not previous or tonumber(previous) < tonumber(joined) then
+    redis.call('HSET', pendingKey, field, joined)
+  end
+  redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, field)
+end
+`;
+
 export const LEASE_HELPERS = `
 local function heldField(owner) return 'grace:' .. owner end
 local function eraseHold(memberKey, leaseKey, owner)
@@ -91,6 +107,7 @@ return 1
 export const EXPIRE_MEMBERSHIP_SCRIPT = `
 -- PRESENCE_EXPIRE_MEMBERSHIP
 ${LEASE_HELPERS}
+${DEPARTURE_HELPER}
 local memberKey, topicKey, pendingKey, leaseKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local owner, user = ARGV[1], ARGV[2]
 local held = eraseHold(memberKey, leaseKey, owner)
@@ -102,6 +119,7 @@ local visible = redis.call('HDEL', topicKey, user)
 redis.call('HDEL', pendingKey, user)
 redis.call('DEL', leaseKey)
 if visible == 0 and held == 0 then return 0 end
+recordDeparture(pendingKey, ARGV[5], ARGV[6])
 if ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[3], ARGV[4]) end
 return 1
 `;

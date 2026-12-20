@@ -4,6 +4,7 @@ import { createBackendClient, resetBackendKeys } from '../helpers/backend.js';
 import { hashFieldTtl } from '../helpers/capabilities.js';
 import { createPresence } from '../../../src/redis/presence.js';
 import { createCircuitBreaker } from '../../../src/shared/breaker.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../../../src/shared/runtime.js';
 import { scanKeys } from '../../../src/shared/redis-scan.js';
 import { mockWs } from '../../helpers/mock-ws.js';
 import { mockPlatform } from '../../helpers/mock-platform.js';
@@ -163,6 +164,89 @@ describe.skipIf(!hashFieldTtl)('presence erasure and row loss across workers', (
 		await host.tracker.leave(fresh, host.platform);
 		await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
 		expect(await ids(viewer.tracker)).toEqual(['bob']);
+	});
+
+	it('keeps a replacement from a slower worker across a two-tab departure after erasure', async () => {
+		const reader = connection(), idle = { heartbeat: 60_000 };
+		const parked = parkFrame(reader, f => f.event === 'leave' && f.payload.key === 'alice' && !announcesErasure(f));
+		const viewer = worker({ client: reader, ...idle }), host = worker(idle), next = worker(idle);
+		await viewer.join('bob');
+		const now = Date.now();
+		try {
+			setRuntimeEnv({ clock: { wallEpoch: () => now } });
+			await host.join('alice', 'Old');
+			expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+			const a = await host.join('alice', 'First'), b = await host.join('alice', 'Second');
+			await expect.poll(() => viewer.roster().alice?.name).toBe('Second');
+			await host.tracker.leave(a, host.platform);
+			await host.tracker.leave(b, host.platform);
+			const deliver = await parked;
+			setRuntimeEnv({ clock: { wallEpoch: () => now - 25 } });
+			const fresh = await next.join('alice', 'Fresh');
+			await expect.poll(() => viewer.roster().alice?.name).toBe('Fresh');
+			deliver();
+			viewer.tracker.flushDiffs();
+			expect(viewer.roster().alice?.name).toBe('Fresh');
+			expect(await ids(viewer.tracker)).toEqual(['alice', 'bob']);
+			await next.tracker.leave(fresh, next.platform);
+			await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
+			expect(await ids(viewer.tracker)).toEqual(['bob']);
+		} finally { resetRuntimeEnv(); }
+	});
+
+	it.each(['updated', 'fields'])('drops a stale %s frame before the delayed leave arrives on a watching worker', async event => {
+		const reader = connection();
+		let hold = false;
+		const delayed = holdFrames(reader, f => hold && f.payload?.key === 'alice' && (f.event === event || f.event === 'leave'));
+		const viewer = worker({ client: reader, heartbeat: 60_000 });
+		const host = worker({ heartbeat: 60_000 }), next = worker({ heartbeat: 60_000 });
+		await viewer.tracker.sync(mockWs({ id: 'guest' }), 'room', viewer.platform);
+		const first = await host.join('alice', 'First');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('First');
+		hold = true;
+		if (event === 'updated') {
+			const second = await host.join('alice', 'Second');
+			await host.tracker.leave(first, host.platform);
+			await host.tracker.leave(second, host.platform);
+		} else {
+			await host.tracker.update(first, 'room', { color: 'red' }, host.platform);
+			await host.tracker.leave(first, host.platform);
+		}
+		await expect.poll(() => delayed.frames.map(item => item.frame.event)).toEqual([event, 'leave']);
+		hold = false;
+		const fresh = await next.join('alice', 'Fresh');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('Fresh');
+		for (const { deliver } of delayed.frames) {
+			deliver();
+			viewer.tracker.flushDiffs();
+			expect(viewer.roster().alice).toEqual({ id: 'alice', name: 'Fresh' });
+		}
+		await next.tracker.leave(fresh, next.platform);
+		await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
+		expect(await ids(viewer.tracker)).toEqual([]);
+	});
+
+	it('drops a delayed heartbeat from a rejoin that has already left', async () => {
+		const reader = connection();
+		const parked = parkFrame(reader, f => f.event === 'heartbeat' && f.payload.alice?.name === 'Second');
+		const viewer = worker({ client: reader, heartbeat: 60_000 }), host = worker();
+		await viewer.join('bob');
+		await host.join('alice', 'First');
+		await expect.poll(() => viewer.roster().alice?.name).toBe('First');
+		expect(await viewer.tracker.purgeUser(null, 'alice')).toBe(1);
+		const again = await host.join('alice', 'Second');
+		const deliver = await parked;
+		await expect.poll(() => viewer.roster().alice?.name).toBe('Second');
+		await host.tracker.leave(again, host.platform);
+		await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
+		deliver();
+		expect(viewer.roster()).not.toHaveProperty('alice');
+		expect(await ids(viewer.tracker)).toEqual(['bob']);
+		const fresh = await host.join('alice', 'Fresh');
+		await expect.poll(() => viewer.platform.published.some(f => f.event === 'heartbeat' && f.data.alice?.name === 'Fresh')).toBe(true);
+		expect(viewer.roster().alice?.name).toBe('Fresh');
+		await host.tracker.leave(fresh, host.platform);
+		await expect.poll(() => viewer.roster()).not.toHaveProperty('alice');
 	});
 
 	it.each(['lost data', 'a clear() elsewhere', 'an outage past the TTL'])('keeps connected members through %s', async cause => {

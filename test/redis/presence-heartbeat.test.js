@@ -95,6 +95,18 @@ it('keeps connected members when their rows disappear and writes the rows again'
 	expect(await b.presence.list('room')).toEqual([{ id: 'bob' }]);
 });
 
+async function expectOnlyDepartureStamp() {
+	const pending = client.key('presence:pending:{room}');
+	expect((await client.redis.scan('0'))[1]).toEqual([pending]);
+	expect(await client.redis.hgetall(pending)).toEqual({ '__conn:left': expect.stringMatching(/^\d+$/) });
+	const [ttl] = await client.redis.hpttl(pending, 'FIELDS', 1, '__conn:left');
+	expect(ttl).toBeGreaterThan(0);
+	expect(ttl).toBeLessThanOrEqual(90_000);
+	await vi.advanceTimersByTimeAsync(ttl + 1);
+	expect(await client.redis.hgetall(pending)).toEqual({});
+	expect((await client.redis.scan('0'))[1]).toEqual([]);
+}
+
 it.each(['topic:{room}', 'user:{room}:alice', 'pending:{room}'])('restores a member of which only %s was lost', async lost => {
 	const a = replica({ grace: 5000 }), alice = mockWs({ id: 'alice' });
 	await a.presence.join(alice, 'room', a.platform);
@@ -104,7 +116,7 @@ it.each(['topic:{room}', 'user:{room}:alice', 'pending:{room}'])('restores a mem
 	await a.presence.update(alice, 'room', { color: 'red' }, a.platform);
 	expect(await a.presence.list('room')).toEqual([{ id: 'alice', color: 'red' }]);
 	await a.presence.leave(alice, a.platform);
-	expect((await client.redis.scan('0'))[1]).toEqual([]);
+	await expectOnlyDepartureStamp();
 });
 
 it('keeps members and holds of other workers when one clears Redis', async () => {
@@ -174,7 +186,7 @@ it('removes a restored row when the member left while it was being written', asy
 	await a.presence.leave(alice, a.platform);
 	release.resolve();
 	await vi.advanceTimersByTimeAsync(50);
-	expect((await client.redis.scan('0'))[1]).toEqual([]);
+	await expectOnlyDepartureStamp();
 });
 
 it('skips overlapping relays without blocking other rooms or local delivery', async () => {
