@@ -1,5 +1,5 @@
 import { subscribedWs } from '../helpers/mock-ws.js';
-import { guardBreaker } from '../../src/shared/breaker-admission.js';
+import { guardBreaker, observeBreaker, sendRegardless } from '../../src/shared/breaker-admission.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createCircuitBreaker, CircuitBrokenError, withBreaker } from '../../src/shared/breaker.js';
 import { withBreaker as withPgBreaker } from '../../src/postgres/_breaker.js';
@@ -53,6 +53,40 @@ describe('circuit breaker', () => {
 		const unavailable = new Error('unavailable');
 		await expect(withBreaker(breaker, async () => { throw unavailable; })).rejects.toBe(unavailable);
 		expect(breaker.failure).toHaveBeenCalledWith(unavailable, undefined);
+	});
+
+	it('keeps native breaker admission on the direct path', () => {
+		const breaker = createCircuitBreaker();
+		try {
+			expect(observeBreaker(breaker)).toBe(breaker);
+		} finally { breaker.destroy(); }
+	});
+
+	it('releases a custom probe when observation cannot be installed', async () => {
+		vi.useFakeTimers();
+		const native = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+		const observer = {
+			success: native.success,
+			failure: native.failure,
+			stateOf: native.stateOf,
+			guard(key) {
+				const release = native.guard(key);
+				return () => release();
+			},
+			subscribe() { throw new Error('listeners unavailable'); }
+		};
+		try {
+			native.failure(new Error('offline'));
+			await vi.advanceTimersByTimeAsync(10);
+			expect(native.state).toBe('probing');
+			await expect(sendRegardless(observeBreaker(observer), async () => 42)).resolves.toBe(42);
+			expect(native.state).toBe('probing');
+			const release = native.guard();
+			release();
+		} finally {
+			native.destroy();
+			vi.useRealTimers();
+		}
 	});
 
 	describe('per-key isolation', () => {

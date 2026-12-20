@@ -1,5 +1,6 @@
 // Set BENCH_SRC to the baseline src directory and INTEGRATION_REDIS_URL
-// to a local test Redis. Run with node bench/micro-session-breaker.mjs.
+// to a local test Redis. BENCH_CURRENT_SRC overrides the current src and
+// BENCH_ROUNDS changes the round count. Run with node bench/micro-session-breaker.mjs.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -7,10 +8,10 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { createRedisClient } from '../src/redis/index.js';
 
-const { BENCH_SRC, INTEGRATION_REDIS_URL: url } = process.env;
+const { BENCH_SRC, BENCH_CURRENT_SRC, BENCH_ROUNDS, INTEGRATION_REDIS_URL: url } = process.env;
 if (!BENCH_SRC || !url) throw new Error('Set BENCH_SRC and INTEGRATION_REDIS_URL');
 const width = 64;
-const rounds = 31;
+const rounds = Number(BENCH_ROUNDS) || 31;
 const client = createRedisClient({ url, autoShutdown: false, keyPrefix: 'bench:' + randomUUID() + ':' });
 
 async function setup(src) {
@@ -45,9 +46,14 @@ function quartiles(values) {
 	return [0.25, 0.5, 0.75].map(p => sorted[Math.floor(p * sorted.length)].toFixed(2)).join('/');
 }
 
+function sum(values) {
+	return values.reduce((total, value) => total + value, 0);
+}
+
 try {
 	await client.redis.ping();
-	const variants = [await setup(pathToFileURL(resolve(BENCH_SRC) + '/')), await setup(new URL('../src/', import.meta.url))];
+	const current = BENCH_CURRENT_SRC ? pathToFileURL(resolve(BENCH_CURRENT_SRC) + '/') : new URL('../src/', import.meta.url);
+	const variants = [await setup(pathToFileURL(resolve(BENCH_SRC) + '/')), await setup(current)];
 	console.log(`${rounds} rounds, ${width} concurrent operations, p25/median/p75 in us/op`);
 	for (const name of ['read', 'write', 'renew']) {
 		const samples = [];
@@ -65,7 +71,8 @@ try {
 			const before = samples.map(([a]) => a[metric] / (pairs * width));
 			const after = samples.map(([, b]) => b[metric] / (pairs * width));
 			const changes = after.map((v, i) => (v / before[i] - 1) * 100);
-			console.log(`${name} ${metric} baseline ${quartiles(before)}, current ${quartiles(after)}, paired % ${quartiles(changes)}`);
+			const aggregate = (sum(after) / sum(before) - 1) * 100;
+			console.log(`${name} ${metric} baseline ${quartiles(before)}, current ${quartiles(after)}, paired % ${quartiles(changes)}, aggregate % ${aggregate.toFixed(2)}`);
 		}
 	}
 	for (const { breaker } of variants) {

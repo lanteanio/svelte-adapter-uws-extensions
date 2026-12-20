@@ -1,3 +1,5 @@
+import { breakerStates } from './breaker-observation.js';
+
 // The release function doubles as a probe token. Keep the token private and
 // accept custom breakers that return void or a plain cancellation function.
 export const admissionCurrent = Symbol.for('svti.breaker.admissionCurrent');
@@ -8,10 +10,10 @@ export function admittedBreaker(b, release, key) {
 
 export const noCancellation = () => {};
 
-// A custom guard can discard the underlying breaker's token. Only adapt
-// stores that accept observers, without changing admission for gated calls.
+// A custom guard can discard the underlying breaker's token. Native tokens
+// already carry their admission identity and need no per-call adaptation.
 export function observeBreaker(b) {
-	return b && 'guard' in b ? new Observer(b) : b;
+	return b && 'guard' in b && !breakerStates.has(b) ? new Observer(b) : b;
 }
 
 class Observer {
@@ -78,5 +80,12 @@ export function guardBreaker(b, key, observe) {
 	if (guard === undefined) return noCancellation;
 	const result = guard.call(b, key);
 	const release = typeof result === 'function' ? result : noCancellation;
-	return observe && !release[admissionCurrent] ? observe(b, key, release) : release;
+	if (!observe) return release;
+	try {
+		if (release[admissionCurrent]) return release;
+		return observe(b, key, release);
+	} catch (error) {
+		release();
+		throw error;
+	}
 }
