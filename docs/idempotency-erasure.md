@@ -29,9 +29,10 @@ it can extend the primary only by that captured result TTL. The bound therefore
 covers every result that the owner can still commit, regardless of handler
 runtime. A handler outliving its pending lease cannot commit successfully.
 
-Redis 7.4+ and Valkey 9+ apply this bound per index field. Older servers retain
-fields until the user's maximum index deadline; a busy user may retain stale
-references longer. Unacknowledged registrations keep the shared hash persistent,
+Redis 7.4+ and Valkey 9+ apply this bound per index field when the absolute
+deadline fits in 46 bits of Unix milliseconds. For longer lifetimes and on
+older servers, fields remain until the user's latest index deadline. A busy
+user may retain stale references longer. Unacknowledged registrations keep the shared hash persistent,
 so another completed claim cannot expire their erasure record. Once all initial
 acquisitions are acknowledged or revoked and removed, normal expiry resumes.
 

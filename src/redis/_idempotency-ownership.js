@@ -67,7 +67,10 @@ elseif op == 'arm' then
   -- Establish the safe hash deadline before optional field expiry. Lua errors
   -- do not roll back HSET; an ACL-denied HPEXPIRE must not leave it persistent.
   expireIndex(true)
-  if ARGV[5] == '1' then redis.call('HPEXPIRE', key, ttl, 'FIELDS', 1, owner) end
+  -- Redis limits field deadlines to 46 bits. Longer leases use the hash expiry.
+  if ARGV[5] == '1' and now + ttl < 2^46 then
+    redis.call('HPEXPIRE', key, ttl, 'FIELDS', 1, owner)
+  end
   return 1
 elseif op == 'drop' then
   local current = redis.call('HGET', key, owner)

@@ -39,7 +39,7 @@ import { evalCached } from '../shared/eval-cached.js';
 import { createHashFieldTTLProbe } from '../shared/redis-version.js';
 import { withBreaker } from '../shared/breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
-import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
+import { MAX_IDEMPOTENCY_KEY_LENGTH, MAX_IDEMPOTENCY_TTL_SECONDS as MAX_TTL_SECONDS } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 
@@ -47,8 +47,6 @@ export { IdempotencyResultTooLargeError, IdempotencyLeaseLostError };
 
 const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
 
-// Leave room for both leases and the server epoch in exact millisecond arithmetic.
-const MAX_TTL_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 4000);
 const PENDING_PREFIX = '__idem_pending__';
 
 /**

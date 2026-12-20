@@ -157,6 +157,9 @@ export const MAX_BREAKER_KEYS = 10_000;
  */
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 1024;
 
+/** Leave room for the pending lease, result lifetime and server epoch in exact milliseconds. */
+export const MAX_IDEMPOTENCY_TTL_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 4000);
+
 /** Commands written in one independent Redis pipeline. */
 export const MAX_REDIS_PIPELINE_COMMANDS = 256;
 /** Concurrent independent pipelines or routed commands per Redis client. */

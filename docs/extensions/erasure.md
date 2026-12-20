@@ -87,7 +87,7 @@ above the longest retry budget.
 
 ### Session and idempotency index lifetimes
 
-The session and idempotency per-user indexes stay in lockstep with their entries, with per-field `HPEXPIRE` on Redis 7.4+ / Valkey 9.0+ and a whole-key sliding TTL fallback on older servers. Qualified session erasure extends its index fence atomically without shortening a longer index TTL; this fallback also works on Redis 6.2.
+Session and idempotency indexes use per-field `HPEXPIRE` on Redis 7.4+ / Valkey 9.0+. Older servers and [idempotency deadlines beyond the field expiry range](../idempotency-erasure.md#retention-and-failures) use a whole-key TTL. Qualified session erasure extends its index fence atomically without shortening a longer index TTL. This fallback also works on Redis 6.2.
 
 Session index fields live one minute longer than their records. With the
 extractor enabled, every refresh costs one extra index write. `touch` also

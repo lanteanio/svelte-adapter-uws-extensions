@@ -20,10 +20,12 @@ describe('redis idempotency', () => {
 		});
 
 		it('rejects deadlines that cannot be represented before writing a pending claim', async () => {
-			for (const opt of ['ttlSeconds', 'acquireTtl']) {
-				expect(() => createIdempotencyStore(client, { [opt]: Number.MAX_SAFE_INTEGER })).toThrow('at most');
+			for (const bad of [2_251_799_813_686, Number.MAX_SAFE_INTEGER]) {
+				for (const opt of ['ttlSeconds', 'acquireTtl']) {
+					expect(() => createIdempotencyStore(client, { [opt]: bad })).toThrow('at most');
+				}
+				await expect(store.acquire('long', bad, { user: 'one' })).rejects.toThrow('at most');
 			}
-			await expect(store.acquire('long', Number.MAX_SAFE_INTEGER, { user: 'one' })).rejects.toThrow('at most');
 			expect(await client.redis.get(client.key('idem:long'))).toBeNull();
 		});
 

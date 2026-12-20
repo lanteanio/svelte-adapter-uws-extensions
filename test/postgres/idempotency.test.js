@@ -37,22 +37,15 @@ describe('postgres idempotency', () => {
 			expect(() => createIdempotencyStore(client, { acquireTtl: -1, cleanupInterval: 0 })).toThrow('positive integer');
 		});
 
-		it('rejects ttlSeconds, acquireTtl, and per-call ttlSec above the Postgres-safe MAX_TTL_SECONDS cap before hitting Postgres', async () => {
-			const MAX_TTL_SECONDS = 315_360_000;
-			const maxTtlStore = createIdempotencyStore(client, { ttlSeconds: MAX_TTL_SECONDS, autoMigrate: false, cleanupInterval: 0 });
-			const maxAcquireStore = createIdempotencyStore(client, { acquireTtl: MAX_TTL_SECONDS, autoMigrate: false, cleanupInterval: 0 });
-			maxTtlStore.destroy();
-			maxAcquireStore.destroy();
-
-			for (const bad of [MAX_TTL_SECONDS + 1, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
-				expect(() => createIdempotencyStore(client, { ttlSeconds: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
-				expect(() => createIdempotencyStore(client, { acquireTtl: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
-			}
-
+		it('rejects out-of-range deadlines before sending a query', async () => {
+			const MAX_TTL_SECONDS = 2_251_799_813_685;
 			await store.ready();
 			const querySpy = vi.spyOn(client, 'query');
-			await expect(store.acquire('too-long', MAX_TTL_SECONDS + 1)).rejects.toThrow(`at most ${MAX_TTL_SECONDS}`);
-			await expect(store.acquire('way-too-long', Number.MAX_SAFE_INTEGER)).rejects.toThrow(`at most ${MAX_TTL_SECONDS}`);
+			for (const bad of [MAX_TTL_SECONDS + 1, Number.MAX_SAFE_INTEGER, NaN, Infinity]) {
+				expect(() => createIdempotencyStore(client, { ttlSeconds: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
+				expect(() => createIdempotencyStore(client, { acquireTtl: bad, cleanupInterval: 0 })).toThrow(`at most ${MAX_TTL_SECONDS}`);
+				await expect(store.acquire('bad', bad)).rejects.toThrow(`at most ${MAX_TTL_SECONDS}`);
+			}
 			expect(querySpy).not.toHaveBeenCalled();
 			expect(client._getIdemRows().size).toBe(0);
 		});

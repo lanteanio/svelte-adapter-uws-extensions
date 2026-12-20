@@ -50,7 +50,22 @@ describe('redis idempotency (integration)', () => {
 		}
 	});
 
-	it.each([undefined, 0, 5, 864000])('per-acquire retention %s replaces the pending lease', async (ttl) => {
+	it('keeps user erasure available beyond the hash field expiry range', async () => {
+		const max = 2_251_799_813_685;
+		const store = createIdempotencyStore(client, { ttlSeconds: max, acquireTtl: max });
+		const slot = await store.acquire('long', undefined, { user: 'alice' });
+		const key = client.key('idem:long');
+		const index = client.key('idem:byuser:v2\0\0alice');
+		expect(await client.redis.pttl(index)).toBeGreaterThan(max * 2000 - 5000);
+		expect(await client.redis.pttl(key)).toBeGreaterThan(max * 1000 - 5000);
+		await slot.commit('stored');
+		expect(await client.redis.pttl(key)).toBeGreaterThan(max * 1000 - 5000);
+		expect(await store.acquire('long')).toEqual({ acquired: false, result: 'stored' });
+		expect(await store.purgeUser(null, 'alice')).toBe(1);
+		expect(await client.redis.exists(key)).toBe(0);
+	});
+
+	it.each([undefined, 0, 5, 864000, 2_251_799_813_685])('per-acquire retention %s replaces the pending lease', async (ttl) => {
 		const store = createIdempotencyStore(client);
 		const slot = await store.acquire('retention', ttl);
 		expect((await store.acquire('retention')).pending).toBe(true);

@@ -29,3 +29,4 @@ export const MAX_TASK_HANDLERS: number;
 export const MAX_BREAKER_LISTENERS: number;
 export const MAX_BREAKER_KEYS: number;
 export const MAX_IDEMPOTENCY_KEY_LENGTH: number;
+export const MAX_IDEMPOTENCY_TTL_SECONDS: number;

@@ -7,9 +7,9 @@ import type { IdempotencySlot } from '../redis/idempotency.js';
 export interface PgIdempotencyOptions {
 	/** Table name. Must match `[a-zA-Z_][a-zA-Z0-9_]*`. @default 'svti_idempotency' */
 	table?: string;
-	/** Result cache lifetime in seconds (positive integer at most 315360000). @default 172800 (48 hours) */
+	/** Result cache lifetime in seconds (positive integer at most 2251799813685). @default 172800 (48 hours) */
 	ttlSeconds?: number;
-	/** Pending-slot lifetime in seconds (anti-deadlock for crashed owners; positive integer at most 315360000). @default 60 */
+	/** Pending-slot lifetime in seconds (anti-deadlock for crashed owners; positive integer at most 2251799813685). @default 60 */
 	acquireTtl?: number;
 	/** Apply the versioned schema migrations automatically through a session-capable connection; false only validates the schema read-only on ready(). @default true */
 	autoMigrate?: boolean;
@@ -30,7 +30,7 @@ export interface PgIdempotencyStore extends PostgresStoreReadiness {
 	 * shapes. The optional `meta` records the committing user (denormalized into
 	 * user_id/tenant_id columns) for `live.forget` right-to-erasure.
 	 */
-	/** ttlSec overrides the store default. Zero caches nothing: concurrent callers that also pass zero to this store instance wait for the running owner (at most acquireTtl) and receive its committed result, or pending when it does not commit; if the owner's own acquire fails, one waiter acquires the slot for the others, and a waiter rejects with the error of the second failed acquire it waits through. A caller on another instance or worker sees pending and can acquire again once the owner releases the slot. Must be a non-negative integer at most 315360000. */
+	/** ttlSec overrides the store default. Zero caches nothing: concurrent callers that also pass zero to this store instance wait for the running owner (at most acquireTtl) and receive its committed result, or pending when it does not commit; if the owner's own acquire fails, one waiter acquires the slot for the others, and a waiter rejects with the error of the second failed acquire it waits through. A caller on another instance or worker sees pending and can acquire again once the owner releases the slot. Must be a non-negative integer at most 2251799813685. */
 	acquire<T = unknown>(idempotencyKey: string, ttlSec?: number, meta?: { user?: string; tenant?: string | null }): Promise<IdempotencySlot<T>>;
 	/** Drop a single cached result. */
 	purge(idempotencyKey: string): Promise<void>;

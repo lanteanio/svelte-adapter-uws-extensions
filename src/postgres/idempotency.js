@@ -35,16 +35,13 @@ import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
 import { randomUuid, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { scheduleCleanup, sweepFailureCode, sweepFailureSnapshot } from './_cleanup.js';
-import { MAX_IDEMPOTENCY_KEY_LENGTH } from '../shared/caps.js';
+import { MAX_IDEMPOTENCY_KEY_LENGTH, MAX_IDEMPOTENCY_TTL_SECONDS as MAX_TTL_SECONDS } from '../shared/caps.js';
 import { IdempotencyResultTooLargeError, IdempotencyLeaseLostError } from '../shared/errors.js';
 import { defineOptions, describeValue, option } from '../shared/options.js';
 
 export { IdempotencyResultTooLargeError, IdempotencyLeaseLostError };
 
 const DEFAULT_MAX_RESULT_BYTES = 256 * 1024;
-// Safe upper bound (10 years) for Postgres `($n || ' seconds')::interval` casts
-// and timestamptz arithmetic without overflowing interval parsing (22008).
-const MAX_TTL_SECONDS = 315_360_000;
 
 // Standard 8 KiB PostgreSQL pages allow 2704 bytes per B-tree entry.
 // The index tuple and the text length header take 8 and 4 bytes.

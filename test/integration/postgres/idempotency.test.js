@@ -123,7 +123,31 @@ describe('postgres idempotency (integration)', () => {
 		}
 	});
 
-	it.each([undefined, 0, 5, 864000])('per-acquire retention %s replaces the pending lease', async (ttl) => {
+	it('stores the longest pending lifetime independently of the result lifetime', async () => {
+		const max = 2_251_799_813_685;
+		await store.ready();
+		store.destroy();
+		store = createIdempotencyStore(client, { table: TABLE, ttlSeconds: max, acquireTtl: max, cleanupInterval: 0 });
+		const slot = await store.acquire('long', 60);
+		const remaining = async () => Number((await client.query(
+			`SELECT EXTRACT(EPOCH FROM (expires_at - now())) AS seconds FROM ${TABLE} WHERE svti_idempotency_key = 'long'`
+		)).rows[0].seconds);
+		expect(await remaining()).toBeGreaterThan(max - 5);
+		expect(await remaining()).toBeLessThanOrEqual(max);
+		await slot.commit('stored');
+		expect(await remaining()).toBeGreaterThan(55);
+		expect(await remaining()).toBeLessThanOrEqual(60);
+		expect(await store.acquire('long')).toEqual({ acquired: false, result: 'stored' });
+	});
+
+	it('keeps the result of a handler that outlived its lease while the key was still its own', async () => {
+		const slot = await store.acquire('late');
+		await client.query(`UPDATE ${TABLE} SET expires_at = now() - interval '1 second'`);
+		await slot.commit('done');
+		expect(await store.acquire('late')).toEqual({ acquired: false, result: 'done' });
+	});
+
+	it.each([undefined, 0, 5, 864000, 315_360_001, 2_251_799_813_685])('per-acquire retention %s replaces the pending lease', async (ttl) => {
 
 		const slot = await store.acquire('retention', ttl);
 		expect((await store.acquire('retention')).pending).toBe(true);
