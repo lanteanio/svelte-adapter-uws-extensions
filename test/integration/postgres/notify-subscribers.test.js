@@ -40,20 +40,42 @@ afterEach(async () => {
 	finally { vi.unstubAllGlobals(); }
 });
 
-async function worker(connectionString = url, reconnectInterval = 500) {
-	const server = await createTestServer({ handler: {} });
+async function worker(connectionString = url, reconnectInterval = 500, options = {}, serverOptions = {}) {
+	const server = await createTestServer({ handler: {}, ...serverOptions });
 	cleanup.push(() => server.close());
 	const client = createPgClient({ connectionString, autoShutdown: false });
 	cleanup.push(() => client.end());
 	const listeners = vi.spyOn(client, 'createClient');
 	const bridge = createNotifyBridge(client, {
-		channel, reconnectInterval, platformContract: TEST_PLATFORM_CONTRACT
+		channel, reconnectInterval, platformContract: TEST_PLATFORM_CONTRACT, ...options
 	});
 	return {
-		server, activate: () => bridge.activate(server.platform),
+		server, activate: (platform = server.platform) => bridge.activate(platform),
 		listener: () => listeners.mock.results.at(-1).value,
-		publish: vi.spyOn(server.platform, 'publish')
+		receive: vi.spyOn(server.platform, 'deliverReceived')
 	};
+}
+
+async function waitForListen(worker, old) {
+	await expect.poll(async () => {
+		const current = worker.listener();
+		if (old === current || !current.processID) return false;
+		const { rows } = await db.query("SELECT query FROM pg_stat_activity WHERE pid = $1 AND state = 'idle'", [current.processID]);
+		return rows[0]?.query;
+	}, wait).toBe('LISTEN "' + channel + '"');
+}
+
+async function subscribe(server, ...topics) {
+	const peer = new WebSocket(server.wsUrl);
+	cleanup.push(() => peer.terminate());
+	const events = [];
+	peer.on('message', raw => events.push(JSON.parse(raw)));
+	await once(peer, 'open');
+	for (const [i, topic] of topics.entries()) {
+		peer.send(JSON.stringify({ type: 'subscribe', topic, ref: i + 1 }));
+		await expect.poll(() => events.find(e => e.ref === i + 1), wait).toMatchObject({ type: 'subscribed' });
+	}
+	return events;
 }
 
 async function openPage(server, customer) {
@@ -81,13 +103,7 @@ it('reloads a first order missed by one listener while another worker receives i
 	await Promise.all([a.activate(), b.activate()]);
 	const warm = await openPage(a.server, 'a');
 	const cold = await openPage(a.server, 'b');
-	const peer = new WebSocket(b.server.wsUrl);
-	cleanup.push(() => peer.terminate());
-	const events = [];
-	peer.on('message', raw => events.push(JSON.parse(raw)));
-	await once(peer, 'open');
-	peer.send(JSON.stringify({ type: 'subscribe', topic: 'orders:b', ref: 1 }));
-	await expect.poll(() => events.find(e => e.ref === 1), wait).toMatchObject({ type: 'subscribed' });
+	const events = await subscribe(b.server, 'orders:b');
 	await db.query("INSERT INTO orders(customer) VALUES ('a')");
 	await expect.poll(() => warm.ids, wait).toEqual([1]);
 	expect(cold.ids).toEqual([]);
@@ -113,7 +129,7 @@ it('reloads a first order missed by one listener while another worker receives i
 	await expect.poll(() => cold.ids, wait).toEqual([3, 4]);
 	await expect.poll(() => events.filter(e => e.event === 'created').map(e => e.data), wait).toEqual([3, 4]);
 	expect(events.filter(e => e.event === '__realtime.gap')).toEqual([]);
-	const notices = worker => worker.publish.mock.calls.filter(call => call[1] === '__realtime.gap');
+	const notices = worker => worker.receive.mock.calls.filter(call => call[1] === '__realtime.gap');
 	expect(notices(b)).toEqual([]);
 	expect(notices(a).map(call => call[0]).sort()).toEqual(['orders:a', 'orders:b']);
 	for (const call of notices(a)) expect(call[3]).toEqual({ relay: false, seq: false, jitterMs: 1000 });
@@ -131,20 +147,111 @@ it('merges repeated LISTEN losses and reloads the order committed during the las
 		await old.end();
 		if (i === 4) await db.query("INSERT INTO orders(customer) VALUES ('repeat')");
 		// Wait for the replacement to finish LISTEN before dropping it again.
-		await expect.poll(async () => {
-			const current = a.listener();
-			if (old === current || !current.processID) return false;
-			const { rows } = await db.query("SELECT query FROM pg_stat_activity WHERE pid = $1 AND state = 'idle'", [current.processID]);
-			return rows[0]?.query;
-		}, wait).toBe('LISTEN "' + channel + '"');
+		await waitForListen(a, old);
 		if (i === 0) await expect.poll(() => page.gaps.length, wait).toBe(1);
 	}
 	expect(performance.now() - started).toBeLessThan(10000);
 	expect(page.gaps).toHaveLength(1);
 	expect(page.ids).toEqual([1]);
+	const listening = a.listener();
+	await a.activate(new Proxy(a.server.platform, {}));
+	expect(a.listener()).toBe(listening);
 	await expect.poll(() => page.gaps.length, { timeout: 12000 }).toBe(2);
 	await Promise.all(page.loads);
 	expect(page.ids).toEqual([1, 2]);
+});
+
+it('sends one notice on a common topic when five channels recover together', async () => {
+	const server = await createTestServer({ handler: {} });
+	cleanup.push(() => server.close());
+	const receive = vi.spyOn(server.platform, 'deliverReceived');
+	const scan = vi.spyOn(server.platform, 'sendTo');
+	const listeners = vi.spyOn(db, 'createClient');
+	const bridges = Array.from({ length: 5 }, (_, i) => createNotifyBridge(db, {
+		channel: 'inttest_orders_' + i, reconnectInterval: 100, platformContract: TEST_PLATFORM_CONTRACT
+	}));
+	cleanup.push(() => Promise.all(bridges.map(b => b.deactivate())));
+	await Promise.all(bridges.map(b => b.activate(server.platform)));
+	const events = await subscribe(server, 'orders:shared');
+	const pids = listeners.mock.results.map(result => result.value.processID);
+	expect(pids).toHaveLength(5);
+	const { rows } = await db.query('SELECT pg_terminate_backend(pid, 5000) AS ended FROM unnest($1::int[]) AS pid', [pids]);
+	expect(rows.every(row => row.ended)).toBe(true);
+	await expect.poll(() => scan.mock.calls.length, wait).toBe(5);
+	await expect.poll(() => events.filter(e => e.event === '__realtime.gap').length, wait).toBe(1);
+	expect(receive.mock.calls.map(call => call[0])).toEqual(['orders:shared']);
+});
+
+it('keeps a native subscription in a delayed round through a full turnover of observed topics', async () => {
+	const a = await worker(url, 250, {}, { handler: { open(ws) { ws.subscribe('orders:native'); } } });
+	await a.activate();
+	const events = await subscribe(a.server, 'marker');
+	const gaps = () => events.filter(e => e.topic === 'orders:native' && e.event === '__realtime.gap');
+	const live = () => events.filter(e => e.event === 'created').map(e => e.data);
+	const insert = () => db.query("INSERT INTO orders(customer) VALUES ('native')");
+	await insert();
+	await expect.poll(live, wait).toEqual([1]);
+	await db.query('SELECT pg_terminate_backend($1, 5000)', [a.listener().processID]);
+	await expect.poll(() => gaps().length, wait).toBe(1);
+	const old = a.listener();
+	await db.query('SELECT pg_terminate_backend($1, 5000)', [old.processID]);
+	await insert();
+	expect(a.listener()).toBe(old);
+	await waitForListen(a, old);
+	await db.query(`SELECT pg_notify($1, json_build_object(
+		'topic', 'other:' || n, 'event', 'tick')::text) FROM generate_series(1, 8192) n`, [channel]);
+	await db.query('SELECT pg_notify($1, $2)', [channel, '{"topic":"marker","event":"end"}']);
+	await expect.poll(() => events.some(e => e.event === 'end'), wait).toBe(true);
+	expect(a.receive.mock.calls.filter(call => call[1] === 'tick')).toHaveLength(8192);
+	await expect.poll(() => gaps().length, { timeout: 12000 }).toBe(2);
+	await insert();
+	await expect.poll(live, wait).toEqual([1, 3]);
+	expect((await db.query('SELECT id FROM orders ORDER BY id')).rows.map(row => row.id)).toEqual([1, 2, 3]);
+});
+
+it('passes native and tracked topics once each to an identity filter', async () => {
+	const gapTopics = vi.fn(topics => topics);
+	const a = await worker(url, 50, { gapTopics }, { handler: { open(ws) { ws.subscribe('orders:native'); } } });
+	await a.activate();
+	const events = await subscribe(a.server, 'orders:held');
+	await db.query("INSERT INTO orders(customer) VALUES ('held'), ('native')");
+	await expect.poll(() => events.filter(e => e.event === 'created').length, wait).toBe(2);
+	await db.query('SELECT pg_terminate_backend($1, 5000)', [a.listener().processID]);
+	await expect.poll(() => gapTopics.mock.calls.length, wait).toBe(1);
+	const expected = ['orders:held', 'orders:native'];
+	expect(gapTopics.mock.calls[0][0].slice().sort()).toEqual(expected);
+	await expect.poll(() => events.filter(e => e.event === '__realtime.gap').map(e => e.topic).sort(), wait).toEqual(expected);
+});
+
+it('delivers local gaps under publish limits and checks recipient authorization', async () => {
+	const relay = vi.fn();
+	const a = await worker(url, 50, {}, {
+		egress: { windowMs: 30000, topic: { messages: 1 } }, __onPublish: relay
+	});
+	const { platform } = a.server;
+	const authorize = vi.fn((ws, frame) => frame.topic !== 'denied');
+	platform.authorizeDelivery(authorize);
+	await a.activate();
+	const events = await subscribe(a.server, 'prices:local', 'full');
+	// Refusing delivery closes that socket, so give it a separate connection.
+	const denied = await subscribe(a.server, 'denied');
+	expect(platform.publish('full', 'before', 1, { relay: false })).toBe(true);
+	await db.query('SELECT pg_terminate_backend($1, 5000)', [a.listener().processID]);
+	await expect.poll(() => events.some(e => e.event === '__realtime.gap' && e.topic === 'prices:local'), wait).toBe(true);
+	expect(platform.subscribers('prices:local')).toBe(1);
+	expect(platform.publish('prices:local', 'price', 2, { relay: false })).toBe(true);
+	expect(platform.publish('prices:local', 'price', 3, { relay: false })).toBe(false);
+	await expect.poll(() => events.filter(e => e.event === 'price').map(e => e.data), wait).toEqual([2]);
+	const gaps = events.filter(e => e.event === '__realtime.gap');
+	expect(gaps.map(e => e.topic).sort()).toEqual(['full', 'prices:local']);
+	for (const gap of gaps) {
+		expect(gap).toMatchObject({ j: 1000, data: { source: 'postgres-notify', reason: 'reconnect' } });
+		expect(gap).not.toHaveProperty('seq');
+	}
+	expect(authorize.mock.calls.some(([, frame]) => frame.topic === 'denied' && frame.event === '__realtime.gap')).toBe(true);
+	await expect.poll(() => platform.subscribers('denied'), wait).toBe(0);
+	expect(denied.some(e => e.event === '__realtime.gap')).toBe(false);
+	expect(relay).not.toHaveBeenCalled();
 });
 
 it('reloads an open page on the first successful LISTEN after activation failed', async () => {

@@ -25,12 +25,14 @@ export type NotifyBridgeOptions = NotifyBridgeSettings & (
 		/**
 		 * Select the topics to notify locally when LISTEN resumes, including
 		 * the first success after failed startup. By default this covers all
-		 * tracked application subscriptions and up to 8192 recently forwarded
-		 * topics. Without sendTo only the latter are available.
+		 * tracked application subscriptions and the 8192 most recently
+		 * forwarded topics at each recovery. Pending rounds retain these
+		 * topics through subsequent traffic. Without sendTo only the
+		 * forwarding history is available.
 		 *
-		 * An array replaces the default. A provider receives the distinct
-		 * application topics held by local connections and can filter them
-		 * or return its own list. Use [] to disable notices.
+		 * An array replaces the default. A provider receives the deduplicated
+		 * union of both lists and can filter it or return its own list.
+		 * Use [] to disable notices.
 		 */
 		gapTopics?: GapTopics | ((topics: string[]) => GapTopicResult);
 	}
@@ -66,9 +68,12 @@ interface NotifyBridgeSettings {
 
 	/**
 	 * `'all'` (default) - every replica opens its own LISTEN connection
-	 * and forwards locally with `relay: false`. Recovery notices use reason
-	 * `'reconnect'`, at least ten seconds between rounds and a reload window
-	 * of 1 ms per open connection, clamped to 1000-2000 ms.
+	 * and forwards locally with `relay: false`. Recovery notices use
+	 * `deliverReceived` where declared and otherwise `publish`. The reason
+	 * is `'reconnect'`. Each bridge spaces rounds at least ten seconds apart.
+	 * Bridges scanning the same platform object share successful notices
+	 * for overlapping topics in a one-second hold. The reload window is
+	 * 1 ms per open connection, clamped to 1000-2000 ms (default 1000 ms).
 	 *
 	 * `'advisory'` - every replica polls `pg_try_advisory_lock(lockId)`
 	 * on a dedicated connection. The replica that wins the lock holds
@@ -129,6 +134,7 @@ export interface NotifyBridge {
 	 * any LISTEN or advisory lock; otherwise startup rejects with a `ConnectionError` whose code is
 	 * `PG_NOTIFY_SESSION_UNSTABLE` (a transaction- or statement-pooling proxy, a query route that reaches another database,
 	 * or a read-only query route). One five-second deadline covers sending and receiving the probe. Concurrent calls share startup.
+	 * In 'all' mode, activating a replacement platform preserves pending recovery and its deadline.
 	 */
 	activate(platform: Platform): Promise<void>;
 

@@ -72,6 +72,20 @@ The `createConnectionRegistry` extension is the exception in this category: its 
 
 The LISTEN/NOTIFY channel name is supplied by the caller (`createNotifyBridge(pg, { channel: '...' })`). It is NOT auto-prefixed. Multi-tenant deployments must either run one channel per tenant (`` channel: `tenant_${tenantKey}_changes` ``, where `tenantKey` is a short key of letters, digits and underscores, because a channel name takes nothing else) or have the trigger emit a payload that carries the tenant id and gate the forward path on the subscriber side. The former is cleaner; the latter is necessary only when a single trigger has to fan out to multiple subscribers AND the trigger cannot encode the tenant in the channel name.
 
+In `multiListener: 'all'` mode, a channel name alone does not restrict
+[recovery notices](../extensions/notify.md#recovery-after-a-lost-connection).
+By default each bridge includes every application subscription on that worker.
+If tenant topics start with `tenant/<key>/`, set
+`gapTopics: topics => topics.filter(t => t.startsWith(tenantPrefix))`
+where `tenantPrefix` includes the trailing slash. This selects from both local
+subscriptions and topics the bridge recently forwarded. Keep subscription
+and snapshot authorization in place.
+
+Reuse the same platform object across channels on one worker. Bridges scanning
+that object share successful notices for the same topic during a one-second
+window. The ten-second spacing applies to each bridge independently, so
+channels recovering at different times can trigger separate reloads.
+
 ## Per-database isolation (alternative)
 
 If your Redis is configured with multiple databases (the `db` option on the connection string), each tenant can use a different `db` number to isolate **keys**. Channels and Redis functions are shared by all databases, so set the channel overrides above, and a client `keyPrefix` as well: presence, cursors, the registry and others build their channel names from it. Costs: limited to 16 databases by default, more complex to monitor, and Redis Cluster does not support multiple databases at all. Per-prefix isolation is the recommended approach for any deployment that might scale past 16 tenants or onto Cluster.

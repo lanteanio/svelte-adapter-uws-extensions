@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createNotifyBridge } from '../../src/postgres/notify.js';
+import { createPubSubBus } from '../../src/redis/pubsub.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../../src/shared/runtime.js';
 import { mockPgClient } from '../../src/testing/mock-pg.js';
 import { mockPlatform, mockPlatformContractWithout } from '../helpers/mock-platform.js';
+import { mockRedisClient } from '../helpers/mock-redis.js';
 import { mockWs } from '../helpers/mock-ws.js';
 import { captureRegistered } from '../helpers/diagnostic-line.js';
 
 const channel = 'orders_changed';
+const publishOnly = {
+	schemaVersion: 1, adapter: 'local',
+	members: { publish: { kind: 'function', context: 'worker' } }
+};
 let db, platform, bridge, diagnostics;
 
 beforeEach(() => {
@@ -89,6 +95,47 @@ it('passes distinct application topics to the filter and publishes only valid re
 	expect(notified()).toEqual(['orders:a', 'orders:b']);
 });
 
+it.each([
+	['bigint', () => 1n],
+	['throwing getter', () => { throw new Error('unavailable'); }],
+	['numeric string', () => '1700'],
+	['infinity', () => Infinity],
+	['NaN', () => NaN],
+	['absent count', () => undefined]
+])('uses a one-second reload window on a publish-only platform (%s)', async (_, get) => {
+	platform = { publish: vi.fn(() => true) };
+	Object.defineProperty(platform, 'connections', { get });
+	await start({ platformContract: publishOnly });
+	await change('orders:a');
+	await reconnect();
+	expect(platform.publish).toHaveBeenLastCalledWith('orders:a', '__realtime.gap',
+		{ source: 'postgres-notify', reason: 'reconnect' }, { seq: false, relay: false, jitterMs: 1000 });
+});
+
+it('gives a filter the observed fallback without sendTo and honors publish refusals', async () => {
+	const publish = vi.fn(() => true);
+	const deliverReceived = vi.fn();
+	platform = { publish, deliverReceived };
+	const provider = vi.fn(topics => topics.filter(topic => topic !== 'other'));
+	await start({ platformContract: publishOnly, gapTopics: provider });
+	await change('orders:a');
+	await change('orders:a');
+	await change('other');
+	publish.mockClear().mockReturnValue(false);
+	await reconnect();
+	for (let i = 0; i < 6; i++) {
+		await bridge.activate({ publish });
+		await vi.advanceTimersByTimeAsync(300);
+	}
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(provider).toHaveBeenCalledExactlyOnceWith(['orders:a', 'other']);
+	expect(publish).toHaveBeenCalledTimes(5);
+	for (const [topic, event, , options] of publish.mock.calls) {
+		expect([topic, event, options]).toEqual(['orders:a', '__realtime.gap', { relay: false, seq: false, jitterMs: 1000 }]);
+	}
+	expect(deliverReceived).not.toHaveBeenCalled();
+});
+
 it('takes a fresh snapshot after a failed provider mutates its argument', async () => {
 	await connect('orders:a');
 	const provider = vi.fn(topics => topics).mockImplementationOnce(topics => {
@@ -101,6 +148,20 @@ it('takes a fresh snapshot after a failed provider mutates its argument', async 
 	await connect('orders:b');
 	await vi.advanceTimersByTimeAsync(100);
 	expect(notified()).toEqual(['orders:a', 'orders:b']);
+});
+
+it('never switches to publish when local delivery refuses or throws', async () => {
+	await connect('refused', 'throws');
+	const publish = vi.spyOn(platform, 'publish');
+	const receive = vi.spyOn(platform, 'deliverReceived').mockImplementation(topic => {
+		if (topic === 'throws') throw new Error('delivery failed');
+		return false;
+	});
+	await start();
+	await reconnect();
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(receive.mock.calls.map(call => call[0])).toEqual(['refused', 'throws', 'refused', 'refused', 'refused', 'refused']);
+	expect(publish).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -169,11 +230,11 @@ it('recovers after a startup refusal before a connection exists', async () => {
 it('coalesces five reconnects, rescans after the last and waits ten seconds between rounds', async () => {
 	const scan = vi.spyOn(platform, 'sendTo');
 	const times = [];
-	const publish = platform.publish;
+	const receive = platform.deliverReceived;
 	await connect('orders:a');
 	await start();
 	await change('orders:a');
-	platform.publish = (...args) => { times.push(Date.now()); return publish(...args); };
+	platform.deliverReceived = (...args) => { times.push(Date.now()); return receive(...args); };
 	await reconnect();
 	expect(notified()).toEqual(['orders:a']);
 	for (let i = 0; i < 4; i++) {
@@ -190,6 +251,163 @@ it('coalesces five reconnects, rescans after the last and waits ten seconds betw
 	expect(notified()).toEqual(['orders:a', 'orders:a', 'orders:late']);
 	expect(times[1]).toBeGreaterThan(last);
 	expect(times[1] - times[0]).toBe(10000);
+});
+
+it('retains the deadline and rescans when activating a fresh bus wrapper', async () => {
+	const bus = createPubSubBus(mockRedisClient('orders:'));
+	try {
+		await bus.activate(platform);
+		const ws = await connect('orders:held');
+		ws.subscribe('orders:native');
+		bridge = createNotifyBridge(db, { channel, reconnectInterval: 10 });
+		await bridge.activate(bus.wrap(platform));
+		await change('orders:native');
+		await reconnect();
+		expect(notified()).toEqual(['orders:held', 'orders:native']);
+		await reconnect();
+		const current = listener();
+		await vi.advanceTimersByTimeAsync(5000);
+		await bridge.activate(bus.wrap(platform));
+		expect(listener()).toBe(current);
+		await connect('orders:new');
+		await vi.advanceTimersByTimeAsync(4900);
+		expect(notices()).toHaveLength(2);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(notified()).toEqual(['orders:held', 'orders:held', 'orders:native', 'orders:native', 'orders:new']);
+	} finally { await bus.deactivate(); }
+});
+
+it('rescans a replacement platform and drops the stale provider result', async () => {
+	const pending = Promise.withResolvers();
+	const provider = vi.fn(topics => topics).mockReturnValueOnce(pending.promise);
+	await connect('previous');
+	await start({ gapTopics: provider });
+	await reconnect();
+	expect(provider).toHaveBeenCalledExactlyOnceWith(['previous']);
+	const old = platform;
+	platform = mockPlatform();
+	await connect('current');
+	await bridge.activate(platform);
+	pending.resolve(['stale']);
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(old.published).toEqual([]);
+	expect(notified()).toEqual(['current']);
+	await bridge.activate(mockPlatform());
+	await vi.advanceTimersByTimeAsync(20000);
+	expect(provider).toHaveBeenCalledTimes(2);
+});
+
+it('finishes interrupted offers on the current wrapper without repeating successful topics', async () => {
+	const topics = Array.from({ length: 300 }, (_, i) => 'orders:' + i);
+	await connect(...topics);
+	const receive = vi.spyOn(platform, 'deliverReceived').mockReturnValueOnce(false);
+	await start();
+	listener()._emit('end');
+	await vi.advanceTimersByTimeAsync(14);
+	expect(receive.mock.calls.length).toBeGreaterThan(1);
+	expect(receive.mock.calls.length).toBeLessThan(300);
+	await bridge.activate(new Proxy(platform, {}));
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(notified()).toEqual(topics.slice().sort());
+	expect(receive).toHaveBeenCalledTimes(301);
+});
+
+it('merges observed topics across further losses and retries even after live eviction', async () => {
+	const ws = await connect('held');
+	ws.subscribe('native:first');
+	ws.subscribe('native:second');
+	const provider = vi.fn(topics => topics.filter(topic => topic.startsWith('native:')));
+	await start({ gapTopics: provider });
+	await change('native:first');
+	await reconnect();
+	await reconnect();
+	for (let i = 0; i < 8192; i++) db._notify(channel, JSON.stringify({ topic: 'new:' + i, event: 'changed' }));
+	await change('native:second');
+	await reconnect();
+	provider.mockImplementationOnce(topics => {
+		topics.length = 0;
+		throw new Error('unavailable');
+	});
+	await vi.advanceTimersByTimeAsync(11000);
+	expect(notified()).toEqual(['native:first', 'native:first', 'native:second']);
+	await reconnect();
+	await vi.advanceTimersByTimeAsync(11000);
+	expect(notified()).toEqual(['native:first', 'native:first', 'native:second', 'native:second']);
+});
+
+it('shares successful notices across recovering channels only on the same platform', async () => {
+	const peer = mockPlatform();
+	await peer.subscribe(mockWs(), 'orders');
+	await connect('orders', 'prices', 'other');
+	const receive = vi.spyOn(platform, 'deliverReceived').mockReturnValueOnce(false);
+	const bridges = [];
+	async function listen(name, target, prefix) {
+		const gapTopics = prefix ? topics => topics.filter(t => t.startsWith(prefix)) : undefined;
+		const b = createNotifyBridge(db, { channel: name, reconnectInterval: 10, gapTopics });
+		bridges.push(b);
+		await b.activate(target);
+		return () => [...db._getChannelListeners().get(name)][0]._emit('end');
+	}
+	try {
+		const first = await listen('first', platform, 'orders');
+		const second = await listen('second', platform);
+		const third = await listen('third', platform, 'prices');
+		const other = await listen('other', peer);
+		first();
+		await vi.advanceTimersByTimeAsync(100);
+		second();
+		third();
+		other();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(notices()).toEqual([]);
+		expect(peer.published.map(item => item.topic)).toEqual(['orders']);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(notified()).toEqual(['orders', 'other', 'prices']);
+		expect(receive).toHaveBeenCalledTimes(4);
+		first();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(notices()).toHaveLength(3);
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(notified()).toEqual(['orders', 'orders', 'other', 'prices']);
+	} finally { await Promise.all(bridges.map(b => b.deactivate())); }
+});
+
+it('keeps a later channel loss separate and releases the hold when only one bridge remains', async () => {
+	await connect('orders');
+	await start();
+	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
+	try {
+		await other.activate(platform);
+		await reconnect();
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(notified()).toEqual(['orders']);
+		// A reload for the first channel can already have finished.
+		[...db._getChannelListeners().get('second')][0]._emit('end');
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(notified()).toEqual(['orders', 'orders']);
+	} finally { await other.deactivate(); }
+	await vi.advanceTimersByTimeAsync(10000);
+	await reconnect();
+	expect(notices()).toHaveLength(3);
+});
+
+it('does not share a pending notice with a different platform after reactivation', async () => {
+	const old = platform;
+	await connect('orders');
+	await start();
+	const other = createNotifyBridge(db, { channel: 'second', reconnectInterval: 10 });
+	try {
+		await other.activate(old);
+		await reconnect();
+		[...db._getChannelListeners().get('second')][0]._emit('end');
+		await vi.advanceTimersByTimeAsync(50);
+		platform = mockPlatform();
+		await connect('orders');
+		await bridge.activate(platform);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(notified()).toEqual(['orders']);
+		expect(old.published.map(item => item.topic)).toEqual(['orders']);
+	} finally { await other.deactivate(); }
 });
 
 it('does not send a pending round while disconnected or after shutdown', async () => {

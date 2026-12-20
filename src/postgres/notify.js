@@ -1,9 +1,8 @@
 /**
  * Postgres LISTEN/NOTIFY bridge for svelte-adapter-uws.
  *
- * Listens on a Postgres channel for notifications and forwards them to
- * platform.publish(). The user is responsible for setting up the trigger
- * that calls pg_notify() - this module only handles the listening side.
+ * Listens on a Postgres channel and forwards notifications to subscribers.
+ * The application supplies the trigger that calls pg_notify().
  *
  * Uses a dedicated connection (not from the pool) since LISTEN requires
  * a persistent connection that cannot be shared.
@@ -65,7 +64,10 @@ function projectRow(platform, topic, event, data) {
  * @property {(payload: string, channel: string) => { topic: string, event: string, data?: unknown, traceContext?: unknown, traceparent?: unknown, tracestate?: unknown } | null} [parse] -
  *   Parse the notification payload into a publish call. Return null to skip.
  *   Defaults to JSON.parse expecting { topic, event, data }.
- * @property {readonly string[] | ((topics: string[]) => readonly string[] | Promise<readonly string[]>) | (() => readonly string[] | Promise<readonly string[]>)} [gapTopics] - In 'all' mode a provider receives local subscription topics. In 'advisory' mode a complete catalog is required and the provider runs without arguments.
+ * @property {readonly string[] | ((topics: string[]) => readonly string[] | Promise<readonly string[]>) | (() => readonly string[] | Promise<readonly string[]>)} [gapTopics] -
+ *   In 'all' mode a provider receives the distinct local subscription and
+ *   recently forwarded topics. In 'advisory' mode a complete catalog is
+ *   required and the provider runs without arguments.
  * @property {boolean} [autoReconnect=true] - Reconnect on connection loss
  * @property {number} [reconnectInterval=3000] - Reconnect baseline in ms; retries are jittered from this value up to twice it
  * @property {'all' | 'advisory'} [multiListener='all'] -
@@ -83,8 +85,9 @@ function projectRow(platform, topic, event, data) {
 /**
  * @typedef {Object} NotifyBridge
  * @property {(platform: import('#adapter').Platform) => Promise<void>} activate -
- *   Start listening. Forwards notifications to platform.publish(). Rejects with
- *   code `PG_NOTIFY_SESSION_UNSTABLE` when the session does not stay attached
+ *   Start listening. In 'all' mode a replacement platform takes over any
+ *   pending recovery. Rejects with code `PG_NOTIFY_SESSION_UNSTABLE`
+ *   when the session does not stay attached
  *   to one backend (a transaction- or statement-pooling proxy).
  * @property {() => Promise<void>} deactivate -
  *   Stop listening and release the connection.
@@ -580,7 +583,7 @@ export function createNotifyBridge(client, options) {
 	}
 
 	function stopAfterFailure() {
-		gaps.cancel();
+		gaps.stop();
 		active = false;
 		connectionFailedAt = null;
 		activePlatform = null;
@@ -668,7 +671,7 @@ export function createNotifyBridge(client, options) {
 			if (platform !== activePlatform || !platform) platformCaps.assertWorker(platform);
 			if (deactivating) await deactivating;
 			startDashboard();
-			if (active && activePlatform !== platform) gaps.clear();
+			if (activePlatform !== platform) gaps.retarget(platform);
 			activePlatform = platform;
 			activeTracing = traceEnabled(platform);
 			if (active) {

@@ -6,13 +6,11 @@ With a tracing provider, notifications carrying a valid trace context start a
 consumer operation under that parent. Notifications without one clear the
 listener's inherited context for delivery and any bus relay or async work.
 
-Listens on a Postgres channel for notifications and forwards them to `platform.publish()`. You provide the trigger on your table - this module handles the listening side.
+The bridge listens on a Postgres channel and forwards notifications to WebSocket subscribers. You provide the trigger on your table.
 
 Uses a dedicated session outside the pool. Await initialization and shutdown; use a direct or session-pooled DSN. Startup confirms the session with a probe notification sent through the client's query route, and rejects with code `PG_NOTIFY_SESSION_UNSTABLE` behind transaction or statement pooling, or when the query route reaches a different database or a read-only standby. See [notification lifecycle and session budgets](../postgres-support.md#notification-sessions-and-shutdown).
 
-> **Authorization** still belongs to the application. Put the tenant in the topic
-> and restrict subscriptions to that tenant. A database trigger cannot tell who
-> is subscribed. See [Authorize every extension call](../operations/authorization.md).
+> **Authorization.** The trigger controls what leaves the database. If it fires on every tenant's rows, include the tenant in each topic and enforce membership at subscription and delivery. Check access again when a client reloads a snapshot. See [Authorize every extension call](../operations/authorization.md).
 
 ### Stream projections
 
@@ -90,7 +88,7 @@ CREATE TRIGGER messages_notify
   FOR EACH ROW EXECUTE FUNCTION notify_table_change();
 ```
 
-Now any INSERT, UPDATE, or DELETE on the `messages` table will fire a notification. The bridge parses it and calls `platform.publish()`, which reaches all connected WebSocket clients subscribed to the topic.
+Now any INSERT, UPDATE, or DELETE on the `messages` table will fire a notification. The bridge parses it and forwards the event to subscribers of the topic.
 
 The client side needs no changes - the core `crud('messages')` store already handles `created`, `updated`, and `deleted` events.
 
@@ -115,7 +113,7 @@ notification. Transport fields never become part of `data`.
 | `reconnectInterval` | `3000` | Reconnect baseline in ms; jittered retries wait from this value up to twice it. |
 | `multiListener` | `'all'` | `'all'`: every replica opens its own LISTEN (current default). `'advisory'`: leader-elected via `pg_try_advisory_lock`. See [Single-listener mode](#single-listener-mode). |
 | `lockId` | - | Advisory lock id. Required when `multiListener: 'advisory'`. |
-| `gapTopics` | - | In `'all'` mode, override [local recovery](#recovery-after-a-lost-connection) with an array or a function of the worker's subscription topics. In `'advisory'` mode, provide a complete list or a zero-argument provider. |
+| `gapTopics` | - | In `'all'` mode, override [local recovery](#recovery-after-a-lost-connection) with an array or a function of the combined subscription and forwarding history. In `'advisory'` mode, provide a complete list or a zero-argument provider. |
 | `pollInterval` | `5000` | ms between leader-election polls (advisory mode only). |
 | `maxEnvelopeBytes` | `1048576` (1 MB) | Reject inbound `NOTIFY` payloads larger than this before `JSON.parse` runs. Defends against a buggy or hostile trigger flooding the bridge with oversized payloads. Must be a positive integer; an invalid value throws at construction. |
 | `allowSystemTopics` | `false` | When `false` (default), parsed envelopes addressed to `__`-prefixed topics are dropped before the publish call. Closes the NOTIFY-injection class where a foreign publisher (or hostile DBA) could inject forged `__signal:*` / `__rpc` / plugin-internal frames via `pg_notify`. Apps that legitimately bridge user-defined `__`-prefixed topics (rare) can opt back in with `true`. |
@@ -133,23 +131,44 @@ with `sourceGap: true` and [skips it or loads its data again](../../MIGRATION.md
 This also covers a page opened after
 `activate()` rejected and before the first successful LISTEN.
 
-In the default `'all'` mode, only the affected worker publishes notices
-(`relay: false`). Each tracked application topic held by its connections
-gets one notice, even if the bridge has never forwarded a change on it.
-The bridge also remembers up to 8192 recently forwarded topics. This covers
-direct `ws.subscribe()` subscriptions missing from the connection record
-if their topic was seen before. On a custom platform without `sendTo`, only
-this history is available. Topics starting with `__` never get notices.
+In the default `'all'` mode, only the affected worker sends notices
+(`relay: false`). Each application topic gets one notice if it appears
+in either of two lists. Topics starting with `__` never get notices.
 
-The first round starts as soon as LISTEN resumes. Further reconnects
-within ten seconds share a follow-up round once that interval has elapsed
-and LISTEN is active again. The bridge reads subscriptions in slices and
-spreads reloads over 1 ms per open connection on the worker, with a minimum
-window of one second and a maximum of two.
+- When LISTEN resumes, the bridge saves its last 8192 distinct forwarded
+  topics. This covers direct `ws.subscribe()` subscriptions missing from
+  the connection record if the bridge has seen their topic. New traffic
+  cannot evict topics from a pending round. Further recoveries add their
+  own snapshots until the round completes.
+- When the round runs, the bridge reads current local subscriptions in
+  slices. This covers topics with no prior notifications. Without `sendTo`
+  on a custom platform, only the forwarding history is available.
 
-The channel may feed only some of the worker's streams. To limit reloads,
-pass a function that selects from the distinct tracked application topics.
-Only the list it returns gets notices.
+The adapter delivers local notices through `deliverReceived`, just like
+incoming NOTIFY events. It checks `authorizeDelivery` for each recipient
+and leaves the application publish allowance intact. If a custom contract
+omits this method, the bridge uses `publish` with `relay: false` and
+`seq: false`, subject to that platform's publish limits.
+
+Each bridge starts its first round when LISTEN resumes. Reconnects within
+ten seconds of a round share a follow-up once the interval has elapsed
+and LISTEN is active again. Activating a fresh wrapper keeps the deadline
+and uses the current platform for the scan. Deactivation cancels recovery.
+The reload window is 1 ms per open connection on the worker, with a minimum
+of one second and a maximum of two. If the platform cannot supply a finite
+number, the window is one second.
+
+When several bridges scan the **same platform object**, they wait up to
+one second to combine recoveries. A successful notice on a topic covers
+every channel in that window that selected the topic. The ten-second
+interval applies per bridge. A channel that recovers after the window
+closes can send another notice sooner. Reuse one `bus.wrap(platform)`
+result across channels to share the window. Separate wrappers, workers
+and fixed arrays recover independently.
+
+To limit reloads to the streams a channel feeds, pass a function. It gets
+the combined list with duplicates removed, including observed topics even
+on a platform without `sendTo`. Only the list it returns gets notices.
 
 <!-- doc-code: ambient names="pg" -->
 ```js
@@ -204,7 +223,7 @@ export async function init({ platform }) {
 
 | Method | Description |
 |---|---|
-| `activate(platform)` | Await session setup; resolves for a healthy advisory follower, rejects connection/setup failures and an unstable (transaction-pooled) session. Concurrent calls share startup. |
+| `activate(platform)` | Await setup. A healthy advisory follower resolves. Connection failures and unstable sessions reject. Concurrent calls share startup. In `'all'` mode a replacement platform takes over pending recovery. |
 | `deactivate()` | Await timer cancellation and dedicated session closure. Owned `pg.end()` calls this before closing the pool. |
 
 ### Limitations

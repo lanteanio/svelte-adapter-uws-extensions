@@ -1,7 +1,7 @@
 import { EXTENSIONS_ERROR_IDS } from '../error-registry.js';
 import { applicationTopic, localGapTopics } from '../shared/gap-topics.js';
 import { emitRegisteredFailure } from '../shared/diagnostic.js';
-import { GAP_EVENT, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS } from '../shared/source-gap.js';
+import { GAP_EVENT, GAP_HOLD_MS, GAP_MIN_SPACING_MS, GAP_MAX_JITTER_MS } from '../shared/source-gap.js';
 import { clearImmediateTimer, clearTimer, monotonicNow, setImmediateTimer, setTimer } from '../shared/runtime.js';
 
 const SLICE = 128;
@@ -10,6 +10,41 @@ const MAX_CATALOG_BACKOFF_MS = 30000;
 const MAX_OBSERVED = 8192;
 const SOURCE = 'postgres-notify';
 const RELAY = Object.freeze({ seq: false, jitterMs: 1000 });
+
+// Only bridges on the same worker platform can cover one another.
+const workers = new WeakMap();
+function joinWorker(target) {
+	let worker = workers.get(target);
+	if (!worker) {
+		worker = { count: 0, pending: null };
+		workers.set(target, worker);
+	}
+	worker.count++;
+	return worker;
+}
+
+// Close the group before delivery starts. A later reconnect can have
+// missed a change after the client started reloading.
+function hold(worker, job, now) {
+	if (!job.group) {
+		if (!worker || worker.count < 2) return 0;
+		if (!worker.pending || worker.pending.until <= now) {
+			worker.pending = { until: now + GAP_HOLD_MS, sent: new Set() };
+		}
+		job.group = worker.pending;
+	}
+	if (job.group.until > now) return job.group.until - now;
+	if (worker.pending === job.group) worker.pending = null;
+	return 0;
+}
+
+function reloadWindow(target) {
+	try {
+		const count = target.connections;
+		if (Number.isFinite(count)) return Math.min(GAP_MAX_JITTER_MS, Math.max(1000, count));
+	} catch { /* A custom platform need only implement publish. */ }
+	return 1000;
+}
 
 /** Enumerate this bridge's concrete topics only after delivery resumes. */
 export function createNotifyGaps(catalog, advisory, platform, channel, capabilities) {
@@ -20,10 +55,21 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		if (!catalog.every(applicationTopic)) throw new TypeError('notify bridge: gapTopics must contain valid application topics');
 		catalog = catalog.slice();
 	}
+	const trackHistory = !advisory && !Array.isArray(catalog);
+	// Local source notices follow the same receive path as NOTIFY. It
+	// authorizes recipients without charging a new application publish.
+	const method = advisory ? 'publish' : capabilities.receive;
 	const observed = new Set();
+	const owed = new Set();
+	let worker = null;
 	let lastRoundAt = -Infinity;
 	let round = null;
 	let cancelTimer = null;
+
+	function detach() {
+		if (worker && --worker.count === 0) worker.pending = null;
+		worker = null;
+	}
 	function cancel() {
 		round = null;
 		cancelTimer?.();
@@ -53,20 +99,31 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		const end = Math.min(start + SLICE, length);
 		for (let i = start; i < end && job === round; i++) {
 			const topic = topics[i];
-			if (attempt === 1) {
-				if (!applicationTopic(topic) || job.seen.has(topic)) continue;
-				if (!advisory && !job.seen.size) lastRoundAt = monotonicNow();
-				job.seen.add(topic);
+			if (attempt === 1 && (!applicationTopic(topic) || job.sent.has(topic) || refused.has(topic))) continue;
+			if (!advisory && !job.started) {
+				job.started = true;
+				lastRoundAt = monotonicNow();
 			}
+			job.sent.add(topic);
+			if (job.group?.sent.has(topic)) continue;
 			try {
-				if (target.publish(topic, GAP_EVENT, job.data, job.options) === false) refused.push(topic);
+				if (target[method](topic, GAP_EVENT, job.data, job.options) === false) {
+					job.sent.delete(topic);
+					refused.add(topic);
+				} else job.group?.sent.add(topic);
 			} catch { /* a throwing publisher may already have delivered */ }
 		}
 		if (job !== round) return;
 		if (end < length) schedule(job, () => offer(job, topics, end, attempt, refused, length), 0);
-		else if (refused.length && attempt < MAX_ATTEMPTS) {
-			schedule(job, () => offer(job, refused, 0, attempt + 1, []), backoff(attempt));
-		} else round = null;
+		else if (refused.size && attempt < MAX_ATTEMPTS) {
+			// The initial scan is complete. Retrying reads the current
+			// platform in offer() and keeps the original attempt limit.
+			job.scanning = false;
+			schedule(job, () => offer(job, [...refused], 0, attempt + 1, new Set()), backoff(attempt));
+		} else {
+			round = null;
+			owed.clear();
+		}
 	}
 
 	// Take a fresh list when the round is due. Connections can change
@@ -75,13 +132,17 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 		const target = platform();
 		if (!target || job !== round) return;
 		if (advisory) return load(job, attempt);
-		const remaining = lastRoundAt + GAP_MIN_SPACING_MS - monotonicNow();
-		if (remaining > 0) return schedule(job, () => start(job, attempt), Math.ceil(remaining));
-		const jitterMs = Math.min(GAP_MAX_JITTER_MS, Math.max(1000, target.connections || 0));
-		job.options = Object.freeze({ seq: false, relay: false, jitterMs });
+		if (!job.started && attempt === 1) {
+			const now = monotonicNow();
+			const spacing = lastRoundAt + GAP_MIN_SPACING_MS - now;
+			const wait = spacing > 0 ? spacing : hold(worker, job, now);
+			if (wait > 0) return schedule(job, () => start(job, attempt), Math.ceil(wait));
+		}
+		job.scanning = true;
+		job.options = Object.freeze({ seq: false, relay: false, jitterMs: reloadWindow(target) });
 		if (Array.isArray(catalog)) return load(job, attempt);
 
-		const topics = [...observed];
+		const topics = [...owed];
 		const local = localGapTopics(target, SOURCE, capabilities, SLICE);
 		function scan() {
 			try {
@@ -90,7 +151,7 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 					if (job !== round) return;
 					if (next.done) return load(job, attempt, topics);
 					if (next.value === null) break;
-					topics.push(next.value[0]);
+					if (!owed.has(next.value[0])) topics.push(next.value[0]);
 				}
 			} catch {
 				// Keep known topics if a custom platform cannot list connections.
@@ -108,7 +169,7 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 			if (typeof catalog === 'function') topics = advisory ? await catalog() : await catalog(local);
 			if (job !== round) return;
 			if (!Array.isArray(topics)) throw new TypeError('notify bridge: gapTopics provider must return an array');
-			offer(job, topics, 0, 1, []);
+			offer(job, topics, 0, 1, new Set());
 		} catch {
 			if (job !== round) return;
 			if (attempt === MAX_ATTEMPTS) {
@@ -116,32 +177,45 @@ export function createNotifyGaps(catalog, advisory, platform, channel, capabilit
 					attributes: { channel, reason: job.data.reason, attempts: attempt }
 				});
 			}
+			job.scanning = false;
 			const delay = Math.min(backoff(attempt), MAX_CATALOG_BACKOFF_MS);
 			schedule(job, () => start(job, attempt + 1), delay);
 		}
 	}
 
+	function begin(job) {
+		cancel();
+		round = job;
+		schedule(job, () => start(job, 1), 0);
+	}
+
 	return {
 		observe(topic) {
-			if (catalog || !applicationTopic(topic)) return;
-			if (observed.has(topic)) {
-				observed.delete(topic);
-				observed.add(topic);
-				return;
-			}
-			// A parse callback can produce unbounded topic cardinality. A configured
-			// catalog covers cold leaders, remote-only views and larger populations.
-			if (observed.size === MAX_OBSERVED) observed.delete(observed.values().next().value);
+			if (!trackHistory || !applicationTopic(topic)) return;
+			// Reinsert to refresh recency. A parser can name arbitrarily many topics.
+			if (!observed.delete(topic) && observed.size === MAX_OBSERVED) observed.delete(observed.values().next().value);
 			observed.add(topic);
 		},
 		recovered(reason) {
-			cancel();
 			if (Array.isArray(catalog) && !catalog.length) return;
-			const job = { data: Object.freeze({ source: SOURCE, reason }), seen: new Set(), options: RELAY };
-			round = job;
-			schedule(job, () => start(job, 1), 0);
+			// Pin each recovery's history before live traffic can evict it.
+			// A further loss interrupts delivery but still owes these topics.
+			for (const topic of observed) owed.add(topic);
+			begin({ data: Object.freeze({ source: SOURCE, reason }), sent: new Set(), options: RELAY });
+		},
+		retarget(target) {
+			detach();
+			if (trackHistory && capabilities.sendTo) worker = joinWorker(target);
+			// A waiting round already reads the current platform when due.
+			// Invalidate an old scan or provider and finish on the new target.
+			if (advisory) cancel();
+			else if (round) {
+				round.group = null;
+				if (round.scanning) begin({ ...round, scanning: false });
+			}
 		},
 		cancel,
-		clear() { cancel(); observed.clear(); lastRoundAt = -Infinity; }
+		stop() { cancel(); detach(); },
+		clear() { cancel(); detach(); observed.clear(); owed.clear(); lastRoundAt = -Infinity; }
 	};
 }
