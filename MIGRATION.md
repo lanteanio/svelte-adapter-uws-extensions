@@ -81,9 +81,10 @@ stored is lost.
    only that field, keeps `streams`, `rpcs`, `retryAfterMs`, `clearCache`, and
    jitter, and reports one diagnostic per streak. See
    [Degradation display text uses `messageKey`](#degradation-display-text-uses-messagekey).
-7. **Capability cookie default name.** Secure cookies at path `/` now default
-   to `__Host-sauws_cap` instead of `sauws_cap`. Set `cookieName: 'sauws_cap'`
-   explicitly during rollout if `verify({ required: true })` is enabled. See
+7. **Capability cookie default name.** Secure cookies at path `/` now use
+   `__Host-svti-capability` by default. All other configurations default to
+   `svti-capability`. To keep existing cookies working during rollout, set
+   `cookieName: 'sauws_cap'` on both page issuers and upgrade hooks. See
    [Capability cookie name and browser requirements](#capability-cookie-name-and-browser-requirements).
 8. **CRDT v2 envelopes and `Uint8Array` views.** Workers send and accept only
    version 2 base64 envelopes (other versions are dropped, counted, and
@@ -441,15 +442,22 @@ keep working.
 
 ### Capability cookie name and browser requirements
 
-**Symptom.** With secure cookies at path `/`, the default name changes from
-`sauws_cap` to `__Host-sauws_cap`. A required check treats the old name as
-absent, including on reconnect. A sub-second lifetime or an invalid combination
-of browser attributes now throws at construction.
+**Symptom.** A client holding only the next.66 cookie (`sauws_cap`) fails
+`verify(headers.cookie, { required: true })` on upgrade or reconnect until
+a page response issues the new cookie. The verifier treats the old name as
+missing, so an optional check still passes.
 
-**Action.** Coordinate the cookie name across page issuers and upgrade hooks.
-Refresh page responses before requiring the new cookie. To keep the old name
-during a staged rollout, set `cookieName: 'sauws_cap'` explicitly on both.
-The old name lacks the browser's host-prefix protection.
+With `secure: true` and `path: '/'` (the defaults), `capabilityCookie` now
+uses `__Host-svti-capability`. With `secure: false` or any other path it uses
+`svti-capability`. An explicit `cookieName` still takes precedence.
+
+**Action.** To keep existing cookies working during rollout, set
+`cookieName: 'sauws_cap'` on both page issuers and upgrade hooks. This name
+lacks the browser's host-prefix protection. To switch to the new defaults,
+remove the override on both sides together and call `issue` or `refresh` on
+page responses before requiring the new cookie.
+
+Since next.66, these browser requirements are checked at construction.
 
 - Set `ttlSeconds` to at least 1 so the cookie survives whole-second rounding.
 - Use `secure: true` for `sameSite: 'None'` and for either cookie name prefix

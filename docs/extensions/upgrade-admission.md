@@ -87,12 +87,16 @@ before a backend lookup. Anyone who can fetch the page can obtain a cookie.
 Keep application authentication in the upgrade hook. Each issue or refresh
 signs a fresh random nonce with HMAC and carries no application session ID.
 
-The default `__Host-sauws_cap` cookie is secure, has path `/` and omits the
+The default `__Host-svti-capability` cookie is secure, has path `/` and omits the
 Domain attribute. In browsers that enforce the prefix, a sibling domain cannot
-plant a matching cookie that remains after the host cookie expires. A custom
-name without `__Host-`, an insecure cookie or a narrower path loses this
-protection. See the [migration steps](../../MIGRATION.md#capability-cookie-name-and-browser-requirements)
-before rolling out the new name.
+plant a matching cookie that remains after the host cookie expires. With
+`secure: false` or a narrower path, the default is `svti-capability`. Names
+without `__Host-` lack this protection.
+
+Only the configured name is read or written. To keep next.66 cookies working
+during rollout, set `cookieName: 'sauws_cap'` in the shared configuration for
+both hooks. See the [migration steps](../../MIGRATION.md#capability-cookie-name-and-browser-requirements)
+before switching to the new defaults.
 
 Generate the secret once and keep it out of the repo. Both current and previous secrets require at least 16 characters with at least 8 distinct characters. These startup checks detect common placeholders; they cannot measure entropy. Generate a random key because an observer holds both the cookie's message and its signature and can guess a weak key offline:
 
@@ -175,7 +179,7 @@ const cap = capabilityCookie({
 | `ttlSeconds` | `300` | Cookie lifetime in seconds, at least 1. Server-side expiry retains fractions. The cookie's `Max-Age` rounds down. An expired cookie is invalid even under the current secret. |
 | `maxClockSkewMs` | `30000` | Maximum future `issuedAt` clock skew tolerated during verification, in milliseconds. Non-negative finite number; `0` rejects any future-dated cookie. |
 | `previousSecret` | - | Immediately-previous secret, accepted during a rotation window. The same strength checks as `secret` apply. When replacing a weak old key, omit it: existing capability cookies are reissued on the next page response; application sessions are independent. |
-| `cookieName` | `'__Host-sauws_cap'` when secure at `/`, otherwise `'sauws_cap'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
+| `cookieName` | `'__Host-svti-capability'` when secure at `/`, otherwise `'svti-capability'` | Use an RFC 6265 token. Both `__Secure-` and `__Host-` require `secure: true`. The latter also requires `path: '/'`. |
 | `secure` | `true` | Set the `Secure` attribute. |
 | `sameSite` | `'Lax'` | SameSite policy (`'Strict'` / `'Lax'` / `'None'`). Matched case-insensitively and normalized. `'None'` requires `secure: true`. |
 | `path` | `'/'` | Cookie path. Must start with `/` and contain only printable ASCII other than whitespace, `;`, `,` and `"`. Percent-encode anything outside that set: a header value is bytes, and a raw NUL or non-ASCII path makes the header layer throw on every issued cookie. |

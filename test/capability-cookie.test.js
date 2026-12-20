@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { capabilityCookie } from '../src/capability-cookie.js';
+import { setRuntimeEnv } from '../src/shared/runtime.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
 import { installSteppedClock } from './helpers/stepped-clock.js';
 import { EXTENSIONS_ERROR_IDS } from '../src/error-registry.js';
@@ -11,7 +12,7 @@ vi.mock('node:crypto', async (importOriginal) => {
 	return { ...crypto, createHmac: vi.fn(crypto.createHmac) };
 });
 
-const COOKIE_NAME = '__Host-sauws_cap';
+const COOKIE_NAME = '__Host-svti-capability';
 
 /** Build a Response-like object that records appended Set-Cookie headers. */
 function mockResponse() {
@@ -466,16 +467,61 @@ describe('capabilityCookie', () => {
 		});
 	});
 
-	describe('custom cookie name', () => {
+	describe('cookie names', () => {
+		const secret = 'a3f9c1d7e5b2408695ecfa71d3b8402c';
+
+		function writePair(cap, method, cookie) {
+			const response = new Response();
+			cap[method](mockEvent({ cookie }), response);
+			const cookies = response.headers.getSetCookie();
+			expect(cookies).toHaveLength(1);
+			return cookieValueFrom(cookies[0]);
+		}
+
+		it.each([
+			[{}, COOKIE_NAME],
+			[{ secure: true, path: '/' }, COOKIE_NAME],
+			[{ path: '/app' }, 'svti-capability'],
+			[{ secure: false }, 'svti-capability'],
+			[{ secure: false, path: '/app' }, 'svti-capability']
+		])('uses the same name for issue, refresh and verify with %j', (options, name) => {
+			const writer = capabilityCookie({ secret, ...options });
+			const reader = capabilityCookie({ secret, ...options });
+			const pinned = capabilityCookie({ secret, ...options, cookieName: 'sauws_cap' });
+			const old = writePair(pinned, 'issue');
+			expect(old).toMatch(/^sauws_cap=/);
+			expect(pinned.verify(old, { required: true })).toBe(true);
+			expect(reader.verify(old, { required: true })).toBe(false);
+			expect(reader.verify(old, { required: false })).toBe(true);
+			expect(reader.verify(old + '; ' + name + '=invalid')).toBe(false);
+
+			for (const method of ['issue', 'refresh']) {
+				const pair = writePair(writer, method, old);
+				expect(pair.split('=')[0]).toBe(name);
+				expect(reader.verify(pair, { required: true })).toBe(true);
+				expect(pinned.verify(pair, { required: true })).toBe(false);
+				expect(reader.verify(old + '; ' + pair, { required: true })).toBe(true);
+			}
+		});
+
+		it('reads and writes the next.66 cookie when pinned to sauws_cap', () => {
+			// Issued and verified by next.66 with the same clock and random bytes.
+			setRuntimeEnv({ clock: { wallEpoch: () => 1700000000000 }, rng: { bytes: n => Buffer.alloc(n, 42) } });
+			const old = 'sauws_cap=S2lvcUtpb3FLaW9xS2lvcUtpb3FLZw.1700000000000.KioqKioqKioq.XXxCvFU4Ii_29n8Rf-4go4C8fYhepHMdS2FexRc2fKo';
+			const pinned = capabilityCookie({ secret, cookieName: 'sauws_cap' });
+			expect(pinned.verify(old, { required: true })).toBe(true);
+			expect(writePair(pinned, 'issue')).toBe(old);
+			expect(writePair(pinned, 'refresh')).toBe(old);
+		});
+
 		it('issues and verifies under a custom name', () => {
-			const cap = capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c', cookieName: 'cap2' });
-			const res = mockResponse();
-			cap.issue(mockEvent(), res);
-			expect(res.setCookies[0]).toMatch(/^cap2=/);
-			expect(cap.verify(cookieValueFrom(res.setCookies[0]), { required: true })).toBe(true);
+			const cap = capabilityCookie({ secret, cookieName: 'cap2' });
+			const pair = writePair(cap, 'issue');
+			expect(pair).toMatch(/^cap2=/);
+			expect(cap.verify(pair, { required: true })).toBe(true);
 			// The default-name verifier does not see it.
-			const other = capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c' });
-			expect(other.verify(cookieValueFrom(res.setCookies[0]), { required: true })).toBe(false);
+			const other = capabilityCookie({ secret });
+			expect(other.verify(pair, { required: true })).toBe(false);
 		});
 	});
 
@@ -666,23 +712,14 @@ describe('capabilityCookie', () => {
 			const res = mockResponse();
 			cap.issue(mockEvent(), res);
 			const cookie = res.setCookies[0];
-			expect(cookie).toMatch(/^__Host-sauws_cap=/);
+			expect(cookie).toMatch(/^__Host-svti-capability=/);
 			expect(cookie).toContain('; Secure');
 			expect(cookie).toMatch(/; Path=\/(?:;|$)/);
 			expect(cookie).not.toMatch(/; Domain=/i);
-			const unrelated = 'theme=dark; sauws_cap=junk';
+			const unrelated = 'theme=dark; svti-capability=junk';
 			expect(cap.verify(unrelated, { required: false })).toBe(true);
 			expect(cap.verify(unrelated, { required: true })).toBe(false);
 			expect(cap.verify(unrelated + '; ' + cookieValueFrom(cookie), { required: true })).toBe(true);
-		});
-
-		it.each([{ path: '/app' }, { secure: false }])('uses an unprefixed cookie where the host prefix is unavailable: %j', options => {
-			const cap = capabilityCookie({ secret: 'a3f9c1d7e5b2408695ecfa71d3b8402c', ...options });
-			const res = mockResponse();
-			cap.issue(mockEvent(), res);
-			const pair = cookieValueFrom(res.setCookies[0]);
-			expect(pair).toMatch(/^sauws_cap=/);
-			expect(cap.verify(pair, { required: true })).toBe(true);
 		});
 
 		it('resists subdomain cookie-tossing and handles readCookies edge cases', () => {

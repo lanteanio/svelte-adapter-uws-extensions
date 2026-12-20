@@ -10,7 +10,8 @@ export interface CapabilityCookieOptions {
 	/** Immediately-previous secret, accepted during a rotation window; the same strength checks as secret apply. */
 	previousSecret?: string;
 	/**
-	 * Defaults to `__Host-sauws_cap` when secure at path `/`, otherwise `sauws_cap`.
+	 * Defaults to `__Host-svti-capability` when secure at path `/`, otherwise `svti-capability`.
+	 * Set `cookieName: 'sauws_cap'` on issuers and verifiers to keep the next.66 name during rollout.
 	 * Both `__Secure-` and `__Host-` require secure. `__Host-` also requires path `/`.
 	 */
 	cookieName?: string;

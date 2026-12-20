@@ -24,7 +24,7 @@ import { EXTENSIONS_ERROR_IDS } from './error-registry.js';
 import { credential, defineOptions, describeValue, option } from './shared/options.js';
 
 /** Default cookie name. */
-const DEFAULT_COOKIE_NAME = 'sauws_cap';
+const DEFAULT_COOKIE_NAME = 'svti-capability';
 
 /** Default cookie lifetime, in seconds. */
 const DEFAULT_TTL_SECONDS = 300;
@@ -154,7 +154,7 @@ function appendSetCookie(response, value) {
  * @property {number} [ttlSeconds=300] - Cookie lifetime in seconds, at least one.
  * @property {number} [maxClockSkewMs=30000] - Maximum tolerated future `issuedAt` clock skew during verification, in milliseconds.
  * @property {string} [previousSecret] - Immediately-previous secret, accepted during a rotation window.
- * @property {string} [cookieName] - Defaults to __Host-sauws_cap for Secure cookies at /, otherwise sauws_cap.
+ * @property {string} [cookieName] - Defaults to `__Host-svti-capability` when secure at path `/`, otherwise `svti-capability`.
  * @property {boolean} [secure=true] - Set the `Secure` attribute.
  * @property {'Strict' | 'Lax' | 'None'} [sameSite='Lax'] - SameSite policy.
  * @property {string} [path='/'] - Cookie path.
