@@ -945,6 +945,30 @@ describe('redis presence', () => {
 			expect(await presence.count('room')).toBe(1); // observer not added
 		});
 
+		it('neither joins nor observes on an authorizationOnly check', async () => {
+			const ws = mockWs({ id: '1' });
+			const check = (topic) => presence.hooks.subscribe(ws, topic, { platform, authorizationOnly: true });
+			expect(await check('room')).toBeUndefined();
+			expect(await check('__presence:room')).toBeUndefined();
+			platform.checkSubscribe = async () => 'PRIVATE';
+			expect(await check('__presence:room')).toBe('PRIVATE');
+			expect(ws.isSubscribed('__presence:room')).toBe(false);
+			expect(statesOf(platform)).toHaveLength(0);
+			expect(await presence.count('room')).toBe(0);
+		});
+
+		it.each(['__presence:room', 'room'])('cancels a pending snapshot when %s is unsubscribed', async (topic) => {
+			const observer = mockWs({ id: 'observer' });
+			const grant = Promise.withResolvers();
+			platform.checkSubscribe = () => grant.promise;
+			const pending = presence.hooks.subscribe(observer, '__presence:room', { platform });
+			await presence.hooks.unsubscribe(observer, topic, { platform });
+			grant.resolve(null);
+			expect(await pending).toBe('FORBIDDEN');
+			expect(observer.isSubscribed('__presence:room')).toBe(false);
+			expect(statesOf(platform)).toHaveLength(0);
+		});
+
 		it('returns RATE_LIMITED and rolls back a refused observer at the subscription cap', async () => {
 			const observer = mockWs({ id: 'observer' });
 			const subscriptions = observer.getUserData()[WS_SUBSCRIPTIONS];
@@ -1437,10 +1461,11 @@ describe('redis presence', () => {
 			// observer's roster freezes with the departed user still shown.
 			const dual = mockWs({ id: 'dual' });
 			await presence.join(dual, 'board', platform);
-			await presence.sync(dual, 'board', platform);
+			platform.reset();
+			presence.hooks.message(dual, { data: { type: 'presence-snapshot', topic: 'board' }, platform });
+			await vi.waitFor(() => expect(statesOf(platform)).toHaveLength(1));
 			expect(dual.isSubscribed('__presence:board')).toBe(true);
 
-			// Participant leaves (the real-topic unsubscribe path).
 			await presence.leave(dual, platform, 'board');
 
 			// Observer role intact -> still subscribed -> still receives diffs.

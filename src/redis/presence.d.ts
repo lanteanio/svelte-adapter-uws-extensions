@@ -258,7 +258,9 @@ export interface RedisPresenceTracker {
 	join(ws: WebSocket<any>, topic: string, platform: Platform): Promise<void>;
 
 	/**
-	 * Remove a connection from a specific topic, or all topics if omitted.
+	 * Leave the participant role for one topic, or stop observing if the
+	 * connection only watches it. Omit the topic to release both roles and
+	 * cancel all pending snapshots on the connection.
 	 * Always immediate: the `grace` window applies through `hooks.close`,
 	 * which reads the close context.
 	 */
@@ -268,7 +270,7 @@ export interface RedisPresenceTracker {
 	releaseHeld(topic: string, key: string): boolean;
 
 	/**
-	 * Send the current presence list without joining.
+	 * Send the current presence list and observe changes without joining.
 	 *
 	 * Sends nothing when `platform.checkSubscribe` refuses the topic, and
 	 * nothing when the platform provides no `checkSubscribe` at all (this
@@ -380,8 +382,9 @@ export interface RedisPresenceTracker {
 	/**
 	 * Ready-made WebSocket hooks for zero-config presence.
 	 *
-	 * `subscribe` handles both regular topics (calls `join`) and `__presence:*`
-	 * topics (calls `sync` so the client gets the current list immediately).
+	 * `subscribe` joins regular topics and observes `__presence:*` topics.
+	 * An `authorizationOnly` check does neither, but a tap check still
+	 * enforces the underlying room grant.
 	 * `message` serves the client's `presence-snapshot` and `presence-update`
 	 * frames; a `presence-update` frame writes only the names
 	 * `clientUpdateFields` lists. `unsubscribe` removes presence from a single topic when the
@@ -411,7 +414,7 @@ export interface RedisPresenceTracker {
 	 * ```
 	 */
 	hooks: {
-		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<string | undefined>;
+		subscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform; authorizationOnly?: boolean }): Promise<string | undefined>;
 		message(ws: WebSocket<any>, ctx: { data: any; msg?: any; platform: Platform }): true | undefined;
 		unsubscribe(ws: WebSocket<any>, topic: string, ctx: { platform: Platform }): Promise<void>;
 		/**

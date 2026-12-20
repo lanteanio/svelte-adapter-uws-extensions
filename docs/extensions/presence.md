@@ -152,13 +152,7 @@ export const presence = createPresence(redis, {
 // src/hooks.ws.js
 import { presence } from '#lib/server/presence.js';
 
-export async function subscribe(ws, topic, { platform }) {
-  await presence.join(ws, topic, platform);
-}
-
-export async function close(ws, context) {
-  await presence.hooks.close(ws, context);
-}
+export const { subscribe, message, unsubscribe, close } = presence.hooks;
 ```
 
 ### Options
@@ -184,8 +178,8 @@ export async function close(ws, context) {
 | Method | Description |
 |---|---|
 | `join(ws, topic, platform)` | Add connection to presence. Rejects with `TypeError`, before retaining state, for a topic containing double quotes, backslashes or control characters. |
-| `leave(ws, platform, topic?)` | Remove from a specific topic, or all topics if omitted |
-| `sync(ws, topic, platform)` | Send list without joining. Ignores an invalid topic name before authorization or reads. |
+| `leave(ws, platform, topic?)` | Leave one room as a participant, or stop observing it if the connection only watches. Omit the topic to release both roles in every room. |
+| `sync(ws, topic, platform)` | Send the roster and observe changes without joining. Ignores an invalid topic name before authorization or reads. |
 | `update(ws, topic, fields, platform)` | Set dynamic fields on the present user as a field-level delta. See [Field-level updates](#field-level-updates). |
 | `list(topic)` | Get current users |
 | `count(topic)` | Count unique users |
@@ -195,6 +189,32 @@ export async function close(ws, context) {
 | `clear()` | Deletes every instance's presence entries under this client's `keyPrefix`. Members connected to this instance leave its roster and must rejoin. Other instances keep theirs and write the rows again on their next heartbeat. Use `destroy()` for [per-instance shutdown](../operations/shutdown.md). |
 | `destroy()` | Stop heartbeat and subscriber |
 | `hooks` | `{ subscribe, message, unsubscribe, close }` - ready-made WebSocket hooks. Destructure for one-line `hooks.ws.js` setup. |
+
+### Participants and observers
+
+A participant appears in the roster. An observer receives the roster and
+subsequent changes on `__presence:<topic>`: a connection becomes one through
+`sync()`, a tap subscribe or the `presence-snapshot` frame of the client
+store. A connection can hold both roles. The hooks check the room grant before
+sending a snapshot. A call to
+`platform.checkSubscribe(ws, topic, { requireGrant: true })` checks access
+without joining, opening a tap or sending a roster. Pass the full hook
+context through custom wrappers so they preserve `authorizationOnly`.
+
+- `leave(ws, platform, topic)` ends the participant role. A connection that
+  also observes keeps receiving the roster.
+- Unsubscribing or revoking the room ends both roles on that connection.
+- Unsubscribing `__presence:<topic>` stops the roster on that connection. A
+  participant stays listed, and its next `presence-snapshot` opens the tap
+  again.
+- Closing the connection and `clear()` end every role.
+
+Ending the observer role also cancels its pending snapshots, even while the
+grant check or the roster read is outstanding, and so does `destroy()`. A
+cancelled request sends no `state` frame and opens no tap. This also works in
+an app that does not export the `unsubscribe` hook or runs it late. Export
+the hook all the same: only it removes a participant who leaves the room from
+the roster and closes the room's Redis channel when nothing else needs it.
 
 **Erasure.** `purgeUser` deletes a member's rows and publishes the leave in one
 atomic step per topic. It also leaves a receipt in Redis for the roster
@@ -441,5 +461,5 @@ export async function subscribe(ws, topic, ctx) {
   return presence.hooks.subscribe(ws, topic, ctx);
 }
 
-export const { close } = presence.hooks;
+export const { message, unsubscribe, close } = presence.hooks;
 ```

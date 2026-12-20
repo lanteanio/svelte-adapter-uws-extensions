@@ -74,9 +74,10 @@ import { MAX_PRESENCE_WS, MAX_PRESENCE_TOPICS, MAX_PRESENCE_SYNC_OBSERVERS, MAX_
 import { WsClosedError, operationError } from '../shared/errors.js';
 import { isFramableTopic, MAX_WIRE_TOPIC_UNITS } from '../shared/frame-topic.js';
 import { holdsOnClose } from '../shared/close-codes.js';
-import { addWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
+import { addWsSubscription, hasWsSubscription, removeWsSubscription, WS_SUBSCRIPTIONS, OBSERVER_LANE, markSideEffectHooks } from '../shared/ws-subscriptions.js';
 import { adapterModule } from '../shared/adapter.js';
 const { createPresenceWireCodec } = await adapterModule('plugins/presence', () => import('svelte-adapter-uws/plugins/presence'));
+const { pendingSubscribe, releaseSubscription } = await adapterModule('subscriptions', () => import('svelte-adapter-uws/subscriptions'));
 import { JOIN_SCRIPT, FINALIZE_JOIN_SCRIPT, ROLLBACK_JOIN_SCRIPT, RESTORE_IDENTITY_SCRIPT, LEAVE_SCRIPT, UPDATE_SCRIPT, COUNT_SCRIPT, ERASE_MEMBER_SCRIPT, CONFIRM_MEMBER_SCRIPT, CHECK_ERASED_HOLD_SCRIPT, INTERNAL_EVENTS } from './presence/lua.js';
 import { HOLD_MEMBERSHIP_SCRIPT, RESUME_MEMBERSHIP_SCRIPT, EXPIRE_MEMBERSHIP_SCRIPT } from './presence/lease.js';
 import { makeKeys } from './presence/keys.js';
@@ -1000,6 +1001,50 @@ export function createPresence(client, options = {}) {
 	const pendingObservers = new Map();
 	let observerMemberships = 0;
 	let pendingSyncs = 0;
+	let clearing = 0;
+
+	// Register before checking the grant. Several requests can share a Redis
+	// read, but each belongs to one socket and can be cancelled independently.
+	const syncing = new Map();
+
+	function finishSync(ws, request) {
+		const requests = syncing.get(ws);
+		if (!requests?.delete(request)) return;
+		if (!requests.size) syncing.delete(ws);
+		pendingSyncs--;
+		if (!request.admission) return;
+		const { topic } = request;
+		const left = pendingObservers.get(topic) - 1;
+		if (left) pendingObservers.set(topic, left);
+		else pendingObservers.delete(topic);
+		if (!destroyed && !channelHeld(topic)) return unsubscribeFromTopic(topic);
+	}
+
+	function cancelSync(ws, request) {
+		if (!syncing.get(ws)?.has(request)) return;
+		request.ended = true;
+		if (request.read) {
+			endRoster(request.topic, request);
+			// A new admission needs a fresh read. Other readers keep their promise.
+			const key = topicHashKey(request.topic);
+			if (hgetallInflight.get(key)?.read === request.read) hgetallInflight.delete(key);
+		}
+		const released = finishSync(ws, request);
+		request.admission?.();
+		return released;
+	}
+
+	function cancelSyncs(ws, topic) {
+		const requests = syncing.get(ws);
+		if (!requests) return;
+		let releases;
+		for (const request of requests) {
+			if (topic !== undefined && request.topic !== topic) continue;
+			const released = cancelSync(ws, request);
+			if (released) (releases ??= []).push(released);
+		}
+		if (releases) return Promise.all(releases);
+	}
 
 	/** Whether anything on this instance still needs the topic's event channel. */
 	function channelHeld(topic) {
@@ -1120,7 +1165,7 @@ export function createPresence(client, options = {}) {
 				spHeld.delete(ws);
 			}
 			indexRemove(topic, key, ws);
-			if (!syncObservers.get(ws)?.has(topic)) removeWsSubscription(ws, '__presence:' + topic);
+			releaseParticipantTap(ws, topic);
 		}
 		if (replaced) return true;
 		const counts = localCounts.get(topic);
@@ -1384,9 +1429,7 @@ export function createPresence(client, options = {}) {
 			connTopics.delete(topic);
 			if (connTopics.size === 0) wsTopics.delete(ws);
 			indexRemove(topic, key, ws);
-			if (!syncObservers.get(ws)?.has(topic)) {
-				removeWsSubscription(ws, '__presence:' + topic);
-			}
+			releaseParticipantTap(ws, topic);
 			const counts = localCounts.get(topic);
 			const remaining = (counts?.get(key) || 0) - 1;
 			if (remaining > 0) counts.set(key, remaining);
@@ -1490,6 +1533,34 @@ export function createPresence(client, options = {}) {
 		} catch { /* leave remains local if Redis is unavailable */ }
 	}
 
+	/**
+	 * Drop the wire subscription only if this socket is not ALSO a
+	 * sync-observer of the topic. A participant leaving must not evict a
+	 * co-resident observer role (whose roster would then freeze); the observer
+	 * is released on its own __presence: unsubscribe path or on socket close.
+	 * Released, not revoked: a pending snapshot can still open the tap.
+	 */
+	function releaseParticipantTap(ws, topic) {
+		if (!syncObservers.get(ws)?.has(topic)) releaseSubscription(ws, '__presence:' + topic);
+	}
+
+	function removeObserver(ws, topic) {
+		const topics = syncObservers.get(ws);
+		if (!topics?.delete(topic)) return;
+		if (!topics.size) syncObservers.delete(ws);
+		if (!wsTopics.get(ws)?.has(topic)) removeWsSubscription(ws, '__presence:' + topic);
+		observerMemberships--;
+		const left = syncCounts.get(topic) - 1;
+		if (left) syncCounts.set(topic, left);
+		else syncCounts.delete(topic);
+		if (!destroyed && !channelHeld(topic)) return unsubscribeFromTopic(topic);
+	}
+
+	/** End the socket's observer role, including one still being admitted. */
+	async function stopObserving(ws, topic) {
+		await Promise.all([cancelSyncs(ws, topic), removeObserver(ws, topic)]);
+	}
+
 	async function leaveTopic(ws, platform, topic, admitted = null) {
 		const connTopics = wsTopics.get(ws);
 		// Peel one role at a time: a participant leave removes ONLY the participant
@@ -1502,15 +1573,9 @@ export function createPresence(client, options = {}) {
 			if (connTopics.size === 0) wsTopics.delete(ws);
 			indexRemove(topic, key, ws);
 
-			// Release the wire subscription only if this socket is not ALSO a
-			// sync-observer of the topic. A participant leaving must not evict a
-			// co-resident observer role (whose roster would then freeze); the
-			// observer is released on its own __presence: unsubscribe path or on
-			// socket close. The Redis topic-level subscription is separately
-			// refcounted below via syncCounts.
-			if (!syncObservers.get(ws)?.has(topic)) {
-				removeWsSubscription(ws, '__presence:' + topic);
-			}
+			// The Redis topic-level subscription is separately refcounted below
+			// via syncCounts.
+			releaseParticipantTap(ws, topic);
 
 			const counts = localCounts.get(topic);
 			if (counts) {
@@ -1581,32 +1646,7 @@ export function createPresence(client, options = {}) {
 			}
 		}
 
-		// Observer-only leave: the socket holds no participant role on this topic,
-		// so remove its sync-observer role and release the wire (no participant
-		// remains to keep it). Guarded by !wasParticipant so a participant leave
-		// does NOT fall through and tear down a co-resident observer - the reported
-		// roster-freeze bug. This per-topic observer teardown is what the public
-		// leave(ws, topic) and the __presence: unsubscribe hook rely on.
-		if (!wasParticipant) {
-			const syncTopics = syncObservers.get(ws);
-			if (syncTopics && syncTopics.has(topic)) {
-				syncTopics.delete(topic);
-				if (syncTopics.size === 0) syncObservers.delete(ws);
-
-				removeWsSubscription(ws, '__presence:' + topic);
-
-				observerMemberships--;
-				const count = (syncCounts.get(topic) || 1) - 1;
-				if (count <= 0) {
-					syncCounts.delete(topic);
-					if (!channelHeld(topic)) {
-						await unsubscribeFromTopic(topic);
-					}
-				} else {
-					syncCounts.set(topic, count);
-				}
-			}
-		}
+		if (!wasParticipant) await stopObserving(ws, topic);
 	}
 
 	/**
@@ -1624,6 +1664,7 @@ export function createPresence(client, options = {}) {
 		// Step 1: synchronous cleanup of all local state before any async
 		// work. Prevents the heartbeat from refreshing dead entries and
 		// lets concurrent join() calls detect the closed ws via wsTopics.
+		const cancelled = cancelSyncs(ws);
 		const connTopics = wsTopics.get(ws);
 		wsTopics.delete(ws);
 		if (connTopics) {
@@ -1764,7 +1805,7 @@ export function createPresence(client, options = {}) {
 			for (const record of activeHolds) record.holdDone = holdDone;
 		}
 
-		const unsubPromises = [];
+		const unsubPromises = cancelled ? [cancelled] : [];
 		for (const { needsUnsub, topic } of pendingLeaves) {
 			if (needsUnsub) {
 				unsubPromises.push(unsubscribeFromTopic(topic));
@@ -1881,115 +1922,113 @@ export function createPresence(client, options = {}) {
 		return state;
 	}
 
+	// Check the real topic even for a request addressed to the tap. A
+	// grant-only check runs this policy without opening either role.
+	async function checkObserver(ws, topic, platform) {
+		if (typeof platform?.checkSubscribe !== 'function') return 'FORBIDDEN';
+		let denial;
+		try { denial = await platform.checkSubscribe(ws, topic, OBSERVER_LANE); } catch { return 'FORBIDDEN'; }
+		if (denial === false) return 'FORBIDDEN';
+		if (denial) return denial;
+	}
+
 	/**
-	 * Emit the current roster for `topic` to one socket. Resolves the denial
-	 * reason when the platform refuses the topic: `hooks.subscribe` returns it
-	 * so a `__presence:` subscribe that reached the hook is refused rather than
-	 * landing with only the roster withheld. The public `sync` resolves void.
+	 * Run the grant check in the adapter's pending lane for the room. If the
+	 * room is revoked during the check, the lane also takes back a membership
+	 * that the application's subscribe hook granted in the meantime.
+	 */
+	async function authorizeObserver(ws, topic, platform) {
+		let denial = 'FORBIDDEN';
+		await pendingSubscribe(ws, topic, async () => {
+			denial = await checkObserver(ws, topic, platform);
+			// The check can allow a room this socket has not subscribed to.
+			// That opens the tap and never grants the room itself.
+			return !denial && hasWsSubscription(ws, topic);
+		});
+		return denial;
+	}
+
+	/**
+	 * Losing the room or the tap ends the request, even when the application
+	 * exports no unsubscribe hook or runs it late: the adapter cancels the
+	 * tap's pending lane in either case.
+	 *
+	 * A tap subscribe needs a denial on cancellation. Otherwise the adapter
+	 * can install the tap itself after the hook returns. Public sync resolves void.
 	 * @returns {Promise<string | undefined>}
 	 */
 	async function syncRoster(ws, topic, platform) {
-		// Presence tracks no `__` topic (join and update skip them), so
-		// there is no roster to send and no event channel to open for one.
-		// Before the breaker guard, which would otherwise spend a probe.
-		if (typeof topic !== 'string' || topic.startsWith('__')) return;
-		if (!isFramableTopic(topic)) return;
-		startHeartbeat();
-		// Authorize against the REAL topic before granting tap-channel
-		// membership (mirrors in-memory presence sync + the cursor snapshot):
-		// the presence-snapshot message is otherwise an un-authorized path to
-		// join __presence:{topic} and read its roster, around the wire-level
-		// `__`-subscribe block. Gate it on the same check a wire-subscribe to
-		// `topic` would run, before even opening the cross-instance Redis
-		// subscription. Fail CLOSED when the platform cannot authorize
-		// entirely: the adapter peer floor has provided checkSubscribe for
-		// many releases, so an absent check means a custom platform.
-		// Degrade availability, never authorization.
-		if (!platform || typeof platform.checkSubscribe !== 'function') return 'FORBIDDEN';
-		{
-			let denial;
-			// OBSERVER lane: this asks "may this connection SEE the roster
-			// it is requesting?", not "may it be granted the topic".
-			// Without the flag, a pure-grant deployment - wire-subscribe
-			// authorization armed and no app subscribe hook - has no hook
-			// for the gate to consult, so `checkSubscribe` allows every
-			// topic name and this lane hands any connected socket any
-			// room's roster. The peer floor implements the flag and its own
-			// bundled presence sync asks the same question, so this gate is
-			// load-bearing across the supported adapter range.
-			try { denial = await platform.checkSubscribe(ws, topic, OBSERVER_LANE); } catch { return 'FORBIDDEN'; }
-			// `false` is a denial in the adapter's subscribe-hook
-			// vocabulary; reading it as allow would invert the check on
-			// the custom platforms this branch exists for.
-			if (denial === false) return 'FORBIDDEN';
-			if (denial) return denial;
-		}
+		if (typeof topic !== 'string' || topic.startsWith('__') || !isFramableTopic(topic)) return;
+		if (destroyed || clearing) return 'FORBIDDEN';
+		// Slow grant checks count against the same limit as pending reads.
 		if (observerMemberships + pendingSyncs >= MAX_PRESENCE_SYNC_OBSERVERS) return 'RATE_LIMITED';
+		startHeartbeat();
+		let denial = 'FORBIDDEN';
+		await pendingSubscribe(ws, '__presence:' + topic, async lane => {
+			const request = {
+				topic, ended: false, admission: null, read: null,
+				get cancelled() { return this.ended || lane.cancelled(); }
+			};
+			let requests = syncing.get(ws);
+			if (!requests) syncing.set(ws, requests = new Set());
+			requests.add(request);
+			pendingSyncs++;
+			try {
+				denial = await openTap(ws, topic, platform, request);
+			} finally {
+				const released = request.cancelled ? cancelSync(ws, request) : finishSync(ws, request);
+				if (released) await released;
+			}
+			return !denial;
+		});
+		return denial;
+	}
+
+	/** @returns {Promise<string | undefined>} the refusal, or nothing once the roster is sent */
+	async function openTap(ws, topic, platform, request) {
+		const denial = await authorizeObserver(ws, topic, platform);
+		if (denial) return denial;
+		if (request.cancelled) return 'FORBIDDEN';
 		const admission = guardBreaker(b);
-		pendingSyncs++;
+		if (request.cancelled) { admission(); return 'FORBIDDEN'; }
+		request.admission = admission;
 		pendingObservers.set(topic, (pendingObservers.get(topic) || 0) + 1);
-		let pending = true;
-		const settlePending = () => {
-			if (!pending) return;
-			pending = false;
-			pendingSyncs--;
-			const left = (pendingObservers.get(topic) || 1) - 1;
-			if (left > 0) pendingObservers.set(topic, left);
-			else pendingObservers.delete(topic);
-		};
 		let state;
-		const reader = {};
 		try {
-			await subscribeToTopic(topic, platform);
-			const { entries, shared } = await beginRoster(topic, reader);
-			state = rosterState(entries, shared, endRoster(topic, reader));
+			await subscribeToTopic(topic, platform, request);
+			if (request.cancelled) return 'FORBIDDEN';
+			request.read = beginRoster(topic, request);
+			const { entries, shared } = await request.read;
+			if (request.cancelled) return 'FORBIDDEN';
+			state = rosterState(entries, shared, endRoster(topic, request));
 			admittedBreaker(b, admission)?.success();
 		} catch (err) {
-			endRoster(topic, reader);
+			endRoster(topic, request);
+			if (request.cancelled) return 'FORBIDDEN';
 			admittedBreaker(b, admission)?.failure(err);
-			// Nothing else may hold the channel this sync opened.
-			settlePending();
-			if (!channelHeld(topic)) await unsubscribeFromTopic(topic);
 			throw err;
 		}
+
+		// A breaker transition can synchronously close the connection
+		// or stop the tracker when the read succeeds.
+		if (request.cancelled) return 'FORBIDDEN';
 		const presenceTopic = '__presence:' + topic;
-
-		let topics = syncObservers.get(ws);
-		if (!topics) {
-			topics = new Set();
-			syncObservers.set(ws, topics);
-		}
-		if (!topics.has(topic)) {
-			topics.add(topic);
-			observerMemberships++;
-			syncCounts.set(topic, (syncCounts.get(topic) || 0) + 1);
-		}
-		settlePending();
-
-		let denial;
+		const observing = syncObservers.get(ws)?.has(topic);
 		try {
-			if (addWsSubscription(ws, presenceTopic)) {
-				emitTo(ws, presenceTopic, 'state', state, platform);
-				return;
+			if (!addWsSubscription(ws, presenceTopic)) return 'RATE_LIMITED';
+			if (!observing) {
+				let topics = syncObservers.get(ws);
+				if (!topics) syncObservers.set(ws, topics = new Set());
+				topics.add(topic);
+				observerMemberships++;
+				syncCounts.set(topic, (syncCounts.get(topic) || 0) + 1);
 			}
-			denial = 'RATE_LIMITED';
-		} catch { /* The socket closed while joining or receiving its roster. */ }
-		const observed = syncObservers.get(ws);
-		if (observed?.has(topic)) {
-			observed.delete(topic);
-			if (observed.size === 0) syncObservers.delete(ws);
-			observerMemberships--;
-			const count = (syncCounts.get(topic) || 1) - 1;
-			if (count <= 0) {
-				syncCounts.delete(topic);
-				if (!channelHeld(topic)) {
-					await unsubscribeFromTopic(topic);
-				}
-			} else {
-				syncCounts.set(topic, count);
-			}
+			emitTo(ws, presenceTopic, 'state', state, platform);
+			if (request.cancelled) return 'FORBIDDEN';
+		} catch {
+			if (!observing) removeObserver(ws, topic);
+			return 'FORBIDDEN';
 		}
-		return denial;
 	}
 
 	async function joinTopic(ws, topic, platform, attempt = 0) {
@@ -2244,6 +2283,9 @@ export function createPresence(client, options = {}) {
 			}
 			let subscribed = false;
 			try { subscribed = addWsSubscription(ws, presenceTopic); } catch { /* subscription refused */ }
+			// An older snapshot request can still be waiting for Redis. When it is
+			// refused, the adapter takes back a tap nobody else has confirmed.
+			if (subscribed) await pendingSubscribe(ws, presenceTopic, () => true);
 			if (!subscribed) {
 				let closed = wsTopics.get(ws)?.get(topic) !== reservation;
 				try { ws.getBufferedAmount(); } catch { closed = true; }
@@ -2828,26 +2870,37 @@ export function createPresence(client, options = {}) {
 		},
 
 		async clear() {
-			restoring.clear();
-			await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
-			hgetallInflight.clear();
-			restoring.clear();
-			erasures.clear();
-			erasureCounts.clear();
-			recentMemberships.clear();
-
-			for (const [ws, connTopics] of wsTopics) {
-				for (const topic of connTopics.keys()) {
-					removeWsSubscription(ws, '__presence:' + topic);
+			clearing++;
+			try {
+				const releases = [];
+				for (const ws of syncing.keys()) {
+					const released = cancelSyncs(ws);
+					if (released) releases.push(released);
 				}
-			}
-			for (const [ws, topics] of syncObservers) {
-				for (const topic of topics) {
-					removeWsSubscription(ws, '__presence:' + topic);
-				}
-			}
+				if (releases.length) await Promise.all(releases);
+				restoring.clear();
+				await withBreaker(b, () => scanAndUnlink(redis, escapeScanLiteral(client.key('presence:')) + '*'));
+				hgetallInflight.clear();
+				restoring.clear();
+				erasures.clear();
+				erasureCounts.clear();
+				recentMemberships.clear();
 
-			await subscriberCtx.unsubscribeAllChannels();
+				for (const [ws, connTopics] of wsTopics) {
+					for (const topic of connTopics.keys()) {
+						removeWsSubscription(ws, '__presence:' + topic);
+					}
+				}
+				for (const [ws, topics] of syncObservers) {
+					for (const topic of topics) {
+						removeWsSubscription(ws, '__presence:' + topic);
+					}
+				}
+
+				await subscriberCtx.unsubscribeAllChannels();
+			} finally {
+				clearing--;
+			}
 
 			wsTopics.clear();
 			localCounts.clear();
@@ -2868,6 +2921,7 @@ export function createPresence(client, options = {}) {
 			stopOnlineMetric?.();
 			refreshTopics.stop();
 			destroyed = true;
+			for (const ws of syncing.keys()) cancelSyncs(ws);
 			hgetallInflight.clear();
 			restoring.clear();
 			erasures.clear();
@@ -2896,19 +2950,20 @@ export function createPresence(client, options = {}) {
 		// over the topic decision and disarm the server-grant gate. It still
 		// refuses a `__presence:` subscribe it cannot authorize.
 		hooks: markSideEffectHooks({
-			async subscribe(ws, topic, { platform }) {
+			async subscribe(ws, topic, { platform, authorizationOnly }) {
 				if (topic.startsWith('__presence:')) {
 					const realTopic = topic.slice('__presence:'.length);
 					// A name presence never tracks has no roster to observe;
 					// refuse it before authorizing rather than landing the tap.
 					if (realTopic.length === 0 || realTopic.startsWith('__') || !isFramableTopic(realTopic)) return 'INVALID_TOPIC';
+					if (authorizationOnly) return checkObserver(ws, realTopic, platform);
 					// Return the denial: the adapter treats anything that is
 					// not `false` or a string as ALLOW, so swallowing it would
 					// withhold the roster while still subscribing the socket
 					// to the tap channel and feeding it every later diff.
 					return await syncRoster(ws, realTopic, platform);
 				}
-				await tracker.join(ws, topic, platform);
+				if (!authorizationOnly) await tracker.join(ws, topic, platform);
 			},
 			message(ws, { data, msg, platform }) {
 				let env = msg && typeof msg === 'object' ? msg : null;
@@ -2916,21 +2971,8 @@ export function createPresence(client, options = {}) {
 				if (!env) {
 					try { env = JSON.parse(new TextDecoder().decode(data)); } catch { return; }
 				}
-				// Client-initiated reconnect-snapshot. The presence plugin
-				// client sends `{type:'presence-snapshot', topic}` on every
-				// status==='open' (initial connect + reconnect). Re-emits
-				// `state` to the requesting ws via `tracker.sync`,
-				// which is the same path that fires on a fresh subscribe.
-				// Symmetric to cursor's `cursor-snapshot` text frame.
-				//
-				// Without this, board-scoped presence stayed stale across
-				// reconnects: a tab that had joined via an RPC saw no
-				// diff during the disconnect window, and on
-				// reconnect its in-memory map was whatever it last knew.
-				// Global presence accidentally self-healed because most
-				// apps call `presence.join('global')` from the `open` hook
-				// which fires on every reconnect; per-board presence does
-				// not have an equivalent auto-rejoin.
+				// The client store asks for the roster on every open, because a
+				// tab that joined through an RPC saw no diff while it was away.
 				if (env && env.type === 'presence-snapshot' && typeof env.topic === 'string') {
 					if (allowSnapshot(ws, env.topic)) {
 						tracker.sync(ws, env.topic, platform).catch(() => { /* surfaced via breaker */ });
@@ -2948,35 +2990,16 @@ export function createPresence(client, options = {}) {
 			},
 			async unsubscribe(ws, topic, { platform }) {
 				if (topic.startsWith('__presence:')) {
-					const realTopic = topic.slice('__presence:'.length);
-					const syncTopics = syncObservers.get(ws);
-					if (syncTopics && syncTopics.has(realTopic)) {
-						syncTopics.delete(realTopic);
-						if (syncTopics.size === 0) syncObservers.delete(ws);
-
-						// Release the wire subscription only if this socket is not
-						// also a participant of the topic (symmetric to leaveTopic's
-						// participant guard), so an observer leaving does not evict a
-						// co-resident participant role.
-						if (!wsTopics.get(ws)?.has(realTopic)) {
-							removeWsSubscription(ws, topic);
-						}
-
-						observerMemberships--;
-						const count = (syncCounts.get(realTopic) || 1) - 1;
-						if (count <= 0) {
-							syncCounts.delete(realTopic);
-							if (!channelHeld(realTopic)) {
-								await unsubscribeFromTopic(realTopic);
-							}
-						} else {
-							syncCounts.set(realTopic, count);
-						}
-					}
+					await stopObserving(ws, topic.slice('__presence:'.length));
 					return;
 				}
 				if (topic.startsWith('__')) return;
+				// The adapter released the `__presence:` tap together with the
+				// room. The observer role ends with it, or a snapshot still in
+				// flight would install the tap again.
+				const observing = hasWsSubscription(ws, '__presence:' + topic) ? undefined : stopObserving(ws, topic);
 				await tracker.leave(ws, platform, topic);
+				await observing;
 			},
 			async close(ws, context) {
 				await leaveAll(ws, context.platform, holdsOnClose(context));

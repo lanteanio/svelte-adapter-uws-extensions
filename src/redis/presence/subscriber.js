@@ -922,16 +922,18 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 	 * new one, so the set always matches what Redis holds.
 	 * @param {string} topic
 	 * @param {any} platform
+	 * @param {{ cancelled: boolean }} [request] - A cancelled observer must
+	 * not retry a SUBSCRIBE overtaken by its own UNSUBSCRIBE.
 	 */
-	async function subscribeToTopic(topic, platform) {
+	async function subscribeToTopic(topic, platform, request) {
 		if (idleTimer) {
 			clearTimer(idleTimer);
 			idleTimer = null;
 		}
 		const ch = eventChannel(topic);
-		for (;;) {
+		while (!request?.cancelled) {
 			await ensureSubscriber(platform);
-			if (!subscriber || subscribedChannels.has(ch)) return;
+			if (request?.cancelled || !subscriber || subscribedChannels.has(ch)) return;
 			let attempt = subscribing.get(ch);
 			if (!attempt) {
 				const sub = subscriber;
@@ -957,7 +959,11 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 		const attempt = subscribing.get(ch);
 		if (subscribedChannels.has(ch) || attempt) {
 			subscribedChannels.delete(ch);
-			if (attempt) attempt.overtaken = true;
+			if (attempt) {
+				attempt.overtaken = true;
+				// A new subscriber needs its own command after this unsubscribe.
+				subscribing.delete(ch);
+			}
 			await subscriber.unsubscribe(ch).catch(() => {});
 		}
 		// Don't idle-shutdown when keyspace notifications are on - the
@@ -986,6 +992,7 @@ export function createSubscriber({ client, instanceId, maxEnvelopeBytes, keyspac
 				attempt.overtaken = true;
 				channels.add(ch);
 			}
+			subscribing.clear();
 			subscribedChannels.clear();
 			const batch = [];
 			for (const ch of channels) {
