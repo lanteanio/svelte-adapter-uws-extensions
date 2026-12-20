@@ -17,6 +17,8 @@ Each sweep keeps a turn for each blocked pool. If one thread becomes free
 and its query finds no work, the other pools keep their turns. Inline work
 and all of these retries share the sweep's original batch limit. Workers
 with spare threads can still run while the other sweep queries PostgreSQL.
+If the other sweep spent its last slot on inline work, dispatch can use an
+idle thread on its next turn without waiting for another recovery tick.
 Reservations span retries and are released on success, failure and SQL errors.
 
 A foreground job waiting for a thread for 30 seconds rejects with `TimeoutError`.

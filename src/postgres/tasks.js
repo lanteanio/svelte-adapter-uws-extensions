@@ -1040,12 +1040,11 @@ export function createTaskRunner(client, options = {}) {
 	// empty. Keep one missed turn per sweep, for the blocked workers only.
 	// Inline handlers and spare threads continue to run independently.
 	const waiting = new Map();
-	function resumeWorkers(sweep, ownTurn = false) {
+	function resumeWorkers(sweep) {
 		const turn = waiting.get(sweep);
 		if (!turn) return;
 		const ready = new Set();
 		for (const name of turn.names) {
-			if (ownTurn && turn.yielded.has(name)) continue;
 			if (handlers.get(name).pool.threadCapacity(maxPayloadBytes)) ready.add(name);
 		}
 		if (!ready.size) return;
@@ -1106,7 +1105,6 @@ export function createTaskRunner(client, options = {}) {
 			reg.nextClaim = null;
 			if (next && next !== method) {
 				missed.names.add(name);
-				missed.yielded.add(name);
 				continue;
 			}
 			names.push(name);
@@ -1155,11 +1153,8 @@ export function createTaskRunner(client, options = {}) {
 						await sql.ensureTable();
 						// Keep one budget across all releases. Only consume the turns
 						// of pools we can actually query on this pass.
-						const missed = retry ?? { tick, names: new Set(), yielded: new Set(), remaining: limit };
-						if (ready) for (const name of ready) {
-							missed.names.delete(name);
-							missed.yielded.delete(name);
-						}
+						const missed = retry ?? { tick, names: new Set(), remaining: limit };
+						if (ready) for (const name of ready) missed.names.delete(name);
 						await claimWithCapacity(method, missed.remaining, admission, ready, missed);
 						if (!destroyed && missed.names.size && missed.remaining > 0) waiting.set(sweep, missed);
 					} catch (error) {
@@ -1169,9 +1164,9 @@ export function createTaskRunner(client, options = {}) {
 						running = false;
 						settleWork(sweep);
 						resumeWorkers(sweep === 'dispatch' ? 'recovery' : 'dispatch');
-						// Let the preferred timer run first. Its own finally returns any
-						// thread it didn't need, even if it filled its batch inline.
-						resumeWorkers(sweep, true);
+						// The other sweep gets first choice, but it may have spent its
+						// budget inline. Use any idle threads with our remaining budget.
+						resumeWorkers(sweep);
 					}
 				});
 			} catch (error) {

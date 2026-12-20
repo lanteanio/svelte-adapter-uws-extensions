@@ -32,6 +32,21 @@ it('dispatches a waiting worker when overlapping recovery finds no rows', async 
 	});
 });
 
+it('uses the idle thread on the next dispatch after recovery used its last slot inline', async () => {
+	await withWorker({ recoveryInterval: 2000, recoveryBatchSize: 1 }, async (runner, ticks, client, table) => {
+		runner.register('inline', async () => 'done');
+		const local = await runner.enqueue('inline');
+		await client.query(`UPDATE ${table} SET status = 'running', attempts = 1,
+			fence_expires_at = 'epoch' WHERE svti_tasks_id = $1`, [local]);
+		await Promise.all([ticks.get(1000)(), ticks.get(2000)()]);
+		const poll = { pollInterval: 20, timeout: 2000 };
+		expect(await runner.await(local, poll)).toBe('done');
+		const pending = await runner.enqueue('work', { input: { value: 'ready' } });
+		await ticks.get(1000)();
+		expect(await runner.await(pending, poll)).toEqual({ count: 1, value: 'ready' });
+	});
+});
+
 it('recovers a worker on consecutive sweeps even when inline work fills dispatch', async () => {
 	await withWorker({ recoveryInterval: 2000, dispatchBatchSize: 1, recoveryBatchSize: 1 }, async (runner, ticks, client, table) => {
 		runner.register('inline', async ({ input }) => input);
