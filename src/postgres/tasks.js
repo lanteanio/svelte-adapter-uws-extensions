@@ -1406,7 +1406,7 @@ export function createTaskRunner(client, options = {}) {
 									receipt.inlineStarted = false;
 									// The combined statement changed nothing. Commit the task
 									// separately, then let cacheRun use the original protocol.
-									if (!rejectedStatement(error)) throw error;
+									if (!definiteFailure(error)) throw error;
 									return sql.commitRow(taskId, fence, encodedResult);
 								}
 								// Cache validation or admission failed before any SQL. Preserve

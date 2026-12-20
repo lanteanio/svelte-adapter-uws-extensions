@@ -499,6 +499,30 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		expect(client._getReceiptRows().size).toBe(0);
 	});
 
+	it('commits once when local capacity refuses the combined statement', async () => {
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0 });
+		const runner = createTaskRunner(client, { ...quiet, idempotency });
+		cleaners.push(() => runner.destroy(), () => idempotency.destroy());
+		await runner.ready();
+		await idempotency.ready();
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+		const query = client.query.bind(client);
+		client.query = (config, values) => {
+			if (config.text?.startsWith('WITH committed AS')) {
+				return Promise.reject(Object.assign(new Error('local capacity'), { code: 'PG_CAPACITY_EXCEEDED' }));
+			}
+			return query(config, values);
+		};
+
+		expect(await runner.run('work', { idempotencyKey: 'capacity' })).toBe(1);
+		expect(await runner.run('work', { idempotencyKey: 'capacity' })).toBe(1);
+		expect(calls).toBe(1);
+		expect([...client._getTaskRows().values()]).toHaveLength(1);
+		expect([...client._getTaskRows().values()][0].status).toBe('committed');
+	});
+
 	it.each(['separate pool', 'distinct breakers', 'zero TTL'])('keeps the separate commit protocol for %s', async boundary => {
 		const client = mockPgClient();
 		const cacheClient = boundary === 'separate pool' ? mockPgClient() : client;
