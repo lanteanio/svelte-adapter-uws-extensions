@@ -48,6 +48,44 @@ it('recovers a worker on consecutive sweeps even when inline work fills dispatch
 	});
 });
 
+it('retries recovery for each busy pool as its thread returns within one sweep', async () => {
+	const holds = new Map();
+	const fence = {
+		async acquire(id) { await holds.get(id)?.promise; return true; },
+		async heartbeat() { return true; },
+		async release() {}
+	};
+	await withWorker({ recoveryInterval: 2000, recoveryBatchSize: 1, fence }, async (runner, ticks, client, table) => {
+		runner.register('other', null, { worker: { path: new URL('../../helpers/workers/count-runs.js', import.meta.url), pool: { idleTimeout: 0 } } });
+		const poll = { pollInterval: 20, timeout: 3000 };
+		const dispatch = ticks.get(1000);
+		for (const name of ['work', 'other']) {
+			const id = await runner.enqueue(name, { input: { value: name } });
+			holds.set(id, Promise.withResolvers());
+			await dispatch();
+		}
+		const expired = await runner.enqueue('other', { input: { value: 'expired' } });
+		await client.query(`UPDATE ${table} SET status = 'running', attempts = 1,
+			fence_expires_at = 'epoch' WHERE svti_tasks_id = $1`, [expired]);
+		const [first, second] = holds.keys();
+		const query = vi.spyOn(client, 'query');
+		try {
+			await ticks.get(2000)();
+			holds.get(first).resolve();
+			expect(await runner.await(first, poll)).toEqual({ count: 1, value: 'work' });
+			await vi.waitFor(() => expect(query.mock.calls.some(([cfg]) =>
+				cfg?.text?.includes('ORDER BY fence_expires_at ASC') && cfg.values[2].includes('work'))).toBe(true));
+			holds.get(second).resolve();
+			expect(await runner.await(second, poll)).toEqual({ count: 1, value: 'other' });
+			expect(await runner.await(expired, poll)).toEqual({ count: 2, value: 'expired' });
+			expect((await runner.list()).find(row => row.id === expired)).toMatchObject({ status: 'committed', attempts: 2 });
+		} finally {
+			query.mockRestore();
+			for (const hold of holds.values()) hold.resolve();
+		}
+	});
+});
+
 it('leaves default-sized durable rows pending beyond the local queue deadline until a thread returns', async () => {
 	await withWorker({}, async (runner, ticks, client, table) => {
 		const first = await runner.enqueue('work', { input: { value: 'first', delay: 31000 } });

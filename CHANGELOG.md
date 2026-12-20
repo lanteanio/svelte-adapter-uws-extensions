@@ -64,8 +64,9 @@ links to individual options and examples.
 
 ### Fixed
 
-- PostgreSQL tasks reserve a retry receipt before running the handler. A retry after a lost commit reply or an expired cache lease recovers the committed result. Successful caching releases the receipt so cache expiry and explicit invalidation still work.
-- When PostgreSQL dispatch and recovery compete for a worker thread, the blocked sweep can use the thread as soon as it becomes available, within its remaining batch limit.
+- PostgreSQL tasks check cache ownership and reserve a receipt before starting the handler. Retries recover committed results after a lost reply. A superseded caller cannot start a second task, and cache purge or expiry during publication no longer brings back the old result.
+- PostgreSQL dispatch and recovery keep a turn for each busy worker pool within the sweep's original batch limit.
+- Repeated PostgreSQL task insert failures trip the circuit breaker even when a result cache is configured.
 - Redis and PostgreSQL idempotency stores hand the committed result to concurrent `acquire(key, 0)` calls on the same store instance instead of reporting them pending, so `live.idempotent` with `ttlSeconds: 0` no longer runs the handler twice for duplicates that reach the same worker. Such a call now waits for the running owner, at most `acquireTtl`, where it used to return `pending` at once; if the owner's own acquire fails, one waiter retries for the rest, and a waiter rejects with the error of the second failed acquire it waits through. Nothing is cached for later calls, and callers on other instances or workers still see `pending` and can run again after the owner releases the slot.
 - PostgreSQL idempotency records a non-string `meta.tenant` as its string form, as Redis does, so `purgeUser(tenant, user)` erases those rows and `purgeUser(null, user)` no longer does. Rows written before this change with a non-string tenant are stored without a tenant: until they expire, `purgeUser(null, user)` erases them and an erasure for the tenant does not.
 - Prometheus `Counter`, `Gauge` and `Histogram` keep one hidden class from construction, and label values without a backslash, double quote or newline skip escaping.

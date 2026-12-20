@@ -29,6 +29,7 @@
  * @module svelte-adapter-uws-extensions/redis/idempotency
  */
 
+import { taskLease } from '../shared/task-slot.js';
 import { keepClientCommandDataOutOfErrors } from '../shared/command-errors.js';
 import { escapeScanLiteral, scanAndUnlink } from '../shared/redis-scan.js';
 import { RESULT_PREFIX, ACQUIRE_SCRIPT, COMMIT_SCRIPT, ABORT_SCRIPT, OWNERSHIP_SCRIPT, ERASE_SCRIPT, LEGACY_ERASE_SCRIPT } from './_idempotency-ownership.js';
@@ -340,6 +341,13 @@ export function createIdempotencyStore(client, options = {}) {
 				mAcquired?.inc();
 				return {
 					acquired: true,
+					[taskLease]() {
+						return { current: async status => {
+							const value = await withBreaker(b, () => redis.get(k));
+							if (status === 'pending') return value === ownerToken;
+							return typeof value === 'string' && value.startsWith(RESULT_PREFIX + '[' + JSON.stringify(ownerToken) + ',');
+						} };
+					},
 					async commit(result) {
 						if (resultTtl === 0) {
 							let won;

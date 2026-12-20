@@ -28,7 +28,7 @@ function boundSanitizedText(value, maxChars) {
 }
 
 /**
- * Thrown while the cache slot is pending or the matching task is running.
+ * Thrown on lost slot ownership or while a task is running or publishing its result.
  * The caller may retry after a backoff.
  */
 export class TaskInFlightError extends Error {

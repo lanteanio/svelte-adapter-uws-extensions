@@ -357,6 +357,8 @@ export function mockPgClient(options = {}) {
 		}
 		if (isCommit || isRollback) {
 			if (txState) {
+				if (isCommit && !txState.aborted) txState.reserveRun?.();
+				txState.reserveRun = null;
 				txState.inTx = false;
 				txState.aborted = false;
 				releaseRowLocks(connId);
@@ -577,13 +579,19 @@ export function mockPgClient(options = {}) {
 			return { rows: [{ status: row.status, result: row.result }], rowCount: 1 };
 		}
 
+		if (sql.startsWith('SELECT 1 FROM') && sql.includes('WHERE svti_idempotency_key = $1 AND owner_token = $2')) {
+			const row = idemRows.get(values[0]);
+			const owns = row?.status === values[2] && row.owner_token === values[1];
+			return { rows: owns ? [{}] : [], rowCount: Number(owns) };
+		}
+
 		// Commit: UPDATE ... SET status = 'committed', result = $2::jsonb, expires_at = ...
 		//   WHERE svti_idempotency_key = $1 AND owner_token = $4.
 		// (Idempotency-specific: WHERE svti_idempotency_key = $1.  Task commits match a different branch below.)
 		// Token-guarded: a stale owner whose row a successor took over (different
 		// owner_token) matches zero rows, so the real store throws lease-lost.
 		if (
-			sql.startsWith('UPDATE') &&
+			(sql.startsWith('UPDATE') || sql.startsWith('WITH cached AS')) &&
 			sql.includes("status = 'committed'") &&
 			sql.includes('WHERE svti_idempotency_key = $1')
 		) {
@@ -596,6 +604,17 @@ export function mockPgClient(options = {}) {
 				row.status = 'committed';
 				row.result = result;
 				row.expires_at = idemNow() + ttlSec * 1000;
+				if (sql.startsWith('WITH cached AS')) {
+					const receipt = receiptRows.get(values[4]);
+					if (receipt?.id === values[5]) {
+						if (sql.includes('DELETE FROM')) {
+							receiptRows.delete(values[4]);
+							return { rows: [{ removed: true }], rowCount: 1 };
+						}
+						receipt.created_at = -1;
+						receipt.dedup_expires_at = 0;
+					}
+				}
 				return { rows: [], rowCount: 1 };
 			}
 			return { rows: [], rowCount: 0 };
@@ -662,6 +681,11 @@ export function mockPgClient(options = {}) {
 
 		// ----- Task runner dispatch (markers: `fence_expires_at`, `svti_tasks_id`)
 
+		if (sql.startsWith('SELECT 1 FROM') && sql.includes('WHERE scope = $1 AND svti_tasks_id = $2 FOR UPDATE')) {
+			const owns = receiptRows.get(values[0])?.id === values[1];
+			if (owns && txState?.inTx) lockRow('receipt', values[0], connId);
+			return { rows: owns ? [{}] : [], rowCount: Number(owns) };
+		}
 		if (sql.startsWith('DELETE FROM') && sql.includes('WHERE scope = $1 AND svti_tasks_id = $2')) {
 			const [scope, id, failedOnly] = values;
 			const remove = receiptRows.get(scope)?.id === id && (!failedOnly || taskRows.get(id)?.status === 'failed');
@@ -689,19 +713,26 @@ export function mockPgClient(options = {}) {
 			// The identity stamp follows user_id, or the trace columns when present.
 			const traced = sql.includes('traceparent');
 			const reserving = sql.startsWith('WITH prior_run AS');
+			let receipt;
 			if (reserving) {
 				const ttl = Number(values.at(-1)), scope = values.at(-2);
+				if (sql.includes('AND owner_token =')) {
+					const owner = idemRows.get(values.at(-4));
+					if (owner?.status !== 'pending' || owner.owner_token !== values.at(-3)) return { rows: [], rowCount: 0 };
+				}
+				if (isRowLockedByOther('receipt', scope, connId)) return { rows: [], rowCount: 0 };
+				if (txState?.inTx) lockRow('receipt', scope, connId);
 				const row = liveRun(receiptRows.get(scope), ts);
 				if (row && row.user_id === values[7] && row.identity_version === values[traced ? 10 : 8] &&
 					row.tenant_id === values[traced ? 11 : 9]) {
 					return { rows: [{ id: row.id, status: row.status, result: row.result }], rowCount: 1 };
 				}
-				receiptRows.set(scope, {
+				receipt = {
 					id: values[0], input: 'null', identity_version: values[traced ? 10 : 8], tenant_id: values[traced ? 11 : 9],
 					user_id: values[7], created_at: ts, dedup_expires_at: ts + ttl * 1000
-				});
+				};
 			}
-			taskRows.set(values[0], {
+			const task = {
 				id: values[0],
 				name: values[1],
 				input: typeof values[2] === 'string' ? JSON.parse(values[2]) : values[2],
@@ -722,7 +753,15 @@ export function mockPgClient(options = {}) {
 				created_at: ts,
 				updated_at: ts,
 				_ins: taskInsSeq++
-			});
+			};
+			// A separate cache can reject the lease after the INSERT, before
+			// either row becomes visible to a competing runner.
+			const insert = () => {
+				if (receipt) receiptRows.set(values.at(-2), receipt);
+				taskRows.set(task.id, task);
+			};
+			if (receipt && txState?.inTx) txState.reserveRun = insert;
+			else insert();
 			return { rows: reserving ? [{ id: values[0], status: 'started', result: null }] : [], rowCount: 1 };
 		}
 

@@ -14,6 +14,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from
 import { createPgClient } from '../../../src/postgres/index.js';
 import { createTaskRunner, UnknownTaskError, TaskInFlightError } from '../../../src/postgres/tasks.js';
 import { createIdempotencyStore } from '../../../src/postgres/idempotency.js';
+import { createCircuitBreaker, CircuitBrokenError } from '../../../src/shared/breaker.js';
 import { createForgetStore } from '../../../src/shared/forget-store.js';
 import { createTaskSql } from '../../../src/postgres/_tasks-sql.js';
 
@@ -372,6 +373,12 @@ describe('postgres tasks core (integration)', () => {
 		let store;
 		let runnerA;
 		let runnerB;
+		let separate;
+
+		beforeAll(() => {
+			separate = createPgClient({ connectionString: process.env.INTEGRATION_POSTGRES_URL, autoShutdown: false });
+		});
+		afterAll(() => separate.end());
 
 		beforeEach(async () => {
 			store = createIdempotencyStore(client, {
@@ -562,6 +569,237 @@ describe('postgres tasks core (integration)', () => {
 			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
 			await expect(runnerA.run('work', args)).resolves.toBe('done');
 			expect(calls).toBe(2);
+		});
+
+		it.each([[false, false], [true, false], [true, true]])('rejects a superseded lease before dispatch (receipt: %s, separate pool: %s)', async (recover, split) => {
+			const args = { idempotencyKey: 'delayed' };
+			let calls = 0;
+			const work = async () => ({ call: ++calls });
+			if (recover) {
+				const small = createIdempotencyStore(client, { cleanupInterval: 0, maxResultBytes: 1 });
+				const first = createTaskRunner(client, { ...quiet, idempotency: small });
+				const cap = captureRegistered();
+				try {
+					first.register('work', work);
+					expect(await first.run('work', args)).toEqual({ call: 1 });
+					expect(cap.records[0].attributes.recorded).toBe(true);
+				} finally { cap.stop(); first.destroy(); small.destroy(); }
+				await store.purge('task:work:delayed');
+			}
+			const held = Promise.withResolvers(), resume = Promise.withResolvers();
+			const delayed = {
+				async acquire(...params) {
+					const slot = await store.acquire(...params);
+					held.resolve(slot.acquired);
+					await resume.promise;
+					return slot;
+				}
+			};
+			runnerA = createTaskRunner(split ? separate : client, { ...quiet, idempotency: delayed });
+			runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
+			runnerA.register('work', work);
+			runnerB.register('work', work);
+			const late = runnerA.run('work', args).catch(err => err);
+			try {
+				expect(await held.promise).toBe(true);
+				await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
+				expect(await runnerB.run('work', args)).toEqual({ call: 1 });
+			} finally { resume.resolve(); }
+			const outcome = await late;
+			expect(calls).toBe(1);
+			expect(outcome).toBeInstanceOf(TaskInFlightError);
+			expect(await runnerB.run('work', args)).toEqual({ call: 1 });
+			expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+				.toEqual([{ status: 'committed', result: { call: 1 } }]);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it.each([['purge', false], ['expiry', false], ['purge', true]])('honors %s while the cache commit reply is delayed (separate pool: %s)', async (invalidation, split) => {
+			const visible = Promise.withResolvers(), resume = Promise.withResolvers();
+			const delayed = {
+				async acquire(...params) {
+					const slot = await store.acquire(...params);
+					return { ...slot, async commit(value) {
+						await slot.commit(value);
+						visible.resolve();
+						await resume.promise;
+					} };
+				}
+			};
+			runnerA = createTaskRunner(split ? separate : client, { ...quiet, idempotency: delayed });
+			runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
+			let calls = 0;
+			const work = async () => ++calls;
+			runnerA.register('work', work);
+			runnerB.register('work', work);
+			const args = { idempotencyKey: 'published' };
+			const first = runnerA.run('work', args);
+			try {
+				await visible.promise;
+				expect(await runnerB.run('work', args)).toBe(1);
+				if (invalidation === 'purge') await store.purge('task:work:published');
+				else await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
+				if (split) await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+				else expect(await runnerB.run('work', args)).toBe(2);
+			} finally { resume.resolve(); await first; }
+			expect(await runnerB.run('work', args)).toBe(2);
+			expect(calls).toBe(2);
+		});
+
+		it('keeps a successful cache write when the receipt is already gone', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			const cap = captureRegistered();
+			let calls = 0;
+			runnerA.register('work', async () => {
+				expect((await client.query(`DELETE FROM ${TABLE}_receipts`)).rowCount).toBe(1);
+				return ++calls;
+			});
+			const args = { idempotencyKey: 'gone' };
+			try {
+				expect(await runnerA.run('work', args)).toBe(1);
+				expect(await runnerA.run('work', args)).toBe(1);
+				expect(calls).toBe(1);
+				expect(cap.records).toHaveLength(0);
+			} finally { cap.stop(); }
+		});
+
+		it('publishes the committed bytes once even if receipt deletion is refused', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			let encodes = 0;
+			runnerA.register('work', async () => ({ toJSON() { return { value: ++encodes }; } }));
+			const args = { idempotencyKey: 'encoded' };
+			try {
+				await client.query(`CREATE FUNCTION refuse_deletion() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'cannot delete'; END $$`);
+				await client.query(`CREATE TRIGGER refuse_deletion BEFORE DELETE ON ${TABLE}_receipts
+					FOR EACH ROW EXECUTE FUNCTION refuse_deletion()`);
+				await runnerA.run('work', args);
+				expect(await runnerA.run('work', args)).toEqual({ value: 1 });
+				expect(encodes).toBe(1);
+				expect((await client.query(`SELECT result FROM ${TABLE}`)).rows).toEqual([{ result: { value: 1 } }]);
+				expect((await client.query(`SELECT dedup_expires_at = 0 AS expired FROM ${TABLE}_receipts`)).rows)
+					.toEqual([{ expired: true }]);
+			} finally {
+				await client.query(`DROP TRIGGER IF EXISTS refuse_deletion ON ${TABLE}_receipts`);
+				await client.query('DROP FUNCTION IF EXISTS refuse_deletion()');
+			}
+		});
+
+		it('recovers the same task after losing the reservation reply before dispatch', async () => {
+			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
+			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
+			url.hostname = proxy.host;
+			url.port = String(proxy.port);
+			const via = createPgClient({ connectionString: url.toString(), autoShutdown: false });
+			const paired = createIdempotencyStore(via, { cleanupInterval: 0 });
+			try {
+				runnerA = createTaskRunner(via, { ...quiet, idempotency: paired });
+				runnerB = createTaskRunner(client, { ...quiet, idempotency: store, recoveryInterval: 100 });
+				const args = { idempotencyKey: 'reserve-reply' };
+				const attempts = [];
+				const work = async ({ attempt }) => { attempts.push(attempt); return 'done'; };
+				runnerA.register('work', work);
+				runnerB.register('work', work);
+				proxy.loseRepliesTo('WITH prior_run AS');
+				await expect(runnerA.run('work', args)).rejects.toThrow();
+				expect(proxy.lost).toBe(1);
+				const [row] = await runnerB.list();
+				expect(row).toMatchObject({ status: 'running', attempts: 1 });
+				await expect(runnerB.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+				expect(attempts).toEqual([]);
+				expect(await runnerB.takeover(row.id)).toBe(true);
+				expect(await runnerB.await(row.id, { pollInterval: 20, timeout: 5000 })).toBe('done');
+				expect(await runnerB.run('work', args)).toBe('done');
+				expect(attempts).toEqual([2]);
+				expect(await runnerB.list()).toHaveLength(1);
+			} finally {
+				paired.destroy();
+				runnerA?.destroy();
+				await via.end();
+				await proxy.down();
+			}
+		});
+
+		it.each([false, true])('does not replay the receipt after a lost cache write reply and purge (separate pool: %s)', async split => {
+			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
+			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
+			url.hostname = proxy.host;
+			url.port = String(proxy.port);
+			const via = createPgClient({ connectionString: url.toString(), autoShutdown: false, options: { max: 1 } });
+			const paired = createIdempotencyStore(via, { cleanupInterval: 0 });
+			const cap = captureRegistered();
+			try {
+				runnerA = createTaskRunner(split ? client : via, { ...quiet, idempotency: paired });
+				runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
+				const args = { idempotencyKey: 'cache-reply' };
+				let calls = 0;
+				runnerA.register('work', async () => { proxy.loseRepliesTo(split ? 'UPDATE svti_idempotency' : 'WITH cached AS'); return ++calls; });
+				runnerB.register('work', async () => ++calls);
+				expect(await runnerA.run('work', args)).toBe(1);
+				expect(proxy.lost).toBe(1);
+				if (!split) expect(cap.records.some(record => record.attributes?.recorded === false)).toBe(true);
+				else expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+				expect(await runnerB.run('work', args)).toBe(1);
+				await store.purge('task:work:cache-reply');
+				expect(await runnerB.run('work', args)).toBe(2);
+				expect(calls).toBe(2);
+			} finally {
+				cap.stop();
+				paired.destroy();
+				runnerA?.destroy();
+				await via.end();
+				await proxy.down();
+			}
+		});
+
+		it('keeps the original handler error when receipt cleanup and slot abort both fail', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			const original = new Error('work failed');
+			let calls = 0;
+			runnerA.register('work', async () => {
+				if (++calls === 1) throw original;
+				return calls;
+			});
+			const args = { idempotencyKey: 'masked' };
+			try {
+				await client.query(`CREATE FUNCTION refuse_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'cannot remove'; END $$`);
+				for (const table of [TABLE + '_receipts', 'svti_idempotency']) {
+					await client.query(`CREATE TRIGGER refuse_removal BEFORE DELETE ON ${table}
+						FOR EACH ROW EXECUTE FUNCTION refuse_removal()`);
+				}
+				await expect(runnerA.run('work', args)).rejects.toBe(original);
+				expect((await client.query(`SELECT status FROM ${TABLE}`)).rows).toEqual([{ status: 'failed' }]);
+				await expect(runnerA.run('work', args)).rejects.toBeInstanceOf(TaskInFlightError);
+			} finally {
+				for (const table of [TABLE + '_receipts', 'svti_idempotency']) {
+					await client.query(`DROP TRIGGER IF EXISTS refuse_removal ON ${table}`);
+				}
+				await client.query('DROP FUNCTION IF EXISTS refuse_removal()');
+			}
+			await store.purge('task:work:masked');
+			expect(await runnerA.run('work', args)).toBe(2);
+		});
+
+		it('opens the breaker on repeated task insert failures with an acquired cache slot', async () => {
+			const breaker = createCircuitBreaker({ failureThreshold: 2 });
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store, breaker });
+			let calls = 0;
+			runnerA.register('work', async () => ++calls);
+			const run = () => runnerA.run('work', { idempotencyKey: 'refused' });
+			try {
+				await runnerA.ready();
+				await client.query(`ALTER TABLE ${TABLE} ADD CONSTRAINT refuse_work CHECK (name <> 'work')`);
+				for (let i = 0; i < 2; i++) await expect(run()).rejects.toMatchObject({ code: '23514' });
+				expect(breaker.state).toBe('broken');
+				await expect(run()).rejects.toBeInstanceOf(CircuitBrokenError);
+				expect(calls).toBe(0);
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+				expect((await client.query('SELECT * FROM svti_idempotency')).rowCount).toBe(0);
+			} finally {
+				breaker.destroy();
+				await client.query(`ALTER TABLE ${TABLE} DROP CONSTRAINT IF EXISTS refuse_work`);
+			}
 		});
 
 		it('only one runner executes; the other returns the cached result', async () => {

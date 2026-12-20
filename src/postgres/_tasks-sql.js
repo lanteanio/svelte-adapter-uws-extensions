@@ -16,6 +16,8 @@ import { capacityScopes, DEFAULT_TASK_CAPACITY } from './_task-capacity.js';
 import { createStoreSchema } from './migrations.js';
 import { serialiseError, unserialisableErrorShape } from './_tasks-errors.js';
 import { MAX_STORE_PAYLOAD_BYTES } from '../shared/caps.js';
+import { assertSafeTableName } from '../shared/pg-migrate.js';
+import { rejectedStatement } from './_pool-operations.js';
 import { withTransaction } from '../shared/pg-tx.js';
 
 /**
@@ -206,7 +208,7 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	 * the first value could pass the cap and the second could fail inside the
 	 * storage breaker, misclassifying caller input as a transient DB failure.
 	 */
-	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, retryScope) {
+	async function insertAttempt(taskId, name, encodedInput, idempotencyKey, fence, requestId, stamp, traceContext, receipt) {
 		const columns = ['svti_tasks_id', 'name', 'input', 'svti_idempotency_key', 'request_id', 'status', 'fence', 'fence_expires_at', 'fence_seq', 'user_id'];
 		const expressions = ['$1', '$2', '$3::jsonb', '$4', '$5', "'running'", '$6', "now() + ($7 || ' seconds')::interval", '1', '$8'];
 		const values = [taskId, name, encodedInput, idempotencyKey ?? null, requestId ?? null, fence, fenceTtl, stamp.userId];
@@ -218,21 +220,35 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		columns.push('identity_version', 'tenant_id');
 		expressions.push('$' + (values.length + 1), '$' + (values.length + 2));
 		values.push(stamp.version, stamp.tenantId);
-		if (!retryScope) {
+		if (!receipt) {
 			await client.query(insertStatement(traceContext != null ? 'tasks_insert_trace_' : 'tasks_insert_', columns, expressions, values, stamp));
 			return null;
 		}
 		// Reserve the scope and start the task together, before the handler
 		// can run. A conflicting INSERT can see a newer receipt than our
 		// snapshot. Replace only the exact, inactive mapping we inspected.
+		// If we skipped a locked receipt, neither read it nor start a task.
 		const version = values.length - 1;
 		const tenant = values.length;
 		const lock = stamp.userId !== null ? identityFence(values, stamp) : '';
-		const scope = values.push(retryScope);
+		// Lock the exact pending token through the insert. A lease may have
+		// changed hands while this caller waited to send the statement.
+		const { lease } = receipt;
+		const cacheTable = lease?.table;
+		let owned = 'TRUE';
+		if (cacheTable) {
+			assertSafeTableName(cacheTable, 'postgres tasks');
+			owned = `EXISTS (SELECT 1 FROM ${cacheTable}
+			          WHERE svti_idempotency_key = $${values.push(lease.key)} AND owner_token = $${values.push(lease.token)}
+			            AND status = 'pending' FOR UPDATE)`;
+		}
+		const scope = values.push(receipt.scope);
 		const ttl = values.push(rowTtl);
 		const insert = insertStatement(traceContext != null ? 'tasks_retry_trace_' : 'tasks_retry_', columns, expressions, values, stamp, 'FROM reserved WHERE svti_tasks_id = $1');
-		const res = await client.query({
-			name: (lock ? 'f_' : '') + insert.name,
+		const statementName = (lock ? 'f_' : '') + insert.name + (cacheTable ? ':' + cacheTable : '');
+		const res = await reserveRun({
+			// Two valid table names together can exceed the server identifier limit.
+			...(statementName.length <= 63 && { name: statementName }),
 			text: `WITH prior_run AS MATERIALIZED (
 			         SELECT r.svti_tasks_id AS id, t.status, t.result
 			           FROM ${receipts} r LEFT JOIN ${table} t ON t.svti_tasks_id = r.svti_tasks_id
@@ -240,28 +256,119 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 			            AND t.tenant_id IS NOT DISTINCT FROM $${tenant}::text
 			            AND t.user_id IS NOT DISTINCT FROM $8::text
 			            AND ${LIVE_RUN}
-			          WHERE r.scope = $${scope}
-			       ), reserved AS (
+			          WHERE r.scope = $${scope} FOR UPDATE OF r SKIP LOCKED
+			       ), owner AS MATERIALIZED (SELECT ${owned} AS ok), reserved AS (
 			         INSERT INTO ${receipts} AS r (scope, svti_tasks_id, input, identity_version, tenant_id, user_id, created_at, dedup_expires_at)
 			         SELECT $${scope}::text, $1::uuid, 'null', $${version}::integer, $${tenant}::text, $8::text,
 			                ${NOW_MS}, ${NOW_MS} + $${ttl}::bigint * 1000
 			           ${lock}
-			          WHERE NOT EXISTS (SELECT 1 FROM prior_run WHERE status IS NOT NULL)
+			          WHERE (SELECT ok FROM owner) AND NOT EXISTS (SELECT 1 FROM prior_run WHERE status IS NOT NULL)
+			            AND (EXISTS (SELECT 1 FROM prior_run) OR NOT EXISTS (SELECT 1 FROM ${receipts} WHERE scope = $${scope}))
 			         ON CONFLICT (scope) DO UPDATE SET svti_tasks_id = EXCLUDED.svti_tasks_id,
 			            identity_version = EXCLUDED.identity_version, tenant_id = EXCLUDED.tenant_id, user_id = EXCLUDED.user_id,
 			            created_at = EXCLUDED.created_at, dedup_expires_at = EXCLUDED.dedup_expires_at
 			          WHERE r.svti_tasks_id = (SELECT id FROM prior_run)
 			      RETURNING svti_tasks_id
 			       ), started AS (${insert.text} RETURNING svti_tasks_id)
-			       SELECT id, status, result FROM prior_run WHERE status IS NOT NULL
+			       SELECT id, status, result FROM prior_run WHERE status IS NOT NULL AND (SELECT ok FROM owner)
 			       UNION ALL SELECT (SELECT svti_tasks_id FROM started), 'started', NULL FROM reserved`,
 			values
-		});
+		}, lease);
 		const row = res.rows[0];
 		if (row?.status !== 'started') return row ?? { status: 'running' };
 		// A trigger can suppress the task insert even when the receipt was reserved.
 		if (row.id !== taskId) throw new Error('Postgres did not insert the reserved task');
 		return null;
+	}
+
+	// Remove the receipt in the same statement that publishes the result.
+	// A missing receipt must not suppress a successful cache write.
+	async function publishRun(statement, receipt) {
+		const values = [...statement.values, receipt.scope, receipt.taskId];
+		const write = change => client.query({
+			text: `WITH cached AS (${statement.text} RETURNING status),
+			             released AS (
+			               ${change}
+			                WHERE scope = $${values.length - 1} AND svti_tasks_id = $${values.length}
+			                  AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')
+			            RETURNING 1
+			             )
+			       SELECT EXISTS (SELECT 1 FROM released) AS removed FROM cached WHERE status = 'committed'`,
+			values
+		});
+		try {
+			const res = await write(`DELETE FROM ${receipts}`);
+			receipt.removed = res.rows[0]?.removed === true;
+			return res;
+		} catch (error) {
+			// A refused deletion rolls back the cache write as well. Retry
+			// only known rollbacks, with the original payload and owner token.
+			if (!rejectedStatement(error)) throw error;
+		}
+		try {
+			return await write(`UPDATE ${receipts} SET created_at = -1, dedup_expires_at = 0`);
+		} catch (error) {
+			if (!rejectedStatement(error)) throw error;
+			return client.query(statement);
+		}
+	}
+
+	// A separate store cannot join the INSERT. Keep the reservation private
+	// until the cache confirms ownership. On takeover even a recovery sweep
+	// must never see a runnable row for the stale owner.
+	const superseded = new Error('Task slot superseded');
+	async function reserveRun(statement, lease) {
+		try {
+			if (!lease?.current) return await client.query(statement);
+			return await withTransaction(client, async tx => {
+				const result = await tx.query(statement);
+				if (!await lease.current('pending')) throw superseded;
+				return result;
+			});
+		} catch (error) {
+			if (error === superseded) return { rows: [] };
+			throw error;
+		}
+	}
+
+	// A caller that skips a locked receipt can still see its scope. It
+	// reports in-flight until the external write and removal finish.
+	// Return true if the receipt no longer needs a separate DELETE.
+	async function cacheRun(slot, receipt, result) {
+		if (!receipt.lease?.current) {
+			await slot.commit(result);
+			return receipt.removed === true;
+		}
+		let published = false;
+		try {
+			return await withTransaction(client, async tx => {
+				const values = [receipt.scope, receipt.taskId];
+				const held = await tx.query({
+					text: `SELECT 1 FROM ${receipts} WHERE scope = $1 AND svti_tasks_id = $2 FOR UPDATE`,
+					values
+				});
+				try {
+					await slot.commit(result);
+				} catch (error) {
+					// The cache may have lost just the reply. Only the exact
+					// committed token proves it is safe to release this receipt.
+					let confirmed = false;
+					try { confirmed = await receipt.lease.current('committed'); } catch { /* inconclusive */ }
+					if (!confirmed) throw error;
+				}
+				published = true;
+				if (!held.rowCount) return true;
+				const removed = await tx.query({
+					text: `DELETE FROM ${receipts} WHERE scope = $1 AND svti_tasks_id = $2`,
+					values
+				});
+				return removed.rowCount > 0;
+			});
+		} catch (error) {
+			// Resolve an uncertain deletion with the ordinary guarded cleanup.
+			if (!published) throw error;
+			return false;
+		}
 	}
 
 	async function clearRun(scope, taskId, failedOnly) {
@@ -924,6 +1031,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		schema,
 		insertAttempt,
 		clearRun,
+		publishRun,
+		cacheRun,
 		rearmAttempt,
 		heartbeatFence,
 		commitRow,

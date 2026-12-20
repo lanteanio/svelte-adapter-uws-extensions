@@ -28,6 +28,7 @@
  * @module svelte-adapter-uws-extensions/postgres/idempotency
  */
 
+import { taskLease } from '../shared/task-slot.js';
 import { assertSafeTableName } from '../shared/pg-migrate.js';
 import { createStoreSchema } from './migrations.js';
 import { withBreaker, pgFailure } from './_breaker.js';
@@ -191,7 +192,8 @@ export function createIdempotencyStore(client, options = {}) {
 		}
 	});
 
-	function commitFor(idempotencyKey, ownerToken, resultTtl, inFlightEntry) {
+	function commitFor(idempotencyKey, owner, resultTtl, inFlightEntry) {
+		const { ownerToken } = owner;
 		return async function commit(result) {
 			if (resultTtl === 0) {
 				let res;
@@ -229,7 +231,7 @@ export function createIdempotencyStore(client, options = {}) {
 			// expired and whose row a successor took over, or a repeat commit
 			// after the row already committed, matches zero rows here - refuse
 			// rather than clobber.
-			const res = await withBreaker(b, () => client.query({
+			const statement = {
 				name: 'idem_commit_' + table,
 				text: `UPDATE ${table}
 				          SET status = 'committed',
@@ -237,7 +239,8 @@ export function createIdempotencyStore(client, options = {}) {
 				              expires_at = now() + ($3 || ' seconds')::interval
 				        WHERE svti_idempotency_key = $1 AND owner_token = $4 AND status = 'pending'`,
 				values: [idempotencyKey, payload, resultTtl, ownerToken]
-			}));
+			};
+			const res = await withBreaker(b, () => owner.publish ? owner.publish(statement) : client.query(statement));
 			if (!res || res.rowCount === 0) {
 				throw new IdempotencyLeaseLostError(idempotencyKey);
 			}
@@ -379,7 +382,21 @@ export function createIdempotencyStore(client, options = {}) {
 				mAcquired?.inc();
 				return {
 					acquired: true,
-					commit: commitFor(idempotencyKey, outcome.ownerToken, resultTtl, inFlightEntry),
+					[taskLease](tasks, publish) {
+						if (tasks === client || (client.pool && tasks.pool === client.pool)) {
+							outcome.publish = publish;
+							return { table, key: idempotencyKey, token: outcome.ownerToken };
+						}
+						return { current: async status => {
+							const res = await withBreaker(b, () => client.query({
+								name: 'idem_owner_' + table,
+								text: `SELECT 1 FROM ${table} WHERE svti_idempotency_key = $1 AND owner_token = $2 AND status = $3`,
+								values: [idempotencyKey, outcome.ownerToken, status]
+							}));
+							return res.rowCount > 0;
+						} };
+					},
+					commit: commitFor(idempotencyKey, outcome, resultTtl, inFlightEntry),
 					abort: abortFor(idempotencyKey, outcome.ownerToken, inFlightEntry)
 				};
 			}

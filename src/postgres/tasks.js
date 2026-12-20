@@ -54,6 +54,7 @@ import {
 	setIntervalTimer,
 	clearIntervalTimer
 } from '../shared/runtime.js';
+import { taskLease } from '../shared/task-slot.js';
 import { operationError } from '../shared/errors.js';
 import {
 	TaskInFlightError,
@@ -763,10 +764,11 @@ export function createTaskRunner(client, options = {}) {
 									requestId,
 									stamp,
 									traceContext,
-									receipt?.scope
+									receipt
 								);
 							});
 							if (priorRun) return;
+							if (receipt) receipt.started = true;
 							fenceSeq = 1;
 							firedTransitionThisIter = 'insert';
 						} else {
@@ -931,6 +933,9 @@ export function createTaskRunner(client, options = {}) {
 							// canonical writer fires on its commit.
 							return result;
 						}
+						// Cache the same value that reached PostgreSQL even if an observer
+						// mutates the handler result or its toJSON changes between calls.
+						if (receipt) receipt.encodedResult = encodedResult;
 						fireStateChange({ taskId, name, oldStatus: 'running', newStatus: 'committed', attempt, requestId: requestId ?? null, traceContext, result });
 						mRunCommit?.inc(taskLabels(name));
 						return result;
@@ -1011,7 +1016,10 @@ export function createTaskRunner(client, options = {}) {
 		} finally {
 			workerPermit?.release();
 			if (claim) settleWork(claim);
-			if (workerPermit && claim) resumeWorkers(claim.status === 'pending' ? 'recovery' : 'dispatch');
+			if (workerPermit) {
+				if (claim?.status !== 'running') resumeWorkers('recovery');
+				if (claim?.status !== 'pending') resumeWorkers('dispatch');
+			}
 		}
 	}
 
@@ -1032,11 +1040,17 @@ export function createTaskRunner(client, options = {}) {
 	// empty. Keep one missed turn per sweep, for the blocked workers only.
 	// Inline handlers and spare threads continue to run independently.
 	const waiting = new Map();
-	function resumeWorkers(sweep) {
+	function resumeWorkers(sweep, ownTurn = false) {
 		const turn = waiting.get(sweep);
-		if (!turn || !turn.names.some(name => handlers.get(name).pool.threadCapacity(maxPayloadBytes))) return;
+		if (!turn) return;
+		const ready = new Set();
+		for (const name of turn.names) {
+			if (ownTurn && turn.yielded.has(name)) continue;
+			if (handlers.get(name).pool.threadCapacity(maxPayloadBytes)) ready.add(name);
+		}
+		if (!ready.size) return;
 		waiting.delete(sweep);
-		turn.tick(turn);
+		turn.tick(turn, ready);
 	}
 
 	async function claimWithCapacity(method, limit, admission, only, missed) {
@@ -1083,7 +1097,7 @@ export function createTaskRunner(client, options = {}) {
 			const available = reg.pool.threadCapacity(maxPayloadBytes);
 			if (available === 0) {
 				if (reg.reserving) reg.nextClaim = method;
-				if (!only) missed.names.push(name);
+				missed.names.add(name);
 				continue;
 			}
 			// A full inline batch or an earlier free pool can consume the retry.
@@ -1091,10 +1105,8 @@ export function createTaskRunner(client, options = {}) {
 			const next = reg.nextClaim;
 			reg.nextClaim = null;
 			if (next && next !== method) {
-				if (!only) {
-					missed.names.push(name);
-					missed.yielded = true;
-				}
+				missed.names.add(name);
+				missed.yielded.add(name);
 				continue;
 			}
 			names.push(name);
@@ -1130,7 +1142,7 @@ export function createTaskRunner(client, options = {}) {
 	}
 	function claimSweep(sweep, method, limit) {
 		let running = false;
-		const tick = async (retry) => {
+		const tick = async (retry, ready) => {
 			try {
 				await withTraceContext(defaultTracePlatform, null, async () => {
 					if (running || destroyed || handlers.size === 0 || (b && !b.isHealthy)) return;
@@ -1141,9 +1153,15 @@ export function createTaskRunner(client, options = {}) {
 					try {
 						admission = guardBreaker(b);
 						await sql.ensureTable();
-						const missed = { tick, names: [], remaining: retry?.remaining ?? limit };
-						await claimWithCapacity(method, missed.remaining, admission, retry && new Set(retry.names), missed);
-						if (!destroyed && missed.names.length && missed.remaining > 0) waiting.set(sweep, missed);
+						// Keep one budget across all releases. Only consume the turns
+						// of pools we can actually query on this pass.
+						const missed = retry ?? { tick, names: new Set(), yielded: new Set(), remaining: limit };
+						if (ready) for (const name of ready) {
+							missed.names.delete(name);
+							missed.yielded.delete(name);
+						}
+						await claimWithCapacity(method, missed.remaining, admission, ready, missed);
+						if (!destroyed && missed.names.size && missed.remaining > 0) waiting.set(sweep, missed);
 					} catch (error) {
 						if (admission) pgFailure(b, error, admission);
 						reportSweepFailure(sweep, error);
@@ -1153,7 +1171,7 @@ export function createTaskRunner(client, options = {}) {
 						resumeWorkers(sweep === 'dispatch' ? 'recovery' : 'dispatch');
 						// Let the preferred timer run first. Its own finally returns any
 						// thread it didn't need, even if it filled its batch inline.
-						if (!waiting.get(sweep)?.yielded) resumeWorkers(sweep);
+						resumeWorkers(sweep, true);
 					}
 				});
 			} catch (error) {
@@ -1368,13 +1386,14 @@ export function createTaskRunner(client, options = {}) {
 						.digest('hex');
 					const receipt = { scope, taskId: randomUuid() };
 					try {
+						receipt.lease = slot[taskLease]?.(client, statement => sql.publishRun(statement, receipt));
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
 						// A lost commit reply is not a confirmed failure. Only
 						// release a pointer whose task is durably failed.
-						if (!(err instanceof TaskInFlightError)) {
-							try { await withBreaker(b, () => sql.clearRun(scope, receipt.taskId, true)); } catch { /* best-effort */ }
-						}
+						try {
+							if (receipt.started && b?.isHealthy !== false) await sql.clearRun(scope, receipt.taskId, true);
+						} catch { /* best-effort */ }
 						try {
 							await slot.abort();
 						} catch {
@@ -1385,14 +1404,15 @@ export function createTaskRunner(client, options = {}) {
 					// The task has already durably committed; never abort the slot if
 					// caching the result fails, or a retry would re-run side effects.
 					try {
-						await slot.commit(result);
+						const value = receipt.encodedResult === undefined ? result : JSON.parse(receipt.encodedResult);
+						if (await sql.cacheRun(slot, receipt, value)) return result;
 					} catch {
 						// A rejected cache write must not tell the caller to repeat
 						// committed work. Keep a database fallback across slot expiry.
 						let recorded = false;
 						try {
 							const current = await withBreaker(b, () => sql.readReceipt(scope));
-							recorded = current?.id === receipt.taskId;
+							recorded = current?.id === receipt.taskId && current.expires !== '0';
 						} catch { /* The durable result remains the caller's answer. */ }
 						emitRegisteredFailure(EXTENSIONS_ERROR_IDS.POSTGRES_TASKS_RESULT_CACHE, { attributes: { recorded } });
 						return result;

@@ -160,6 +160,36 @@ it('returns a skipped thread to recovery when dispatch fills its batch with inli
 	}
 });
 
+it.each([1, 2])('shares a recovery limit of %i across inline work and staggered pool releases', async recoveryBatchSize => {
+	const { runner, client, ticks } = runnerSetup({ recoveryBatchSize });
+	runner.register('other', null, { worker: { path, pool: { idleTimeout: 0 } } });
+	runner.register('inline', async () => 'inline');
+	const first = runner.run('work', { input: 'first' });
+	const second = runner.run('other', { input: 'second' });
+	await vi.waitFor(() => expect(Worker.instances).toHaveLength(2));
+	const expired = [];
+	for (const name of ['inline', 'other', 'other']) {
+		const row = client._getTaskRows().get(await runner.enqueue(name, { input: name }));
+		Object.assign(row, { status: 'running', attempts: 1, fence_expires_at: Date.now() - 1000 });
+		expired.push(row);
+	}
+	const worker = input => Worker.instances.find(thread => thread.dispatched[0].input === input);
+	await ticks.get(2000)();
+	await vi.waitFor(() => expect(expired[0].status).toBe('committed'));
+	finish(worker('first'));
+	await first;
+	await flush();
+	finish(worker('second'));
+	await second;
+	await flush();
+	if (recoveryBatchSize === 2) {
+		expect(worker('second').dispatched[1].input).toBe('other');
+		finish(worker('second'));
+		await vi.waitFor(() => expect(expired[1].status).toBe('committed'));
+	}
+	expect(expired.map(row => row.attempts)).toEqual([2, recoveryBatchSize, 1]);
+});
+
 it.each(['shutdown', 'open breaker'])('drops the waiting sweep after %s', async reason => {
 	const breaker = createCircuitBreaker({ failureThreshold: 1 });
 	owned.push(breaker);

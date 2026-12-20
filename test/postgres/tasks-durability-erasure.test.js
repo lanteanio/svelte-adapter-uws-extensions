@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { mockRedisClient } from '../helpers/mock-redis.js';
+import { createIdempotencyStore as createRedisStore } from '../../src/redis/idempotency.js';
 import { mockPgClient } from '../helpers/mock-pg.js';
 import { createTaskRunner, TaskInFlightError } from '../../src/postgres/tasks.js';
 import { createTaskSql } from '../../src/postgres/_tasks-sql.js';
@@ -193,6 +195,39 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		while (cleaners.length) cleaners.pop()();
 	});
 
+	it('rolls back a delayed reservation when the Redis slot has changed hands', async () => {
+		const client = mockPgClient(), redis = mockRedisClient('work:');
+		const store = createRedisStore(redis);
+		const held = Promise.withResolvers(), resume = Promise.withResolvers();
+		const delayed = {
+			async acquire(...params) {
+				const slot = await store.acquire(...params);
+				held.resolve();
+				await resume.promise;
+				return slot;
+			}
+		};
+		const first = createTaskRunner(client, { ...quiet, idempotency: delayed });
+		const next = createTaskRunner(client, { ...quiet, idempotency: store });
+		cleaners.push(() => first.destroy(), () => next.destroy());
+		let calls = 0;
+		const work = async () => ++calls;
+		first.register('work', work);
+		next.register('work', work);
+		const args = { idempotencyKey: 'key' };
+		const late = first.run('work', args).catch(err => err);
+		try {
+			await held.promise;
+			await store.purge('task:work:key');
+			expect(await next.run('work', args)).toBe(1);
+		} finally { resume.resolve(); }
+		expect(await late).toBeInstanceOf(TaskInFlightError);
+		expect(await next.run('work', args)).toBe(1);
+		expect(calls).toBe(1);
+		expect(client._getTaskRows().size).toBe(1);
+		expect(client._getReceiptRows().size).toBe(0);
+	});
+
 	it('does not abort the idempotency slot when slot.commit throws IdempotencyResultTooLargeError after durable commit', async () => {
 		let now = 100000;
 		setRuntimeEnv({ clock: { wallEpoch: () => now } });
@@ -257,6 +292,8 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		cleaners.push(() => runner.destroy(), () => idempotency.destroy());
 		let calls = 0;
 		runner.register('work', async () => ++calls);
+		// Force the separate delete after the combined write rolls back.
+		client._injectFault({ kind: '40001', match: /^WITH cached AS .*DELETE FROM svti_tasks_receipts/ });
 		client._injectFault({ kind: 'DISCONNECT', match: /^DELETE FROM svti_tasks_receipts/ });
 		const run = () => runner.run('work', { idempotencyKey: 'key' });
 		expect(await run()).toBe(1);

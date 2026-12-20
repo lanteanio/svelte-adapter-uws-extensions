@@ -488,8 +488,8 @@ export interface TaskRunner extends PostgresStoreReadiness {
 }
 
 /**
- * Thrown by run() while the cache slot is pending or the matching task is
- * still running. Retry after a backoff or return HTTP 409 to the caller.
+ * Thrown by run() if the slot is pending, the caller lost ownership, or a
+ * runner is executing or caching the task. Retry after a backoff or return HTTP 409.
  */
 export class TaskInFlightError extends Error {
 	readonly code: 'TASK_IN_FLIGHT';
