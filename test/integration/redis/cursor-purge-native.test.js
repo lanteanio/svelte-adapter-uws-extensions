@@ -93,6 +93,18 @@ it('removes an erased cursor from real local and remote WebSocket observers', as
 	expect(await localClient.redis.get(erasureStateKey(localClient.key('cursor:{' + topic + '}')))).toBe('1');
 });
 
+it.each(['object', 'array'])('protects a formatted %s snapshot from stale removal', async shape => {
+	const client = createBackendClient({ keyPrefix: 'cursor-space:' + randomUUID() + ':' }); clients.push(client);
+	const hash = client.key('cursor:{room}');
+	const user = { id: 'alice' }, data = { activation: 1, label: 'x,"]}' }, ts = Date.now();
+	const row = shape === 'object' ? { user, activation: 2, data, ts } : [user, data, 2, ts, true];
+	const raw = '\r\n' + JSON.stringify(row, null, 2).replace('"activation"', '"activ\\u0061tion" \t') + '\n ';
+	await client.redis.hset(hash, 'a', raw);
+	expect(await client.redis.eval(REMOVE_SNAPSHOT_SCRIPT, 1, hash, 'a', 1)).toBe(-1);
+	expect(await client.redis.hget(hash, 'a')).toBe(raw);
+	expect(await client.redis.eval(REMOVE_SNAPSHOT_SCRIPT, 1, hash, 'a', 2)).toBe(1);
+});
+
 it('erases an exact cursor snapshot with an unpaired surrogate and fences stale removals', async () => {
 	const client = createBackendClient({ keyPrefix: 'cursor-json:' + randomUUID() + ':' }); clients.push(client);
 	const tracker = createCursor(client); trackers.push(tracker);

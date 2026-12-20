@@ -15,15 +15,36 @@ roster entry. Cursor copies only an own `id`. Both accept strings and
 finite numbers. Display names, avatars, profiles and the client address
 stay on the server unless you include them explicitly.
 
-An explicit `select` receives the connection's userData unchanged. Peers
-see what it returns and Redis stores it, so use an allowlist such as
+An explicit `select` receives the connection's userData unchanged. Return
+a JSON-serializable object. If a custom `toJSON` returns a scalar or
+omits the projection, `join()` throws before reserving membership.
+Peers see the selected data and Redis stores it, so use an allowlist such as
 `select: (ud) => ({ id: ud.id, name: ud.name })`.
 
 The in-memory plugins follow the same rule. Presence drops top-level
 `__`-prefixed, `constructor` and `prototype` names from the result at
 local join, across the relay and when reading back from Redis.
 
-The `key` is part of the wire and storage shape: it becomes the property/hash-field name for the roster entry. It is therefore resolved from the selected data. Any selected key starting with `__conn:` is stored and broadcast under `__conn:user:<key>` so it can never equal a generated key. The default `select` never copies a credential-shaped or transport name such as `sessionId`, `email` or `ip`; with one of those as `key`, presence warns at construction and gives each connection its own `__conn:<factory scope>:<counter>` key instead of leaking the value through the roster key. Choose a non-secret identifier for multi-tab dedup, or use an explicit `select` only when the configured key is intentionally public.
+Presence resolves the roster key from the selected data. The same key
+names the roster property on the wire and the hash field in Redis. A
+well-formed selected key starting with `__conn:` becomes `__conn:user:<key>`
+so it cannot collide with a generated connection key.
+
+The default `select` never copies a credential or transport field such
+as `sessionId`, `email` or `ip`. Choosing one as the key triggers a warning
+at construction and gives each connection a separate
+`__conn:<factory scope>:<counter>` key. Use a non-secret identifier for
+multi-tab deduplication, or supply an explicit `select` only when the
+configured key is intentionally public.
+
+An ID with an unpaired UTF-16 surrogate would become indistinguishable
+from a literal replacement character (U+FFFD) in a UTF-8 Redis key.
+For that ID only, the roster key is `__conn:json:` followed by the
+unpadded base64url encoding of the UTF-8 bytes of `JSON.stringify(key)`.
+The selected value keeps the original ID. Tabs with the same ID still
+share one membership. Pass the original ID to `purgeUser()` and the
+roster key to `releaseHeld()`. An ordinary ID that looks like this
+encoding gets the usual `__conn:user:` escape.
 
 ### Wire shape
 
@@ -69,7 +90,18 @@ member data and each durable field value. Empty arrays, full-precision
 numbers and strings cut between the two halves of a surrogate pair survive
 joins, updates and roster repairs. Each `update()` merges just the changed
 durable fields atomically, so concurrent writes to different fields survive.
-Transient fields stay out of Redis storage.
+The patch travels as one JSON object regardless of field count. The byte
+limits still apply. Transient fields stay out of Redis storage.
+
+Presence takes a JSON snapshot at join and update time. If you mutate a
+nested array, call `update()` again to publish the change. Arrays and
+objects compare differently even when empty. Reordering object keys alone
+does not change an identity or trigger a field update. An update property
+omitted by `JSON.stringify` leaves its stored value alone.
+
+Rows may contain JSON whitespace and additional top-level properties.
+Writes keep those properties and treat a missing or non-object `fields`
+value, including an array, as an empty set of fields.
 
 After a [coordinated upgrade](../../MIGRATION.md#prerequisites-and-upgrade-order),
 the next write to a retained private row converts its old `data` value to

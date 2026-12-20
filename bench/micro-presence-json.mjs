@@ -55,10 +55,7 @@ async function sample(scripts, fields) {
 		const name = names[(i - 1) % names.length];
 		const value = (Math.floor((i - 1) / names.length) % 2 ? 'c' : 'b').repeat(fields[name].length);
 		expected[name] = value;
-		const args = scripts.UPDATE_SCRIPT === baseline.UPDATE_SCRIPT
-			? [JSON.stringify({ [name]: value }), ts, ttl, '0', epoch]
-			: [ts, ttl, '0', epoch, JSON.stringify(name), JSON.stringify(value)];
-		return pipe.evalsha(update, 2, keys[1], keys[2], data.id, ...args);
+		return pipe.evalsha(update, 2, keys[1], keys[2], data.id, JSON.stringify({ [name]: value }), ts, ttl, '0', epoch);
 	};
 	await redis.del(...keys);
 	await reserve(redis, 0);

@@ -16,7 +16,8 @@ For `purgeUser(tenantId, userId)`, select the user ID as a string or include
 it as a string in `id` or `userId`. A truncated display name containing an
 unpaired surrogate does not prevent erasure. Redis checks the selected
 snapshot and its activation before removing it, so a newer activation on
-the same connection survives an older removal.
+the same connection survives an older removal. This check also applies
+to formatted JSON in both object and five-element array snapshots.
 
 ### Setup
 

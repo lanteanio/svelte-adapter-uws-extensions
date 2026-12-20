@@ -162,6 +162,7 @@ export function deepEqual(a, b, depth, budget) {
 	if (a === b) return true;
 	if (a == null || b == null) return a === b;
 	if (typeof a !== 'object' || typeof b !== 'object') return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
 	if (depth === undefined) depth = 0;
 	if (depth >= DEEP_EQUAL_MAX_DEPTH) return false;
 	const keysA = Object.keys(a);
@@ -179,7 +180,7 @@ export function deepEqual(a, b, depth, budget) {
 	}
 	for (let i = 0; i < keysA.length; i++) {
 		const k = keysA[i];
-		if (!deepEqual(a[k], b[k], depth + 1, budget)) return false;
+		if (!Object.hasOwn(b, k) || !deepEqual(a[k], b[k], depth + 1, budget)) return false;
 	}
 	return true;
 }

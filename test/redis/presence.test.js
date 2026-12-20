@@ -62,6 +62,69 @@ describe('redis presence', () => {
 		vi.useRealTimers();
 	});
 
+	it('compares field snapshots by JSON shape and skips a reordered object', async () => {
+		const ws = mockWs({ id: 'alice' });
+		await presence.join(ws, 'room', platform);
+		const prefs = { choices: [], extra: { 0: 'red' } };
+		await presence.update(ws, 'room', { prefs }, platform);
+		prefs.choices.push('blue');
+		await presence.update(ws, 'room', { prefs, tags: [] }, platform);
+		expect(await presence.list('room')).toEqual([{ id: 'alice', prefs, tags: [] }]);
+		const next = { choices: ['blue'], extra: ['red'] };
+		await presence.update(ws, 'room', { prefs: next, tags: {} }, platform);
+		expect(await presence.list('room')).toEqual([{ id: 'alice', prefs: next, tags: {} }]);
+		presence.flushDiffs();
+		platform.reset();
+		await presence.update(ws, 'room', { prefs: { extra: ['red'], choices: ['blue'] } }, platform);
+		presence.flushDiffs();
+		expect(diffsOf(platform)).toEqual([]);
+	});
+
+	it('refuses a selection that serializes to null before reserving membership', async () => {
+		const breaker = createCircuitBreaker();
+		const tracker = createPresence(client, { breaker, select: () => ({ id: 'alice', toJSON: () => null }) });
+		try {
+			const failure = vi.spyOn(breaker, 'failure');
+			await expect(tracker.join(mockWs({}), 'room', platform)).rejects.toThrow(TypeError);
+			expect(failure).not.toHaveBeenCalled();
+			expect(await tracker.count('room')).toBe(0);
+			expect(platform.sent).toEqual([]);
+		} finally { tracker.destroy(); breaker.destroy(); }
+	});
+
+	it('restores the original selection even if its owner mutates it', async () => {
+		const tracker = createPresence(client, { select: u => u.profile });
+		const profile = { id: 'alice', tags: [] };
+		const second = mockWs({ profile: { id: 'alice', tags: {} } });
+		try {
+			await tracker.join(mockWs({ profile }), 'room', platform);
+			profile.tags.push('changed');
+			await tracker.join(second, 'room', platform);
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', tags: {} }]);
+			await tracker.leave(second, platform, 'room');
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', tags: [] }]);
+		} finally { tracker.destroy(); }
+	});
+
+	it('shares the checked JSON snapshot across durable and transient updates', async () => {
+		const tracker = createPresence(client, { binary: false, transient: ['draft'] });
+		const ws = mockWs({ id: 'alice' });
+		try {
+			await tracker.join(ws, 'room', platform);
+			await tracker.update(ws, 'room', { color: 'blue' }, platform);
+			tracker.flushDiffs();
+			platform.reset();
+			const toJSON = vi.fn(name => [name, []]);
+			const draft = { tags: [] };
+			await tracker.update(ws, 'room', { draft, prefs: { toJSON }, color: undefined }, platform);
+			draft.tags.push('later');
+			tracker.flushDiffs();
+			expect(toJSON.mock.calls).toEqual([['prefs']]);
+			expect({ ...diffsOf(platform).at(-1).data.updates.alice }).toStrictEqual({ draft: { tags: [] }, prefs: ['prefs', []] });
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', color: 'blue', prefs: ['prefs', []] }]);
+		} finally { tracker.destroy(); }
+	});
+
 	it('keeps JSON identity, field names and values through a tab restore', async () => {
 		const data = { id: 'alice', name: 'A\ud83d', items: [[], {}, null], n: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
 		const options = { key: 'id', binary: false, select: u => u.profile };

@@ -47,23 +47,33 @@ local function privateRow(raw)
 end
 local function publicRow(raw, known)
   if not raw then return nil end
-  if known and string.sub(raw, 1, #known + 14) == '{"data":' .. known .. ',"ts":' then
+  if known and string.sub(raw, 1, #known + 14) == '{"data":' .. known .. ',"ts":' and string.byte(raw, -1) == 125 then
     local start = #known + 15
     local sep = string.find(raw, ',', start, true)
-    if not sep or string.sub(raw, sep, sep + 9) == ',"fields":' then
+    -- Only slice off the last brace when fields is the final member.
+    if not sep or (string.sub(raw, sep, sep + 10) == ',"fields":{' and string.find(raw, '}', sep + 11, true) == #raw - 1) then
       return {data=known, ts=tonumber(string.sub(raw, start, sep and sep - 1 or -2)),
         fields=sep and string.sub(raw, sep + 10, -2)}
     end
   end
-  -- Older writers can order the members differently.
+  -- Retained rows can use different spacing, member order or extra members.
   local parts = jsonParts(raw)
   if not parts or not parts['"data"'] then return nil end
-  return {data=parts['"data"'], ts=tonumber(parts['"ts"']), fields=parts['"fields"']}
+  local fields = parts['"fields"']
+  local row = {data=parts['"data"'], ts=tonumber(parts['"ts"'])}
+  if fields and string.byte(fields) == 123 then row.fields = fields end
+  parts['"data"'], parts['"ts"'], parts['"fields"'] = nil, nil, nil
+  if next(parts) then
+    local extra = {}
+    for key, value in pairs(parts) do extra[#extra + 1] = ',' .. key .. ':' .. value end
+    row.extra = table.concat(extra)
+  end
+  return row
 end
-local function encodeRow(data, ts, fields)
+local function encodeRow(data, ts, fields, extra)
   local head = '{"data":' .. data .. ',"ts":' .. string.format('%.0f', ts)
-  if fields then return head .. ',"fields":' .. fields .. '}' end
-  return head .. '}'
+  if fields then return head .. ',"fields":' .. fields .. (extra or '') .. '}' end
+  return head .. (extra or '') .. '}'
 end
 `;
 
@@ -73,22 +83,27 @@ const IDENTITY_HELPERS = `
 ${ROW_HELPERS}
 local function sameIdentity(a, b)
   if a == b then return true end
-  a, b = decode(a), decode(b)
   if not a or not b then return false end
+  -- cjson decodes both [] and {} to an empty table. Compare container
+  -- types before splitting their children, and skip identical subtrees.
   local stack = {{a, b}}
   while #stack > 0 do
     local pair = table.remove(stack)
     local left, right = pair[1], pair[2]
-    if type(left) ~= type(right) then return false end
-    if type(left) == 'table' then
-      for key, value in pairs(left) do
-        if right[key] == nil then return false end
-        if type(value) == 'table' then
-          table.insert(stack, {value, right[key]})
-        elseif value ~= right[key] then return false end
+    local kind = string.byte(left)
+    if kind == 123 or kind == 91 then
+      if kind ~= string.byte(right) then return false end
+      local x, y = jsonParts(left), jsonParts(right)
+      if not x or not y then return false end
+      for key, value in pairs(x) do
+        if not y[key] then return false end
+        if value ~= y[key] then stack[#stack + 1] = {value, y[key]} end
+        y[key] = nil
       end
-      for key in pairs(right) do if left[key] == nil then return false end end
-    elseif left ~= right then return false end
+      if next(y) then return false end
+    elseif kind == 34 then
+      if string.byte(right) ~= 34 or jsonString(left) ~= jsonString(right) then return false end
+    elseif not tonumber(left) or tonumber(left) ~= tonumber(right) then return false end
   end
   return true
 end
@@ -122,7 +137,7 @@ if not token then
   local wrote = not value or ts >= (tonumber(value.ts) or 0)
   if wrote then
     local incoming = publicRow(ARGV[3])
-    redis.call('HSET', topicKey, user, encodeRow(incoming.data, ts, value and value.fields or incoming.fields))
+    redis.call('HSET', topicKey, user, encodeRow(incoming.data, ts, value and value.fields or incoming.fields, value and value.extra or incoming.extra))
     if pendingKey then redis.call('HDEL', pendingKey, user) end
   end
   redis.call('HPEXPIRE', topicKey, ttl, 'FIELDS', 1, user)
@@ -205,7 +220,7 @@ if fallback or version > (tonumber(metadata.committedVersion) or 0) then
   metadata.revision = (tonumber(metadata.revision) or 0) + 1
   if not value then metadata.createdToken = token end
   metadata.identity, metadata.committedVersion, metadata.committedToken = ARGV[6], version, token
-  raw = encodeRow(ARGV[6], math.max(value and value.ts or 0, ts), value and value.fields)
+  raw = encodeRow(ARGV[6], math.max(value and value.ts or 0, ts), value and value.fields, value and value.extra)
   local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
   local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
   redis.call('HSET', topicKey, user, raw)
@@ -268,7 +283,7 @@ if not metadata or not ARGV[7] or ARGV[7] == '' or metadata.committedToken ~= AR
 local value = publicRow(redis.call('HGET', topicKey, user), metadata.identity)
 if not value or not sameIdentity(value.data, ARGV[3]) or not sameIdentity(metadata.identity, value.data) then return false end
 metadata.revision = (tonumber(metadata.revision) or 0) + 1
-local raw = encodeRow(ARGV[4], math.max(value.ts or 0, tonumber(ARGV[5])), value.fields)
+local raw = encodeRow(ARGV[4], math.max(value.ts or 0, tonumber(ARGV[5])), value.fields, value.extra)
 local topicTTL = ARGV[9] == '1' and redis.call('HPTTL', topicKey, 'FIELDS', 1, user)[1] or 0
 local pendingTTL = ARGV[9] == '1' and redis.call('HPTTL', pendingKey, 'FIELDS', 1, user)[1] or 0
 redis.call('HSET', topicKey, user, raw)
@@ -355,64 +370,59 @@ return 0
  * inherits a stale transient value.
  *
  * KEYS: topic hash and, for fenced updates, the private pending hash.
- * ARGV: user, timestamp, field TTL, preserveLease, incarnation ('' if
- * unfenced), followed by JSON name/value pairs for changed fields only.
+ * ARGV: user, changed fields as one JSON object, timestamp, field TTL,
+ * preserveLease, optional incarnation for fenced writes.
  * Returns the shared revision, or -1 if that membership has ended.
  * Single-key callers receive 1 for an applied write and 0 for an absent user.
  */
 export const UPDATE_SCRIPT = String.raw`
 ${ROW_HELPERS}
--- A retained cjson key can spell "/" as "\/". Normalize escaped keys
--- only, keeping undecodable names in their original JSON representation.
-local function fieldKey(key)
-  if string.find(key, '\\', 1, true) or string.find(key, '/', 1, true) then
-    local ok, name = pcall(cjson.decode, key)
-    if ok then return cjson.encode(name) end
-  end
-  return key
+-- Replace a single simple name in place. A comma in the patch takes
+-- the general path, even when it belongs to a string. Only the patch is
+-- known to come from JSON.stringify without whitespace.
+local function replaceOne(fields, patch)
+  local start = string.match(patch, '^{"[%w_]+":()')
+  if not start then return nil end
+  local first, colon = string.find(fields, string.sub(patch, 2, start - 1), 2, true)
+  if not first or (first ~= 2 and string.byte(fields, first - 1) ~= 44) then return nil end
+  local nested = string.find(fields, '{', 2, true)
+  if nested and nested < first then return nil end
+  local old = string.find(fields, '%S', colon + 1)
+  local last = old and valueEnd(fields, old)
+  if not last then return nil end
+  return string.sub(fields, 1, colon) .. string.sub(patch, start, -2) .. string.sub(fields, last + 1)
 end
-local function merge(fields)
-  if #ARGV == 7 then
-    local key, value = ARGV[6], ARGV[7]
-    if not fields or fields == '{}' then return '{' .. key .. ':' .. value .. '}' end
-    -- For a flat member, replace just its value. Between fields the quote
-    -- must follow a comma and start a string: a closing quote can also
-    -- follow a comma in the text, but cannot precede a word character.
-    local first, colon = string.find(fields, key .. ':', 2, true)
-    if first == 2 or (first and string.byte(fields, first - 1) == 44 and string.find(key, '^"[%w_]')) then
-      local nested = string.find(fields, '{', 2, true)
-      if not nested or nested > first then
-        local last = valueEnd(fields, colon + 1)
-        if last then return string.sub(fields, 1, colon) .. value .. string.sub(fields, last + 1) end
-      end
-    end
+local function merge(fields, patch)
+  if not fields or fields == '{}' then return patch end
+  if not string.find(patch, ',', 1, true) then
+    local replaced = replaceOne(fields, patch)
+    if replaced then return replaced end
   end
-  local parts = jsonParts(fields or '{}')
-  if not parts then return nil end
-  local changed, result = {}, {}
-  for i = 6, #ARGV, 2 do
-    changed[fieldKey(ARGV[i])] = true
-    result[#result + 1] = ARGV[i] .. ':' .. ARGV[i + 1]
-  end
+  local changed, parts = jsonParts(patch), jsonParts(fields)
+  if not changed or not parts then return nil end
+  if not next(changed) then return fields end
+  local result = {}
   for key, value in pairs(parts) do
-    if not changed[fieldKey(key)] then result[#result + 1] = key .. ':' .. value end
+    if not changed[key] then result[#result + 1] = key .. ':' .. value end
   end
+  if #result == 0 then return patch end
+  result[#result + 1] = string.sub(patch, 2, -2)
   return '{' .. table.concat(result, ',') .. '}'
 end
 local topicKey, userKey = KEYS[1], ARGV[1]
-local newTs, ttlMs, preserve = tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4] == '1'
+local newTs, ttlMs, preserve = tonumber(ARGV[3]), tonumber(ARGV[4]), ARGV[5] == '1'
 if not newTs or not ttlMs then
   return redis.error_reply('PRESENCE_UPDATE: newTs/ttlMs must be numeric')
 end
 local existing = redis.call('HGET', topicKey, userKey)
 if not existing then return KEYS[2] and -1 or 0 end
 local metadata = KEYS[2] and privateRow(redis.call('HGET', KEYS[2], userKey))
-if KEYS[2] and (not metadata or metadata.epoch ~= ARGV[5]) then return -1 end
+if KEYS[2] and (not metadata or metadata.epoch ~= ARGV[6]) then return -1 end
 local row = publicRow(existing, metadata and metadata.identity)
 if not row then return 0 end
-local fields = merge(row.fields)
+local fields = merge(row.fields, ARGV[2])
 if not fields then return 0 end
-local raw = encodeRow(row.data, newTs, fields)
+local raw = encodeRow(row.data, newTs, fields, row.extra)
 if metadata then
   metadata.revision = (tonumber(metadata.revision) or 0) + 1
   local remaining = preserve and redis.call('HPTTL', KEYS[2], 'FIELDS', 1, userKey)[1] or 0

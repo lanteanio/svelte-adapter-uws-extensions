@@ -50,10 +50,13 @@ export interface RedisPresenceOptions {
 	 * The resolved key is the roster property name in every frame and in
 	 * Redis, so the default `select` refuses a credential-shaped or transport
 	 * name here (`key: 'sessionId'`, `key: 'email'`): it warns at construction
-	 * and each connection gets its own entry. Any selected key starting with
+	 * and each connection gets its own entry. A well-formed key starting with
 	 * `__conn:` is escaped as `__conn:user:<key>` so it can never collide with
-	 * a generated connection key. Dedup on a non-secret identifier, or pass an
-	 * explicit `select` that returns the field.
+	 * a generated connection key. A key with an unpaired surrogate uses
+	 * `__conn:json:` plus the base64url of its JSON string. The selected ID
+	 * and the argument to `purgeUser` retain the original value.
+	 * Use a non-secret identifier for deduplication or pass an explicit
+	 * `select` that returns the field.
 	 * @default 'id'
 	 */
 	key?: string;
@@ -69,7 +72,8 @@ export interface RedisPresenceOptions {
 	 * `select: (ud) => ({ id: ud.id, name: ud.name })`. Only top-level
 	 * `__`-prefixed, `constructor` and `prototype` names are dropped from it,
 	 * as the cross-instance relay and the read-back from Redis drop them. It
-	 * must return an object: `join()` throws a `TypeError` otherwise.
+	 * must return a JSON-serializable object. `join()` throws a `TypeError`
+	 * for a non-object result or a projection serialized as a scalar.
 	 * @default the `key` field only
 	 */
 	select?: (userData: any) => Record<string, any>;
@@ -285,8 +289,9 @@ export interface RedisPresenceTracker {
 	 * broadcast live but never persisted or snapshotted. The update applies to
 	 * the user (per dedup key), so any of a multi-tab user's connections - on
 	 * any instance - may call it. A connection not present on the topic is a
-	 * silent no-op. No-op if no field actually changed. Mirrors the in-memory
-	 * `presence.update`.
+	 * silent no-op. Values are compared as JSON snapshots. Object key order
+	 * does not matter and an array always differs from an object. Fields
+	 * omitted by JSON serialization leave the previous value in place.
 	 *
 	 * This method is the trusted server-side path. Server-reserved field names
 	 * are stripped by default: the dedup key field, `id`, `userId`, `role`,

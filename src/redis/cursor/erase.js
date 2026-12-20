@@ -105,9 +105,9 @@ return {0, token or '', now, nonce}
 const SNAPSHOT_FIELDS = `
 ${JSON_PARTS}
 local function snapshot(raw)
-  local parts = jsonParts(raw)
+  local parts, object = jsonParts(raw)
   if not parts then return nil end
-  if string.byte(raw) == 91 then
+  if not object then
     if #parts ~= 5 then return nil end
     return {user=parts[1], activation=tonumber(parts[3])}
   end
@@ -304,10 +304,13 @@ if value then
   -- selection or a retry can also encounter a previously unseen row.
   -- Compare JSON strings so even a split surrogate in the id survives.
   local user = entry.user
-  local matched = value == ARGV[4] or user == ARGV[6]
+  local function matches(id)
+    return id and string.byte(id) == 34 and jsonString(id) == jsonString(ARGV[6])
+  end
+  local matched = value == ARGV[4] or matches(user)
   if not matched and user and string.byte(user) == 123 then
     local ids = jsonParts(user)
-    matched = ids and (ids['"id"'] == ARGV[6] or ids['"userId"'] == ARGV[6])
+    matched = ids and (matches(ids['"id"']) or matches(ids['"userId"']))
   end
   if not matched then
     if retry then redis.call('HDEL', KEYS[1], marker) end

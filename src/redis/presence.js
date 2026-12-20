@@ -132,24 +132,6 @@ function collectOnlineMetric(gauge, mapTopic, counts) {
 
 const EMPTY_FIELDS = Object.freeze(Object.create(null));
 
-// Encode each name as JSON too. A raw string argument would turn a lone
-// surrogate into U+FFFD on the way to Redis. Give toJSON its property name.
-function encodeDurableFields(fields) {
-	const args = [];
-	for (const name of Object.keys(fields)) {
-		const value = fields[name];
-		if (typeof value !== 'object' || value === null) {
-			const json = JSON.stringify(value);
-			if (json !== undefined) args.push(JSON.stringify(name), json);
-			continue;
-		}
-		const key = JSON.stringify(name);
-		const member = JSON.stringify({ [name]: value });
-		if (member !== '{}') args.push(key, member.slice(key.length + 2, -1));
-	}
-	return args;
-}
-
 function fieldValueBytes(value) {
 	if (value === null) return 4;
 	if (typeof value === 'boolean') return value ? 4 : 5;
@@ -293,6 +275,9 @@ export function createPresence(client, options = {}) {
 	}
 
 	function escapeSelectedKey(key) {
+		// Redis keys must survive UTF-8 encoding. Quoting before encoding
+		// preserves each unpaired surrogate, including in an erasure lookup.
+		if (!key.isWellFormed()) return '__conn:json:' + Buffer.from(JSON.stringify(key)).toString('base64url');
 		// Generated keys use __conn:<scope>:<counter>. Escape the __conn:
 		// prefix on all selected keys, including ones already starting with
 		// __conn:user:, so a selected key can never equal a generated one.
@@ -1256,8 +1241,7 @@ export function createPresence(client, options = {}) {
 	// Reuse the eager identity encoding when building the Redis entry.
 	let joinSequence = 0;
 	function storedValue(serializedData, ts) {
-		return serializedData === undefined ? JSON.stringify({ ts })
-			: '{"data":' + serializedData + ',"ts":' + JSON.stringify(ts) + '}';
+		return '{"data":' + serializedData + ',"ts":' + JSON.stringify(ts) + '}';
 	}
 
 	/**
@@ -2035,18 +2019,24 @@ export function createPresence(client, options = {}) {
 			// The relayed join and the read-back from Redis both drop these
 			// names, so the local join does too: otherwise this instance's peers
 			// would see an entry that every other instance's peers do not.
-			const data = withoutReservedNames(selected);
+			const projection = withoutReservedNames(selected);
 			// The key is part of every roster object's wire shape, so it must be
 			// resolved from the selected data rather than the raw connection data.
 			// A default-dropped email/session/ip therefore falls back to an anonymous connection key
 			// instead of leaking as the roster property name. An explicit select is
 			// the deliberate opt-in path for a non-secret custom key.
-			const selectedKey = resolveSelectedKey(data);
+			const selectedKey = resolveSelectedKey(projection);
 			const key = selectedKey ?? (connectionKeyPrefix + (++connCounter));
 			let serializedData;
-			try { serializedData = JSON.stringify(data); } catch {
+			try { serializedData = JSON.stringify(projection); } catch {
 				throw new Error('redis presence: select() must return JSON-serializable data');
 			}
+			// A later tab can leave after the caller has reused the projection.
+			// Keep the same snapshot for restoration and the original join.
+			if (!serializedData || (serializedData[0] !== '{' && serializedData[0] !== '[')) {
+				throw new TypeError('redis presence: select() must serialize to an object');
+			}
+			const data = JSON.parse(serializedData);
 			const presenceTopic = '__presence:' + topic;
 			if (atSubscriptionCap(ws, presenceTopic)) {
 				mJoinsAborted?.inc({ topic: mt(topic), reason: 'rate_limited' });
@@ -2488,9 +2478,11 @@ export function createPresence(client, options = {}) {
 			const topicData = localData.get(topic);
 			const entry = topicData && topicData.get(key);
 			if (!entry) return;
+			let inputJSON;
 			try {
-				const encoded = JSON.stringify(effective);
-				if (encoded.length > safeFieldsChars && Buffer.byteLength(encoded) > maxFieldsBytes) return;
+				inputJSON = JSON.stringify(effective);
+				if (inputJSON[0] !== '{') return;
+				if (inputJSON.length > safeFieldsChars && Buffer.byteLength(inputJSON) > maxFieldsBytes) return;
 			} catch { return; }
 			if (!entry.fields) entry.fields = newFieldMap();
 			// Per-field change detection against this instance's field view. Only
@@ -2512,11 +2504,18 @@ export function createPresence(client, options = {}) {
 				} catch { return; }
 			}
 			let any = false;
-			let nested = false;
+			let snapshot;
 			try {
 				for (const k of Object.keys(effective)) {
-					const v = effective[k];
-					if (v !== null && typeof v === 'object') nested = true;
+					let v = effective[k];
+					// Detach nested values before comparing, buffering or caching.
+					// Use the checked encoding so toJSON sees its property name once.
+					if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
+						snapshot ??= JSON.parse(inputJSON);
+						if (!Object.hasOwn(snapshot, k)) continue;
+						v = snapshot[k];
+					} else if (v === undefined || typeof v === 'symbol') continue;
+					else if (typeof v === 'number' && !Number.isFinite(v)) v = null;
 					// The server rule: the allowlist when there is one, otherwise no
 					// identity and no credential, personal-data or transport name. A
 					// client frame has already been cut down to listed names, which
@@ -2535,7 +2534,7 @@ export function createPresence(client, options = {}) {
 					}
 				}
 			} catch { return; }
-			if (!any || (nested && exceedsDepth(effective, MAX_PROJECTION_DEPTH))) return;
+			if (!any || (snapshot && exceedsDepth(snapshot, MAX_PROJECTION_DEPTH))) return;
 			const changed = changedDurable && changedTransient ? { ...changedDurable, ...changedTransient } : (changedDurable || changedTransient);
 
 			if (totalBytes > maxTotalFieldsBytes) return;
@@ -2562,16 +2561,16 @@ export function createPresence(client, options = {}) {
 				let release = null;
 				try { release = guardBreaker(b); } catch { /* breaker open */ }
 				if (release !== null) {
-					let encoded;
-					try { encoded = encodeDurableFields(changedDurable); } catch { encoded = null; }
-					if (!encoded?.length) release();
+					let patch;
+					try { patch = JSON.stringify(changedDurable); } catch { patch = null; }
+					if (!patch) release();
 					else {
 						try {
 							const ts = wallEpoch();
 							const keys = clock ? [topicHashKey(topic), pendingHashKey(topic)] : [topicHashKey(topic)];
 							const result = await evalCached(redis,
 								UPDATE_SCRIPT, keys.length, ...keys,
-								key, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? '', ...encoded
+								key, patch, ts, presenceTtlMs, preserveLease, clock?.incarnation ?? ''
 							);
 							admittedBreaker(b, release)?.success();
 							if (result === -1) {

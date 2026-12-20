@@ -779,6 +779,141 @@ ${LEAVE_SCRIPT}`;
 			expect(typeof parsed.ts).toBe('number');
 		});
 
+		it('distinguishes array and object updates even with matching keys', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice' });
+			await tracker.join(ws, 'room', platform);
+			const before = { a: [], b: {}, c: { 0: 'a' }, d: { length: 1 } };
+			const after = { a: {}, b: [], c: ['a'], d: ['different'] };
+			await tracker.update(ws, 'room', before, platform);
+			tracker.flushDiffs();
+			platform.reset();
+			await tracker.update(ws, 'room', after, platform);
+			tracker.flushDiffs();
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', ...after }]);
+			expect(platform.published.at(-1).data.updates.alice).toEqual(after);
+		});
+
+		it('keeps an object selected by a second tab after the array tab leaves', async () => {
+			const tracker = makeTracker({ select: u => u.profile });
+			const first = mockWs({ profile: { id: 'alice', roles: [] } });
+			const second = mockWs({ profile: { id: 'alice', roles: {} } });
+			await tracker.join(first, 'room', platform);
+			await tracker.join(second, 'room', platform);
+			expect(platform.sent.at(-1).data.alice).toEqual({ id: 'alice', roles: {} });
+			await tracker.leave(first, platform, 'room');
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', roles: {} }]);
+		});
+
+		it('snapshots mutable field values before buffering and comparing another update', async () => {
+			const tracker = makeTracker({ topicThrottle: 1000 }), ws = mockWs({ id: 'alice' });
+			await tracker.join(ws, 'room', platform);
+			tracker.flushDiffs();
+			const prefs = { chosen: [] };
+			const pending = tracker.update(ws, 'room', { prefs }, platform);
+			prefs.chosen.push('red');
+			await pending;
+			tracker.flushDiffs();
+			expect(platform.published.at(-1).data.updates.alice).toEqual({ prefs: { chosen: [] } });
+			await tracker.update(ws, 'room', { prefs }, platform);
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', prefs }]);
+			tracker.flushDiffs();
+			platform.reset();
+			await tracker.update(ws, 'room', { prefs: structuredClone(prefs) }, platform);
+			tracker.flushDiffs();
+			expect(platform.published).toEqual([]);
+		});
+
+		it('keeps split surrogate member keys distinct through deduplication and erasure', async () => {
+			const tracker = makeTracker({ binary: false }), peer = makeTracker({ binary: false });
+			const ids = ['sam\ud83d', 'sam\ude00', 'sam\ufffd', 'sam\ud83d\ude00'];
+			const escaped = '__conn:json:' + Buffer.from(JSON.stringify(ids[0])).toString('base64url');
+			ids.push(escaped);
+			for (const [i, id] of ids.entries()) {
+				const ws = mockWs({ id });
+				await tracker.join(ws, 'room', platform);
+				await tracker.update(ws, 'room', { color: i }, platform);
+			}
+			await peer.join(mockWs({ id: ids[0] }), 'room', platform);
+			const state = platform.sent.at(-1).data;
+			expect(Object.keys(state)).toHaveLength(ids.length);
+			expect(state[escaped]).toEqual({ id: ids[0], color: 0 });
+			expect(state['__conn:user:' + escaped]).toEqual({ id: escaped, color: 4 });
+			expect(state[ids[2]]).toEqual({ id: ids[2], color: 2 });
+			expect(await peer.count('room')).toBe(ids.length);
+			expect(await peer.purgeUser(null, ids[0])).toBe(1);
+			expect(await peer.purgeUser(null, ids[0])).toBe(0);
+			const survivors = ids.map((id, color) => ({ id, color })).slice(1);
+			expect(await tracker.list('room')).toHaveLength(survivors.length);
+			expect(await tracker.list('room')).toEqual(expect.arrayContaining(survivors));
+		});
+
+		it('persists 70000 changed fields in one bounded update and keeps unrelated values', async () => {
+			const tracker = makeTracker({ maxFieldsBytes: 1 << 20, maxTotalFieldsBytes: 1 << 20 });
+			const ws = mockWs({ id: 'alice' });
+			await tracker.join(ws, 'room', platform);
+			await tracker.update(ws, 'room', { keep: 'first' }, platform);
+			const patch = Object.create(null);
+			for (let i = 0; i < 70000; i++) patch['k' + i] = 1;
+			expect(Buffer.byteLength(JSON.stringify(patch))).toBe(758891);
+			await tracker.update(ws, 'room', patch, platform);
+			const row = JSON.parse(await client.redis.hget(topicHashKey('room'), 'alice'));
+			expect(Object.keys(row.fields).length).toBe(70001);
+			expect(row.fields.keep).toBe('first');
+			expect(Object.keys(patch).every(k => row.fields[k] === 1)).toBe(true);
+		});
+
+		it('updates a spaced string containing a comma without swallowing the next field', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice' });
+			const topic = topicHashKey('room');
+			await tracker.join(ws, 'room', platform);
+			const raw = await client.redis.hget(topic, 'alice');
+			await client.redis.hset(topic, 'alice', raw.slice(0, -1) + ',"fields":{"badge": "a,b","color":"red"}}');
+			await tracker.update(ws, 'room', { badge: 'gold' }, platform);
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', badge: 'gold', color: 'red' }]);
+		});
+
+		it('matches equivalent escaped field names without confusing a literal backslash', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice' });
+			const topic = topicHashKey('room');
+			await tracker.join(ws, 'room', platform);
+			const key = 'x/\ud83d\ude00\ud83d', literal = 'x/\\ud83d\\ude00\\ud83d';
+			const encoded = JSON.stringify({ data: { id: 'alice' }, ts: 1, fields: { [key]: 'old', [literal]: 'literal' } });
+			await client.redis.hset(topic, 'alice', encoded.replace(JSON.stringify(key), '"\\u0078\\/\\uD83D\\uDE00\\uD83D"'));
+			await tracker.update(ws, 'room', { [key]: 'new' }, platform);
+			const raw = await client.redis.hget(topic, 'alice');
+			expect(raw).not.toContain('"old"');
+			expect(JSON.parse(raw).fields).toEqual({ [key]: 'new', [literal]: 'literal' });
+		});
+
+		it('keeps formatted fields and unknown outer members across rejoin, update and restore', async () => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice' }), second = mockWs({ id: 'alice', name: 'New' });
+			const topic = topicHashKey('room');
+			await tracker.join(ws, 'room', platform);
+			const fields = { badge: 'a,b', keep: ['\ud83d', [], 0.1234567890123456] };
+			const extra = { v: 2, other: { fields: [], n: Number.MAX_SAFE_INTEGER } };
+			const row = { data: { id: 'alice' }, ts: 1, fields, ...extra };
+			await client.redis.hset(topic, 'alice', ' \n' + JSON.stringify(row, null, '\t') + '\r\n');
+			await tracker.join(second, 'room', platform);
+			expect(await tracker.list('room')).toEqual([{ id: 'alice', name: 'New', ...fields }]);
+			await tracker.update(second, 'room', { badge: 'gold' }, platform);
+			await tracker.leave(second, platform, 'room');
+			expect(JSON.parse(await client.redis.hget(topic, 'alice'))).toEqual({
+				...row, ts: expect.any(Number), fields: { ...fields, badge: 'gold' }
+			});
+		});
+
+		it.each(['null', '[1,2]', '"value"', 'false'])('replaces non-object fields %s and keeps unknown members', async fields => {
+			const tracker = makeTracker(), ws = mockWs({ id: 'alice' });
+			const topic = topicHashKey('room');
+			await tracker.join(ws, 'room', platform);
+			const raw = await client.redis.hget(topic, 'alice');
+			await client.redis.hset(topic, 'alice', raw.slice(0, -1) + ',"fields":' + fields + ',"v":2}');
+			await tracker.update(ws, 'room', { badge: 'gold' }, platform);
+			expect(JSON.parse(await client.redis.hget(topic, 'alice'))).toEqual({
+				data: { id: 'alice' }, ts: expect.any(Number), fields: { badge: 'gold' }, v: 2
+			});
+		});
+
 		it('keeps arrays and full precision across tab changes and repairs a lost roster', async () => {
 			const tracker = makeTracker({ heartbeat: 100, select: u => u.profile, binary: false });
 			const data = { id: 'alice', roles: [], account: Number.MAX_SAFE_INTEGER, d: 0.1234567890123456 };
@@ -1181,6 +1316,22 @@ ${LEAVE_SCRIPT}`;
 			await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, 3, user, topic, pending, 'modern', 'alice', 'modern', result[4], result[3], JSON.stringify({ id: 'alice', name: 'Modern' }), ts, ttl);
 			expect(await makeTracker().list('room')).toEqual([{ id: 'alice', name: 'Legacy' }]);
 			expect(JSON.parse(await client.redis.hget(topic, 'alice')).identityEpoch).toBeUndefined();
+		});
+
+		it('fences a pending join when a legacy writer replaces a nested array with an object', async () => {
+			const topic = topicHashKey('room'), pending = client.key('presence:pending:{room}');
+			const keys = [3, userHashKey('room', 'alice'), topic, pending];
+			const first = { id: 'alice', profile: [{ roles: [] }] };
+			const tracker = makeTracker({ select: u => u.profile });
+			await tracker.join(mockWs({ profile: first }), 'room', platform);
+			const ts = Date.now() + 1;
+			const op = await evalCached(client.redis, JOIN_SCRIPT, ...keys, 'other', 'alice', JSON.stringify({ data: first, ts }), ts, 60000, 'ticket');
+			const data = { id: 'alice', profile: [{ roles: {} }] };
+			await evalCached(client.redis, next66.JOIN_SCRIPT, 2, keys[1], topic, 'old', 'alice', JSON.stringify({ data, ts }), ts, 60000);
+			const raw = await client.redis.hget(topic, 'alice');
+			const result = await evalCached(client.redis, FINALIZE_JOIN_SCRIPT, ...keys, 'other', 'alice', 'ticket', op[4], op[3], '{"id":"alice"}', ts, 60000);
+			expect(result).toEqual([raw, 0, '']);
+			expect(await tracker.list('room')).toEqual([data]);
 		});
 
 		it('fences a pending commit when another identity contains a different lone surrogate', async () => {
@@ -1727,6 +1878,34 @@ ${LEAVE_SCRIPT}`;
 			const later = await connectWs(sa, 'later');
 			await subscribeWs(later, room);
 			await expect.poll(() => member(later, 'state')).toEqual(expected);
+		});
+
+		it('delivers distinct roster keys and changed JSON shapes to a remote viewer', async ({ onTestFinished }) => {
+			const room = 'json-' + randomUUID();
+			const ids = { high: 'sam\ud83d', low: 'sam\ude00', literal: 'sam\ufffd' };
+			const settings = {
+				key: 'member', select: u => ({ member: ids[u.id] ?? u.id }),
+				binary: false, topicThrottle: 0, heartbeat: 100
+			};
+			const peer = createBackendClient({ keyPrefix: 'inttest-presence:' });
+			onTestFinished(() => peer.quit());
+			const tracker = makeTracker(settings);
+			const a = await openPresenceServer(tracker), b = await openPresenceServer(makeTracker(settings, peer));
+			for (const id of Object.keys(ids)) await subscribeWs(await connectWs(a, id), room);
+			const viewer = await connectWs(b, 'viewer');
+			await subscribeWs(viewer, room);
+			const state = viewer.frames.find(f => f.event === 'state').data;
+			expect(Object.values(state).map(v => v.member).sort()).toEqual([...Object.values(ids), 'viewer'].sort());
+			const key = Object.keys(state).find(k => state[k].member === ids.high);
+			const ws = [...a.wsConnections].find(ws => ws.getUserData().id === 'high');
+			const prefs = { tags: [] };
+			const updates = () => viewer.frames.filter(f => f.event === 'diff' && f.data.updates?.[key]).map(f => f.data.updates[key]);
+			await tracker.update(ws, room, { prefs }, a.platform);
+			await expect.poll(updates).toEqual([{ prefs: { tags: [] } }]);
+			prefs.tags = {};
+			await tracker.update(ws, room, { prefs }, a.platform);
+			await expect.poll(updates).toEqual([{ prefs: { tags: [] } }, { prefs }]);
+			await expect.poll(() => viewer.frames.findLast(f => f.event === 'heartbeat' && f.data[key])?.data[key]).toEqual({ member: ids.high, prefs });
 		});
 
 		it('admits five truncated names without opening a breaker shared with replay', async () => {
