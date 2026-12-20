@@ -387,7 +387,7 @@ export function createIdempotencyStore(client, options = {}) {
 				if (task) {
 					const namespace = ['postgres', outcome.database, outcome.relation, table.toLowerCase()];
 					if (task.client === client || (client.pool && task.client.pool === client.pool)) {
-						task.lease = outcome.lease = { namespace, table, key: idempotencyKey, token: outcome.ownerToken };
+						task.lease = outcome.lease = { namespace, table, key: idempotencyKey, token: outcome.ownerToken, inline: resultTtl !== 0 && task.breaker === b };
 					} else {
 						task.lease = { namespace, shared: !!task.release, current: async status => {
 							const check = status === 'pending' ? withBreaker : sendRegardless;

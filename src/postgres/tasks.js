@@ -917,7 +917,9 @@ export function createTaskRunner(client, options = {}) {
 							mRunFail?.inc(taskLabels(name));
 							throw encodeError;
 						}
-						const committed = await sql.commitRow(taskId, fence, encodedResult);
+						const committed = receipt?.commitTask
+							? await receipt.commitTask(taskId, fence, encodedResult)
+							: await sql.commitRow(taskId, fence, encodedResult);
 						if (committed && fenceProvider) {
 							try { await fenceProvider.release(taskId, fence); } catch { /* best-effort */ }
 						}
@@ -1386,6 +1388,34 @@ export function createTaskRunner(client, options = {}) {
 					const receipt = { scope, legacy, taskId: randomUuid(), lease };
 					try {
 						if (lease?.table) lease.commitResult = statement => sql.publishRun(statement, receipt);
+						if (lease?.inline) receipt.commitTask = async (taskId, fence, encodedResult) => {
+							receipt.taskCommit = { fence, encodedResult };
+							try {
+								await slot.commit(JSON.parse(encodedResult));
+								receipt.taskCommit = undefined;
+								return receipt.taskCommitted === true;
+							} catch (error) {
+								if (receipt.inlineResult) {
+									receipt.taskCommit = undefined;
+									if (!receipt.taskCommitted) return false;
+									receipt.cacheError = error;
+									return true;
+								}
+								receipt.taskCommit = undefined;
+								if (receipt.inlineStarted) {
+									receipt.inlineStarted = false;
+									// The combined statement changed nothing. Commit the task
+									// separately, then let cacheRun use the original protocol.
+									if (!rejectedStatement(error)) throw error;
+									return sql.commitRow(taskId, fence, encodedResult);
+								}
+								// Cache validation or admission failed before any SQL. Preserve
+								// the durable task result and report the cache failure later.
+								const committed = await sql.commitRow(taskId, fence, encodedResult);
+								if (committed) receipt.cacheError = error;
+								return committed;
+							}
+						};
 						result = await runWithoutCache(name, input, encodedInput, idempotencyKey, requestId, traceContext, tracePlatform, stamp, receipt);
 					} catch (err) {
 						// A lost commit reply is not a confirmed failure. Only

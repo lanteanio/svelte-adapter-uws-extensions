@@ -287,9 +287,42 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 		return null;
 	}
 
+	// Commit the fenced task and publish its cached result atomically when both
+	// stores share a PostgreSQL client and breaker.
+	async function publishTaskRun(statement, receipt) {
+		const { fence, encodedResult } = receipt.taskCommit;
+		const values = [...statement.values, receipt.scope, receipt.taskId, encodedResult, fence];
+		const target = `scope = $5 AND svti_tasks_id = $6
+			AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')`;
+		receipt.inlineStarted = true;
+		const res = await client.query({
+			text: `WITH committed AS (
+			         UPDATE ${table} SET status = 'committed', result = $7::jsonb, updated_at = now()
+			          WHERE svti_tasks_id = $6 AND fence = $8 AND status = 'running' RETURNING status
+			       ), cached AS (${statement.text} AND EXISTS (SELECT 1 FROM committed) RETURNING status),
+			       released AS (DELETE FROM ${receipts} WHERE ${target} RETURNING 1),
+			       expired AS (
+			         UPDATE ${receipts} SET created_at = -1, dedup_expires_at = 0
+			          WHERE NOT EXISTS (SELECT 1 FROM released) AND ${target}
+			       )
+			       SELECT (SELECT count(*)::int FROM committed) AS task_commits,
+			              (SELECT count(*)::int FROM cached) AS cache_commits,
+			              EXISTS (SELECT 1 FROM released) AS removed`,
+			values
+		});
+		const row = res.rows[0] ?? {};
+		const cacheCommits = Number(row.cache_commits ?? 0);
+		receipt.inlineResult = true;
+		receipt.taskCommitted = Number(row.task_commits ?? 0) === 1;
+		receipt.cached = cacheCommits === 1;
+		receipt.removed = row.removed === true;
+		return { ...res, rowCount: cacheCommits };
+	}
+
 	// Remove the receipt in the same statement that publishes the result.
 	// A missing receipt must not suppress a successful cache write.
 	async function publishRun(statement, receipt) {
+		if (receipt.taskCommit) return publishTaskRun(statement, receipt);
 		const values = [...statement.values, receipt.scope, receipt.taskId];
 		const target = `scope = $${values.length - 1} AND svti_tasks_id = $${values.length}
 			AND EXISTS (SELECT 1 FROM cached WHERE status = 'committed')`;
@@ -355,6 +388,8 @@ export function createTaskSql({ client, table, fenceTtl, rowTtl, autoMigrate, se
 	// Mark the receipt first, durably. A miss while publication is uncertain
 	// proves neither that the result was rejected nor that it was purged.
 	async function cacheRun(slot, receipt, result) {
+		if (receipt.cacheError) throw receipt.cacheError;
+		if (receipt.cached) return receipt.removed === true;
 		const { lease, scope, taskId } = receipt;
 		if (lease?.table) {
 			await slot.commit(result);

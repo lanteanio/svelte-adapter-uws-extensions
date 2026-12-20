@@ -359,6 +359,7 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		let calls = 0;
 		runner.register('work', async () => ++calls);
 		// Force the separate delete after the combined write rolls back.
+		client._injectFault({ kind: '40001', match: /^WITH committed AS/ });
 		client._injectFault({ kind: '40001', match: /^WITH cached AS .*DELETE FROM svti_tasks_receipts/ });
 		client._injectFault({ kind: 'DISCONNECT', match: /^DELETE FROM svti_tasks_receipts/ });
 		const run = () => runner.run('work', { idempotencyKey: 'key' });
@@ -462,6 +463,98 @@ describe('postgres tasks post-commit idempotency slot handling', () => {
 		await expect(runner.run('charge', { input: null, idempotencyKey: 'k-fail' }))
 			.rejects.toBe(originalError);
 		expect(abort).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([false, true])('uses exactly three statements for a fresh paired run (shared breaker: %s)', async shared => {
+		const client = mockPgClient();
+		const breaker = shared ? createCircuitBreaker({ failureThreshold: 2 }) : undefined;
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0, breaker });
+		const runner = createTaskRunner(client, { ...quiet, idempotency, breaker });
+		cleaners.push(() => runner.destroy(), () => idempotency.destroy(), () => breaker?.destroy());
+		await runner.ready();
+		await idempotency.ready();
+		const queries = [];
+		const query = client.query.bind(client);
+		client.query = (config, values) => {
+			queries.push(config);
+			return query(config, values);
+		};
+		let encodes = 0;
+		const output = { toJSON() { return { value: ++encodes }; } };
+		runner.register('work', async () => output);
+
+		const value = await runner.run('work', { idempotencyKey: 'three' });
+
+		expect(value).toBe(output);
+		expect(encodes).toBe(1);
+		expect(queries).toHaveLength(3);
+		expect(queries.map(config => config.name ?? config.text)).toEqual([
+			expect.stringMatching(/^idem_acquire_/),
+			expect.stringMatching(/^tasks_retry_/),
+			expect.stringMatching(/^WITH committed AS/)
+		]);
+		expect(queries.some(config => config.name?.startsWith('tasks_commit_'))).toBe(false);
+		expect([...client._getTaskRows().values()]).toHaveLength(1);
+		expect(client._getIdemRows().get('task:work:three')).toMatchObject({ status: 'committed', result: { value: 1 } });
+		expect(client._getReceiptRows().size).toBe(0);
+	});
+
+	it.each(['separate pool', 'distinct breakers', 'zero TTL'])('keeps the separate commit protocol for %s', async boundary => {
+		const client = mockPgClient();
+		const cacheClient = boundary === 'separate pool' ? mockPgClient() : client;
+		const taskBreaker = boundary === 'distinct breakers' ? createCircuitBreaker({ failureThreshold: 2 }) : undefined;
+		const cacheBreaker = boundary === 'distinct breakers' ? createCircuitBreaker({ failureThreshold: 2 }) : undefined;
+		const store = createIdempotencyStore(cacheClient, { cleanupInterval: 0, breaker: cacheBreaker });
+		const idempotency = boundary === 'zero TTL' ? {
+			...store,
+			acquire(key, _ttl, meta) { return store.acquire(key, 0, meta); }
+		} : store;
+		const runner = createTaskRunner(client, { ...quiet, idempotency, breaker: taskBreaker });
+		cleaners.push(() => runner.destroy(), () => store.destroy(), () => taskBreaker?.destroy(), () => cacheBreaker?.destroy());
+		await runner.ready();
+		await store.ready();
+		const queries = [];
+		for (const current of new Set([client, cacheClient])) {
+			const query = current.query.bind(current);
+			current.query = (config, values) => {
+				queries.push(config);
+				return query(config, values);
+			};
+		}
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+
+		expect(await runner.run('work', { idempotencyKey: 'boundary' })).toBe(1);
+
+		expect(queries.filter(config => config.text?.startsWith('WITH committed AS'))).toHaveLength(0);
+		expect(queries.filter(config => config.name?.startsWith('tasks_commit_'))).toHaveLength(1);
+		if (boundary === 'zero TTL') {
+			expect(queries.filter(config => config.name?.startsWith('idem_discard_'))).toHaveLength(1);
+			expect(await runner.run('work', { idempotencyKey: 'boundary' })).toBe(2);
+		} else {
+			expect(queries.some(config => config.name?.startsWith('idem_commit_') || config.text?.startsWith('WITH cached AS'))).toBe(true);
+			expect(await runner.run('work', { idempotencyKey: 'boundary' })).toBe(1);
+		}
+		expect(calls).toBe(boundary === 'zero TTL' ? 2 : 1);
+	});
+
+	it('does not retry the task write after an ambiguous combined-statement failure', async () => {
+		const client = mockPgClient();
+		const idempotency = createIdempotencyStore(client, { cleanupInterval: 0 });
+		const runner = createTaskRunner(client, { ...quiet, idempotency });
+		cleaners.push(() => runner.destroy(), () => idempotency.destroy());
+		await runner.ready();
+		await idempotency.ready();
+		let calls = 0;
+		runner.register('work', async () => ++calls);
+		const query = vi.spyOn(client, 'query');
+		client._injectFault({ kind: 'DISCONNECT', match: /^WITH committed AS/ });
+
+		await expect(runner.run('work', { idempotencyKey: 'ambiguous' })).rejects.toThrow();
+
+		expect(query.mock.calls.filter(([config]) => config.text?.startsWith('WITH committed AS'))).toHaveLength(1);
+		expect(query.mock.calls.filter(([config]) => config.name?.startsWith('tasks_commit_'))).toHaveLength(0);
+		expect(calls).toBe(1);
 	});
 });
 

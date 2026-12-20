@@ -585,6 +585,34 @@ export function mockPgClient(options = {}) {
 			return { rows: owns ? [{}] : [], rowCount: Number(owns) };
 		}
 
+		// Combined fenced task commit and paired-cache publication. The CTE
+		// changes the cache and receipt only when this fence committed the task.
+		if (sql.startsWith('WITH committed AS') && sql.includes('cache_commits')) {
+			const [key, payload, ttlSec, ownerToken, scope, taskId, encodedResult, fence] = values;
+			const task = taskRows.get(taskId);
+			const taskCommits = Number(task?.fence === fence && task.status === 'running');
+			let cacheCommits = 0;
+			let removed = false;
+			if (taskCommits) {
+				task.status = 'committed';
+				task.result = typeof encodedResult === 'string' ? JSON.parse(encodedResult) : encodedResult;
+				task.updated_at = now();
+				const cache = idemRows.get(key);
+				if (cache?.owner_token === ownerToken && cache.status === 'pending') {
+					cache.status = 'committed';
+					cache.result = typeof payload === 'string' ? JSON.parse(payload) : payload;
+					cache.expires_at = idemNow() + Number(ttlSec) * 1000;
+					cacheCommits = 1;
+					const receipt = receiptRows.get(scope);
+					if (receipt?.id === taskId) {
+						receiptRows.delete(scope);
+						removed = true;
+					}
+				}
+			}
+			return { rows: [{ task_commits: taskCommits, cache_commits: cacheCommits, removed }], rowCount: 1 };
+		}
+
 		// Commit: UPDATE ... SET status = 'committed', result = $2::jsonb, expires_at = ...
 		//   WHERE svti_idempotency_key = $1 AND owner_token = $4.
 		// (Idempotency-specific: WHERE svti_idempotency_key = $1.  Task commits match a different branch below.)

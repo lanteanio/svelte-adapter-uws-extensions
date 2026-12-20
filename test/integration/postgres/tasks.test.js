@@ -492,6 +492,46 @@ describe('postgres tasks core (integration)', () => {
 			expect(await runnerB.list()).toHaveLength(1);
 		});
 
+		it('recovers one execution after losing the combined task and cache commit reply', async () => {
+			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
+			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
+			url.hostname = proxy.host;
+			url.port = String(proxy.port);
+			const via = createPgClient({ connectionString: url.toString(), autoShutdown: false });
+			const paired = createIdempotencyStore(via, { cleanupInterval: 0 });
+			const statements = [];
+			const query = via.query.bind(via);
+			via.query = (config, values) => {
+				statements.push(config);
+				return query(config, values);
+			};
+			try {
+				runnerA = createTaskRunner(via, { ...quiet, idempotency: paired });
+				runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
+				const args = { idempotencyKey: 'lost-combined-reply' };
+				let calls = 0;
+				runnerA.register('work', async () => { calls++; return 'combined-marker'; });
+				runnerB.register('work', async () => { calls++; return 'duplicate'; });
+				proxy.loseRepliesTo('WITH committed AS');
+				await expect(runnerA.run('work', args)).rejects.toThrow();
+				expect(proxy.lost).toBe(1);
+				expect(statements.filter(config => config.text?.startsWith('WITH committed AS'))).toHaveLength(1);
+				expect(statements.filter(config => config.name?.startsWith('tasks_commit_'))).toHaveLength(0);
+				expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+					.toEqual([{ status: 'committed', result: 'combined-marker' }]);
+				expect((await client.query('SELECT status, result FROM svti_idempotency')).rows)
+					.toEqual([{ status: 'committed', result: 'combined-marker' }]);
+				await expect(runnerB.run('work', args)).resolves.toBe('combined-marker');
+				expect(calls).toBe(1);
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+			} finally {
+				paired.destroy();
+				runnerA?.destroy();
+				await via.end();
+				await proxy.down();
+			}
+		});
+
 		it('recovers the committed result when only the task commit reply is lost', async () => {
 			const url = new URL(process.env.INTEGRATION_POSTGRES_URL);
 			const proxy = await outageProxy({ host: url.hostname, port: Number(url.port || 5432), postgres: true });
@@ -565,7 +605,66 @@ describe('postgres tasks core (integration)', () => {
 				await first;
 			}
 			expect(await sql.deleteExpiredReceipts(budget, 10)).toBe(0);
+			expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+				.toEqual([{ status: 'committed', result: 'original' }]);
+			expect((await client.query('SELECT * FROM svti_idempotency')).rowCount).toBe(0);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(1);
 			await expect(runnerB.run('slow', args)).resolves.toBe('original');
+			expect((await client.query(`SELECT * FROM ${TABLE}`)).rowCount).toBe(1);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+		});
+
+		it('never publishes a stale local result after the paired task fence is stolen', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			const started = Promise.withResolvers(), resume = Promise.withResolvers();
+			let calls = 0;
+			runnerA.register('work', async () => {
+				calls++;
+				started.resolve();
+				await resume.promise;
+				return 'stale';
+			});
+			const args = { idempotencyKey: 'stolen-fence' };
+			const first = runnerA.run('work', args);
+			await started.promise;
+			await client.query(`UPDATE ${TABLE} SET fence = gen_random_uuid(), status = 'committed',
+				result = '"canonical"'::jsonb, updated_at = now() WHERE status = 'running'`);
+			resume.resolve();
+			await expect(first).resolves.toBe('canonical');
+			expect((await client.query('SELECT status, result FROM svti_idempotency')).rows)
+				.toEqual([{ status: 'committed', result: 'canonical' }]);
+			expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+				.toEqual([{ status: 'committed', result: 'canonical' }]);
+			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
+			await expect(runnerA.run('work', args)).resolves.toBe('canonical');
+			expect(calls).toBe(1);
+		});
+
+		it('preserves the durable task when PostgreSQL refuses the cache update', async () => {
+			runnerA = createTaskRunner(client, { ...quiet, idempotency: store });
+			let calls = 0;
+			runnerA.register('work', async () => ++calls);
+			const args = { idempotencyKey: 'cache-refused' };
+			const cap = captureRegistered();
+			try {
+				await client.query(`CREATE FUNCTION refuse_task_cache_update() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'cache update refused'; END $$`);
+				await client.query(`CREATE TRIGGER refuse_cache_update BEFORE UPDATE ON svti_idempotency
+					FOR EACH ROW EXECUTE FUNCTION refuse_task_cache_update()`);
+				await expect(runnerA.run('work', args)).resolves.toBe(1);
+				expect((await client.query(`SELECT status, result FROM ${TABLE}`)).rows)
+					.toEqual([{ status: 'committed', result: 1 }]);
+				expect((await client.query('SELECT status FROM svti_idempotency')).rows).toEqual([{ status: 'pending' }]);
+				expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(1);
+				expect(cap.records.some(record => record.attributes?.recorded === true)).toBe(true);
+			} finally {
+				cap.stop();
+				await client.query('DROP TRIGGER IF EXISTS refuse_cache_update ON svti_idempotency');
+				await client.query('DROP FUNCTION IF EXISTS refuse_task_cache_update()');
+			}
+			await client.query("UPDATE svti_idempotency SET expires_at = now() - interval '1 second'");
+			await expect(runnerA.run('work', args)).resolves.toBe(1);
+			expect(calls).toBe(1);
 			expect((await client.query(`SELECT * FROM ${TABLE}`)).rowCount).toBe(1);
 			expect((await client.query(`SELECT * FROM ${TABLE}_receipts`)).rowCount).toBe(0);
 		});
@@ -589,6 +688,7 @@ describe('postgres tasks core (integration)', () => {
 				await client.query(`CREATE TRIGGER refuse_cleanup BEFORE ${operations} ON ${TABLE}_receipts
 					FOR EACH ROW EXECUTE FUNCTION refuse_task_receipt_cleanup()`);
 				expect(await run('purged')).toBe(1);
+				expect((await client.query(`SELECT status FROM ${TABLE}`)).rows).toEqual([{ status: 'committed' }]);
 				expect(await run('expired')).toBe(2);
 				expect(await run('purged')).toBe(1);
 			} finally {
@@ -824,14 +924,16 @@ describe('postgres tasks core (integration)', () => {
 				runnerB = createTaskRunner(client, { ...quiet, idempotency: store });
 				const args = { idempotencyKey: 'cache-reply' };
 				let calls = 0;
+				const inline = !split;
 				runnerA.register('work', async () => {
-					proxy.loseRepliesTo(unknown ? 'owner_token' : split ? 'UPDATE svti_idempotency' : 'WITH cached AS');
+					proxy.loseRepliesTo(unknown ? 'owner_token' : inline ? 'WITH committed AS' : split ? 'UPDATE svti_idempotency' : 'WITH cached AS');
 					return ++calls;
 				});
 				runnerB.register('work', async () => ++calls);
-				expect(await runnerA.run('work', args)).toBe(1);
+				if (inline) await expect(runnerA.run('work', args)).rejects.toThrow();
+				else expect(await runnerA.run('work', args)).toBe(1);
 				expect(proxy.lost).toBe(unknown ? 2 : 1);
-				if (!split) expect(cap.records.some(record => record.attributes?.recorded === false)).toBe(true);
+				if (!split && !inline) expect(cap.records.some(record => record.attributes?.recorded === false)).toBe(true);
 				if (trip) expect(breaker.state).toBe('broken');
 				expect(await runnerB.run('work', args)).toBe(1);
 				await store.purge('task:work:cache-reply');
