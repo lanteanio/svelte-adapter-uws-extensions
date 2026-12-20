@@ -17,19 +17,16 @@
  * @module svelte-adapter-uws-extensions/redis/presence/lease
  */
 
-// The last owner's departure deletes the member metadata. Retain the highest
-// departed stamp in one reserved field on the same slot so a new membership
-// starts above it even when the new worker's clock runs behind. No user data
-// survives here. Expiry bounds this to the lifetime of delayed relay frames.
+// Departures and new memberships execute on this slot in Redis order, and each
+// new membership starts above the retained stamp. The next actual departure
+// therefore advances the watermark; a delayed reply or an owner that no longer
+// exists does not announce another one. No user data survives here. Expiry
+// bounds this to the lifetime of delayed relay frames.
 export const DEPARTURE_HELPER = `
 local function recordDeparture(pendingKey, joined, ttl)
   if not joined or joined == '' or not ttl then return end
-  local field = '__conn:left'
-  local previous = redis.call('HGET', pendingKey, field)
-  if not previous or tonumber(previous) < tonumber(joined) then
-    redis.call('HSET', pendingKey, field, joined)
-  end
-  redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, field)
+  redis.call('HSET', pendingKey, '__conn:left', joined)
+  redis.call('HPEXPIRE', pendingKey, ttl, 'FIELDS', 1, '__conn:left')
 end
 `;
 
